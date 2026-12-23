@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { SessionReview } from '../contract';
-import { resolveToolChange, toolChangeTarget, type ToolChangeTarget } from '../lib/toolChange';
+import { matchesTimelineFile, timelineTargets, resolveToolChange, toolChangeTarget, type ToolChangeTarget } from '../lib/toolChange';
 
 const path = 'src/β file.rs';
 const workspace = 'D:\\My Repo';
@@ -91,5 +91,85 @@ describe('completed edit destinations', () => {
       { arguments: { ...restored.arguments, path: '../other' } },
       { arguments: { ...restored.arguments, oldString: restored.arguments.newString } },
     ]) expect(toolChangeTarget({ ...restored, ...variant }, workspace)).toBeNull();
+  });
+});
+
+describe('source links from recorded native diffs', () => {
+  const incoming = (label: string, next = label) => '--- ' + label + '\n+++ ' + next + '\n' + hunk;
+  const file = { kind: 'file', path, line: 9 } as const;
+
+  it('uses a single literal current path for both buttons, including absolute checkout labels', () => {
+    for (const [root, diff] of [
+      [workspace, patch],
+      [workspace, incoming('a/D:/My Repo/' + path, 'b/D:/My Repo/' + path)],
+      [workspace, incoming('d:\\My Repo\\src\\β file.rs')],
+      ['/work/project', incoming('/work/project/' + path)],
+      ['/work/project', incoming('a//work/project/' + path, 'b//work/project/' + path)],
+    ]) {
+      for (const name of ['edit', 'write', 'multiedit', 'apply_patch', 'patch']) {
+        const step = { ...tool, name, diff: diff.replaceAll('\n', '\r\n'), arguments: { path: '/different/report' } };
+        expect(timelineTargets(step, root)).toEqual({ file, change: name === 'write' ? null : target });
+        expect(matchesTimelineFile(step, root, file)).toBe(true);
+        for (const wrong of [{ ...file, line: 8 }, { ...file, endLine: 12 }, { ...file, heading: 'X' },
+          { ...file, path: 'relative.rs' }]) expect(matchesTimelineFile(step, root, wrong)).toBe(false);
+      }
+    }
+  });
+
+  it('does not use raw arguments to repair deleted, ambiguous, unsafe or incomplete live changes', () => {
+    const changes = [
+      '', patch.slice(0, -11), patch + 'garbage\n', patch + patch,
+      patch.replace(' +8,2', ' +8,3'), header, header + '@@ -1 +1 @@\n context\n',
+      incoming('a/src/old.rs', 'b/src/new.rs'), incoming('old.rs', 'new.rs'),
+      incoming('https://example.test/source'), incoming('file:///work/project/src/a.rs'),
+      incoming('a//work/project-other/src/x', 'b//work/project-other/src/x'),
+      incoming('a//work/project/../x', 'b//work/project/../x'),
+      incoming('a//work/project/./x', 'b//work/project/./x'),
+      incoming('a/x\t2026-01-01', 'b/x\t2026-01-01'), incoming('a/src\\x', 'b/src\\x'),
+      incoming('a/src/\u202ex', 'b/src/\u202ex'), incoming('a/src/../x', 'b/src/../x'),
+      incoming('a/C:/Users/x', 'b/C:/Users/x'), incoming('//server/share/path'),
+      incoming('/work/Project/src/a.rs'), incoming('a/src/aux.rs', 'b/src/aux.rs'),
+      header + '@@ -1,0 +1,1 @@\n+' + 'x'.repeat(1_048_576),
+    ];
+    for (const diff of changes) {
+      expect(timelineTargets({ ...tool, arguments: { path: 'trusted.rs' }, diff }, '/work/project'), diff.slice(0, 100)).toEqual({});
+    }
+    for (const bad of [{ truncated: true }, { name: 'bash' }, { isError: true }, { name: 'read' },
+      { status: 'running' as const }, { diff: incoming('D:/My Repository/x') }, { diff: incoming('C:/My Repo/x') }]) {
+      expect(timelineTargets({ ...tool, ...bad }, workspace)).toEqual({});
+    }
+    const deleted = '--- a/' + path + '\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n';
+    expect(timelineTargets({ ...tool, diff: deleted }, workspace)).toEqual({
+      file: null, change: { kind: 'change', side: 'old', path, text: 'gone', line: 1 },
+    });
+  });
+
+  it('preserves empty creation, CRLF, no-newline markers, and exact per-file choices in multi-file patches', () => {
+    const added = '--- /dev/null\n+++ b/new.rs\n';
+    expect(timelineTargets({ ...tool, name: 'write', diff: added }, workspace).file).toEqual({ kind: 'file', path: 'new.rs' });
+    const diff = patch + '\n' + added + '@@ -0,0 +1 @@\n+new\n\\ No newline at end of file\n';
+    expect(timelineTargets({ ...tool, diff }, workspace)).toEqual({});
+    const step = { ...tool, name: 'apply_patch', diff };
+    const actions = timelineTargets(step, workspace);
+    expect(actions.file).toBeUndefined();
+    expect(actions.choices?.map((row) => row.file)).toEqual([file, { kind: 'file', path: 'new.rs', line: 1 }]);
+    expect(matchesTimelineFile(step, workspace, file)).toBe(true);
+    expect(matchesTimelineFile(step, workspace, { ...file, path: 'new.rs' })).toBe(false);
+    expect(timelineTargets({ ...step, diff: diff + 'unexpected suffix' }, workspace)).toEqual({});
+  });
+
+  it('keeps restored source hints separate from live diffs and refuses argument-only mutations', () => {
+    for (const output of ['', 'directory entry', 'Read image successfully: sample.png', '--- Page 1 ---']) {
+      expect(timelineTargets({ ...restored, name: 'read', output }, workspace)).toEqual({});
+    }
+    expect(timelineTargets({ ...restored, name: 'read', output: '3: sample' }, workspace).file)
+      .toEqual({ kind: 'file', path, line: 3 });
+    expect(timelineTargets(restored, workspace).file).toEqual({ kind: 'file', path });
+    expect(timelineTargets({ ...restored, output: 'Edited another.rs (1 replacement)' }, workspace)).toEqual({});
+    expect(timelineTargets({ ...restored, name: 'write' }, workspace)).toEqual({});
+    expect(timelineTargets({ ...restored, name: 'write', output: 'Wrote ' + path + ' (4 bytes)' }, workspace).file)
+      .toEqual({ kind: 'file', path });
+    const imported = { ...restored, name: 'apply_patch', arguments: { patch }, output: 'Applied patch to 1 file' };
+    expect(timelineTargets(imported, workspace).file).toBeFalsy();
   });
 });

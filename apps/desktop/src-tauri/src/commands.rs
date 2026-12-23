@@ -31,7 +31,7 @@ use crate::dto::{
 use crate::open_in::OpenInEditor;
 use crate::questions::{PendingQuestion, QuestionAnswerInput, QuestionResolved};
 use crate::secret_requests::{PendingSecretRequest, SecretRequestResolved};
-use crate::session_search::SessionSearchHit;
+use crate::session_search::{SearchReply, SearchVisibility};
 use crate::settings::McpServerInput;
 use crate::setup::CustomProviderInput;
 use crate::setup::SetupInfo;
@@ -767,6 +767,31 @@ pub(crate) async fn set_google_decisions(
         crate::settings::LocalFeature::GoogleDecisions,
     )
     .await
+}
+
+/// Review remembered project decisions without returning permission patterns.
+#[tauri::command]
+pub(crate) async fn preview_project_approvals<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    request: crate::app::project_approvals::Target,
+) -> Result<crate::app::project_approvals::Preview, String> {
+    if webview.label() != "main" {
+        return Err(crate::app::project_approvals::CHANGED.into());
+    }
+    state.inner().preview_project_approvals(request).await
+}
+
+#[tauri::command]
+pub(crate) async fn forget_project_approvals<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    request: crate::app::project_approvals::Forget,
+) -> Result<crate::app::project_approvals::ResultCount, String> {
+    if webview.label() != "main" {
+        return Err(crate::app::project_approvals::CHANGED.into());
+    }
+    state.inner().forget_project_approvals(request).await
 }
 
 /// Review only recognized preferences in one manually chosen config file.
@@ -1898,19 +1923,45 @@ pub async fn complete_setup(
 /// every visible project. Empty/one-character queries return `[]`; `limit`
 /// defaults to 50 and clamps to 1..=100. Hits carry session metadata, match
 /// counts and up to two sanitized plain-text snippets with UTF-16 highlight
-/// offsets. Archived sessions are included; the frontend applies its own
-/// archive/pin overlay.
+/// offsets. With an explicit visibility policy eligible and pinned hits
+/// are selected before truncation. Older callers receive all archive states.
 #[tauri::command]
-pub async fn search_sessions(
+pub async fn search_sessions<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
     state: State<'_, Arc<AppRuntime>>,
     query: String,
     limit: Option<u32>,
     workspace: Option<String>,
-) -> Result<Vec<SessionSearchHit>, String> {
+    request: Option<crate::session_search::SearchRequest>,
+    payload: tauri::ipc::Request<'_>,
+) -> Result<SearchReply, String> {
+    if webview.label() != "main" {
+        return Err("Use the main window to search sessions.".into());
+    }
+    let visibility = SearchVisibility::read(payload.body(), request.is_some())?;
     state
         .inner()
-        .search_sessions_scoped(&query, limit, workspace.as_deref())
+        .search_sessions_reply(
+            &query,
+            limit,
+            workspace.as_deref(),
+            request.map(|token| (webview.label(), token)),
+            visibility,
+        )
         .await
+}
+
+/// Cancel one pending or running generation of the requesting Search view.
+#[tauri::command]
+pub(crate) fn cancel_session_search<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    request: crate::session_search::SearchRequest,
+) -> Result<(), String> {
+    if webview.label() != "main" {
+        return Err("Use the main window to search sessions.".into());
+    }
+    state.searches.cancel(webview.label(), request)
 }
 
 /// T17 Quick Open: search workspace files (bounded, `.gitignore`-aware).

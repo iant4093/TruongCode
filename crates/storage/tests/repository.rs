@@ -1392,3 +1392,166 @@ fn current_tool_exchange_requires_exact_owner_adjacency_and_latest_prompt_withou
         .unwrap();
     assert!(read(call.id).is_none());
 }
+
+#[test]
+fn reviewed_approvals_only_forget_one_group_and_preserve_other_rules() {
+    use PermissionAction::{Shell, Subagent};
+    use PermissionEffect::{Allow, Ask, Deny};
+    let (_dir, _, repo) = open_temp_repository();
+    let workspace = "/repo";
+    let one = "classify:google/gemini-decision-1";
+    let two = "classify:google/gemini-decision-2";
+    let luna = "classify:openai/gpt-6-luna";
+    for (action, pattern, effect) in [
+        (Shell, "private-command --project=hidden", Allow),
+        (Shell, "second", Allow),
+        (Shell, "deny-me", Deny),
+        (Shell, "ask-me", Ask),
+        (Subagent, "worker-title", Allow),
+        (Subagent, "classify:google/gemini-decision-3", Allow),
+        (Subagent, one, Allow),
+        (Subagent, two, Allow),
+        (Subagent, luna, Allow),
+    ] {
+        repo.upsert_approval(workspace, action, pattern, effect)
+            .expect("seed");
+    }
+    repo.upsert_approval("/other", Subagent, two, Allow)
+        .expect("other");
+    let review = repo.review_approvals(workspace).expect("review");
+    assert_eq!(
+        review
+            .counts()
+            .iter()
+            .map(|(k, &n)| (k.as_str(), n))
+            .collect::<Vec<_>>(),
+        [(one, 1), (two, 1), (luna, 1), ("shell", 2), ("subagent", 2)]
+    );
+    for (path, label) in [
+        ("/other", two),
+        (workspace, "*"),
+        (workspace, "worker-title"),
+        (workspace, "read"),
+    ] {
+        assert_eq!(
+            repo.forget_approvals(path, &review, label)
+                .expect("invalid"),
+            None
+        );
+    }
+    assert_eq!(
+        repo.forget_approvals(workspace, &review, two)
+            .expect("one model"),
+        Some(1)
+    );
+    assert_eq!(
+        repo.forget_approvals(workspace, &review, "shell")
+            .expect("stale"),
+        None
+    );
+    let review = repo.review_approvals(workspace).expect("refresh");
+    assert_eq!(
+        repo.forget_approvals(workspace, &review, "shell")
+            .expect("shell"),
+        Some(2)
+    );
+    assert_eq!(repo.list_approvals(workspace).expect("remaining").len(), 6);
+    assert_eq!(
+        repo.approval_effect(workspace, Shell, "deny-me")
+            .expect("deny"),
+        Some(Deny)
+    );
+    assert_eq!(
+        repo.approval_effect(workspace, Shell, "ask-me")
+            .expect("ask"),
+        Some(Ask)
+    );
+    assert_eq!(
+        repo.approval_effect(workspace, Subagent, two)
+            .expect("gone"),
+        None
+    );
+    for target in [one, luna, "worker-title"] {
+        assert_eq!(
+            repo.approval_effect(workspace, Subagent, target)
+                .expect("untouched"),
+            Some(Allow)
+        );
+    }
+    assert_eq!(
+        repo.approval_effect("/other", Subagent, two)
+            .expect("other project"),
+        Some(Allow)
+    );
+}
+
+#[test]
+fn an_equal_count_replacement_or_partial_delete_never_consumes_a_reviewed_group() {
+    use PermissionAction::Edit;
+    use PermissionEffect::Allow;
+    let (_dir, db, repo) = open_temp_repository();
+    for name in ["first", "second"] {
+        repo.upsert_approval("/work", Edit, name, Allow)
+            .expect("seed");
+    }
+    let old = repo.review_approvals("/work").expect("review");
+    let other = SqliteRepository::open(&db).expect("independent connection");
+    assert!(other
+        .delete_approval("/work", Edit, "first")
+        .expect("replace"));
+    other
+        .upsert_approval("/work", Edit, "first", Allow)
+        .expect("reinsert same target");
+    assert_eq!(
+        repo.forget_approvals("/work", &old, "edit").expect("stale"),
+        None
+    );
+    let new = repo.review_approvals("/work").expect("refresh");
+    let before = repo.list_approvals("/work").expect("before");
+    assert_eq!(before.len(), 2);
+    assert_eq!(before[1].pattern, "first");
+    Connection::open(&db).expect("raw").execute_batch(
+        "CREATE TRIGGER fail_second BEFORE DELETE ON permission_approvals WHEN old.pattern='first'
+         BEGIN SELECT RAISE(ABORT,'test interruption'); END;"
+    ).expect("trigger");
+    assert!(repo.forget_approvals("/work", &new, "edit").is_err());
+    assert_eq!(other.list_approvals("/work").expect("rollback"), before);
+}
+
+#[test]
+fn reviewed_approvals_roll_back_all_deletions_when_owner_changed_at_commit() {
+    use PermissionAction::Edit;
+    use PermissionEffect::Allow;
+    let (_dir, path, repo) = open_temp_repository();
+    let other = SqliteRepository::open(&path).expect("second connection");
+    for pattern in ["first", "second"] {
+        repo.upsert_approval("/work", Edit, pattern, Allow)
+            .expect("seed");
+    }
+    let review = repo.review_approvals("/work").expect("review");
+    let mut calls = 0;
+    let mut refuse = || {
+        calls += 1;
+        None::<()>
+    };
+    assert_eq!(
+        repo.forget_approvals_if("/work", &review, "edit", &mut refuse)
+            .expect("rollback"),
+        None
+    );
+    assert_eq!(calls, 1);
+    assert_eq!(other.list_approvals("/work").expect("rollback").len(), 2);
+    assert_eq!(
+        repo.forget_approvals_if("/work", &review, "edit", || Some(()))
+            .expect("commit"),
+        Some(2)
+    );
+    assert!(other.list_approvals("/work").expect("empty").is_empty());
+    assert_eq!(
+        repo.forget_approvals_if("/work", &review, "edit", || -> Option<()> {
+            panic!("stale review requested an owner")
+        })
+        .expect("stale"),
+        None
+    );
+}

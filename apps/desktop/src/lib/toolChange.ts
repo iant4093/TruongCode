@@ -1,6 +1,6 @@
 import type { SessionReview } from '../contract';
 import { parseUnifiedDiff, type DiffFile, type DiffHunkLine } from './diff';
-import { fileTarget, type FileTarget } from './fileNavigation';
+import { fileTarget, toolFileTarget, type FileTarget } from './fileNavigation';
 import type { ToolStepView } from './ledger';
 import { reviewAnchorKey } from './reviewComments';
 
@@ -154,6 +154,10 @@ function completePatch(patch: string, files: DiffFile[]): boolean {
 function unifiedChanges(patch: string, workspace: string, restored: boolean): PatchChange[] {
   const files = verifiedFiles(patch, workspace);
   if (!files || (restored && !completePatch(patch, files))) return [];
+  return patchEntries(files, workspace, restored);
+}
+
+function patchEntries(files: DiffFile[], workspace: string, restored: boolean): PatchChange[] {
   const entries: PatchChange[] = [];
   for (const file of files) {
     const target = liveTarget(file);
@@ -239,6 +243,99 @@ export function toolChangeTarget(tool: ChangeTool, workspace: string): ToolChang
   if (tool.diff === null) return restoredEdit(tool, workspace);
   const file = verifiedFile(tool.diff, workspace);
   return file ? liveTarget(file) : null;
+}
+
+export interface TimelineTargets {
+  file?: FileTarget | null;
+  change?: ToolChangeTarget | null;
+  choices?: PatchChange[];
+}
+
+/** Normalize literal native headers before the tolerant inspector parser
+ * sees them. An absolute label must already be inside this checkout. Do
+ * not let an argument, a suffix, or URL decoding repair a rejected path. */
+function liveDiffFiles(diff: string, workspace: string) {
+  if (!diff || diff.length > MAX_PATCH_LENGTH || diff.includes('\0')) return null;
+  const root = workspace.replaceAll('\\', '/').replace(/\/+$/, '') + '/';
+  const drive = /^[A-Za-z]:\//;
+  const header = (label: string, side: 'a/' | 'b/') => {
+    if (label === '/dev/null') return label;
+    const prefixed = label.startsWith(side);
+    const literal = prefixed ? label.slice(2) : label;
+    if (!drive.test(root) && literal.includes('\\')) return null;
+    const raw = literal.replaceAll('\\', '/');
+    const absolute = raw.startsWith('/') || drive.test(raw);
+    if (!prefixed && !absolute) return null;
+    const target = fileTarget(raw, workspace);
+    if (!target || (absolute ? raw.slice(root.length) : raw) !== target.path) return null;
+    return side + target.path;
+  };
+  const patch = diff.replace(/^--- ([^\r\n]+)\r?\n\+\+\+ ([^\r\n]+)\r?$/gm,
+    (_, oldLabel: string, newLabel: string) => {
+      const before = header(oldLabel, 'a/');
+      const after = header(newLabel, 'b/');
+      return before && after ? '--- ' + before + '\n+++ ' + after : '\0';
+    });
+  const files = verifiedFiles(patch, workspace);
+  if (!files || !completePatch(patch, files)) return null;
+  for (const file of files) {
+    // A newly created or deleted empty file has just the two labels.
+    if (!file.hunks.length && file.oldPath && file.newPath) return null;
+    if (file.hunks.some((hunk) => !hunk.lines.some((line) => line.kind !== 'context'))) return null;
+  }
+  return files;
+}
+
+function patchTargets(entries: PatchChange[]): TimelineTargets {
+  if (entries.length > 1) return { choices: entries };
+  const single = entries[0];
+  return single ? { file: single.file, change: single.target } : {};
+}
+
+/** Source and Review actions for a tool row share a single interpretation
+ * of the live diff. A present but incomplete diff never falls back to input. */
+export function timelineTargets(tool: ChangeTool, workspace: string): TimelineTargets {
+  if (tool.status !== 'completed' || tool.isError) return {};
+  if (tool.diff === null) {
+    const patch = toolPatchChanges(tool, workspace);
+    if (patch) return patchTargets(patch);
+    if (tool.name === 'read') {
+      // An empty result, directory listing or media receipt cannot attest
+      // to a text source. Media keeps its separate stored attachment UI.
+      if (!/^(?:[1-9]\d*: |\[End of file\.)/.test(tool.output)) return {};
+      return { file: toolFileTarget(tool, workspace) };
+    }
+    if (tool.truncated) return {};
+    const change = restoredEdit(tool, workspace);
+    if (change) return { file: fileTarget(change.path, workspace), change };
+    if (tool.name === 'write') {
+      const file = toolFileTarget(tool, workspace);
+      const path = /^(?:Wrote|Created) (.+) \(\d+ bytes\)$/.exec(tool.output.split('\n', 1)[0])?.[1];
+      if (file && path === file.path) return { file };
+    }
+    return {};
+  }
+  if (tool.truncated || !['write', 'edit', 'multiedit', 'apply_patch', 'patch'].includes(tool.name)) return {};
+  const files = liveDiffFiles(tool.diff, workspace);
+  if (!files) return {};
+  if (files.length !== 1) {
+    return tool.name === 'apply_patch' || tool.name === 'patch'
+      ? patchTargets(patchEntries(files, workspace, false)) : {};
+  }
+  const file = files[0];
+  const change = tool.name === 'write' ? null : liveTarget(file);
+  const line = file.hunks[0]?.lines.find((row) => row.kind === 'add')?.newLine;
+  return {
+    file: file.newPath ? fileTarget(file.newPath, workspace, line ?? undefined) : null,
+    change,
+  };
+}
+
+export function matchesTimelineFile(tool: ChangeTool, workspace: string, target: FileTarget) {
+  if (target.heading !== undefined) return false;
+  const { file, choices } = timelineTargets(tool, workspace);
+  const source = file ?? choices?.find((row) => row.file?.path === target.path)?.file;
+  return !!source && source.path === target.path && source.line === target.line && source.endLine === target.endLine;
 }
 
 function matchesBlock(block: DiffHunkLine[], replacement: string[]): boolean {

@@ -321,6 +321,90 @@ async fn child_override_uses_own_auth_prompt_and_effort_without_changing_parent(
 }
 
 #[tokio::test]
+async fn live_provider_delegation_refuses_reassigned_and_ambiguous_routes_but_accepts_key_rotation()
+{
+    let temp = TempDir::new().unwrap();
+    let turns = ["moved", "ambiguous", "changed-policy", "rotated"]
+        .into_iter()
+        .flat_map(|label| {
+            [
+                delegate(
+                    label,
+                    json!({"model":"other/vendor/family","prompt":"inspect"}),
+                ),
+                answer("parent done"),
+            ]
+        })
+        .collect::<Vec<_>>();
+    let parent = server(temp.path(), "parent", &turns).await;
+    let target = server(temp.path(), "worker", &[answer("done")]).await;
+    let foreign = server(temp.path(), "unexpected", &[answer("unexpected")]).await;
+    let runtime = runtime(temp.path(), parent.base_url(), target.base_url()).await;
+    let file = temp.path().join("models.toml");
+    let original = std::fs::read_to_string(&file).unwrap();
+    let project = runtime.workspace_root.join("opencode.toml");
+
+    std::fs::write(
+        &file,
+        original.replace(target.base_url(), foreign.base_url()),
+    )
+    .unwrap();
+    runtime
+        .loaded
+        .auth_store()
+        .save_api_key("other", "test-only-replacement")
+        .unwrap();
+    run(&runtime).await;
+    let shadow=format!("{original}\n[[models]]\nid='other/vendor/family'\nprovider='main'\ncontext_window=5000\nmax_output=512\n");
+    std::fs::write(&file, shadow).unwrap();
+    run(&runtime).await;
+    std::fs::write(&file, original).unwrap();
+    std::fs::write(&project, "[permissions]\nsubagent='deny'\n").unwrap();
+    run(&runtime).await;
+    assert_eq!(target.request_count(), 0);
+    assert_eq!(foreign.request_count(), 0);
+    assert!(!runtime
+        .repository
+        .list_sessions()
+        .unwrap()
+        .iter()
+        .any(|row| row.parent_id.is_some()));
+    let calls = parent.recorded_requests();
+    assert_eq!(calls.len(), 6);
+    for reply in [&calls[1], &calls[3], &calls[5]] {
+        assert!(reply.body.contains("Provider settings changed"));
+        for hidden in [
+            "test-only-replacement",
+            target.base_url(),
+            foreign.base_url(),
+            "TRUONGCODE_T162_other_KEY",
+        ] {
+            assert!(!reply.body.contains(hidden));
+        }
+    }
+    std::fs::remove_file(&project).unwrap();
+    runtime
+        .loaded
+        .auth_store()
+        .save_api_key("other", "test-only-rotated")
+        .unwrap();
+    run(&runtime).await;
+    let requests = target.recorded_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].header("authorization"),
+        Some("Bearer test-only-rotated")
+    );
+    assert_eq!(requests[0].json()["model"], "vendor/family");
+    assert_eq!(foreign.request_count(), 0);
+    assert_eq!(parent.request_count(), 8);
+    runtime.shutdown().await;
+    foreign.shutdown().await;
+    target.shutdown().await;
+    parent.shutdown().await;
+}
+
+#[tokio::test]
 async fn unavailable_ambiguous_and_invalid_child_models_never_launch_or_fall_back() {
     let temp = TempDir::new().unwrap();
     let mut turns = vec![delegate("models", json!({"action":"models"}))];

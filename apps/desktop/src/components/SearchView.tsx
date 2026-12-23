@@ -18,8 +18,8 @@ import { namedProjects, type ProjectNames } from '../lib/projectNames';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Archive, Eye, Search, X } from 'lucide-react';
 import { focusFilterField } from '../lib/filterField';
-import type { HomeOverview, HomeSession, ProjectDto, SessionSearchHit } from '../contract';
-import { searchSessionTranscripts } from '../contract';
+import type { HomeOverview, HomeSession, ProjectDto, SessionSearchHit, SessionSearchVisibility } from '../contract';
+import { cancelSessionSearch, searchVisibleSessions } from '../contract';
 import { describeError } from '../lib/format';
 import { useSearchRecents } from '../lib/searchRecents';
 import { useResultKeys } from '../lib/sessionResultKeys';
@@ -31,6 +31,8 @@ import {
   SEARCH_QUERY_MAX_CHARS,
   SEARCH_RESULT_LIMIT,
   archivedSearchHitCount,
+  checkedSearchPage,
+  searchFilterKey,
   hiddenSearchHitCount,
   searchProjectOptions,
   searchQueryState,
@@ -43,15 +45,16 @@ import type { ContextMenuPoint } from '../lib/contextMenu';
 import { SessionResultRow, type BackgroundOpen } from './SessionResultRow';
 import { Spinner } from './ui';
 
-type SearchOutcome = { query: string; workspace: string } & (
+type SearchOutcome = { query: string; workspace: string; filterKey: string | null } & (
   | { status: 'loading' }
-  | { status: 'ready'; hits: SessionSearchHit[] }
+  | ({ status: 'ready' } & ReturnType<typeof checkedSearchPage>)
   | { status: 'error'; message: string }
 );
 
 type SearchState = { status: 'idle' } | SearchOutcome;
 
 const NO_HITS: SessionSearchHit[] = [];
+const NO_SESSION_IDS: readonly string[] = [];
 const NO_PROJECTS: ProjectDto[] = [];
 
 // A duplicate ID must never be routed through the ID-only fallback,
@@ -62,6 +65,16 @@ function uniqueSessions<T extends HomeSession>(rows: readonly T[], keep: (row: T
   return rows.filter((row) => row.parent_id === null && counts.get(row.id) === 1 && keep(row));
 }
 
+function searchConsumerId(): string {
+  if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+  // Some WebViews expose getRandomValues alone on custom URL schemes.
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6]! & 15) | 64;
+  bytes[8] = (bytes[8]! & 63) | 128;
+  const id = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return [id.slice(0, 8), id.slice(8, 12), id.slice(12, 16), id.slice(16, 20), id.slice(20)].join('-');
+}
+
 export function SearchView({
   sessions: recent,
   projects = NO_PROJECTS,
@@ -69,7 +82,7 @@ export function SearchView({
   historyOverview,
   historyBoard,
   onPickReference,
-  hiddenEmptyIds = [],
+  hiddenEmptyIds = NO_SESSION_IDS,
   initialWorkspace = '',
   loading,
   error,
@@ -77,14 +90,14 @@ export function SearchView({
   focusSignal,
   pendingSessionId,
   searchShortcut,
-  pinnedIds = [],
-  archivedIds = [],
+  pinnedIds = NO_SESSION_IDS,
+  archivedIds = NO_SESSION_IDS,
   unreadIds = [],
   mutedIds = [],
   runningSessionId = null,
   runningSessionIds = [],
-  hiddenIds = [],
-  pendingDeletedIds = [],
+  hiddenIds = NO_SESSION_IDS,
+  pendingDeletedIds = NO_SESSION_IDS,
   onOpenSession,
   onOpenMatch,
   onBackground,
@@ -161,6 +174,7 @@ export function SearchView({
   const appliedSignal = useRef<number | null>(null);
   // Monotonic request id: only the response for the latest request may land.
   const searchSeq = useRef(0);
+  const [consumer] = useState(searchConsumerId);
 
   // Focus the input and apply the incoming query on entry and on every
   // mod+shift+f / Home-search signal bump (select-all so typing starts fresh).
@@ -187,6 +201,16 @@ export function SearchView({
     return uniqueSessions(history?.sessions ?? recent, (row) => !workspace || row.workspace_path === workspace);
   }, [history, recent, workspace]);
 
+  const filters = useMemo(() => searching ? searchFilterKey({
+    archivedIds, hiddenIds, pinnedIds, showArchived, showHidden,
+  }, pendingDeletedIds, hiddenEmptyIds) : null, [
+    searching, archivedIds, hiddenIds, pinnedIds, showArchived, showHidden, pendingDeletedIds, hiddenEmptyIds,
+  ]);
+  // A legacy array is independent of visibility. Its local overlays still
+  // update immediately. A filtered page is valid for one exact policy only.
+  const filterKey = filters !== null && search.status === 'ready' && search.counts === null &&
+    search.query === trimmed && search.workspace === workspace ? search.filterKey : filters;
+
   // Debounced full-text search with stale-response suppression. A new query
   // (or Retry) invalidates every in-flight request; responses for anything but
   // the newest request id are dropped, so stale results can never render.
@@ -198,29 +222,47 @@ export function SearchView({
     }
     const seq = (searchSeq.current += 1);
     const pendingQuery = trimmed;
-    setSearch({ status: 'loading', query: pendingQuery, workspace });
+    const request = { consumer, sequence: seq };
+    let inFlight = false;
+    if (filterKey === null) {
+      setSearch({ status: 'error', query: pendingQuery, workspace, filterKey,
+        message: 'Check the session filters and try again.' });
+      return;
+    }
+    setSearch({ status: 'loading', query: pendingQuery, workspace, filterKey });
     const timer = window.setTimeout(() => {
       void (async () => {
         try {
-          const hits = await searchSessionTranscripts(pendingQuery, SEARCH_RESULT_LIMIT, workspace || undefined);
+          inFlight = true;
+          const visibility = JSON.parse(filterKey) as SessionSearchVisibility;
+          const reply = await searchVisibleSessions(
+            pendingQuery, SEARCH_RESULT_LIMIT, workspace || undefined, request, visibility,
+          );
           if (searchSeq.current !== seq) return;
-          if (workspace && hits.some((hit) => hit.workspace_path !== workspace)) {
+          const page = checkedSearchPage(reply, visibility);
+          if (workspace && page.hits.some((hit) => hit.workspace_path !== workspace)) {
             throw new Error('The project results changed. Try again.');
           }
-          setSearch({ status: 'ready', query: pendingQuery, workspace, hits });
+          setSearch({ status: 'ready', query: pendingQuery, workspace, filterKey, ...page });
         } catch (reason) {
           if (searchSeq.current !== seq) return;
           setSearch({
             status: 'error',
             query: pendingQuery,
             workspace,
+            filterKey,
             message: describeError(reason),
           });
+        } finally {
+          inFlight = false;
         }
       })();
     }, SEARCH_DEBOUNCE_MS);
-    return () => window.clearTimeout(timer);
-  }, [searching, trimmed, workspace, retryNonce]);
+    return () => {
+      window.clearTimeout(timer);
+      if (inFlight) void cancelSessionSearch(request).catch(() => {});
+    };
+  }, [searching, trimmed, workspace, retryNonce, consumer, filterKey]);
 
   // Drop any response that resolves after the view unmounts.
   useEffect(
@@ -230,7 +272,14 @@ export function SearchView({
     [],
   );
 
-  const archivedSet = useMemo(() => new Set(archivedIds), [archivedIds]);
+  const outcome: SearchOutcome | null =
+    searching && search.status !== 'idle' && search.query === trimmed && search.workspace === workspace &&
+    search.filterKey === filterKey ? search : null;
+  const searchLoading = searching && (!outcome || outcome.status === 'loading');
+  const searchError = outcome?.status === 'error' ? outcome : null;
+  const searchReady = outcome?.status === 'ready' ? outcome : null;
+  const resultArchived = searchReady?.counts?.archivedRows ?? NO_SESSION_IDS;
+  const archivedSet = useMemo(() => new Set([...archivedIds, ...resultArchived]), [archivedIds, resultArchived]);
   const hiddenSet = useMemo(() => new Set(hiddenIds), [hiddenIds]);
   const pendingSet = useMemo(
     () => new Set([...pendingDeletedIds, ...hiddenEmptyIds]), [pendingDeletedIds, hiddenEmptyIds],
@@ -243,23 +292,17 @@ export function SearchView({
     () => sessions.filter((session) => !pendingSet.has(session.id) && hiddenSet.has(session.id)).length,
     [sessions, hiddenSet, pendingSet],
   );
-  const outcome: SearchOutcome | null =
-    searching && search.status !== 'idle' && search.query === trimmed && search.workspace === workspace
-      ? search : null;
-  const searchLoading = searching && (!outcome || outcome.status === 'loading');
-  const searchError = outcome?.status === 'error' ? outcome : null;
-  const searchReady = outcome?.status === 'ready' ? outcome : null;
   // Pending-delete rows never count or render, even under "Show hidden".
   const rawHits = useMemo(() => {
     return uniqueSessions(searchReady?.hits ?? NO_HITS, (row) => !pendingSet.has(row.id));
   }, [searchReady, pendingSet]);
   const hitsArchivedCount = useMemo(
-    () => archivedSearchHitCount(rawHits, archivedIds),
-    [rawHits, archivedIds],
+    () => searchReady?.counts?.archived ?? archivedSearchHitCount(rawHits, archivedIds),
+    [rawHits, archivedIds, searchReady],
   );
   const hitsHiddenCount = useMemo(
-    () => hiddenSearchHitCount(rawHits, hiddenIds),
-    [rawHits, hiddenIds],
+    () => searchReady?.counts?.hidden ?? hiddenSearchHitCount(rawHits, hiddenIds),
+    [rawHits, hiddenIds, searchReady],
   );
   // During loading/empty/min-length the toggles show the overlay sessions in
   // the Home overview; once a search settles they show matching hits.
@@ -342,15 +385,15 @@ export function SearchView({
     !showArchived &&
     hitsArchivedCount > 0 &&
     visibleHits.length === 0 &&
-    rawHits.every((hit) => archivedSet.has(hit.id));
+    (searchReady?.counts ? showHidden || hitsHiddenCount === 0 : rawHits.every((hit) => archivedSet.has(hit.id)));
   const allSearchMatchesHidden =
     !showHidden &&
     hitsHiddenCount > 0 &&
     visibleHits.length === 0 &&
-    rawHits.every((hit) => hiddenSet.has(hit.id));
+    (searchReady?.counts ? showArchived || hitsArchivedCount === 0 : rawHits.every((hit) => hiddenSet.has(hit.id)));
   const allSearchMatchesFiltered =
     visibleHits.length === 0 &&
-    rawHits.length > 0 &&
+    (rawHits.length > 0 || hitsArchivedCount > 0 || hitsHiddenCount > 0) &&
     !allSearchMatchesArchived &&
     !allSearchMatchesHidden;
 
@@ -386,7 +429,7 @@ export function SearchView({
     } else if (filtering ? allSearchMatchesArchived : allSessionsArchived) {
       announcement = 'All archived. Turn on Show archived to restore a session.';
     } else if (!filtering || allSearchMatchesFiltered) {
-      announcement = 'Turn on Show archived or Show hidden to see these sessions.';
+      announcement = 'Turn on Show archived and Show hidden to see these sessions.';
     } else announcement = 'No matches. Try another word or clear search.';
   }
 
@@ -541,14 +584,14 @@ export function SearchView({
                   <div className="search-no-results">
                     <p className="search-no-results-title">No sessions shown</p>
                     <p className="search-no-results-hint">
-                      Turn on “Show archived” or “Show hidden” to see them.
+                      Turn on “Show archived” and “Show hidden” to see them.
                     </p>
                   </div>
                 ) : (
                   <div className="search-no-results">
                     <p className="search-no-results-title">All sessions hidden or archived</p>
                     <p className="search-no-results-hint">
-                      Turn on “Show archived” or “Show hidden” to see them.
+                      Turn on “Show archived” and “Show hidden” to see them.
                     </p>
                   </div>
                 )
@@ -629,7 +672,7 @@ export function SearchView({
                 <div className="search-no-results">
                   <p className="search-no-results-title">All matches hidden or archived</p>
                   <p className="search-no-results-hint">
-                    Turn on “Show archived” or “Show hidden” to see them.
+                    Turn on “Show archived” and “Show hidden” to see them.
                   </p>
                 </div>
               ) : (

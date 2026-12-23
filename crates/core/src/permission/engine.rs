@@ -155,6 +155,14 @@ pub enum PermissionMode {
 pub type ApprovalHook =
     Arc<dyn Fn(&PermissionRequest, &PermissionRule) -> Result<(), PermissionError> + Send + Sync>;
 
+/// Verify a cached project allow against its original storage key. A
+/// missing row withdraws just that allow. An unavailable store blocks use.
+pub type ApprovalCheck = Arc<
+    dyn Fn(PermissionAction, &str) -> Result<Option<PermissionEffect>, PermissionError>
+        + Send
+        + Sync,
+>;
+
 /// A [`PermissionRule`] with its compiled `globset` matcher.
 #[derive(Debug, Clone)]
 struct CompiledRule {
@@ -333,6 +341,7 @@ pub struct PermissionEngine {
     mode: PermissionMode,
     cancel: Option<CancellationToken>,
     approval_hook: Option<ApprovalHook>,
+    approval_check: Option<ApprovalCheck>,
     state: Arc<EngineState>,
 }
 
@@ -367,6 +376,7 @@ impl PermissionEngine {
             mode,
             cancel: None,
             approval_hook: None,
+            approval_check: None,
             state: Arc::new(EngineState {
                 prompt_resource: std::sync::OnceLock::new(),
                 rules: RwLock::new(compiled),
@@ -379,6 +389,15 @@ impl PermissionEngine {
     /// Install a best-effort persistence hook for `AllowAlways` decisions.
     pub fn with_approval_hook(mut self, hook: ApprovalHook) -> Self {
         self.approval_hook = Some(hook);
+        self
+    }
+
+    /// Require a live grant before a saved project allow can authorize an
+    /// action. Applies to existing runners and newly remembered grants. The
+    /// check runs without engine locks and may narrow, never add, access.
+    /// With a check installed, a failed save cannot grant future requests.
+    pub fn with_approval_check(mut self, check: ApprovalCheck) -> Self {
+        self.approval_check = Some(check);
         self
     }
 
@@ -404,13 +423,72 @@ impl PermissionEngine {
     /// otherwise [`PermissionEffect::Ask`]. See the [module documentation](self)
     /// for the full precedence contract.
     pub fn evaluate(&self, action: PermissionAction, target: &str) -> PermissionEffect {
+        let normalized = normalize_target(target);
+        self.with_current_rules(action, &normalized, PermissionEffect::Deny, |rules| {
+            if action == PermissionAction::Shell
+                && shell::component_denied(rules, shell::Policy::Engine, target)
+            {
+                return PermissionEffect::Deny;
+            }
+            evaluate_rules(rules, action, &normalized)
+        })
+    }
+
+    /// Never consult persistence while holding an engine lock. Ordinary
+    /// rules and unrelated targets use the original allocation-free path.
+    fn with_current_rules<T>(
+        &self,
+        action: PermissionAction,
+        normalized: &str,
+        blocked: T,
+        run: impl FnOnce(&[CompiledRule]) -> T,
+    ) -> T {
         let rules = self.state.rules_read();
-        if action == PermissionAction::Shell
-            && shell::component_denied(&rules, shell::Policy::Engine, target)
-        {
-            return PermissionEffect::Deny;
+        let Some(check) = &self.approval_check else {
+            return run(&rules);
+        };
+        // A literal saved shell exception could mask a more specific deny
+        // on one statement of a compound command, even if the whole line
+        // doesn't match the exception.
+        let components = action == PermissionAction::Shell
+            && rules.iter().any(|r| {
+                r.rule.action == action
+                    && r.rule.effect == PermissionEffect::Deny
+                    && !matches!(r.rule.pattern.as_str(), "*" | "**")
+            });
+        let relevant = |r: &CompiledRule| {
+            r.rule.action == action && (components || r.matcher.is_match(normalized))
+        };
+        let saved = |r: &CompiledRule| {
+            r.rule.scope == PermissionScope::Project && r.rule.effect == PermissionEffect::Allow
+        };
+        if !rules.iter().any(|r| saved(r) && relevant(r)) {
+            return run(&rules);
         }
-        evaluate_rules(&rules, action, &normalize_target(target))
+        let mut live: Vec<_> = rules.iter().filter(|r| relevant(r)).cloned().collect();
+        drop(rules);
+        let mut failed = false;
+        live.retain_mut(|entry| {
+            if !saved(entry) {
+                return true;
+            }
+            match check(action, &entry.rule.pattern) {
+                Ok(Some(effect)) => {
+                    entry.rule.effect = effect;
+                    true
+                }
+                Ok(None) => false,
+                Err(_) => {
+                    failed = true;
+                    false
+                }
+            }
+        });
+        if failed {
+            blocked
+        } else {
+            run(&live)
+        }
     }
 
     /// Snapshot of the engine's current rules in evaluation order, including
@@ -756,6 +834,11 @@ fn one_time_consent_description(action: PermissionAction, target: &str) -> Optio
         }
         _ => None,
     }
+}
+
+/// True only for supported, separately billed classification routes.
+pub fn is_paid_classification(action: PermissionAction, target: &str) -> bool {
+    paid_classification(action, target).is_some()
 }
 
 // A local worker and a separate, paid request are different grants even

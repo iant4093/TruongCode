@@ -67,6 +67,7 @@ import { OpenCodeSettings, type OpenCodeSettingsControls } from './OpenCodeSetti
 import { AgentsPanel } from './AgentsPanel';
 import { SkillsPanel } from './SkillsPanel';
 import type { CompatibleSkillControls } from '../lib/skills';
+import type { ProjectApprovalControls } from '../lib/projectApprovals';
 import { McpPanel, PermissionsPanel, ShortcutsPanel } from './SettingsPanels';
 import { WorktreesPanel, type WorktreesPanelProps } from './WorktreesPanel';
 import { SecretsPanel } from './SecretsPanel';
@@ -122,6 +123,7 @@ export function SettingsView({
   overview,
   overviewLoading,
   overviewError,
+  projectApprovals,
   permissionPending,
   permissionError,
   compaction,
@@ -254,6 +256,7 @@ export function SettingsView({
   overview: SettingsOverview | null;
   overviewLoading: boolean;
   overviewError: string | null;
+  projectApprovals?: ProjectApprovalControls;
   permissionPending: string | null;
   permissionError: string | null;
   compaction?: CompactionControls;
@@ -931,6 +934,7 @@ export function SettingsView({
               overview={overview}
               loading={overviewLoading}
               error={overviewError}
+              projectApprovals={projectApprovals}
               pendingAction={permissionPending}
               actionError={permissionError}
               onRetry={onRefreshOverview}

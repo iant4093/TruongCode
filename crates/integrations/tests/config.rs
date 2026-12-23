@@ -637,6 +637,128 @@ fn bundled_model_catalog_parses_and_matches_the_bundled_source() {
 }
 
 #[test]
+fn provider_auth_env_aliases_require_exact_id_adapter_and_primary_variable() {
+    use opencode_integrations::config::{provider_auth_env_aliases, provider_key_env_aliases};
+    let fixture = Fixture::new();
+    let auth = fixture.paths.auth_store();
+    let catalog = load_model_catalog(None).unwrap();
+    for (id, primary, alias) in [
+        ("google", "GEMINI_API_KEY", "GOOGLE_API_KEY"),
+        ("meta", "META_API_KEY", "META_MODEL_API_KEY"),
+    ] {
+        let original = catalog.provider(id).unwrap();
+        assert_eq!(original.api_key_env, primary);
+        assert_eq!(provider_key_env_aliases(id), [alias]);
+        let env = |name: &str| (name == alias).then(|| "alias-only".to_owned());
+        for url in [&original.base_url, "https://gateway.example.test/v1"] {
+            let mut spec = original.clone();
+            spec.base_url = url.to_owned();
+            assert_eq!(provider_auth_env_aliases(&spec), [alias]);
+            assert_eq!(
+                auth.resolve_api_key_with_env(&spec, env).unwrap(),
+                "alias-only"
+            );
+            assert_eq!(
+                auth.resolve_api_key_with_env(&spec, |name| if name == primary {
+                    Some("primary".into())
+                } else {
+                    env(name)
+                })
+                .unwrap(),
+                "primary"
+            );
+            for changed in 0..4 {
+                let mut custom = spec.clone();
+                match changed {
+                    0 => custom.id = "private".into(),
+                    1 => custom.kind = ProviderKind::Anthropic,
+                    2 => custom.api_key_env = "PRIVATE_PROXY_KEY".into(),
+                    _ => custom.api_key_env = primary.to_ascii_lowercase(),
+                }
+                assert!(provider_auth_env_aliases(&custom).is_empty());
+                let only_declared = |name: &str| {
+                    assert_eq!(name, custom.api_key_env);
+                    Some("  ".to_owned())
+                };
+                assert!(!auth.has_api_key_with_env(&custom, only_declared).unwrap());
+                assert!(matches!(
+                    auth.resolve_api_key_with_env(&custom, env),
+                    Err(ConfigError::MissingApiKey(_))
+                ));
+                assert_eq!(
+                    auth.resolve_api_key_with_env(&custom, |name| (name == custom.api_key_env)
+                        .then(|| "configured".to_string()))
+                        .unwrap(),
+                    "configured"
+                );
+            }
+            spec.api_key_env = alias.to_owned();
+            assert!(provider_auth_env_aliases(&spec).is_empty());
+            assert_eq!(
+                auth.resolve_api_key_with_env(&spec, env).unwrap(),
+                "alias-only"
+            );
+        }
+    }
+}
+
+#[test]
+fn provider_auth_env_aliases_do_not_follow_an_overlay_to_a_custom_key_binding() {
+    let fixture = Fixture::new();
+    write_file(
+        &fixture.paths.user_model_catalog(),
+        r#"
+[[providers]]
+id="google"
+kind="openai_compat"
+base_url="https://gateway.example.test/v1"
+api_key_env="TEAM_PROXY_KEY"
+model_aliases={"google/remote-model"="remote-model"}
+
+[[models]]
+id="google/remote-model"
+provider="google"
+context_window=8192
+max_output=2048
+"#,
+    );
+    fixture.write_global(
+        "default_model='google/remote-model'\n[agents.explore]\nmodel='google/remote-model'\n",
+    );
+    let loaded = fixture.load();
+    let foreign = |name: &str| (name == "GOOGLE_API_KEY").then(|| "foreign".to_string());
+    for mode in [AgentMode::Build, AgentMode::Explore] {
+        let route = loaded.resolve_mode_model(mode).unwrap();
+        assert_eq!(
+            route.provider.model_aliases[&route.model.id],
+            "remote-model"
+        );
+        assert!(matches!(
+            loaded.resolve_api_key_for_mode_with_env(mode, foreign),
+            Err(ConfigError::MissingApiKey(_))
+        ));
+    }
+    let store = loaded.auth_store();
+    store.save_api_key("google", "saved-profile").unwrap();
+    assert_eq!(
+        loaded
+            .resolve_api_key_for_provider_with_env("google", foreign)
+            .unwrap(),
+        "saved-profile"
+    );
+    assert_eq!(
+        loaded
+            .resolve_api_key_for_provider_with_env("google", |name| if name == "TEAM_PROXY_KEY" {
+                Some("proxy".into())
+            } else {
+                foreign(name)
+            })
+            .unwrap(),
+        "proxy"
+    );
+}
+
+#[test]
 fn external_model_catalog_override_is_used_and_errors_carry_the_path() {
     let fixture = Fixture::new();
     let catalog_path = fixture.dir.path().join("custom-models.toml");

@@ -26,7 +26,8 @@ use opencode_core::mode::AgentMode;
 use opencode_core::model::{ModelCatalog, ModelSpec, ProviderKind, ProviderSpec};
 use opencode_core::provider::ReasoningEffort;
 use opencode_integrations::config::{
-    catalog_for, load_config, load_model_catalog, merge_model_catalogs, AuthStore, ConfigPaths,
+    catalog_for, load_config, load_model_catalog, merge_model_catalogs, provider_auth_env_aliases,
+    AuthStore, ConfigPaths,
 };
 use opencode_tui::{runtime::canonicalize_workspace, tui::commit_preference_change};
 use serde::{Deserialize, Serialize};
@@ -434,11 +435,7 @@ pub fn detect_key_source<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    let aliases: &[&str] = match provider.id.as_str() {
-        "google" => &["GOOGLE_API_KEY"],
-        "meta" => &["META_MODEL_API_KEY"],
-        _ => &[],
-    };
+    let aliases = provider_auth_env_aliases(provider);
     if std::iter::once(provider.api_key_env.as_str())
         .chain(aliases.iter().copied())
         .any(|name| {
@@ -2363,6 +2360,39 @@ shell = "deny"
         assert!(overlay.provider("existing").is_some());
         assert!(overlay.provider("ollama").is_some());
         assert!(overlay.provider("my-gateway").is_some());
+    }
+
+    #[test]
+    fn provider_auth_env_aliases_match_the_active_setup_binding() {
+        let (_root, _, paths) = workspace_fixture();
+        let auth = paths.auth_store();
+        let catalog = load_model_catalog(None).unwrap();
+        for (id, alias) in [("google", "GOOGLE_API_KEY"), ("meta", "META_MODEL_API_KEY")] {
+            let mut provider = catalog.provider(id).unwrap().clone();
+            let foreign = |name: &str| (name == alias).then(|| "known-foreign".to_owned());
+            assert_eq!(
+                detect_key_source(&auth, &provider, &foreign).unwrap(),
+                KeySource::Environment
+            );
+            provider.api_key_env = "PRIVATE_GATEWAY_KEY".into();
+            assert_eq!(
+                detect_key_source(&auth, &provider, &foreign).unwrap(),
+                KeySource::Missing
+            );
+            auth.save_api_key(id, "profile").unwrap();
+            assert_eq!(
+                detect_key_source(&auth, &provider, &foreign).unwrap(),
+                KeySource::Stored
+            );
+            assert_eq!(
+                detect_key_source(&auth, &provider, &|name| {
+                    assert_eq!(name, "PRIVATE_GATEWAY_KEY");
+                    Some("proxy".into())
+                })
+                .unwrap(),
+                KeySource::Environment
+            );
+        }
     }
 
     #[test]

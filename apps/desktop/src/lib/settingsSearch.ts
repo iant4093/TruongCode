@@ -91,7 +91,10 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
     ['Diagnostics', 'inspect open save copy offline capture tcdiag troubleshooting runtime'],
   ],
   server: [['Server', 'connection local runtime status']],
-  permissions: [['Permissions', 'allow deny ask approval rules glob read edit bash shell webfetch browser mcp']],
+  permissions: [
+    ['Permissions', 'allow deny ask approval rules glob read edit bash shell webfetch browser mcp'],
+    ['Saved project approvals', 'review forget remove revoke reset always allow remembered paid classifications'],
+  ],
   mcp: [['MCP servers', 'model context protocol remote local stdio oauth resources tools import']],
   secrets: [['Secrets', 'api keys environment variables tokens global project workspace']],
 };

@@ -780,6 +780,7 @@ it('opens a completed bounded read at its first line, without staging a selectio
   await activate('.tool-summary-toggle');
   expect(container.querySelector('.tool-step-main')?.getAttribute('title')).toContain('inspector');
   await activate('.tool-open-file');
+  expect(reads()).toEqual([['read_workspace_file', { path: 'src/sample.rs', expectedWorkspace: '/work/demo' }]]);
   expect(bridge.read).toHaveBeenCalledExactlyOnceWith('src/sample.rs');
   expect(document.activeElement).toBe(container.querySelector('[data-line="2"] button'));
   expect(container.querySelectorAll('[data-jump-range]')).toHaveLength(2);
@@ -821,6 +822,7 @@ it('opens a completed tool call at its read offset without replacing the inspect
   expect(container.querySelector('.tool-step-main')?.getAttribute('title')).toContain('inspector');
   expect(bridge.read).not.toHaveBeenCalled();
   await activate('.tool-open-file');
+  expect(reads()).toEqual([['read_workspace_file', { path: 'src/sample.rs', expectedWorkspace: '/work/demo' }]]);
   expect(bridge.read).toHaveBeenCalledExactlyOnceWith('src/sample.rs');
   expect(container.querySelector('.file-viewer-line[data-jump]')?.textContent).toContain('three');
 });
@@ -926,6 +928,7 @@ it.each(['unified', 'split'])('reveals a completed edit in %s review and restore
     expect(container.querySelector('[data-review-change]')).toBeNull();
     expect(input.value).toBe('keep the prompt');
     await activate('.tool-open-file');
+    expect(reads()).toEqual([['read_workspace_file', { path: 'src/a.rs', expectedWorkspace: '/work/demo' }]]);
     expect(bridge.read).toHaveBeenCalledExactlyOnceWith('src/a.rs');
   } finally {
     width.mockRestore();
@@ -1113,6 +1116,7 @@ it('distinguishes deleted old lines from live per-file source actions', async ()
   expect(container.querySelector('.review-open-file')).toBeNull();
   await escapeReview();
   await activate('.tool-patch-list li:last-child .tool-open-file');
+  expect(reads()).toEqual([['read_workspace_file', { path: 'new.rs', expectedWorkspace: '/work/demo' }]]);
   expect(bridge.read).toHaveBeenCalledExactlyOnceWith('new.rs');
   expect(container.querySelector('.file-viewer-line[data-jump]')?.textContent).toContain('one');
 });
@@ -1194,3 +1198,130 @@ it('bounds keyboard stops in long lists and discards open choices across owners'
   expect(container.querySelector('.tool-patch-list')).toBeNull();
   expect(open).not.toHaveBeenCalled();
 });
+
+const liveCall = { session_id: SESSION_ID, message_id: 'message', call_id: 'edit', name: 'edit' };
+const liveSource = '.tool-view-file';
+const disclosure = '.tool-summary-toggle';
+const reads = () => bridge.invoke.mock.calls.filter(([name]) => name === 'read_workspace_file');
+async function completeTimelineDiff(diff: string, truncated = false, call = liveCall) {
+  await act(async () => bridge.agent?.({
+    payload: { ...call, type: 'tool_call_completed', output: 'Finished.', is_error: false, truncated, diff },
+  }));
+}
+async function mountTimelineDiff(diff: string, truncated = false) {
+  displayed = snapshot({
+    workspace_path: '/work/demo', busy: true, running_session_id: SESSION_ID, running_session_ids: [SESSION_ID],
+    messages: [userMessage('user', 'Update a line')],
+  });
+  await act(async () => root.render(createElement(App)));
+  await act(async () => bridge.agent?.({
+    payload: { ...liveCall, type: 'tool_call_started', arguments: { path: 'wrong.rs' } },
+  }));
+  expect(container.querySelector(liveSource)).toBeNull();
+  await completeTimelineDiff(diff, truncated);
+}
+
+it('shows an independent View file action for a collapsed live diff and keeps its exact project and focus', async () => {
+  const diff = review.files[0].diff.replaceAll('src/a.rs', '/work/demo/src/a.rs');
+  await mountTimelineDiff(diff);
+  const toggle = container.querySelector(disclosure)!;
+  const source = container.querySelector<HTMLButtonElement>(liveSource)!;
+  expect(toggle.getAttribute('aria-expanded')).toBe('false');
+  expect(source.getAttribute('aria-label')).toBe('View file src/a.rs');
+  expect(source.title).toBe('Open src/a.rs at line 2');
+  expect(toggle.contains(source)).toBe(false);
+  expect(container.querySelector('.tool-view-diff')?.contains(source)).toBe(false);
+  expect(reads()).toEqual([]);
+  const draft = container.querySelector<HTMLTextAreaElement>('.composer-input')!;
+  typeDraft(draft, 'preserve my draft');
+  await activate(liveSource);
+  await act(async () => { await vi.dynamicImportSettled(); });
+  expect(reads()).toEqual([['read_workspace_file', { path: 'src/a.rs', expectedWorkspace: '/work/demo' }]]);
+  expect(container.querySelector('.file-viewer-line[data-jump]')?.textContent).toContain('two');
+  expect(container.querySelector('#dock-panel-inspector:not([hidden])')).toBeNull();
+  expect(container.querySelector('#dock-panel-inspector')?.hasAttribute('inert')).toBe(true);
+  expect(container.querySelector('#dock-panel-inspector .inspector-tool')).toBeNull();
+  expect(reviewCalls()).toEqual([]);
+  await activate('button[aria-label="Close file viewer"]');
+  await act(async () => { await new Promise<void>((done) => requestAnimationFrame(() => done())); });
+  expect(document.activeElement).toBe(source);
+  expect(draft.value).toBe('preserve my draft');
+  expect(toggle.getAttribute('aria-expanded')).toBe('false');
+  await activate(disclosure);
+  expect(container.querySelector(liveSource)).toBeNull();
+  await activate('.tool-open-file');
+  expect(reads()).toEqual(Array(2).fill(['read_workspace_file', { path: 'src/a.rs', expectedWorkspace: '/work/demo' }]));
+  expect(toggle.getAttribute('aria-expanded')).toBe('true');
+});
+
+it.each(['outside', 'deleted', 'truncated', 'ambiguous', 'malformed'])(
+  'keeps the saved %s diff inspectable without reading the current file or a tool argument',
+  async (reason) => {
+    const valid = review.files[0].diff;
+    const diff = reason === 'outside' ? valid.replaceAll('src/a.rs', '/work/demolition/src/a.rs')
+      : reason === 'deleted' ? deleted : reason === 'ambiguous' ? valid + valid
+        : reason === 'malformed' ? valid + 'extra' : valid;
+    await mountTimelineDiff(diff, reason === 'truncated');
+    expect(container.querySelector(liveSource)).toBeNull();
+    expect(container.querySelector('.tool-view-diff')?.getAttribute('aria-description')).toContain('unavailable');
+    await activate('.tool-view-diff');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(container.querySelector('.inspector-panel .diff-line')?.textContent).toContain(reason === 'deleted' ? 'removed' : 'one');
+    expect(container.querySelector(disclosure)?.getAttribute('aria-expanded')).toBe('false');
+    await activate(disclosure);
+    expect(container.querySelector('.tool-open-file')).toBeNull();
+    expect(reads()).toEqual([]);
+    expect(bridge.external).not.toHaveBeenCalled();
+    expect(reviewCalls()).toEqual([]);
+  },
+);
+
+it('never substitutes another file for the latest diff and rejects ambiguous call IDs', async () => {
+  const valid = review.files[0].diff;
+  await mountTimelineDiff(valid);
+  expect(container.querySelector(liveSource)).not.toBeNull();
+  await completeTimelineDiff(deleted, false, { ...liveCall, call_id: 'newer' });
+  expect(container.querySelector(liveSource)).toBeNull();
+  await completeTimelineDiff(valid, false, { ...liveCall, message_id: 'replacement' });
+  expect(container.querySelector(liveSource)).toBeNull();
+  await activate(disclosure);
+  expect(container.querySelector('.tool-open-file')).toBeNull();
+  expect(reads()).toEqual([]);
+});
+
+it.each(['wrong file', 'binary', 'media', 'read failure', 'changed call', 'focus moved', 'new chat'])(
+  'drops a pending timeline file on %s without a new tab or fallback read',
+  async (reason) => {
+    let finish!: (file: WorkspaceFileContent) => void;
+    let reject!: (error: unknown) => void;
+    bridge.read.mockImplementationOnce(() => new Promise((resolve, fail) => { finish = resolve; reject = fail; }));
+    await mountTimelineDiff(review.files[0].diff);
+    const before = localStorage.getItem(FILE_TABS_KEY);
+    await activate(liveSource);
+    expect(reads()).toEqual([['read_workspace_file', { path: 'src/a.rs', expectedWorkspace: '/work/demo' }]]);
+    if (reason === 'changed call') await completeTimelineDiff(review.files[0].diff.replaceAll('a.rs', 'b.rs'));
+    if (reason === 'focus moved') container.querySelector<HTMLButtonElement>(disclosure)!.focus();
+    if (reason === 'new chat') {
+      const next = session({ id: SESSION_ID_2 });
+      displayed = snapshot({ workspace_path: '/work/demo', session: next, sessions: [next] });
+      await act(async () => bridge.agent?.({
+        payload: { type: 'turn_finished', session_id: SESSION_ID, reason: 'completed', steps: 1 },
+      }));
+    }
+    await act(async () => {
+      if (reason === 'read failure') reject(new Error('/secret/private-path'));
+      else finish({
+        ...source(reason === 'wrong file' ? 'other.rs' : 'src/a.rs'),
+        binary: reason === 'binary', extension: reason === 'media' ? 'png' : 'rs',
+      });
+      await vi.dynamicImportSettled();
+    });
+    expect(container.querySelector('.file-viewer-layer')).toBeNull();
+    expect(container.textContent).not.toContain('/secret/private-path');
+    expect(reads()).toHaveLength(1);
+    expect(bridge.invoke.mock.calls.filter(([command]) => /^read_workspace_(image|media|pdf)/.test(command))).toEqual([]);
+    expect(bridge.external).not.toHaveBeenCalled();
+    expect(localStorage.getItem(FILE_TABS_KEY)).toBe(before);
+    if (reason === 'focus moved') expect(document.activeElement).toBe(container.querySelector(disclosure));
+  },
+);

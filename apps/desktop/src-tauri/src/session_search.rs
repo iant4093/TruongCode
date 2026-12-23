@@ -49,6 +49,428 @@ use opencode_storage::repository::{
 use serde::{Deserialize, Serialize};
 
 use crate::dto::HomeSessionDto;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use uuid::Uuid;
+
+const UNAVAILABLE: &str = "Could not search the saved conversations.";
+const STOPPED: &str = "The search changed. Try again.";
+const BUSY: &str = "Too many searches are running. Try again.";
+const RECENT_CONSUMERS: usize = 64;
+
+/// Generation of a single mounted Search view. Never derive this from the
+/// workspace or the query: both are shared by unrelated consumers.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchRequest {
+    pub(crate) consumer: Uuid,
+    pub(crate) sequence: u64,
+}
+
+#[derive(Default)]
+struct Signal {
+    cancelled: AtomicBool,
+    notify: Notify,
+}
+
+impl Signal {
+    fn stop(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.notify.notify_one();
+    }
+}
+
+struct Consumer {
+    window: String,
+    id: Uuid,
+    latest: u64,
+    running: Option<(u64, Weak<Signal>)>,
+}
+
+/// Keep active work bounded independently of Tokio's blocking pool. A small
+/// history also rejects delayed starts, including a cancel arriving first.
+pub(crate) struct SearchGate {
+    consumers: Mutex<VecDeque<Consumer>>,
+    admitted: Arc<Semaphore>,
+    workers: Arc<Semaphore>,
+    #[cfg(test)]
+    pub(crate) before_delivery: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Default for SearchGate {
+    fn default() -> Self {
+        Self {
+            consumers: Mutex::default(),
+            admitted: Arc::new(Semaphore::new(24)),
+            workers: Arc::new(Semaphore::new(2)),
+            #[cfg(test)]
+            before_delivery: Mutex::default(),
+        }
+    }
+}
+
+impl SearchGate {
+    fn update(
+        &self,
+        window: &str,
+        request: SearchRequest,
+        start: Option<&Arc<Signal>>,
+    ) -> Result<(), String> {
+        let SearchRequest { consumer, sequence } = request;
+        if consumer.is_nil() || !(1..=9_007_199_254_740_991).contains(&sequence) {
+            return Err("Invalid search request.".into());
+        }
+        let mut entries = self.consumers.lock().map_err(|_| UNAVAILABLE)?;
+        let index = entries
+            .iter()
+            .position(|entry| entry.window == window && entry.id == consumer);
+        let mut entry = match index {
+            Some(i) => entries.remove(i).ok_or(UNAVAILABLE)?,
+            None => {
+                if entries.len() >= RECENT_CONSUMERS {
+                    let obsolete = entries
+                        .iter()
+                        .position(|entry| {
+                            entry
+                                .running
+                                .as_ref()
+                                .is_none_or(|(_, weak)| weak.strong_count() == 0)
+                        })
+                        .ok_or(BUSY)?;
+                    entries.remove(obsolete);
+                }
+                Consumer {
+                    window: window.to_owned(),
+                    id: consumer,
+                    latest: 0,
+                    running: None,
+                }
+            }
+        };
+        if start.is_some() && sequence <= entry.latest {
+            entries.push_back(entry);
+            return Err(STOPPED.into());
+        }
+        if let Some((prior, weak)) = &entry.running {
+            if start.is_some() || *prior == sequence {
+                if let Some(signal) = weak.upgrade() {
+                    signal.stop();
+                }
+                entry.running = None;
+            }
+        }
+        entry.latest = entry.latest.max(sequence);
+        if let Some(signal) = start {
+            entry.running = Some((sequence, Arc::downgrade(signal)));
+        }
+        entries.push_back(entry);
+        Ok(())
+    }
+
+    pub(crate) fn cancel(&self, window: &str, request: SearchRequest) -> Result<(), String> {
+        self.update(window, request, None)
+    }
+
+    pub(crate) fn start(
+        &self,
+        request: Option<(&str, SearchRequest)>,
+    ) -> Result<SearchTask, String> {
+        let slot = self
+            .admitted
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| BUSY)?;
+        let signal = Arc::new(Signal::default());
+        if let Some((window, request)) = request {
+            self.update(window, request, Some(&signal))?;
+        }
+        Ok(SearchTask {
+            signal,
+            workers: self.workers.clone(),
+            _slot: slot,
+        })
+    }
+}
+
+pub(crate) struct SearchTask {
+    signal: Arc<Signal>,
+    workers: Arc<Semaphore>,
+    _slot: OwnedSemaphorePermit,
+}
+
+impl Drop for SearchTask {
+    fn drop(&mut self) {
+        self.signal.stop();
+    }
+}
+
+fn check(cancelled: &AtomicBool) -> Result<(), String> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(STOPPED.into());
+    }
+    Ok(())
+}
+
+impl SearchTask {
+    pub(crate) fn check(&self) -> Result<(), String> {
+        check(&self.signal.cancelled)
+    }
+
+    pub(crate) async fn run<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&AtomicBool) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        self.check()?;
+        let worker = tokio::select! {
+            _ = self.signal.notify.notified() => return Err(STOPPED.into()),
+            result = self.workers.clone().acquire_owned() => result.map_err(|_| UNAVAILABLE)?,
+        };
+        let signal = self.signal.clone();
+        // The permit lives until the closure exits even if the invoking
+        // future is dropped. SQLite visitors only read an atomic flag.
+        tokio::task::spawn_blocking(move || {
+            let _worker = worker;
+            check(&signal.cancelled)?;
+            work(&signal.cancelled)
+        })
+        .await
+        .map_err(|_| UNAVAILABLE)?
+    }
+}
+
+const INVALID_FILTERS: &str = "Check the session filters and try again.";
+const LOCAL_IDS: usize = 500;
+const EXTENDED_IDS: usize = 8_192;
+
+/// Local preferences can only narrow the primary sessions admitted by the
+/// host. SQLite archive choices and project membership are checked separately.
+pub(crate) struct SearchVisibility {
+    archived: BTreeSet<Uuid>,
+    hidden: BTreeSet<Uuid>,
+    pinned: BTreeSet<Uuid>,
+    omitted: BTreeSet<Uuid>,
+    show_archived: bool,
+    show_hidden: bool,
+}
+
+impl SearchVisibility {
+    /// An explicit null, a misspelled field, or an oversized exclusion list
+    /// must never be interpreted as a request for unfiltered legacy results.
+    pub(crate) fn read(
+        body: &tauri::ipc::InvokeBody,
+        bound: bool,
+    ) -> Result<Option<Self>, &'static str> {
+        let tauri::ipc::InvokeBody::Json(serde_json::Value::Object(fields)) = body else {
+            return Err(INVALID_FILTERS);
+        };
+        if fields.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "query" | "limit" | "workspace" | "request" | "visibility"
+            )
+        }) {
+            return Err(INVALID_FILTERS);
+        }
+        let Some(raw) = fields.get("visibility") else {
+            return Ok(None);
+        };
+        let filter = raw
+            .as_object()
+            .filter(|obj| bound && obj.len() == 6)
+            .ok_or(INVALID_FILTERS)?;
+        let ids = |name: &str, max: usize| {
+            let list = filter
+                .get(name)
+                .and_then(|v| v.as_array())
+                .filter(|v| v.len() <= max)
+                .ok_or(INVALID_FILTERS)?;
+            let mut ids = BTreeSet::new();
+            for value in list {
+                let raw = value
+                    .as_str()
+                    .filter(|raw| raw.len() == 36)
+                    .ok_or(INVALID_FILTERS)?;
+                let id = Uuid::parse_str(raw).map_err(|_| INVALID_FILTERS)?;
+                if id.is_nil() || id.to_string() != raw || !ids.insert(id) {
+                    return Err(INVALID_FILTERS);
+                }
+            }
+            Ok(ids)
+        };
+        let flag = |name: &str| {
+            filter
+                .get(name)
+                .and_then(|v| v.as_bool())
+                .ok_or(INVALID_FILTERS)
+        };
+        Ok(Some(Self {
+            archived: ids("archived", EXTENDED_IDS)?,
+            hidden: ids("hidden", LOCAL_IDS)?,
+            pinned: ids("pinned", LOCAL_IDS)?,
+            omitted: ids("omitted", EXTENDED_IDS)?,
+            show_archived: flag("showArchived")?,
+            show_hidden: flag("showHidden")?,
+        }))
+    }
+
+    fn select(
+        self,
+        ranked: Vec<SessionSearchHit>,
+        archives: &BTreeMap<Uuid, bool>,
+        limit: usize,
+    ) -> SearchReply {
+        let mut archived_count = 0;
+        let mut hidden_count = 0;
+        let mut hits = Vec::new();
+        for hit in ranked {
+            let id = hit.session.id;
+            // A pending local archive and an archive recorded by another
+            // client both hide the chat until the preferences synchronize.
+            let archived = self.archived.contains(&id) || archives.get(&id) == Some(&true);
+            let hidden = self.hidden.contains(&id);
+            archived_count += usize::from(archived);
+            hidden_count += usize::from(hidden);
+            if (!archived || self.show_archived) && (!hidden || self.show_hidden) {
+                hits.push(VisibleSearchHit { hit, archived });
+            }
+        }
+        // A stable partition preserves the host's complete relevance order.
+        hits.sort_by_key(|row| !self.pinned.contains(&row.hit.session.id));
+        hits.truncate(limit);
+        SearchReply::Filtered {
+            hits,
+            archived_count,
+            hidden_count,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct VisibleSearchHit {
+    #[serde(flatten)]
+    hit: SessionSearchHit,
+    archived: bool,
+}
+
+/// Existing consumers receive the original plain hit array. Filtered
+/// responses expose only counts for sessions hidden by the chosen filters.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum SearchReply {
+    Legacy(Vec<SessionSearchHit>),
+    Filtered {
+        hits: Vec<VisibleSearchHit>,
+        archived_count: usize,
+        hidden_count: usize,
+    },
+}
+
+pub(crate) struct SearchScan {
+    pub(crate) visibility: Option<SearchVisibility>,
+    pub(crate) query: String,
+    pub(crate) workspace: Option<String>,
+    pub(crate) limit: Option<u32>,
+    pub(crate) reserved: Option<Uuid>,
+    #[cfg(test)]
+    pub(crate) before_delivery: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl SearchScan {
+    /// Apply Home's visible project rule to stored locations, including
+    /// projects with only child sessions. Never stat a caller-provided path.
+    pub(crate) fn run(
+        self,
+        runtime: &opencode_tui::runtime::Runtime,
+        cancelled: &AtomicBool,
+    ) -> Result<SearchReply, String> {
+        const MISSING: &str = "This project is no longer available.";
+        let repository = &runtime.repository;
+        let scope = self.workspace.as_deref();
+        let current = &runtime.workspace_key;
+        let rows = repository
+            .search_session_rows(scope, None, cancelled)
+            .map_err(|_| UNAVAILABLE)?;
+        check(cancelled)?;
+        let mut candidates = Vec::new();
+        let mut projects = BTreeMap::new();
+        let mut archives = BTreeMap::new();
+        for (session, archived) in rows {
+            check(cancelled)?;
+            if self.reserved == Some(session.id) {
+                continue;
+            }
+            let visible = projects
+                .entry(session.workspace_path.clone())
+                .or_insert_with_key(|path| path == current || std::path::Path::new(path).is_dir());
+            let omitted = self
+                .visibility
+                .as_ref()
+                .is_some_and(|policy| policy.omitted.contains(&session.id));
+            if *visible && session.parent_id.is_none() && !omitted {
+                if let Some(archived) = archived {
+                    archives.insert(session.id, archived);
+                }
+                candidates.push(session);
+            }
+        }
+        if scope.is_some_and(|path| path != current && projects.get(path) != Some(&true)) {
+            return Err(MISSING.into());
+        }
+        let limit = clamp_limit(self.limit);
+        let scan_limit = if self.visibility.is_some() {
+            SEARCH_MAX_SESSIONS_SCANNED
+        } else {
+            limit
+        };
+        let mut hits = search_candidates(
+            repository,
+            &candidates,
+            &archives,
+            &self.query,
+            scan_limit,
+            cancelled,
+        )?;
+        #[cfg(test)]
+        if let Some(pause) = self.before_delivery {
+            pause();
+        }
+        check(cancelled)?;
+        // A different client can move, archive or replace rows during a
+        // bounded scan. Recheck together, including explicit unarchives.
+        let ids = hits.iter().map(|hit| hit.session.id).collect::<Vec<_>>();
+        let fresh = repository
+            .search_session_rows(scope, Some(&ids), cancelled)
+            .map_err(|_| UNAVAILABLE)?;
+        check(cancelled)?;
+        if let Some((path, _)) = scope.and_then(|path| projects.get_key_value(path)) {
+            if path != current && !std::path::Path::new(path).is_dir() {
+                return Err(MISSING.into());
+            }
+        }
+        let mut verified = BTreeMap::new();
+        projects.clear();
+        for (row, archived) in fresh {
+            check(cancelled)?;
+            if archived == archives.get(&row.id).copied()
+                && *projects
+                    .entry(row.workspace_path.clone())
+                    .or_insert_with_key(|path| {
+                        path == current || std::path::Path::new(path).is_dir()
+                    })
+            {
+                verified.insert(row.id, HomeSessionDto::from(&row));
+            }
+        }
+        hits.retain(|hit| verified.get(&hit.session.id) == Some(&hit.session));
+        check(cancelled)?;
+        Ok(match self.visibility {
+            Some(policy) => policy.select(hits, &archives, limit),
+            None => SearchReply::Legacy(hits),
+        })
+    }
+}
 
 /// Shortest trimmed query (in Unicode scalar values) that runs a search.
 pub const SEARCH_MIN_QUERY_CHARS: usize = 2;
@@ -189,8 +611,30 @@ pub fn search_sessions(
     if query.chars().count() < SEARCH_MIN_QUERY_CHARS {
         return Ok(Vec::new());
     }
-    let needle = Needle::new(&query);
-    let limit = clamp_limit(limit);
+    let archives = repository.session_archives().map_err(|_| UNAVAILABLE)?;
+    search_candidates(
+        repository,
+        sessions,
+        &archives,
+        &query,
+        clamp_limit(limit),
+        &AtomicBool::new(false),
+    )
+}
+
+fn search_candidates(
+    repository: &SqliteRepository,
+    sessions: &[SessionRecord],
+    archives: &BTreeMap<Uuid, bool>,
+    query: &str,
+    limit: usize,
+    cancelled: &AtomicBool,
+) -> Result<Vec<SessionSearchHit>, String> {
+    check(cancelled)?;
+    if query.chars().count() < SEARCH_MIN_QUERY_CHARS {
+        return Ok(Vec::new());
+    }
+    let needle = Needle::new(query);
 
     // Newest sessions first so the scan budgets favour recent threads; ties
     // are deterministic. Child (subagent) sessions are never searched.
@@ -207,14 +651,13 @@ pub fn search_sessions(
     });
 
     let mut hits: Vec<SessionSearchHit> = Vec::new();
-    const UNAVAILABLE: &str = "Could not search the saved conversations.";
-    let archives = repository.session_archives().map_err(|_| UNAVAILABLE)?;
     let mut budget = SearchBudget::new(
         SEARCH_MAX_MESSAGES_SCANNED,
         SEARCH_MAX_TEXT_BYTES,
         SEARCH_MAX_PART_SCAN_CHARS,
     );
     for session in candidates.into_iter().take(SEARCH_MAX_SESSIONS_SCANNED) {
+        check(cancelled)?;
         if budget.exhausted() {
             break;
         }
@@ -222,11 +665,12 @@ pub fn search_sessions(
         let mut accumulator = SessionAccumulator::new(session);
         accumulator.add_matches(SearchSource::Title, &session.title, &needle, None);
         let current = repository
-            .visit_search_fields(
+            .visit_search_fields_cancellable(
                 session,
                 expected_archive,
                 RecordingSearch::FileName,
                 &mut budget,
+                cancelled,
                 |field| {
                     let source = if field.tool {
                         SearchSource::Tool
@@ -246,6 +690,7 @@ pub fn search_sessions(
         }
     }
 
+    check(cancelled)?;
     rank_and_truncate(&mut hits, limit);
     Ok(hits)
 }

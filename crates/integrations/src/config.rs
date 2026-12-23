@@ -212,9 +212,9 @@ pub use agents::{
     RESERVED_MANAGER_AGENT_NAMES, RESERVED_PRIMARY_AGENT_NAMES,
 };
 pub use auth::{
-    load_auth_file, provider_key_env_aliases, resolve_api_key, resolve_api_key_with_env,
-    save_api_key, AuthFile, AuthProvider, AuthRevision, AuthStore, SetupKeyReceipt,
-    KEYCHAIN_SERVICE,
+    load_auth_file, provider_auth_env_aliases, provider_key_env_aliases, resolve_api_key,
+    resolve_api_key_with_env, save_api_key, AuthFile, AuthProvider, AuthRevision, AuthStore,
+    SetupKeyReceipt, KEYCHAIN_SERVICE,
 };
 pub use commands::{
     delete_custom_command, expand_command_template, load_commands, load_custom_commands,
@@ -234,8 +234,8 @@ pub use instructions::{
 };
 pub use loader::{load, load_with_working_dir, ConfigLoader, LoadedConfig};
 pub use model::{
-    catalog_for, load_model_catalog, merge_model_catalogs, model_pricing_known,
-    parse_model_catalog, resolve_model, ResolvedModel, BUNDLED_MODELS_TOML,
+    catalog_for, catalog_from_source, load_model_catalog, merge_model_catalogs,
+    model_pricing_known, parse_model_catalog, resolve_model, ResolvedModel, BUNDLED_MODELS_TOML,
 };
 pub use opencode_import::{
     load_opencode_mcp_import, parse_opencode_mcp_import, sanitize_url_for_display, strip_jsonc,

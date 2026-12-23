@@ -35,7 +35,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use opencode_core::{ModelCatalog, ProviderSpec};
+use opencode_core::{ModelCatalog, ProviderKind, ProviderSpec};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -43,14 +43,31 @@ use zeroize::Zeroizing;
 use super::error::{ConfigError, MissingApiKey};
 use super::fs_util::read_optional_text;
 
-/// Additional environment variables accepted for a provider (T7). The catalog
-/// carries one canonical `api_key_env`; Google's Gemini key is commonly set as
-/// `GOOGLE_API_KEY` as well as `GEMINI_API_KEY`, and Meta's console uses
-/// `META_MODEL_API_KEY` alongside `META_API_KEY`.
-pub fn provider_key_env_aliases(provider_id: &str) -> &'static [&'static str] {
+fn bindings(provider_id: &str) -> Option<(&'static str, &'static [&'static str])> {
     match provider_id {
-        "google" => &["GOOGLE_API_KEY"],
-        "meta" => &["META_MODEL_API_KEY"],
+        "google" => Some(("GEMINI_API_KEY", &["GOOGLE_API_KEY"])),
+        "meta" => Some(("META_API_KEY", &["META_MODEL_API_KEY"])),
+        _ => None,
+    }
+}
+
+/// All known aliases for this ID, including those kept reserved for collision
+/// checks and secret redaction. Use [`provider_auth_env_aliases`] for credentials.
+pub fn provider_key_env_aliases(provider_id: &str) -> &'static [&'static str] {
+    bindings(provider_id).map_or(&[], |(_, aliases)| aliases)
+}
+
+/// Alternate keys for the credential binding selected in the catalog.
+/// A gateway can retain a familiar provider ID while explicitly naming its
+/// own key. Missing gateway credentials must not fall back to the original
+/// provider's environment. The URL does not select a credential.
+pub fn provider_auth_env_aliases(provider: &ProviderSpec) -> &'static [&'static str] {
+    match bindings(&provider.id) {
+        Some((primary, aliases))
+            if provider.kind == ProviderKind::OpenAiCompat && provider.api_key_env == primary =>
+        {
+            aliases
+        }
         _ => &[],
     }
 }
@@ -269,7 +286,7 @@ impl AuthStore {
         {
             return Ok(key);
         }
-        for alias in provider_key_env_aliases(&provider.id) {
+        for alias in provider_auth_env_aliases(provider) {
             if let Some(key) = env(alias)
                 .map(|value| value.trim().to_owned())
                 .filter(|key| !key.is_empty())

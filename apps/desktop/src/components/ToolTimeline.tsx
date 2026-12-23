@@ -8,8 +8,8 @@
 // auto-expand so they are never silent.
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ChevronRight, CircleCheck, CircleX, FileText, GitCompare, Loader2 } from 'lucide-react';
-import { toolChangeTarget, toolPatchChanges, type PatchChange } from '../lib/toolChange';
-import { fileTargetLabel, toolFileTarget, type FileNavigation } from '../lib/fileNavigation';
+import { timelineTargets, type PatchChange, type TimelineTargets } from '../lib/toolChange';
+import { fileTargetLabel, type FileNavigation } from '../lib/fileNavigation';
 import { visibleToolRows, type ToolStepView } from '../lib/ledger';
 import type { Placement } from '../lib/timelineDetail';
 import { summarizeTools } from '../lib/toolSummary';
@@ -61,23 +61,35 @@ export function ToolTimeline({
   const [previews, setPreviews] = useState<Record<string, boolean>>({});
   const summary = summarizeTools(tools);
   const rows = visibleToolRows(tools);
-  const targets = useMemo(() => open && navigation
-    ? new Map(tools.map((tool) => {
-      const patch = toolPatchChanges(tool, navigation.workspace);
-      const single = patch?.length === 1 ? patch[0] : null;
-      return [tool, {
-        file: patch ? single?.file : toolFileTarget(tool, navigation.workspace),
-        change: navigation.sessionId && (patch ? single?.target : toolChangeTarget(tool, navigation.workspace)),
-        choices: navigation.sessionId && patch && patch.length > 1 ? patch : null,
-      }];
-    }))
-    : null, [open, tools, navigation]);
+  const diffCallId = summary.diffCallId;
+  const latest = diffCallId === null ? null : rows.find((tool) => tool.callId === diffCallId) ?? null;
+  const targets = useMemo(() => {
+    const result = new Map<ToolStepView, TimelineTargets>();
+    if (!navigation?.sessionId || (!open && !latest)) return result;
+    const seen = new Set<string>();
+    const repeated = new Set<string>();
+    for (const tool of allTools) {
+      if (seen.has(tool.callId)) repeated.add(tool.callId);
+      seen.add(tool.callId);
+    }
+    // A collapsed group exposes only the source of the selected diff.
+    // Never substitute an earlier file if that change is unavailable.
+    for (const tool of open ? tools : latest ? [latest] : []) {
+      if (!tool.callId || repeated.has(tool.callId)) continue;
+      result.set(tool, timelineTargets(tool, navigation.workspace));
+    }
+    return result;
+  }, [open, tools, allTools, latest, navigation]);
+  const latestTargets = latest && !open ? targets.get(latest) : null;
+  const source = latestTargets?.file;
+  const diffHint = open || source ? 'Open the latest diff in the inspector'
+    : latestTargets?.choices ? 'View the recorded diff or expand tool calls to choose a file.'
+    : 'View the recorded diff. The current file is unavailable for this change.';
   // The collapsed label names the last visible running call. Never borrow
   // an older call's timestamp when the named call has no known start.
   const activeStart = summary.running && !open ? rows.reduce<number | null>(
     (start, row) => row.status === 'running' ? row.startedAt : start, null,
   ) : null;
-  const diffCallId = summary.diffCallId;
   // T75: a run that returned images (for example browser_screenshot) opens by
   // default so the attached thumbnails are visible without an extra click.
   const hasImages = rows.some((tool) => tool.images.length > 0);
@@ -141,11 +153,25 @@ export function ToolTimeline({
           <button
             type="button"
             className="tool-view-diff"
-            title="Open the latest diff in the inspector"
+            aria-label="View diff"
+            aria-description={diffHint}
+            title={diffHint}
             onClick={() => onSelectTool(diffCallId)}
           >
             <GitCompare size={12} aria-hidden="true" />
-            View diff
+            <span>View diff</span>
+          </button>
+        )}
+        {latest && source && navigation && (
+          <button
+            type="button"
+            className="tool-view-file"
+            aria-label={'View file ' + source.path}
+            title={fileTargetLabel(source)}
+            onClick={(event) => navigation.open(source, event.currentTarget, latest)}
+          >
+            <FileText size={12} aria-hidden="true" />
+            <span>View file</span>
           </button>
         )}
       </div>
@@ -153,7 +179,7 @@ export function ToolTimeline({
       {open && (
         <ol id={listId} className="tool-steps">
           {rows.map((tool) => {
-            const { file, change, choices } = targets?.get(tool) ?? {};
+            const { file, change, choices } = targets.get(tool) ?? {};
             const callSummary = summarizeToolCall(tool.name, tool.arguments);
             const selected = selectedCallId === tool.callId;
             const row = JSON.stringify([tool.messageId, tool.callId]);
@@ -228,7 +254,7 @@ export function ToolTimeline({
                       className="icon-button tool-expand tool-open-file"
                       aria-label={fileTargetLabel(file)}
                       title={fileTargetLabel(file)}
-                      onClick={(event) => navigation.open(file, event.currentTarget)}
+                      onClick={(event) => navigation.open(file, event.currentTarget, tool)}
                     >
                       <FileText size={14} aria-hidden="true" />
                     </button>
@@ -261,6 +287,7 @@ export function ToolTimeline({
                   <PatchChoices
                     key={JSON.stringify([navigation.workspace, navigation.sessionId, tool.messageId, tool.callId])}
                     choices={choices}
+                    tool={tool}
                     navigation={navigation}
                   />
                 )}
@@ -335,7 +362,9 @@ function patchPath(path: string) {
   );
 }
 
-function PatchChoices({ choices, navigation }: { choices: PatchChange[]; navigation: FileNavigation }) {
+function PatchChoices({ choices, navigation, tool }: {
+  choices: PatchChange[]; navigation: FileNavigation; tool: ToolStepView;
+}) {
   const id = useId();
   const toggle = useRef<HTMLButtonElement>(null);
   const list = useRef<HTMLOListElement>(null);
@@ -417,7 +446,7 @@ function PatchChoices({ choices, navigation }: { choices: PatchChange[]; navigat
                 <button type="button" className="icon-button tool-expand tool-open-file"
                   tabIndex={index === tabStop ? 0 : -1}
                   title={fileTargetLabel(file)} aria-label={fileTargetLabel(file)}
-                  onClick={(event) => navigation.open(file, event.currentTarget)}>
+                  onClick={(event) => navigation.open(file, event.currentTarget, tool)}>
                   <FileText size={14} aria-hidden="true" />
                 </button>
               )}

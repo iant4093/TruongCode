@@ -5,20 +5,23 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use super::live_provider;
 use opencode_core::agent::{
     AgentRunnerConfig, ChildModel, ChildModelResolver, DEFAULT_EXPLORE_SYSTEM_PROMPT,
     DEFAULT_GENERAL_SYSTEM_PROMPT,
 };
 use opencode_core::model::{ModelCatalog, ModelSpec};
 use opencode_core::provider::{Provider, ReasoningEffort};
-use opencode_core::ToolError;
-use opencode_integrations::config::AuthStore;
+use opencode_core::{PermissionRule, ToolError};
+use opencode_integrations::config::{AuthStore, ConfigPaths};
 
 use super::{build_provider, compose_system_prompt, optimize_system_prompt, Runtime};
 
 pub(super) struct CatalogModels {
     catalog: ModelCatalog,
     auth: AuthStore,
+    paths: ConfigPaths,
+    permissions: Vec<PermissionRule>,
     review_check: Box<dyn Fn() -> Option<opencode_core::agent::TaskTextCheck> + Send + Sync>,
     workspace: PathBuf,
     anthropic_thinking_titles: bool,
@@ -106,6 +109,8 @@ impl CatalogModels {
             routes: routes(&runtime.loaded.catalog),
             catalog: runtime.loaded.catalog.clone(),
             auth: runtime.loaded.auth_store(),
+            paths: runtime.loaded.paths.clone(),
+            permissions: runtime.loaded.config.permission_rules().to_vec(),
             review_check: Box::new(runtime.task_guard()),
             workspace: runtime.workspace_root.clone(),
             anthropic_thinking_titles: runtime.loaded.config.anthropic_thinking_titles,
@@ -312,9 +317,30 @@ impl ChildModelResolver for CatalogModels {
         let provider = if spec.id == self.main.0 {
             self.main.1.clone()
         } else {
-            let key = self.auth.resolve_api_key(spec).map_err(|_| {
+            let key = live_provider::key(
+                &self.paths,
+                &self.permissions,
+                spec,
+                model,
+                |catalog| {
+                    // A new literal ID can shadow a previously qualified route.
+                    routes(catalog)
+                        .get(name)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|index| catalog.models[index] == *model)
+                },
+                || self.auth.resolve_api_key(spec),
+            )
+            .map_err(|error| {
                 ToolError::InvalidInput(
-                    "Child model provider credentials are missing or unavailable.".into(),
+                    match error {
+                        live_provider::KeyError::Stale => live_provider::STALE,
+                        live_provider::KeyError::Unavailable(_) => {
+                            "Child model provider credentials are missing or unavailable."
+                        }
+                    }
+                    .to_owned(),
                 )
             })?;
             build_provider(spec, &key, &self.workspace, self.anthropic_thinking_titles)

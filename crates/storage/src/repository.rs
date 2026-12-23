@@ -39,6 +39,7 @@ use uuid::Uuid;
 
 use crate::migrations::{LATEST_SCHEMA_VERSION, MIGRATIONS};
 
+mod approvals;
 mod chat_window;
 mod export_pick;
 mod export_shape;
@@ -56,6 +57,7 @@ mod timeline_projection;
 mod tool_exchange;
 mod worker_tree;
 mod workers;
+pub use approvals::ApprovalReview;
 pub use chat_window::{ChatWindowHistory, ChatWindowMessage};
 pub use export_shape::SessionShapeMessage;
 pub use goals::SessionGoal;

@@ -2,7 +2,7 @@
 // safe snippet highlight splitting (host-provided UTF-16 offsets), labels, and
 // archived/pinned ordering over ranked hits. No DOM or Tauri access.
 
-import type { MessageDto, ProjectDto, SearchHighlight, SearchSource, SessionSearchHit } from '../contract';
+import type { MessageDto, ProjectDto, SearchHighlight, SearchSource, SessionSearchHit, SessionSearchVisibility, VisibleSessionSearch } from '../contract';
 import { validAccessWorkspace } from './workspaceAccess';
 import { excludeArchived, excludeHidden, orderPinnedFirst } from './sessionState';
 
@@ -199,6 +199,73 @@ export interface SearchHitFilterOptions {
   showArchived: boolean;
   /** Include hidden hits (the "Show hidden" toggle, T31). */
   showHidden?: boolean;
+}
+
+const FILTER_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const validFilterId = (value: string) => typeof value === 'string' && FILTER_ID.test(value)
+  && value !== '00000000-0000-0000-0000-000000000000';
+
+/** Stored preferences predate the native search contract and can contain
+ * obsolete non-UUID entries. Only real session identities can affect the
+ * result. Keep saved preferences intact and never trim a valid exclusion. */
+export function searchPreferenceIds(ids: readonly string[]): readonly string[] {
+  if (!ids.length) return ids;
+  const valid = new Set<string>();
+  for (const raw of ids) {
+    if (typeof raw !== 'string' || raw.length !== 36) continue;
+    const id = raw.toLowerCase();
+    if (validFilterId(id)) valid.add(id);
+  }
+  return [...valid];
+}
+
+/** Stable request identity. Native archives and the pending/empty union
+ * can outgrow the local preference limit, including in other projects. */
+export function searchFilterKey(
+  options: SearchHitFilterOptions,
+  pending: readonly string[],
+  empty: readonly string[],
+): string | null {
+  const visibility: SessionSearchVisibility = {
+    hidden: [...new Set(options.hiddenIds)].sort(),
+    archived: [...new Set(options.archivedIds)].sort(),
+    pinned: [...new Set(options.pinnedIds)].sort(),
+    omitted: [...new Set([...pending, ...empty])].sort(),
+    showArchived: options.showArchived,
+    showHidden: !!options.showHidden,
+  };
+  const { hidden, archived, pinned, omitted } = visibility;
+  if (hidden.length > 500 || pinned.length > 500 || archived.length > 8192 || omitted.length > 8192 ||
+      ![hidden, archived, pinned, omitted].every((ids) => ids.every(validFilterId))) return null;
+  return JSON.stringify(visibility);
+}
+
+/** A filtered reply carries counts for excluded rows without their IDs or
+ * text. Enforce the requested exclusions before retaining it in state. */
+export function checkedSearchPage(
+  page: VisibleSessionSearch | SessionSearchHit[],
+  filters: SessionSearchVisibility,
+) {
+  if (Array.isArray(page)) return { hits: page, counts: null };
+  const invalid = () => new Error('The search results changed. Try again.');
+  const count = (value: number) => Number.isSafeInteger(value) && value >= 0 && value <= 500;
+  if (!page || !Array.isArray(page.hits) || page.hits.length > SEARCH_RESULT_LIMIT ||
+      !count(page.hidden_count) || !count(page.archived_count)) throw invalid();
+  const excluded = new Set(filters.omitted);
+  const hidden = new Set(filters.hidden);
+  const archived = new Set(filters.archived);
+  const archivedRows: string[] = [];
+  let hiddenRows = 0;
+  for (const row of page.hits) {
+    if (!row || row.parent_id !== null || !validFilterId(row.id) || excluded.has(row.id) ||
+        typeof row.archived !== 'boolean' || (!row.archived && archived.has(row.id)) ||
+        (row.archived && !filters.showArchived) || (hidden.has(row.id) && !filters.showHidden)) throw invalid();
+    excluded.add(row.id);
+    if (row.archived) archivedRows.push(row.id);
+    if (hidden.has(row.id)) hiddenRows++;
+  }
+  if (archivedRows.length > page.archived_count || hiddenRows > page.hidden_count) throw invalid();
+  return { hits: page.hits, counts: { archived: page.archived_count, hidden: page.hidden_count, archivedRows } };
 }
 
 /**

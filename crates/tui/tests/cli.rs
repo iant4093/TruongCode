@@ -1887,6 +1887,39 @@ async fn runtime_allow_always_persists_approval_and_reloads() {
             .is_empty(),
         "a pre-cancelled turn persists nothing"
     );
+
+    // A separate workbench can revoke the grant. The already-open CLI
+    // session must consult the current row before acting again.
+    let desktop = SqliteRepository::open(&reloaded.db_path).expect("separate connection");
+    let workspace = &reloaded.workspace_key;
+    let review = desktop.review_approvals(workspace).expect("review");
+    assert_eq!(
+        desktop
+            .forget_approvals(workspace, &review, "edit")
+            .expect("forget"),
+        Some(1)
+    );
+    assert_eq!(
+        reloaded
+            .permission_engine
+            .evaluate(PermissionAction::Edit, &target),
+        PermissionEffect::Ask
+    );
+    let after = PermissionRequest {
+        id: Uuid::new_v4(),
+        action: PermissionAction::Edit,
+        session_id: session.id,
+        target,
+        description: None,
+    };
+    assert_eq!(
+        reloaded
+            .permission_requester
+            .request(after)
+            .await
+            .expect("revoked"),
+        PermissionDecision::Deny
+    );
     reloaded.shutdown().await;
 }
 
@@ -2192,6 +2225,90 @@ fn write_sleep_tool_cassette(path: &std::path::Path) {
 // ---------------------------------------------------------------------------
 // 10. `--mode plan` and `--model` override (runtime wiring)
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn live_provider_commands_refuse_changed_catalog_before_new_credentials_can_reach_old_endpoint(
+) {
+    let env = TestEnv::new();
+    let responses = std::fs::read_to_string(
+        repo_root().join("tests/cassettes/anthropic/retry_429_then_ok.jsonl"),
+    )
+    .unwrap();
+    let path = env.root.path().join("reply.jsonl");
+    std::fs::write(&path, responses.lines().nth(1).unwrap()).unwrap();
+    let target = MockCassetteServer::start(&path).await;
+    let foreign = MockCassetteServer::start(&path).await;
+    env.write_models_with_general_provider("http://127.0.0.1:1", target.base_url());
+    env.write_project_config("deny");
+    let original = std::fs::read_to_string(&env.models_path)
+        .unwrap()
+        .replace("ANTHROPIC_API_KEY", "TRUONGCODE_T1099_PRIMARY_KEY");
+    std::fs::write(&env.models_path, &original).unwrap();
+    let paths = ConfigPaths::from_roots(&env.config_home, &env.data_home, &env.workspace)
+        .with_model_catalog(&env.models_path);
+    let auth = paths.auth_store();
+    auth.save_api_key("anthropic", TEST_API_KEY).unwrap();
+    auth.save_api_key("generalprov", "account-before").unwrap();
+    let runtime = Runtime::build(
+        RuntimeOptions::new(env.workspace.clone())
+            .with_paths(paths)
+            .with_state_root(env.state_home.clone()),
+    )
+    .await
+    .unwrap();
+    let session = runtime
+        .repository
+        .create_session(
+            &NewSession::new(&runtime.workspace_key, TEST_MODEL).with_title("Manual override"),
+        )
+        .unwrap();
+    let runner = || runtime.runner_for_command(&session, None, Some("general-model"));
+    assert!(runner().is_ok());
+    auth.save_api_key("generalprov", "replacement-key").unwrap();
+    for changed in [
+        original.replace(target.base_url(),foreign.base_url()),
+        original.replace("TRUONGCODE_TUI_TEST_GENERAL_API_KEY","PRIVATE_REPLACEMENT_KEY"),
+        original.replace("context_window = 100000","context_window = 150000"),
+        format!("{original}\n[[providers]]\nid='generalprov'\nkind='openai_compat'\nbase_url='{}'\napi_key_env='REPLACEMENT'\n",foreign.base_url()),
+        "[[malformed secret-looking-input".into()
+    ]{
+        assert_ne!(original,changed);
+        std::fs::write(&env.models_path,changed).unwrap();
+        let Err(error)=runner() else{panic!("stale provider selected")};
+        assert!(error.contains("Provider settings changed")&&error.contains("reload"));
+        for value in [target.base_url(),foreign.base_url(),"replacement-key","PRIVATE_REPLACEMENT_KEY","secret-looking-input"]{
+            assert!(!error.contains(value));
+        }
+    }
+    assert_eq!(target.request_count(), 0);
+    assert_eq!(foreign.request_count(), 0);
+    assert!(runtime
+        .repository
+        .load_messages(session.id)
+        .unwrap()
+        .is_empty());
+    std::fs::write(&env.models_path, &original).unwrap();
+    auth.save_api_key("generalprov", "rotated-key").unwrap();
+    let fresh = runner().unwrap();
+    fresh.run_turn("Use the configured model").await.unwrap();
+    let requests = target.recorded_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].header("x-api-key"), Some("rotated-key"));
+    assert_eq!(requests[0].json()["model"], "general-model");
+    assert_eq!(foreign.request_count(), 0);
+    assert_eq!(
+        runtime
+            .repository
+            .get_session(session.id)
+            .unwrap()
+            .unwrap()
+            .model_id,
+        TEST_MODEL
+    );
+    runtime.shutdown().await;
+    foreign.shutdown().await;
+    target.shutdown().await;
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn command_plan_retry_and_primary_explore_do_not_change_the_next_build_prompt() {

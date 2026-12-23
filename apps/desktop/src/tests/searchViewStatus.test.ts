@@ -94,11 +94,13 @@ it('describes hidden and archived results and removes the description after a vi
 it('never offers duplicate owners and ignores late empty searches after a successful replacement', async () => {
   let finish!: (rows: unknown[]) => void;
   invoke.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }))
+    .mockRejectedValueOnce(new Error('Cancellation unavailable'))
     .mockResolvedValueOnce([row, { ...row, workspace_path: '/other' }, second]);
   await render();
   await type('delayed');
   await settle();
   await type('second');
+  expect(invoke.mock.calls[1]).toEqual(['cancel_session_search', { request: invoke.mock.calls[0]![1].request }]);
   await settle();
   expect(status().textContent).toContain('1 session');
   await act(async () => { finish([]); });
@@ -115,4 +117,27 @@ it('excludes ambiguous recents before a project filter can conceal the other own
   expect(host.querySelectorAll('.session-result-row')).toHaveLength(1);
   await act(async () => host.querySelector<HTMLButtonElement>('.session-result-row')!.click());
   expect(open).toHaveBeenCalledExactlyOnceWith(second.id);
+});
+
+it('announces excluded counts without hidden titles and requests the chosen overlay before showing results', async () => {
+  await render({ hiddenIds: [row.id], archivedIds: [second.id] });
+  const empty = { hits: [], archived_count: 55, hidden_count: 1 };
+  invoke.mockResolvedValueOnce(empty);
+  await type('needle');
+  await settle();
+  expect(describe()).toMatch(/Show archived.*Show hidden/);
+  expect(host.textContent).not.toMatch(/Private chat|Private content/);
+  invoke.mockResolvedValueOnce({ ...empty, hits: [{ ...row, archived: false }] });
+  await act(async () => host.querySelector<HTMLButtonElement>('.search-hidden-toggle')!.click());
+  expect(host.querySelectorAll('.session-result-row')).toHaveLength(0);
+  await settle();
+  expect(invoke.mock.calls[1]![1].visibility.showHidden).toBe(true);
+  expect(input().getAttribute('aria-describedby')).toBeNull();
+  expect(status().textContent).toContain('1 session');
+  expect(status().textContent).not.toMatch(/private/i);
+  invoke.mockResolvedValueOnce({ ...empty, hidden_count: 0 });
+  await act(async () => host.querySelector<HTMLButtonElement>('.search-hidden-toggle')!.click());
+  expect(host.textContent).not.toContain('Private content');
+  await settle();
+  expect(describe()).toContain('All archived');
 });

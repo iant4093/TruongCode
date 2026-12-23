@@ -8,7 +8,7 @@ use std::{
 };
 
 use opencode_core::ModelCatalog;
-use opencode_integrations::config::{catalog_for, provider_key_env_aliases, ConfigPaths};
+use opencode_integrations::config::{catalog_for, provider_auth_env_aliases, ConfigPaths};
 use zeroize::Zeroizing;
 
 use super::Provider;
@@ -158,11 +158,8 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
-fn env_set(id: &str, name: &str, present: impl Fn(&str) -> bool) -> bool {
-    present(name)
-        || provider_key_env_aliases(id)
-            .iter()
-            .any(|alias| present(alias))
+fn env_set(aliases: &[&str], name: &str, present: impl Fn(&str) -> bool) -> bool {
+    present(name) || aliases.iter().any(|alias| present(alias))
 }
 
 pub(in crate::tui) fn provider_rows(
@@ -221,7 +218,7 @@ pub(in crate::tui) fn provider_rows(
                 id: spec.id.clone(),
                 stored: stored.is_some_and(|entry| !entry.api_key.trim().is_empty()),
                 profile: profile.to_owned(),
-                environment: env_set(&spec.id, &spec.api_key_env, |name| {
+                environment: env_set(provider_auth_env_aliases(spec), &spec.api_key_env, |name| {
                     std::env::var(name)
                         .ok()
                         .map(Zeroizing::new)
@@ -239,6 +236,7 @@ pub(in crate::tui) fn provider_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use opencode_integrations::config::provider_key_env_aliases;
 
     #[test]
     fn provider_origin_uses_https_or_loopback_only_and_hides_path() {
@@ -267,10 +265,49 @@ mod tests {
     }
 
     #[test]
+    fn provider_auth_env_aliases_do_not_shadow_custom_bindings_in_the_connection_picker() {
+        let catalog = opencode_integrations::config::load_model_catalog(None).unwrap();
+        let mut provider = catalog.provider("meta").unwrap().clone();
+        let present = |name: &str| name == "META_MODEL_API_KEY";
+        assert!(env_set(
+            provider_auth_env_aliases(&provider),
+            &provider.api_key_env,
+            present
+        ));
+        provider.api_key_env = "PRIVATE_GATEWAY_KEY".into();
+        assert!(!env_set(
+            provider_auth_env_aliases(&provider),
+            &provider.api_key_env,
+            present
+        ));
+        assert!(env_set(
+            provider_auth_env_aliases(&provider),
+            &provider.api_key_env,
+            |name| name == "PRIVATE_GATEWAY_KEY"
+        ));
+    }
+
+    #[test]
     fn provider_environment_status_respects_aliases_without_reading_any_real_keys() {
-        assert!(env_set("google", "PRIMARY", |key| key == "GOOGLE_API_KEY"));
-        assert!(env_set("meta", "PRIMARY", |key| key == "META_MODEL_API_KEY"));
-        assert!(env_set("other", "PRIMARY", |key| key == "PRIMARY"));
-        assert!(!env_set("other", "PRIMARY", |key| key == "GOOGLE_API_KEY"));
+        assert!(env_set(
+            provider_key_env_aliases("google"),
+            "PRIMARY",
+            |key| key == "GOOGLE_API_KEY"
+        ));
+        assert!(env_set(
+            provider_key_env_aliases("meta"),
+            "PRIMARY",
+            |key| key == "META_MODEL_API_KEY"
+        ));
+        assert!(env_set(
+            provider_key_env_aliases("other"),
+            "PRIMARY",
+            |key| key == "PRIMARY"
+        ));
+        assert!(!env_set(
+            provider_key_env_aliases("other"),
+            "PRIMARY",
+            |key| key == "GOOGLE_API_KEY"
+        ));
     }
 }

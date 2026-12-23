@@ -1,6 +1,8 @@
 //! Read only the transcript fields used for local search, in sequence order.
 //! A single SQLite snapshot ties those fields to the selected primary chat.
-use super::{parse_role, Role, SessionRecord, SqliteRepository, StorageError};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::{parse_role, raw_session, Role, SessionRecord, SqliteRepository, StorageError};
 use opencode_core::agent::TODO_SECTION_HEADING;
 use opencode_core::recording::{recording_kind, sanitize_recording_name};
 use rusqlite::{params, types::ValueRef, Row};
@@ -145,6 +147,56 @@ WHERE m.session_id=?1 AND m.seq<=coalesce((
 ORDER BY m.seq,p.seq LIMIT ?5";
 
 impl SqliteRepository {
+    /// Read session and archive metadata in one snapshot. The initial list
+    /// is used to resolve visible projects. A targeted read rechecks at most
+    /// the 500 candidates in a desktop search before results are delivered.
+    /// Cancellation discards any partial list, including archived rows.
+    pub fn search_session_rows(
+        &self,
+        workspace: Option<&str>,
+        ids: Option<&[Uuid]>,
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<(SessionRecord, Option<bool>)>, StorageError> {
+        if cancelled.load(Ordering::Acquire) || ids.is_some_and(<[Uuid]>::is_empty) {
+            return Ok(Vec::new());
+        }
+        if let Some(ids) = ids {
+            if ids.len() > 500 {
+                return Err(rusqlite::Error::InvalidParameterCount(ids.len(), 500).into());
+            }
+        }
+        let subset = ids.map(serde_json::to_string).transpose()?;
+        let db = self.lock()?;
+        let archived = if crate::archive::unarchived_filter(&db)?.is_empty() {
+            "NULL"
+        } else {
+            "(SELECT archived FROM session_archives WHERE session_id=s.id)"
+        };
+        let project = if workspace.is_some() {
+            "s.workspace_path=?1"
+        } else {
+            "?1 IS NULL"
+        };
+        let selected = if ids.is_some() {
+            "s.id IN (SELECT value FROM json_each(?2))"
+        } else {
+            "?2 IS NULL"
+        };
+        let mut statement = db.prepare_cached(&format!(
+            "SELECT s.id,s.parent_id,s.title,s.workspace_path,s.mode,s.model_id,s.created_at,s.updated_at,{archived}
+             FROM sessions s WHERE {project} AND {selected}"
+        ))?;
+        let mut rows = statement.query(params![workspace, subset])?;
+        let mut result = Vec::new();
+        while !cancelled.load(Ordering::Acquire) {
+            let Some(row) = rows.next()? else {
+                return Ok(result);
+            };
+            result.push((raw_session(row)?.into_record()?, row.get(8)?));
+        }
+        Ok(Vec::new())
+    }
+
     /// Visit fields from the exact primary, workspace and archive state
     /// selected by the caller. False skips the entire candidate, including
     /// title matches. The callback runs inside a read snapshot and must not
@@ -155,15 +207,42 @@ impl SqliteRepository {
         archived: bool,
         labels: RecordingSearch,
         budget: &mut SearchBudget,
+        visit: impl FnMut(SearchField<'_>),
+    ) -> Result<bool, StorageError> {
+        self.visit_search_fields_cancellable(
+            expected,
+            archived,
+            labels,
+            budget,
+            &AtomicBool::new(false),
+            visit,
+        )
+    }
+
+    /// Like [`Self::visit_search_fields`], with cancellation checked even for
+    /// private or empty rows which produce no callback. False also means
+    /// the caller must discard all partial results for an interrupted scan.
+    /// Neither the flag nor the field visitor may acquire another lock.
+    pub fn visit_search_fields_cancellable(
+        &self,
+        expected: &SessionRecord,
+        archived: bool,
+        labels: RecordingSearch,
+        budget: &mut SearchBudget,
+        cancelled: &AtomicBool,
         mut visit: impl FnMut(SearchField<'_>),
     ) -> Result<bool, StorageError> {
-        if budget.exhausted()
+        if cancelled.load(Ordering::Acquire)
+            || budget.exhausted()
             || expected.parent_id.is_some()
             || expected.workspace_path.trim().is_empty()
         {
             return Ok(false);
         }
         let mut db = self.lock()?;
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(false);
+        }
         let tx = db.transaction()?;
         let active = crate::archive::unarchived_filter(&tx)?;
         let filter = if archived {
@@ -209,7 +288,13 @@ impl SqliteRepository {
         ])?;
         let mut previous = None;
         let mut call = None::<String>;
-        while let Some(row) = rows.next()? {
+        while !cancelled.load(Ordering::Acquire) {
+            let Some(row) = rows.next()? else {
+                break;
+            };
+            if cancelled.load(Ordering::Acquire) {
+                return Ok(false);
+            }
             budget.rows -= 1;
             if row.get::<_, bool>(4)? {
                 if let Some(text) = call.as_mut() {
@@ -219,6 +304,9 @@ impl SqliteRepository {
             }
             if let Some(text) = call.take() {
                 budget.field(&text, true, None, &mut visit);
+                if cancelled.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
                 if budget.bytes == 0 {
                     break;
                 }
@@ -270,10 +358,13 @@ impl SqliteRepository {
                 break;
             }
         }
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(false);
+        }
         if let Some(text) = call {
             budget.field(&text, true, None, &mut visit);
         }
-        Ok(true)
+        Ok(!cancelled.load(Ordering::Acquire))
     }
 }
 
@@ -712,5 +803,117 @@ mod tests {
             ]
         );
         assert_eq!(db.load_messages(row.id).unwrap(), before);
+    }
+    #[test]
+    fn search_metadata_filters_project_and_rechecks_ids_with_exact_archive_state() {
+        let db = SqliteRepository::open_in_memory().unwrap();
+        let first = db
+            .create_session(&NewSession::new("here", "model"))
+            .unwrap();
+        let other = db
+            .create_session(&NewSession::new("other", "model"))
+            .unwrap();
+        let cancelled = AtomicBool::new(false);
+        let list = |workspace, ids: Option<&[Uuid]>| {
+            db.search_session_rows(workspace, ids, &cancelled).unwrap()
+        };
+        assert_eq!(list(Some("here"), None), [(first.clone(), None)]);
+        assert!(list(Some("other"), Some(&[first.id])).is_empty());
+        assert!(list(None, Some(&[])).is_empty());
+        assert!(db
+            .search_session_rows(None, Some(&[first.id; 501]), &cancelled)
+            .is_err());
+        db.set_session_archived(first.id, true).unwrap();
+        db.set_session_archived(other.id, false).unwrap();
+        assert_eq!(
+            list(None, Some(&[first.id, first.id])),
+            [(first.clone(), Some(true))]
+        );
+        assert_eq!(
+            list(None, Some(&[other.id])),
+            [(other.clone(), Some(false))]
+        );
+        db.update_session_title(first.id, "Changed").unwrap();
+        assert_ne!(list(None, Some(&[first.id]))[0].0, first);
+        db.delete_session(first.id).unwrap();
+        assert!(list(None, Some(&[first.id])).is_empty());
+        cancelled.store(true, Ordering::Release);
+        assert!(list(None, None).is_empty());
+        assert!(list(None, Some(&[other.id])).is_empty());
+    }
+
+    #[test]
+    fn cancelling_search_stops_before_the_next_row_and_discards_partial_results() {
+        let db = SqliteRepository::open_in_memory().unwrap();
+        let owner = db
+            .create_session(&NewSession::new("here", "model"))
+            .unwrap();
+        db.append_message(&Message::new(
+            owner.id,
+            Role::Assistant,
+            vec![MessagePart::ProviderReplay(opencode_core::ProviderReplay {
+                provider: "hidden".into(),
+                data: json!({"note":"private replay"}),
+            })],
+            1,
+        ))
+        .unwrap();
+        let visible = Message::new(
+            owner.id,
+            Role::User,
+            vec![
+                MessagePart::text("start"),
+                MessagePart::recording("audio/wav", "sensitive", Some("first.wav".into())),
+                MessagePart::recording("audio/wav", "sensitive", Some("oversized".into())),
+                MessagePart::text("finish"),
+            ],
+            2,
+        );
+        db.append_message(&visible).unwrap();
+        db.lock()
+            .unwrap()
+            .execute(
+                "UPDATE message_parts SET payload_json=zeroblob(?1) WHERE seq=2 AND message_id=?2",
+                params![(MAX_PART_BYTES + 1) as i64, visible.id.to_string()],
+            )
+            .unwrap();
+        let current = db.get_session(owner.id).unwrap().unwrap();
+        let cancelled = AtomicBool::new(false);
+        let mut work = budget();
+        let mut count = 0;
+        let completed = db
+            .visit_search_fields_cancellable(
+                &current,
+                false,
+                RecordingSearch::FileName,
+                &mut work,
+                &cancelled,
+                |part| {
+                    count += 1;
+                    assert_eq!(part.text, "start");
+                    cancelled.store(true, Ordering::Release);
+                },
+            )
+            .unwrap();
+        assert!(!completed);
+        assert_eq!(count, 1);
+        assert_eq!(work.rows, MAX_ROWS - 2);
+        assert_eq!(work.messages, 20_000 - 2);
+        assert!(!db
+            .visit_search_fields_cancellable(
+                &current,
+                false,
+                RecordingSearch::FileName,
+                &mut work,
+                &cancelled,
+                |_| panic!("cancelled before scan")
+            )
+            .unwrap());
+        assert_eq!(work.rows, MAX_ROWS - 2);
+        let hits = search(&db, &current, false, &mut budget()).unwrap();
+        assert_eq!(
+            hits.iter().map(|hit| hit.2.as_str()).collect::<Vec<_>>(),
+            ["start", "first.wav", "finish"]
+        );
     }
 }

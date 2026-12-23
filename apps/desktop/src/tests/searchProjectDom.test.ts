@@ -3,6 +3,7 @@ import { act, createElement, type ComponentProps } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
+import { searchSessionTranscripts } from '../contract';
 import { hideContextMenu } from '../components/ContextMenu';
 import { SearchView } from '../components/SearchView';
 import { loadPreferences, PREFS_STORAGE_KEY } from '../lib/preferences';
@@ -31,7 +32,25 @@ const [a, b, hidden, archived] = ['Here', 'Away', 'Hidden chat', 'Archived chat'
 const sessions = [a!, b!, hidden!, archived!];
 const find = vi.fn(async (path?: string): Promise<unknown> =>
   sessions.filter((row) => !path || row.workspace_path === path));
-const searchCalls = () => invoke.mock.calls.filter(([name]) => name === 'search_sessions').map(([, args]) => args);
+const searches = () => invoke.mock.calls.filter(([name]) => name === 'search_sessions').map(([, args]) => args);
+const cancellations = () => invoke.mock.calls.filter(([name]) => name === 'cancel_session_search').map(([, args]) => args);
+const searchCalls = () => {
+  const latest = new Map<string, number>();
+  return searches().map(({ request, visibility, ...query }) => {
+    expect(visibility).toEqual({
+      archived: expect.any(Array), hidden: expect.any(Array), pinned: expect.any(Array), omitted: expect.any(Array),
+      showArchived: expect.any(Boolean), showHidden: expect.any(Boolean),
+    });
+    expect(request).toEqual({
+      consumer: expect.stringMatching(/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/),
+      sequence: expect.any(Number),
+    });
+    expect(Number.isSafeInteger(request.sequence)).toBe(true);
+    expect(request.sequence).toBeGreaterThan(latest.get(request.consumer) ?? 0);
+    latest.set(request.consumer, request.sequence);
+    return query;
+  });
+};
 const query = () => document.querySelector<HTMLInputElement>('input[type=search]')!;
 const scope = () => document.querySelector<HTMLSelectElement>('.search-project-select')!;
 const titles = () => [...document.querySelectorAll('.session-result-title')].map((el) => el.textContent);
@@ -69,6 +88,7 @@ beforeEach(() => {
         messages: [userMessage(MESSAGE_ID, 'Private', NOW, a!.id)] });
       case 'get_home_overview': return { workspace_path: here, projects, sessions };
       case 'search_sessions': return find(args?.workspace);
+      case 'cancel_session_search': return null;
       case 'closed_chat_owners': return [{ id: b!.id, workspace_path: other, created_at: b!.created_at }];
       case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
       case 'get_session_archives': return {};
@@ -174,6 +194,44 @@ describe('project-scoped session search', () => {
     expect(searchCalls()).toEqual([]);
   });
 
+  it('leaves direct callers independent and does not cancel a debounced or completed request', async () => {
+    await searchSessionTranscripts('legacy', 4, other);
+    expect(searches()).toEqual([{ query: 'legacy', limit: 4, workspace: other }]);
+    invoke.mockClear();
+    await show({ initialQuery: 'needle' });
+    await change(here);
+    await settle();
+    await change(other);
+    await settle();
+    await act(async () => root.render(null));
+    expect(searchCalls()).toEqual([here, other].map((workspace) => ({ query: 'needle', workspace, limit: SEARCH_RESULT_LIMIT })));
+    expect(cancellations()).toEqual([]);
+  });
+
+  it('cancels the exact in-flight generations on invalid query and unmount, including a late rejection', async () => {
+    let reject!: (reason: unknown) => void;
+    find.mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }));
+    await show({ initialQuery: 'needle' });
+    await settle();
+    await show({ initialQuery: 'n', focusSignal: 2 });
+    const first = searches()[0].request;
+    expect(cancellations()).toEqual([{ request: first }]);
+    await act(async () => reject(new Error('obsolete search')));
+    expect(document.body.textContent).not.toContain('obsolete search');
+    find.mockImplementationOnce(() => new Promise(() => {}));
+    await show({ initialQuery: 'next', focusSignal: 3 });
+    await settle();
+    const second = searches()[1].request;
+    expect(second.consumer).toBe(first.consumer);
+    expect(second.sequence).toBeGreaterThan(first.sequence);
+    await act(async () => root.render(null));
+    expect(cancellations()).toEqual([{ request: first }, { request: second }]);
+    await show({ initialQuery: 'next' });
+    await settle();
+    expect(searches()[2].request.consumer).not.toBe(first.consumer);
+    expect(searchCalls().map((args) => args.query)).toEqual(['needle', 'next', 'next']);
+  });
+
   it('keys a query by its project, rejecting late global replies without moving the caret or changing the query', async () => {
     let finish!: (result: unknown) => void;
     find.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
@@ -192,6 +250,8 @@ describe('project-scoped session search', () => {
     expect(titles()).toEqual([]);
     await settle();
     expect(titles()).toEqual(['Here']);
+    expect(cancellations()).toEqual([{ request: searches()[0].request }]);
+    expect(new Set(searches().map(({ request }) => request.consumer)).size).toBe(1);
     const global = { query: 'needle', limit: SEARCH_RESULT_LIMIT };
     expect(searchCalls()).toEqual([global, { ...global, workspace: other }, { ...global, workspace: here }]);
   });
@@ -612,5 +672,115 @@ describe('local project names on verified project rows', () => {
     await click(save);
     expect(document.querySelector('#project-name-error')?.textContent).toContain('project changed');
     expect(loadProjectNames().size).toBe(0);
+  });
+});
+
+describe('server-filtered session pages', () => {
+  const ids = (seed: string) => Array.from({ length: 55 }, (_, i) =>
+    seed.repeat(8) + '-1111-4111-8111-' + String(i).padStart(12, '0'));
+  const archivedBatch = ids('a');
+  const hiddenBatch = ids('b');
+  const page = {
+    hits: [{ ...b!, archived: false }], hidden_count: 55, archived_count: 55,
+  };
+  const setup = {
+    initialQuery: 'needle', initialWorkspace: other, pinnedIds: [b!.id],
+    archivedIds: archivedBatch, hiddenIds: hiddenBatch,
+    pendingDeletedIds: [a!.id], hiddenEmptyIds: [a!.id, hidden!.id],
+  };
+  const toggle = '.search-archived-toggle:not(.search-hidden-toggle)';
+
+  it('keeps App search usable with old preference IDs without changing the saved overlay', async () => {
+    const old = {
+      pinned: ['old-pin', b!.id], archived: ['old-archive', archived!.id], hidden: ['old-hidden', hidden!.id],
+      unread: [], muted: [],
+    };
+    localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify(old));
+    await act(async () => root.render(createElement(App)));
+    await key(window, 'F', { ctrlKey: true, shiftKey: true, code: 'KeyF' });
+    await act(async () => {
+      const field = query();
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, 'needle');
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await settle();
+    expect(searchCalls()).toEqual([{ query: 'needle', limit: SEARCH_RESULT_LIMIT }]);
+    expect(searches()[0].visibility).toEqual({
+      pinned: [b!.id], archived: [archived!.id], hidden: [hidden!.id], omitted: [],
+      showHidden: false, showArchived: false,
+    });
+    expect(titles()).toEqual(['Away', 'Here']);
+    expect(JSON.parse(localStorage.getItem(SESSION_STATE_STORAGE_KEY)!)).toEqual(old);
+  });
+
+  it('sends the exact eligible sets, shows a hit beyond the first 50, and labels database-only archives', async () => {
+    find.mockResolvedValueOnce(page);
+    await show(setup);
+    await settle();
+    expect(titles()).toEqual(['Away']);
+    expect(document.querySelector('.search-hidden-toggle')?.textContent).toContain('(55)');
+    expect(document.querySelector(toggle)?.textContent).toContain('(55)');
+    expect(searches()[0].visibility).toEqual({
+      archived: archivedBatch, hidden: hiddenBatch, pinned: [b!.id], omitted: [a!.id, hidden!.id],
+      showArchived: false, showHidden: false,
+    });
+    expect(searchCalls()).toEqual([{ query: 'needle', limit: SEARCH_RESULT_LIMIT, workspace: other }]);
+    await show({ ...setup, archivedIds: archivedBatch.slice().reverse() });
+    await settle();
+    expect(searches()).toHaveLength(1);
+    find.mockResolvedValueOnce({ ...page, hits: [{ ...archived!, archived: true }] });
+    await click(toggle);
+    expect(titles()).toEqual([]);
+    await settle();
+    expect(searches()[1].visibility).toEqual({ ...searches()[0].visibility, showArchived: true });
+    expect(titles()).toEqual(['Archived chat']);
+    expect(document.querySelector('button[aria-label="Unarchive Archived chat"]')).not.toBeNull();
+    expect(document.querySelector('.session-result-row')?.getAttribute('aria-label')).toContain('Archived');
+  });
+
+  it('cancels and discards stale filtered pages when the pending, empty, hidden or pinned overlay changes', async () => {
+    let finish!: (result: unknown) => void;
+    find.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    await show(setup);
+    await settle();
+    const next = { ...setup, pendingDeletedIds: [b!.id], hiddenEmptyIds: [], hiddenIds: [b!.id], pinnedIds: [] };
+    await show(next);
+    expect(cancellations()).toEqual([{ request: searches()[0].request }]);
+    find.mockResolvedValueOnce({ hits: [], archived_count: 0, hidden_count: 0 });
+    await settle();
+    expect(searches()[1].visibility).toEqual({
+      ...searches()[0].visibility, hidden: [b!.id], omitted: [b!.id], pinned: [],
+    });
+    await act(async () => finish(page));
+    expect(titles()).toEqual([]);
+    expect(document.querySelector(toggle)?.textContent).toContain('(0)');
+    expect(document.querySelector('.search-hidden-toggle')?.textContent).toContain('(0)');
+    expect(document.body.textContent).not.toContain('A match');
+    find.mockResolvedValueOnce(page);
+    await show(setup);
+    await settle();
+    expect(titles()).toEqual(['Away']);
+    expect(searches()).toHaveLength(3);
+    expect(searches()[2].request.sequence).toBeGreaterThan(searches()[1].request.sequence);
+  });
+
+  it('never renders disallowed rows or falls back to an unfiltered request after a bad response', async () => {
+    find.mockResolvedValueOnce({ ...page, hits: [{ ...hidden!, archived: false }] });
+    await show(setup);
+    await settle();
+    expect(document.querySelector('.search-error')).not.toBeNull();
+    expect(document.body.textContent).not.toMatch(/Hidden chat|A match/);
+    expect(searches()).toHaveLength(1);
+    expect(searches()[0].visibility.omitted).toContain(hidden!.id);
+    await show({ ...setup, hiddenIds: ['invalid'] });
+    await settle();
+    expect(searches()).toHaveLength(1);
+    expect(document.querySelector('.search-error')?.textContent).toContain('filters');
+    find.mockRejectedValueOnce(new Error('Please refresh'));
+    await show(setup);
+    await settle();
+    expect(searches()).toHaveLength(2);
+    expect(searches()[1].visibility).toEqual(searches()[0].visibility);
+    expect(document.querySelector('.search-error')?.textContent).toContain('Please refresh');
   });
 });

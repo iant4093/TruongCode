@@ -175,24 +175,6 @@ pub fn merge_model_catalogs(base: &ModelCatalog, overlay: &ModelCatalog) -> Mode
     catalog
 }
 
-/// Load the user overlay `models.toml` next to the global config, if present.
-/// A missing file is `Ok(None)`; malformed TOML carries the user file's path.
-fn load_user_catalog(path: &Path) -> Result<Option<ModelCatalog>, ConfigError> {
-    match std::fs::read_to_string(path) {
-        Ok(source) => toml::from_str(&source)
-            .map(Some)
-            .map_err(|error| ConfigError::Parse {
-                path: path.to_path_buf(),
-                message: error.to_string(),
-            }),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(source) => Err(ConfigError::Read {
-            path: path.to_path_buf(),
-            source,
-        }),
-    }
-}
-
 /// Load the catalog configured by `paths`.
 ///
 /// An explicit [`ConfigPaths::model_catalog`] override replaces the bundled
@@ -201,13 +183,42 @@ fn load_user_catalog(path: &Path) -> Result<Option<ModelCatalog>, ConfigError> {
 /// exists. A malformed overlay is a clean [`ConfigError::Parse`] naming the
 /// user file; absent overlays leave the bundled catalog untouched.
 pub fn catalog_for(paths: &ConfigPaths) -> Result<ModelCatalog, ConfigError> {
+    let path = paths
+        .model_catalog
+        .clone()
+        .unwrap_or_else(|| paths.user_model_catalog());
+    let source = match std::fs::read_to_string(&path) {
+        Ok(text) => Some(text),
+        Err(e) if paths.model_catalog.is_none() && e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(source) => return Err(ConfigError::Read { path, source }),
+    };
+    catalog_from_source(paths, source.as_deref())
+}
+
+/// Apply the same precedence and validation as [`catalog_for`] to one
+/// already-read source. `None` represents an absent optional user overlay.
+/// Callers verifying a live route can inspect the exact bytes they read
+/// without opening a potentially changed file a second time.
+pub fn catalog_from_source(
+    paths: &ConfigPaths,
+    source: Option<&str>,
+) -> Result<ModelCatalog, ConfigError> {
     let mut catalog = if let Some(explicit) = paths.model_catalog.as_deref() {
-        load_model_catalog(Some(explicit))?
+        let text = source.ok_or_else(|| ConfigError::Read {
+            path: explicit.to_owned(),
+            source: std::io::ErrorKind::NotFound.into(),
+        })?;
+        parse_catalog_at(text, explicit)?
     } else {
         let bundled = load_model_catalog(None)?;
-        match load_user_catalog(&paths.user_model_catalog())? {
-            Some(overlay) => merge_model_catalogs(&bundled, &overlay),
-            None => bundled,
+        if let Some(text) = source {
+            let overlay = toml::from_str(text).map_err(|error| ConfigError::Parse {
+                path: paths.user_model_catalog(),
+                message: error.to_string(),
+            })?;
+            merge_model_catalogs(&bundled, &overlay)
+        } else {
+            bundled
         }
     };
     // A stale or malformed mapping must never silently send the local

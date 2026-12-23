@@ -1822,7 +1822,8 @@ html[data-resolved-scheme='light'] .md-body th {
   white-space: nowrap;
 }
 
-.tool-view-diff {
+.tool-view-diff,
+.tool-view-file {
   flex: none;
   display: inline-flex;
   align-items: center;
@@ -1839,14 +1840,36 @@ html[data-resolved-scheme='light'] .md-body th {
   transition: background-color 110ms ease, color 110ms ease;
 }
 
-.tool-view-diff:hover {
+.tool-view-diff:hover,
+.tool-view-file:hover {
   background: rgba(255, 255, 255, 0.05);
   color: var(--text-primary);
 }
 
-.tool-view-diff:focus-visible {
+.tool-view-diff:focus-visible,
+.tool-view-file:focus-visible {
   outline: 2px solid #aaa;
   outline-offset: 2px;
+}
+
+.tool-summary-row:has(.tool-view-file) {
+  container: tool-summary / inline-size;
+}
+
+.tool-view-file {
+  margin-left: -3px;
+}
+
+@container tool-summary (max-width: 360px) {
+  .tool-view-file span {
+    display: none;
+  }
+}
+
+@container tool-summary (max-width: 255px) {
+  .tool-view-diff span {
+    display: none;
+  }
 }
 
 .tool-steps {
@@ -7331,6 +7354,37 @@ html[data-resolved-scheme='light'] .move-target-glyph {
 .settings-unavailable {
   margin-top: 12px;
 }
+
+.settings-approvals {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  margin-top: 12px;
+  padding: 12px 14px;
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.settings-approvals :is(p, h3, ul) { margin: 0; }
+.settings-approvals ul { padding: 0; list-style: none; }
+.settings-approvals li { border-top: 1px solid var(--border-subtle); padding: 8px 0; }
+.settings-approvals .mono { white-space: pre-wrap; color: var(--text-secondary); }
+.settings-approvals [role='status']:empty { display: none; }
+
+.settings-approvals-line,
+.settings-approvals-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.settings-approvals-line span { flex: 1 1 140px; }
+.settings-approvals-confirm { justify-content: flex-start; margin-top: 8px; }
+.settings-approvals-confirm p { flex-basis: 100%; }
+.settings-approvals-confirm .button.button-danger-quiet { color: var(--danger-text); }
 
 .settings-permission-card {
   margin-top: 12px;

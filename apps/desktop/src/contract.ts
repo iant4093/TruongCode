@@ -526,7 +526,7 @@ export interface SessionSearchSnippet {
  * One ranked session hit from `search_sessions`. Flat on the wire
  * (`#[serde(flatten)]`), so it is directly usable as a `HomeSession` row.
  * `match_count`/source counts are capped at 999 by the host; matches include
- * archived sessions (the view applies its own pin/archive overlay).
+ * all archive states unless the caller supplies visibility filters.
  */
 export interface SessionSearchHit extends HomeSession {
   /** Total non-overlapping matches across title, message and tool content. */
@@ -1978,11 +1978,51 @@ export function searchSessionTranscripts(
   query: string,
   limit = 50,
   workspace?: string,
+  request?: SessionSearchRequest,
 ): Promise<SessionSearchHit[]> {
   // The host accepts exact Home project keys and scopes before ranking.
   return invoke<SessionSearchHit[]>('search_sessions', {
-    query, limit, ...(workspace === undefined ? {} : { workspace }),
+    query, limit, ...(workspace === undefined ? {} : { workspace }), ...(request ? { request } : {}),
   });
+}
+
+/** Overlay for a single view. All ID lists are unique and bounded. */
+export interface SessionSearchVisibility {
+  hidden: string[];
+  archived: string[];
+  pinned: string[];
+  omitted: string[];
+  showArchived: boolean;
+  showHidden: boolean;
+}
+
+export interface VisibleSessionSearch {
+  hits: (SessionSearchHit & { archived: boolean })[];
+  archived_count: number;
+  hidden_count: number;
+}
+
+/** Older hosts return the unfiltered array. Never retry a rejected search without its filters. */
+export function searchVisibleSessions(
+  query: string,
+  limit: number,
+  workspace: string | undefined,
+  request: SessionSearchRequest,
+  visibility: SessionSearchVisibility,
+): Promise<VisibleSessionSearch | SessionSearchHit[]> {
+  return invoke('search_sessions', {
+    query, limit, ...(workspace === undefined ? {} : { workspace }), request, visibility,
+  });
+}
+
+/** A generation belongs to exactly one mounted search view. */
+export interface SessionSearchRequest {
+  consumer: string;
+  sequence: number;
+}
+
+export function cancelSessionSearch(request: SessionSearchRequest): Promise<void> {
+  return invoke<void>('cancel_session_search', { request });
 }
 
 /**
@@ -2737,6 +2777,24 @@ export function deleteCustomSkill(
   scope: CustomSkillScope,
 ): Promise<SettingsOverview> {
   return invoke<SettingsOverview>('delete_custom_skill', { id, scope });
+}
+
+/** Explicit project review. No allow patterns or targets cross this boundary. */
+export interface ProjectApprovalPreview {
+  review_id: string;
+  groups: { group: string; count: number }[];
+}
+
+export function previewProjectApprovals(workspace: string): Promise<ProjectApprovalPreview> {
+  return invoke('preview_project_approvals', { request: { workspace_path: workspace } });
+}
+
+export function forgetProjectApprovals(
+  workspace: string, reviewId: string, group: string,
+): Promise<{ removed: number }> {
+  return invoke('forget_project_approvals', {
+    request: { workspace_path: workspace, review_id: reviewId, group },
+  });
 }
 
 /**

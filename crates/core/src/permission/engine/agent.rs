@@ -166,10 +166,11 @@ impl AgentPermissionRequester {
         // elsewhere in a list or substitution, including under --yes.
         if !self.policy.is_narrowing_only()
             && action == PermissionAction::Shell
-            && shell::component_denied(
-                &self.engine.state.rules_read(),
-                shell::Policy::Engine,
-                target,
+            && self.engine.with_current_rules(
+                action,
+                &super::normalize_target(target),
+                true,
+                |rules| shell::component_denied(rules, shell::Policy::Engine, target),
             )
         {
             return Some(PermissionEffect::Deny);

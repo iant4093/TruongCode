@@ -32,6 +32,8 @@ import type {
 } from '../contract';
 import { pickOpencodeMcpFile, previewOpencodeMcpImport } from '../contract';
 import { copyToClipboard } from '../lib/clipboard';
+import type { ProjectApprovalControls } from '../lib/projectApprovals';
+import { ApprovalReviewCard } from './ApprovalReviewCard';
 import { describeError } from '../lib/format';
 import {
   MAX_CHORDS_PER_ACTION,
@@ -281,6 +283,7 @@ export function PermissionsPanel({
   overview,
   loading,
   error,
+  projectApprovals,
   pendingAction,
   actionError,
   onRetry,
@@ -296,6 +299,7 @@ export function PermissionsPanel({
   overview: SettingsOverview | null;
   loading: boolean;
   error: string | null;
+  projectApprovals?: ProjectApprovalControls;
   pendingAction: string | null;
   actionError: string | null;
   onRetry: () => void;
@@ -375,6 +379,13 @@ export function PermissionsPanel({
               Update installing — locked.
             </p>
           )}
+          {projectApprovals && (
+            <ApprovalReviewCard
+              key={projectApprovals.owner}
+              controls={projectApprovals}
+              overview={overview}
+            />
+          )}
           <div className="card settings-permission-card">
             <div className="settings-permission-list">
               {PERMISSION_ACTION_META.map((meta) => {
@@ -399,7 +410,7 @@ export function PermissionsPanel({
                   >
                     <div className="settings-permission-line">
                       <div className="settings-permission-copy">
-                        <div className="settings-settings-permission-label-row">
+                        <div className="settings-permission-label-row">
                           <span className="settings-permission-label">{meta.label}</span>
                           <code className="settings-permission-key">{meta.action}</code>
                           <span className="settings-permission-current" title={currentMeta.hint}>
@@ -414,7 +425,7 @@ export function PermissionsPanel({
                         )}
                       </div>
                       <div
-                        className={`settings-settings-permission-choices is-${current}`}
+                        className={`settings-permission-choices is-${current}`}
                         role="radiogroup"
                         aria-label={`${meta.label} permission`}
                         aria-busy={pending || undefined}

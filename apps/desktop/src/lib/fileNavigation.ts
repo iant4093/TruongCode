@@ -12,7 +12,8 @@ export interface FileNavigation {
   workspace: string;
   /** Review jumps require an active session. Source links work without one. */
   sessionId?: string | null;
-  open: (target: ReplyTarget | ToolChangeTarget, anchor: HTMLElement) => void;
+  /** Tool sources must still belong to the exact displayed call when activated. */
+  open: (target: ReplyTarget | ToolChangeTarget, anchor: HTMLElement, tool?: ToolStepView) => void;
 }
 
 const UNSAFE = /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/u;

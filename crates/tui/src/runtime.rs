@@ -121,6 +121,7 @@ use chat_models::ChatModels;
 mod child_models;
 mod decisions;
 mod history;
+mod live_provider;
 pub(crate) mod model_choice;
 mod model_directory;
 pub use model_choice::NewChatModel;
@@ -678,8 +679,19 @@ impl RuntimeDecisions {
                 .map(|_record| ())
                 .map_err(|error| PermissionError::Other(error.to_string()))
         });
-        let engine =
-            PermissionEngine::new(events.clone(), rules, mode)?.with_approval_hook(approval_hook);
+        let check_workspace = workspace_key.to_owned();
+        let check_repository = repository.clone();
+        let engine = PermissionEngine::new(events.clone(), rules, mode)?
+            .with_approval_hook(approval_hook)
+            .with_approval_check(Arc::new(move |action, pattern| {
+                check_repository
+                    .approval_effect(&check_workspace, action, pattern)
+                    .map_err(|_| {
+                        PermissionError::Other(
+                            "Could not verify the saved project approval.".into(),
+                        )
+                    })
+            }));
         let permission_engine = Arc::new(engine);
         let engine_requester: Arc<dyn PermissionRequester> = permission_engine.clone();
         let permission_requester: Arc<dyn PermissionRequester> =
@@ -1522,15 +1534,24 @@ impl Runtime {
         let provider = if resolved.provider.id == self.model.provider {
             Arc::clone(&self.provider)
         } else {
-            let key = self
-                .loaded
-                .resolve_api_key_for_provider(&resolved.provider.id)
-                .map_err(|error| {
-                    format!(
-                        "Model `{model_id}` uses provider `{}`, which is unavailable: {error}",
-                        resolved.provider.id
-                    )
-                })?;
+            let key = live_provider::key(
+                &self.loaded.paths,
+                self.loaded.config.permission_rules(),
+                resolved.provider,
+                resolved.model,
+                |_| true,
+                || {
+                    self.loaded
+                        .resolve_api_key_for_provider(&resolved.provider.id)
+                },
+            )
+            .map_err(|error| match error {
+                live_provider::KeyError::Stale => live_provider::STALE.to_owned(),
+                live_provider::KeyError::Unavailable(error) => format!(
+                    "Model `{model_id}` uses provider `{}`, which is unavailable: {error}",
+                    resolved.provider.id
+                ),
+            })?;
             build_provider(
                 resolved.provider,
                 &key,

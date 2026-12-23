@@ -9,6 +9,9 @@ import {
   SEARCH_QUERY_MAX_CHARS,
   SEARCH_RESULT_LIMIT,
   archivedSearchHitCount,
+  checkedSearchPage,
+  searchFilterKey,
+  searchPreferenceIds,
   hiddenSearchHitCount,
   highlightSegments,
   matchCountLabel,
@@ -411,5 +414,71 @@ describe('targeting a message from Search', () => {
       [other, userMessage(MESSAGE_ID, 'Updated request')],
       [other, assistantMessage(MESSAGE_ID, [{ type: 'reasoning', text: 'Composer' }])],
     ]) expect(matchesSearchMessage(target, messages)).toBe(false);
+  });
+});
+
+describe('bounded session search filters', () => {
+  const options = {
+    archivedIds: [SESSION_ID_2], pinnedIds: [SESSION_ID], hiddenIds: [SESSION_ID_2],
+    showArchived: false, showHidden: false,
+  };
+  const filters = {
+    archived: [SESSION_ID_2], pinned: [SESSION_ID], hidden: [SESSION_ID_2], omitted: [] as string[],
+    showArchived: false, showHidden: false,
+  };
+
+  it('normalizes stale local preference IDs without mutating or clipping valid filters', () => {
+    const id = 'baadca11-1111-4111-8111-abcdefabcdef';
+    const ids = Object.freeze(['old-chat', id.toUpperCase(), id, '00000000-0000-0000-0000-000000000000', SESSION_ID]);
+    expect(searchPreferenceIds(ids)).toEqual([id, SESSION_ID]);
+    expect(ids[1]).toBe(id.toUpperCase());
+    const many = Array.from({ length: 501 }, (_, i) => 'aaaaaaaa-1111-4111-8111-' + String(i).padStart(12, '0'));
+    const valid = searchPreferenceIds(['stale', ...many]);
+    expect(valid).toEqual(many);
+    expect(searchFilterKey({ ...options, hiddenIds: valid }, [], [])).toBeNull();
+    expect(searchFilterKey(options, ['stale'], [])).toBeNull();
+    expect(searchFilterKey(options, [], ['stale'])).toBeNull();
+  });
+
+  it('canonicalizes sets, deduplicates pending and idle IDs, and never truncates invalid filters', () => {
+    const pending = [SESSION_ID_2, SESSION_ID];
+    const key = searchFilterKey(options, pending, [SESSION_ID]);
+    expect(JSON.parse(key!)).toEqual({ ...filters, omitted: [SESSION_ID, SESSION_ID_2] });
+    expect(searchFilterKey(options, [SESSION_ID], pending)).toBe(key);
+    expect(pending).toEqual([SESSION_ID_2, SESSION_ID]);
+    for (const id of ['not-an-id', SESSION_ID + ' ', '00000000-0000-0000-0000-000000000000']) {
+      expect(searchFilterKey(options, [id], [])).toBeNull();
+    }
+    const ids = Array.from({ length: 8193 }, (_, i) => 'aaaaaaaa-1111-4111-8111-' + String(i).padStart(12, '0'));
+    expect(searchFilterKey({ ...options, archivedIds: ids.slice(0, 8192) }, [], [])).not.toBeNull();
+    expect(searchFilterKey({ ...options, hiddenIds: ids.slice(0, 501) }, [], [])).toBeNull();
+    expect(searchFilterKey({ ...options, pinnedIds: ids.slice(0, 501) }, [], [])).toBeNull();
+    expect(searchFilterKey({ ...options, archivedIds: ids }, [], [])).toBeNull();
+    expect(searchFilterKey(options, ids, [])).toBeNull();
+  });
+
+  it('checks modern pages for excluded rows, valid counts, stable identity and the response limit', () => {
+    const visible = { ...hit({ id: SESSION_ID }), archived: false };
+    const archived = { ...hit({ id: SESSION_ID_2 }), archived: true };
+    const result = { hits: [visible], archived_count: 10, hidden_count: 5 };
+    expect(checkedSearchPage(result, filters)).toEqual({
+      hits: [visible], counts: { archived: 10, hidden: 5, archivedRows: [] },
+    });
+    expect(checkedSearchPage([visible], filters)).toEqual({ hits: [visible], counts: null });
+    for (const bad of [
+      { ...result, hidden_count: -1 }, { ...result, archived_count: 0.5 }, { ...result, hidden_count: 501 },
+      { ...result, hits: [archived] }, { ...result, hits: [visible, visible] },
+      { ...result, hits: [{ ...visible, parent_id: SESSION_ID_2 }] },
+      { ...result, hits: [{ ...visible, id: '' }] },
+      { ...result, hits: [{ ...archived, archived: false }] },
+      { ...result, hits: Array.from({ length: 51 }, (_, i) => ({
+        ...visible, id: 'bbbbbbbb-1111-4111-8111-' + String(i).padStart(12, '0'),
+      })) },
+    ]) expect(() => checkedSearchPage(bad, filters)).toThrow('search results changed');
+    const all = { ...filters, showHidden: true, showArchived: true };
+    expect(() => checkedSearchPage(result, { ...all, omitted: [SESSION_ID] })).toThrow();
+    expect(() => checkedSearchPage({ ...result, hits: [archived], archived_count: 0 }, all)).toThrow();
+    expect(() => checkedSearchPage({ ...result, hits: [archived], hidden_count: 0 }, all)).toThrow();
+    expect(checkedSearchPage({ ...result, hits: [archived] }, all).counts?.archivedRows).toEqual([SESSION_ID_2]);
   });
 });

@@ -101,6 +101,7 @@ pub(crate) mod goal;
 pub(crate) mod jobs;
 pub(crate) mod markdown_export;
 pub(crate) mod opencode_settings;
+pub(crate) mod project_approvals;
 pub(crate) mod recording_export;
 mod reload;
 pub use draft_picks::DraftSelection;
@@ -750,6 +751,7 @@ struct Inner {
     request_draft: std::sync::Weak<request_draft::Owner>,
     mcp_preview: Option<mcp_apps::Lease>,
     settings_import: opencode_settings::Slot,
+    project_approvals: project_approvals::Slot,
     pending_import: Option<session_imports::Review>,
     aside: Option<aside::Slot>,
     goal_review: Option<goal::Ticket>,
@@ -857,6 +859,7 @@ impl Inner {
             request_draft: std::sync::Weak::new(),
             mcp_preview: None,
             settings_import: Default::default(),
+            project_approvals: Default::default(),
             pending_import: None,
             aside: None,
             goal_review: None,
@@ -1366,6 +1369,7 @@ pub struct AppRuntime {
     activity: crate::activity::Activity,
     review_window: std::sync::atomic::AtomicU64,
     recording_save: Mutex<()>,
+    pub(crate) searches: crate::session_search::SearchGate,
     handle: std::sync::Weak<Self>,
     options: DesktopOptions,
     sink: Arc<dyn EventSink>,
@@ -2350,6 +2354,7 @@ impl AppRuntime {
             activity,
             review_window: std::sync::atomic::AtomicU64::new(0),
             recording_save: Mutex::new(()),
+            searches: crate::session_search::SearchGate::default(),
             handle: handle.clone(),
             options,
             sink,
@@ -4425,10 +4430,76 @@ impl AppRuntime {
         limit: Option<u32>,
         workspace: Option<&str>,
     ) -> Result<Vec<crate::session_search::SessionSearchHit>, String> {
-        let runtime = self.require_runtime().await?;
-        let rows = self.history_rows(&runtime).await?;
-        let (_, candidates) = visible_history(runtime.as_ref(), workspace, rows)?;
-        crate::session_search::search_sessions(&runtime.repository, &candidates, query, limit)
+        self.search_sessions_for(query, limit, workspace, None)
+            .await
+    }
+
+    pub(crate) async fn search_sessions_for(
+        &self,
+        query: &str,
+        limit: Option<u32>,
+        workspace: Option<&str>,
+        request: Option<(&str, crate::session_search::SearchRequest)>,
+    ) -> Result<Vec<crate::session_search::SessionSearchHit>, String> {
+        match self
+            .search_sessions_reply(query, limit, workspace, request, None)
+            .await?
+        {
+            crate::session_search::SearchReply::Legacy(hits) => Ok(hits),
+            _ => Err("Unexpected search result.".into()),
+        }
+    }
+
+    pub(crate) async fn search_sessions_reply(
+        &self,
+        query: &str,
+        limit: Option<u32>,
+        workspace: Option<&str>,
+        request: Option<(&str, crate::session_search::SearchRequest)>,
+        visibility: Option<crate::session_search::SearchVisibility>,
+    ) -> Result<crate::session_search::SearchReply, String> {
+        const CHANGED: &str = "The project changed. Search again.";
+        let task = self.searches.start(request)?;
+        let (runtime, reserved) = {
+            let state = self.inner.lock().await;
+            if state.transitioning || state.display_switching {
+                return Err(CHANGED.into());
+            }
+            match &state.runtime {
+                Some(runtime) if !state.retired => (Arc::clone(runtime), state.goal_reservation()),
+                _ => return Err(state.unavailable_error()),
+            }
+        };
+        let scan = crate::session_search::SearchScan {
+            visibility,
+            query: crate::session_search::normalize_query(query),
+            workspace: workspace.map(str::to_owned),
+            limit,
+            reserved,
+            #[cfg(test)]
+            before_delivery: self
+                .searches
+                .before_delivery
+                .lock()
+                .map_err(|_| CHANGED)?
+                .take(),
+        };
+        let owner = Arc::clone(&runtime);
+        let result = task.run(move |cancelled| scan.run(&owner, cancelled)).await;
+        let state = self.inner.lock().await;
+        task.check()?;
+        if state.retired
+            || state.transitioning
+            || state.display_switching
+            || state.goal_reservation() != reserved
+            || !state
+                .runtime
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &runtime))
+        {
+            return Err(CHANGED.into());
+        }
+        result
     }
 
     /// Open a session from any workspace and make it active (T70).

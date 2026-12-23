@@ -21,7 +21,7 @@ use std::io::{self, IsTerminal, Write};
 
 use serde::Serialize;
 
-use opencode_integrations::config::{catalog_for, provider_key_env_aliases};
+use opencode_integrations::config::{catalog_for, provider_auth_env_aliases};
 
 use crate::cli::{CliError, ListArgs};
 use crate::runtime::{self, EXIT_SUCCESS};
@@ -86,7 +86,7 @@ pub async fn list_command(args: ListArgs) -> Result<i32, CliError> {
     let mut listed: BTreeSet<String> = BTreeSet::new();
     for spec in &catalog.providers {
         listed.insert(spec.id.clone());
-        let aliases: Vec<String> = provider_key_env_aliases(&spec.id)
+        let aliases: Vec<String> = provider_auth_env_aliases(spec)
             .iter()
             .map(|name| (*name).to_owned())
             .collect();
@@ -338,7 +338,7 @@ fn first_present_env(catalog: &opencode_core::ModelCatalog, provider: &str) -> O
     if env_present(&spec.api_key_env) {
         return Some(spec.api_key_env.clone());
     }
-    provider_key_env_aliases(&spec.id)
+    provider_auth_env_aliases(spec)
         .iter()
         .find(|name| env_present(name))
         .map(|name| (*name).to_owned())

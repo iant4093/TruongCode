@@ -169,6 +169,8 @@ import {
   setModel,
   setMcpServerEnabled,
   setPermission,
+  previewProjectApprovals,
+  forgetProjectApprovals,
   setWebsearchProvider,
   setReasoningEffort,
   replaySessionArchives,
@@ -383,7 +385,7 @@ import { PinFolderDialog, type PinControls, type PinDialog } from './components/
 import { movePin, type PinDestination, type PinGesture, type PinTarget } from './lib/pinOrder';
 import { editPinFolders, samePin, type PinEdit, type PinFolder, type PinOwner } from './lib/pinFolders';
 import { SearchView } from './components/SearchView';
-import { matchesSearchMessage, type SearchTarget } from './lib/search';
+import { matchesSearchMessage, searchPreferenceIds, type SearchTarget } from './lib/search';
 import { SessionTabsStrip } from './components/SessionTabsStrip';
 import { TabSectionDialog, type TabSectionTarget } from './components/TabSectionDialog';
 import { TabSnoozeDialog, returnTime, type SnoozeChoice } from './components/TabMenu';
@@ -619,6 +621,7 @@ import {
 } from './lib/settings';
 import { movedFamily, type MoveReview } from './lib/moveReview';
 import { permissionActionLabel } from './lib/permission';
+import type { ProjectApprovalControls } from './lib/projectApprovals';
 import {
   ACCEPT_ALL_IN_CHAT_TOAST,
   NEW_CHAT_ACCESS_KEY,
@@ -829,7 +832,7 @@ import { subscribeToasts } from './lib/toastBus';
 import { watchToastPlacement } from './lib/toastPlacement';
 import { isTauri, openExternalUrl } from './lib/tauri';
 import type { FileNavigation } from './lib/fileNavigation';
-import type { ToolChangeRequest } from './lib/toolChange';
+import { matchesTimelineFile, type ToolChangeRequest } from './lib/toolChange';
 import type { FilesReviewRequest } from './lib/reviewFile';
 import type { FilesReviewTarget } from './contract';
 import { normalizeBrowserUrl } from './lib/browser';
@@ -3118,7 +3121,7 @@ export function App() {
   const browserTriggerRef = useRef<HTMLButtonElement | null>(null);
   const reviewWasBusyRef = useRef(false);
   const fileViewerRequestRef = useRef(0);
-  const pendingDiagnostic = useRef<{ workspace: string; path: string; changed: boolean } | null>(null);
+  const pendingSource = useRef<{ workspace: string; path: string; changed: boolean } | null>(null);
   const filePositions = useRef(new Map<string, FilePosition>());
   // T105: debounce scheduler for `workspace-files-changed` matches. Created once;
   // the callbacks read the latest state through `ref` and re-check both the
@@ -5371,6 +5374,49 @@ export function App() {
     }
   }
 
+  // Only the main Settings view can request a project review. Share the
+  // permission write lock with global rules, but never rebuild the overview
+  // or change a chat's access mode when removing remembered approvals.
+  function projectApprovals(): ProjectApprovalControls | undefined {
+    if (!isTauri() || state.view !== 'settings' || state.settingsTab !== 'permissions') return undefined;
+    const workspace = state.board.workspacePath;
+    const action = 'project-approvals';
+    function locked(s: AppState) {
+      const overview = s.settingsOverview;
+      return !isTauri() || s.view !== 'settings' || s.settingsTab !== 'permissions' ||
+        s.composerOwner !== state.composerOwner || s.selectionRevision !== state.selectionRevision ||
+        !sameSetupDraft(state, s.board) || !validAccessWorkspace(workspace) ||
+        s.settingsWorkspace !== workspace || !overview || overview !== state.settingsOverview ||
+        (overview.openai_decisions_workspace !== undefined && overview.openai_decisions_workspace !== workspace) ||
+        (overview.google_decisions_workspace !== undefined && overview.google_decisions_workspace !== workspace) ||
+        (overview.compatible_skills_workspace !== undefined && overview.compatible_skills_workspace !== workspace) ||
+        s.settingsLoading || s.settingsError !== null || s.board.busy || runningSessionIdsOf(s.board).length > 0 ||
+        s.worktreeBusy !== null || s.paletteOpen || s.compactionPending || s.autoResumePending ||
+        s.websearchProviderPending || settingsChangeLocked(s) ||
+        (s.permissionPending !== null && s.permissionPending !== action);
+    }
+    async function run<T>(request: () => Promise<T>): Promise<T | null> {
+      if (locked(ref.current) || ref.current.permissionPending !== null) return null;
+      const sequence = settingsSeqRef.current;
+      update((s) => ({ ...s, permissionPending: action }));
+      try {
+        const result = await request();
+        return sequence === settingsSeqRef.current && ref.current.permissionPending === action &&
+          !locked(ref.current) ? result : null;
+      } catch {
+        return null;
+      } finally {
+        update((s) => s.permissionPending === action ? { ...s, permissionPending: null } : s);
+      }
+    }
+    return {
+      workspace, owner: state.composerOwner + '/' + state.selectionRevision,
+      locked: locked(state), pending: state.permissionPending === action,
+      preview: () => run(() => previewProjectApprovals(workspace)),
+      forget: (id, group) => run(() => forgetProjectApprovals(workspace, id, group)),
+    };
+  }
+
   // Save one global permission action (Allow/Ask/Deny). The host writes the
   // global config, rebuilds the permission engine live and returns the updated
   // overview; an active turn refuses the change cleanly. Session/transcript are
@@ -5699,10 +5745,14 @@ export function App() {
     }
   }
 
-  function compactionLocked(s: AppState): boolean {
+  function settingsChangeLocked(s: AppState): boolean {
     return !s.board.workspacePath || settingsActionLocked(s) || s.titleModelPending || s.subagentModelPending ||
-      s.generalModelPending || s.toolOptInPending || s.artifactsPending || s.formatPending || !!s.permissionPending ||
+      s.generalModelPending || s.toolOptInPending || s.artifactsPending || s.formatPending ||
       !!s.sendingTurnId || s.board.cancelling;
+  }
+
+  function compactionLocked(s: AppState): boolean {
+    return settingsChangeLocked(s) || !!s.permissionPending;
   }
 
   const applyingSettings = useRef(false);
@@ -6433,7 +6483,7 @@ export function App() {
     const event = parseWorkspaceFilesChangedEvent(rawEvent);
     if (event === null) return;
     const cur = ref.current;
-    const pending = pendingDiagnostic.current;
+    const pending = pendingSource.current;
     if (pending && workspacePathMatches(event.workspace, pending.workspace) &&
         matchWorkspaceChange(event, pending.path)) pending.changed = true;
     const targets = workspaceWatchTargets({
@@ -13263,6 +13313,44 @@ export function App() {
     return file;
   }
 
+  // Validate source-only links before creating a viewer tab. Tool diffs and
+  // diagnostics share the project guard and the same file watcher race.
+  async function openBoundSource(
+    workspace: string,
+    location: { path: string; line?: number; column?: number; endLine?: number },
+    anchor: HTMLElement,
+    available: () => boolean,
+    issue?: DiagnosticTarget,
+  ) {
+    // Safari leaves pointer-activated buttons unfocused. Establish a return
+    // target and never move a later edit or a replacement issue into the viewer.
+    anchor.focus({ preventScroll: true });
+    if (document.activeElement !== anchor || !available()) return;
+    const token = ++fileViewerRequestRef.current;
+    const pending = { workspace, path: location.path, changed: false };
+    pendingSource.current = pending;
+    const current = () => token === fileViewerRequestRef.current && available() &&
+      document.activeElement === anchor && document.hasFocus();
+    try {
+      const preview = await readDiagnosticFile(location.path, workspace);
+      if (!current()) return;
+      const valid = await diagnosticSource(preview, location.path, issue?.row);
+      if (!current()) return;
+      if (pending.changed || !valid) {
+        pushToast('warning', 'That source location is unavailable. The file may have changed.');
+        return;
+      }
+      fileViewerReturnFocusRef.current = anchor;
+      void loadFileViewer(location.path, location.line, undefined, {
+        preview, column: location.column, endLine: location.endLine, diagnosticWorkspace: workspace,
+      });
+    } catch {
+      if (current()) pushToast('warning', 'Could not open that source file in this project.');
+    } finally {
+      if (pendingSource.current === pending) pendingSource.current = null;
+    }
+  }
+
   async function loadFileViewer(
     path: string, line?: number, changedTabs?: FileTabs,
     { heading, endLine, column, preview, diagnosticWorkspace }: {
@@ -17593,6 +17681,11 @@ export function App() {
     () => [...state.sessionUi.hidden, ...hiddenEmptyIds],
     [state.sessionUi.hidden, hiddenEmptyIds],
   );
+  const searchOverlay = useMemo(() => ({
+    pinnedIds: searchPreferenceIds(state.sessionUi.pinned),
+    archivedIds: searchPreferenceIds(state.sessionUi.archived),
+    hiddenIds: searchPreferenceIds(state.sessionUi.hidden),
+  }), [state.sessionUi.pinned, state.sessionUi.archived, state.sessionUi.hidden]);
   const visibleOverview = useMemo(
     () =>
       state.overview === null
@@ -17764,10 +17857,11 @@ export function App() {
     const origin = { workspacePath: board.workspacePath, activeSessionId: board.activeSessionId };
     const owner = state.composerOwner;
     const tab = state.preferences.activeTabId;
+    const created = board.activeSession?.created_at;
     return {
       workspace: origin.workspacePath,
       sessionId: origin.activeSessionId,
-      open(target, anchor) {
+      open(target, anchor, tool) {
         const available = () => {
           const cur = ref.current;
           return anchor.isConnected && !anchor.closest('[inert]') &&
@@ -17776,6 +17870,32 @@ export function App() {
             !cur.questions.pending.length && !cur.secretRequests.pending.length;
         };
         if (!available()) return;
+        if (tool) {
+          if (target.kind !== 'file') return;
+          const source = ref.current;
+          const currentTool = () => {
+            const cur = ref.current;
+            if (!available() || !origin.activeSessionId || cur.board.activeSession?.id !== origin.activeSessionId ||
+                created === undefined || cur.board.activeSession.created_at !== created ||
+                cur.composerOwner !== owner || cur.preferences.activeTabId !== tab ||
+                !sameFileOwner(source, cur) || selectionTransition(cur) || !workbenchInputAvailable(cur) ||
+                getContextMenuRequest() || anchor.closest('[hidden]')) return false;
+            // A replacement can reuse a call id. Match the exact displayed
+            // object and refuse another copy with the same message identity.
+            let found = false;
+            for (const turn of cur.board.turns) {
+              for (const row of turn.tools) {
+                if (row.callId !== tool.callId || row.messageId !== tool.messageId) continue;
+                if (found || row !== tool) return false;
+                found = true;
+              }
+            }
+            return found;
+          };
+          if (!currentTool() || !matchesTimelineFile(tool, origin.workspacePath, target)) return;
+          void openBoundSource(origin.workspacePath, target, anchor, currentTool);
+          return;
+        }
         if (target.kind === 'change') {
           const cur = ref.current;
           const sessionId = origin.activeSessionId;
@@ -17830,7 +17950,7 @@ export function App() {
         void loadFileViewer(target.path, target.line, undefined, target);
       },
     };
-  }, [board.activeSessionId, board.workspacePath, state.composerOwner, state.preferences.activeTabId]);
+  }, [board.activeSessionId, board.activeSession?.created_at, board.workspacePath, state.composerOwner, state.preferences.activeTabId]);
   // Only build a directory if the user opens @ or renders a real chip.
   // Keep the rendered owner while reading live navigation guards on click.
   const sessionLinkIndex = useMemo(() => sessionMentionDirectory({
@@ -18605,33 +18725,7 @@ export function App() {
           diagnosticLocation(workspace, cur.board.diagnostics, issue)?.path === location?.path;
       };
       if (!location || !available()) return;
-      // Safari leaves pointer-activated buttons unfocused. Establish a return
-      // target and never move a later edit or a replacement issue into the viewer.
-      anchor.focus({ preventScroll: true });
-      if (document.activeElement !== anchor || !available()) return;
-      const token = ++fileViewerRequestRef.current;
-      const pending = { workspace, path: location.path, changed: false };
-      pendingDiagnostic.current = pending;
-      const current = () => token === fileViewerRequestRef.current && available() &&
-        document.activeElement === anchor && document.hasFocus();
-      try {
-        const preview = await readDiagnosticFile(location.path, workspace);
-        if (!current()) return;
-        const valid = await diagnosticSource(preview, location.path, issue.row);
-        if (!current()) return;
-        if (pending.changed || !valid) {
-          pushToast('warning', 'That source location is unavailable. The file may have changed.');
-          return;
-        }
-        fileViewerReturnFocusRef.current = anchor;
-        void loadFileViewer(location.path, location.line, undefined, {
-          preview, column: location.column, diagnosticWorkspace: workspace,
-        });
-      } catch {
-        if (current()) pushToast('warning', 'Could not open that source file in this project.');
-      } finally {
-        if (pendingDiagnostic.current === pending) pendingDiagnostic.current = null;
-      }
+      await openBoundSource(workspace, location, anchor, available, issue);
     },
   }), [panelScope, board.workspacePath]);
 
@@ -19594,6 +19688,7 @@ export function App() {
         overview={state.settingsOverview}
         overviewLoading={state.settingsLoading}
         overviewError={state.settingsError}
+        projectApprovals={projectApprovals()}
         permissionPending={state.permissionPending}
         permissionError={state.permissionError}
         openCode={isTauri() ? {
@@ -20379,13 +20474,11 @@ export function App() {
       focusSignal={state.searchFocusSignal}
       pendingSessionId={state.pendingSessionId}
       searchShortcut={shortcuts.search}
-      pinnedIds={state.sessionUi.pinned}
-      archivedIds={state.sessionUi.archived}
+      {...searchOverlay}
       unreadIds={state.sessionUi.unread}
       mutedIds={state.sessionUi.muted}
       runningSessionId={runningSessionId}
       runningSessionIds={runningSessionIds}
-      hiddenIds={state.sessionUi.hidden}
       pendingDeletedIds={pendingDeletedIds}
       onOpenSession={(sessionId) => void handleOpenSession(sessionId)}
       onBackground={openBackgroundTab}

@@ -96,10 +96,15 @@ describe('result navigation', () => {
   });
 
   it('navigates live Search hits in displayed order and preserves caret and filters', async () => {
-    invoke.mockResolvedValueOnce(sessions.slice().reverse().map((row) => ({
+    const native = sessions.map((row, index) => ({
+      ...row, id: String(index + 1).repeat(8) + '-1111-4111-8111-111111111111',
+    }));
+    invoke.mockResolvedValueOnce(native.slice().reverse().map((row) => ({
       ...row, match_count: 1, snippets: [{ source: 'message', text: 'result', highlights: [] }],
     })));
-    await search({ initialQuery: 'result', archivedIds: ['chat-1'], pendingDeletedIds: ['chat-0'] });
+    await search({
+      sessions: native, initialQuery: 'result', archivedIds: [native[1]!.id], pendingDeletedIds: [native[0]!.id],
+    });
     expect(rows()).toHaveLength(0);
     expect(key('ArrowDown')).toBe(false);
     await act(async () => { await vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS + 1); });
@@ -116,6 +121,17 @@ describe('result navigation', () => {
     expect([field().value, field().selectionStart, field().selectionEnd, field().selectionDirection])
       .toEqual(['result', 1, 4, 'backward']);
     expect(invoke).toHaveBeenCalledTimes(1);
+    expect(invoke).toHaveBeenCalledWith('search_sessions', {
+      query: 'result', limit: 50,
+      request: {
+        consumer: expect.stringMatching(/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/),
+        sequence: 1,
+      },
+      visibility: {
+        archived: [native[1]!.id], hidden: [], pinned: [], omitted: [native[0]!.id],
+        showHidden: false, showArchived: false,
+      },
+    });
   });
 
   it('skips collapsed or inert rows and permits visible hidden and archived matches without touching actions', async () => {

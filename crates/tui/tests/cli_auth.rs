@@ -467,6 +467,53 @@ async fn auth_list_reports_presence_source_and_aliases_without_printing_keys() {
     assert_eq!(legacy["source"], serde_json::json!("auth.toml"));
 }
 
+#[tokio::test]
+async fn provider_auth_env_aliases_do_not_make_a_proxy_usable_or_mask_its_profile() {
+    let env = TestEnv::new();
+    env.write_models();
+    let catalog = std::fs::read_to_string(&env.models_path)
+        .unwrap()
+        .replace("META_API_KEY", "TEST_PRIVATE_GATEWAY_KEY");
+    std::fs::write(&env.models_path, catalog).unwrap();
+    let vars = [
+        ("META_MODEL_API_KEY", ENV_META_ALIAS_SECRET),
+        ("TEST_PRIVATE_GATEWAY_KEY", " "),
+    ];
+    for stored in [false, true] {
+        if stored {
+            AuthStore::new(env.auth_path())
+                .save_api_key("meta", LEGACY_SECRET)
+                .unwrap();
+        }
+        let listed = env.run_cli(&["auth", "list", "--json"], None, &vars).await;
+        assert_exit(&listed, 0, "auth list gateway");
+        assert_no_secret(
+            &listed,
+            &[ENV_META_ALIAS_SECRET, LEGACY_SECRET],
+            "gateway list",
+        );
+        let payload: Value = serde_json::from_str(stdout_of(&listed).trim()).unwrap();
+        let row = auth_row(&payload, "meta");
+        assert_eq!(row["env_var"], "TEST_PRIVATE_GATEWAY_KEY");
+        assert_eq!(row["env_aliases"], serde_json::json!([]));
+        assert_eq!(row["env_set"], false);
+        assert_eq!(row["usable"], stored);
+        assert_eq!(
+            row["source"],
+            serde_json::json!(stored.then_some("auth.toml"))
+        );
+    }
+    let removed = env.run_cli(&["auth", "remove", "meta"], None, &vars).await;
+    assert_exit(&removed, 0, "auth remove gateway");
+    assert_no_secret(
+        &removed,
+        &[ENV_META_ALIAS_SECRET, LEGACY_SECRET],
+        "gateway remove",
+    );
+    assert!(!stdout_of(&removed).contains("META_MODEL_API_KEY"));
+    assert!(!stderr_of(&removed).contains("META_MODEL_API_KEY"));
+}
+
 // ---------------------------------------------------------------------------
 // 2. `auth remove`: atomic, other entries + env untouched, clean not-found
 // ---------------------------------------------------------------------------

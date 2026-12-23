@@ -1592,3 +1592,77 @@ async fn quiet_replies_cannot_consume_billing_or_one_time_prompts_or_save_a_rule
         assert_no_event(&mut events);
     }
 }
+
+#[test]
+fn a_missing_saved_grant_reveals_prior_policy_without_widening_other_targets() {
+    use PermissionEffect::{Allow, Ask, Deny};
+    use PermissionScope::{Global, Project};
+    let action = PermissionAction::Edit;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let engine = PermissionEngine::new(
+        EventBus::default(),
+        [
+            rule(action, "normal/*", Allow, Global),
+            rule(action, "protected/*", Deny, Project),
+            rule(action, "protected/file", Allow, Project),
+            rule(action, "gone", Allow, Project),
+            rule(action, "allowed", Allow, Project),
+            rule(action, "no-longer-allowed", Allow, Project),
+            rule(action, "failed", Allow, Project),
+        ],
+        PermissionMode::Interactive,
+    )
+    .expect("engine")
+    .with_approval_check(Arc::new(move |kind, pattern| {
+        assert_eq!(kind, action);
+        seen.fetch_add(1, Ordering::Relaxed);
+        match pattern {
+            "allowed" => Ok(Some(Allow)),
+            "no-longer-allowed" => Ok(Some(Deny)),
+            "failed" => Err(PermissionError::Other("offline".into())),
+            _ => Ok(None),
+        }
+    }));
+    assert_eq!(engine.evaluate(action, "normal/readme"), Allow);
+    assert_eq!(engine.evaluate(action, "protected/other"), Deny);
+    assert_eq!(engine.evaluate(PermissionAction::Read, "allowed"), Ask);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert_eq!(engine.evaluate(action, "protected/file"), Deny);
+    assert_eq!(engine.evaluate(action, "gone"), Ask);
+    assert_eq!(engine.evaluate(action, "allowed"), Allow);
+    assert_eq!(engine.evaluate(action, "no-longer-allowed"), Deny);
+    assert_eq!(engine.evaluate(action, "failed"), Deny);
+    assert_eq!(calls.load(Ordering::Relaxed), 5);
+}
+
+#[tokio::test]
+async fn a_revoked_shell_exception_cannot_mask_a_component_deny_for_trusted_agents() {
+    use opencode_core::permission::engine::{AgentPermissionPolicy, AgentPermissionRequester};
+    use PermissionEffect::{Allow, Deny};
+    use PermissionScope::{Global, Project};
+    let action = PermissionAction::Shell;
+    let target = "echo hi && cat secret.txt";
+    let engine = Arc::new(
+        PermissionEngine::new(
+            EventBus::default(),
+            [
+                rule(action, "*", Allow, Global),
+                rule(action, "cat secret*", Deny, Project),
+                rule(action, "cat secret.txt", Allow, Project),
+            ],
+            PermissionMode::AutoApprove,
+        )
+        .expect("engine")
+        .with_approval_check(Arc::new(|_, _| Ok(None))),
+    );
+    assert_eq!(engine.evaluate(action, target), Deny);
+    let policy =
+        AgentPermissionPolicy::new(Global, [rule(action, "*", Allow, Global)]).expect("agent");
+    let agent = AgentPermissionRequester::new(engine, policy);
+    assert!(agent.is_explicitly_denied(action, target));
+    assert_eq!(
+        agent.request(request(action, target)).await.expect("deny"),
+        PermissionDecision::Deny
+    );
+}
