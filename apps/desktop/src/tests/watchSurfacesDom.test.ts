@@ -281,7 +281,9 @@ describe('FilesPanel workspace filter', () => {
     expect(q('.files-body').hidden).toBe(true);
     expect(q('[role="listbox"]').getAttribute('aria-busy')).toBe('true');
     await advance(1);
-    expect(searchWorkspaceFiles).toHaveBeenCalledExactlyOnceWith('active', 50);
+    expect(searchWorkspaceFiles).toHaveBeenCalledExactlyOnceWith('active', 50, {
+      expectedWorkspace: '/work/demo', request: { consumer: expect.any(String), sequence: 1 },
+    });
     expect(input().getAttribute('aria-activedescendant')).toBe(option('outside-cap/active.ts').id);
     expect(option('src/active.ts').getAttribute('aria-current')).toBe('true');
     expect(q('.files-filter-status').textContent).toBe('2 matches');

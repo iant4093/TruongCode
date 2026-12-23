@@ -942,8 +942,56 @@ function formatPhysical(physical: PhysicalChord, isMac: boolean): string {
   return mods.join('+');
 }
 
+/** A sequence occupies one alternative. A space separates consecutive
+ * strokes. Single chords, the terminal leader and composer actions keep
+ * their existing syntax and never acquire an implicit prefix. */
+export const MAX_SEQUENCE_STROKES = 4;
+const NAVIGATION_ACTIONS = new Set<KeymapActionId>([
+  'commandPalette', 'searchCommands', 'searchSessions', 'openProject', 'selectProject',
+  'toggleHome', 'toggleSidebar', 'openSettings', 'quickOpen', 'toggleFiles', 'toggleReview',
+  'findInSession', 'jumpMessage', 'previousMessage', 'nextMessage', 'focusComposer', 'pickModel',
+  'goBack', 'goForward', 'nextTab', 'prevTab', 'previousSession', 'nextSession', 'previousUnseen', 'nextUnseen',
+  'workerSessions', 'parentSession',
+]);
+
+export function canBindSequence(id: KeymapActionId): boolean {
+  return NAVIGATION_ACTIONS.has(id);
+}
+
+/** Only physical primary-modifier letter shortcuts and a small set of
+ * function keys. Keep typing, AltGr, Option, editing, F6 and OS keys free. */
+export function validSequenceStroke(stroke: string, isMac: boolean): boolean {
+  if (/^F(?:[1-4]|[7-9])$/.test(stroke)) return true;
+  return /^Mod\+(?:Shift\+)?[A-Z]$/.test(stroke) &&
+    !/^Mod\+(?:Shift\+)?[ACVWXYZ]$/.test(stroke) &&
+    !/^Mod\+Shift\+[QU]$/.test(stroke) && reservedChordMessage(stroke, isMac) === null;
+}
+
+export function canonicalSequence(input: string, isMac: boolean): string | null {
+  if (typeof input !== 'string' || input.length > 128 || !input.includes(' ') || /[^ -~]/.test(input)) return null;
+  const parts = input.trim().split(/ +/);
+  if (parts.length < 2 || parts.length > MAX_SEQUENCE_STROKES) return null;
+  const strokes = parts.map(value => canonicalChord(value, isMac));
+  return strokes.every(stroke => stroke && validSequenceStroke(stroke, isMac)) ? strokes.join(' ') : null;
+}
+
+function overlaps(a: string, b: string): boolean {
+  return a === b || a.startsWith(b + ' ') || b.startsWith(a + ' ');
+}
+
+// A valid sequence can share a prefix with another sequence only when
+// neither completes there. Never consume e.g. a Send or an approval binding
+// as a continuation. Their own handlers may run before the window handler.
+function bindingConflict(id: KeymapActionId, a: string, other: KeymapActionId, b: string): boolean {
+  if (!a.includes(' ') && !b.includes(' ')) return a === b;
+  return overlaps(a, b) || (!canBindSequence(id) && b.split(' ').includes(a)) ||
+    (!canBindSequence(other) && a.split(' ').includes(b));
+}
+
 /** Render a chord in the platform's convention (`⇧⌘P` on macOS, `Ctrl+Shift+P` elsewhere). */
 export function formatChord(chord: string, isMac: boolean): string {
+  const sequence = canonicalSequence(chord, isMac);
+  if (sequence) return sequence.split(' ').map(stroke => formatChord(stroke, isMac)).join(' ');
   const parsed = parseChord(chord);
   if (parsed === null) return chord;
   const physical = physicalFromParsed(parsed, isMac);
@@ -1346,10 +1394,11 @@ function normalizeOverrideList(value: unknown, isMac: boolean, actionId: KeymapA
   const result: string[] = [];
   for (const item of value) {
     if (typeof item !== 'string') return null;
-    const canonical = canonicalChord(item, isMac);
+    const sequence = canBindSequence(actionId) ? canonicalSequence(item, isMac) : null;
+    const canonical = sequence ?? canonicalChord(item, isMac);
     if (canonical === null) return null;
-    if (validateChordForBinding(canonical, isMac, actionId) !== null) return null;
-    if (result.includes(canonical)) return null;
+    if (!sequence && validateChordForBinding(canonical, isMac, actionId) !== null) return null;
+    if (result.some(existing => overlaps(existing, canonical))) return null;
     result.push(canonical);
   }
   return result;
@@ -1409,8 +1458,13 @@ export function effectiveKeymap(overrides: KeymapOverrides, isMac: boolean): Eff
         for (const other of KEYMAP_ACTIONS) {
           // A corrupt, conflicting leader preference must never displace a
           // previously saved app shortcut. Drop the leader instead.
-          if (other.id === action.id || other.id === 'terminalLeader') continue;
-          if (candidate[other.id].includes(chord)) {
+          if (other.id === action.id) continue;
+          const sequence = chord.includes(' ');
+          // Keep every single shortcut ahead of a malformed or stale sequence.
+          if (!sequence && other.id === 'terminalLeader') continue;
+          if (sequence
+            ? candidate[other.id].some(key => bindingConflict(action.id, chord, other.id, key))
+            : candidate[other.id].includes(chord)) {
             conflict = true;
             break;
           }
@@ -1598,6 +1652,8 @@ function validateCandidateChord(
   if (action === undefined) {
     return { issue: { kind: 'invalid', chord: null, message: 'Unknown shortcut action.' } };
   }
+  const sequence = canBindSequence(actionId) ? canonicalSequence(chord, isMac) : null;
+  if (sequence) return { action, canonical: sequence };
   const parsed = parseChord(chord);
   if (parsed === null) {
     return { issue: { kind: 'invalid', chord: null, message: UNRECOGNIZED_MESSAGE } };
@@ -1645,9 +1701,15 @@ export function checkKeymapChord(
   for (const other of KEYMAP_ACTIONS) {
     const bindings = effective.bindings[other.id];
     for (let index = 0; index < bindings.length; index += 1) {
-      if (bindings[index] !== canonical) continue;
+      if (!bindingConflict(actionId, canonical, other.id, bindings[index])) continue;
       if (other.id === actionId && replaceIndex !== null && index === replaceIndex) continue;
       const label = formatChord(canonical, isMac);
+      if (canonical !== bindings[index]) {
+        return {
+          kind: 'conflict', chord: canonical, actionId: other.id,
+          message: label + ' conflicts with ' + formatChord(bindings[index], isMac) + ' for “' + other.label + '”. Choose a different key.',
+        };
+      }
       if (other.id === actionId) {
         return {
           kind: 'conflict',
@@ -1697,7 +1759,7 @@ export function applyKeymapChord(
 ): KeymapEditResult {
   const issue = checkKeymapChord(chord, actionId, replaceIndex, overrides, isMac);
   if (issue !== null) return { ok: false, issue };
-  const canonical = canonicalChord(chord, isMac);
+  const canonical = canonicalSequence(chord, isMac) ?? canonicalChord(chord, isMac);
   if (canonical === null) {
     return { ok: false, issue: { kind: 'invalid', chord: null, message: UNRECOGNIZED_MESSAGE } };
   }
@@ -1767,7 +1829,7 @@ export function setKeymapActionChord(
   const effective = effectiveKeymap(overrides, isMac);
   for (const other of KEYMAP_ACTIONS) {
     if (other.id === actionId) continue;
-    if (!effective.bindings[other.id].includes(canonical)) continue;
+    if (!effective.bindings[other.id].some(key => bindingConflict(actionId, canonical, other.id, key))) continue;
     return {
       ok: false,
       issue: {
@@ -1799,8 +1861,9 @@ export function keymapResetConflict(
 ): string | null {
   const { byChord } = effectiveKeymap(overrides, isMac);
   for (const key of defaultsFor(actionId, isMac)) {
-    const owner = byChord[key];
-    if (!owner || owner === actionId) continue;
+    const owner = Object.entries(byChord).find(([binding, id]) =>
+      id !== actionId && bindingConflict(actionId, key, id, binding))?.[1];
+    if (!owner) continue;
     return formatChord(key, isMac) + ' is already used by “' + keymapAction(owner).label + '”. Unbind or change it first.';
   }
   return null;

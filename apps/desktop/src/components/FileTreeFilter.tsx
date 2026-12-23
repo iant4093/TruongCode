@@ -1,7 +1,7 @@
 // Keep the tree mounted independently so filtering never changes a folder's
 // expansion, roving focus or scroll offset. This component is scoped to one
 // workspace by FilesPanel, including the results shown during a refresh.
-import { useEffect, useId, useMemo, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useState } from 'react';
 import type { KeyboardEvent, MouseEvent, RefObject } from 'react';
 import { FileText, Loader2, RefreshCw, Search, X } from 'lucide-react';
 import { fileActionKeys, fileActionsKey, type FileGitBadge } from '../lib/fileTreeGit';
@@ -9,7 +9,8 @@ import type { PrepareFileMention } from '../lib/fileMention';
 import type { ContextMenuItem } from './ContextMenu';
 import { useFileMention } from './FileMention';
 import { focusFilterField } from '../lib/filterField';
-import { searchWorkspaceFiles, type WorkspaceFileMatch } from '../contract';
+import { useWorkspaceFileSearch } from '../lib/workspaceFileSearch';
+import type { WorkspaceFileMatch } from '../contract';
 import { describeError, pluralize } from '../lib/format';
 import { quickOpenEmptyLabel } from '../lib/files';
 
@@ -17,7 +18,7 @@ const RESULT_LIMIT = 50;
 const DEBOUNCE_MS = 120;
 
 interface FilterResponse {
-  request: { query: string };
+  request: { query: string; workspace?: string };
   files: WorkspaceFileMatch[];
   error?: string;
 }
@@ -34,7 +35,7 @@ export function FileTreeFilter({
   refreshTick,
   onRefresh,
   onOpenFile,
-  workspace = '',
+  workspace,
   prepareMention,
   onMenu,
 }: {
@@ -62,40 +63,32 @@ export function FileTreeFilter({
   // Identity, including the refresh generation, invalidates the previous
   // answer even while debouncing, and even for A → B → A in the same root.
   const request = useMemo(
-    () => open && query && !composing ? { query } : null,
-    [open, query, composing, watchTick, refreshTick],
+    () => open && query && !composing ? { query, workspace } : null,
+    [open, query, composing, watchTick, refreshTick, workspace],
   );
 
-  useEffect(() => {
+  const searchFiles = useWorkspaceFileSearch();
+  useLayoutEffect(() => {
     if (!request) {
       if (!query || !open) setResponse(null);
       if (!open) setComposing(false);
       return;
     }
-    let current = true;
-    const timer = window.setTimeout(() => {
-      void searchWorkspaceFiles(request.query, RESULT_LIMIT)
-        .then((files) => {
-          if (current) setResponse({ request, files });
-        })
-        .catch((error: unknown) => {
-          if (current) setResponse({ request, files: [], error: describeError(error) });
-        });
-    }, DEBOUNCE_MS);
-    return () => {
-      current = false;
-      window.clearTimeout(timer);
-    };
-  }, [request, open, query]);
+    return searchFiles({
+      workspace: request.workspace, query: request.query, delay: DEBOUNCE_MS, limit: RESULT_LIMIT,
+      result: files => setResponse({ request, files }),
+      error: reason => setResponse({ request, files: [], error: describeError(reason) }),
+    });
+  }, [request, open, query, searchFiles]);
 
   const visible = open && query.length > 0;
   const loading = response?.request !== request;
   const error = loading ? undefined : response?.error;
-  const files = response?.files ?? [];
+  const files = response && response.request.workspace === workspace ? response.files : [];
   const index = Math.max(0, files.findIndex((file) => file.path === pickedPath));
   const optionId = (i: number) => listId + '-' + i;
   const mentions = useFileMention(visible && !loading && !composing ? prepareMention : undefined,
-    'files', workspace, request);
+    'files', workspace ?? '', request);
   const activeId = visible && !loading && files[index] ? optionId(index) : undefined;
   const reviewable = !!(activeId && onReview && gitFiles?.has(files[index].path));
 
@@ -120,7 +113,9 @@ export function FileTreeFilter({
       event.stopPropagation();
       return;
     }
-    if (activeId && reviewable && fileActionsKey(event) && !event.defaultPrevented) {
+    if (activeId && fileActionsKey(event) && !event.defaultPrevented) {
+      event.preventDefault();
+      event.stopPropagation();
       const option = document.getElementById(activeId);
       if (option && !event.repeat) onMenu(event, files[index], mentions.item(option, files[index].path), option);
       return;
@@ -155,7 +150,7 @@ export function FileTreeFilter({
           aria-expanded={visible}
           aria-controls={visible ? listId : undefined}
           aria-activedescendant={activeId}
-          {...fileActionKeys(!!activeId && !!prepareMention, reviewable)}
+          {...fileActionKeys(!!activeId && !!prepareMention, reviewable, !!activeId)}
           value={value}
           onChange={(event) => edit(event.currentTarget.value)}
           onCompositionStart={() => setComposing(true)}
@@ -211,6 +206,7 @@ export function FileTreeFilter({
                   key={file.path}
                   id={optionId(i)}
                   role="option"
+                  data-filter-path={file.path}
                   aria-selected={selected}
                   aria-current={current || undefined}
                   aria-disabled={loading}

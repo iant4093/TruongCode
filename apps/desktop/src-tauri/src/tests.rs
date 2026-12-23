@@ -37236,6 +37236,8 @@ mod closed_tabs;
 mod compaction;
 mod draft_picks;
 mod empty_sessions;
+mod file_search;
+mod file_viewer;
 mod fork_origin;
 mod goal;
 mod jobs;

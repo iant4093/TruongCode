@@ -1512,6 +1512,87 @@ struct VariantRequest {
     command: Option<String>,
 }
 
+/// Identifies the destructive action shown to the input-owning terminal.
+/// Keep titles and stashed content out of the receipt and its diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DeleteFrame {
+    owner: Uuid,
+    epoch: u64,
+    item: Removal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Removal {
+    Chat {
+        id: Uuid,
+        created: i64,
+        updated: i64,
+    },
+    Draft {
+        id: Uuid,
+        position: usize,
+    },
+}
+
+impl AppState {
+    pub(super) fn reviewing_delete(&self) -> bool {
+        matches!(
+            &self.overlay,
+            Overlay::Sessions {
+                action: SessionAction::ConfirmDelete { .. },
+                ..
+            } | Overlay::Stash { deleting: true, .. }
+        )
+    }
+
+    fn deletion(&self) -> Option<DeleteFrame> {
+        if !self.prompt_available() {
+            return None;
+        }
+        let item = match &self.overlay {
+            Overlay::Sessions {
+                action:
+                    SessionAction::ConfirmDelete {
+                        session_id,
+                        error: None,
+                    },
+                error: None,
+                ..
+            } => {
+                let row = self
+                    .selected_session_record()
+                    .filter(|row| row.id == *session_id)?;
+                Removal::Chat {
+                    id: row.id,
+                    created: row.created_at,
+                    updated: row.updated_at,
+                }
+            }
+            Overlay::Stash {
+                selected,
+                deleting: true,
+            } if self.stash_available() => Removal::Draft {
+                id: self.stash_id(*selected)?,
+                position: *selected,
+            },
+            _ => return None,
+        };
+        Some(DeleteFrame {
+            owner: self.session_id?,
+            epoch: self.transcript_epoch,
+            item,
+        })
+    }
+
+    pub(super) fn mark_delete_frame(&mut self) {
+        self.painted_delete = self.deletion();
+    }
+
+    pub(super) fn delete_frame_current(&self) -> bool {
+        self.painted_delete.is_some() && self.painted_delete == self.deletion()
+    }
+}
+
 /// Complete TUI state (transcript, composer, overlays, modal, status).
 #[derive(Debug)]
 pub struct AppState {
@@ -1676,6 +1757,7 @@ pub struct AppState {
     pub(super) prompt_images: Option<super::thumbnail::PromptImages>,
     pub(super) session_images: Option<super::thumbnail::session::SessionImages>,
     stash: stash::Stash,
+    pub(super) painted_delete: Option<DeleteFrame>,
     /// First press time of an idle Esc / Ctrl+C double-tap.
     pub last_interrupt_at: Option<Instant>,
     /// Whether the next Esc / Ctrl+C press quits.
@@ -1844,6 +1926,7 @@ impl AppState {
             prompt_images: None,
             session_images: None,
             stash: Default::default(),
+            painted_delete: None,
             last_interrupt_at: None,
             quit_armed: false,
             stream_assistant: None,
@@ -3273,6 +3356,7 @@ impl AppState {
     /// Delete: open the inline delete confirmation for the highlighted
     /// session.
     pub fn begin_session_delete(&mut self) -> bool {
+        self.painted_delete = None;
         self.invalidate_local_scope();
         let Some(session) = self.selected_session_record().cloned() else {
             return false;
@@ -3292,6 +3376,7 @@ impl AppState {
     /// with the filter and highlighted session intact. Returns `false` when
     /// the overlay is already browsing (the caller then closes it).
     pub fn cancel_session_action(&mut self) -> bool {
+        self.painted_delete = None;
         let Overlay::Sessions { action, .. } = &mut self.overlay else {
             return false;
         };
@@ -4284,6 +4369,7 @@ impl AppState {
 
     /// Close any popup/overlay and reset the idle double-tap state.
     pub fn close_overlay(&mut self) {
+        self.painted_delete = None;
         self.local_scope = None;
         self.skill_menu = None;
         self.agent_menu = None;

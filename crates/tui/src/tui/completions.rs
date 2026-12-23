@@ -747,12 +747,22 @@ pub fn fuzzy_match(query: &str, candidate: &str) -> Option<FuzzyMatch> {
         });
     }
     let query_chars: Vec<char> = query.chars().collect();
+    fuzzy_chars(&query_chars, candidate)
+}
+
+fn fuzzy_chars(query_chars: &[char], candidate: &str) -> Option<FuzzyMatch> {
+    if query_chars.len() > candidate.len() {
+        return None;
+    }
     let candidate_chars: Vec<char> = candidate.chars().collect();
+    if query_chars.len() > candidate_chars.len() {
+        return None;
+    }
     let mut indices = Vec::with_capacity(query_chars.len());
     let mut score: i64 = 0;
     let mut search_from = 0usize;
     let mut previous: Option<usize> = None;
-    for wanted in &query_chars {
+    for wanted in query_chars {
         let wanted_lower = wanted.to_ascii_lowercase();
         let mut preferred: Option<usize> = None;
         let mut boundary: Option<usize> = None;
@@ -861,9 +871,10 @@ fn filter_paths<'a>(
             })
             .collect();
     }
+    let chars: Vec<char> = query.chars().collect();
     let mut matches: Vec<FileMatch> = files
         .filter_map(|path| {
-            fuzzy_match(query, path).map(|matched| FileMatch {
+            fuzzy_chars(&chars, path).map(|matched| FileMatch {
                 path: path.clone(),
                 score: matched.score,
                 indices: matched.indices,
@@ -965,6 +976,58 @@ pub fn search_workspace_files(root: &Path, query: &str, limit: usize) -> Vec<Fil
     filter_files(&candidates, query, limit)
 }
 
+/// Cancellable Quick Open search for the desktop. Preserve the standard
+/// directory-diverse listing and rank matching files in bounded batches.
+/// No partially ranked results are returned after cancellation.
+pub fn workspace_file_paths(
+    root: &Path,
+    query: &str,
+    limit: usize,
+    cancelled: &AtomicBool,
+) -> Vec<String> {
+    let stopped = || cancelled.load(Ordering::Acquire);
+    if limit == 0 || stopped() {
+        return Vec::new();
+    }
+    if query.is_empty() {
+        let items = collect_bucketed_candidates(
+            root,
+            MAX_WORKSPACE_CANDIDATES,
+            WORKSPACE_BUCKET_QUOTA,
+            WORKSPACE_WALK_TIME_BUDGET,
+            None,
+            Some(cancelled),
+        );
+        if stopped() {
+            return Vec::new();
+        }
+        let mut selected = select_directory_diverse(items, limit);
+        selected.sort();
+        return if stopped() { Vec::new() } else { selected };
+    }
+    let (items, _) = collect_flat_candidates(
+        root,
+        MAX_SEARCH_CANDIDATES,
+        SEARCH_WALK_TIME_BUDGET,
+        None,
+        None,
+        None,
+        Some(cancelled),
+    );
+    let mut best = Vec::new();
+    for chunk in items.chunks(256) {
+        if stopped() {
+            return Vec::new();
+        }
+        best.extend(filter_files(chunk, query, limit));
+        rank_files(&mut best, limit);
+    }
+    if stopped() {
+        return Vec::new();
+    }
+    best.into_iter().map(|entry| entry.path).collect()
+}
+
 /// The terminal's cached suggestions are scoped to the selected agent.
 /// The public desktop listing still applies its own host checks.
 pub(super) fn initial_files(access: &Access) -> Vec<String> {
@@ -978,6 +1041,7 @@ pub(super) fn initial_files(access: &Access) -> Vec<String> {
         WORKSPACE_BUCKET_QUOTA,
         WORKSPACE_WALK_TIME_BUDGET,
         Some(access),
+        None,
     );
     let mut files = select_directory_diverse(candidates, MAX_WORKSPACE_FILES);
     files.retain(|path| access.entry(path));
@@ -1003,6 +1067,7 @@ pub(super) fn directory_candidates(
         Some(access),
         None,
         Some((parent, recent)),
+        None,
     )
 }
 
@@ -1029,6 +1094,7 @@ pub(super) fn search_files(
         } else {
             folder.map(|path| (path, false))
         },
+        None,
         None,
     );
     let (base, ranged) = super::file_search::mention_query(query);
@@ -1183,8 +1249,8 @@ fn collect_workspace_candidates(
         return Vec::new();
     }
     match bucket_quota {
-        Some(quota) => collect_bucketed_candidates(root, budget, quota, time_budget, None),
-        None => collect_flat_candidates(root, budget, time_budget, None, None, None).0,
+        Some(quota) => collect_bucketed_candidates(root, budget, quota, time_budget, None, None),
+        None => collect_flat_candidates(root, budget, time_budget, None, None, None, None).0,
     }
 }
 
@@ -1219,7 +1285,11 @@ fn completion_name(entry: &ignore::DirEntry, root: &Path, guarded: bool) -> Opti
 
 /// Enumerate the top-level files and directories of `root`, honouring the same
 /// hidden/ignore rules as the full walk.
-fn walk_top_level(root: &Path, access: Option<&Access>) -> (Vec<String>, Vec<PathBuf>) {
+fn walk_top_level(
+    root: &Path,
+    access: Option<&Access>,
+    cancelled: Option<&AtomicBool>,
+) -> (Vec<String>, Vec<PathBuf>) {
     let mut files = Vec::new();
     let mut dirs = Vec::new();
     let mut builder = workspace_walk_builder(root);
@@ -1227,9 +1297,14 @@ fn walk_top_level(root: &Path, access: Option<&Access>) -> (Vec<String>, Vec<Pat
     let limit = if access.is_some() {
         MAX_WORKSPACE_CANDIDATES + 1
     } else {
-        usize::MAX
+        MAX_SEARCH_CANDIDATES + 1
     };
     for entry in builder.build().take(limit) {
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire))
+            || access.is_some_and(Access::cancelled)
+        {
+            break;
+        }
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) => {
@@ -1267,8 +1342,16 @@ fn collect_bucketed_candidates(
     quota: usize,
     time_budget: Duration,
     access: Option<&Access>,
+    cancelled: Option<&AtomicBool>,
 ) -> Vec<String> {
-    let (mut root_files, dirs) = walk_top_level(root, access);
+    let stopped = || {
+        cancelled.is_some_and(|flag| flag.load(Ordering::Acquire))
+            || access.is_some_and(Access::cancelled)
+    };
+    let (mut root_files, dirs) = walk_top_level(root, access, cancelled);
+    if stopped() {
+        return Vec::new();
+    }
     root_files.sort();
     root_files.truncate(quota);
     let collected: Mutex<Vec<Vec<String>>> = Mutex::new(Vec::new());
@@ -1292,7 +1375,8 @@ fn collect_bucketed_candidates(
                         let Some(dir) = dirs.get(index) else {
                             break;
                         };
-                        if total.load(Ordering::Relaxed) >= budget
+                        if stopped()
+                            || total.load(Ordering::Relaxed) >= budget
                             || deadline.expired(Instant::now())
                         {
                             break;
@@ -1309,7 +1393,10 @@ fn collect_bucketed_candidates(
                             });
                         }
                         for entry in builder.build() {
-                            if !deadline.visit() || total.load(Ordering::Relaxed) >= budget {
+                            if stopped()
+                                || !deadline.visit()
+                                || total.load(Ordering::Relaxed) >= budget
+                            {
                                 break;
                             }
                             let entry = match entry {
@@ -1362,6 +1449,7 @@ fn collect_flat_candidates(
     access: Option<&Access>,
     folder: Option<(&str, bool)>,
     directories: Option<(&Path, &[PathBuf])>,
+    cancelled: Option<&AtomicBool>,
 ) -> (Vec<String>, bool) {
     let mut builder = workspace_walk_builder(root);
     let directory = if let Some((folder, direct)) = folder {
@@ -1401,6 +1489,7 @@ fn collect_flat_candidates(
         let mut deadline = WalkDeadline::new(Instant::now(), time_budget);
         Box::new(move |entry| {
             if stop.load(Ordering::Relaxed)
+                || cancelled.is_some_and(|flag| flag.load(Ordering::Acquire))
                 || access.is_some_and(Access::cancelled)
                 || !deadline.visit()
             {
@@ -1450,7 +1539,7 @@ fn collect_flat_candidates(
             let Some(normalized) = completion_name(&entry, root, access.is_some()) else {
                 return ignore::WalkState::Continue;
             };
-            if access.is_some()
+            if (access.is_some() || cancelled.is_some())
                 && total.fetch_add(normalized.len(), Ordering::Relaxed) + normalized.len()
                     > 8 * 1024 * 1024
             {
@@ -1997,6 +2086,32 @@ mod tests {
             "candidate budget must cap the walk, got {} paths",
             bounded.len()
         );
+    }
+
+    #[test]
+    fn cancellable_workspace_file_search_matches_full_ranking_across_batches() {
+        let temp = monorepo_fixture();
+        let root = temp.path();
+        let stopped = AtomicBool::new(false);
+        for index in 0..530 {
+            std::fs::write(root.join(format!("r_é_{index:03}.tsx")), "").expect("entry");
+        }
+        for needle in ["tx", "é_53", "tui", "not-present"] {
+            let ranked = search_workspace_files(root, needle, 15)
+                .into_iter()
+                .map(|hit| hit.path)
+                .collect::<Vec<_>>();
+            assert_eq!(workspace_file_paths(root, needle, 15, &stopped), ranked);
+        }
+        assert_eq!(
+            workspace_file_paths(root, "", 25, &stopped),
+            list_workspace_files(root, 25)
+        );
+        assert!(workspace_file_paths(root, "tx", 0, &stopped).is_empty());
+        stopped.store(true, Ordering::Release);
+        for query in ["", "tui"] {
+            assert!(workspace_file_paths(root, query, 50, &stopped).is_empty());
+        }
     }
 
     #[test]

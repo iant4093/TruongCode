@@ -38,7 +38,7 @@ use opencode_tui::runtime::Runtime;
 
 use serde::{Deserialize, Serialize};
 
-use opencode_tui::tui::completions::{list_workspace_files, search_workspace_files};
+use opencode_tui::tui::completions::{search_workspace_files, workspace_file_paths};
 
 use crate::attachments::encode_base64;
 
@@ -179,21 +179,24 @@ fn split_path(path: &str) -> (String, String) {
 /// completion, so typing `App`, `app.tsx` or `src/ma` finds the expected file.
 /// Ignored/hidden files never appear; a missing workspace simply returns none.
 pub fn search_files(root: &Path, query: &str, limit: Option<usize>) -> Vec<WorkspaceFileMatch> {
+    search_interruptible(
+        root,
+        query,
+        limit,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+}
+
+pub(crate) fn search_interruptible(
+    root: &Path,
+    query: &str,
+    limit: Option<usize>,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Vec<WorkspaceFileMatch> {
     let limit = limit
         .unwrap_or(MAX_QUICK_OPEN_RESULTS)
         .clamp(1, MAX_QUICK_OPEN_RESULTS);
-    let query = query.trim();
-    let paths: Vec<String> = if query.is_empty() {
-        let mut listed = list_workspace_files(root, limit);
-        listed.sort();
-        listed
-    } else {
-        search_workspace_files(root, query, limit)
-            .into_iter()
-            .map(|hit| hit.path)
-            .collect()
-    };
-    paths
+    workspace_file_paths(root, query.trim(), limit, cancelled)
         .into_iter()
         .take(limit)
         .map(|path| {

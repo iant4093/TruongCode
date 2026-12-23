@@ -8,7 +8,7 @@
 import { memo, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { providerBlurb, type ProviderAction } from '../lib/onboarding';
 import type { ProjectNames } from '../lib/projectNames';
-import { Check, ChevronLeft, ChevronRight, ExternalLink, Folder, KeyRound, MoreHorizontal, Play, Plus, RefreshCw, RotateCcw, Search, X } from 'lucide-react';
+import { ChevronLeft, ChevronRight, ExternalLink, Folder, KeyRound, MoreHorizontal, Play, Plus, RefreshCw, RotateCcw, Search, X } from 'lucide-react';
 import type {
   CustomAgentSetting,
   HomeOverview,
@@ -78,7 +78,8 @@ import {
   type SoundPackId,
   type SoundEventKind,
 } from '../lib/sounds';
-import { THEME_PRESETS, currentResolvedScheme, currentThemePreset } from '../lib/themes';
+import { currentResolvedScheme, currentThemePreset } from '../lib/themes';
+import { ThemePresets } from './ThemePreview';
 import { resolveTextRendering, textRenderingOptions } from '../lib/textRendering';
 import {
   TERMINAL_FONT_SIZE_DEFAULT,
@@ -1259,7 +1260,9 @@ export function TimelinePanel({ preferences, onChangePreferences }: DisplayPanel
 // Appearance
 // ---------------------------------------------------------------------------
 
-export function AppearancePanel({ preferences, onChangePreferences }: DisplayPanelProps) {
+export function AppearancePanel({
+  preferences, onChangePreferences, previewOwner = 'display', previewDisabled = false,
+}: DisplayPanelProps & { previewOwner?: string; previewDisabled?: boolean }) {
   const zoomSegments = ZOOM_OPTIONS.map(([value, label]) => [String(value), label] as const);
   const renderers = textRenderingOptions();
   const { current, next } = resolveTextRendering(preferences.textRendering, renderers);
@@ -1274,7 +1277,7 @@ export function AppearancePanel({ preferences, onChangePreferences }: DisplayPan
             Appearance
           </h3>
           <p className="muted settings-page-sub">
-            Theme, scale and motion. Everything applies immediately and is saved on this device.
+            Theme, scale and motion. Your choices are saved on this device.
           </p>
         </div>
       </div>
@@ -1291,47 +1294,8 @@ export function AppearancePanel({ preferences, onChangePreferences }: DisplayPan
             onChange={(next) => onChangePreferences({ colorScheme: next })}
           />
         </Row>
-        <div className="settings-pref-block">
-          <div className="settings-pref-copy">
-            <div className="settings-pref-title">Theme preset</div>
-            <div className="settings-pref-desc">
-              Dark presets apply when the scheme resolves to Dark; Light uses Daylight.
-            </div>
-          </div>
-          <div className="theme-preset-grid" role="radiogroup" aria-label="Theme preset">
-            {THEME_PRESETS.map((preset) => {
-              const selected = preferences.themePreset === preset.id;
-              return (
-                <label
-                  key={preset.id}
-                  className={`theme-preset-card${selected ? ' is-selected' : ''}`}
-                  data-theme-option={preset.id}
-                >
-                  <input
-                    className="theme-preset-radio"
-                    type="radio"
-                    name="theme-preset"
-                    value={preset.id}
-                    checked={selected}
-                    onChange={() => onChangePreferences({ themePreset: preset.id })}
-                  />
-                  <span className="theme-preset-swatch" aria-hidden="true">
-                    {preset.swatches.map((color, index) => (
-                      <span key={`${preset.id}-${index}`} style={{ background: color }} />
-                    ))}
-                  </span>
-                  <span className="theme-preset-copy">
-                    <span className="theme-preset-name">
-                      {preset.label}
-                      {selected ? <Check size={12} aria-hidden="true" /> : null}
-                    </span>
-                    <span className="theme-preset-desc">{preset.description}</span>
-                  </span>
-                </label>
-              );
-            })}
-          </div>
-        </div>
+        <ThemePresets saved={preferences.themePreset} owner={previewOwner} disabled={previewDisabled}
+          onApply={themePreset => onChangePreferences({ themePreset })} />
         <Row
           title="UI Font"
           description="Interface font."

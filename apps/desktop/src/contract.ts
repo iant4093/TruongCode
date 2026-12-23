@@ -4387,13 +4387,29 @@ export interface WorkspaceFileContent {
 export function searchWorkspaceFiles(
   query: string,
   limit = 50,
+  scope?: { expectedWorkspace: string; request: FileSearchRequest },
 ): Promise<WorkspaceFileMatch[]> {
-  return invoke<WorkspaceFileMatch[]>('search_workspace_files', { query, limit });
+  return invoke<WorkspaceFileMatch[]>('search_workspace_files', {
+    query, limit, ...(scope ? { expectedWorkspace: scope.expectedWorkspace, request: scope.request } : {}),
+  });
+}
+
+/** File searches have the same wire shape as session searches, with independent native cancellation. */
+export type FileSearchRequest = SessionSearchRequest;
+
+export function cancelWorkspaceFileSearch(request: FileSearchRequest): Promise<void> {
+  return invoke<void>('cancel_workspace_file_search', { request });
 }
 
 /** Read a workspace-relative file for the read-only viewer (path-guarded). */
 export function readWorkspaceFile(path: string, terminal?: TerminalFileLink): Promise<WorkspaceFileContent> {
   return invoke<WorkspaceFileContent>('read_workspace_file', terminal ? { path, terminal } : { path });
+}
+
+/** A normal viewer can open binary and Office previews, independently of diagnostics. */
+export function readViewerSnapshot(path: string, viewerWorkspace: string): Promise<WorkspaceFileContent> {
+  if (!viewerWorkspace) return Promise.reject(new Error('The project is unavailable.'));
+  return invoke<WorkspaceFileContent>('read_workspace_file', { path, viewerWorkspace });
 }
 
 /** A source location must still belong to the project that reported it. */
@@ -4439,8 +4455,8 @@ export interface WorkspaceMedia {
  * the FileViewer's Preview mode (per-category caps; path-guarded; content
  * sniffed against the extension).
  */
-export function readWorkspaceMedia(path: string): Promise<WorkspaceMedia> {
-  return invoke<WorkspaceMedia>('read_workspace_media', { path });
+export function readWorkspaceMedia(path: string, expectedWorkspace?: string): Promise<WorkspaceMedia> {
+  return invoke<WorkspaceMedia>('read_workspace_media', expectedWorkspace === undefined ? { path } : { path, expectedWorkspace });
 }
 
 /**
@@ -4460,8 +4476,8 @@ export interface WorkspaceFileStat {
  * T83: lightweight stat probe polled by the open FileViewer (~1.8 s while
  * focused) to detect file changes without re-reading content. Local-only.
  */
-export function workspaceFileStat(path: string): Promise<WorkspaceFileStat> {
-  return invoke<WorkspaceFileStat>('workspace_file_stat', { path });
+export function workspaceFileStat(path: string, expectedWorkspace?: string): Promise<WorkspaceFileStat> {
+  return invoke<WorkspaceFileStat>('workspace_file_stat', expectedWorkspace === undefined ? { path } : { path, expectedWorkspace });
 }
 
 // ---------------------------------------------------------------------------

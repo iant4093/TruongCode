@@ -6000,6 +6000,143 @@ mod background_explore {
         }
     }
 
+    #[tokio::test]
+    async fn switching_modes_revokes_only_writers_leaving_the_explore_sibling_to_finish() {
+        let gate = Arc::new(Gate::default());
+        let reader = Arc::new(ScriptedProvider::new(vec![
+            call("observe", "gate", json!({})),
+            answer("read finished"),
+        ]));
+        let writer = Arc::new(GatedStallProvider::new());
+        let mut h = harness(
+            Options::new(vec![
+                Script::ok(vec![
+                    call_start("read", "subagent"),
+                    call_args("read", r#"{"agent":"explore","prompt":"look around"}"#),
+                    call_start("write", "subagent"),
+                    call_args("write", r#"{"agent":"general","prompt":"change it"}"#),
+                    done(),
+                ]),
+                answer("parent alive"),
+            ])
+            .with_tools(vec![gate.clone(), FileWriteTool::new().tool()])
+            .with_subagent(SubagentConfig::new(reader.clone(), cheap_model()))
+            .with_general_subagent(SubagentConfig::new(writer.clone(), general_model())),
+        );
+        let runner = h.runner.clone();
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(h.run("one reader and one writer"), async {
+                gate.started.notified().await;
+                writer.started.notified().await;
+                runner.set_mode(AgentMode::Plan);
+                assert!(!gate.children.lock().unwrap()[0].is_cancelled());
+                gate.release.notify_one();
+            })
+        })
+        .await
+        .expect("reader and writer can finish independently");
+        assert_eq!(result.unwrap().reason, TurnStopReason::Completed);
+        let rows = collect_tool_results(&h.messages(h.session_id));
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .any(|r| !r.is_error && r.output == "read finished"),
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.is_error && r.output.contains("left Build")),
+            "{rows:?}"
+        );
+        assert_eq!(reader.requests().len(), 2);
+        assert_eq!(writer.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_pending_writer_cannot_inherit_build_after_a_rapid_round_trip() {
+        #[derive(Default)]
+        struct Pending {
+            started: Notify,
+            launches: Mutex<usize>,
+        }
+        #[async_trait]
+        impl PermissionRequester for Pending {
+            async fn request(
+                &self,
+                request: PermissionRequest,
+            ) -> Result<PermissionDecision, PermissionError> {
+                if request.target.starts_with("general:") {
+                    let first = {
+                        let mut calls = self.launches.lock().unwrap();
+                        *calls += 1;
+                        *calls == 1
+                    };
+                    if first {
+                        self.started.notify_one();
+                        return std::future::pending().await;
+                    }
+                }
+                Ok(PermissionDecision::Allow)
+            }
+        }
+
+        for background in [false, true] {
+            let decision = Arc::new(Pending::default());
+            let child = Arc::new(ScriptedProvider::new(vec![answer("only new work")]));
+            let mut old = json!({"agent":"general","prompt":"do not send","thread":"work"});
+            if background {
+                old["background"] = json!(true);
+                old["allow_writes"] = json!(true);
+            }
+            let mut h = harness(
+                Options::new(vec![
+                    call("pending", "subagent", old),
+                    call(
+                        "fresh",
+                        "subagent",
+                        json!({"agent":"general","prompt":"new request","thread":"work"}),
+                    ),
+                    answer("done"),
+                ])
+                .with_tools(vec![FileWriteTool::new().tool()])
+                .with_permission_requester(decision.clone())
+                .with_general_subagent(SubagentConfig::new(child.clone(), general_model())),
+            );
+            let runner = h.runner.clone();
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(h.run("begin"), async {
+                    decision.started.notified().await;
+                    runner.set_mode(AgentMode::Plan);
+                    runner.set_mode(AgentMode::Build);
+                })
+            })
+            .await
+            .expect("a stale permission must be withdrawn");
+            assert_eq!(result.unwrap().final_text.as_deref(), Some("done"));
+            assert_eq!(*decision.launches.lock().unwrap(), 2);
+            assert_eq!(h.store.created_sessions().len(), 1);
+            assert_eq!(child.requests().len(), 1);
+            assert!(child.requests()[0]
+                .messages
+                .iter()
+                .any(|item| text_of(item) == "new request"));
+            assert!(!child.requests()[0]
+                .messages
+                .iter()
+                .any(|item| text_of(item).contains("do not send")));
+            let rows = collect_tool_results(&h.messages(h.session_id));
+            assert_eq!(rows.len(), 2);
+            assert!(
+                rows[0].is_error && rows[0].output.contains("left Build"),
+                "{rows:?}"
+            );
+            assert!(
+                !rows[1].is_error && rows[1].output == "only new work",
+                "{rows:?}"
+            );
+        }
+    }
+
     #[derive(Default)]
     struct Permissions(Mutex<Vec<PermissionRequest>>);
 
@@ -7625,6 +7762,67 @@ async fn delegated_shell_cleanup_is_owned_by_the_child_even_if_the_parent_future
     })
     .await
     .expect("abandoned worker cleanup");
+}
+
+#[tokio::test]
+async fn foreground_writers_stop_when_their_parent_leaves_build_without_cancelling_the_chat() {
+    for (agent, mode, named) in [
+        ("general", AgentMode::Plan, false),
+        ("writer", AgentMode::Explore, true),
+        ("writer", AgentMode::Plan, false),
+        ("general", AgentMode::Explore, true),
+    ] {
+        let stalled = Arc::new(GatedStallProvider::new());
+        let write = FileWriteTool::new();
+        let mut args = json!({"prompt":"change one file","agent":agent});
+        if named {
+            args["thread"] = json!("edits");
+        }
+        let mut h = harness(
+            Options::new(vec![
+                Script::ok(vec![
+                    call_start("delegate", "subagent"),
+                    call_args("delegate", &args.to_string()),
+                    done(),
+                ]),
+                Script::ok(vec![text("read only now"), done()]),
+            ])
+            .with_tools(vec![write.tool()])
+            .with_general_subagent(SubagentConfig::new(stalled.clone(), general_model()))
+            .with_custom_subagents(vec![CustomSubagentConfig::new(
+                "writer",
+                "Edits",
+                stalled.clone(),
+                custom_model(),
+                "WRITER",
+            )
+            .with_tools(CustomSubagentTools::Allow(vec!["write".into()]))]),
+        );
+        let runner = h.runner.clone();
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(h.run("delegate one write"), async {
+                stalled.started.notified().await;
+                runner.set_mode(mode);
+            })
+        })
+        .await
+        .expect("a foreground writer must not keep taking Build steps after a mode switch");
+        let outcome = result.unwrap();
+        assert_eq!(outcome.reason, TurnStopReason::Completed);
+        assert_eq!(outcome.final_text.as_deref(), Some("read only now"));
+        assert!(!runner.is_cancelled());
+        let results = collect_tool_results(&h.messages(h.session_id));
+        assert_eq!(results.len(), 1);
+        assert!(
+            results[0].is_error && results[0].output.contains("left Build"),
+            "{results:?}"
+        );
+        assert!(!tool_names(h.requests().last().unwrap())
+            .iter()
+            .any(|name| name == "write"));
+        assert_eq!(stalled.requests().len(), 1);
+        assert!(write.records().is_empty());
+    }
 }
 
 #[tokio::test]

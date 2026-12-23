@@ -245,6 +245,7 @@ import {
   getRemoteStatus,
   openBrowserTab,
   readWorkspaceFile,
+  readViewerSnapshot,
   readDiagnosticFile,
   regenerateRemotePin,
   startRemote,
@@ -889,7 +890,9 @@ import {
   matchesFixedStopTurn,
   matchesClosedSearch,
   resolveKeymapAction,
+  type KeymapActionId,
 } from './lib/keymap';
+import { useShortcutSequence } from './components/ShortcutSequence';
 import {
   composerWorktreeControl,
   worktreeBaseOptions,
@@ -13497,8 +13500,9 @@ export function App() {
       !cur.deleteTarget && !cur.rewindTarget && !cur.moveTarget && cur.fast?.status !== 'confirming';
   }
 
-  async function readViewerFile(path: string, diagnosticWorkspace?: string) {
-    if (diagnosticWorkspace === undefined) return readWorkspaceFile(path);
+  async function readViewerFile(path: string, workspace: string, diagnosticWorkspace?: string) {
+    if (diagnosticWorkspace === undefined) return readViewerSnapshot(path, workspace);
+    if (diagnosticWorkspace !== workspace) throw new Error('Source unavailable.');
     const file = await readDiagnosticFile(path, diagnosticWorkspace);
     if (!await diagnosticSource(file, path)) throw new Error('Source unavailable.');
     return file;
@@ -13579,7 +13583,7 @@ export function App() {
     }));
     if (preview) return;
     try {
-      const file = await readViewerFile(path, diagnosticWorkspace);
+      const file = await readViewerFile(path, cur.board.workspacePath, diagnosticWorkspace);
       if (!current()) return;
       update((s) => ({
         ...s,
@@ -13707,7 +13711,7 @@ export function App() {
     const diagnosticWorkspace = cur.fileViewerDiagnosticWorkspace;
     const token = ++fileViewerRequestRef.current;
     try {
-      const file = await readViewerFile(path, diagnosticWorkspace);
+      const file = await readViewerFile(path, cur.board.workspacePath, diagnosticWorkspace);
       if (
         token !== fileViewerRequestRef.current ||
         !ref.current.fileViewerOpen ||
@@ -16314,7 +16318,7 @@ export function App() {
   // / mod+0 zoom · mod+1…mod+9 tab selection · composer menu `/`, `@`, Esc · terminal-local
   // copy/paste. Mod = Meta on macOS and Ctrl elsewhere; Ctrl+R stays Control+R
   // on every platform (Cmd+R on macOS is swallowed so the WebView never reloads).
-  function handleKeydown(event: KeyboardEvent) {
+  function handleKeydown(event: KeyboardEvent, sequenceAction?: KeymapActionId) {
     const cur = ref.current;
     if (event.defaultPrevented || cur.phase !== 'ready' || cur.secretEditor || cur.sideQuestion || cur.goalSession || cur.setupFromComposer) return;
     // An IME composition owns the key event; never resolve shortcuts mid-compose.
@@ -16335,7 +16339,8 @@ export function App() {
       return;
     }
     const keymap = keymapFor(cur);
-    const action = resolveKeymapAction(event, keymap, IS_MAC_PLATFORM);
+    if (!sequenceAction && navigationKeys.begin(event, keymap)) return;
+    const action = sequenceAction ?? resolveKeymapAction(event, keymap, IS_MAC_PLATFORM);
     if (action !== 'closeTab' && !['Control', 'Meta', 'Alt', 'Shift'].includes(event.key)) {
       panelClosedAt.current = null;
     }
@@ -17127,6 +17132,14 @@ export function App() {
 
   const filePanelActions = useMemo(() => ({
     onClose: () => closeFilesPanel(true),
+    canCopyPath() {
+      const cur = ref.current;
+      return dockTabOpen(cur.workspaceDock, 'files') && canUseWorkbenchOverlay() &&
+        !cur.workspaceBusy && !cur.navigating && !cur.fileViewerOpen && !cur.quickOpenOpen &&
+        !cur.questions.pending.length && !cur.secretRequests.pending.length &&
+        cur.board.agent === state.board.agent && cur.filesWatchTick === state.filesWatchTick &&
+        sameFileOwner(state, cur);
+    },
     onReviewFile(target: FilesReviewTarget, returnTo: HTMLElement) {
       const cur = ref.current;
       const anchor = document.getElementById('dock-tab-review');
@@ -17151,7 +17164,7 @@ export function App() {
     onOpenInEditor: (path: string | null, editorId: string | null) => void handleOpenInEditor(path, editorId),
     onReveal: (path: string | null) => void handleRevealInFiles(path),
   }), [state.board.workspacePath, state.openInEditors, state.board.activeSessionId, state.board.agent,
-    state.preferences.activeTabId, state.composerOwner]);
+    state.board.activeSession?.created_at, state.preferences.activeTabId, state.composerOwner, state.filesWatchTick]);
   const onOpenHomeStable = useCallback(() => actionsRef.current.handleOpenHome(), []);
   const onOpenSearchStable = useCallback(() => actionsRef.current.handleOpenSearch(''), []);
   const onRetryOverviewStable = useCallback(() => void actionsRef.current.refreshHomeOverview(true), []);
@@ -18402,6 +18415,17 @@ export function App() {
     state.deleteTarget !== null ||
     state.rewindTarget !== null ||
     state.moveTarget !== null;
+  const navigationKeys = useShortcutSequence(currentKeymap, () => {
+    const cur = ref.current;
+    if (modalOpen || !canUseWorkbenchOverlay() || displayTransitionLocked(cur) ||
+        cur.preferences.keymapOverrides !== state.preferences.keymapOverrides ||
+        cur.findOpen || cur.fileViewerOpen || cur.secretEditor || cur.questions.pending.length ||
+        cur.secretRequests.pending.length || cur.sessionMenu || cur.worktreeMenuAnchor ||
+        cur.projectMenuAnchor || cur.shellMode || cur.setupFromComposer || cur.openCodeImport ||
+        cur.modelPickerOpen || cur.quickOpenOpen || cur.messageNavSession || cur.mcpPickerOpen ||
+        cur.rewindTarget || cur.secretReview || cur.permissionPending || getContextMenuRequest()) return null;
+    return JSON.stringify([workspacePanelOwner(cur), cur.composerRevision, cur.workspaceDock.tab, cur.workspaceDock.open]);
+  }, handleKeydown);
   const sidebarPeek = useSidebarPeek({
     enabled: state.preferences.interfaceLayout === 'side' && !state.preferences.sidebarVisible &&
       !modalOpen && !sectionActionBlocked(state) && !state.setupFromComposer,
@@ -20877,6 +20901,7 @@ export function App() {
           )}
           {state.fileViewerOpen && (
             <FileViewer
+              expectedWorkspace={state.board.workspacePath}
               key={[filePositionKey, state.fileViewerLine, state.fileViewerColumn, state.fileViewerEndLine].join(':')}
               suspended={modalOpen || activeSecretRequest !== null}
               initialLine={state.fileViewerLine}
@@ -21194,6 +21219,7 @@ export function App() {
       {state.quickOpenOpen && state.phase === 'ready' && !state.setupReconfigure && (
         <QuickOpen
           tabs={openFiles}
+          canCopyPath={() => state.quickOpenWatchTick === ref.current.quickOpenWatchTick && quickOpenCurrent()}
           initialScope={state.quickOpenScope}
           recentFiles={recentFiles}
           matchesReopen={(event) => resolveKeymapAction(event, keymapFor(ref.current)) === 'reopenClosedTab'}
@@ -21367,6 +21393,7 @@ export function App() {
       {state.paletteOpen && state.phase === 'ready' && !state.setupReconfigure && (
         <CommandPalette
           key={state.paletteMode + ':' + board.workspacePath}
+          workspacePath={board.workspacePath}
           recentFiles={recentFiles}
           settingsBlocked={settingsActionLocked(state) ? 'Another action is in progress' : undefined}
           onOpenSetting={revealPaletteSetting}
@@ -21497,6 +21524,7 @@ export function App() {
         }}
       />
 
+      {!modalOpen && navigationKeys.hint}
       <div
         className="toast-stack"
         aria-live="polite"

@@ -53,6 +53,10 @@ impl fmt::Debug for Stash {
 }
 
 impl AppState {
+    pub(super) fn stash_id(&self, index: usize) -> Option<uuid::Uuid> {
+        Some(self.stash.entries.get(index)?.id)
+    }
+
     pub(in crate::tui) fn stash_len(&self) -> usize {
         self.stash.entries.len()
     }
@@ -188,6 +192,7 @@ impl AppState {
             return;
         }
         // Even an empty terminal can open saved drafts from a prior launch.
+        self.painted_delete = None;
         self.overlay = Overlay::Stash {
             selected: 0,
             deleting: false,
@@ -238,6 +243,7 @@ impl AppState {
         if self.stash.entries.is_empty() {
             return;
         }
+        self.painted_delete = None;
         if !*deleting {
             *deleting = true;
             return;

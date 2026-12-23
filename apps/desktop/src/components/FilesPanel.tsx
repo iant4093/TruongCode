@@ -23,7 +23,8 @@ import {
   RefreshCw,
   SquareTerminal,
 } from 'lucide-react';
-import type { FilesReviewTarget, OpenInEditor } from '../contract';
+import type { FilesReviewTarget, OpenInEditor, WorkspaceFileMatch } from '../contract';
+import { filePathMenu, filePaths, matchesFileLabel } from '../lib/filePathCopy';
 import { listWorkspaceTree } from '../contract';
 import { describeError, pluralize } from '../lib/format';
 import { workspaceBasename } from '../lib/view';
@@ -96,6 +97,7 @@ interface FilesPanelProps {
   revealLabel: string;
   onClose: () => void;
   onOpenFile: (path: string) => void;
+  canCopyPath?: () => boolean;
   onReviewFile?: (target: FilesReviewTarget, anchor: HTMLElement) => void;
   prepareMention?: PrepareFileMention;
   onOpenInEditor: (path: string | null, editorId: string | null) => void;
@@ -118,6 +120,7 @@ function WorkspaceFiles({
   revealLabel,
   onClose,
   onOpenFile,
+  canCopyPath,
   onReviewFile,
   prepareMention,
   onOpenInEditor,
@@ -125,7 +128,7 @@ function WorkspaceFiles({
 }: FilesPanelProps) {
   const [filter, setFilter] = useState('');
   const filterRef = useRef<HTMLInputElement>(null);
-  const [files, setFiles] = useState<string[]>([]);
+  const [files, setFiles] = useState<WorkspaceFileMatch[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [truncated, setTruncated] = useState(false);
@@ -142,7 +145,7 @@ function WorkspaceFiles({
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
 
-  const tree = useMemo(() => buildFileTree(files), [files]);
+  const tree = useMemo(() => buildFileTree(files.map(file => file.path)), [files]);
   const rows = useMemo(() => visibleTreeRows(tree, expanded), [tree, expanded]);
 
   const mentions = useFileMention(open && !loading && !filter.trim() && !error ? prepareMention : undefined,
@@ -159,6 +162,9 @@ function WorkspaceFiles({
   const ticket = useRef<{ owner: object; value: string; shared: boolean } | null>(null);
   const pendingGit = useRef<Promise<void> | null>(null);
   const request = useMemo(() => ({}), [scope, showGit, open, workspacePath, watchTick, refreshTick]);
+  const copyListing = useMemo(() => ({}), [request, filter]);
+  const copyListingRef = useRef(copyListing);
+  useLayoutEffect(() => { copyListingRef.current = copyListing; }, [copyListing]);
   const [answer, setAnswer] = useState<{
     request: object; git: TreeGitStatus | null; shared?: boolean; review?: boolean;
   } | null>(null);
@@ -191,7 +197,7 @@ function WorkspaceFiles({
           (!showGit || (received === token && priorTicket?.shared === shared));
         ticket.current = received && validScope
           ? { owner: scope, value: received, shared } : null;
-        setFiles(listing.files.map((file) => file.path));
+        setFiles(listing.files);
         setLimit(listing.limit);
         setTruncated(listing.truncated);
         setAnswer({
@@ -294,7 +300,7 @@ function WorkspaceFiles({
   const terminalOptions = useMemo(() => terminalMenuSections(editors), [editors]);
   const openRowMenu = useCallback((
     event: ReactMouseEvent<HTMLDivElement> | ReactKeyboardEvent<HTMLElement>,
-    row: Pick<FileTreeRow, 'name' | 'path' | 'kind'>,
+    row: Pick<FileTreeRow, 'name' | 'path' | 'kind'> & { dir?: string },
     filtered = false,
     filteredMention?: ContextMenuItem | null,
     option?: HTMLElement,
@@ -310,6 +316,16 @@ function WorkspaceFiles({
     const isFile = row.kind === 'file';
     const query = filterRef.current?.value;
     const focus = filtered ? filterRef.current : anchor;
+    const listed = filtered
+      ? row.dir !== undefined && matchesFileLabel({ name: row.name, path: row.path, dir: row.dir })
+      : !loading && !error && answer?.request === request && files.some(file =>
+        matchesFileLabel(file) && (isFile ? file.path === row.path : file.path.startsWith(row.path + '/')) &&
+        filePaths(workspacePath, file.path));
+    const current = () => open && copyListingRef.current === copyListing && anchor.isConnected &&
+      !anchor.closest('[hidden], [inert], [aria-disabled="true"]') && (canCopyPath?.() ?? true) &&
+      (filtered ? query === filterRef.current?.value && anchor.dataset.filterPath === row.path
+        : rowRefs.current.get(row.path) === anchor && anchor.dataset.treePath === row.path);
+    const copy = filePathMenu(listed ? filePaths(workspacePath, row.path) : null, current, focus);
     const inspect: ContextMenuItem | null = isFile && focus && review && git?.files.has(row.path)
       ? {
         id: 'file-review', label: 'Review uncommitted change', icon: GitCompareArrows,
@@ -365,16 +381,18 @@ function WorkspaceFiles({
       menuId: 'files-tree-context-menu',
       testId: 'context-menu-files-tree',
       width: inspect ? 270 : 236,
-      estimatedHeight: (inspect ? 40 : 0) + (isFile ? (mention ? 200 : 160) : 220) + (terminalOptions[0]?.items.length ?? 0) * 36,
+      estimatedHeight: copy.length * 82 + (inspect ? 40 : 0) + (isFile ? (mention ? 200 : 160) : 220) + (terminalOptions[0]?.items.length ?? 0) * 36,
       anchor: filtered ? filterRef.current : anchor,
       header: { title: row.name, meta: isFile ? 'File' : 'Folder' },
       sections: [
         ...(inspect ? [{ id: 'review', items: [inspect] }] : []),
         ...(mention ? [{ id: 'prompt', items: [mention] }] : []),
         ...toContextSections(specs, TREE_ICONS, handlers),
+        ...copy,
       ],
     });
-  }, [selectTreePath, editors, revealLabel, onOpenInEditor, onOpenFile, onReveal, terminalOptions, mentions, git, review]);
+  }, [selectTreePath, editors, revealLabel, onOpenInEditor, onOpenFile, onReveal, terminalOptions, mentions, git, review,
+    request, answer, files, copyListing, loading, error, open, workspacePath, canCopyPath]);
 
   function openProjectTerminalMenu(anchor: HTMLButtonElement) {
     const bounds = anchor.getBoundingClientRect();
@@ -607,8 +625,10 @@ const TreeItem = memo(function TreeItem({ row, active, selected, nodes, onFocus,
         if (!(event.target as Element).closest('[data-files-review]')) mentions.start(event, row.path);
       })}
       onKeyDown={(event) => {
-        if (review && fileActionsKey(event) && !event.defaultPrevented &&
+        if (fileActionsKey(event) && !event.defaultPrevented &&
             !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
+          event.preventDefault();
+          event.stopPropagation();
           if (!event.repeat) onMenu(event, row);
           return;
         }

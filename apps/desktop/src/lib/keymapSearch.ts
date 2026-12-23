@@ -1,6 +1,7 @@
 import {
   ariaKeyshortcutsForChord,
   canonicalChord,
+  canonicalSequence,
   chordFromEvent,
   type KeyEventLike,
   type KeymapGroupRows,
@@ -16,7 +17,7 @@ function asChord(text: string, isMac: boolean): string | null {
     .replace(/⌘/g, 'Cmd+').replace(/⇧/g, 'Shift+')
     .replace(/⌃/g, 'Ctrl+').replace(/⌥/g, 'Alt+')
     .replace(/\b(cmd|command|ctrl|control|alt|opt|option|meta|shift|mod)\s+(?!\+)/gi, '$1+');
-  return canonicalChord(expanded, isMac);
+  return canonicalSequence(expanded, isMac) ?? canonicalChord(expanded, isMac);
 }
 
 function bindingsFor(row: KeymapRow, isMac: boolean): string[] {
@@ -48,10 +49,11 @@ export function filterShortcutGroups(
   return groups.flatMap((group) => {
     const rows = group.rows.filter((row) => {
       const bindings = bindingsFor(row, isMac);
-      if (chord) return bindings.includes(chord);
+      if (chord) return bindings.some(binding => binding === chord || binding.startsWith(chord + ' '));
       const { label, description } = row.kind === 'action' ? row.action : row;
       const status = row.kind === 'fixed' ? 'fixed' : [
         row.changed ? 'custom' : 'default',
+        row.bindings.some(key => key.includes(' ')) ? 'sequence' : '',
         !row.bindings.length ? 'unbound not bound unassigned' : '',
         row.action.id === 'terminalLeader' ? 'prefix' : '',
       ].join(' ');

@@ -138,6 +138,9 @@ pub(super) struct Turn {
     pub(super) workspace: PathBuf,
     pub(super) steer: Arc<SteerChannel>,
     pub(super) jobs: BTreeMap<String, Job>,
+    // Shared by write-capable launches from contiguous Build steps only.
+    // This is a child of the root turn, never the root token itself.
+    writers: CancellationToken,
 }
 
 #[derive(Default, Clone)]
@@ -148,6 +151,7 @@ impl Drop for Guard {
     fn drop(&mut self) {
         let jobs = self.0.lock().take();
         if let Some(turn) = jobs {
+            turn.writers.cancel();
             if let Some(budget) = turn.nested {
                 budget.cancel.cancel();
             }
@@ -176,7 +180,14 @@ impl Delegation {
         workspace: PathBuf,
         steer: Arc<SteerChannel>,
     ) -> Guard {
-        self.begin_with_depth(parent, workspace, steer, false, 0)
+        self.begin_with_depth(
+            parent,
+            workspace,
+            steer,
+            false,
+            0,
+            &CancellationToken::new(),
+        )
     }
 
     /// Called under AgentRunner's turn_lock. The guard drops before that
@@ -188,6 +199,7 @@ impl Delegation {
         steer: Arc<SteerChannel>,
         reserve_final_step: bool,
         explore_steps: u32,
+        cancel: &CancellationToken,
     ) -> Guard {
         *self.lock() = Some(Turn {
             reserve_final_step,
@@ -196,8 +208,34 @@ impl Delegation {
             workspace,
             steer,
             jobs: BTreeMap::new(),
+            writers: cancel.child_token(),
         });
         Guard(self.clone())
+    }
+
+    /// Invoked under the mode read lock before advertising a Build step.
+    /// Re-entering Build never revives earlier launches, permissions or
+    /// the nested Explore allowance for this turn.
+    pub(super) fn begin_build_step(&self, cancel: &CancellationToken) {
+        if let Some(turn) = self.lock().as_mut() {
+            if turn.writers.is_cancelled() {
+                turn.writers = cancel.child_token();
+                turn.nested = None;
+            }
+        }
+    }
+
+    pub(super) fn writer_scope(&self, ctx: &ToolContext) -> Result<CancellationToken, ToolError> {
+        let guard = self.lock();
+        // Standalone foreground tools have only their caller's mode and
+        // cancellation context. Never borrow another active turn's scope.
+        match guard.as_ref() {
+            None => Ok(ctx.cancel.child_token()),
+            Some(turn) if turn.parent == ctx.session_id && turn.workspace == ctx.workspace_root => {
+                Ok(turn.writers.clone())
+            }
+            Some(_) => Err(missing()),
+        }
     }
 
     /// Stop only write-capable workers on a transition to Plan/Explore.
@@ -212,6 +250,7 @@ impl Delegation {
                 .values()
                 .filter(|job| job.write_capable)
                 .map(|job| job.cancel.clone())
+                .chain(std::iter::once(turn.writers.clone()))
                 .chain(turn.nested.iter().map(|budget| budget.cancel.clone()))
                 .collect()
         };
@@ -236,6 +275,11 @@ impl Delegation {
             .as_mut()
             .filter(|turn| turn.parent == ctx.session_id && turn.workspace == ctx.workspace_root)
             .ok_or_else(missing)?;
+        if write_capable && turn.writers.is_cancelled() {
+            return Err(ToolError::Other(
+                "Worker cancelled because its parent left Build mode.".into(),
+            ));
+        }
         if turn.jobs.contains_key(label) {
             return Err(ToolError::InvalidInput(
                 "Wait for the previous background job before reusing this thread.".into(),

@@ -36,6 +36,7 @@ import {
   resolveScheme,
   type ThemePresetId,
 } from './themes';
+import { applyDocumentTheme } from './themePreview';
 import {
   DEFAULT_SOUND_PACK,
   DEFAULT_SOUND_VOLUME,
@@ -896,7 +897,7 @@ export interface DocumentPreferenceInput
 }
 
 /** Window event fired when the resolved scheme or theme preset changes (T40). */
-export const APPEARANCE_CHANGE_EVENT = 'truongcode:appearance-change';
+export { APPEARANCE_CHANGE_EVENT } from './themePreview';
 
 /**
  * Apply document-level preferences: `--ui-zoom` (consumed by the app-frame CSS),
@@ -911,8 +912,6 @@ export function applyPreferencesToDocument(
   root: HTMLElement | null = typeof document === 'undefined' ? null : document.documentElement,
 ): void {
   if (root === null) return;
-  const previousResolved = root.dataset.resolvedScheme;
-  const previousTheme = root.dataset.themePreset;
   const scale = prefs.zoom / 100;
   root.style.setProperty('--ui-zoom', String(scale));
   root.style.setProperty('--font-sans', uiFontStack(prefs.uiFont ?? 'system'));
@@ -935,22 +934,7 @@ export function applyPreferencesToDocument(
     prefersLight = false;
   }
   const resolved = resolveScheme(prefs.colorScheme, prefersLight);
-  root.dataset.resolvedScheme = resolved;
-  root.dataset.themePreset = themePreset;
-  // T40: let live code highlighters (MarkdownView Shiki) re-render when the
-  // resolved scheme or preset actually changes. App already re-applies this on
-  // OS scheme changes; no reload is needed for light↔dark syntax or presets.
-  if (
-    (previousResolved !== resolved || previousTheme !== themePreset) &&
-    typeof window !== 'undefined' &&
-    typeof window.dispatchEvent === 'function'
-  ) {
-    try {
-      window.dispatchEvent(new Event(APPEARANCE_CHANGE_EVENT));
-    } catch {
-      /* appearance still applies through the dataset attributes */
-    }
-  }
+  applyDocumentTheme(root, resolved, themePreset);
 }
 
 /** True when `modelId` is hidden from the picker. */

@@ -1308,7 +1308,9 @@ impl AgentRunner {
     /// effect on the **next step**: the runner re-filters the tool definitions
     /// advertised to the provider and the [`crate::ToolContext::agent_mode`]
     /// handed to tools for that step. Calls already dispatched from the current
-    /// step keep the mode they started with.
+    /// step keep the mode they started with. A delegated writer has its
+    /// own step loop. Leaving Build withdraws its permission to continue,
+    /// including any launch still waiting for a decision.
     ///
     /// The switch is persisted best-effort through
     /// [`MessageStore::update_session_mode`] (a no-op for stores without
@@ -1316,12 +1318,15 @@ impl AgentRunner {
     /// persistence failure is reported as a non-fatal [`AgentEvent::Error`]
     /// and does not undo the in-memory switch.
     pub fn set_mode(&self, mode: AgentMode) {
-        match self.mode.write() {
-            Ok(mut guard) => *guard = mode,
-            Err(poisoned) => *poisoned.into_inner() = mode,
-        }
-        if mode.is_read_only() {
-            self.delegation.stop_writers();
+        {
+            let mut current = self
+                .mode
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *current = mode;
+            if mode.is_read_only() {
+                self.delegation.stop_writers();
+            }
         }
         if let Err(error) = self
             .config
@@ -1682,6 +1687,7 @@ impl AgentRunner {
             } else {
                 0
             },
+            &config.cancel,
         );
         let mut history = match config.store.load_messages(session_id) {
             Ok(messages) => messages,
@@ -1865,12 +1871,20 @@ impl AgentRunner {
             // Snapshot the live mode and the tool list for this step. A runtime
             // `set_mode` (even one issued by a tool of the previous step) takes
             // effect here, on the next step's request and tool contexts.
-            let step_mode = self.mode();
-            if step_mode.is_read_only() {
-                // A job launched by a preceding in-flight Build step may have
-                // registered after a concurrent mode transition.
-                self.delegation.stop_writers();
-            }
+            let step_mode = {
+                // Serialize a new writer scope with set_mode. Switching
+                // Plan -> Build alone cannot authorize an older tool call.
+                let mode = self
+                    .mode
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if mode.is_read_only() {
+                    self.delegation.stop_writers();
+                } else {
+                    self.delegation.begin_build_step(&config.cancel);
+                }
+                *mode
+            };
             let active_tools = self.tools_for_mode(step_mode);
             let tool_definitions: Vec<ToolDefinition> =
                 active_tools.iter().map(|tool| tool.definition()).collect();

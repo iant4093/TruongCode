@@ -38,6 +38,10 @@ import { PermissionReplaceDialog, type PermissionReplacement } from './Permissio
 import { describeError } from '../lib/format';
 import {
   MAX_CHORDS_PER_ACTION,
+  MAX_SEQUENCE_STROKES,
+  canBindSequence,
+  formatChord,
+  validSequenceStroke,
   applyKeymapChord,
   chordFromEvent,
   customizedActionCount,
@@ -1214,6 +1218,8 @@ interface ShortcutRecording {
    * recorded chord; a keycap click replaces just that slot.
    */
   replaceAll: boolean;
+  /** Only an explicitly chosen sequence waits for more keys and a Save. */
+  strokes?: string[];
 }
 
 function afterPaint(callback: () => void): void {
@@ -1251,6 +1257,8 @@ export function ShortcutsPanel({
   const [filter, setFilter] = useState<ShortcutFilter>({ text: '' });
   const allGroups = useMemo(() => shortcutGroups(isMac, overrides), [isMac, overrides]);
   const groups = useMemo(() => filterShortcutGroups(allGroups, filter, isMac), [allGroups, filter, isMac]);
+  const sequences = useMemo(() => allGroups.flatMap(group => group.rows.flatMap(row =>
+    row.kind === 'action' ? row.bindings.filter(key => key.includes(' ')) : [])), [allGroups]);
   const matches = groups.reduce((total, group) => total + group.rows.length, 0);
   const customCount = useMemo(() => customizedActionCount(overrides, isMac), [isMac, overrides]);
   const [recording, setRecording] = useState<ShortcutRecording | null>(null);
@@ -1266,8 +1274,19 @@ export function ShortcutsPanel({
   const overridesRef = useRef(overrides);
   overridesRef.current = overrides;
 
-  function focusRowControl(actionId: KeymapActionId, selector: string): void {
+  function restoreRowFocus(callback: () => void): void {
+    const prior = document.activeElement;
     afterPaint(() => {
+      // Never take focus back from a newer interaction or recorder.
+      const current = document.activeElement;
+      if (current && current !== document.body &&
+          (current !== prior || current.closest('.shortcut-row.is-recording'))) return;
+      callback();
+    });
+  }
+
+  function focusRowControl(actionId: KeymapActionId, selector: string): void {
+    restoreRowFocus(() => {
       const row = rowRefs.current.get(actionId);
       // Recording or unbinding a key may remove this row from a filtered list.
       const target = row?.querySelector<HTMLButtonElement>(selector) ?? filterField.current;
@@ -1314,11 +1333,14 @@ export function ShortcutsPanel({
     mode: 'replace' | 'add',
     index: number | null,
     replaceAll = false,
+    sequence = false,
   ): void {
     setError(null);
     const expected = sanitizeKeymapOverrides(overridesRef.current, isMac);
-    setRecording({ actionId, mode, index, replaceAll, expected });
-    afterPaint(() => rowRefs.current.get(actionId)?.focus());
+    // Keep the stable row focused before the button is replaced. A pending
+    // Settings search reveal must not steal the first key or stop recording.
+    rowRefs.current.get(actionId)?.focus({ preventScroll: true });
+    setRecording({ actionId, mode, index, replaceAll, expected, strokes: sequence ? [] : undefined });
   }
 
   function cancelRecording(): void {
@@ -1366,7 +1388,7 @@ export function ShortcutsPanel({
     setError(null);
     if (!save(actionId, result.overrides)) return;
     const remaining = effectiveKeymap(result.overrides, isMac).bindings[actionId];
-    afterPaint(() => {
+    restoreRowFocus(() => {
       const row = rowRefs.current.get(actionId);
       if (row === undefined) {
         filterField.current?.focus();
@@ -1390,13 +1412,44 @@ export function ShortcutsPanel({
     emitToast('info', 'Shortcuts reset to their defaults.');
   }
 
+  function finishRecording(capture: ShortcutRecording, chord: string) {
+    const { actionId, mode, index, replaceAll, expected } = capture;
+    // Edit on a multi-chord action replaces all its chords; a keycap click
+    // replaces one slot; Add appends another chord (up to four).
+    const result =
+      mode === 'replace' && replaceAll
+        ? setKeymapActionChord(overridesRef.current, actionId, chord, isMac)
+        : applyKeymapChord(
+            overridesRef.current,
+            actionId,
+            chord,
+            mode === 'replace' ? index : null,
+            isMac,
+          );
+    if (!result.ok) {
+      // A move changes just one slot. Even Edit on a multi-key target
+      // preserves its alternatives and explicitly names the replaced key.
+      const offer = result.issue.kind === 'conflict'
+        ? previewShortcutMove(overridesRef.current, actionId, chord, mode === 'add' ? null : index, isMac)
+        : null;
+      const message = offer?.description ?? result.issue.message;
+      setError({ actionId, message, move: offer ?? undefined });
+      emitToast('error', message);
+      return;
+    }
+    setRecording(null);
+    setError(null);
+    if (!save(actionId, result.overrides, expected)) return;
+    focusRowControl(actionId, '[data-shortcut-edit]');
+  }
+
   // While recording, capture the next chord before anything else (including
   // App's global keydown listener) can see it. The listener is registered in
   // the capture phase on window; stopPropagation + preventDefault keep the
   // pressed keys from reaching the shell, a focused button or the WebView.
   useEffect(() => {
     if (recording === null) return;
-    const { actionId, mode, index, replaceAll, expected } = recording;
+    const { actionId, strokes, expected } = recording;
     if (JSON.stringify(sanitizeKeymapOverrides(overridesRef.current, isMac)) !== JSON.stringify(expected)) {
       reportFailure(actionId, true);
       return;
@@ -1412,15 +1465,23 @@ export function ShortcutsPanel({
         dismiss();
         return;
       }
-      if (event.isComposing || event.keyCode === 229) return;
+      if (event.isComposing || event.keyCode === 229 || event.getModifierState?.('AltGraph') ||
+          /^(Dead|Process|Unidentified|AltGraph|Compose)$/.test(event.key)) {
+        dismiss();
+        return;
+      }
       const plain = !event.metaKey && !event.ctrlKey && !event.altKey;
-      if (move && plain && !event.repeat) {
+      if ((move || strokes) && plain && !event.repeat) {
         // Leave native Tab order and deliberate button activation available.
         // Never treat the conflicting chord or a held Enter as confirmation.
         if (event.key === 'Tab') return;
         if ((event.key === 'Enter' || event.key === ' ') && !event.shiftKey &&
             event.target instanceof HTMLButtonElement && event.target === document.activeElement &&
-            event.target.matches('[data-shortcut-move], [data-shortcut-cancel]')) return;
+            event.target.matches('[data-shortcut-move], [data-shortcut-cancel], [data-sequence-save]')) return;
+      }
+      if (strokes && (event.altKey || (!isMac && event.metaKey))) {
+        dismiss();
+        return;
       }
       event.preventDefault();
       event.stopPropagation();
@@ -1429,6 +1490,28 @@ export function ShortcutsPanel({
         setRecording(null);
         setError(null);
         focusRowControl(actionId, '[data-shortcut-edit]');
+        return;
+      }
+      if (strokes) {
+        if (/^(Shift|Control|Alt|Meta)$/.test(event.key)) return;
+        if (plain && !event.shiftKey && event.key === 'Enter') {
+          if (strokes.length >= 2 && !move) finishRecording(recording, strokes.join(' '));
+          return;
+        }
+        if (plain && !event.shiftKey && (event.key === 'Backspace' || event.key === 'Delete')) {
+          setError(null);
+          setRecording({ ...recording, strokes: strokes.slice(0, -1) });
+          return;
+        }
+        const stroke = chordFromEvent(event, isMac);
+        if (!stroke || !validSequenceStroke(stroke, isMac)) {
+          setError({ actionId, message: 'Choose a shortcut that leaves typing, editing and system keys available.' });
+        } else if (strokes.length >= MAX_SEQUENCE_STROKES) {
+          setError({ actionId, message: 'Four keys recorded. Save the sequence or remove a key with Backspace.' });
+        } else {
+          setError(null);
+          setRecording({ ...recording, strokes: [...strokes, stroke] });
+        }
         return;
       }
       if (
@@ -1449,38 +1532,23 @@ export function ShortcutsPanel({
       // Pure modifier presses (and keys the browser cannot identify) are not
       // chords; keep recording so the user can finish the combination.
       if (chord === null) return;
-      // Edit on a multi-chord action replaces all its chords; a keycap click
-      // replaces one slot; Add appends another chord (up to four).
-      const result =
-        mode === 'replace' && replaceAll
-          ? setKeymapActionChord(overridesRef.current, actionId, chord, isMac)
-          : applyKeymapChord(
-              overridesRef.current,
-              actionId,
-              chord,
-              mode === 'replace' ? index : null,
-              isMac,
-            );
-      if (!result.ok) {
-        // A move changes just one slot. Even Edit on a multi-key target
-        // preserves its alternatives and explicitly names the replaced key.
-        const offer = result.issue.kind === 'conflict'
-          ? previewShortcutMove(overridesRef.current, actionId, chord, mode === 'add' ? null : index, isMac)
-          : null;
-        const message = offer?.description ?? result.issue.message;
-        setError({ actionId, message, move: offer ?? undefined });
-        emitToast('error', message);
-        return;
-      }
-      setRecording(null);
-      setError(null);
-      if (!save(actionId, result.overrides, expected)) return;
-      focusRowControl(actionId, '[data-shortcut-edit]');
+      finishRecording(recording, chord);
     };
+    const outside = (event: Event) => {
+      if (event.target instanceof Node && !rowRefs.current.get(actionId)?.contains(event.target)) dismiss();
+    };
+    if (strokes) {
+      window.addEventListener('compositionstart', dismiss, true);
+      window.addEventListener('pointerdown', outside, true);
+      window.addEventListener('focusin', outside, true);
+    }
     window.addEventListener('keydown', onKeyDown, true);
     window.addEventListener('blur', dismiss);
     document.addEventListener('visibilitychange', dismiss);
     return () => {
+      window.removeEventListener('compositionstart', dismiss, true);
+      window.removeEventListener('pointerdown', outside, true);
+      window.removeEventListener('focusin', outside, true);
       window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('blur', dismiss);
       document.removeEventListener('visibilitychange', dismiss);
@@ -1495,6 +1563,12 @@ export function ShortcutsPanel({
     const replaceIndex =
       isRecording && recording.mode === 'replace' && !replaceAll ? recording.index : null;
     const adding = isRecording && recording.mode === 'add';
+    const strokes = isRecording ? recording.strokes : undefined;
+    const recordingKeys = strokes ? (
+      <span className="shortcut-sequence-keys" data-sequence-strokes={action.id}>
+        {strokes.length ? strokes.map((stroke, step) => <kbd key={step}>{formatChord(stroke, isMac)}</kbd>) : 'First key…'}
+      </span>
+    ) : <><Spinner size={11} /> Recording…</>;
     const rowError = error !== null && error.actionId === action.id ? error.message : null;
     return (
       <div
@@ -1524,7 +1598,7 @@ export function ShortcutsPanel({
           <div className="shortcut-keys">
             {replaceAll ? (
               <span className="shortcut-key is-recording" role="status">
-                <Spinner size={11} /> Recording…
+                {recordingKeys}
               </span>
             ) : (
               <>
@@ -1539,7 +1613,7 @@ export function ShortcutsPanel({
                         className="shortcut-key is-recording"
                         role="status"
                       >
-                        <Spinner size={11} /> Recording…
+                        {recordingKeys}
                       </span>
                     );
                   }
@@ -1552,7 +1626,7 @@ export function ShortcutsPanel({
                         data-shortcut-keycap={`${action.id}:${index}`}
                         aria-label={`Change ${action.label} shortcut ${keyLabel}`}
                         title={`Click to record a replacement for ${action.label}`}
-                        onClick={() => startRecording(action.id, 'replace', index, false)}
+                        onClick={() => startRecording(action.id, 'replace', index, false, chord.includes(' '))}
                       >
                         {keyLabel}
                       </button>
@@ -1573,7 +1647,7 @@ export function ShortcutsPanel({
                 })}
                 {adding && (
                   <span className="shortcut-key is-recording" role="status">
-                    <Spinner size={11} /> Recording…
+                    {recordingKeys}
                   </span>
                 )}
               </>
@@ -1584,10 +1658,19 @@ export function ShortcutsPanel({
               <span className="shortcut-recording-hint" role="status">
                 {move
                   ? 'Review the move below, press another shortcut or cancel.'
+                  : strokes
+                  ? '2–4 keys · Enter saves · Backspace removes a key · Esc cancels'
                   : replaceAll
                   ? 'Press keys… · replaces all chords for this action · Esc cancels'
                   : 'Press keys… · Esc cancels · Backspace unbinds'}
               </span>
+              {strokes && !move && (
+                <button type="button" className="button button-primary shortcut-action-btn"
+                  data-sequence-save={action.id} disabled={strokes.length < 2}
+                  onClick={() => finishRecording(recording, strokes.join(' '))}>
+                  Save sequence
+                </button>
+              )}
               <button
                 type="button"
                 className="button button-quiet shortcut-action-btn"
@@ -1617,6 +1700,13 @@ export function ShortcutsPanel({
                 <Pencil size={12} aria-hidden="true" />
                 {bindings.length === 0 ? 'Record' : 'Edit'}
               </button>
+              {canBindSequence(action.id) && bindings.length < MAX_CHORDS_PER_ACTION && (
+                <button type="button" className="button shortcut-action-btn" data-shortcut-sequence={action.id}
+                  aria-label={`Add a sequence for ${action.label}`} title="Record two to four keys in order"
+                  onClick={() => startRecording(action.id, 'add', null, false, true)}>
+                  Sequence
+                </button>
+              )}
               {action.id !== 'terminalLeader' && bindings.length < MAX_CHORDS_PER_ACTION && (
                 <button
                   type="button"
@@ -1713,10 +1803,10 @@ export function ShortcutsPanel({
       </SectionTitle>
       <div className="shortcuts-toolbar">
         <p className="shortcuts-intro">
-          Select a keycap or <strong>Edit</strong> to record a replacement; <strong>Add</strong>{' '}
-          adds another chord (up to {MAX_CHORDS_PER_ACTION}); the × removes one chord. Esc cancels
-          a recording, Backspace or Delete unbinds. Changes save immediately.{' '}
-          <strong>Fixed</strong> keys are reserved and cannot be rebound.
+          Select a keycap to replace it or <strong>Add</strong> another shortcut (up to {MAX_CHORDS_PER_ACTION}).
+          {' '}Use <strong>Sequence</strong> for workbench navigation. Press two to four shortcuts in order,
+          like F2 then F8, and save with Enter. Esc cancels. The × removes one shortcut.
+          {' '}<strong>Fixed</strong> keys cannot be rebound.
         </p>
         <div className="shortcuts-toolbar-actions">
           <span className="shortcuts-custom-count" aria-live="polite">
@@ -1735,7 +1825,7 @@ export function ShortcutsPanel({
           </button>
         </div>
       </div>
-      <ShortcutsFilter field={filterField} isMac={isMac} count={matches} query={filter}
+      <ShortcutsFilter field={filterField} isMac={isMac} count={matches} query={filter} sequences={sequences}
         disabled={recording !== null} onFilter={setFilter} />
       <div className="shortcut-groups">
         {groups.map((group) => (

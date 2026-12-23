@@ -698,6 +698,8 @@ export function SettingsView({
 
           {activeTab === 'appearance' && (
             <AppearancePanel
+              previewOwner={JSON.stringify([preferences.activeTabId, board.workspacePath,
+                board.activeSessionId, board.activeSession?.created_at])}
               preferences={preferences}
               onChangePreferences={onChangePreferences}
             />

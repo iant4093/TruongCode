@@ -72,12 +72,12 @@ export function fileActionsKey(event: Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'a
   );
 }
 
-export function fileActionKeys(mention: boolean, review: boolean) {
+export function fileActionKeys(mention: boolean, review: boolean, actions = true) {
   return {
-    'aria-keyshortcuts': [mention && 'Shift+Enter', review && 'Shift+F10'].filter(Boolean).join(' ') || undefined,
+    'aria-keyshortcuts': [mention && 'Shift+Enter', actions && 'Shift+F10'].filter(Boolean).join(' ') || undefined,
     'aria-description': [
       mention && 'Shift+Enter adds this file path to the prompt.',
-      review && 'Shift+F10 opens file actions to review this change.',
+      actions && (review ? 'Shift+F10 opens file actions to review this change.' : 'Shift+F10 opens file actions.'),
     ].filter(Boolean).join(' ') || undefined,
   };
 }

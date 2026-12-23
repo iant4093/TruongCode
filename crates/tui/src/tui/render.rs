@@ -118,6 +118,7 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
 /// PageUp/PageDown can use ordinary scroll offsets regardless of wrapping.
 pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     let start = Instant::now();
+    state.painted_delete = None;
     if let Some(menu) = &mut state.agent_menu {
         menu.painted = false;
     }
@@ -486,6 +487,9 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
             && state.pending_secret.is_none();
     }
     let (viewport, modals) = draw_frame(frame, state, true);
+    if modals.delete_visible {
+        state.mark_delete_frame();
+    }
     if let Some(view) = &mut state.local_scope {
         view.painted = modals.local_session;
     }
@@ -549,6 +553,7 @@ struct Viewport {
 
 #[derive(Default)]
 struct ModalLayout {
+    delete_visible: bool,
     agent_page: Option<usize>,
     painted_skill: Option<usize>,
     local_session: Option<uuid::Uuid>,
@@ -580,6 +585,7 @@ fn draw_frame(
         return (
             None,
             ModalLayout {
+                delete_visible: false,
                 agent_page: None,
                 painted_skill: None,
                 local_session: None,
@@ -3278,10 +3284,11 @@ fn render_modal_overlays(
     let mut agent_page = None;
     let mut painted_skill = None;
     let mut local_session = None;
+    let mut delete_visible = false;
     match &state.overlay {
         Overlay::Model { selected } => models::render_picker(frame, area, state, *selected, theme),
         Overlay::Sessions { .. } => {
-            local_session = render_session_picker(frame, area, state, theme)
+            local_session = render_session_picker(frame, area, state, theme, &mut delete_visible)
         }
         Overlay::Credentials(form) if state.credential_owner() => {
             credentials::draw(frame, area, form, theme)
@@ -3328,7 +3335,7 @@ fn render_modal_overlays(
             stash::draw(frame, area, panel, theme);
         }
         Overlay::Stash { selected, deleting } if state.stash_available() => {
-            render_stash(frame, area, state, *selected, *deleting, theme);
+            delete_visible = render_stash(frame, area, state, *selected, *deleting, theme);
         }
         Overlay::Variants {
             model,
@@ -3393,6 +3400,7 @@ fn render_modal_overlays(
         render_question_modal(frame, area, modal, theme);
     }
     ModalLayout {
+        delete_visible,
         agent_page,
         painted_skill,
         local_session,
@@ -3620,7 +3628,7 @@ impl SessionPickerView<'_> {
     /// Lines above the session rows (filter, inline rename/delete prompt,
     /// errors, empty/no-results copy) and the line span that must stay visible
     /// when the modal is shorter than this block (scroll-to-focus).
-    fn prefix_lines(&self) -> (Vec<Line<'static>>, (usize, usize)) {
+    fn prefix_lines(&self, confirm: &mut Option<usize>) -> (Vec<Line<'static>>, (usize, usize)) {
         let theme = self.theme;
         let mut lines: Vec<Line<'static>> = Vec::new();
         if self.sessions.is_empty() {
@@ -3702,17 +3710,16 @@ impl SessionPickerView<'_> {
                 } else if active && self.state.busy {
                     lines.extend(self.error_block("Turn running. Cancel before deleting."));
                 } else {
+                    *confirm = Some(lines.len());
                     lines.push(Line::styled(
-                        if width < 31 {
-                            "Enter yes · Esc no"
-                        } else {
-                            "Enter / y confirm · Esc cancel"
-                        },
+                        "Enter / y confirm · Esc cancel",
                         Style::new().fg(theme.text),
                     ));
                 }
+                // Disambiguate long titles and duplicate display names.
+                lines.push(Line::styled(session_id.to_string(), theme.muted_style()));
                 lines.extend(render_text_block(
-                    "Removes local history, snapshots and saved agent choices. Stops session shells. Workspace files stay intact.",
+                    "Removes local history, snapshots and saved agent choices. Stops session shells.\nWorkspace files stay intact.",
                     width, Style::new().fg(theme.muted), &[],
                 ));
                 if active && !self.state.busy {
@@ -3796,6 +3803,7 @@ fn render_session_picker(
     area: Rect,
     state: &AppState,
     theme: &Theme,
+    delete_visible: &mut bool,
 ) -> Option<uuid::Uuid> {
     if area.width < 20 || area.height < 5 {
         return None;
@@ -3827,7 +3835,8 @@ fn render_session_picker(
         now_ms,
         theme,
     };
-    let (mut content, focus) = view.prefix_lines();
+    let mut confirm = None;
+    let (mut content, focus) = view.prefix_lines(&mut confirm);
     let mut shown = None;
     let reviewed = state
         .local_scope
@@ -3878,6 +3887,26 @@ fn render_session_picker(
         offset = focus_start;
     }
     offset = offset.min(content_len.saturating_sub(inner_height));
+    if let Some(index) = confirm {
+        *delete_visible = offset <= focus_start
+            && offset + inner_height >= focus_end
+            && content[focus_start..focus_end]
+                .iter()
+                .all(|line| line.width() <= inner_width);
+        if !*delete_visible {
+            let hint = if inner_width < 22 {
+                "Resize · Esc"
+            } else if inner_width < 36 {
+                "Resize for Enter · Esc"
+            } else {
+                "Enlarge to enable Enter · Esc cancel"
+            };
+            content[index] = Line::styled(
+                truncate_display(hint, inner_width),
+                Style::new().fg(theme.warning),
+            );
+        }
+    }
     let more_above = offset > 0;
     let more_below = offset + inner_height < content_len;
     let mut title = match action {
@@ -4122,13 +4151,23 @@ fn render_stash(
     selected: usize,
     deleting: bool,
     theme: &Theme,
-) {
+) -> bool {
     let count = state.stash_len();
     let rect = centered_rect(
         area,
         area.width.saturating_sub(2).min(92),
         (count as u16 + 3).clamp(4, 16),
     );
+    if deleting && (rect.width < 42 || rect.height < 4) {
+        frame.render_widget(Clear, rect);
+        frame.render_widget(
+            Paragraph::new("Enlarge to review removal · Esc cancel")
+                .wrap(ratatui::widgets::Wrap { trim: true })
+                .style(theme.muted_style()),
+            rect,
+        );
+        return false;
+    }
     let title = if deleting {
         "Press Del or Ctrl+D again to remove".to_owned()
     } else if state.has_files() || !state.composer.is_empty() {
@@ -4152,8 +4191,10 @@ fn render_stash(
     let start = visible_window(selected, count, height);
     let now = opencode_core::now_millis();
     let mut lines = Vec::new();
+    let mut visible = false;
     for index in start..count.min(start + height) {
         if let Some(preview) = state.stash_preview(index, now) {
+            visible |= index == selected;
             let (marker, style) = if index == selected {
                 (
                     "›",
@@ -4190,6 +4231,7 @@ fn render_stash(
         ));
     }
     frame.render_widget(Paragraph::new(lines), inner);
+    deleting && visible
 }
 
 fn render_view(frame: &mut Frame, area: Rect, state: &AppState, selected: usize, theme: &Theme) {

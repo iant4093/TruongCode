@@ -155,6 +155,7 @@ impl NestedExplore {
             }),
         };
         let task = ChildTask {
+            writer: None,
             agent: AgentTarget::Explore,
             description: None,
             model: None,

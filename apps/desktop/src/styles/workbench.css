@@ -4920,6 +4920,12 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
   z-index: 1;
 }
 
+/* Keep a moving toast from catching pointer-up over a menu item. Restore
+   the normal notification layer as soon as the menu portal closes. */
+body:has(> .context-menu) .toast-stack:not([inert]) {
+  z-index: 1699;
+}
+
 .toast-stack[data-overflow] {
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -8708,6 +8714,7 @@ html[data-resolved-scheme='light'] .move-target-glyph {
 }
 
 .shortcut-filter {
+  container: shortcut-filter / inline-size;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -8732,6 +8739,12 @@ html[data-resolved-scheme='light'] .move-target-glyph {
 .shortcut-filter-capture {
   flex: none;
   font-size: 11.5px;
+}
+
+@container shortcut-filter (max-width: 290px) {
+  .shortcut-filter-capture span {
+    display: none;
+  }
 }
 
 .shortcut-filter-capture[aria-pressed='true'] {
@@ -8798,6 +8811,64 @@ html[data-resolved-scheme='light'] .move-target-glyph {
   font-size: 12.5px;
   font-weight: 500;
   line-height: 1.35;
+}
+
+.shortcuts-editor .shortcut-keys,
+.shortcuts-editor .shortcut-chord-edit,
+.shortcuts-editor .shortcut-key {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.shortcuts-editor .shortcut-key-button,
+.shortcut-recording-hint,
+.shortcut-move [role="alert"] {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.shortcut-sequence-keys {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 0;
+}
+
+.shortcut-sequence-hint {
+  position: fixed;
+  z-index: 48;
+  left: 12px;
+  bottom: 14px;
+  display: grid;
+  gap: 6px;
+  max-width: min(320px, calc(100% - 24px));
+  padding: 10px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--surface-omnibar);
+  color: var(--text-primary);
+  box-shadow: 0 6px 18px rgb(0 0 0 / 18%);
+  pointer-events: none;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.shortcut-sequence-hint > :last-child {
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.shortcut-sequence-hint kbd,
+.shortcut-sequence-keys kbd {
+  display: inline-block;
+  padding: 0 5px;
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  background: var(--surface-input);
+  font: inherit;
 }
 
 .shortcut-controls {
@@ -22885,6 +22956,48 @@ html[data-resolved-scheme='light'] .md-body code {
   border-bottom: 1px solid var(--border-subtle);
 }
 
+.theme-preset-picker {
+  container: theme-picker / inline-size;
+}
+
+@container theme-picker (max-width: 350px) {
+  .theme-preset-picker .theme-preset-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.theme-preview {
+  scroll-margin-block: 8px;
+}
+
+.theme-preset-header,
+.theme-preview-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.theme-preset-header .settings-pref-copy {
+  flex: 1 1 180px;
+}
+
+.theme-preset-header .button[aria-disabled='true'] {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.theme-preview-actions {
+  justify-content: flex-end;
+  margin-top: 10px;
+}
+
+.theme-preset-grid[role='listbox']:focus-visible {
+  outline: 2px solid var(--text-secondary);
+  outline-offset: 4px;
+  border-radius: 9px;
+}
+
 .theme-preset-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -22952,6 +23065,7 @@ html[data-resolved-scheme='light'] .md-body code {
 }
 
 .theme-preset-copy {
+  overflow-wrap: anywhere;
   display: flex;
   flex-direction: column;
   gap: 1px;

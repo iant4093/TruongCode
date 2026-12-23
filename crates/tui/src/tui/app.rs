@@ -842,6 +842,7 @@ impl Host {
                         super::aside::Phase::Review(_) | super::aside::Phase::Answer(..)
                     )
             }
+            _ if self.state.reviewing_delete() => !self.state.delete_frame_current(),
             _ => self.state.awaiting_approval_frame() || self.state.awaiting_queue_frame(),
         }
     }
@@ -1147,6 +1148,42 @@ impl Host {
         }
     }
 
+    /// Destruction also depends on the physical screen, which the reducer
+    /// alone cannot attest. Consume a frame once, for this tab and workspace.
+    fn take_delete_frame(&mut self) -> bool {
+        let visible = self.state.delete_frame_current();
+        self.state.painted_delete = None;
+        if !visible
+            || self.quitting
+            || self.terminal_action.is_some()
+            || self.state.session_id != Some(self.session_id)
+            || !self.workspace_identity_matches()
+        {
+            return false;
+        }
+        if matches!(self.state.overlay, Overlay::Sessions { .. })
+            && self
+                .delete_review
+                .as_ref()
+                .is_none_or(|review| Some(review.root()) != self.state.selected_session_record())
+        {
+            return false;
+        }
+        self.runtime
+            .repository
+            .get_session(self.session_id)
+            .ok()
+            .flatten()
+            .is_some_and(|row| {
+                row.workspace_path == self.runtime.workspace_key
+                    && self
+                        .state
+                        .tabs
+                        .find(row.id)
+                        .is_some_and(|tab| tab.owns(&row))
+            })
+    }
+
     // The event loop can skip transcript layout for hover, release and
     // repeated drag reports that leave the viewport unchanged.
     async fn handle_terminal_event(&mut self, event: Event) -> bool {
@@ -1172,6 +1209,7 @@ impl Host {
             event,
             Event::Resize(_, _) | Event::FocusLost | Event::Paste(_)
         ) {
+            self.state.painted_delete = None;
             self.state.invalidate_local_scope();
             if let Overlay::Approvals(menu) = &mut self.state.overlay {
                 menu.disarm();
@@ -1232,6 +1270,9 @@ impl Host {
         }
         match event {
             Event::Key(key) => {
+                if self.state.delete_confirmation_key(key) && !self.take_delete_frame() {
+                    return true;
+                }
                 if self.state.timeline_menu().is_some()
                     && Box::pin(self.timeline_from_key(key, super::clipboard::send_reviewed)).await
                 {

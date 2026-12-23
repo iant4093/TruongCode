@@ -1,5 +1,5 @@
 import {
-  KEYMAP_ACTIONS, applyKeymapChord, canonicalChord, effectiveKeymap, formatChord,
+  KEYMAP_ACTIONS, applyKeymapChord, canonicalChord, canonicalSequence, effectiveKeymap, formatChord,
   keymapAction, removeKeymapChord, sanitizeKeymapOverrides, validateChordForBinding,
   type KeymapActionId, type KeymapOverrides,
 } from './keymap';
@@ -34,15 +34,17 @@ function plan(
   slot: number | null,
   isMac: boolean,
 ): { move: ShortcutMove; next: KeymapOverrides } | null {
-  const chord = canonicalChord(input, isMac);
-  if (!chord || !MOVE_ACTIONS.has(target) || !MOVE_KEYS.has(chord) ||
-      validateChordForBinding(chord, isMac, target) !== null) return null;
+  const sequence = canonicalSequence(input, isMac);
+  const chord = sequence ?? canonicalChord(input, isMac);
+  if (!chord || !MOVE_ACTIONS.has(target) ||
+      (!sequence && (!MOVE_KEYS.has(chord) || validateChordForBinding(chord, isMac, target) !== null))) return null;
   const before = effectiveKeymap(overrides, isMac);
   const source = before.byChord[chord];
   if (!source || source === target || !MOVE_ACTIONS.has(source)) return null;
 
   const current = before.bindings[target];
-  if (slot !== null && (!Number.isInteger(slot) || !MOVE_KEYS.has(current[slot]))) return null;
+  if (slot !== null && (!Number.isInteger(slot) ||
+      (!MOVE_KEYS.has(current[slot]) && !canonicalSequence(current[slot], isMac)))) return null;
   const unbound = removeKeymapChord(overrides, source, before.bindings[source].indexOf(chord), isMac);
   if (!unbound.ok) return null;
   const assigned = applyKeymapChord(unbound.overrides, target, chord, slot, isMac);

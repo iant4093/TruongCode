@@ -12,16 +12,18 @@ interface ShortcutsFilterProps {
   disabled: boolean;
   query: ShortcutFilter;
   count: number;
+  sequences?: readonly string[];
   onFilter: (query: ShortcutFilter) => void;
 }
 
 /** Capture belongs only to the focused field. The editor has a separate
  * recorder. Looking up a shortcut cannot call any keymap update function. */
-export function ShortcutsFilter({ field, isMac, disabled, query, count, onFilter }: ShortcutsFilterProps) {
+export function ShortcutsFilter({ field, isMac, disabled, query, count, onFilter, sequences }: ShortcutsFilterProps) {
   const [armed, setArmed] = useState(false);
   const [notice, setNotice] = useState('');
+  const [prefix, setPrefix] = useState('');
   const statusId = useId();
-  // A held key can repeat after this single-stroke search has completed.
+  // A held key can repeat after a search has completed.
   // Keep only a flag until release, never the sequence of key events.
   const consumed = useRef(false);
   const value = 'chord' in query ? formatChord(query.chord, isMac) : query.text;
@@ -39,7 +41,7 @@ export function ShortcutsFilter({ field, isMac, disabled, query, count, onFilter
       window.removeEventListener('blur', cancel);
       document.removeEventListener('visibilitychange', cancel);
     };
-  }, [armed]);
+  }, [armed, prefix]);
 
   useEffect(() => {
     if (disabled) setArmed(false);
@@ -92,11 +94,23 @@ export function ShortcutsFilter({ field, isMac, disabled, query, count, onFilter
       setNotice('Press a shortcut with a modifier or a function key. Esc cancels.');
       return;
     }
-    setArmed(false);
-    if (result.kind === 'clear') clear();
-    if (result.kind === 'found') {
-      onFilter({ chord: result.chord });
+    if (prefix && result.kind === 'clear' && prefix.includes(' ')) {
+      const previous = prefix.slice(0, prefix.lastIndexOf(' '));
+      setPrefix(previous);
+      onFilter({ chord: previous });
+      return;
     }
+    if (result.kind === 'found' && !(prefix && result.chord === 'Enter')) {
+      const chord = prefix ? prefix + ' ' + result.chord : result.chord;
+      onFilter({ chord });
+      if (sequences?.some(sequence => sequence.startsWith(chord + ' '))) {
+        setPrefix(chord);
+        setNotice('Press the next key or Enter to finish. Esc clears the search.');
+        return;
+      }
+    }
+    setArmed(false);
+    if (result.kind === 'clear' || (prefix && result.kind === 'cancel')) clear();
   }
 
   return (
@@ -115,7 +129,7 @@ export function ShortcutsFilter({ field, isMac, disabled, query, count, onFilter
           maxLength={96}
           readOnly={armed}
           placeholder={armed ? 'Press a shortcut…' : 'Filter by action or shortcut'}
-          value={armed ? '' : value}
+          value={armed && !prefix ? '' : value}
           onBlur={() => { consumed.current = false; setArmed(false); }}
           onKeyUp={() => { consumed.current = false; }}
           onPointerDown={() => setArmed(false)}
@@ -142,11 +156,12 @@ export function ShortcutsFilter({ field, isMac, disabled, query, count, onFilter
           onClick={() => {
             field.current?.focus();
             setNotice('');
+            setPrefix('');
             setArmed(!armed && field.current === document.activeElement);
           }}
         >
           <Keyboard size={13} aria-hidden="true" />
-          Find by key
+          <span>Find by key</span>
         </button>
       </div>
       <span className="shortcut-filter-count" role="status" id={statusId}>

@@ -950,11 +950,13 @@ describe('Selecting source in the active chat', () => {
       } finally {
         vi.useRealTimers();
       }
-      expect(bridge.invoke).toHaveBeenCalledWith('search_workspace_files', { query: '', limit: 50 });
+      expect(bridge.invoke).toHaveBeenCalledWith('search_workspace_files', {
+        query: '', limit: 50, expectedWorkspace: '/work/demo', request: { consumer: expect.any(String), sequence: 1 },
+      });
       const option = container.querySelector<HTMLElement>('[role="option"]');
       expect(option).not.toBeNull();
       await act(async () => option?.click());
-      expect(bridge.invoke).toHaveBeenCalledWith('read_workspace_file', { path: entry.path });
+      expect(bridge.invoke).toHaveBeenCalledWith('read_workspace_file', { path: entry.path, viewerWorkspace: '/work/demo' });
       await act(async () => { await vi.dynamicImportSettled(); });
     } finally {
       bridge.invoke.mockImplementation(host);
@@ -1687,11 +1689,13 @@ describe('Session file tabs', () => {
         input.dispatchEvent(new Event('input', { bubbles: true }));
       });
       await act(async () => vi.advanceTimersByTimeAsync(120));
-      expect(bridge.invoke).toHaveBeenCalledWith('search_workspace_files', { query: path, limit: 50 });
+      expect(bridge.invoke).toHaveBeenCalledWith('search_workspace_files', {
+        query: path, limit: 50, expectedWorkspace: '/work/demo', request: { consumer: expect.any(String), sequence: 2 },
+      });
     }
     read.mockResolvedValueOnce(text(path));
     await click('.quick-open-row[data-path="' + path + '"]');
-    expect(bridge.invoke).toHaveBeenCalledWith('read_workspace_file', { path });
+    expect(bridge.invoke).toHaveBeenCalledWith('read_workspace_file', { path, viewerWorkspace: '/work/demo' });
     await act(async () => { await vi.dynamicImportSettled(); });
   }
 

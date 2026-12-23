@@ -1830,8 +1830,15 @@ impl AppState {
                     KeyCode::Enter if !ctrl && key.kind == KeyEventKind::Press => {
                         return self.accept_overlay_selection();
                     }
-                    KeyCode::Delete if key.kind == KeyEventKind::Press => self.delete_stashed(),
-                    KeyCode::Char('d' | 'D') if ctrl && key.kind == KeyEventKind::Press => {
+                    KeyCode::Delete
+                        if key.kind == KeyEventKind::Press && key.modifiers.is_empty() =>
+                    {
+                        self.delete_stashed()
+                    }
+                    KeyCode::Char('d' | 'D')
+                        if key.modifiers == KeyModifiers::CONTROL
+                            && key.kind == KeyEventKind::Press =>
+                    {
                         self.delete_stashed();
                     }
                     _ => {}
@@ -2145,7 +2152,36 @@ impl AppState {
         vec![]
     }
 
+    /// These are the only keys that can finish a pending deletion. A
+    /// higher-priority form (including a permission denial) owns its input.
+    pub(super) fn delete_confirmation_key(&self, key: KeyEvent) -> bool {
+        if key.kind != KeyEventKind::Press
+            || self.pending_permission.is_some()
+            || self.pending_question.is_some()
+            || self.pending_secret.is_some()
+        {
+            return false;
+        }
+        match &self.overlay {
+            Overlay::Stash { deleting: true, .. } => {
+                key.code == KeyCode::Delete && key.modifiers.is_empty()
+                    || matches!(key.code, KeyCode::Char('d' | 'D'))
+                        && key.modifiers == KeyModifiers::CONTROL
+            }
+            Overlay::Sessions {
+                action: SessionAction::ConfirmDelete { .. },
+                ..
+            } => {
+                key.code == KeyCode::Enter && key.modifiers.is_empty()
+                    || matches!(key.code, KeyCode::Char('y' | 'Y'))
+                        && (key.modifiers - KeyModifiers::SHIFT).is_empty()
+            }
+            _ => false,
+        }
+    }
+
     fn handle_sessions_overlay_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let confirming = self.delete_confirmation_key(key);
         // During the return from an all-project search, the UUID and the
         // selected local row must have been shown together before acting.
         if let Some(view) = &self.local_scope {
@@ -2239,7 +2275,7 @@ impl AppState {
                         archived: !self.session_is_archived(row.id),
                     }];
                 }
-                KeyCode::Delete => {
+                KeyCode::Delete if key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
                     if self.begin_session_delete() {
                         return vec![Effect::PrepareSessionDelete];
                     }
@@ -2280,7 +2316,7 @@ impl AppState {
                 KeyCode::Esc | KeyCode::Char('n' | 'N') => {
                     self.cancel_session_action();
                 }
-                KeyCode::Enter | KeyCode::Char('y' | 'Y') => return self.confirm_session_delete(),
+                _ if confirming => return self.confirm_session_delete(),
                 _ => {}
             },
         }

@@ -2017,12 +2017,39 @@ pub(crate) fn cancel_session_search<R: tauri::Runtime>(
 
 /// T17 Quick Open: search workspace files (bounded, `.gitignore`-aware).
 #[tauri::command]
-pub async fn search_workspace_files(
+pub async fn search_workspace_files<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
     state: State<'_, Arc<AppRuntime>>,
     query: String,
     limit: Option<usize>,
+    expected_workspace: Option<String>,
+    request: Option<crate::session_search::SearchRequest>,
 ) -> Result<Vec<WorkspaceFileMatch>, String> {
-    state.inner().search_workspace_files(&query, limit).await
+    if webview.label() != "main" {
+        return Err("Use the main window to search files.".into());
+    }
+    state
+        .inner()
+        .search_files_scoped(
+            &query,
+            limit,
+            expected_workspace.as_deref(),
+            request.map(|r| (webview.label(), r)),
+        )
+        .await
+}
+
+/// Stop exactly one pending or running Quick Open, tree filter or palette generation.
+#[tauri::command]
+pub(crate) fn cancel_workspace_file_search<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    request: crate::session_search::SearchRequest,
+) -> Result<(), String> {
+    if webview.label() != "main" {
+        return Err("Use the main window to search files.".into());
+    }
+    state.file_searches.cancel(webview.label(), request)
 }
 
 /// T17 read-only file viewer: read a workspace-relative file (path-guarded,
@@ -2034,7 +2061,14 @@ pub async fn read_workspace_file<R: tauri::Runtime>(
     path: String,
     terminal: Option<crate::terminal::TerminalFileLink>,
     expected_workspace: Option<String>,
+    viewer_workspace: Option<String>,
 ) -> Result<WorkspaceFileContent, String> {
+    if let Some(workspace) = viewer_workspace {
+        if terminal.is_some() || expected_workspace.is_some() {
+            return Err("Choose a single file source.".into());
+        }
+        return state.read_viewer_file(&path, &workspace).await;
+    }
     let Some(link) = terminal else {
         return state
             .inner()
@@ -2063,8 +2097,12 @@ pub async fn read_workspace_file<R: tauri::Runtime>(
 pub async fn read_workspace_media(
     state: State<'_, Arc<AppRuntime>>,
     path: String,
+    expected_workspace: Option<String>,
 ) -> Result<WorkspaceMedia, String> {
-    state.inner().read_workspace_media(&path).await
+    state
+        .inner()
+        .read_media_scoped(&path, expected_workspace.as_deref())
+        .await
 }
 
 /// T83 FileViewer live refresh: lightweight path-guarded stat probe for the
@@ -2074,8 +2112,12 @@ pub async fn read_workspace_media(
 pub async fn workspace_file_stat(
     state: State<'_, Arc<AppRuntime>>,
     path: String,
+    expected_workspace: Option<String>,
 ) -> Result<WorkspaceFileStat, String> {
-    state.inner().stat_workspace_file(&path).await
+    state
+        .inner()
+        .stat_file_scoped(&path, expected_workspace.as_deref())
+        .await
 }
 
 /// T32: workspace Files tree listing (bounded ≤2000, sorted, `.gitignore`-aware).

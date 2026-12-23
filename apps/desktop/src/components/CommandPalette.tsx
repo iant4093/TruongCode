@@ -74,7 +74,8 @@ import {
 } from 'lucide-react';
 import { focusFilterField } from '../lib/filterField';
 import { detectMacPlatform } from '../lib/keymap';
-import { searchWorkspaceFiles, type HomeOverview, type HomeSession, type WorkspaceFileMatch } from '../contract';
+import { useWorkspaceFileSearch } from '../lib/workspaceFileSearch';
+import type { HomeOverview, HomeSession, WorkspaceFileMatch } from '../contract';
 import { useProjectChats, type PaletteInventory, type ProjectDrill } from '../lib/paletteProject';
 import { edgeScope, SCOPE_LABELS, type QuickScope } from '../lib/quickSwitch';
 import { useQuickSwitchRows } from '../lib/quickSwitchRows';
@@ -272,7 +273,8 @@ export function CommandPalette({
   onCommand,
   onOpenSession,
   onOpenFile,
-  searchFiles = searchWorkspaceFiles,
+  searchFiles,
+  workspacePath,
 }: {
   onOpenWorker?: (choice: WorkerChoice) => void;
   onOpenSetting?: (setting: SettingHit) => void;
@@ -288,6 +290,7 @@ export function CommandPalette({
    * while the palette is open; a non-empty query re-runs the Files search.
    */
   watchTick?: number;
+  workspacePath?: string;
   commands: readonly PaletteCommand[];
   sessions: readonly HomeSession[];
   /** Pinned session ids (T20): pinned recent sessions sort first. */
@@ -319,7 +322,7 @@ export function CommandPalette({
   const [fileResults, setFileResults] = useState<WorkspaceFileMatch[]>([]);
   const [filesLoading, setFilesLoading] = useState(false);
   const [filesError, setFilesError] = useState<string | null>(null);
-  const fileRequestRef = useRef(0);
+  const scheduleFiles = useWorkspaceFileSearch();
   const searchFilesRef = useRef(searchFiles);
   searchFilesRef.current = searchFiles;
   const inputRef = useRef<HTMLInputElement>(null);
@@ -376,8 +379,7 @@ export function CommandPalette({
 
   // T69: ask the host only when there is a query; debounce typing and ignore
   // responses that arrive after the query changed or the dialog closed.
-  useEffect(() => {
-    const id = ++fileRequestRef.current;
+  useLayoutEffect(() => {
     setFileResults([]);
     setFilesError(null);
     if (fileQuery.length === 0) {
@@ -385,26 +387,20 @@ export function CommandPalette({
       return;
     }
     setFilesLoading(true);
-    const timer = window.setTimeout(() => {
-      void searchFilesRef
-        .current(fileQuery, PALETTE_FILE_LIMIT)
-        .then((rows) => {
-          if (id !== fileRequestRef.current) return;
-          setFileResults(boundPaletteFiles(Array.isArray(rows) ? rows : []));
-          setFilesLoading(false);
-        })
-        .catch((reason: unknown) => {
-          if (id !== fileRequestRef.current) return;
-          setFileResults([]);
-          setFilesLoading(false);
-          setFilesError(fileSearchError(reason));
-        });
-    }, PALETTE_FILE_DEBOUNCE_MS);
-    return () => {
-      window.clearTimeout(timer);
-      fileRequestRef.current++;
-    };
-  }, [fileQuery, watchTick]);
+    return scheduleFiles({
+      workspace: workspacePath, query: fileQuery, limit: PALETTE_FILE_LIMIT,
+      delay: PALETTE_FILE_DEBOUNCE_MS, lookup: searchFilesRef.current,
+      result(rows) {
+        setFileResults(boundPaletteFiles(Array.isArray(rows) ? rows : []));
+        setFilesLoading(false);
+      },
+      error(reason) {
+        setFileResults([]);
+        setFilesLoading(false);
+        setFilesError(fileSearchError(reason));
+      },
+    });
+  }, [fileQuery, watchTick, currentMode, workspacePath, scheduleFiles]);
 
   const results = useMemo(
     () => chats.results ??

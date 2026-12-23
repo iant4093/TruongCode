@@ -80,13 +80,14 @@ function mediaOf(mime: string, base64: string, overrides: Partial<WorkspaceMedia
 }
 
 interface HarnessProps {
+  expectedWorkspace?: string;
   initialFile: WorkspaceFileContent;
   refresh?: () => Promise<WorkspaceFileContent | null>;
   initialWatch?: { seq: number; kind: WorkspaceWatchMatch } | null;
 }
 
 /** Minimal parent mirroring App: `onRefresh` reads disk and swaps the file. */
-function Harness({ initialFile, refresh, initialWatch = null }: HarnessProps) {
+function Harness({ initialFile, refresh, initialWatch = null, expectedWorkspace }: HarnessProps) {
   const [file, setFile] = useState<WorkspaceFileContent | null>(initialFile);
   const [error, setError] = useState<string | null>(null);
   const [watchEvent, setWatchEvent] = useState<{ seq: number; kind: WorkspaceWatchMatch } | null>(
@@ -97,6 +98,7 @@ function Harness({ initialFile, refresh, initialWatch = null }: HarnessProps) {
   pushWatch = setWatchEvent;
   return createElement(FileViewer, {
     path: initialFile.path,
+    expectedWorkspace,
     file,
     loading: false,
     error,
@@ -471,5 +473,39 @@ describe('T105 FileViewer — event identity + T83 fallback', () => {
     await advance(FILE_STAT_POLL_MS);
     expect(refreshCalls).toBe(1);
     expect(container.textContent).toContain('# poll v2');
+  });
+});
+
+describe('Workspace-scoped file probes', () => {
+  it('keeps the project on media and both watch and interval probes', async () => {
+    const expectedWorkspace = '/work/mix';
+    vi.mocked(workspaceFileStat).mockResolvedValue(liveStat(true));
+    vi.mocked(readWorkspaceMedia).mockResolvedValue(mediaOf('audio/mpeg', 'SUQz', { path: 'song.mp3', name: 'song.mp3', bytes: 100 }));
+    await render(fileOf('song.mp3', { size: 100, mtime_ms: MTIME, binary: true }), { expectedWorkspace });
+    expect(readWorkspaceMedia).toHaveBeenCalledExactlyOnceWith('song.mp3', expectedWorkspace);
+    expect(workspaceFileStat).toHaveBeenCalledExactlyOnceWith('song.mp3', expectedWorkspace);
+    await watch('changed');
+    expect(workspaceFileStat).toHaveBeenCalledTimes(2);
+    expect(workspaceFileStat).toHaveBeenLastCalledWith('song.mp3', expectedWorkspace);
+    expect(q('[data-file-stale="changed"]')).toBeTruthy();
+  });
+
+  it('keeps one slow poll in flight and ignores it after a newer removal', async () => {
+    let finish!: (value: ReturnType<typeof liveStat>) => void;
+    vi.mocked(workspaceFileStat)
+      .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }))
+      .mockResolvedValue(liveStat(false));
+    const refresh = vi.fn(async () => null);
+    await render(textFile('notes.md', 'text', { size: 4, mtime_ms: MTIME }), { refresh, expectedWorkspace: '/work/files' });
+    await advance(FILE_STAT_POLL_MS * 4);
+    expect(workspaceFileStat).toHaveBeenCalledExactlyOnceWith('notes.md', '/work/files');
+    await watch('removed');
+    expect(q('[data-file-stale="removed"]')).toBeTruthy();
+    finish(liveStat(true, 18, MTIME + 9000));
+    await settle();
+    expect(refresh).not.toHaveBeenCalled();
+    expect(q('[data-file-stale="removed"]')).toBeTruthy();
+    await advance(FILE_STAT_POLL_MS);
+    expect(workspaceFileStat).toHaveBeenCalledTimes(3);
   });
 });

@@ -136,6 +136,34 @@ it('keeps newer shortcuts, access state and unrecognized fields on a detached ap
   expect(JSON.stringify(host.sync.mock.calls)).not.toMatch(/private|autoAcceptPermissions|commandPalette/);
 });
 
+it('keeps temporary appearance out of storage and the detached window, including a stale apply', async () => {
+  await settings();
+  await click('#settings-tab-appearance');
+  const trigger = '[aria-label="Preview themes"]';
+  const grid = '[aria-label="Theme preview"]';
+  const data = document.documentElement.dataset;
+  const before = loadPreferences();
+  await click(trigger);
+  await click(grid + ' [role=option]:last-child');
+  expect(data.themePreset).toBe('warm');
+  expect(loadPreferences()).toEqual(before);
+  expect(host.sync).not.toHaveBeenCalled();
+  const latest = { ...before, themePreset: 'graphite' as const };
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(latest));
+  await click('.theme-preview-actions button');
+  expect(loadPreferences()).toEqual(latest);
+  expect(data.themePreset).toBe('graphite');
+  expect(one(grid)).toBeNull();
+  await click(trigger);
+  await click(grid + ' [role=option]:last-child');
+  expect(data.themePreset).toBe('warm');
+  await click(pop);
+  expect(host.open.mock.calls.at(-1)![0].preferences).toEqual(displayPrefs(latest));
+  expect(one(grid)).toBeNull();
+  expect(data.themePreset).toBe('graphite');
+  expect(loadPreferences()).toEqual(latest);
+});
+
 it('rejects a stale detached batch, acknowledges current values, then accepts an explicit retry', async () => {
   await settings();
   await click(pop);

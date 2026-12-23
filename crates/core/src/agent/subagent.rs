@@ -77,6 +77,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::event::{AgentEvent, EventBus, TurnStopReason};
@@ -597,6 +598,13 @@ impl SubagentTool {
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
+        if task
+            .writer
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(writer_revoked(ctx));
+        }
         let nested = nested::grant(self, task, ctx)?;
         let child_id = if let Some(id) = existing {
             if runtime
@@ -653,7 +661,11 @@ impl SubagentTool {
             }));
             progress.state
         });
-        let child_cancel = ctx.cancel.child_token();
+        // Background jobs already have an individually cancellable token
+        // registered under the turn lock. Foreground writers inherit the
+        // current Build scope, itself a child of this turn's cancel token.
+        let foreground_writer = task.writer.as_ref().filter(|_| progress.is_none());
+        let child_cancel = foreground_writer.unwrap_or(&ctx.cancel).child_token();
         let child_config = AgentRunnerConfig {
             session_id: child_id,
             provider: Arc::clone(provider),
@@ -775,6 +787,11 @@ impl SubagentTool {
             join.await
         };
         cancel_on_drop.disarm();
+        if foreground_writer.is_some_and(CancellationToken::is_cancelled) {
+            // A child-only revocation is a tool error. An ordinary Cancelled
+            // result would also terminate the parent and read-only siblings.
+            return Err(writer_revoked(ctx));
+        }
         let outcome = match joined {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(error)) => {
@@ -846,7 +863,32 @@ fn unavailable_thread() -> ToolError {
     ToolError::InvalidInput("No completed child with that thread name and agent in this runner. Start a fresh child with full context.".into())
 }
 
+fn writer_revoked(ctx: &ToolContext) -> ToolError {
+    if ctx.cancel.is_cancelled() {
+        ToolError::Cancelled
+    } else {
+        ToolError::Other("Worker cancelled because its parent left Build mode.".into())
+    }
+}
+
+async fn while_authorized<T>(
+    ctx: &ToolContext,
+    writer: Option<&CancellationToken>,
+    action: impl std::future::Future<Output = Result<T, ToolError>>,
+) -> Result<T, ToolError> {
+    let Some(writer) = writer else {
+        return action.await;
+    };
+    // Dropping the permission future also withdraws its interactive prompt.
+    tokio::select! {
+        biased;
+        _=writer.cancelled()=>Err(writer_revoked(ctx)),
+        result=action=>result,
+    }
+}
+
 struct ChildTask {
+    writer: Option<CancellationToken>,
     description: Option<String>,
     agent: AgentTarget,
     prompt: String,
@@ -1110,7 +1152,7 @@ impl Tool for SubagentTool {
                 .find(|custom| custom.name == *name)
                 .is_some_and(|custom| !custom.read_only),
         };
-        if write_capable && ctx.agent_mode == AgentMode::Plan {
+        if write_capable && ctx.agent_mode.is_read_only() {
             let name = agent.name();
             return Err(ToolError::Other(format!(
                 "the `{name}` subagent is write-capable and cannot be invoked from plan mode; only read-only subagents are available in plan mode. Switch to Build to run the `{name}` subagent."
@@ -1127,25 +1169,32 @@ impl Tool for SubagentTool {
         if let Some(id) = args.model.as_deref() {
             super::child_models::check_id(id)?;
         }
-        ctx.check_permission(
-            PermissionAction::Subagent,
-            format!("{}: {}", agent.name(), args.prompt),
-        )
+        let writer = write_capable
+            .then(|| self.delegation.writer_scope(ctx))
+            .transpose()?;
+        while_authorized(ctx, writer.as_ref(), async {
+            ctx.check_permission(
+                PermissionAction::Subagent,
+                format!("{}: {}", agent.name(), args.prompt),
+            )
+            .await?;
+            if let Some(id) = &args.model {
+                ctx.check_permission(
+                    PermissionAction::Subagent,
+                    format!("model: {id} for {}", agent.name()),
+                )
+                .await?;
+            }
+            if args.background && write_capable {
+                ctx.check_permission(
+                    PermissionAction::Subagent,
+                    format!("background write: {}: {}", agent.name(), args.prompt),
+                )
+                .await?;
+            }
+            Ok(())
+        })
         .await?;
-        if let Some(id) = &args.model {
-            ctx.check_permission(
-                PermissionAction::Subagent,
-                format!("model: {id} for {}", agent.name()),
-            )
-            .await?;
-        }
-        if args.background && write_capable {
-            ctx.check_permission(
-                PermissionAction::Subagent,
-                format!("background write: {}: {}", agent.name(), args.prompt),
-            )
-            .await?;
-        }
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
@@ -1163,6 +1212,7 @@ impl Tool for SubagentTool {
             })
             .transpose()?;
         let task = ChildTask {
+            writer,
             description: args.description,
             agent,
             prompt: args.prompt,
@@ -1176,13 +1226,24 @@ impl Tool for SubagentTool {
                 .map(|(_, _, output)| output);
         };
         let review = if let Some(id) = args.session_id {
-            self.review_worker(ctx, &task, &label, id, args.background)
-                .await?
+            while_authorized(
+                ctx,
+                task.writer.as_ref(),
+                self.review_worker(ctx, &task, &label, id, args.background),
+            )
+            .await?
         } else {
             None
         };
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
+        }
+        if task
+            .writer
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(writer_revoked(ctx));
         }
         if args.background {
             let mut owned = ctx.clone();

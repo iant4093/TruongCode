@@ -75,7 +75,11 @@ it('ignores slow workspace results in local scopes, preserves the query and refr
   search.mockReturnValueOnce(new Promise<WorkspaceFileMatch[]>((resolve) => { receive = resolve; }));
   await render();
   await tick();
-  expect(search).toHaveBeenCalledExactlyOnceWith('', 50);
+  const consumer = search.mock.calls[0][2].request.consumer;
+  expect(consumer).toMatch(/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+  expect(search).toHaveBeenCalledExactlyOnceWith('', 50, {
+    expectedWorkspace: tabs.workspace, request: { consumer, sequence: 1 },
+  });
   expect(await key('Tab', { ctrlKey: true })).toBe(true);
   expect(scope()).toBe('open');
   expect(rows()).toEqual(tabs.paths);
@@ -103,7 +107,9 @@ it('ignores slow workspace results in local scopes, preserves the query and refr
   await key('Enter');
   expect(choose).toHaveBeenCalledOnce();
   await tick(120);
-  expect(search).toHaveBeenLastCalledWith('app.ts', 50);
+  expect(search).toHaveBeenLastCalledWith('app.ts', 50, {
+    expectedWorkspace: tabs.workspace, request: { consumer, sequence: 2 },
+  });
   expect(rows()).toEqual(['workspace.ts']);
 });
 

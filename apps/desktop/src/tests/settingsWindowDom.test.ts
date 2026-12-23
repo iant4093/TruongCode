@@ -76,6 +76,64 @@ afterEach(() => {
   }
 });
 
+it('keeps theme previews inside Display settings and sends only the confirmed preset once', async () => {
+  await mount();
+  await update(updates('appearance', { colorScheme: 'dark' }));
+  const trigger = label('Preview themes');
+  const grid = label('Theme preview');
+  const data = document.documentElement.dataset;
+  await click(trigger);
+  await key('End');
+  expect(data.themePreset).toBe('warm');
+  expect(host.action).not.toHaveBeenCalled();
+  await update(updates(null, { themePreset: 'midnight' }));
+  expect(data.themePreset).toBe('midnight');
+  expect(one(grid)).toBeNull();
+  expect(host.action).not.toHaveBeenCalled();
+  await click(trigger);
+  await key('End');
+  await key('Enter');
+  expect(host.action).toHaveBeenCalledExactlyOnceWith({ type: 'change', patch: { themePreset: 'warm' } });
+  expect(one(trigger).getAttribute('aria-disabled')).toBe('true');
+  expect(data.themePreset).toBe('midnight');
+  await click(trigger);
+  expect(one(grid)).toBeNull();
+  await update(updates(null, { themePreset: 'warm' }));
+  expect(data.themePreset).toBe('warm');
+  await click(trigger);
+  await key('Home');
+  expect(data.themePreset).toBe('default');
+  await update({ tab: 'appearance', preferences: { themePreset: 'unknown' } });
+  expect(one(grid)).toBeNull();
+  expect(one(trigger)).toBeNull();
+  expect(data.themePreset).toBe('warm');
+  expect(host.action).toHaveBeenCalledOnce();
+  expect(one('[role=alert]')).not.toBeNull();
+});
+
+it('blocks a new preview until the disconnected settings window has a live owner again', async () => {
+  await mount();
+  await update(updates('appearance', { colorScheme: 'dark' }));
+  const trigger = label('Preview themes');
+  host.action.mockRejectedValueOnce('private host error');
+  await click(trigger);
+  await key('End');
+  await key('Enter');
+  expect(one('[role=alert]')).not.toBeNull();
+  expect(container.textContent).not.toContain('private host error');
+  expect(document.documentElement.dataset.themePreset).toBe('default');
+  await click(trigger);
+  expect(one(label('Theme preview'))).toBeNull();
+  expect(host.action).toHaveBeenCalledOnce();
+  await click('[role=alert] button');
+  await update(updates('appearance', { colorScheme: 'dark' }));
+  await click(trigger);
+  expect(document.activeElement).toBe(one(label('Theme preview')));
+  await update(updates('timeline'));
+  expect(one(label('Theme preview'))).toBeNull();
+  expect(host.action).toHaveBeenCalledOnce();
+});
+
 it('renders the requested page, follows native retargeting and handles roving focus without moving during IME', async () => {
   await mount();
   expect(one('.caption-buttons')).toBeNull();

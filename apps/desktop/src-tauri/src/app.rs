@@ -97,6 +97,7 @@ pub(crate) mod aside;
 pub(crate) mod chat_window;
 mod compaction;
 mod draft_picks;
+mod file_search;
 pub(crate) mod goal;
 pub(crate) mod jobs;
 pub(crate) mod markdown_export;
@@ -1379,6 +1380,8 @@ pub struct AppRuntime {
     review_window: std::sync::atomic::AtomicU64,
     recording_save: Mutex<()>,
     pub(crate) searches: crate::session_search::SearchGate,
+    pub(crate) file_searches: crate::session_search::SearchGate,
+    file_search_epoch: tokio::sync::watch::Sender<()>,
     handle: std::sync::Weak<Self>,
     options: DesktopOptions,
     sink: Arc<dyn EventSink>,
@@ -2364,6 +2367,8 @@ impl AppRuntime {
             review_window: std::sync::atomic::AtomicU64::new(0),
             recording_save: Mutex::new(()),
             searches: crate::session_search::SearchGate::default(),
+            file_searches: crate::session_search::SearchGate::default(),
+            file_search_epoch: tokio::sync::watch::channel(()).0,
             handle: handle.clone(),
             options,
             sink,
@@ -4825,6 +4830,7 @@ impl AppRuntime {
                 ));
             }
             state.display_switching = true;
+            self.file_search_epoch.send_replace(());
             session
         };
 
@@ -5334,6 +5340,7 @@ impl AppRuntime {
                 None
             };
             state.transitioning = true;
+            self.file_search_epoch.send_replace(());
             (runtime, review, prepared, proposal)
         };
         let session = review.root();
@@ -6031,12 +6038,7 @@ impl AppRuntime {
         query: &str,
         limit: Option<usize>,
     ) -> Result<Vec<crate::workspace_files::WorkspaceFileMatch>, String> {
-        let runtime = self.require_runtime().await?;
-        Ok(crate::workspace_files::search_files(
-            &runtime.workspace_root,
-            query,
-            limit,
-        ))
+        self.search_files_scoped(query, limit, None, None).await
     }
 
     // Keep decoding and archive parsing off the runtime executor. A dropped
@@ -6048,32 +6050,64 @@ impl AppRuntime {
         read: impl FnOnce(&std::path::Path, &str) -> Result<T, String> + Send + 'static,
     ) -> Result<T, String> {
         static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        const CHANGED: &str = "The workspace changed while opening the preview.";
         let runtime = self.require_runtime().await?;
-        // A diagnostic belongs to the project that produced it. Bind before
-        // queueing, then retain this exact runtime across the wait and read.
+        // Bind the displayed project before waiting for a worker. Comparing
+        // only the relative name or an identical-looking path after a switch
+        // would let a delayed viewer, watcher, or retry read another project.
         if expected_workspace.is_some_and(|key| key.is_empty() || key != runtime.workspace_key) {
-            return Err("The workspace changed while opening the preview.".to_owned());
+            return Err(CHANGED.to_owned());
         }
+        let check = |state: &Inner, owner: &Arc<Runtime>| {
+            if state.retired
+                || state.transitioning
+                || state.display_switching
+                || !state
+                    .runtime
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, owner))
+            {
+                return Err(CHANGED.to_owned());
+            }
+            Ok(())
+        };
+        check(&*self.inner.lock().await, &runtime)?;
+        let directory = crate::workspace_files::TreeOwner::capture(&runtime).ok_or(CHANGED)?;
         let permit = SLOTS
             .acquire()
             .await
             .map_err(|_| "File previews are unavailable.".to_owned())?;
-        let check_owner = |active: &Arc<Runtime>| {
-            Arc::ptr_eq(active, &runtime)
-                .then_some(())
-                .ok_or_else(|| "The workspace changed while opening the preview.".to_owned())
-        };
-        check_owner(&self.require_runtime().await?)?;
-        let root = runtime.workspace_root.clone();
+        check(&*self.inner.lock().await, &runtime)?;
         let path = path.to_owned();
+        let inner = Arc::clone(&self.inner);
+        let owner = Arc::clone(&runtime);
         let result = tokio::task::spawn_blocking(move || {
             let _slot = permit;
-            read(&root, &path)
+            check(&inner.blocking_lock(), &owner)?;
+            if !directory.current(&owner) {
+                return Err(CHANGED.to_owned());
+            }
+            let result = read(&owner.workspace_root, &path);
+            if !directory.current(&owner) {
+                return Err(CHANGED.to_owned());
+            }
+            result
         })
         .await
         .map_err(|_| "The file preview could not be prepared.".to_owned())?;
-        check_owner(&self.require_runtime().await?)?;
+        check(&*self.inner.lock().await, &runtime)?;
         result
+    }
+
+    /// Regular viewer snapshots can be binary or Office documents. The
+    /// separately scoped diagnostic route below always requires source text.
+    pub(crate) async fn read_viewer_file(
+        &self,
+        path: &str,
+        workspace: &str,
+    ) -> Result<crate::workspace_files::WorkspaceFileContent, String> {
+        self.read_preview(path, Some(workspace), crate::workspace_files::read_file)
+            .await
     }
 
     /// T17 read-only file viewer with a 512 KiB text cap, binary detection
@@ -6102,7 +6136,15 @@ impl AppRuntime {
         &self,
         path: &str,
     ) -> Result<crate::workspace_files::WorkspaceMedia, String> {
-        self.read_preview(path, None, crate::workspace_files::read_media)
+        self.read_media_scoped(path, None).await
+    }
+
+    pub(crate) async fn read_media_scoped(
+        &self,
+        path: &str,
+        workspace: Option<&str>,
+    ) -> Result<crate::workspace_files::WorkspaceMedia, String> {
+        self.read_preview(path, workspace, crate::workspace_files::read_media)
             .await
     }
 
@@ -6114,8 +6156,16 @@ impl AppRuntime {
         &self,
         path: &str,
     ) -> Result<crate::workspace_files::WorkspaceFileStat, String> {
-        let runtime = self.require_runtime().await?;
-        crate::workspace_files::stat_file(&runtime.workspace_root, path)
+        self.stat_file_scoped(path, None).await
+    }
+
+    pub(crate) async fn stat_file_scoped(
+        &self,
+        path: &str,
+        workspace: Option<&str>,
+    ) -> Result<crate::workspace_files::WorkspaceFileStat, String> {
+        self.read_preview(path, workspace, crate::workspace_files::stat_file)
+            .await
     }
 
     /// The opt-in status request must identify the exact listing owner.
@@ -9551,6 +9601,7 @@ impl AppRuntime {
                 return;
             }
             state.retired = true;
+            self.file_search_epoch.send_replace(());
             state.review_export = Default::default();
             state.mcp_preview = None;
             state.transitioning = true;
@@ -10038,6 +10089,7 @@ impl AppRuntime {
             }
             let (claim, cancel_displayed) = check(&state)?;
             state.transitioning = true;
+            self.file_search_epoch.send_replace(());
             let displayed = state
                 .session
                 .as_ref()
@@ -11711,6 +11763,35 @@ fn empty_session_cleanup_blocks_reservations_even_when_display_is_idle() {
     assert!(!state.idle_for_maintenance());
     state.display_switching = false;
     assert!(state.idle_for_maintenance());
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_viewer_drops_a_preview_if_the_workspace_directory_was_replaced() {
+    use crate::{
+        bridge::test_support::RecordingSink,
+        tests::{MockProvider, WorkspaceFixture},
+    };
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    std::fs::write(fixture.workspace_root().join("example.txt"), "first").expect("sample");
+    let host = AppRuntime::start(fixture.options(), Arc::new(RecordingSink::new())).await;
+    let key = host.bootstrap().await.expect("boot").workspace_path;
+    let result = host
+        .read_preview("example.txt", Some(&key), |root, path| {
+            let file = crate::workspace_files::read_file(root, path)?;
+            assert_eq!(file.content, "first");
+            std::fs::rename(root, root.with_file_name("old-viewer")).expect("move workspace");
+            std::fs::create_dir(root).expect("replacement directory");
+            std::fs::write(root.join(path), "second").expect("same name");
+            Ok(file)
+        })
+        .await;
+    assert!(result
+        .expect_err("directory changed")
+        .contains("workspace changed"));
+    host.shutdown().await;
+    provider.shutdown().await;
 }
 
 #[cfg(test)]

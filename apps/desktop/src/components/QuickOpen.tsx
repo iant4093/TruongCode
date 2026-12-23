@@ -3,7 +3,7 @@
 // Debounced as-you-type search, empty-query workspace listing, keyboard
 // navigation (↑/↓/Enter/Esc), focus trap, mouse selection and clean errors.
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { MouseEvent as ReactMouseEvent } from 'react';
+import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent } from 'react';
 import {
   ExternalLink,
   Eye,
@@ -14,12 +14,9 @@ import {
   Search,
   X,
 } from 'lucide-react';
+import { useWorkspaceFileSearch } from '../lib/workspaceFileSearch';
 import { focusFilterField } from '../lib/filterField';
-import {
-  searchWorkspaceFiles,
-  type OpenInEditor,
-  type WorkspaceFileMatch,
-} from '../contract';
+import type { OpenInEditor, WorkspaceFileMatch } from '../contract';
 import {
   fileMatchParts,
   fileQueryTarget,
@@ -28,6 +25,8 @@ import {
   quickOpenOptionId,
 } from '../lib/files';
 import type { FileTabs } from '../lib/fileTabs';
+import { filePathMenu, filePaths, matchesFileLabel } from '../lib/filePathCopy';
+import { fileActionKeys, fileActionsKey } from '../lib/fileTreeGit';
 import { matchFileTabs, nextQuickOpenScope, type QuickOpenScope, type TabScope } from '../lib/quickOpen';
 import { SegmentedControl } from './ui';
 import { quickOpenMenuSections, terminalMenuHandlers } from '../lib/openIn';
@@ -53,6 +52,7 @@ function errorText(reason: unknown): string {
 export function QuickOpen({
   watchTick = 0,
   tabs,
+  canCopyPath,
   initialScope = 'workspace',
   recentFiles = [],
   reopenPath,
@@ -73,6 +73,7 @@ export function QuickOpen({
   onDismiss: () => void;
   onChoose: (match: WorkspaceFileMatch, line?: number, scope?: TabScope) => void;
   tabs?: FileTabs;
+  canCopyPath?: () => boolean;
   initialScope?: QuickOpenScope;
   recentFiles?: readonly WorkspaceFileMatch[];
   reopenPath?: string;
@@ -212,33 +213,31 @@ export function QuickOpen({
   // Debounced workspace search: 120ms after typing; empty query fetches the
   // bounded index immediately. Stale responses are ignored. T105: a debounced
   // filesystem-watch batch re-runs the same search in place (query kept).
+  const searchFiles = useWorkspaceFileSearch();
   useLayoutEffect(() => {
     if (scope !== 'workspace') return;
-    const id = ++requestId.current;
+    requestId.current++;
     setLoading(true);
     setError(null);
-    const delay = fileQuery.length === 0 ? 0 : 120;
-    const timer = window.setTimeout(() => {
-      void searchWorkspaceFiles(fileQuery, 50)
-        .then((rows) => {
-          if (id !== requestId.current) return;
-          setMatches(rows);
-          setActiveIndex(0);
-          setLoading(false);
-        })
-        .catch((reason: unknown) => {
-          if (id !== requestId.current) return;
-          setMatches([]);
-          setActiveIndex(0);
-          setError(errorText(reason));
-          setLoading(false);
-        });
-    }, delay);
+    const cancel = searchFiles({
+      workspace: tabs?.workspace, query: fileQuery, limit: 50, delay: fileQuery.length === 0 ? 0 : 120,
+      result(rows) {
+        setMatches(rows);
+        setActiveIndex(0);
+        setLoading(false);
+      },
+      error(reason) {
+        setMatches([]);
+        setActiveIndex(0);
+        setError(errorText(reason));
+        setLoading(false);
+      },
+    });
     return () => {
-      window.clearTimeout(timer);
       requestId.current++;
+      cancel();
     };
-  }, [fileQuery, retryTick, watchTick, scope]);
+  }, [fileQuery, retryTick, watchTick, scope, tabs?.workspace, tabs?.root, searchFiles]);
 
   const activeDescendant =
     !loading && !error && results[activeIndex] ? quickOpenOptionId(activeIndex) : undefined;
@@ -248,15 +247,28 @@ export function QuickOpen({
   }, [activeDescendant, scope, query]);
 
   function openRowMenu(
-    event: ReactMouseEvent<HTMLDivElement>,
+    event: ReactMouseEvent<HTMLDivElement> | ReactKeyboardEvent<HTMLInputElement>,
     match: WorkspaceFileMatch,
+    option?: HTMLElement,
   ) {
     event.preventDefault();
     event.stopPropagation();
-    const at = { x: event.clientX, y: event.clientY };
-    const anchor = event.currentTarget;
+    const anchor = option ?? event.currentTarget;
+    const box = anchor.getBoundingClientRect();
+    const at = 'clientX' in event ? { x: event.clientX, y: event.clientY }
+      : { x: Math.round(box.left + 12), y: Math.round(box.bottom) };
+    const request = requestId.current;
     const valid = () => anchor.isConnected && !anchor.closest('[hidden], [inert]') &&
-      anchor.dataset.path === match.path && !!panelRef.current?.contains(anchor);
+      anchor.dataset.path === match.path && !!panelRef.current?.contains(anchor) &&
+      request === requestId.current && inputRef.current?.value === query && !loadingRef.current;
+    // Open and recently closed suggestions can outlive the file they name.
+    // Require an exact match in the current workspace response.
+    const listed = scope === 'workspace' && matchesFileLabel(match) &&
+      matches.some(row => row.path === match.path && matchesFileLabel(row));
+    const copy = filePathMenu(
+      listed ? filePaths(tabs?.workspace, match.path) : null,
+      () => valid() && (canCopyPath?.() ?? true), inputRef.current,
+    );
     const specs = quickOpenMenuSections({ editors, revealLabel });
     showContextMenu({
       x: at.x,
@@ -265,11 +277,11 @@ export function QuickOpen({
       menuId: 'quick-open-context-menu',
       testId: 'context-menu-quick-open',
       width: 236,
-      estimatedHeight: 170 + (specs.find((s) => s.id === 'terminals')?.items.length ?? 0) * 36,
+      estimatedHeight: 170 + copy.length * 82 + (specs.find((s) => s.id === 'terminals')?.items.length ?? 0) * 36,
       anchor: inputRef.current,
       fallbackFocus: inputRef.current,
       header: { title: match.name, meta: match.path },
-      sections: toContextSections(specs, QUICK_OPEN_MENU_ICONS, {
+      sections: [...toContextSections(specs, QUICK_OPEN_MENU_ICONS, {
         ...terminalMenuHandlers(editors, (id) => {
           if (valid()) onOpenInEditor(match.path, id);
         }),
@@ -284,7 +296,7 @@ export function QuickOpen({
           restoreFocusOnSelect: true,
           onSelect: () => { if (valid()) onReveal(match.path); },
         },
-      }),
+      }), ...copy],
     });
   }
 
@@ -315,12 +327,21 @@ export function QuickOpen({
             aria-expanded="true"
             aria-autocomplete="list"
             aria-activedescendant={activeDescendant}
+            {...fileActionKeys(false, false, !!activeDescendant)}
             placeholder={local ? 'Search ' + label.toLowerCase() + ' or jump to a line…'
               : 'Search files or jump to a line (path:24 or path#L24)…'}
             value={query}
             spellCheck={false}
             autoComplete="off"
             onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (!activeDescendant || !fileActionsKey(event) || event.defaultPrevented ||
+                  event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+              event.preventDefault();
+              event.stopPropagation();
+              const option = document.getElementById(activeDescendant);
+              if (option && !event.repeat) openRowMenu(event, results[activeIndex], option);
+            }}
           />
           {query.length > 0 ? (
             <button

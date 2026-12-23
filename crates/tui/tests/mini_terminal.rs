@@ -3840,6 +3840,95 @@ async fn terminal_typeahead_cannot_authorize_a_side_question_or_goal() {
 }
 
 #[test]
+fn terminal_deletion_requires_a_fresh_key_after_the_complete_stash_or_chat_review() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let original = db.list_sessions().unwrap();
+        assert_eq!(original.len(), 1);
+        let id = original[0].id;
+        let token = id.to_string();
+
+        // Stash a real unsent draft with F9 and open the browser with F10.
+        term.send(b"PRIVATE_STASH\x1b[20~\x1b[21~");
+        term.wait("Memory");
+        term.wait("PRIVATE_STASH");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[3~\x1b[3~");
+        term.wait("again to remove");
+        term.wait("\x1b[?25l");
+        term.resize(10, 32);
+        term.wait("Enlarge to review");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[3~");
+        term.wait("\x1b[?25l");
+        term.resize(29, 116);
+        term.wait("Press Del or Ctrl+D again to remove");
+        term.wait("PRIVATE_STASH");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[3~\x1b[21~");
+        term.wait("No drafts in memory");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b");
+        term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+
+        // The queued Enter predates the permanent-delete prompt. A later
+        // approval in a too-small layout must also leave SQLite untouched.
+        term.send(b"/sessions\r");
+        term.wait("sessions · newest first");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[3~\r");
+        term.wait("Permanent deletion");
+        term.wait("Enter / y confirm");
+        term.wait("\x1b[?25l");
+        term.resize(8, 24);
+        term.wait("Resize for Enter");
+        term.wait("\x1b[?25l");
+        term.send(b"y");
+        term.wait("\x1b[?25l");
+        term.resize(28, 110);
+        term.wait("sessions · delete");
+        term.wait("Delete “private_title”");
+        term.wait("Permanent deletion");
+        term.wait("Enter / y confirm");
+        term.wait(&token);
+        term.wait("\x1b[?25l");
+        assert_eq!(db.list_sessions().unwrap(), original);
+        assert_eq!(db.load_messages(id).unwrap().len(), 4);
+        term.send(b"\r");
+        term.wait("Deleted session");
+        term.shutdown();
+        assert!(db.get_session(id).unwrap().is_none());
+        assert_eq!(db.list_sessions().unwrap().len(), 1);
+        let public = Pty::primary(&term.bytes);
+        for hidden in [
+            "PRIVATE_STASH",
+            "private_title",
+            "again to remove",
+            "Permanent deletion",
+            token.as_str(),
+        ] {
+            assert!(!public.contains(hidden), "{public}");
+        }
+    }
+}
+
+#[test]
 fn terminal_typeahead_cannot_enable_global_handoffs() {
     let root = tempfile::tempdir().unwrap();
     let mut term = Pty::launch_mode(root.path(), "http://127.0.0.1:1", &["tui"], None, None);

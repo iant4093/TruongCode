@@ -97,6 +97,7 @@ import {
 } from 'lucide-react';
 import type { OpenInEditor, WorkspaceFileContent, WorkspaceMedia } from '../contract';
 import { readWorkspaceMedia, workspaceFileStat } from '../contract';
+import { copyFilePath, filePathMenu, filePaths, matchesFileLabel } from '../lib/filePathCopy';
 import { describeError } from '../lib/format';
 import {
   AUDIO_PLAYBACK_ERROR,
@@ -203,6 +204,7 @@ function isSvgFile(file: WorkspaceFileContent): boolean {
 }
 
 export function FileViewer({
+  expectedWorkspace,
   tabs,
   suspended = false,
   initialLine,
@@ -245,6 +247,8 @@ export function FileViewer({
   fileContext?: FileContextActions;
   wrapLines?: boolean;
   onWrapLinesChange?: (enabled: boolean) => void;
+  /** Captured by the workbench when it opened this viewer. */
+  expectedWorkspace?: string;
   /** Requested workspace-relative path (shown while loading / on error). */
   path: string;
   file: WorkspaceFileContent | null;
@@ -459,7 +463,7 @@ export function FileViewer({
     setDuration(null);
     setPlaybackError(null);
     setPdfLoaded(false);
-    readWorkspaceMedia(mediaPath)
+    (expectedWorkspace === undefined ? readWorkspaceMedia(mediaPath) : readWorkspaceMedia(mediaPath, expectedWorkspace))
       .then((media) => {
         if (cancelled) return;
         // Chromium refuses `data:video/quicktime` by content type but plays
@@ -480,7 +484,7 @@ export function FileViewer({
         blobUrl = null;
       }
     };
-  }, [mediaPath, mediaRefreshKey, mediaAttempt]);
+  }, [mediaPath, mediaRefreshKey, mediaAttempt, expectedWorkspace]);
 
   useLayoutEffect(() => {
     if (suspended || panelRef.current?.querySelector('[data-jump]')) return;
@@ -493,6 +497,25 @@ export function FileViewer({
   const previewReady = ready && mode === 'preview' && !suspended &&
     !refreshing && !checkingPreview && freshness === 'current' && file.path === path &&
     (!tabs || tabs.tabs.active === path);
+  const copyReady = ready && !suspended && !refreshing && !checkingPreview && freshness === 'current' &&
+    file.path === path && tabs?.tabs.active === path;
+  const paths = useMemo(() => copyReady && file && matchesFileLabel(file)
+    ? filePaths(tabs?.tabs.workspace, file.path) : null,
+  [copyReady, file, tabs?.tabs.workspace, tabs?.tabs.root, watchEvent?.seq]);
+  const copySource = useRef(paths);
+  useLayoutEffect(() => {
+    copySource.current = paths;
+    setCopied(false);
+  }, [paths]);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(false), 1600);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
+  function copyCurrent() {
+    return !!paths && paths === copySource.current && !refreshInFlightRef.current &&
+      activePathRef.current === path && (currentFile?.() ?? true);
+  }
   const markdownFind = previewReady && previewKind === 'markdown' && !!file.content;
   const office = previewReady && previewKind === 'office' ? file.office : null;
   const officeIndex = useMemo(() => office ? indexOffice(office) : null, [office]);
@@ -542,7 +565,7 @@ export function FileViewer({
     }
     let disposed = false;
     let timer: number | null = null;
-    let pollSeq = 0;
+    let polling = false;
     const stop = () => {
       if (timer !== null) {
         window.clearInterval(timer);
@@ -550,22 +573,27 @@ export function FileViewer({
       }
     };
     const poll = async () => {
-      if (disposed || refreshInFlightRef.current) return;
+      if (disposed || polling || refreshInFlightRef.current) return;
       if (!shouldPollFileStat(document.visibilityState, document.hasFocus())) return;
       const baseline = liveRef.current.baseline;
       if (baseline === null) return;
       const target = activePathRef.current;
       if (target.trim().length === 0) return;
-      const seq = ++pollSeq;
+      // Keep a slow volume from accumulating interval probes. A watch
+      // event that arrives while this one is pending supersedes its result.
+      polling = true;
+      const watch = watchProbeRef.current;
       let stat: Awaited<ReturnType<typeof workspaceFileStat>> | null = null;
       try {
-        stat = await workspaceFileStat(target);
+        stat = await (expectedWorkspace === undefined ? workspaceFileStat(target) : workspaceFileStat(target, expectedWorkspace));
       } catch {
         // A poll failure is quiet: a transient stat error must never replace
         // the preview. Manual Refresh / Retry surfaces real errors.
         return;
+      } finally {
+        polling = false;
       }
-      if (disposed || seq !== pollSeq || activePathRef.current !== target) return;
+      if (disposed || watch !== watchProbeRef.current || activePathRef.current !== target || refreshInFlightRef.current) return;
       // Defensive: a malformed/empty response is treated like a failed poll.
       if (stat === null || typeof stat !== 'object' || typeof stat.exists !== 'boolean') {
         return;
@@ -608,7 +636,7 @@ export function FileViewer({
       window.removeEventListener('blur', onBlur);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [baselineKey, displayPath]);
+  }, [baselineKey, displayPath, expectedWorkspace]);
 
   function markJustUpdated() {
     setJustUpdated(true);
@@ -687,7 +715,7 @@ export function FileViewer({
         setFreshness('changed');
       }
     };
-    workspaceFileStat(target)
+    (expectedWorkspace === undefined ? workspaceFileStat(target) : workspaceFileStat(target, expectedWorkspace))
       .then((stat) => {
         if (cancelled || seq !== watchProbeRef.current || activePathRef.current !== target) return;
         if (stat === null || typeof stat !== 'object' || typeof stat.exists !== 'boolean') {
@@ -706,7 +734,7 @@ export function FileViewer({
     return () => {
       cancelled = true;
     };
-  }, [watchEvent]);
+  }, [watchEvent, expectedWorkspace]);
 
   // The viewer is modal. Offer its own single-command palette, keeping the
   // global palette, session picker and workspace search out of this scope.
@@ -765,6 +793,7 @@ export function FileViewer({
     if (!anchor || !targetReady) return;
     const rect = anchor.getBoundingClientRect();
     const specs = openInMenuSections({ editors, defaultEditorId, revealLabel });
+    const copy = filePathMenu(paths, copyCurrent, anchor);
     const icons: Record<string, ContextMenuIcon> = {
       reveal: FolderOpen,
     };
@@ -798,21 +827,17 @@ export function FileViewer({
       menuId: 'file-viewer-open-in-menu',
       testId: 'context-menu-open-in',
       width: 236,
-      estimatedHeight: 220 + (specs.find((s) => s.id === 'terminals')?.items.length ?? 0) * 36,
+      estimatedHeight: 220 + copy.length * 82 + (specs.find((s) => s.id === 'terminals')?.items.length ?? 0) * 36,
       anchor,
       fallbackFocus: closeRef.current,
-      sections: toContextSections(specs, icons, handlers),
+      sections: [...toContextSections(specs, icons, handlers), ...copy],
     });
   }
 
-  async function copyPath() {
-    try {
-      await navigator.clipboard.writeText(displayPath);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
-    } catch {
-      setCopied(false);
-    }
+  async function copyPath(button: HTMLButtonElement) {
+    if (!paths || !copyCurrent()) return;
+    setCopied(false);
+    if (await copyFilePath(paths.relative, copyCurrent, button, false)) setCopied(true);
   }
 
   /** Retry a failed media preview: refetch the payload and clear playback errors. */
@@ -1591,7 +1616,9 @@ export function FileViewer({
             <button
               type="button"
               className="button button-quiet file-viewer-copy"
-              onClick={() => void copyPath()}
+              disabled={!paths}
+              title="Copy relative path"
+              onClick={(event) => void copyPath(event.currentTarget)}
               aria-label="Copy file path"
             >
               {copied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}

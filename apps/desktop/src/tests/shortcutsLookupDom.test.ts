@@ -137,6 +137,157 @@ it.each(['before key', 'before repeat'])('keeps shortcut capture when the search
   });
 });
 
+it('records ordered keys only after Save, searches prefixes and resets one alternative at a time', async () => {
+  await withShortcuts(async ({ get, key, type }) => {
+    const click = (selector: string) => act(async () => get(selector).click());
+    const begin = '[data-shortcut-sequence="quickOpen"]';
+    const save = '[data-sequence-save="quickOpen"]';
+    const captured = '[data-sequence-strokes="quickOpen"]';
+    for (const id of ['toggleAutoAccept', 'archiveSession', 'toggleBrowser', 'composerSend', 'terminalLeader']) {
+      expect(get('[data-shortcut-sequence="' + id + '"]')).toBeNull();
+    }
+    await click(begin);
+    await key(window, 'F2');
+    expect(get(save).hasAttribute('disabled')).toBe(true);
+    await key(window, 'F3');
+    await key(window, 'F4');
+    await key(window, 'Backspace');
+    expect(get(captured).textContent).toBe('F2F3');
+    expect(loadPreferences().keymapOverrides).toEqual({});
+    await key(window, 'Enter');
+    expect(loadPreferences().keymapOverrides).toEqual({ quickOpen: ['Mod+P', 'F2 F3'] });
+    expect(get('[data-shortcut-keycap="quickOpen:1"]').textContent).toBe('F2 F3');
+    const filter = '[aria-label="Filter keyboard shortcuts"]';
+    await type(filter, 'F2 F3');
+    expect(get(begin)).not.toBeNull();
+    expect(get('[data-shortcut-row="commandPalette"]')).toBeNull();
+    await type(filter, '');
+    await click('[aria-label="Find by key"]');
+    await key(get(filter), 'F2');
+    expect(get(begin)).not.toBeNull();
+    expect(get('[aria-label="Find by key"]').getAttribute('aria-pressed')).toBe('true');
+    await key(get(filter), 'F3');
+    expect((get(filter) as HTMLInputElement).value).toBe('F2 F3');
+    expect(get('[aria-label="Find by key"]').getAttribute('aria-pressed')).toBe('false');
+    expect(get(begin)).not.toBeNull();
+    await key(get(filter), 'Escape');
+    await click('[data-shortcut-keycap="quickOpen:1"]');
+    await key(window, 'F4');
+    await key(window, 'F8');
+    await key(window, 'Escape');
+    expect(loadPreferences().keymapOverrides.quickOpen).toEqual(['Mod+P', 'F2 F3']);
+    await click('[data-shortcut-keycap="quickOpen:1"]');
+    await key(window, 'F3');
+    await key(window, 'F8');
+    await click(save);
+    expect(loadPreferences().keymapOverrides.quickOpen).toEqual(['Mod+P', 'F3 F8']);
+    await click('[data-shortcut-remove="quickOpen:1"]');
+    expect(loadPreferences().keymapOverrides).toEqual({});
+    await click(begin);
+    await key(window, 'F2');
+    await key(window, 'F8');
+    await click(save);
+    await click('[data-shortcut-reset="quickOpen"]');
+    expect(loadPreferences().keymapOverrides).toEqual({});
+  });
+});
+
+it('requires a deliberate transfer for exact matches and never offers one for an ambiguous prefix', async () => {
+  await withShortcuts(async ({ get, key }) => {
+    const click = (selector: string) => act(async () => get(selector).click());
+    const move = '[data-shortcut-move="toggleFiles"]';
+    await click('[data-shortcut-sequence="quickOpen"]');
+    await key(window, 'F2');
+    await key(window, 'F8');
+    await key(window, 'Enter');
+    const before = loadPreferences().keymapOverrides;
+    await click('[data-shortcut-sequence="toggleFiles"]');
+    await key(window, 'F2');
+    await key(window, 'F8');
+    await key(window, 'F3');
+    await key(window, 'Enter');
+    expect(get(move)).toBeNull();
+    expect(get('[data-shortcut-error="toggleFiles"]').textContent).toContain('Quick Open');
+    await key(window, 'Backspace');
+    await key(window, 'Enter');
+    await key(window, 'Enter');
+    expect(loadPreferences().keymapOverrides).toEqual(before);
+    await click(move);
+    expect(loadPreferences().keymapOverrides.quickOpen).toBeUndefined();
+    expect(loadPreferences().keymapOverrides.toggleFiles?.at(-1)).toBe('F2 F8');
+    await click('[data-shortcut-reset-all]');
+    expect(loadPreferences().keymapOverrides).toEqual({});
+  });
+});
+
+it('disarms sequence recording on composition, blur and focus changes and refuses stale changes', async () => {
+  await withShortcuts(async ({ get, key }) => {
+    const begin = '[data-shortcut-sequence="quickOpen"]';
+    for (const stop of [
+      () => window.dispatchEvent(new Event('blur')),
+      () => window.dispatchEvent(new CompositionEvent('compositionstart')),
+      () => get('#settings-search-input').focus(),
+    ]) {
+      await act(async () => { get(begin).focus(); get(begin).click(); });
+      await key(window, 'F3');
+      await act(async () => { stop(); });
+      expect(get(begin)).not.toBeNull();
+      expect(loadPreferences().keymapOverrides).toEqual({});
+    }
+    await act(async () => get(begin).click());
+    await key(window, 'c', true);
+    expect(get('[data-shortcut-error="quickOpen"]').textContent).toContain('editing');
+    await key(window, 'F2');
+    await key(window, 'F3');
+    const newer = { ...loadPreferences(), keymapOverrides: { commandPalette: [] } };
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(newer));
+    await key(window, 'Enter');
+    expect(get('[data-shortcut-error="quickOpen"]').textContent).toContain('Shortcuts changed');
+    expect(loadPreferences()).toEqual(newer);
+  });
+});
+
+it('dispatches a reviewed workbench sequence once and leaves interruption keys with the composer', async () => {
+  await withShortcuts(async ({ get, key, type }) => {
+    await act(async () => get('[data-shortcut-sequence="commandPalette"]').click());
+    const row = get('[data-shortcut-row="commandPalette"]');
+    expect(document.activeElement).toBe(row);
+    await act(async () => { await new Promise(requestAnimationFrame); });
+    expect(document.activeElement).toBe(row);
+    await key(row, 'F3');
+    await key(row, 'F9');
+    expect(get('[data-sequence-strokes="commandPalette"]').textContent).toBe('F3F9');
+    await key(row, 'Enter');
+    const saved = loadPreferences();
+    expect(saved.keymapOverrides.commandPalette?.at(-1)).toBe('F3 F9');
+    await act(async () => get('.settings-back-link').click());
+    await type('.composer-input', 'An unsent prompt');
+    const field = get('.composer-input') as HTMLTextAreaElement;
+    field.setSelectionRange(3, 8);
+    await key(field, 'F3');
+    expect(get('.shortcut-sequence-hint')?.textContent).toContain('Command palette');
+    await key(field, 'Escape');
+    expect(get('.shortcut-sequence-hint')).toBeNull();
+    expect([field.selectionStart, field.selectionEnd]).toEqual([3, 8]);
+    await key(field, 'F3');
+    const printable = new KeyboardEvent('keydown', { key: 'k', bubbles: true, cancelable: true });
+    await act(async () => { field.dispatchEvent(printable); });
+    expect(printable.defaultPrevented).toBe(false);
+    await key(field, 'F9');
+    expect(get('.palette-search-input')).toBeNull();
+    await key(field, 'F3');
+    await key(field, 'F9');
+    expect(get('.palette-search-input')).not.toBeNull();
+    expect(get('.shortcut-sequence-hint')).toBeNull();
+    await key(get('.palette-search-input'), 'Escape');
+    expect(field.value).toBe('An unsent prompt');
+    expect(loadPreferences()).toEqual(saved);
+    expect(host.invoke.mock.calls.some(([name]) => [
+      'reply_permission', 'set_permission', 'send_prompt', 'cancel_turn', 'run_session_shell',
+    ].includes(name))).toBe(false);
+  });
+});
+
 it.each(['saved', 'full', 'changed'])('persists an entire shortcut move only when safe (%s)', async (scenario) => {
   await withShortcuts(async ({ get, key }) => {
     await act(async () => get('[data-shortcut-edit="quickOpen"]').click());

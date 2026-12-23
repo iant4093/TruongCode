@@ -220,7 +220,9 @@ export function SettingsWindow() {
           <main role="tabpanel" className="settings-main settings-tab-panel" aria-busy={saving}
             id="display-panel" aria-labelledby={'display-tab-' + tab} tabIndex={0}>
             {!prefs && !error && <p role="status">Loading settings…</p>}
-            {prefs && tab === 'appearance' && <AppearancePanel preferences={prefs} onChangePreferences={change} />}
+            {prefs && tab === 'appearance' && (
+              <AppearancePanel preferences={prefs} onChangePreferences={change} previewDisabled={saving || !!error} />
+            )}
             {prefs && tab === 'timeline' && <TimelinePanel preferences={prefs} onChangePreferences={change} />}
             {prefs && tab === 'layout' && (
               <>

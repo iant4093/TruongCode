@@ -325,7 +325,7 @@ it('opens encoded Markdown only on activation through the guarded viewer and res
   expect(container.querySelector('.md-body [href]')).toBeNull();
   expect(bridge.read).not.toHaveBeenCalled();
   expect((await activate(link + ' strong')).defaultPrevented).toBe(true);
-  expect(bridge.invoke).toHaveBeenCalledWith('read_workspace_file', { path: 'src/file name.rs' });
+  expect(bridge.invoke).toHaveBeenCalledWith('read_workspace_file', { path: 'src/file name.rs', viewerWorkspace: '/work/demo' });
   expect(Array.from(container.querySelectorAll('[data-jump-range]'), (row) => row.getAttribute('data-line')))
     .toEqual(['2', '3']);
   expect(container.querySelector('.file-viewer-line[data-selected]')).toBeNull();
