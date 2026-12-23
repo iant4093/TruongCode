@@ -1544,10 +1544,15 @@ export function applyAgentEvent(
       );
     }
     case 'tool_call_progress':
-      return updateToolByCallId(scoped, event.call_id, (tool) =>
-        tool.status === 'running' && !isTimelineHiddenTool(tool.name)
-          ? { ...tool, progress: tool.progress + event.delta } : tool,
-      );
+      return updateToolByCallId(scoped, event.call_id, (tool) => {
+        if (tool.status !== 'running' || isTimelineHiddenTool(tool.name)) return tool;
+        // The handoff registry sends this once a process has actually launched.
+        // A concurrent snapshot may already have projected that exact signal.
+        if (tool.name === 'bash' && event.delta === 'Running in foreground') {
+          return { ...tool, progress: event.delta, foregroundAt: tool.foregroundAt ?? now };
+        }
+        return { ...tool, progress: tool.progress + event.delta };
+      });
     case 'tool_call_completed': {
       if (!acceptsStreamingEvents(scoped) || scoped.settledChanges?.has(toolKey(event.message_id, event.call_id))) {
         return scoped;

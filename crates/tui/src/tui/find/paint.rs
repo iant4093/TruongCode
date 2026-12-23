@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 /// Keep an accepted position across reflow. No query or reply is retained
 /// in the anchor. A changed message or different byte range invalidates it.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(in crate::tui) struct Focus {
     owner: (Option<Uuid>, u64),
     index: usize,
@@ -45,6 +45,18 @@ fn message(state: &AppState, index: usize, width: usize) -> Option<Hit<'_>> {
 }
 
 impl Focus {
+    /// Called only after re-identifying the entire source message in the
+    /// new replay. Validate the visible projection and occurrence as well.
+    pub(in crate::tui) fn rebind(mut self, state: &AppState, index: usize) -> Option<Self> {
+        if self.owner.0 != state.session_id {
+            return None;
+        }
+        self.owner.1 = state.transcript_epoch;
+        self.index = index;
+        self.resolve(state, state.transcript_width)?;
+        Some(self)
+    }
+
     pub(in crate::tui) fn capture(
         state: &AppState,
         index: usize,
@@ -115,7 +127,110 @@ fn mark(span: &Span<'_>, range: Range<usize>, theme: &Theme) -> Vec<Span<'static
     out
 }
 
+// Walk the visible source in reading order, including logical table cells.
+// Both highlighting and resizing use exactly these projected byte offsets.
+fn visit_text(
+    text: &str,
+    body: &[Line<'static>],
+    prefix: usize,
+    theme: &Theme,
+    mut visit: impl FnMut(usize, usize, &Span<'_>, Range<usize>) -> bool,
+) {
+    let mut cursor = 0;
+    crate::tui::markdown::table::visit(body, prefix, theme, |row, index, span| {
+        let visible = span.content.trim();
+        if visible.is_empty() {
+            return true;
+        }
+        let Some(offset) = locate(&text[cursor..], visible) else {
+            return true;
+        };
+        let start = cursor + offset;
+        cursor = start + visible.len();
+        visit(row, index, span, start..cursor)
+    });
+}
+
 impl Hit<'_> {
+    /// Reproject the first visible text of a manually scrolled row. Operate
+    /// only on one bounded, unchanged projection. Never search clipped or
+    /// folded content for replacement text.
+    pub(in crate::tui) fn reflow_line(
+        state: &AppState,
+        index: usize,
+        width: usize,
+        lines: &[Line<'static>],
+        theme: &Theme,
+    ) -> Option<usize> {
+        use crate::tui::{export::VisibleText, markdown, render};
+        let old_width = state.transcript_width;
+        if state.viewport_line == 0 || old_width == width || old_width < 2 {
+            return None;
+        }
+        let compact = state.mini_replay.is_some();
+        let header = usize::from(!compact);
+        let row = state.viewport_line.checked_sub(header)?;
+        let user = match state.transcript.get(index)? {
+            TranscriptEntry::User { .. } => true,
+            TranscriptEntry::Assistant { message_id, .. }
+                if state.stream_assistant != Some(*message_id) =>
+            {
+                false
+            }
+            _ => return None,
+        };
+        let (_, text) = VisibleText::new(state).part(index)?;
+        if text.len() > crate::tui::tabs::MAX_BOOKMARK_BYTES {
+            return None;
+        }
+        let old = message(state, index, old_width)?;
+        if old.text != message(state, index, width)?.text {
+            return None;
+        }
+        // The regular and Mini prompt gutters both occupy two cells. The
+        // compact assistant prefix is added after wrapping, not before.
+        let prior = if user {
+            markdown::render_text_block(text, old_width, theme.base(), &[Span::raw("  ")])
+        } else {
+            let prior_width = if compact {
+                old_width.saturating_sub(2).max(1)
+            } else {
+                old_width
+            };
+            render::message_body(state, text, prior_width, theme)
+        };
+        let mut anchor = None;
+        visit_text(
+            &old.text,
+            &prior,
+            usize::from(user),
+            theme,
+            |line, _, _, range| {
+                if line != row {
+                    return true;
+                }
+                anchor = Some(range.start);
+                false
+            },
+        );
+        let anchor = anchor?;
+        let mut target = None;
+        visit_text(
+            &old.text,
+            lines.get(header..)?,
+            usize::from(user || compact),
+            theme,
+            |line, _, _, range| {
+                if !range.contains(&anchor) {
+                    return true;
+                }
+                target = Some(header + line);
+                false
+            },
+        );
+        target
+    }
+
     pub(in crate::tui) fn paint(
         &self,
         state: &AppState,
@@ -130,30 +245,28 @@ impl Hit<'_> {
         let end = starts.get(self.index + 1).copied().unwrap_or(lines.len());
         let prefix =
             usize::from(matches!(entry, TranscriptEntry::User { .. }) || (compact && !summary));
-        let mut cursor = 0;
         let mut target = None;
         let body = lines.get_mut(first..end)?;
         let mut marks = Vec::new();
-        crate::tui::markdown::table::visit(body, prefix, theme, |row, index, span| {
-            let visible = span.content.trim();
-            if visible.is_empty() {
-                return true;
-            }
-            let Some(offset) = locate(&self.text[cursor..], visible) else {
-                return true;
-            };
-            let start = cursor + offset;
-            cursor = start + visible.len();
-            let left = start.max(self.range.start);
-            let right = cursor.min(self.range.end);
-            if left < right {
-                let indent = span.content.len() - span.content.trim_start().len();
-                let range = (indent + left - start)..(indent + right - start);
-                marks.push((row, index, range));
-                target.get_or_insert(first + row);
-            }
-            cursor < self.range.end
-        });
+        visit_text(
+            &self.text,
+            body,
+            prefix,
+            theme,
+            |row, index, span, visible| {
+                let start = visible.start;
+                let cursor = visible.end;
+                let left = start.max(self.range.start);
+                let right = cursor.min(self.range.end);
+                if left < right {
+                    let indent = span.content.len() - span.content.trim_start().len();
+                    let range = (indent + left - start)..(indent + right - start);
+                    marks.push((row, index, range));
+                    target.get_or_insert(first + row);
+                }
+                cursor < self.range.end
+            },
+        );
         // Each row's spans remain ordered left to right even in a grid.
         for (row, index, range) in marks.into_iter().rev() {
             let spans = &mut body[row].spans;

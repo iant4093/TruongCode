@@ -1121,7 +1121,13 @@ fn render_transcript(
             let index = state.viewport_entry?;
             let first = *starts.get(index)?;
             let end = starts.get(index + 1).copied().unwrap_or(total);
-            Some(first + state.viewport_line.min(end.saturating_sub(first + 1)))
+            let line = if hit.is_none() && !state.follow_latest {
+                super::find::Hit::reflow_line(state, index, width, lines.get(first..end)?, theme)
+                    .unwrap_or(state.viewport_line)
+            } else {
+                state.viewport_line
+            };
+            Some(first + line.min(end.saturating_sub(first + 1)))
         });
     // A quiet reply may disappear after the corresponding tool arrives.
     // Zero-row entries have the same start as their successor. Tool groups

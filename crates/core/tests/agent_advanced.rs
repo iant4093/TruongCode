@@ -6420,6 +6420,218 @@ mod background_explore {
     }
 
     #[tokio::test]
+    async fn titled_research_runs_beside_parent_work_and_reports_before_final_step() {
+        for agent in ["explore", "reader"] {
+            let gate = Arc::new(Gate::default());
+            let child = Arc::new(ScriptedProvider::new(vec![
+                call("hold", "gate", json!({})),
+                answer("unique finding"),
+            ]));
+            let permissions = Arc::new(Permissions::default());
+            let mut h = harness(Options::new(vec![
+                call("launch","subagent",json!({"agent":agent,"description":"Review current parser","prompt":"investigate"})),
+                call("sync","gate",json!({})),
+                call("proceed","gate",json!({"release":true})),
+                answer("parent answer"),
+            ]).with_max_steps(4)
+              .with_permission_requester(permissions.clone())
+              .with_tools(vec![gate, FileWriteTool::new().tool()])
+              .with_subagent(SubagentConfig::new(child.clone(),cheap_model()))
+              .with_custom_subagents(vec![CustomSubagentConfig::new("reader","Reader",child.clone(),custom_model(),"READ")
+                  .with_tools(CustomSubagentTools::Allow(vec!["gate".to_owned()]))]));
+            h.runner.set_mode(AgentMode::Plan);
+            let results = finish(&mut h).await;
+            assert_eq!(results.len(), 3);
+            assert!(results.iter().all(|result| !result.is_error));
+            let created = h.store.created_sessions();
+            assert_eq!(created.len(), 1);
+            assert_eq!(created[0].title, "Review current parser");
+            assert_eq!(created[0].mode, AgentMode::Explore);
+            let id = created[0].id;
+            assert!(results[0].output.contains("automatically"));
+            assert!(results[0].output.contains(&format!("sessionID={id}")));
+            assert_eq!(results[1].output, "synchronized");
+            assert_eq!(results[2].output, "synchronized");
+            let calls = h.requests();
+            assert_eq!(calls.len(), 4);
+            let note = calls[3].messages.last().unwrap();
+            assert_eq!(note.role, Role::User);
+            assert!(
+                text_of(note).contains("unique finding") && text_of(note).contains(&id.to_string())
+            );
+            assert_eq!(
+                h.messages(h.session_id)
+                    .iter()
+                    .filter(|row| text_of(row).contains("unique finding"))
+                    .count(),
+                1
+            );
+            assert_eq!(permissions.0.lock().unwrap().len(), 1);
+            assert!(child
+                .requests()
+                .iter()
+                .all(|request| request.tools.iter().all(|tool| tool.name != "write")));
+        }
+    }
+
+    #[tokio::test]
+    async fn titled_research_preserves_explicit_waiting_threads_writers_and_denials() {
+        let reader = Arc::new(ScriptedProvider::new(vec![
+            answer("direct read"),
+            answer("named read"),
+        ]));
+        let writer = Arc::new(ScriptedProvider::new(vec![
+            answer("direct general"),
+            answer("direct writer"),
+        ]));
+        let permissions = Arc::new(Permissions::default());
+        let mut h=harness(Options::new(vec![
+            call("denied","subagent",json!({"agent":"explore","description":"no","prompt":"forbidden"})),
+            call("direct","subagent",json!({"agent":"explore","description":"Direct","prompt":"inspect","background":false})),
+            call("named","subagent",json!({"agent":"explore","description":"Named","prompt":"inspect","thread":"review"})),
+            call("general","subagent",json!({"agent":"general","description":"General","prompt":"implement"})),
+            call("writer","subagent",json!({"agent":"writer","description":"Write","prompt":"implement"})),
+            call("inventory","subagent",json!({"action":"list"})),
+            answer("parent answer")
+        ]).with_tools(vec![FileWriteTool::new().tool()])
+          .with_permission_requester(permissions.clone())
+          .with_subagent(SubagentConfig::new(reader.clone(),cheap_model()))
+          .with_general_subagent(SubagentConfig::new(writer.clone(),general_model()))
+          .with_custom_subagents(vec![CustomSubagentConfig::new("writer","Writes",writer.clone(),custom_model(),"WRITE")
+              .with_tools(CustomSubagentTools::Allow(vec!["write".into()]))]));
+        let results = finish(&mut h).await;
+        assert!(results[0].is_error);
+        let answers: Vec<_> = results[1..].iter().map(|row| row.output.as_str()).collect();
+        assert_eq!(
+            answers,
+            [
+                "direct read",
+                "named read",
+                "direct general",
+                "direct writer",
+                "review · explore · resumable"
+            ]
+        );
+        assert_eq!(h.store.created_sessions().len(), 4);
+        assert_eq!(
+            permissions
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|request| request.target.clone())
+                .collect::<Vec<_>>(),
+            [
+                "explore: forbidden",
+                "explore: inspect",
+                "explore: inspect",
+                "general: implement",
+                "writer: implement",
+                "list"
+            ]
+        );
+        assert_eq!(reader.requests().len(), 2);
+        assert_eq!(writer.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn titled_research_can_steer_collect_resume_and_cancel_by_session_id() {
+        let gate = Arc::new(Gate::default());
+        let child = Arc::new(ScriptedProvider::new(vec![
+            call("hold", "gate", json!({})),
+            answer("read report"),
+            call("again", "gate", json!({})),
+        ]));
+        let h = harness(
+            Options::new(vec![
+                call("busy", "gate", json!({"park":true})),
+                answer("parent answer"),
+            ])
+            .with_tools(vec![gate.clone()])
+            .with_subagent(SubagentConfig::new(child.clone(), cheap_model())),
+        );
+        let ctx = direct_context(
+            h.session_id,
+            h.workspace.clone(),
+            AgentMode::Build,
+            h.cancel.clone(),
+            Arc::new(Permissions::default()),
+        );
+        let tool = h
+            .runner
+            .config()
+            .tools
+            .iter()
+            .find(|tool| tool.name() == SUBAGENT_TOOL_NAME)
+            .unwrap();
+        let research =
+            json!({"agent":"explore","description":"Read source","prompt":"investigate"});
+        // A detached or stale caller must not turn an asynchronous request
+        // into a new untracked foreground job.
+        assert!(tool.execute(research.clone(), &ctx).await.is_err());
+        assert!(h.store.created_sessions().is_empty());
+        let controls = async {
+            gate.parked.notified().await;
+            let first = tool.execute(research, &ctx).await.unwrap();
+            let id = first.metadata["sessionID"].as_str().unwrap();
+            assert_eq!(first.metadata["session_id"], id);
+            assert_eq!(first.metadata["status"], "running");
+            gate.started.notified().await;
+            let next = |prompt: &str| {
+                json!({
+                    "agent":"explore","description":"Another task","prompt":prompt,"sessionID":id
+                })
+            };
+            assert!(tool.execute(next("forbidden"), &ctx).await.is_err());
+            let steered = tool.execute(next("check fallback"), &ctx).await.unwrap();
+            assert!(steered.content.contains("Steered"));
+            assert!(steered.metadata.get("sessionID").is_none());
+            gate.release.notify_one();
+            let answer = tool
+                .execute(json!({"action":"wait","sessionID":id}), &ctx)
+                .await
+                .unwrap();
+            assert_eq!(answer.content, "read report");
+            let resumed = tool.execute(next("second pass"), &ctx).await.unwrap();
+            assert_eq!(resumed.metadata["sessionID"], id);
+            assert_eq!(resumed.metadata["thread"], first.metadata["thread"]);
+            gate.started.notified().await;
+            assert_eq!(h.store.created_sessions().len(), 1);
+            assert_eq!(h.store.created_sessions()[0].title, "Read source");
+            let requests = child.requests();
+            assert!(requests[1]
+                .messages
+                .iter()
+                .any(|row| text_of(row).contains("check fallback")));
+            assert!(requests[2]
+                .messages
+                .iter()
+                .any(|row| text_of(row).contains("read report")));
+            let stopped = tool
+                .execute(json!({"action":"cancel","sessionID":id}), &ctx)
+                .await
+                .unwrap();
+            assert!(stopped.content.contains("Cancelled"));
+            assert!(tool.execute(next("stale"), &ctx).await.is_err());
+            gate.resume.notify_one();
+        };
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(h.runner.run_turn("coordinate"), controls)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome.unwrap().final_text.as_deref(),
+            Some("parent answer")
+        );
+        assert_eq!(child.requests().len(), 3);
+        assert!(!h
+            .messages(h.session_id)
+            .iter()
+            .any(|row| text_of(row).contains("read report")));
+    }
+
+    #[tokio::test]
     async fn worker_id_controls_live_work_then_resumes_only_its_own_answer() {
         let gate = Arc::new(Gate::default());
         let permissions = Arc::new(Permissions::default());

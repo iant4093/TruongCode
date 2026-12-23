@@ -2062,6 +2062,9 @@ pub struct AppState {
     /// Durable row identities whose text must not be re-applied by a
     /// delayed event after a switch, restore, or lost-event repair.
     restored_rows: HashSet<Uuid>,
+    /// A replay may merge text from adjacent parts before drawing. Reject
+    /// ambiguous source identities before rebinding a reading position.
+    pub(super) bookmark_rows_valid: bool,
     /// Exact, ordered rows loaded by replay. Display-only deltas can never
     /// authorize deleting unseen saved messages.
     pub(super) rewind_window: opencode_storage::history::RewindWindow,
@@ -2274,6 +2277,7 @@ impl AppState {
             turn_finished_seen: true,
             transcript: Vec::new(),
             restored_rows: HashSet::new(),
+            bookmark_rows_valid: true,
             rewind_window: Default::default(),
             turn_redo: None,
             history_barrier: false,
@@ -2612,7 +2616,13 @@ impl AppState {
         let local = session.workspace_path == opencode_core::normalize_path(&self.workspace_root);
         self.prompt_images = None;
         if local {
-            self.leave_tab();
+            if self.session_id == Some(session.id) {
+                // A reload or rewind is not a tab switch. Respect the
+                // caller's reset without restoring an old expansion.
+                self.park_tab_input(self.session_id, self.scroll_back);
+            } else {
+                self.leave_tab();
+            }
         } else {
             self.stash = Default::default();
             self.tabs = Default::default();
@@ -2651,6 +2661,7 @@ impl AppState {
         self.selection.clear();
         self.transcript.clear();
         self.restored_rows.clear();
+        self.bookmark_rows_valid = true;
         self.rewind_window = Default::default();
         self.turn_redo = None;
         self.history_barrier = false;
@@ -2747,6 +2758,7 @@ impl AppState {
         for message in messages {
             let owned = self.session_id == Some(message.session_id);
             let first_seen = owned && self.restored_rows.insert(message.id);
+            self.bookmark_rows_valid &= first_seen && !message.id.is_nil();
             if owned && !first_seen {
                 self.prompt_times.remove(&message.id);
             }

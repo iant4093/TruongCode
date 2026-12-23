@@ -1337,7 +1337,11 @@ impl Host {
     /// The reducer consumes a grant by marking it answered or submitting.
     /// An unavailable key (e.g. 'a' on a one-shot prompt) changes nothing.
     fn can_grant_tool(&self) -> bool {
-        if !self.state.tool_frame_current() || self.state.cancelling || !self.confirmation_owner() {
+        self.state.tool_frame_current() && self.owns_tool_prompt()
+    }
+
+    fn owns_tool_prompt(&self) -> bool {
+        if self.state.cancelling || !self.confirmation_owner() {
             return false;
         }
         // The broker owns the request and its destination. Never authorize
@@ -1401,7 +1405,14 @@ impl Host {
 
     // The event loop can skip transcript layout for hover, release and
     // repeated drag reports that leave the viewport unchanged.
-    async fn handle_terminal_event(&mut self, event: Event) -> bool {
+    fn handle_terminal_event(
+        &mut self,
+        event: Event,
+    ) -> impl std::future::Future<Output = bool> + '_ {
+        self.handle_platform_event(event, cfg!(windows))
+    }
+
+    async fn handle_platform_event(&mut self, event: Event, windows: bool) -> bool {
         use crossterm::event::MouseEventKind;
         let reviewing = matches!(self.state.overlay, Overlay::TurnRedo(_));
         self.expire_turn_redo();
@@ -1534,6 +1545,16 @@ impl Host {
             Event::Key(key) => {
                 // The user can navigate before the first draw, but only a
                 // visible field or a complete review can be confirmed.
+                if super::input::altgr_candidate(key, windows).is_some()
+                    && (self.quitting
+                        || self.terminal_action.is_some()
+                        || self.state.session_id != Some(self.session_id)
+                        || self.state.workspace_root != self.runtime.workspace_root
+                        || self.state.pending_question.is_some() && !self.owns_question()
+                        || self.state.pending_secret.is_some() && !self.owns_tool_prompt())
+                {
+                    return true;
+                }
                 self.state.enable_question_tabs();
                 if self.state.question_shortcut(key).is_some() && !self.owns_question() {
                     self.state.question_page = None;
@@ -1627,12 +1648,14 @@ impl Host {
                     return true;
                 }
                 let show_folder = local && !clipboard && self.state.wants_status_folder(key);
-                let effects = self.state.handle_key_with_recall(key, Instant::now(), || {
-                    if !local {
-                        return Err("This chat is no longer active. Your draft was kept.");
-                    }
-                    excerpt_host::reference_protection(&self.runtime, &self.secret_store)
-                });
+                let effects = self
+                    .state
+                    .handle_platform_key(key, Instant::now(), windows, || {
+                        if !local {
+                            return Err("This chat is no longer active. Your draft was kept.");
+                        }
+                        excerpt_host::reference_protection(&self.runtime, &self.secret_store)
+                    });
                 if !viewing_tasks
                     && matches!(self.state.overlay, Overlay::Todos(_))
                     && !self.state.todos.is_empty()
@@ -5081,9 +5104,11 @@ pub(crate) fn report_mcp_outcomes(runtime: &Runtime) {
 #[cfg(test)]
 mod tests {
     mod agent_picker;
+    mod altgr;
     mod approvals;
     mod aside;
     mod attention;
+    mod bookmarks;
     mod buffered;
     mod clipboard_image;
     mod clipboard_text;

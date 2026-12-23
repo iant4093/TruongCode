@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import { createTurn, toolKey, type ToolStepView } from '../lib/ledger';
 import { checkedLaunches, launchCandidates } from '../lib/workerLaunches';
-import { MESSAGE_ID, MESSAGE_ID_2 } from './fixtures';
+import { MESSAGE_ID, MESSAGE_ID_2, SESSION_ID } from './fixtures';
 
 const key = { message_id: MESSAGE_ID, call_id: '  η] #:+: 😺  ' };
 function launch(extra: Partial<ToolStepView> = {}): ToolStepView {
@@ -64,4 +64,21 @@ it('ignores forged output, foreground runs, invalid or ambiguous events and non-
     turn.tools = tools;
     expect(launchCandidates([turn], 'live')).toBeUndefined();
   }
+});
+
+it('recognizes titled research for a native check without guessing from result text', () => {
+  const task = { agent: 'explore', description: 'Review the parser', prompt: 'Look here' };
+  const turn = createTurn('current', null, 1);
+  const keyFor = (args: unknown) => {
+    turn.tools = [launch({ arguments: args, output: '' })];
+    return launchCandidates([turn], turn.id);
+  };
+  for (const input of [task, { ...task, agent: 'reviewer', sessionID: SESSION_ID, model: 'test/small' }]) {
+    expect(keyFor(input)?.size).toBe(1);
+  }
+  for (const input of [
+    { ...task, background: false }, { ...task, agent: 'general' }, { ...task, thread: 'parser' },
+    { ...task, prompt: ' ' }, { ...task, include_session_ids: true }, { ...task, action: 'steer' },
+    Object.create(task), { ...task, description: 1 }, { ...task, resume: false },
+  ]) expect(keyFor(input)).toBeUndefined();
 });

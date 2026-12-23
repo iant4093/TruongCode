@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { workerOwner } from '../lib/workerActivity';
 import { useWorkerLaunches } from '../lib/workerLaunches';
+import { observeTrayVisibility } from '../lib/visibility';
 import { stateFromSnapshot, type WorkbenchState } from '../lib/workbench';
 import {
   assistantMessage, MESSAGE_ID, MESSAGE_ID_2, SESSION_ID, SESSION_ID_2, snapshot,
@@ -158,5 +159,48 @@ it('invalidates on changed workspace, busy, cancellation and owner boundaries wi
     expect(hostNode.textContent).toBe('0');
     await tick(8000);
     expect(host).toHaveBeenCalledTimes(before);
+  }
+});
+
+it('uses only native ownership for a titled worker, including a completed steer with the same sessionID', async () => {
+  const board = active();
+  const request = board.turns.at(-1)!.tools[0];
+  const args = { agent: 'explore', description: 'Read changes', prompt: 'inspect' };
+  request.arguments = args;
+  board.turns.at(-1)!.tools.push({ ...request, callId: 'followup', arguments: { ...args, sessionID: SESSION_ID_2 } });
+  const confirm = pending();
+  await render(board);
+  expect(hostNode.textContent).toBe('0');
+  await confirm();
+  expect(hostNode.textContent).toBe('1');
+  host.mockResolvedValue([]);
+  await tick(1200);
+  expect(hostNode.textContent).toBe('0');
+  expect(host).toHaveBeenCalledTimes(2);
+});
+
+it('suspends live worker polling in the tray even without a document visibility change', async () => {
+  const callbacks = new Map<boolean, () => void>();
+  let visible = true;
+  const close = observeTrayVisibility(async (hidden, callback) => {
+    callbacks.set(hidden, callback);
+    return () => callbacks.delete(hidden);
+  }, async () => visible);
+  try {
+    await render(active());
+    expect(host).toHaveBeenCalledTimes(1);
+    expect(hostNode.textContent).toBe('1');
+    visible = false;
+    await act(async () => callbacks.get(true)!());
+    expect(document.hidden).toBe(false);
+    expect(hostNode.textContent).toBe('0');
+    await tick(12000);
+    expect(host).toHaveBeenCalledTimes(1);
+    visible = true;
+    await act(async () => callbacks.get(false)!());
+    expect(host).toHaveBeenCalledTimes(2);
+    expect(hostNode.textContent).toBe('1');
+  } finally {
+    close();
   }
 });

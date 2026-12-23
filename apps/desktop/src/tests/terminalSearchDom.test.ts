@@ -516,6 +516,115 @@ describe('keyboard selection inside xterm', () => {
   });
 });
 
+describe('modified Enter in the terminal', () => {
+  const enter = { key: 'Enter', code: 'Enter', keyCode: 13 };
+  const shifted = { ...enter, shiftKey: true };
+  let flushPreedit: (() => void) | undefined;
+  beforeEach(() => {
+    flushPreedit = undefined;
+    // Match the public xterm sequence. The custom handler gets first refusal,
+    // then xterm cancels Enter, emits onKey, and delivers the bytes to onData.
+    vi.spyOn(xterm.MockTerminal.prototype, 'open').mockImplementation(function (
+      this: ReturnType<typeof terminal>, host?: HTMLElement,
+    ) {
+      if (!host) throw new Error('Missing terminal host');
+      const area = this.textarea = host.appendChild(document.createElement('textarea'));
+      type OnKey = (event: { key: string; domEvent: KeyboardEvent }) => void;
+      let notify: OnKey | undefined;
+      Object.assign(this, {
+        onKey(callback: OnKey) {
+          notify = callback;
+          return { dispose() { notify = undefined; } };
+        },
+      });
+      area.addEventListener('keydown', event => {
+        if (this.keyHandler?.(event) === false || event.key !== 'Enter' ||
+            event.isComposing || event.keyCode === 229) return;
+        flushPreedit?.();
+        event.preventDefault();
+        const key = event.altKey ? '\x1b\r' : '\r';
+        notify?.({ key, domEvent: event });
+        this.dataCb?.(key);
+      });
+      area.addEventListener('keyup', event => this.keyHandler?.(event));
+    });
+  });
+
+  function input(index = 0) {
+    const field = terminal(index).textarea;
+    if (!field) throw new Error('Missing terminal input');
+    act(() => field.focus());
+    return field;
+  }
+
+  it.each(['normal', 'alternate'] as const)('keeps other Return chords intact in %s', async mode => {
+    render();
+    await flush();
+    const field = input();
+    act(() => terminal().switchBuffer(mode));
+    for (const key of [enter, shifted, { ...shifted, code: 'NumpadEnter' },
+      { ...enter, altKey: true }, { ...shifted, ctrlKey: true }, { ...shifted, metaKey: true },
+      { ...shifted, isComposing: true }, { ...shifted, keyCode: 229 }]) dispatchKey(field, key);
+    expect(contractMock.writeTerminal.mock.calls).toEqual([
+      ['term-1', '\r'], ['term-1', '\x1b\r'], ['term-1', '\x1b\r'],
+      ['term-1', '\x1b\r'], ['term-1', '\r'], ['term-1', '\r'],
+    ]);
+  });
+
+  it('preserves launch order and consumes held repeats after Shift is released', async () => {
+    let release!: () => void;
+    contractMock.attachTerminal.mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
+    render();
+    await flush();
+    const field = input();
+    terminal().dataCb?.('notes');
+    dispatchKey(field, shifted);
+    dispatchKey(field, { ...shifted, repeat: true });
+    dispatchKey(field, { ...enter, repeat: true });
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+    release();
+    await flush();
+    expect(contractMock.writeTerminal.mock.calls).toEqual([['term-1', 'notes\x1b\r']]);
+    field.dispatchEvent(new KeyboardEvent('keyup', enter));
+    dispatchKey(field, enter);
+    expect(contractMock.writeTerminal.mock.calls).toEqual([['term-1', 'notes\x1b\r'], ['term-1', '\r']]);
+  });
+
+  it.each(['current', 'blur', 'later input'])('rechecks a clean preedit after %s', async cause => {
+    render();
+    await flush();
+    const field = input();
+    field.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    field.value = '候補';
+    flushPreedit = () => {
+      terminal().dataCb?.(field.value);
+      if (cause === 'blur') { field.blur(); field.focus(); }
+      if (cause === 'later input') terminal().dataCb?.('x');
+    };
+    dispatchKey(field, shifted);
+    const expected = ['候補'];
+    if (cause === 'current') expected.push('\x1b\r');
+    if (cause === 'later input') expected.push('x');
+    expect(contractMock.writeTerminal.mock.calls).toEqual(expected.map(data => ['term-1', data]));
+  });
+
+  it('leaves shortcuts and Find in charge, refusing unfocused keys', async () => {
+    render({ toggleChords: ['Shift+Enter'] });
+    await flush();
+    const field = input();
+    expect(dispatchKey(field, shifted).defaultPrevented).toBe(false);
+    render();
+    await openSearchViaButton();
+    typeQuery('selected');
+    const previous = searchAddon().findPreviousCalls.length;
+    expect(pressInput(shifted).defaultPrevented).toBe(true);
+    expect(searchAddon().findPreviousCalls).toHaveLength(previous + 1);
+    expect(dispatchKey(field, shifted).defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(searchInput());
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+  });
+});
+
 describe('Find in fullscreen terminal applications', () => {
   const find = { key: 'f', code: 'KeyF', ctrlKey: true };
   const shifted = { ...find, shiftKey: true };

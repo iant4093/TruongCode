@@ -1,3 +1,4 @@
+import { watchVisibility, windowVisible } from './visibility';
 import { useEffect, useMemo, useState } from 'react';
 import { sessionWorkerLaunches, type WorkerActivityTarget } from '../contract';
 import { toolKey, type ToolStepView, type TurnView } from './ledger';
@@ -21,6 +22,21 @@ function launchKey(message: unknown, call: unknown) {
   return toolKey(message, call);
 }
 
+/** A titled research task can start without an explicit background flag.
+ * Only the native host knows the custom role's capabilities and whether
+ * the request started a worker or steered one already running. */
+function possibleLaunch(args: unknown) {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return false;
+  const fields = args as Record<string, unknown>;
+  if (Object.hasOwn(fields, 'background')) {
+    return fields.background === true && (!('action' in fields) || fields.action === 'run');
+  }
+  return ['agent', 'description', 'prompt'].every((field) => Object.hasOwn(fields, field) &&
+    typeof fields[field] === 'string' && fields[field].trim()) &&
+    fields.agent !== 'general' &&
+    Object.keys(fields).every((field) => ['agent', 'description', 'prompt', 'model', 'sessionID', 'session_id'].includes(field));
+}
+
 /** Include the preceding requests of this same steered turn. A successful
  * launch is a reason to ask the host, never evidence that a child is live. */
 export function launchCandidates(turns: readonly TurnView[], stream: string | null) {
@@ -35,9 +51,7 @@ export function launchCandidates(turns: readonly TurnView[], stream: string | nu
     const turn = turns[i];
     for (const tool of turn.tools) {
       if (tool.name !== 'subagent' || tool.status !== 'completed' || tool.isError || tool.truncated) continue;
-      const args = tool.arguments;
-      if (!args || typeof args !== 'object' || Array.isArray(args) || !Object.hasOwn(args, 'background') ||
-          !('background' in args) || args.background !== true || ('action' in args && args.action !== 'run')) continue;
+      if (!possibleLaunch(tool.arguments)) continue;
       const key = launchKey(tool.messageId, tool.callId);
       if (key) candidates.set(key, { turn, tool });
     }
@@ -81,7 +95,7 @@ function observe(watch: Watch, publish: (active: string[]) => void) {
   }
   function stop() {
     invalidate();
-    document.removeEventListener('visibilitychange', visibility);
+    unwatch();
     window.removeEventListener('pagehide', pause);
     window.removeEventListener('pageshow', resume);
   }
@@ -90,7 +104,7 @@ function observe(watch: Watch, publish: (active: string[]) => void) {
     publish([]);
   }
   async function read() {
-    if (document.hidden) return pause();
+    if (!windowVisible()) return pause();
     const request = ++sequence;
     timer = window.setTimeout(clear, 5000);
     let rows: string[] | undefined;
@@ -101,7 +115,7 @@ function observe(watch: Watch, publish: (active: string[]) => void) {
     }
     if (request !== sequence) return;
     window.clearTimeout(timer);
-    if (document.hidden) return pause();
+    if (!windowVisible()) return pause();
     const active = rows?.filter((key) => watch.eligible.has(key));
     if (!active?.length) return clear();
     publish(active);
@@ -113,15 +127,15 @@ function observe(watch: Watch, publish: (active: string[]) => void) {
     publish([]);
   }
   function resume() {
-    if (!paused || document.hidden) return;
+    if (!paused || !windowVisible()) return;
     paused = false;
     void read();
   }
   function visibility() {
-    if (document.hidden) pause();
+    if (!windowVisible()) pause();
     else resume();
   }
-  document.addEventListener('visibilitychange', visibility);
+  const unwatch = watchVisibility(visibility);
   window.addEventListener('pagehide', pause);
   window.addEventListener('pageshow', resume);
   // Give an immediately replaced owner (including Strict Mode's first

@@ -260,6 +260,17 @@ pub(super) fn draft_undo_key(key: KeyEvent, windows: bool) -> bool {
         && (mods == KeyModifiers::SUPER || windows && mods == KeyModifiers::CONTROL)
 }
 
+pub(super) fn altgr_candidate(key: KeyEvent, windows: bool) -> Option<char> {
+    let KeyCode::Char(ch) = key.code else {
+        return None;
+    };
+    (windows
+        && key.kind != KeyEventKind::Release
+        && !ch.is_ascii_alphanumeric()
+        && key.modifiers - KeyModifiers::SHIFT == (KeyModifiers::CONTROL | KeyModifiers::ALT))
+        .then_some(ch)
+}
+
 fn pin_shortcut(key: KeyEvent) -> Option<usize> {
     match key.code {
         KeyCode::Char(n @ '1'..='9') if key.modifiers == KeyModifiers::ALT => {
@@ -285,6 +296,16 @@ impl AppState {
         &mut self,
         key: KeyEvent,
         now: Instant,
+        protect: impl FnOnce() -> Result<super::editor::ProtectedValues, &'static str>,
+    ) -> Vec<Effect> {
+        self.handle_platform_key(key, now, cfg!(windows), protect)
+    }
+
+    pub(super) fn handle_platform_key(
+        &mut self,
+        key: KeyEvent,
+        now: Instant,
+        windows: bool,
         protect: impl FnOnce() -> Result<super::editor::ProtectedValues, &'static str>,
     ) -> Vec<Effect> {
         if key.kind == KeyEventKind::Release {
@@ -352,6 +373,14 @@ impl AppState {
             && matches!(key.code, KeyCode::Char('u' | 'U' | 'r' | 'R' | 'y' | 'Y'))
         {
             return Vec::new();
+        }
+        // Win32 preserves the layout's Unicode result but reports AltGr
+        // as Ctrl+Alt. Keep every ASCII letter/digit shortcut, and leave
+        // the leader path (notably Ctrl+X @) in charge of its next key.
+        if !leader {
+            if let Some(ch) = altgr_candidate(key, windows) {
+                return self.edit_altgr(key, ch);
+            }
         }
         if matches!(self.overlay, Overlay::Credentials(_)) {
             return self.credential_key(key);
@@ -691,7 +720,7 @@ impl AppState {
                 Vec::new()
             };
         }
-        if self.edit_draft(key, cfg!(windows)) {
+        if self.edit_draft(key, windows) {
             return Vec::new();
         }
 

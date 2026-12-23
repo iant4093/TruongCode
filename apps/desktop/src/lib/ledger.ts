@@ -124,6 +124,8 @@ export interface ToolStepView {
   arguments: unknown;
   argumentsText: string;
   status: ToolStatus;
+  /** Foreground launch time excludes any prior wait for approval. */
+  foregroundAt?: number;
   /** Latest partial `tool_call_progress` text while running. */
   progress: string;
   output: string;
@@ -751,6 +753,11 @@ export function buildTurnsFromMessages(
             const tool = upsertToolCallDraft(turn, tools, message.id, part, results, lookupPrevious);
             if (part.name === 'bash' && tool.status === 'running' && foreground?.has(toolKey(message.id, part.call_id))) {
               tool.progress = 'Running in foreground';
+              const prior = lookupPrevious(message.id, part.call_id);
+              if (prior?.name === 'bash' && prior.messageId === message.id && prior.status === 'running' &&
+                  prior.progress === 'Running in foreground' && prior.foregroundAt !== undefined) {
+                tool.foregroundAt = prior.foregroundAt;
+              }
             }
             break;
           }

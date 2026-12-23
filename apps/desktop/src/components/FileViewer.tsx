@@ -69,6 +69,7 @@
 // in FileViewer so Preview↔Source keeps it; a file switch/close resets it and
 // a T83/T105 refresh keeps sort/filter while the table stays valid (a sorted
 // column that disappeared clears the sort; malformed/empty snapshots reset).
+import { watchVisibility, windowVisible } from '../lib/visibility';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type {
   KeyboardEvent as ReactKeyboardEvent,
@@ -703,7 +704,7 @@ export function FileViewer({
     };
     const poll = async () => {
       if (disposed || polling || refreshInFlightRef.current) return;
-      if (!shouldPollFileStat(document.visibilityState, document.hasFocus())) return;
+      if (!windowVisible() || !shouldPollFileStat(document.visibilityState, document.hasFocus())) return;
       const baseline = liveRef.current.baseline;
       if (baseline === null) return;
       const target = activePathRef.current;
@@ -722,7 +723,7 @@ export function FileViewer({
       } finally {
         polling = false;
       }
-      if (disposed || unavailableRef.current || watch !== watchProbeRef.current ||
+      if (disposed || !windowVisible() || unavailableRef.current || watch !== watchProbeRef.current ||
           activePathRef.current !== target || refreshInFlightRef.current) return;
       // Defensive: a malformed/empty response is treated like a failed poll.
       if (stat === null || typeof stat !== 'object' || typeof stat.exists !== 'boolean') {
@@ -743,7 +744,7 @@ export function FileViewer({
     };
     const start = () => {
       if (disposed || timer !== null) return;
-      if (!shouldPollFileStat(document.visibilityState, document.hasFocus())) return;
+      if (!windowVisible() || !shouldPollFileStat(document.visibilityState, document.hasFocus())) return;
       void poll();
       timer = window.setInterval(() => {
         void poll();
@@ -752,19 +753,19 @@ export function FileViewer({
     const onFocus = () => start();
     const onBlur = () => stop();
     const onVisibility = () => {
-      if (document.visibilityState === 'visible') start();
+      if (windowVisible()) start();
       else stop();
     };
     window.addEventListener('focus', onFocus);
     window.addEventListener('blur', onBlur);
-    document.addEventListener('visibilitychange', onVisibility);
+    const unwatch = watchVisibility(onVisibility);
     start();
     return () => {
       disposed = true;
       stop();
       window.removeEventListener('focus', onFocus);
       window.removeEventListener('blur', onBlur);
-      document.removeEventListener('visibilitychange', onVisibility);
+      unwatch();
     };
   }, [baselineKey, displayPath, expectedWorkspace, unavailable]);
 

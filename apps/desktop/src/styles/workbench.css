@@ -33630,8 +33630,70 @@ button.turn-document:focus-visible { outline: 2px solid var(--text-secondary); }
   :is(.side-question, .goal-dialog) :is(.aside-body, .goal-body) { padding: 10px; }
 }
 
+@container composer-controls (max-width: 180px) {
+  .composer-toolbar:has(.composer-background),
+  .composer-actions:has(.composer-background) { column-gap: 1px; }
+}
 .composer-wrap:has(.composer-stop) .composer-status {
   min-height: 22px;
+}
+.composer-wrap:has(.composer-stop) .composer-meta {
+  container: shell-status / inline-size;
+}
+.composer-meta:has(.background-shell-hint) .composer-hint {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.composer-meta:has(.background-shell-hint) .composer-status { flex: 0 1 auto; }
+.background-shell-hint {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 22px;
+  padding: 1px 4px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.background-shell-hint kbd {
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  padding: 0 4px;
+  font: inherit;
+  font-size: 10.5px;
+  line-height: 16px;
+}
+.background-shell-hint:enabled:is(:hover, :focus-visible) {
+  color: var(--text-primary);
+  background: var(--surface-input);
+}
+.background-shell-hint:disabled { cursor: default; opacity: .65; }
+@media (prefers-reduced-motion: no-preference) {
+  html:not([data-reduce-motion='on']) .background-shell-hint { animation: shell-hint-in .18s ease-out; }
+}
+@keyframes shell-hint-in { from { opacity: 0; } }
+.shell-hint-compact { display: none; }
+/* Keep the existing two-line footer stable across a short launch and
+   a delayed hint, including while controls are enlarged by UI zoom. */
+@container shell-status (max-width: 270px) {
+  .composer-meta:not(:has(.todo-indicator, .goal-indicator)) .composer-hint { flex-basis: 100%; }
+}
+@container shell-status (270px < width <= 480px) {
+  .composer-meta:has(.background-shell-hint) .composer-hint { display: none; }
+}
+@container shell-status (max-width: 320px) {
+  .background-shell-hint > span { display: none; }
+  .background-shell-hint > .shell-hint-compact { display: inline; }
+}
+@container shell-status (max-width: 230px) {
+  .composer-meta:not(:has(.todo-indicator, .goal-indicator)) .background-shell-hint:not(:has(kbd)) > svg,
+  .composer-meta:has(.todo-indicator, .goal-indicator) .background-shell-hint:has(kbd) > svg,
+  .composer-meta:has(.todo-indicator, .goal-indicator) .background-shell-hint > .shell-hint-compact { display: none; }
 }
 .composer-meta:has(.todo-indicator),
 .composer-meta:has(.goal-indicator) {

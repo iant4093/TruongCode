@@ -2964,6 +2964,18 @@ export function setCloseToTray(enabled: boolean): Promise<void> {
   return invoke<void>('set_close_to_tray', { enabled });
 }
 
+/** Native hint only. Recheck the actual main window on subscription,
+ * restore and focus to handle a delayed event or a page reload in the tray. */
+export function listenMainVisibility(hidden: boolean, changed: () => void): Promise<UnlistenFn> {
+  return listen(hidden ? 'main-window-hidden' : 'main-window-shown', changed, { target: 'main' });
+}
+
+export async function mainWindowVisible(): Promise<boolean> {
+  const { getCurrentWindow } = await import('@tauri-apps/api/window');
+  const current = getCurrentWindow();
+  return current.label === 'main' && await current.isVisible();
+}
+
 export function setGoogleDecisions(workspacePath: string, enabled: boolean): Promise<SettingsOverview> {
   return invoke<SettingsOverview>('set_google_decisions', { workspacePath, enabled });
 }

@@ -6,6 +6,7 @@ interface Commit {
   current: () => boolean;
   composing: boolean;
   handled: boolean;
+  emitted?: boolean;
 }
 
 // xterm commits a substring of the textarea or, for process key 229,
@@ -25,7 +26,7 @@ function inserted(value: string, start: number, data: string): boolean {
 export function terminalTextInput(
   term: Pick<Terminal, 'textarea' | 'onKey' | 'input'>,
   host: HTMLElement,
-  capture: () => () => boolean,
+  capture: () => (sentPreedit?: boolean) => boolean,
   review: (text: string) => void,
 ) {
   const area = term.textarea;
@@ -37,10 +38,13 @@ export function terminalTextInput(
   let forwarding = false;
   let blockedKey: KeyboardEvent | undefined;
   let directKey: KeyboardEvent | undefined;
+  const modifiedReturns = new WeakMap<KeyboardEvent, () => boolean>();
+  let bareReturn = false;
   let typed = false;
   let insertion: { current: () => boolean; text: string; timer: number } | undefined;
-  const keys = term.onKey(({ domEvent }) => {
+  const keys = term.onKey(({ domEvent, key }) => {
     directKey = domEvent;
+    bareReturn = key === '\r';
     typed = true;
   });
   area.addEventListener('keyup', () => { typed = false; }, { signal });
@@ -157,20 +161,43 @@ export function terminalTextInput(
   }, { capture: true, signal });
 
   return {
-    consume(data: string): boolean {
-      if (forwarding) return false;
-      if (directKey) {
-        const blocked = directKey === blockedKey;
-        directKey = undefined;
-        return blocked;
-      }
-      if (!data) return true;
-      if (!commit || !inserted(area.value, commit.start, data)) return false;
-      if (commit.composing) finish(commit);
-      if (commit.handled || !commit.current()) return true;
-      if (!needsTerminalPaste(data)) return false;
-      guard(data);
+    // Let xterm finalize any preedit and choose its keyboard encoding first.
+    // A prevented key used to flush a guarded commit must still settle that
+    // composition, but cannot supply input of its own.
+    armShiftEnter(event: KeyboardEvent): boolean {
+      if (event === blockedKey) return true;
+      if (event.defaultPrevented) return false;
+      // xterm may synchronously emit one clean preedit between keydown and
+      // onKey. Only that exact commit can account for a change of revision.
+      const preedit = commit?.emitted ? undefined : commit;
+      const valid = !preedit || preedit.current();
+      const current = capture();
+      modifiedReturns.set(event, () => valid && !preedit?.handled && current(preedit?.emitted));
       return true;
+    },
+    toShell(data: string): string | undefined {
+      if (forwarding) return data;
+      if (directKey) {
+        const event = directKey;
+        directKey = undefined;
+        if (event === blockedKey) return;
+        const current = modifiedReturns.get(event);
+        if (!current) return data;
+        modifiedReturns.delete(event);
+        if (!current()) return;
+        // Only legacy Return needs the Alt+Enter spelling. Leave a native
+        // modified-key sequence (e.g. CSI u) or an ordinary paste intact.
+        return bareReturn && data === '\r' ? '\x1b\r' : data;
+      }
+      if (!data) return;
+      if (!commit || !inserted(area.value, commit.start, data)) return data;
+      if (commit.composing) finish(commit);
+      if (commit.handled || !commit.current()) return;
+      if (!needsTerminalPaste(data)) {
+        commit.emitted = true;
+        return data;
+      }
+      guard(data);
     },
     dispose() {
       listeners.abort();

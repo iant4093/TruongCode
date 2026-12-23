@@ -89,6 +89,10 @@ describe('Composer — custom primary agent picker + @agents (T65)', () => {
     onAgent?: (agentId: string) => void;
     busy?: boolean;
     onBackgroundShells?: () => void;
+    backgroundShellKey?: string;
+    backgroundShellLaunch?: number | null;
+    backgroundShellShortcut?: boolean;
+    backgroundShellPending?: boolean;
     onCancel?: () => void;
     locked?: boolean;
     mode?: 'build' | 'plan' | 'explore';
@@ -163,6 +167,10 @@ describe('Composer — custom primary agent picker + @agents (T65)', () => {
       onSteer,
       queuedCount: 0,
       onBackgroundShells: options.onBackgroundShells,
+      backgroundShellKey: options.backgroundShellKey,
+      backgroundShellLaunch: options.backgroundShellLaunch,
+      backgroundShellShortcut: options.backgroundShellShortcut,
+      backgroundShellPending: options.backgroundShellPending,
       onCancel: options.onCancel ?? noop,
       attachments: [],
       onAttachmentsChange: noop,
@@ -475,6 +483,56 @@ describe('Composer — custom primary agent picker + @agents (T65)', () => {
     expect(domOverlayOpen(document)).toBe(false);
     expect(document.activeElement).toBe(button);
     expect(onAgent).not.toHaveBeenCalled();
+  });
+
+  it('delays only the hint, preserves a live deadline and never reuses a retired gesture', () => {
+    vi.useFakeTimers();
+    try {
+      const hint = () => container.querySelector<HTMLButtonElement>('.background-shell-hint');
+      const icon = () => container.querySelector<HTMLButtonElement>('[aria-label="Move commands to background"]');
+      const advance = (ms: number) => act(() => { vi.advanceTimersByTime(ms); });
+      const onBackgroundShells = vi.fn();
+      const options = { busy: true, onBackgroundShells, backgroundShellKey: 'owner-a',
+        backgroundShellLaunch: Date.now() - 300 };
+      render(options);
+      expect(icon()?.getAttribute('aria-keyshortcuts')).toBe('Control+B');
+      advance(699);
+      expect(hint()).toBeNull();
+      render({ ...options, value: 'Preserved draft' });
+      advance(1);
+      const first = hint()!;
+      expect(first.textContent).toContain('Move to background');
+      expect(first.querySelector('kbd')?.textContent).toBe('Ctrl+B');
+      expect(first.type).toBe('button');
+      const staleIcon = icon()!;
+      const next = { ...options, backgroundShellKey: 'owner-b', backgroundShellLaunch: null };
+      render(next);
+      expect(hint()).toBeNull();
+      act(() => { first.click(); staleIcon.click(); });
+      expect(onBackgroundShells).not.toHaveBeenCalled();
+      advance(950);
+      render({ ...next, locked: true });
+      advance(400);
+      expect(hint()).toBeNull();
+      expect(icon()?.disabled).toBe(true);
+      render({ ...next, backgroundShellShortcut: false });
+      advance(999);
+      expect(hint()).toBeNull();
+      advance(1);
+      expect(hint()?.querySelector('kbd')).toBeNull();
+      expect(icon()?.title).not.toContain('Ctrl+B');
+      expect(hint()?.hasAttribute('aria-keyshortcuts')).toBe(false);
+      act(() => hint()!.click());
+      expect(onBackgroundShells).toHaveBeenCalledTimes(1);
+      render({ ...next, backgroundShellPending: true });
+      expect(hint()?.disabled).toBe(true);
+      expect(icon()?.disabled).toBe(true);
+      render({ busy: false });
+      expect(hint()).toBeNull();
+      expect(icon()).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it.each(['steer', 'queue'] as const)('labels compact running controls and keeps %s separate from background and Stop', (behavior) => {

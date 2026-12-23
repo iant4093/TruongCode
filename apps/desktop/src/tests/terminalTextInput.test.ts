@@ -24,7 +24,8 @@ function fixture() {
   };
   let guard: ReturnType<typeof terminalTextInput>;
   function emit(data: string) {
-    if (!guard?.consume(data)) sent.push(data);
+    const input = guard ? guard.toShell(data) : data;
+    if (input !== undefined) sent.push(input);
   }
   // Reproduce xterm's input capture and deferred textarea reads. Install
   // first so the callbacks run in the same order as a mounted terminal.
@@ -58,6 +59,18 @@ function fixture() {
     input(data: string) {
       area.dispatchEvent(new InputEvent('input', { inputType: 'insertText', data, bubbles: true }));
     },
+    shiftEnter(prevented = false) {
+      const domEvent = new KeyboardEvent('keydown', {
+        key: 'Enter', keyCode: 13, shiftKey: true, bubbles: true, cancelable: true,
+      });
+      if (prevented) domEvent.preventDefault();
+      area.dispatchEvent(domEvent);
+      if (!guard?.armShiftEnter(domEvent)) return;
+      return (sequence = '\r', data = sequence) => {
+        key({ key: sequence, domEvent });
+        emit(data);
+      };
+    },
     press(keyCode: number, data?: string) {
       const domEvent = new KeyboardEvent('keydown', { keyCode, bubbles: true, cancelable: true });
       area.dispatchEvent(domEvent);
@@ -73,6 +86,40 @@ function fixture() {
 describe('terminal text insertion', () => {
   beforeEach(() => { vi.useFakeTimers(); });
   afterEach(() => { vi.useRealTimers(); });
+
+  it('translates only an exact legacy Shift+Enter key and data pair, once', () => {
+    const t = fixture();
+    const press = t.shiftEnter();
+    t.emit('\r'); // A report without the matching key is never translated.
+    press?.();
+    t.shiftEnter()?.('\x1b[13;2u');
+    t.shiftEnter()?.('\x1b[13;2u', '\r');
+    t.shiftEnter()?.('\r', '\x1b[27;2;13~');
+    t.shiftEnter()?.('\x1b\r');
+    t.emit('\x1b[200~paste\r\x1b[201~');
+    t.press(13, '\r');
+    expect(t.sent).toEqual([
+      '\r', '\x1b\r', '\x1b[13;2u', '\r', '\x1b[27;2;13~', '\x1b\r', '\x1b[200~paste\r\x1b[201~', '\r',
+    ]);
+    expect(t.reviewed).toEqual([]);
+  });
+
+  it('refuses a suppressed return, stale owner or the key that triggered preedit review', () => {
+    const t = fixture();
+    expect(t.shiftEnter(true)).toBeUndefined();
+    const pending = t.shiftEnter();
+    t.changeOwner();
+    pending?.();
+    t.start();
+    t.area.value += 'line\nline';
+    t.shiftEnter()?.();
+    t.emit('line\nline');
+    vi.runAllTimers();
+    expect(t.sent).toEqual([]);
+    expect(t.reviewed).toEqual(['line\nline']);
+    t.shiftEnter()?.();
+    expect(t.sent).toEqual(['\x1b\r']);
+  });
 
   it('preserves plain text and emoji clusters, but reviews hidden or executable input', () => {
     for (const text of ['café', 'かな', '한글', '好', 'e\u0301', '🚀', '🏳️‍🌈', '👩🏾‍💻', '❤️']) {

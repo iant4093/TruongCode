@@ -3479,6 +3479,121 @@ describe('Background a running shell', () => {
     expect(button()).toBeNull();
   });
 
+  const shortcut = (repeat = false) => {
+    const event = new KeyboardEvent('keydown', { key: 'b', ctrlKey: true, repeat, bubbles: true, cancelable: true });
+    window.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  const completed = (call_id: string) => ({
+    ...started, type: 'tool_call_completed', call_id, output: 'done', is_error: false, truncated: false,
+  } as const);
+
+  it('honors the foreground signal after a long approval and retires a pending hint on completion', async () => {
+    await mount(true, false, 'build');
+    vi.useFakeTimers();
+    try {
+      const advance = (ms: number) => act(() => { vi.advanceTimersByTime(ms); });
+      const hint = () => container.querySelector<HTMLButtonElement>('.background-shell-hint');
+      await emit(started);
+      advance(4000);
+      expect(button()).toBeNull();
+      expect(hint()).toBeNull();
+      await emit(progress);
+      advance(999);
+      expect(hint()).toBeNull();
+      await emit(completed('shell-a'));
+      advance(50);
+      expect(hint()).toBeNull();
+      await emit({ ...started, call_id: 'next' });
+      await emit({ ...progress, call_id: 'next' });
+      advance(900);
+      await emit({ type: 'text_delta', delta: 'Live', session_id: owner.id, message_id: 'assistant-a' });
+      advance(100);
+      const action = hint()!;
+      expect(action.getAttribute('aria-keyshortcuts')).toBe('Control+B');
+      await emit({ type: 'permission_requested', request: {
+        id: 'other', session_id: owner.id, action: 'shell', target: 'next command',
+      } });
+      expect(hint()).toBeNull();
+      expect(button()).toBeNull();
+      await act(async () => { action.click(); shortcut(); });
+      expect(transfers()).toHaveLength(0);
+      expectNoSubmissions();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('intersects launch sets when the host publishes new calls before the next render', async () => {
+    await mount(true, false, 'build');
+    await emit(started);
+    await emit(progress);
+    await emit({ ...started, call_id: 'shell-b' });
+    await emit({ ...progress, call_id: 'shell-b' });
+    bridge.invoke.mockResolvedValueOnce(1);
+    await act(async () => {
+      bridge.agentEvent?.({ payload: completed('shell-a') });
+      bridge.agentEvent?.({ payload: { ...started, call_id: 'shell-c' } });
+      bridge.agentEvent?.({ payload: { ...progress, call_id: 'shell-c' } });
+      shortcut();
+    });
+    expect(transfers()).toEqual([['background_session_shells', {
+      sessionId: owner.id, workspace: '/work/demo', messageId: 'assistant-a', callIds: ['shell-b'],
+    }]]);
+    bridge.invoke.mockResolvedValueOnce(1);
+    await act(async () => { button()!.click(); });
+    expect(transfers()[1]).toEqual(['background_session_shells', {
+      sessionId: owner.id, workspace: '/work/demo', messageId: 'assistant-a', callIds: ['shell-c'],
+    }]);
+    expect(button()).toBeNull();
+    await act(async () => { expect(shortcut()).toBe(true); });
+    expect(transfers()).toHaveLength(2);
+    expectNoSubmissions();
+  });
+
+  it('pins the command palette action to launches on display when the menu opened', async () => {
+    Element.prototype.scrollIntoView = vi.fn();
+    await mount(true, false, 'build');
+    await emit(started);
+    await emit(progress);
+    await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'k', code: 'KeyK', shiftKey: true, ctrlKey: true, bubbles: true, cancelable: true,
+    })); });
+    const row = () => container.querySelector<HTMLElement>('.palette-command-row[aria-label="Move commands to background"]');
+    expect(row()?.querySelector('kbd')?.textContent).toBe('Ctrl+B');
+    await emit({ ...started, call_id: 'shell-b' });
+    await emit({ ...progress, call_id: 'shell-b' });
+    bridge.invoke.mockResolvedValueOnce(1);
+    await act(async () => { row()!.click(); });
+    expect(transfers()).toEqual([['background_session_shells', {
+      sessionId: owner.id, workspace: '/work/demo', messageId: 'assistant-a', callIds: ['shell-a'],
+    }]]);
+    expect(button()?.disabled).toBe(false);
+    expectNoSubmissions();
+  });
+
+  it('allows an explicit retry after partial handoff, without retrying automatically or moving new calls', async () => {
+    await mount(true, false, 'build');
+    await emit(started);
+    await emit(progress);
+    await emit({ ...started, call_id: 'shell-b' });
+    await emit({ ...progress, call_id: 'shell-b' });
+    bridge.invoke.mockResolvedValueOnce(1);
+    await act(async () => { shortcut(); });
+    expect(button()?.disabled).toBe(false);
+    await emit(completed('shell-a'));
+    await act(async () => { shortcut(true); });
+    expect(transfers()).toHaveLength(1);
+    bridge.invoke.mockResolvedValueOnce(0);
+    await act(async () => { button()!.click(); });
+    expect(transfers()[1]).toEqual(['background_session_shells', {
+      sessionId: owner.id, workspace: '/work/demo', messageId: 'assistant-a', callIds: ['shell-b'],
+    }]);
+    expect(container.textContent).toContain('No command moved');
+    expect(button()?.disabled).toBe(false);
+    expectNoSubmissions();
+  });
+
   it('keeps a pending click bound to one launch and never doubles the request', async () => {
     await mount(true, false, 'build');
     await emit(started);
@@ -3487,8 +3602,15 @@ describe('Background a running shell', () => {
     bridge.invoke.mockImplementationOnce(() => new Promise<number>((resolve) => { finish = resolve; }));
     await act(async () => { button()!.click(); button()!.click(); });
     expect(transfers()).toHaveLength(1);
+    expect(button()?.disabled).toBe(true);
     await act(async () => { finish(1); });
     expect(container.textContent).toContain('Command moved to the background.');
+    expect(button()).toBeNull();
+    await act(async () => { expect(shortcut()).toBe(true); });
+    expect(transfers()).toHaveLength(1);
+    await emit(completed('shell-a'));
+    await act(async () => { expect(shortcut(true)).toBe(true); });
+    expect(container.querySelector('.composer-input')).not.toBeNull();
   });
 });
 

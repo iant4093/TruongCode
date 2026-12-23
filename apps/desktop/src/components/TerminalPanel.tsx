@@ -519,6 +519,7 @@ function TerminalPanelImpl({
   // The PTY must not receive a held Ctrl+C once an async copy clears the
   // selection, even if the next keydown arrives on the other split pane.
   const copyHeld = useRef<string | null>(null);
+  const shiftEnterHeld = useRef<string | null>(null);
   const [selectionKeys] = useState(() => new TerminalSelectionKeys());
   const pasteBlockedRef = useRef(pasteBlocked);
   const pendingPaste = useRef<PendingTerminalPaste | null>(null);
@@ -1148,7 +1149,7 @@ function TerminalPanelImpl({
         const revision = actionRevision.current;
         const owner = ownerRef.current;
         const launch = runtime.launch;
-        return () => revision === actionRevision.current && launch === runtime.launch &&
+        return (sentPreedit = false) => revision + Number(sentPreedit) === actionRevision.current && launch === runtime.launch &&
           owner === ownerRef.current && activeKeyRef.current === key && openRef.current &&
           visibleRef.current && !pendingPaste.current && !pasteBlockedRef.current;
       }, (text) => { void pasteFromClipboard(key, text); });
@@ -1166,8 +1167,9 @@ function TerminalPanelImpl({
         if (activeKeyRef.current === key) refreshFindHint((revision) => revision + 1);
       });
       term.onData((data) => {
-        if (runtimesRef.current.get(key) !== runtime || runtime.textInput?.consume(data)) return;
-        handleTerminalData(key, data);
+        if (runtimesRef.current.get(key) !== runtime) return;
+        const input = runtime.textInput ? runtime.textInput.toShell(data) : data;
+        if (input !== undefined) handleTerminalData(key, input);
       });
       term.onResize(({ cols, rows }) => {
         changed();
@@ -1180,8 +1182,9 @@ function TerminalPanelImpl({
       term.attachCustomKeyEventHandler((event) => {
         const code = event.code || event.key.toLowerCase();
         if (event.type === 'keyup') selectionKeys.release(event.key);
-        if (code === copyHeld.current && (event.type === 'keyup' || (event.type === 'keydown' && !event.repeat))) {
-          copyHeld.current = null;
+        if (event.type === 'keyup' || (event.type === 'keydown' && !event.repeat)) {
+          if (code === copyHeld.current) copyHeld.current = null;
+          if (code === shiftEnterHeld.current) shiftEnterHeld.current = null;
         }
         if (event.type !== 'keydown') return true;
         if (runtimesRef.current.get(key) !== runtime || activeKeyRef.current !== key ||
@@ -1192,6 +1195,10 @@ function TerminalPanelImpl({
         }
         if (event.getModifierState?.('AltGraph') || event.isComposing || event.keyCode === 229 ||
             /^(Dead|Process|Unidentified|Compose)$/.test(event.key)) return true;
+        if (event.repeat && shiftEnterHeld.current === code) {
+          event.preventDefault();
+          return false;
+        }
         // The effective panel chords (toggle and new terminal) must reach
         // the app-level keydown handler and must not be typed into the shell.
         const mac = isMacPlatform();
@@ -1215,6 +1222,17 @@ function TerminalPanelImpl({
           event.preventDefault();
           if (!blocked) openSearchRef.current();
           return false;
+        }
+        if (event.key === 'Enter' && event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
+          // A held Shift+Enter must never turn into plain Enter after a
+          // modifier release or pane change. Let xterm send this press once.
+          shiftEnterHeld.current = code;
+          if (event.repeat || menuValueRef.current || pendingPaste.current || pasteBlockedRef.current ||
+              !focusedTerminalInput(runtime, event.target) || !runtime.textInput?.armShiftEnter(event)) {
+            event.preventDefault();
+            return false;
+          }
+          return true;
         }
         const copy = isTerminalCopyShortcut(event, mac);
         const clear = !mac && isWindowsPlatform() && windowsSelectionCopy(event);

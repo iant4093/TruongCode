@@ -423,3 +423,164 @@ fn draft_help_identifies_this_platform_and_keeps_portable_bindings() {
         .iter()
         .any(|(keys, _)| *keys == "Ctrl+- / Ctrl+."));
 }
+
+fn ctrl_alt(state: &mut AppState, ch: char, windows: bool) -> Vec<Effect> {
+    state.handle_platform_key(
+        KeyEvent::new(KeyCode::Char(ch), CTRL | ALT),
+        Instant::now(),
+        windows,
+        || panic!("unexpected credential lookup"),
+    )
+}
+
+#[test]
+fn win32_graphics_are_text_not_shell_help_or_a_typed_command_prefix() {
+    let mut state = AppState::new(".");
+    state.session_id = Some(Uuid::new_v4());
+    for ch in ['!', '?', '@', '/', '{', '\\', '€', 'ę'] {
+        assert!(ctrl_alt(&mut state, ch, false).is_empty());
+        assert!(state.composer.is_empty());
+        assert!(ctrl_alt(&mut state, ch, true).is_empty());
+        assert_eq!(state.composer.text(), ch.to_string());
+        assert!(state.overlay.is_none());
+        assert_eq!(state.user_shell, UserShell::Off);
+        assert!(state.direct_command_id().is_none());
+        state.composer.clear();
+    }
+    for ch in [
+        '\n', '\t', '\0', '\u{1b}', '\u{80}', '\u{ad}', '\u{202e}', '\u{2066}', '\u{200b}',
+        '\u{200d}', '\u{feff}', '\u{fe0f}', ' ', '\u{a0}',
+    ] {
+        assert!(ctrl_alt(&mut state, ch, true).is_empty());
+    }
+    assert!(state.composer.is_empty());
+    assert!(ctrl_alt(&mut state, '/', true).is_empty());
+    for ch in "cd folder".chars() {
+        key(&mut state, KeyCode::Char(ch), NONE);
+    }
+    assert_eq!(state.composer.text(), "/cd folder");
+    assert!(state.direct_command_id().is_none());
+    state.composer.clear();
+    state.close_overlay();
+    for ch in "/cd folder".chars() {
+        key(&mut state, KeyCode::Char(ch), NONE);
+    }
+    assert!(state.direct_command_id().is_some());
+    for ch in "\\zł".chars() {
+        if ch == 'z' {
+            key(&mut state, KeyCode::Char(ch), NONE);
+        } else {
+            assert!(ctrl_alt(&mut state, ch, true).is_empty());
+        }
+    }
+    assert_eq!(state.composer.text(), "/cd folder\\zł");
+    assert!(state.direct_command_id().is_some());
+}
+
+#[test]
+fn win32_altgr_preserves_shortcuts_selection_leader_release_and_held_keys() {
+    use crossterm::event::KeyEventKind;
+    let mut state = AppState::new(".");
+    state.session_id = Some(Uuid::new_v4());
+    state.viewport_rows = 20;
+    state.composer.set_text("intact");
+    for (ch, distance) in [
+        ('y', 1),
+        ('u', 11),
+        ('b', 31),
+        ('e', 30),
+        ('d', 20),
+        ('f', 0),
+        ('g', 0),
+        ('z', 0),
+        ('1', 0),
+    ] {
+        assert!(ctrl_alt(&mut state, ch, true).is_empty());
+        assert_eq!(state.scroll_back, distance);
+        assert_eq!(state.composer.text(), "intact");
+    }
+    key(&mut state, KeyCode::Home, SHIFT);
+    state.suppress_repeat = true;
+    for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+        assert!(state
+            .handle_platform_key(
+                KeyEvent::new_with_kind(KeyCode::Char('ę'), CTRL | ALT, kind),
+                Instant::now(),
+                true,
+                || unreachable!()
+            )
+            .is_empty());
+    }
+    assert_eq!(state.composer.selection(), Some(0..6));
+    assert!(ctrl_alt(&mut state, 'ę', true).is_empty());
+    assert!(state.composer.selection().is_none());
+    assert_eq!(state.composer.text(), "ę");
+    key(&mut state, KeyCode::Char('-'), CTRL);
+    assert_eq!(state.composer.text(), "intact");
+    key(&mut state, KeyCode::Char('x'), CTRL);
+    assert!(state.leader_pending());
+    let actions = ctrl_alt(&mut state, '@', true);
+    assert_eq!(actions.len(), 1);
+    assert!(matches!(state.overlay, Overlay::Excerpt(_)));
+    assert_eq!(state.composer.text(), "intact");
+}
+
+#[test]
+fn win32_altgr_only_edits_the_visible_owner_and_never_answers_a_permission() {
+    let mut state = AppState::new(".");
+    let session_id = Uuid::new_v4();
+    state.session_id = Some(session_id);
+    state.composer.set_text("kept");
+    state.present_permission(PermissionRequest {
+        id: Uuid::new_v4(),
+        session_id,
+        action: PermissionAction::Read,
+        target: "read-me".into(),
+        description: None,
+    });
+    for ch in "@{!€ńya".chars() {
+        assert!(ctrl_alt(&mut state, ch, true).is_empty());
+        assert!(state
+            .pending_permission
+            .as_ref()
+            .unwrap()
+            .answered
+            .is_none());
+    }
+    assert_eq!(state.composer.text(), "kept");
+    state.pending_permission = None;
+    state.present_secret_request(PendingSecretRequest {
+        id: Uuid::new_v4(),
+        session_id,
+        call_id: "key".into(),
+        created_at: 1,
+        name: "TEST_KEY".into(),
+        scope: EnvSecretScope::Project,
+        reason: None,
+    });
+    for ch in "@{€ń".chars() {
+        assert!(ctrl_alt(&mut state, ch, true).is_empty());
+    }
+    let secret = state.pending_secret.as_ref().unwrap();
+    assert_eq!(secret.value, "@{€ń");
+    assert!(!secret.submitting);
+    assert_eq!(state.composer.text(), "kept");
+    state.pending_secret = None;
+    state.cancelling = true;
+    assert!(ctrl_alt(&mut state, '€', true).is_empty());
+    state.cancelling = false;
+    state.worker_parent = Some(Uuid::new_v4());
+    assert!(ctrl_alt(&mut state, '}', true).is_empty());
+    state.worker_parent = None;
+    assert_eq!(state.composer.text(), "kept");
+    state.composer.clear();
+    key(&mut state, KeyCode::Char('!'), NONE);
+    assert_eq!(state.user_shell, UserShell::Editing);
+    for ch in "{|}".chars() {
+        assert!(ctrl_alt(&mut state, ch, true).is_empty());
+    }
+    assert_eq!(state.composer.text(), "{|}");
+    state.user_shell = UserShell::Running;
+    assert!(ctrl_alt(&mut state, 'ł', true).is_empty());
+    assert_eq!(state.composer.text(), "{|}");
+}

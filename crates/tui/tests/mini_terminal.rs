@@ -7454,6 +7454,105 @@ async fn terminal_question_shortcuts_keep_the_custom_answer_and_require_a_separa
 }
 
 #[test]
+fn terminal_utf8_and_enhanced_ctrl_alt_remain_distinct_outside_windows() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+        term.send(b"\x1b[200~PRIVATE_EDIT\x1b[201~");
+        term.wait_for_draft_frame("PRIVATE_EDIT");
+        // In a Unix PTY, CSI-u Ctrl+Alt+@ is a shortcut chord, while
+        // keyboard layout text arrives already decoded without modifiers.
+        term.send(b"\x1b[64;7u");
+        term.send("łŻ@€{[]}\\±".as_bytes());
+        term.wait_for_draft_frame("±");
+        term.resize(26, 99);
+        term.wait_for_draft_frame("PRIVATE_EDITłŻ@€{[]}\\±");
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        assert!(
+            !public.contains("PRIVATE_EDIT") && !public.contains("łŻ"),
+            "{public}"
+        );
+    }
+}
+
+#[test]
+fn terminal_tabs_return_to_the_selected_prompt_after_other_writes_and_resize() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--replay-limit", "100"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        } else {
+            term.wait("\x1b[?25h");
+        }
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let row = db.list_sessions().unwrap().pop().unwrap();
+        // The source is much shorter than one screen. A saved offset
+        // relative to the tail would now be exactly zero.
+        term.send(b"\x1b[5;3~");
+        term.wait_for_draft_frame("RECENT_REPLY");
+        term.send(b"\x1b[5;3~");
+        term.wait("private_followup");
+        term.wait_for_draft_frame("RECENT_REPLY");
+        term.send(b"\x0e");
+        term.wait_for_draft_frame("new session");
+        for i in 0..50 {
+            db.append_message(&Message::text(
+                row.id,
+                Role::Assistant,
+                format!("NEW_TAIL_{i:02}"),
+                row.created_at + i + 10,
+            ))
+            .unwrap();
+        }
+        let expected = db.load_messages(row.id).unwrap();
+        assert_eq!(expected.len(), 54);
+        term.resize(23, 112);
+        term.wait_for_draft_frame("new session");
+        term.send(b"\x18");
+        term.wait_for_draft_frame("guide");
+        let start = term.mark;
+        term.send(b"1");
+        term.wait("private_followup");
+        term.wait("RECENT_REPLY");
+        term.wait_for_draft_frame("NEW_TAIL_00");
+        term.resize(25, 78);
+        term.wait("private_followup");
+        term.wait("RECENT_REPLY");
+        term.wait_for_draft_frame("NEW_TAIL_00");
+        let returned = String::from_utf8_lossy(&term.bytes[start..term.mark]);
+        for hidden in ["NEW_TAIL_49", "private_question", "older_reply"] {
+            assert!(!returned.contains(hidden), "{returned}");
+        }
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for private in ["private_followup", "private_title", "NEW_TAIL_"] {
+            assert!(!public.contains(private), "{public}");
+        }
+        assert_eq!(db.load_messages(row.id).unwrap(), expected);
+    }
+}
+
+#[test]
 fn terminal_short_message_jumps_repaint_each_target_and_return_to_the_live_prompt() {
     for mini in [true, false] {
         let root = tempfile::tempdir().unwrap();

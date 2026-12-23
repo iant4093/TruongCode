@@ -1,3 +1,4 @@
+import { watchVisibility, windowVisible } from './visibility';
 import { useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { beginDictation, endDictation, type DictationEvent } from '../contract';
 import { isPrivateCommand, isPrivatePrefix } from './secretCommands';
@@ -34,7 +35,7 @@ const guidance = new Map([
 ]);
 
 function editable(field: HTMLTextAreaElement): boolean {
-  return !document.hidden && field.isConnected && !field.disabled && !field.readOnly && !field.closest('[inert]') &&
+  return windowVisible() && field.isConnected && !field.disabled && !field.readOnly && !field.closest('[inert]') &&
     !document.querySelector('[aria-modal="true"]');
 }
 
@@ -109,7 +110,7 @@ export function useDictation(
     window.addEventListener('keydown', key, true);
     window.addEventListener('blur', blur);
     window.addEventListener('pagehide', edit);
-    document.addEventListener('visibilitychange', check);
+    const unwatch = watchVisibility(check);
     document.addEventListener('focusin', leave, true);
     document.addEventListener('pointerdown', leave, true);
     field?.addEventListener('beforeinput', edit);
@@ -118,7 +119,7 @@ export function useDictation(
       window.removeEventListener('keydown', key, true);
       window.removeEventListener('blur', blur);
       window.removeEventListener('pagehide', edit);
-      document.removeEventListener('visibilitychange', check);
+      unwatch();
       document.removeEventListener('focusin', leave, true);
       document.removeEventListener('pointerdown', leave, true);
       field?.removeEventListener('beforeinput', edit);

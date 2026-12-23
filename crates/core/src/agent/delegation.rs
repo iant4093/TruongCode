@@ -7,7 +7,7 @@ use super::{
 use crate::{ToolContext, ToolError, ToolOutput};
 use serde::Deserialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex},
 };
@@ -141,6 +141,9 @@ pub(super) struct Turn {
     pub(super) workspace: PathBuf,
     pub(super) steer: Arc<SteerChannel>,
     pub(super) jobs: BTreeMap<String, Job>,
+    // Scope the automatic scheduling preference to this turn. This is not
+    // an authority to use a worker. Every resume still resolves its route.
+    titled: VecDeque<Uuid>,
     // Shared by write-capable launches from contiguous Build steps only.
     // This is a child of the root turn, never the root token itself.
     writers: CancellationToken,
@@ -211,6 +214,7 @@ impl Delegation {
             workspace,
             steer,
             jobs: BTreeMap::new(),
+            titled: VecDeque::new(),
             writers: cancel.child_token(),
         });
         Guard(self.clone())
@@ -317,6 +321,44 @@ impl Delegation {
             },
         );
         Ok((claim, tx, launch))
+    }
+
+    pub(super) fn remember_titled(
+        &self,
+        ctx: &ToolContext,
+        id: Uuid,
+        ready: &watch::Receiver<Option<WorkerSession>>,
+    ) {
+        let mut guard = self.lock();
+        let Some(turn) = guard
+            .as_mut()
+            .filter(|turn| turn.parent == ctx.session_id && turn.workspace == ctx.workspace_root)
+        else {
+            return;
+        };
+        // Never recover the preference from a display label, tool output,
+        // or a stale launch whose job was replaced under the same label.
+        if !turn.jobs.values().any(|job| {
+            !job.write_capable
+                && job.notify_parent
+                && job.session.same_channel(ready)
+                && job.session_id() == Some(id)
+        }) {
+            return;
+        }
+        turn.titled.retain(|old| *old != id);
+        if turn.titled.len() >= 256 {
+            turn.titled.pop_front();
+        }
+        turn.titled.push_back(id);
+    }
+
+    pub(super) fn titled_this_turn(&self, ctx: &ToolContext, id: Uuid) -> bool {
+        self.lock().as_ref().is_some_and(|turn| {
+            turn.parent == ctx.session_id
+                && turn.workspace == ctx.workspace_root
+                && turn.titled.contains(&id)
+        })
     }
 
     pub(super) fn session_job(&self, ctx: &ToolContext, id: Uuid) -> Option<(String, Job)> {
@@ -821,6 +863,49 @@ mod report_tests {
                 .map(|response| response.text)
         }
     }
+    #[test]
+    fn titled_preference_needs_the_matching_launch_and_does_not_survive_a_turn() {
+        let f = Fixture::new();
+        let id = Uuid::new_v4();
+        let (_, _tx, launch) = f
+            .owner
+            .register("review", &mut f.ctx.clone(), "explore", false, true, |_| {
+                Ok(())
+            })
+            .unwrap();
+        let (_, _other, foreign) = f
+            .owner
+            .register(
+                "worker-other",
+                &mut f.ctx.clone(),
+                "explore",
+                false,
+                true,
+                |_| Ok(()),
+            )
+            .unwrap();
+        launch.send_replace(Some(WorkerSession { id, model: None }));
+        let mut elsewhere = f.ctx.clone();
+        elsewhere.workspace_root = "/elsewhere".into();
+        f.owner.remember_titled(&elsewhere, id, &launch.subscribe());
+        f.owner.remember_titled(&f.ctx, id, &foreign.subscribe());
+        assert!(!f.owner.titled_this_turn(&f.ctx, id));
+        f.owner.remember_titled(&f.ctx, id, &launch.subscribe());
+        assert!(f.owner.titled_this_turn(&f.ctx, id));
+        assert!(!f.owner.titled_this_turn(&elsewhere, id));
+        let (label, job) = f.owner.session_job(&f.ctx, id).unwrap();
+        f.owner.claim(&label, &job).unwrap();
+        assert!(f.owner.titled_this_turn(&f.ctx, id));
+        drop(f._guard);
+        let _next = f.owner.begin(
+            f.ctx.session_id,
+            f.ctx.workspace_root.clone(),
+            f.steer.clone(),
+        );
+        f.owner.remember_titled(&f.ctx, id, &launch.subscribe());
+        assert!(!f.owner.titled_this_turn(&f.ctx, id));
+    }
+
     #[tokio::test]
     async fn stale_session_control_does_not_cancel_a_replacement_even_for_the_same_child() {
         let f = Fixture::new();

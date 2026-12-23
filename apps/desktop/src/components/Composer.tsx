@@ -105,6 +105,7 @@ import { resolveKeymapAction, type EffectiveKeymap } from '../lib/keymap';
 import { AttachmentHistory, type MediaSelection } from '../lib/attachmentHistory';
 import { canReadTextDrop, contextPickError, CONTEXT_ERRORS, MAX_CONTEXT_BYTES } from '../lib/localContext';
 import { AttachmentContext } from './AttachmentContext';
+import { BackgroundShellHint } from './BackgroundShellHint';
 import { ComposerDraftSize, PastedTextTools } from './ComposerTextTools';
 import {
   composerClipboard, copyLinkedText, inlineText, longDraft, pasteAsContext, pastedContext, pasteLinkedText,
@@ -342,6 +343,10 @@ function ComposerImpl({
   onQueue,
   onSteer,
   onBackgroundShells,
+  backgroundShellKey,
+  backgroundShellLaunch,
+  backgroundShellPending,
+  backgroundShellShortcut = true,
   followUpBehavior = 'steer',
   queuedCount,
   onCancel,
@@ -505,6 +510,10 @@ function ComposerImpl({
   onSteer: (intent?: 'in-place') => void;
   /** Present only while the displayed turn owns a transferable shell. */
   onBackgroundShells?: () => void;
+  backgroundShellKey?: string;
+  backgroundShellLaunch?: number | null;
+  backgroundShellPending?: boolean;
+  backgroundShellShortcut?: boolean;
   /**
    * T55: Follow-up behavior preference — what Enter does while a turn runs
    * (`steer`, the default, or `queue`). Alt+Enter always does the other one.
@@ -3282,9 +3291,11 @@ function ComposerImpl({
             {busy ? (
               <>
                 {onBackgroundShells && (
-                  <button type="button" className="button composer-queue"
-                    disabled={locked || cancelling} onClick={onBackgroundShells}
-                    aria-label="Move commands to background" title="Move commands to background · Ctrl+B">
+                  <button type="button" className="button composer-queue composer-background" key={backgroundShellKey}
+                    disabled={locked || cancelling || backgroundShellPending} onClick={onBackgroundShells}
+                    aria-label="Move commands to background"
+                    aria-keyshortcuts={backgroundShellShortcut ? 'Control+B' : undefined}
+                    title={backgroundShellShortcut ? 'Move commands to background · Ctrl+B' : 'Move commands to background'}>
                     <ArrowDownToLine size={14} aria-hidden="true" />
                   </button>
                 )}
@@ -3434,6 +3445,10 @@ function ComposerImpl({
             <span className="composer-hint" title={keys.busy}>
               {keys.busy}
             </span>
+          )}
+          {busy && !locked && !cancelling && onBackgroundShells && (
+            <BackgroundShellHint key={backgroundShellKey} launchedAt={backgroundShellLaunch}
+              pending={backgroundShellPending} shortcut={backgroundShellShortcut} onMove={onBackgroundShells} />
           )}
           {(busy || locked) && (
             <span className="composer-status" role="status" aria-live="off">

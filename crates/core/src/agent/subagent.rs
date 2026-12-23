@@ -948,7 +948,9 @@ impl Tool for SubagentTool {
             agent_names.push(custom.name.clone());
         }
         let mut description = String::from(
-            "Run a subagent in a fresh child session by default and return only its final summary. \
+            "Delegate a focused task. Pass agent, description and prompt for read-only research. \
+             It starts immediately and returns a sessionID. Continue independent work while the summary is delivered automatically. \
+             Use background=false to wait inline. Write-capable agents wait inline unless explicitly authorized for background work. \
              `explore` (default) is a fast read-only researcher: it can search, read and inspect the workspace \
              but cannot modify files, run shell commands or spawn further subagents. `general` is a write-capable \
              agent for delegated multi-step tasks: it has the full built-in toolset (including file edits and \
@@ -981,14 +983,14 @@ impl Tool for SubagentTool {
                 "type": "object",
                 "properties": {
                     "action":{"type":"string","enum":["run","list","models","wait","steer","cancel"],"description":"Default run requires prompt. Use list for thread names or models for available overrides. For a background thread, wait collects its answer, steer adds a prompt while running, cancel stops it. Omit thread on wait to collect the next completed job. Other controls require a thread or sessionID."},
-                    "description":{"type":"string","description":"Optional short title for a new child session. With background=true, provide a description or a thread name."},
+                    "description":{"type":"string","description":"Short title for a new child session. With agent and prompt (optionally model), new read-only research runs concurrently. Titled follow-ups to that worker in this turn keep this behavior. Older sessions resume inline unless background=true. With background=true, provide a description or a thread name."},
                     "sessionID":{"type":"string","description":"Direct worker ID from a launch or list. With prompt, steer a running worker on its existing route, or resume a completed worker. Omit agent and model to keep them. Changing a completed worker requires separate user review in Build. Also valid for wait, steer and cancel. Do not combine with thread, ids or resume."},
                     "include_session_ids":{"type":"boolean","description":"With run, return a resumable sessionID with the answer even without a thread name. With list, include the sessionID for each worker."},
                     "query":{"type":"string","description":"For action=models, match every space-separated term in the provider and model ID, in any order."},
                     "provider":{"type":"string","maxLength":256,"description":"For action=models only, filter by exact serving provider ID, independent of model vendor or case."},
                     "limit":{"type":"integer","minimum":1,"maximum":50,"description":"Model list page size (default 20)."},
                     "offset":{"type":"integer","minimum":1,"description":"1-based model list position."},
-                    "background":{"type":"boolean","description":"Run a named worker concurrently during this turn. Up to four outstanding. Keep working independently."},
+                    "background":{"type":"boolean","description":"True runs a concurrent worker during this turn. False waits for the answer here. Up to four outstanding. Keep working independently."},
                     "notify_parent":{"type":"boolean","description":"With background=true, deliver the summary once before your next step after completion. Work independently. Wait only when blocked, and do not wait again for a delivered result."},
                     "allow_writes":{"type":"boolean","description":"Required with background=true for general or other write-capable roles in Build. Assign disjoint paths. The normal tool permission checks still apply."},
                     "model":{"type":"string","description":"Only when explicitly requested by the user. Choose a catalog ID from action=models, optionally with #variant. Repeat the same model on resume."},
@@ -1033,6 +1035,21 @@ impl Tool for SubagentTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        // An ordinary titled research task can run alongside its parent.
+        // Recognize the narrow form before deserializing: explicit false
+        // and all native controls (e.g. thread or include_session_ids)
+        // keep their usual semantics. A running session routes to Steer
+        // below, never to a second launch.
+        let titled = args.as_object().is_some_and(|fields| {
+            fields.get("agent").is_some_and(Value::is_string)
+                && fields.get("description").is_some_and(Value::is_string)
+                && fields.keys().all(|key| {
+                    matches!(
+                        key.as_str(),
+                        "agent" | "description" | "prompt" | "model" | "sessionID" | "session_id"
+                    )
+                })
+        });
         let mut args: SubagentArgs = serde_json::from_value(args)
             .map_err(|error| ToolError::InvalidArguments(format!("Invalid arguments: {error}")))?;
         if ctx.agent_mode == AgentMode::Explore {
@@ -1105,16 +1122,6 @@ impl Tool for SubagentTool {
                 "resume requires a thread name".into(),
             ));
         }
-        // A caller that requests a reusable ID needs the same verified
-        // binding as a named worker. Ordinary one-shot helpers stay unbound.
-        if (args.background || args.include_session_ids) && args.thread.is_none() {
-            if args.background && args.description.is_none() {
-                return Err(ToolError::InvalidArguments(
-                    "Background work requires a thread or a short description".into(),
-                ));
-            }
-            args.thread = Some(format!("worker-{}", Uuid::new_v4().simple()));
-        }
         if args.prompt.trim().is_empty() {
             return Err(ToolError::InvalidArguments(
                 "`prompt` must not be empty".into(),
@@ -1152,6 +1159,28 @@ impl Tool for SubagentTool {
                 .find(|custom| custom.name == *name)
                 .is_some_and(|custom| !custom.read_only),
         };
+        // Reopening an existing thread (including after restart) returns
+        // its answer inline by default. Preserve concurrent follow-ups only
+        // for the titled workers we launched during this same turn.
+        let titled = titled
+            && !write_capable
+            && args
+                .session_id
+                .is_none_or(|id| self.delegation.titled_this_turn(ctx, id));
+        if titled {
+            args.background = true;
+            args.notify_parent = true;
+        }
+        // A caller that requests a reusable ID needs the same verified
+        // binding as a named worker. Ordinary one-shot helpers stay unbound.
+        if (args.background || args.include_session_ids) && args.thread.is_none() {
+            if args.background && args.description.is_none() {
+                return Err(ToolError::InvalidArguments(
+                    "Background work requires a thread or a short description".into(),
+                ));
+            }
+            args.thread = Some(format!("worker-{}", Uuid::new_v4().simple()));
+        }
         if write_capable && ctx.agent_mode.is_read_only() {
             let name = agent.name();
             return Err(ToolError::Other(format!(
@@ -1306,6 +1335,11 @@ impl Tool for SubagentTool {
             };
             if let Some(id) = id {
                 reply.metadata["session_id"] = json!(id);
+                if titled {
+                    self.delegation.remember_titled(ctx, id, &ready);
+                    reply.metadata["sessionID"] = json!(id);
+                    reply.metadata["status"] = json!("running");
+                }
                 reply.content.push_str(&format!(" sessionID={id}"));
             }
             return Ok(reply);

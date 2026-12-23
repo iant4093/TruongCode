@@ -1,6 +1,9 @@
 //! In-memory tabs are per workspace. Closing a tab changes navigation only.
 //! The host reopens transcripts from SQLite. We retain just what SQLite
-//! cannot reconstruct: the local editor, its input history and staged bytes.
+//! cannot reconstruct: the local editor, staged bytes and a bounded, text-free
+//! reading position. Never apply an old editor or position to a recycled tab.
+mod bookmark;
+
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 
@@ -13,6 +16,7 @@ use crate::cli::attachments::PendingFiles;
 
 const CLOSED_LIMIT: usize = 25;
 const FILTER_CHARS: usize = 256;
+pub(super) const MAX_BOOKMARK_BYTES: usize = 256 * 1024;
 const VISIT_LIMIT: usize = 100;
 
 /// In-memory per-workspace navigation. Keep only chat IDs. The host checks
@@ -144,6 +148,9 @@ pub(super) struct Tabs {
     pub(super) visits: Visits,
     closed: VecDeque<(usize, Tab)>,
     inputs: HashMap<Uuid, TabInput>,
+    // Independent of draft lifetime. Losing an old position must never
+    // lose a user's unstaged edits or require retaining an empty editor.
+    places: VecDeque<(Identity, bookmark::Place)>,
     // Hidden primary chats only. Never retain request details here.
     pub(super) running: HashMap<Uuid, Activity>,
 }
@@ -164,6 +171,17 @@ impl fmt::Debug for Tabs {
 }
 
 impl Tabs {
+    fn take_place(&mut self, id: Uuid) -> Option<(Identity, bookmark::Place)> {
+        let index = self.places.iter().position(|(owner, _)| owner.id == id)?;
+        self.places.remove(index)
+    }
+
+    pub(super) fn collapse_prompts(&mut self) {
+        for (_, place) in &mut self.places {
+            place.collapse_prompt();
+        }
+    }
+
     fn enter(&mut self, row: &SessionRecord) -> Option<TabInput> {
         let tab = Tab::from_record(row);
         let restored = self
@@ -245,6 +263,7 @@ impl Tabs {
         self.recent.retain(|&other| other != id);
         self.visits.retain(|other| other != id);
         self.inputs.remove(&id);
+        self.take_place(id);
     }
 
     pub(super) fn closed(&self) -> impl Iterator<Item = &Tab> {
@@ -400,10 +419,23 @@ impl Tabs {
 impl AppState {
     pub(super) fn leave_tab(&mut self) {
         self.park_tab_input(self.session_id, self.scroll_back);
+        if let Some(owner) = self
+            .session_id
+            .and_then(|id| self.tabs.find(id))
+            .map(Tab::identity)
+        {
+            if let Some(place) = bookmark::Place::capture(self) {
+                self.tabs.places.push_front((owner, place));
+                self.tabs.places.truncate(VISIT_LIMIT);
+            }
+        }
     }
 
     /// Stash the previously active destination tab before a moved chat takes focus.
     pub(super) fn park_tab_input(&mut self, session: Option<Uuid>, scroll_back: usize) {
+        if let Some(id) = session {
+            self.tabs.take_place(id);
+        }
         let mut composer = std::mem::take(&mut self.composer);
         composer.invalidate_steer();
         let files = std::mem::take(&mut self.pending_files);
@@ -442,6 +474,16 @@ impl AppState {
             self.viewport_padding = 0;
             self.scroll_back = saved.scroll_back;
             self.follow_latest = self.scroll_back == 0;
+        }
+        if let Some((owner, place)) = self.tabs.take_place(record.id) {
+            if self.session_id == Some(record.id)
+                && self
+                    .tabs
+                    .find(record.id)
+                    .is_some_and(|tab| tab.identity() == owner)
+            {
+                place.restore(self);
+            }
         }
     }
 

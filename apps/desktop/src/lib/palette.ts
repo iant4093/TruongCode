@@ -192,6 +192,7 @@ export interface PaletteCommandInput {
   canAttachFile?: boolean;
   reference?: { blocked?: string; shortcut?: string };
   canBackgroundShells?: boolean;
+  backgroundShortcut?: boolean;
   sideQuestion?: { blocked?: string };
   workingPlan?: { blocked?: string };
   goal?: { blocked?: string };
@@ -759,7 +760,7 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
   }
   if (input.canBackgroundShells && busy && !input.cancelling && !input.worker) {
     add('background-shells', 'Move commands to background', 'Keep running shell commands while the agent continues',
-      ['session.background', 'detach', 'bash', 'jobs'], 'Ctrl+B', locked);
+      ['session.background', 'detach', 'bash', 'jobs'], input.backgroundShortcut === false ? undefined : 'Ctrl+B', locked);
   }
   add('manage-secrets', 'Manage secrets', 'Add or edit environment variables', ['secret.set'], undefined, locked);
   if (input.workspaceAccess) {

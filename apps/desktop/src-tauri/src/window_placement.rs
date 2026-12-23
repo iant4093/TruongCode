@@ -257,6 +257,8 @@ pub(crate) fn reveal<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
         apply(&window, target);
     }
     window.show().map_err(|_| "Could not show the workbench.")?;
+    #[cfg(windows)]
+    crate::system_tray::visibility(app, false);
     let _ = window.set_focus();
     Ok(())
 }

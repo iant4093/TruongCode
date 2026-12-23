@@ -116,6 +116,8 @@ import {
   type EnvSecretInput,
   type EnvSecretsOverview,
   listenWorkspaceFilesChanged,
+  listenMainVisibility,
+  mainWindowVisible,
   listenUpdateProgress,
   loadSession,
   loadForkRelative,
@@ -463,6 +465,7 @@ import {
   isWindowsPlatform,
 } from './components/WindowControls';
 import { trayPreferenceSync } from './lib/tray';
+import { observeTrayVisibility, watchVisibility, windowVisible } from './lib/visibility';
 import { WorkspaceModal } from './components/WorkspaceModal';
 import { WorktreeMenu } from './components/WorktreeMenu';
 import { WorkspaceDock } from './components/WorkspaceDock';
@@ -1015,7 +1018,10 @@ import {
   withStoppingSession,
   withoutStoppingSession,
 } from './lib/sessionStop';
-import { foregroundShells, sameShellTarget, type ShellTarget } from './lib/backgroundShells';
+import {
+  backgroundShortcut, foregroundShells, movedShells, pendingShells, sameShellTarget, shellMove, shellSteps,
+  type ShellMove, type ShellTarget,
+} from './lib/backgroundShells';
 import {
   DeltaCoalescer,
   applyDeltaBatch,
@@ -1024,7 +1030,7 @@ import {
 } from './lib/streamCoalescer';
 
 function streamDocumentHidden(): boolean {
-  return typeof document !== 'undefined' && (document.visibilityState === 'hidden' || document.hidden === true);
+  return typeof document !== 'undefined' && !windowVisible();
 }
 
 type Phase = 'loading' | 'setup' | 'ready';
@@ -1104,6 +1110,8 @@ interface AppState {
   attachmentRead: symbol | null;
   composerOwner: number;
   composerRevision: number;
+  movingShells?: ShellTarget[];
+  movedShells?: ShellTarget;
   /** One complete failed submission, held in this window only. */
   rejected: RejectedDraft | null;
   /**
@@ -1221,6 +1229,7 @@ interface AppState {
   paletteReference?: { anchor: HTMLElement | null; phase: 'menu' | 'launch' };
   /** Bound on opening, never reassigned to a new turn while the palette is visible. */
   paletteTurns?: { undo: string | null; redo?: string };
+  paletteShells?: ShellMove | null;
   /** Captured when the menu opens. Never redirect an old action to another chat. */
   chatWindowOrigin: ChatWindowTarget | null;
   openingChatWindow: ChatWindowTarget | null;
@@ -2736,6 +2745,9 @@ export function App() {
     } else if (next.pendingSessionId || next.workspaceBusy || (next.navigating && !previous.navigating) || next.followLatest) {
       transcriptPlaces.cancelRestore();
     }
+    if (next.movedShells && (changedOwner || !next.board.busy)) {
+      next = { ...next, movedShells: undefined };
+    }
     if (previous.preferences.foldUserMessages && !next.preferences.foldUserMessages) promptFolds.clear();
     else if (!changedOwner && previous.board.turns !== next.board.turns &&
         (next.board.turns.length < previous.board.turns.length || previous.board.activeSession !== next.board.activeSession)) {
@@ -2846,6 +2858,10 @@ export function App() {
         previous.workspaceDock !== next.workspaceDock || previous.attachmentRead !== next.attachmentRead ||
         previous.paletteOpen !== next.paletteOpen || previous.fileViewerOpen !== next.fileViewerOpen) {
       fileMentionEpoch.current++;
+    }
+    if (next.paletteShells && (!next.paletteOpen || changedOwner ||
+        previous.preferences.activeTabId !== next.preferences.activeTabId)) {
+      next = { ...next, paletteShells: undefined };
     }
     if (next.paletteTurns && (!next.paletteOpen || changedOwner ||
         previous.composerRevision !== next.composerRevision ||
@@ -3071,7 +3087,7 @@ export function App() {
     const request = state.paletteReference;
     if (request?.phase !== 'launch' || ref.current.paletteReference !== request) return;
     update((s) => ({ ...s, paletteReference: undefined }));
-    if (document.hidden || document.querySelector('[aria-modal="true"]')) return;
+    if (streamDocumentHidden() || document.querySelector('[aria-modal="true"]')) return;
     if (!attachReferenceRef.current?.(request.anchor)) restoreShellFocus(request.anchor);
   }, [state.paletteReference, update]);
 
@@ -3612,6 +3628,7 @@ export function App() {
     handleUpdateProgress,
     handleKeydown,
     handleForkFromMessage,
+    moveShellsToBackground,
     handleRewindToMessage,
     reviewRequestDraft,
     openSessionLink,
@@ -6065,7 +6082,7 @@ export function App() {
       kind,
       prefs,
       windowFocused: windowFocusedRef.current,
-      documentHidden: typeof document !== 'undefined' && document.hidden,
+      documentHidden: typeof document !== 'undefined' && streamDocumentHidden(),
     });
     if (!chime && !desktop) return;
     if (isSessionSilenced(sessionUi, sessionId, board.sessions, board.activeSession, overview?.sessions)) return;
@@ -8910,28 +8927,49 @@ export function App() {
     }
   }
 
-  function shellTarget(cur: AppState): ShellTarget | null {
-    if (cur.view !== 'workbench' || navigationLocked(cur) || cur.shellMode ||
+  function activeShellSteps(cur: AppState) {
+    if (cur.view !== 'workbench' || navigationLocked(cur) || cur.shellMode || cur.worktreeBusy || cur.permissionPending ||
       cur.questions.pending.length || cur.secretRequests.pending.length) return null;
-    return foregroundShells(cur.board);
+    return shellSteps(cur.board);
   }
 
-  const backgroundRequest = useRef<ShellTarget | null>(null);
-  async function moveShellsToBackground(target: ShellTarget | null) {
-    if (!target || !sameShellTarget(target, shellTarget(ref.current)) ||
-      sameShellTarget(target, backgroundRequest.current)) return;
-    backgroundRequest.current = target;
+  function shellDisplay(cur: AppState) {
+    return JSON.stringify([cur.composerOwner, cur.preferences.activeTabId, cur.board.activeSession?.created_at]);
+  }
+
+  function shellTarget(cur: AppState) {
+    return shellMove(activeShellSteps(cur), cur.board.activeSessionId, cur.board.workspacePath,
+      shellDisplay(cur), cur.movedShells);
+  }
+
+  const backgroundKeyHeld = useRef(false);
+  const displayedShells = useRef<ShellMove | null>(null);
+  async function moveShellsToBackground(gesture: ShellMove | null) {
+    const cur = ref.current;
+    if (!gesture || cur.paletteOpen) return;
+    const generation = cur.composerOwner;
+    const target = pendingShells(gesture, shellTarget(cur));
+    if (!target || cur.movingShells?.some(move => sameShellTarget(move, target))) return;
+    // update() sets the live ref synchronously, including across rapid key and pointer events.
+    update(s => ({ ...s, movingShells: [...(s.movingShells ?? []), target] }));
     const { sessionId, workspace, messageId, callIds } = target;
-    const visible = () => ref.current.board.activeSessionId === sessionId &&
-      ref.current.board.workspacePath === workspace;
+    const visible = () => ref.current.view === 'workbench' && shellDisplay(ref.current) === gesture.owner &&
+      ref.current.board.activeSessionId === sessionId && ref.current.board.workspacePath === workspace;
+    let complete = false;
     try {
       const count = await backgroundSessionShells(sessionId, workspace, messageId, callIds);
+      complete = count === callIds.length;
       if (visible()) pushToast(count ? 'info' : 'warning', count === 0 ? 'No command moved. It may have finished, or all background slots are in use.'
         : count === 1 ? 'Command moved to the background.' : `Moved ${count} commands to the background.`);
     } catch (error) {
       if (visible()) pushToast('error', describeError(error));
     } finally {
-      if (backgroundRequest.current === target) backgroundRequest.current = null;
+      update(s => ({
+        ...s,
+        movingShells: s.movingShells?.filter(move => move !== target),
+        movedShells: complete && s.board.activeSessionId === sessionId && s.board.workspacePath === workspace &&
+          s.composerOwner === generation && s.board.busy ? movedShells(target, s.movedShells) : s.movedShells,
+      }));
     }
   }
 
@@ -9926,7 +9964,7 @@ export function App() {
     lastMoveRequest.current = proposal.request_id;
     const cur = ref.current;
     const chat = cur.board.activeSession;
-    if (!chat || !windowFocusedRef.current || document.hidden || !primaryComposerAvailable(cur) ||
+    if (!chat || !windowFocusedRef.current || streamDocumentHidden() || !primaryComposerAvailable(cur) ||
         cur.board.busy || cur.board.cancelling || !sameComposerOrigin(before.board, cur.board) ||
         before.composerOwner !== cur.composerOwner || before.composerRevision !== cur.composerRevision ||
         chat.id !== proposal.session_id || !proposal.destination || cur.board.workspacePath === proposal.destination ||
@@ -11679,7 +11717,7 @@ export function App() {
         s.composerOwner === before.composerOwner && s.preferences.activeTabId === before.preferences.activeTabId &&
         s.preferences.interfaceLayout === before.preferences.interfaceLayout &&
         !s.sessionMenu && !s.tabSectionDialog && !sectionActionBlocked(s) &&
-        !document.hidden && anchor.isConnected &&
+        windowVisible() && anchor.isConnected &&
         anchor.matches('button.session-result-row:enabled, button.home-quick-row:enabled');
     }
     if (!ready(before) || backgroundLookups.current.has(anchor)) return;
@@ -12167,6 +12205,7 @@ export function App() {
       ...s,
       paletteOpen: true,
       paletteTurns: { undo: latestUndoMessage(cur.board), redo: cur.turnRedo?.preview.ticket },
+      paletteShells: shellTarget(cur),
       paletteReference: isTauri() && attachReferenceRef.current && primaryComposerAvailable(cur)
         ? { anchor: paletteReturnFocusRef.current, phase: 'menu' } : undefined,
       chatWindowOrigin: isTauri() ? chatWindowTarget(cur) : null,
@@ -12219,7 +12258,7 @@ export function App() {
           cur.view !== view || cur.focusSignal !== focusSignal || cur.fileViewerOpen !== fileViewerOpen ||
           cur.fileViewerPath !== fileViewerPath || displayTransitionLocked(cur) || cur.findOpen ||
           cur.quickOpenOpen || cur.paletteOpen || cur.modelPickerOpen || cur.questions.pending.length ||
-          cur.secretRequests.pending.length || cur.secretEditor || document.hidden) return false;
+          cur.secretRequests.pending.length || cur.secretEditor || streamDocumentHidden()) return false;
       const active = document.activeElement;
       if ((active && active !== document.body && active !== document.documentElement) ||
           document.getSelection()?.isCollapsed === false || document.querySelector('[data-context-menu]')) return false;
@@ -12753,7 +12792,7 @@ export function App() {
     const checked = ref.current;
     if (checked.snoozeDialog !== dialog) return;
     dismissSnooze(dialog, false);
-    if (!verified || document.hidden || !document.hasFocus() ||
+    if (!verified || streamDocumentHidden() || !document.hasFocus() ||
         verified.workspace !== owner.workspace || verified.createdAt !== owner.createdAt ||
         !sameSnoozeTarget(checked, target) || (active && sessionCloseBlocked(ref.current))) {
       pushToast('warning', 'Could not verify this chat. The tab stayed open.');
@@ -13067,7 +13106,7 @@ export function App() {
     if (!entry || entry !== cur.browseEntry || entry.signal !== cur.focusSignal ||
         entry.sessionId !== cur.board.activeSessionId || entry.ticket !== focusReturnTicket.current ||
         cur.view !== 'workbench' || cur.pendingSessionId || cur.findOpen || cur.fileViewerOpen ||
-        !windowFocusedRef.current || document.hidden || !readingKeys ||
+        !windowFocusedRef.current || streamDocumentHidden() || !readingKeys ||
         document.querySelector('[aria-modal="true"], [data-context-menu], [role="menu"], [data-question-dock]')) return;
     const current = document.activeElement;
     if (current && current !== document.body && current !== entry.source?.deref()) return;
@@ -13514,7 +13553,7 @@ export function App() {
   }
 
   function projectNameEditable(s: AppState, target: ProjectNameTarget) {
-    return !document.hidden && !s.overviewLoading && !s.overviewError &&
+    return windowVisible() && !s.overviewLoading && !s.overviewError &&
       target.anchor.isConnected && target.anchor.matches('button:enabled') &&
       target.anchor.dataset.projectPath === target.path && validProjectNamePath(target.path) &&
       s.projectNames.get(target.path) === target.before && ownsProjectName(s, target);
@@ -13573,7 +13612,7 @@ export function App() {
     const current = () => {
       const s = ref.current;
       return canSearchProject(s) && anchor.matches('button.home-project-row:enabled') &&
-        !document.hidden && !s.overviewLoading && !s.overviewError && s.overview === cur.overview &&
+        windowVisible() && !s.overviewLoading && !s.overviewError && s.overview === cur.overview &&
         revision === homeReadRevision.current && s.sessionUi === cur.sessionUi &&
         s.tabFailures === cur.tabFailures && s.pendingDelete === cur.pendingDelete &&
         s.board.sessions === cur.board.sessions && s.board.activeSession === cur.board.activeSession &&
@@ -15007,6 +15046,12 @@ export function App() {
       case 'redo-turn':
         openTurnCommand(id === 'undo-turn' ? 'undo' : 'redo', 'palette');
         return;
+      case 'background-shells': {
+        if (!cur.paletteOpen || !cur.paletteShells || cur.paletteShells !== state.paletteShells) return;
+        closePalette(false);
+        void moveShellsToBackground(cur.paletteShells);
+        return;
+      }
       case 'show-working-plan': {
         if (!cur.paletteOpen || state.composerOwner !== cur.composerOwner ||
             state.preferences.activeTabId !== cur.preferences.activeTabId ||
@@ -15216,9 +15261,6 @@ export function App() {
         return;
       case 'stop-prompt':
         void handleCancel();
-        break;
-      case 'background-shells':
-        void moveShellsToBackground(shellTarget(cur));
         break;
       case 'toggle-auto-accept':
         toggleAutoAcceptPermissions();
@@ -15848,7 +15890,7 @@ export function App() {
 
   function confirmSessionImport(attempt: SessionImport) {
     const ticket = attempt.review?.ticket;
-    if (!ticket || document.hidden) return;
+    if (!ticket || streamDocumentHidden()) return;
     void commitSessionImport(attempt, () => confirmOpenCodeImport(attempt.owner, ticket));
   }
 
@@ -16129,7 +16171,7 @@ export function App() {
       reveal(node: HTMLElement) {
         const current = ref.current;
         const active = document.activeElement;
-        if (current.planJump !== jump || workingPlanBlocked(current) || document.hidden ||
+        if (current.planJump !== jump || workingPlanBlocked(current) || streamDocumentHidden() ||
             !node.isConnected || node.closest('[hidden], [inert]') ||
             document.querySelector('[aria-modal="true"], [data-context-menu]') ||
             (active && active !== origin && active !== document.body && active !== document.documentElement)) return;
@@ -17721,14 +17763,21 @@ export function App() {
 
     // Keep macOS Cmd+B and user-assigned chords intact. On Windows, Ctrl+B
     // returns to its usual Home action as soon as the foreground shell exits.
+    if (key === 'b' && !event.repeat) backgroundKeyHeld.current = false;
     if (key === 'b' && event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey &&
-      (action === null || (action === 'toggleHome' && !cur.preferences.keymapOverrides?.toggleHome)) &&
+      !sequenceAction && backgroundShortcut(keymap, !!cur.preferences.keymapOverrides?.toggleHome) &&
       !cur.findOpen && !cur.sessionMenu && !cur.projectMenuAnchor && !cur.worktreeMenuAnchor &&
       !document.querySelector('.composer-popup, .plus-menu, .composer-access-menu, .dropdown-menu, [aria-modal="true"]')) {
-      const target = shellTarget(cur);
-      if (target) {
+      // Never let repeats or a late tool completion turn this gesture into
+      // Home. Dispatch against the rendered call set and recheck the live ref.
+      const displayed = displayedShells.current;
+      if (displayed || (event.repeat && backgroundKeyHeld.current) ||
+          (cur.movedShells && sameShellTarget(cur.movedShells, foregroundShells(cur.board)))) {
         event.preventDefault();
-        if (!event.repeat) void moveShellsToBackground(target);
+        if (!event.repeat) {
+          backgroundKeyHeld.current = true;
+          void moveShellsToBackground(displayed);
+        }
         return;
       }
     }
@@ -18098,7 +18147,7 @@ export function App() {
       }
       case 'attachReference': {
         if (busyGuard || !isTauri() || !attachReferenceRef.current || !primaryComposerAvailable(cur) ||
-            document.hidden || document.querySelector('[aria-modal="true"], [role="menu"], .dropdown-menu')) return;
+            streamDocumentHidden() || document.querySelector('[aria-modal="true"], [role="menu"], .dropdown-menu')) return;
         const active = document.activeElement;
         event.preventDefault();
         if (!event.repeat) attachReferenceRef.current(active instanceof HTMLElement && active !== document.body ? active : null);
@@ -18260,7 +18309,7 @@ export function App() {
         (source === 'files' ? s.filesWatchTick === filesWatchTick : s.reviewRefreshKey === reviewRefreshKey) &&
         s.board.workspacePath === workspace && primaryComposerAvailable(s) &&
         (revealed ? !s.workspaceDock.open : dockTabOpen(s.workspaceDock, source)) &&
-        !sendInFlightRef.current && !mcpPromptBusyRef.current && !document.hidden &&
+        !sendInFlightRef.current && !mcpPromptBusyRef.current && windowVisible() &&
         !document.querySelector('[aria-modal="true"]') && target.current();
     };
     if (!current()) return null;
@@ -18657,7 +18706,7 @@ export function App() {
     function check() {
       stop();
       const ticket = sequence;
-      const current = () => sequence === ticket && !document.hidden && document.hasFocus();
+      const current = () => sequence === ticket && windowVisible() && document.hasFocus();
       if (!current()) return;
       const cur = ref.current;
       const saved = cur.preferences.snoozedTabs;
@@ -19765,7 +19814,17 @@ export function App() {
     disabledReason: presetDisabledReason(state, preset),
   }));
   const currentProfile = state.modelPickerOpen ? currentPreset(state) : null;
-  const visibleShells = shellTarget(state);
+  const visibleSteps = activeShellSteps(state);
+  const shellOwner = visibleSteps ? shellDisplay(state) : '';
+  const visibleShells = useMemo(() => shellMove(visibleSteps, board.activeSessionId, board.workspacePath,
+    shellOwner, state.movedShells), [visibleSteps, board.activeSessionId, board.workspacePath, shellOwner, state.movedShells]);
+  useLayoutEffect(() => { displayedShells.current = visibleShells; }, [visibleShells]);
+  const shellPending = !!visibleShells && state.movingShells?.some(move => sameShellTarget(move, visibleShells.target));
+  const shellShortcut = useMemo(() => backgroundShortcut(currentKeymap, !!state.preferences.keymapOverrides?.toggleHome),
+    [currentKeymap, state.preferences.keymapOverrides]);
+  const onMoveShells = useCallback(() => {
+    void actionsRef.current.moveShellsToBackground(visibleShells);
+  }, [visibleShells]);
   const jobs = jobsTarget(state) ? { blocked: jobsBlocked(state) } : undefined;
   const offersFast = fastTarget(board) !== null;
   const selectionBlocked = pickerBlocked(state);
@@ -19851,7 +19910,8 @@ export function App() {
     canCycleAgent: workerParent === null && board.mode !== 'explore' && board.agents.length > 0,
     canAttachFile: !attachFileBlocked(state),
     reference: isTauri() ? { blocked: referenceBlocked(state), shortcut: draftShortcut('attachReference') } : undefined,
-    canBackgroundShells: !!visibleShells,
+    canBackgroundShells: !!state.paletteShells && !shellPending && !!pendingShells(state.paletteShells, visibleShells),
+    backgroundShortcut: shellShortcut,
     sessionJobs: jobs,
     cancelling: board.cancelling || runningSessionIdFor(board) !== board.activeSessionId,
   }) : [];
@@ -20234,6 +20294,9 @@ export function App() {
     [board.workspacePath, state.settingsWorkspace, state.settingsOverview, state.settingsError],
   );
 
+  useEffect(() => {
+    if (windowsCaption) return observeTrayVisibility(listenMainVisibility, mainWindowVisible);
+  }, []);
   const syncTray = useMemo(() => trayPreferenceSync(setCloseToTray), []);
   useEffect(() => {
     if (!windowsCaption) return;
@@ -20394,6 +20457,7 @@ export function App() {
     handleUpdateProgress,
     handleKeydown,
     handleForkFromMessage,
+    moveShellsToBackground,
     handleRewindToMessage,
     reviewRequestDraft,
     openSessionLink,
@@ -20423,7 +20487,9 @@ export function App() {
 
     const onKeydown = (event: KeyboardEvent) => actionsRef.current.handleKeydown(event);
     const onFocus = () => {
-      deltaCoalescerRef.current?.setHidden(streamDocumentHidden());
+      const hidden = streamDocumentHidden();
+      deltaCoalescerRef.current?.setHidden(hidden);
+      if (hidden) return;
       windowFocusedRef.current = true;
       actionsRef.current.handleWindowFocus();
     };
@@ -20459,12 +20525,14 @@ export function App() {
     window.addEventListener('pointerdown', disarmPanelClose, true);
     window.addEventListener('focus', onFocus);
     window.addEventListener('blur', onBlur);
-    document.addEventListener('visibilitychange', onVisibility);
+    const unwatchVisibility = watchVisibility(onVisibility);
 
     // Version + update progress are additive: a plain browser preview (or a
     // host where the update backend is not present) must never block the app.
     void actionsRef.current.refreshAppVersion();
-    void listenUpdateProgress((progress) => actionsRef.current.handleUpdateProgress(progress))
+    void listenUpdateProgress((progress) => {
+      if (!disposed) actionsRef.current.handleUpdateProgress(progress);
+    })
       .then((stop) => {
         if (disposed) {
           stop();
@@ -20616,7 +20684,7 @@ export function App() {
       window.removeEventListener('pointerdown', disarmPanelClose, true);
       window.removeEventListener('focus', onFocus);
       window.removeEventListener('blur', onBlur);
-      document.removeEventListener('visibilitychange', onVisibility);
+      unwatchVisibility();
       unlisten?.();
       unlistenUpdates?.();
       unlistenBrowserPanel?.();
@@ -21676,7 +21744,11 @@ export function App() {
               onSend={onSendStable}
               onQueue={onQueueStable}
               onSteer={onSteerStable}
-              onBackgroundShells={visibleShells ? () => void moveShellsToBackground(visibleShells) : undefined}
+              onBackgroundShells={visibleShells ? onMoveShells : undefined}
+              backgroundShellKey={visibleShells?.key}
+              backgroundShellLaunch={visibleShells?.launchedAt}
+              backgroundShellPending={shellPending}
+              backgroundShellShortcut={shellShortcut}
               followUpBehavior={state.preferences.followUpBehavior}
               queuedCount={activeQueue.length}
               onCancel={onCancelStable}

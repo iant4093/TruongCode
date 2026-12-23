@@ -1,3 +1,4 @@
+import { watchVisibility, windowVisible } from './visibility';
 import {
   BROWSER_DOM_OVERLAY_SELECTOR,
   computeBrowserFrame,
@@ -111,11 +112,11 @@ export function watchBrowserFrame(slot: HTMLElement, owner: FrameOwner, block: (
   let overlay = document.querySelector(BROWSER_DOM_OVERLAY_SELECTOR);
   let motionUntil = performance.now() + 1000;
   function schedule() {
-    if (disposed || raf !== null || overlay || !slot.isConnected || document.hidden) return;
+    if (disposed || raf !== null || overlay || !slot.isConnected || !windowVisible()) return;
     raf = requestAnimationFrame(() => {
       raf = null;
       if (disposed || overlay) return;
-      if (!slot.isConnected || document.hidden) {
+      if (!slot.isConnected || !windowVisible()) {
         owner.place(null);
         return;
       }
@@ -126,7 +127,7 @@ export function watchBrowserFrame(slot: HTMLElement, owner: FrameOwner, block: (
   function update() {
     if (disposed) return;
     block(overlay !== null);
-    if (overlay || !slot.isConnected || document.hidden) {
+    if (overlay || !slot.isConnected || !windowVisible()) {
       if (raf !== null) cancelAnimationFrame(raf);
       raf = null;
       owner.place(null);
@@ -181,7 +182,7 @@ export function watchBrowserFrame(slot: HTMLElement, owner: FrameOwner, block: (
   window.addEventListener('focus', owner.retry);
   window.visualViewport?.addEventListener('resize', schedule);
   window.visualViewport?.addEventListener('scroll', schedule);
-  document.addEventListener('visibilitychange', update);
+  const unwatch = watchVisibility(update);
   update();
   return () => {
     disposed = true;
@@ -194,6 +195,6 @@ export function watchBrowserFrame(slot: HTMLElement, owner: FrameOwner, block: (
     window.removeEventListener('focus', owner.retry);
     window.visualViewport?.removeEventListener('resize', schedule);
     window.visualViewport?.removeEventListener('scroll', schedule);
-    document.removeEventListener('visibilitychange', update);
+    unwatch();
   };
 }

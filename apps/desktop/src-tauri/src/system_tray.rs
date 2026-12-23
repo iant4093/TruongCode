@@ -37,6 +37,29 @@ fn keep_open(
     main && enabled && ((registered() && hide()) || minimize())
 }
 
+/// WebView2 may still report the document as visible in the tray.
+/// Only a real hide should suspend the workbench. The taskbar fallback
+/// retains its normal minimize and restore events.
+#[cfg(any(windows, test))]
+fn hide_to_tray(hide: impl FnOnce() -> bool, notify: impl FnOnce()) -> bool {
+    if !hide() {
+        return false;
+    }
+    notify();
+    true
+}
+
+#[cfg(windows)]
+pub(crate) fn visibility<R: tauri::Runtime>(app: &tauri::AppHandle<R>, hidden: bool) {
+    use tauri::{Emitter, EventTarget};
+    let name = if hidden {
+        "main-window-hidden"
+    } else {
+        "main-window-shown"
+    };
+    let _ = app.emit_to(EventTarget::webview("main"), name, ());
+}
+
 /// Windows has one workbench and may have auxiliary settings or chat
 /// windows. Closing a secondary window belongs to that window. Closing the
 /// main one without a tray must request the same orderly application exit
@@ -89,7 +112,12 @@ mod native {
                             app.tray_by_id(ICON)
                                 .is_some_and(|icon| matches!(icon.rect(), Ok(Some(_))))
                         },
-                        || window.hide().is_ok(),
+                        || {
+                            super::hide_to_tray(
+                                || window.hide().is_ok(),
+                                || super::visibility(app, true),
+                            )
+                        },
                         || window.minimize().is_ok(),
                     );
                     super::handle_close(
@@ -206,6 +234,40 @@ mod tests {
                 || sequence.borrow_mut().push_str(" quit"),
             );
             assert_eq!(sequence.into_inner(), expected);
+        }
+    }
+
+    #[test]
+    fn tray_notification_follows_a_successful_hide_only() {
+        for main in [true, false] {
+            for enabled in [true, false] {
+                for registered in [true, false] {
+                    for hidden in [true, false] {
+                        let did_hide = Cell::new(false);
+                        let notified = Cell::new(false);
+                        let actual = keep_open(
+                            main,
+                            enabled,
+                            || registered,
+                            || {
+                                super::hide_to_tray(
+                                    || {
+                                        did_hide.set(hidden);
+                                        hidden
+                                    },
+                                    || {
+                                        assert!(did_hide.get());
+                                        assert!(!notified.replace(true));
+                                    },
+                                )
+                            },
+                            || true,
+                        );
+                        assert_eq!(actual, main && enabled);
+                        assert_eq!(notified.get(), main && enabled && registered && hidden);
+                    }
+                }
+            }
         }
     }
 

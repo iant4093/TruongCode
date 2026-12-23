@@ -25,6 +25,11 @@ impl AppState {
     }
 
     pub(in crate::tui) fn clear_prompt_folds(&mut self) {
+        self.tabs.collapse_prompts();
+        self.collapse_current_prompt();
+    }
+
+    fn collapse_current_prompt(&mut self) {
         self.expanded_prompt = None;
         self.selection.clear();
         self.scrollbar_input = None;
@@ -58,7 +63,7 @@ impl AppState {
             return;
         };
         let show = self.prompt_folded(index);
-        self.clear_prompt_folds();
+        self.collapse_current_prompt();
         if show {
             self.expanded_prompt = Some((self.session_id, self.transcript_epoch, index));
         }
