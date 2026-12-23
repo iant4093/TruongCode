@@ -47,6 +47,7 @@ import {
 } from 'lucide-react';
 import {
   addPermissionRule,
+  addPermissionRuleHere,
   answerQuestion,
   answerSecretRequest,
   applyOpencodeMcpImport,
@@ -136,6 +137,7 @@ import {
   pickWorkspaceDirectory,
   replyPermission,
   removePermissionRule,
+  removePermissionRuleHere,
   retryMcpAuth,
   removeWorktree,
   revealInFileManager,
@@ -169,6 +171,7 @@ import {
   setModel,
   setMcpServerEnabled,
   setPermission,
+  setPermissionHere,
   previewProjectApprovals,
   forgetProjectApprovals,
   setWebsearchProvider,
@@ -182,6 +185,8 @@ import {
   skipSecretRequest,
   startMcpOAuth,
   backgroundSessionShells,
+  currentSteerTurn,
+  steerActiveTurn,
   steerPrompt,
   stopSessionTurn,
   enableEditing,
@@ -209,7 +214,6 @@ import {
   type OpenInEditor,
   type PermissionDecision,
   type PermissionRequest,
-  type PermissionEffect,
   type PendingQuestion,
   type PendingSecretRequest,
   type ProjectDto,
@@ -267,6 +271,7 @@ import {
 import { RecordingIndicator } from './components/RecordingIndicator';
 import { DiagnosticHistory } from './lib/diagnosticHistory';
 import { PendingStop } from './lib/pendingStop';
+import { acceptedSteer, activeSteer, resolveSteer, steerOwner } from './lib/steering';
 import { GoalDialog, GoalIndicator, useGoalStatus } from './components/GoalDialog';
 import { goalIntent, goalTarget, sameGoalTarget, type GoalSession } from './lib/goal';
 import { SideQuestionDialog } from './components/SideQuestionDialog';
@@ -612,6 +617,12 @@ import {
   reviewedModelGroup,
   type ModelGroupReview,
   permissionEffectLabel,
+  permissionWorkspaceMatches,
+  canChangePermission,
+  confirmsPermission,
+  hasPermissionRevision,
+  permissionRevision,
+  type PermissionChange,
   permissionLabel,
   subagentModelLabel,
   titleModelLabel,
@@ -1083,6 +1094,8 @@ interface AppState {
   settingsError: string | null;
   /** Action whose permission change is in flight (null when idle). */
   permissionPending: string | null;
+  permissionVisit: number;
+  requirePermissionRevision: boolean;
   permissionError: string | null;
   /** Scope of the latest overview read, including project summary limits. */
   settingsWorkspace: string | null;
@@ -1949,6 +1962,8 @@ function initialAppState(): AppState {
     settingsLoading: false,
     settingsError: null,
     permissionPending: null,
+    permissionVisit: 0,
+    requirePermissionRevision: false,
     permissionError: null,
     settingsWorkspace: null,
     openCodeImport: null,
@@ -2192,6 +2207,7 @@ export function App() {
   // this invocation can identify which root actually received the draft.
   const firstSendRef = useRef<FirstSend | null>(null);
   const pendingStop = useRef<PendingStop | null>(null);
+  const steeringInFlight = useRef(new Set<string>());
   const stopConfirmations = useRef(new Set<number>());
   useEffect(() => {
     const timers = stopConfirmations.current;
@@ -2210,6 +2226,10 @@ export function App() {
   const update = useCallback((updater: (current: AppState) => AppState) => {
     let next = updater(ref.current);
     if (next === ref.current) return;
+    // A partial refresh or hidden-board cache cannot downgrade a current host.
+    if (ref.current.board.steering !== undefined && next.board.steering === undefined) {
+      next = { ...next, board: { ...next.board, steering: null } };
+    }
     const first = firstSendRef.current;
     if (first && !first.replaced && next.accessModes !== ref.current.accessModes) {
       first.mode = next.accessModes[NEW_CHAT_ACCESS_KEY];
@@ -2243,6 +2263,14 @@ export function App() {
     }
     // Keep the host capability across every settings replacement, including
     // partial replies from other preferences and switches between projects.
+    if (!next.requirePermissionRevision && (prior.requirePermissionRevision ||
+        (prior.settingsOverview !== next.settingsOverview && hasPermissionRevision(next.settingsOverview)))) {
+      next = { ...next, requirePermissionRevision: true };
+    }
+    if (prior.view === 'settings' && prior.settingsTab === 'permissions' &&
+        (next.view !== 'settings' || next.settingsTab !== 'permissions')) {
+      next = { ...next, permissionVisit: prior.permissionVisit + 1 };
+    }
     if (!next.requireDecisionWorkspace && (prior.requireDecisionWorkspace ||
         (prior.settingsOverview !== next.settingsOverview && usesDecisionWorkspaces(next.settingsOverview)))) {
       next = { ...next, requireDecisionWorkspace: true };
@@ -2943,11 +2971,35 @@ export function App() {
     return migrated.moved;
   }
 
+  // A handoff or automatic resume has no local send receipt. Resolve it once
+  // when it reaches the displayed workbench. Neither submit nor rejection
+  // looks up a replacement turn.
+  useEffect(() => {
+    const slot = state.board.steering;
+    if (slot?.kind !== 'recover' || state.phase !== 'ready' || state.view !== 'workbench') return;
+    const owner = steerOwner(state.board);
+    if (!owner) return;
+    let disposed = false;
+    const settle = (id: string | null) => {
+      if (disposed) return;
+      update((s) => {
+        if (s.composerOwner !== state.composerOwner || s.preferences.activeTabId !== state.preferences.activeTabId ||
+            s.board.modelId !== state.board.modelId || s.board.agent !== state.board.agent ||
+            s.board.mode !== state.board.mode || s.view !== 'workbench') return s;
+        const board = resolveSteer(s.board, slot, owner, id);
+        return board === s.board ? s : { ...s, board };
+      });
+    };
+    void currentSteerTurn(owner).then(settle, () => settle(null));
+    return () => { disposed = true; };
+  }, [state.board.steering, state.phase, state.view, update]);
+
   /** All displayed sends, including queued commands, use this same ownership check. */
   async function sendDisplayed(board: WorkbenchState, ...args: Parameters<typeof sendPrompt>) {
     // Child commands have no optimistic parent run. Steers, paired chat
     // sends and background drains also never enter this admission window.
     const ticket = args[2]?.subtask ? null : new PendingStop(ref.current.board);
+    const slot = ref.current.board.steering;
     if (ticket) pendingStop.current = ticket;
     try {
       const first = board.activeSessionId === null;
@@ -2958,6 +3010,17 @@ export function App() {
         // A late reply for an existing session must not adopt a newer empty draft.
         update((s) => s.board.activeSessionId === null ? s
           : { ...s, board: adoptSentSession(s.board, result.session_id) });
+      }
+      if (ticket && !ticket.requested && slot?.kind === 'sending' && result.confirmed) {
+        const created = first ? result.created_session_at : board.activeSession?.created_at;
+        if (created !== undefined && (first || result.session_id === board.activeSessionId)) {
+          const owner = { workspace_path: board.workspacePath, session_id: result.session_id, created_at: created };
+          update((s) => {
+            if (!ticket.visible(s.board, result.session_id)) return s;
+            const next = resolveSteer(s.board, slot, owner, result.turn_id);
+            return next === s.board ? s : { ...s, board: next };
+          });
+        }
       }
       if (ticket?.requested) {
         const id = result.session_id;
@@ -4069,7 +4132,7 @@ export function App() {
    * is deliberately NOT added to the follow-up queue; `steer_injected` later
    * confirms the card and moves the streaming target to it.
    *
-   * Race/fallback: when `steer_prompt` cannot be admitted because the turn
+   * Legacy hosts only: when `steer_prompt` cannot be admitted because the turn
    * ended/stopped, has no step budget left or the pending-steer cap is full
    * (`classifySteerFailure === 'defer'`), the prompt goes through the normal
    * follow-up queue instead so no text is lost (auto-drain picks it up; an
@@ -4093,8 +4156,17 @@ export function App() {
     if (!hasSendablePrompt(cur.draft, 0)) return;
     // T57: steer carries the expanded MCP prompt text; a validation/transport
     // error leaves the raw command draft in place and toasts.
+    const target = activeSteer(cur.board);
+    if (cur.board.steering !== undefined && !target) {
+      pushToast('warning', 'This turn cannot accept a steer. Your draft is unchanged.');
+      return;
+    }
+    if (target && (!workbenchInputAvailable(cur) || steeringInFlight.current.has(target.turn.turn_id))) return;
     const expanded = await expandCommandDraft(cur.draft);
     if (!validSubmission(cur)) return;
+    if (cur.preferences.activeTabId !== ref.current.preferences.activeTabId ||
+        (target ? target !== activeSteer(ref.current.board) || !workbenchInputAvailable(ref.current)
+          : ref.current.board.steering !== undefined)) return;
     if (expanded !== null && 'busy' in expanded) return;
     if (expanded !== null && 'error' in expanded) {
       pushToast('error', expanded.error);
@@ -4117,8 +4189,27 @@ export function App() {
     const composed = composePromptWithQuotes(expanded?.text ?? cur.draft, cur.quotes);
     let result: SteerPromptResult;
     try {
-      result = await steerPrompt(composed);
+      if (target) {
+        const turnId = target.turn.turn_id;
+        if (steeringInFlight.current.has(turnId)) return;
+        steeringInFlight.current.add(turnId);
+        try {
+          result = await steerActiveTurn(target.turn, composed);
+          if (!acceptedSteer(result, target)) {
+            pushToast('warning', 'Could not verify delivery. Check this chat before trying again.');
+            return;
+          }
+        } finally {
+          steeringInFlight.current.delete(turnId);
+        }
+      } else {
+        result = await steerPrompt(composed);
+      }
     } catch (reason) {
+      if (target || ref.current.board.steering !== undefined) {
+        pushToast('warning', 'Could not steer that turn. Your draft was not sent as a follow-up.');
+        return;
+      }
       // A deferred steer must never enqueue the new contents of the editor.
       if (!validSubmission(cur)) {
         pushToast('warning', 'The earlier message could not steer the run. Nothing was queued.');
@@ -4142,7 +4233,9 @@ export function App() {
     update((s) => {
       // A session switch during the await leaves the optimistic card out; the
       // persisted message still shows up in its own session's transcript.
-      if (s.composerOwner !== cur.composerOwner || s.board.activeSessionId !== result.session_id) {
+      if (s.composerOwner !== cur.composerOwner || s.board.activeSessionId !== result.session_id ||
+          s.preferences.activeTabId !== cur.preferences.activeTabId ||
+          (target && activeSteer(s.board) !== target)) {
         return s;
       }
       const board = beginSteerTurn(
@@ -4165,6 +4258,8 @@ export function App() {
       };
     });
     if (ref.current.composerOwner === cur.composerOwner &&
+        ref.current.preferences.activeTabId === cur.preferences.activeTabId &&
+        (!target || activeSteer(ref.current.board) === target) &&
         ref.current.board.activeSessionId === result.session_id && !ref.current.draft.length) {
       persistDraftForSession(result.session_id, '');
     }
@@ -5028,6 +5123,9 @@ export function App() {
       if (seq !== settingsSeqRef.current || ref.current.board.workspacePath !== workspace) {
         // Discard all setting values. The host capability still rules out
         // future use of a command that cannot verify the project.
+        if (!ref.current.requirePermissionRevision && hasPermissionRevision(overview)) {
+          update((s) => ({ ...s, requirePermissionRevision: true }));
+        }
         if (!ref.current.requireDecisionWorkspace && usesDecisionWorkspaces(overview)) {
           update((s) => ({ ...s, requireDecisionWorkspace: true }));
         }
@@ -5037,7 +5135,7 @@ export function App() {
         s.phase === 'ready' && s.board.workspacePath === workspace
           ? {
             ...s, settingsWorkspace: workspace, settingsOverview: overview, settingsLoading: false,
-            settingsError: null, compatibleSkillsError: null, decisionsError: null, googleDecisionsError: null,
+            settingsError: null, permissionError: null, compatibleSkillsError: null, decisionsError: null, googleDecisionsError: null,
           }
           : s,
       );
@@ -5374,27 +5472,29 @@ export function App() {
     }
   }
 
-  // Only the main Settings view can request a project review. Share the
-  // permission write lock with global rules, but never rebuild the overview
-  // or change a chat's access mode when removing remembered approvals.
+  // Only the main Settings visit for this workspace can authorize an edit.
+  // An operation may own the pending lock until its reply has been checked.
+  function permissionPageLocked(s: AppState, action?: string) {
+    const workspace = state.board.workspacePath;
+    const overview = s.settingsOverview;
+    return !isTauri() || s.view !== 'settings' || s.settingsTab !== 'permissions' ||
+      s.permissionVisit !== state.permissionVisit || s.composerOwner !== state.composerOwner ||
+      s.selectionRevision !== state.selectionRevision || !sameSetupDraft(state, s.board) ||
+      !validAccessWorkspace(workspace) || s.settingsWorkspace !== workspace ||
+      !overview || overview !== state.settingsOverview || !permissionWorkspaceMatches(overview, workspace) ||
+      s.settingsLoading || s.settingsError !== null || s.board.busy || runningSessionIdsOf(s.board).length > 0 ||
+      s.worktreeBusy !== null || s.paletteOpen || s.compactionPending || s.autoResumePending ||
+      s.websearchProviderPending || settingsChangeLocked(s) ||
+      (s.permissionPending !== null && s.permissionPending !== action);
+  }
+
+  // The project commands share the permission lock but never rebuild
+  // the global config or change a chat's access mode.
   function projectApprovals(): ProjectApprovalControls | undefined {
     if (!isTauri() || state.view !== 'settings' || state.settingsTab !== 'permissions') return undefined;
     const workspace = state.board.workspacePath;
     const action = 'project-approvals';
-    function locked(s: AppState) {
-      const overview = s.settingsOverview;
-      return !isTauri() || s.view !== 'settings' || s.settingsTab !== 'permissions' ||
-        s.composerOwner !== state.composerOwner || s.selectionRevision !== state.selectionRevision ||
-        !sameSetupDraft(state, s.board) || !validAccessWorkspace(workspace) ||
-        s.settingsWorkspace !== workspace || !overview || overview !== state.settingsOverview ||
-        (overview.openai_decisions_workspace !== undefined && overview.openai_decisions_workspace !== workspace) ||
-        (overview.google_decisions_workspace !== undefined && overview.google_decisions_workspace !== workspace) ||
-        (overview.compatible_skills_workspace !== undefined && overview.compatible_skills_workspace !== workspace) ||
-        s.settingsLoading || s.settingsError !== null || s.board.busy || runningSessionIdsOf(s.board).length > 0 ||
-        s.worktreeBusy !== null || s.paletteOpen || s.compactionPending || s.autoResumePending ||
-        s.websearchProviderPending || settingsChangeLocked(s) ||
-        (s.permissionPending !== null && s.permissionPending !== action);
-    }
+    const locked = (s: AppState) => permissionPageLocked(s, action);
     async function run<T>(request: () => Promise<T>): Promise<T | null> {
       if (locked(ref.current) || ref.current.permissionPending !== null) return null;
       const sequence = settingsSeqRef.current;
@@ -5417,45 +5517,54 @@ export function App() {
     };
   }
 
-  // Save one global permission action (Allow/Ask/Deny). The host writes the
-  // global config, rebuilds the permission engine live and returns the updated
-  // overview; an active turn refuses the change cleanly. Session/transcript are
-  // untouched, so no board update is needed here.
-  async function handleSetPermission(action: string, effect: PermissionEffect) {
+  async function savePermission(change: PermissionChange): Promise<boolean> {
     const cur = ref.current;
-    if (
-      cur.phase !== 'ready' ||
-      cur.permissionPending !== null ||
-      cur.resyncing ||
-      isUpdateInFlight(cur.update.phase)
-    ) {
-      return;
-    }
-    if (cur.board.busy) {
-      update((s) => ({
-        ...s,
-        permissionError: 'A turn is running — stop it before changing permissions.',
-      }));
-      return;
-    }
-    settingsSeqRef.current += 1; // invalidate any in-flight refresh
-    update((s) => ({ ...s, permissionPending: action, permissionError: null }));
+    const { action, effect } = change;
+    const revision = permissionRevision(cur.settingsOverview, cur.requirePermissionRevision);
+    if (permissionPageLocked(cur) || cur.permissionError || !revision ||
+        !canChangePermission(cur.settingsOverview, revision, change)) return false;
+
+    const workspace = cur.board.workspacePath;
+    const sequence = ++settingsSeqRef.current;
+    update((s) => ({ ...s, permissionPending: action }));
+    let receipt: SettingsOverview | undefined;
     try {
-      const overview = await setPermission(action, effect);
-      update((s) => ({
-        ...s,
-        settingsOverview: overview,
-        permissionPending: null,
-        permissionError: null,
-      }));
-      pushToast(
-        'success',
-        `${permissionLabel(action)} permission set to ${permissionEffectLabel(effect)}.`,
-      );
-    } catch (reason) {
-      const message = describeError(reason);
-      update((s) => ({ ...s, permissionPending: null, permissionError: message }));
-      pushToast('error', `Could not update the permission: ${message}`);
+      // Pick exactly one command. In particular, a rejected revision must
+      // never cause another write through an old unchecked endpoint.
+      if (revision === 'legacy') {
+        receipt = change.kind === 'mode' ? await setPermission(action, effect)
+          : change.kind === 'add' ? await addPermissionRule(action, change.pattern, effect)
+          : await removePermissionRule(action, change.pattern, effect);
+      } else {
+        const request = { workspace_path: workspace, revision, action, effect };
+        receipt = change.kind === 'mode'
+          ? await setPermissionHere({ ...request, replace_patterns: change.replaceRevision !== undefined })
+          : change.kind === 'add' ? await addPermissionRuleHere({ ...request, pattern: change.pattern })
+          : await removePermissionRuleHere({ ...request, pattern: change.pattern });
+      }
+      if (sequence !== settingsSeqRef.current || permissionPageLocked(ref.current, action) ||
+          ref.current.permissionPending !== action || !receipt ||
+          receipt.config_path !== cur.settingsOverview?.config_path || !permissionWorkspaceMatches(receipt, workspace) ||
+          !confirmsPermission(receipt, revision, change, cur.settingsOverview)) return false;
+      const overview = receipt;
+      update((s) => ({ ...s, settingsOverview: overview, permissionPending: null, permissionError: null }));
+      const label = permissionLabel(action);
+      pushToast('success', change.kind === 'mode' ? label + ' permission set to ' + permissionEffectLabel(effect) + '.'
+        : change.kind === 'add' ? 'Saved a pattern rule for ' + label + '.' : 'Removed a pattern rule for ' + label + '.');
+      return true;
+    } catch {
+      // Host errors can quote a private path, pattern or command.
+      return false;
+    } finally {
+      if (ref.current.permissionPending === action) {
+        update((s) => ({
+          ...s, permissionPending: null,
+          requirePermissionRevision: s.requirePermissionRevision || hasPermissionRevision(receipt ?? null),
+          permissionError: s.settingsOverview === cur.settingsOverview && s.board.workspacePath === workspace
+            ? 'Could not verify the permission change. Refresh the rules before trying again.'
+            : s.permissionError,
+        }));
+      }
     }
   }
 
@@ -5953,98 +6062,6 @@ export function App() {
       const message = describeError(reason);
       update((s) => ({ ...s, generalModelPending: false, generalModelError: message }));
       pushToast('error', `Could not update the General subagent model: ${message}`);
-    }
-  }
-
-  // Settings → Permissions pattern rules (T19). Both commands write the global
-  // `[permissions]` table on the host, rebuild the live permission engine and
-  // resolve with the refreshed overview; they return true on success so the
-  // inline add form can clear its input. A running turn refuses the change.
-  async function handleAddPermissionRule(
-    action: string,
-    pattern: string,
-    effect: PermissionEffect,
-  ): Promise<boolean> {
-    const cur = ref.current;
-    if (
-      cur.phase !== 'ready' ||
-      cur.permissionPending !== null ||
-      cur.resyncing ||
-      isUpdateInFlight(cur.update.phase)
-    ) {
-      return false;
-    }
-    if (cur.board.busy) {
-      update((s) => ({
-        ...s,
-        permissionError: 'A turn is running — stop it before changing permissions.',
-      }));
-      return false;
-    }
-    settingsSeqRef.current += 1;
-    update((s) => ({ ...s, permissionPending: action, permissionError: null }));
-    try {
-      const overview = await addPermissionRule(action, pattern, effect);
-      update((s) => ({
-        ...s,
-        settingsOverview: overview,
-        permissionPending: null,
-        permissionError: null,
-      }));
-      pushToast(
-        'success',
-        `Added pattern rule \`${pattern}\` → ${permissionEffectLabel(effect)} for ${permissionLabel(action)}.`,
-      );
-      return true;
-    } catch (reason) {
-      const message = describeError(reason);
-      update((s) => ({ ...s, permissionPending: null, permissionError: message }));
-      pushToast('error', `Could not add the pattern rule: ${message}`);
-      return false;
-    }
-  }
-
-  async function handleRemovePermissionRule(
-    action: string,
-    pattern: string,
-    effect: PermissionEffect,
-  ): Promise<boolean> {
-    const cur = ref.current;
-    if (
-      cur.phase !== 'ready' ||
-      cur.permissionPending !== null ||
-      cur.resyncing ||
-      isUpdateInFlight(cur.update.phase)
-    ) {
-      return false;
-    }
-    if (cur.board.busy) {
-      update((s) => ({
-        ...s,
-        permissionError: 'A turn is running — stop it before changing permissions.',
-      }));
-      return false;
-    }
-    settingsSeqRef.current += 1;
-    update((s) => ({ ...s, permissionPending: action, permissionError: null }));
-    try {
-      const overview = await removePermissionRule(action, pattern, effect);
-      update((s) => ({
-        ...s,
-        settingsOverview: overview,
-        permissionPending: null,
-        permissionError: null,
-      }));
-      pushToast(
-        'success',
-        `Removed pattern rule \`${pattern}\` (${permissionEffectLabel(effect)}) from ${permissionLabel(action)}.`,
-      );
-      return true;
-    } catch (reason) {
-      const message = describeError(reason);
-      update((s) => ({ ...s, permissionPending: null, permissionError: message }));
-      pushToast('error', `Could not remove the pattern rule: ${message}`);
-      return false;
     }
   }
 
@@ -17082,8 +17099,10 @@ export function App() {
     if (ownsAction()) void handleQueueDraft(intent);
   }, [ownsAction]);
   const onSteerStable = useCallback((intent?: 'in-place') => {
-    if (ownsAction()) void handleSteerDraft(intent);
-  }, [ownsAction]);
+    const current = ref.current;
+    if (ownsAction() && state.board.steering === current.board.steering &&
+        state.preferences.activeTabId === current.preferences.activeTabId) void handleSteerDraft(intent);
+  }, [ownsAction, state.board.steering, state.preferences.activeTabId]);
   const onCancelStable = useCallback(() => {
     void handleCancel();
   }, []);
@@ -17522,7 +17541,7 @@ export function App() {
 
   function currentFileContext() {
     const cur = ref.current;
-    return cur.fileViewerOpen && !cur.quickOpenOpen && !cur.fileViewerLoading && cur.fileViewerFile &&
+    return cur.fileViewerOpen && !cur.quickOpenOpen && !cur.fileViewerLoading && !!cur.fileViewerFile &&
       cur.fileViewerFile === state.fileViewerFile && cur.fileViewerPath === state.fileViewerPath &&
       cur.fileViewerWatch.seq === state.fileViewerWatch.seq && cur.composerOwner === state.composerOwner &&
       sameComposerOrigin(state.board, cur.board) && cur.view === 'workbench' && !cur.shellMode &&
@@ -19688,6 +19707,8 @@ export function App() {
         overview={state.settingsOverview}
         overviewLoading={state.settingsLoading}
         overviewError={state.settingsError}
+        permissionLocked={permissionPageLocked(state)}
+        requirePermissionRevision={state.requirePermissionRevision}
         projectApprovals={projectApprovals()}
         permissionPending={state.permissionPending}
         permissionError={state.permissionError}
@@ -19818,9 +19839,11 @@ export function App() {
         onOpenSetup={(action) => openProviderSetup(false, action)}
         onBack={handleOpenWorkbench}
         onRefreshOverview={() => void refreshSettingsOverview()}
-        onSetPermission={(action, effect) => void handleSetPermission(action, effect)}
-        onAddPermissionRule={handleAddPermissionRule}
-        onRemovePermissionRule={handleRemovePermissionRule}
+        onSetPermission={(action, effect, replaceRevision) => void savePermission({
+          kind: 'mode', action, effect, replaceRevision,
+        })}
+        onAddPermissionRule={(action, pattern, effect) => savePermission({ kind: 'add', action, pattern, effect })}
+        onRemovePermissionRule={(action, pattern, effect) => savePermission({ kind: 'remove', action, pattern, effect })}
         onUpsertMcpServer={handleUpsertMcpServer}
         onDeleteMcpServer={handleDeleteMcpServer}
         onSetMcpServerEnabled={handleSetMcpServerEnabled}
@@ -20707,6 +20730,15 @@ export function App() {
                   shortcut: shortcuts.addFileSelection,
                   ariaShortcut: shortcutAriaMap.addFileSelection,
                   matches: (event) => resolveKeymapAction(event, keymapFor(ref.current)) === 'addFileSelection',
+                  commands: {
+                    shortcut: shortcuts.palette || shortcuts.searchCommands,
+                    matches: (event) => {
+                      const action = resolveKeymapAction(event, keymapFor(ref.current));
+                      return action === 'commandPalette' || action === 'searchCommands';
+                    },
+                    current: () => currentFileLink() && currentFileContext() && fileTabsCurrent(ref.current) &&
+                      ref.current.preferences.keymapOverrides === state.preferences.keymapOverrides,
+                  },
                   comments: {
                     items: fileComments,
                     draft: sourceOwner.session === null,

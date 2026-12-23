@@ -101,9 +101,11 @@ pub(crate) mod goal;
 pub(crate) mod jobs;
 pub(crate) mod markdown_export;
 pub(crate) mod opencode_settings;
+pub(crate) mod permission_settings;
 pub(crate) mod project_approvals;
 pub(crate) mod recording_export;
 mod reload;
+pub(crate) mod steering;
 pub use draft_picks::DraftSelection;
 pub(crate) mod local_context;
 pub(crate) mod mcp_apps;
@@ -152,13 +154,12 @@ use crate::secret_requests::{
     SecretRequestResolved,
 };
 use crate::settings::{
-    add_permission_rule, apply_auto_resume, apply_general_model, apply_imported_mcp_server,
-    apply_mcp_server, apply_permission, apply_subagent_model, apply_title_model,
-    attach_custom_agents, auto_resume_setting, build_settings_overview, canonical_action,
-    canonical_effect, custom_agent_rows, custom_command_settings, custom_skill_rows,
-    general_model_setting, mcp_server_settings, permission_setting, remove_mcp_server,
-    remove_permission_rule, set_mcp_server_enabled, subagent_model_setting, title_model_setting,
-    validate_general_model, validate_subagent_model, LocalFeature, McpServerInput,
+    apply_auto_resume, apply_general_model, apply_imported_mcp_server, apply_mcp_server,
+    apply_subagent_model, apply_title_model, attach_custom_agents, auto_resume_setting,
+    build_settings_overview, custom_agent_rows, custom_command_settings, custom_skill_rows,
+    general_model_setting, mcp_server_settings, remove_mcp_server, set_mcp_server_enabled,
+    subagent_model_setting, title_model_setting, validate_general_model, validate_subagent_model,
+    LocalFeature, McpServerInput,
 };
 use crate::setup::{
     apply_onboarding_config, build_setup_info, persist_default_model, prepare_custom_provider,
@@ -751,6 +752,7 @@ struct Inner {
     request_draft: std::sync::Weak<request_draft::Owner>,
     mcp_preview: Option<mcp_apps::Lease>,
     settings_import: opencode_settings::Slot,
+    permission_review: Option<permission_settings::Review>,
     project_approvals: project_approvals::Slot,
     pending_import: Option<session_imports::Review>,
     aside: Option<aside::Slot>,
@@ -859,6 +861,7 @@ impl Inner {
             request_draft: std::sync::Weak::new(),
             mcp_preview: None,
             settings_import: Default::default(),
+            permission_review: None,
             project_approvals: Default::default(),
             pending_import: None,
             aside: None,
@@ -1151,6 +1154,9 @@ impl RunningTurn {
     /// The runtime that owns the turn may differ from the displayed one.
     /// Only the explicit user steer commands can release blocking shells.
     fn steer_user(&self, prompt: &str) -> Result<SteerPromptResult, String> {
+        if chat_window::setup_command(prompt) {
+            return Err("Open provider or secret settings in the workbench.".into());
+        }
         if chat_window::goal_command(prompt) {
             return Err("Review goals separately in the workbench.".into());
         }
@@ -1358,6 +1364,7 @@ fn apply_display(
         reasoning_effort: effort,
         reasoning_variants: variants,
         busy: state.busy,
+        steer_turn_id: state.steerable_turn().map(|turn| turn.id),
         running_session_id: state.running_session_id,
         running_session_ids: state.running_session_ids(),
         foreground_shells: displayed_foreground_shells(state),
@@ -2783,6 +2790,9 @@ impl AppRuntime {
         displayed: Option<DisplayedPrompt>,
         explicit: Option<ExplicitPrompt>,
     ) -> Result<SendPromptResult, String> {
+        if prompt.is_some_and(chat_window::setup_command) {
+            return Err("Open provider or secret settings in the workbench.".into());
+        }
         if prompt.is_some_and(chat_window::goal_command) {
             return Err("Review goals separately in the workbench.".into());
         }
@@ -6408,18 +6418,29 @@ impl AppRuntime {
     /// save and reconnect) onto a settings overview. Live `needs_auth` /
     /// `authorized` / `none` states come from the MCP manager.
     /// Prefer the active agent's working window over the workspace default.
-    async fn apply_live_settings(&self, runtime: &Runtime, overview: &mut SettingsOverview) {
-        let state = self.inner.lock().await;
+    async fn apply_live_settings(
+        &self,
+        runtime: &Arc<Runtime>,
+        raw: &toml::Table,
+        overview: &mut SettingsOverview,
+    ) {
+        let mut state = self.inner.lock().await;
         if !state
             .runtime
             .as_deref()
-            .is_some_and(|active| std::ptr::eq(active, runtime))
+            .is_some_and(|active| std::ptr::eq(active, runtime.as_ref()))
         {
             overview.compaction = None;
             overview.openai_decisions_workspace = None;
             overview.google_decisions_workspace = None;
             return;
         }
+        overview.permission_revision = permission_settings::issue(
+            &mut state.permission_review,
+            runtime,
+            self.review_window.load(Ordering::Acquire),
+            raw,
+        );
         if let (Some(summary), Some(policy)) = (&mut overview.compaction, context_policy(&state)) {
             summary.window = policy.working_window.or_else(|| {
                 state
@@ -6446,7 +6467,8 @@ impl AppRuntime {
         let runtime = self.require_runtime().await?;
         let raw = read_global_config(&runtime.loaded.paths.global_config)?;
         let mut overview = overview_with_custom_agents(&runtime, &raw);
-        self.apply_live_settings(&runtime, &mut overview).await;
+        self.apply_live_settings(&runtime, &raw, &mut overview)
+            .await;
         Ok(overview)
     }
 
@@ -6538,184 +6560,6 @@ impl AppRuntime {
         Ok(())
     }
 
-    /// Change one global permission action to `allow`, `ask` or `deny` (T6.3).
-    ///
-    /// Semantics and guards:
-    /// * validates the action (the 7 canonical actions) and effect;
-    /// * refuses cleanly while a turn is running (no surprise cancellation);
-    /// * writes only the global config: that action's existing rules (including
-    ///   the `bash` alias for `shell` and any `[permissions.<action>]` pattern
-    ///   table) are replaced with a single `action = "<effect>"` entry; every
-    ///   other key — other actions, pattern tables, `default_model`,
-    ///   `reasoning_effort`, MCP servers, unknown keys — is preserved. Project
-    ///   config is never touched (it can still only narrow these rules);
-    /// * rebuilds and adopts the runtime for the same workspace/model/mode so
-    ///   the new permission engine is live immediately; the active session,
-    ///   transcript, mode, model and reasoning effort are preserved and the
-    ///   runner is rebuilt with the new engine. If the rebuild fails the
-    ///   previous global config text is restored and the old runtime stays;
-    /// * choosing the already-effective simple string is a no-op.
-    ///
-    /// Returns the refreshed [`SettingsOverview`] from the live runtime.
-    pub async fn set_permission(
-        &self,
-        action: &str,
-        effect: &str,
-    ) -> Result<SettingsOverview, String> {
-        let action = canonical_action(action)?;
-        let effect = canonical_effect(effect)?;
-        {
-            let state = self.inner.lock().await;
-            let runtime = match &state.runtime {
-                Some(runtime) => Arc::clone(runtime),
-                None => return Err(state.unavailable_error()),
-            };
-            if state.busy {
-                return Err(
-                    "Cannot change permissions while a turn is running; wait for it to finish or stop it first."
-                        .to_owned(),
-                );
-            }
-            let raw = read_global_config(&runtime.loaded.paths.global_config)?;
-            let current = permission_setting(&raw, action);
-            if current.effect == effect && !current.has_pattern_rules {
-                drop(state);
-                let mut overview = overview_with_custom_agents(&runtime, &raw);
-                self.apply_live_settings(&runtime, &mut overview).await;
-                return Ok(overview);
-            }
-        }
-        self.begin_transition().await?;
-        let result: Result<(), String> = async {
-            let runtime = self.require_runtime().await?;
-            let paths = runtime.loaded.paths.clone();
-            let (previous_text, mut raw) = read_global_config_with_source(&paths.global_config)?;
-            apply_permission(&mut raw, action, effect)?;
-            let serialized = serialize_global_config(&raw)?;
-            commit_preference_change(
-                &paths.global_config,
-                previous_text.as_deref(),
-                Some(&serialized),
-            )?;
-            let mode = self.inner.lock().await.mode;
-            let model_id = runtime.model.id.clone();
-            let new_runtime = match build_runtime(
-                &self.options,
-                &runtime.workspace_root,
-                Some(model_id),
-                mode,
-                self.shared_repository(),
-                self.shared_snapshot_for(&runtime.workspace_root),
-            )
-            .await
-            {
-                Ok(new_runtime) => new_runtime,
-                Err(error) => {
-                    let _ = commit_preference_change(
-                        &paths.global_config,
-                        Some(&serialized),
-                        previous_text.as_deref(),
-                    );
-                    return Err(format!("failed to apply the permission change: {error}"));
-                }
-            };
-            let (new_runtime, new_bridge) = self.adopt_display_runtime(new_runtime);
-            let (old_runtime, old_bridge) = {
-                let mut state = self.inner.lock().await;
-                if state.retired {
-                    drop(state);
-                    retire_runtime(Some(new_bridge), Some(new_runtime)).await;
-                    let _ = commit_preference_change(
-                        &paths.global_config,
-                        Some(&serialized),
-                        previous_text.as_deref(),
-                    );
-                    return Err("the TruongCode runtime has been shut down".to_owned());
-                }
-                let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
-                let old_bridge = state.bridge.replace(new_bridge);
-                if let Some(session) = state.session.clone() {
-                    // T65: preserve the selected primary agent across every
-                    // runtime rebuild (settings, permissions, MCP, reasoning…).
-                    let runner = build_runner(&new_runtime, &session, &state.agent, state.mode);
-                    state.runner = Some(Arc::new(runner));
-                } else {
-                    state.runner = None;
-                }
-                state.busy = false;
-                (old_runtime, old_bridge)
-            };
-            retire_runtime(old_bridge, old_runtime).await;
-            Ok(())
-        }
-        .await;
-        self.end_transition().await;
-        result?;
-        let runtime = self.require_runtime().await?;
-        let raw = read_global_config(&runtime.loaded.paths.global_config)?;
-        let mut overview = overview_with_custom_agents(&runtime, &raw);
-        self.apply_live_settings(&runtime, &mut overview).await;
-        Ok(overview)
-    }
-
-    /// Add one global permission pattern rule (T19) and apply it live.
-    ///
-    /// `pattern` is validated as a `globset` glob (same compiler as the
-    /// permission engine), trimmed and bounded; `effect` is `allow`/`ask`/
-    /// `deny`; `action` is one of the nine canonical actions. Adding a rule to
-    /// an action that currently uses a single string shorthand converts the
-    /// action to a pattern table and keeps the shorthand effect as the
-    /// catch-all `"*"` rule, so `shell = "ask"` + `git *` allow allows `git …`
-    /// while everything else keeps asking. Only the global `[permissions]`
-    /// table is touched (other actions, unrelated keys and project config are
-    /// untouched) and the runtime is rebuilt/adopted like [`Self::set_permission`]
-    /// (busy turns are refused; session/transcript/model/mode are preserved; a
-    /// failed rebuild restores the previous config text). Adding an existing
-    /// pattern with the same effect is a no-op overview.
-    pub async fn add_permission_rule(
-        &self,
-        action: &str,
-        pattern: &str,
-        effect: &str,
-    ) -> Result<SettingsOverview, String> {
-        self.mutate_permission_rule(|table| add_permission_rule(table, action, pattern, effect))
-            .await
-    }
-
-    /// Remove one global permission pattern rule (T19) and apply it live.
-    ///
-    /// The rule must exist for `action` with the given `pattern` and `effect`
-    /// (a stale UI gets a clean error instead of removing something else).
-    /// Removing the last pattern removes the action's table key entirely so the
-    /// action falls back to the engine's `ask` default. Only the global
-    /// `[permissions]` table is touched and the runtime is rebuilt/adopted like
-    /// [`Self::set_permission`]; a running turn is refused cleanly.
-    pub async fn remove_permission_rule(
-        &self,
-        action: &str,
-        pattern: &str,
-        effect: &str,
-    ) -> Result<SettingsOverview, String> {
-        self.mutate_permission_rule(|table| {
-            remove_permission_rule(table, action, pattern, effect).map(|()| true)
-        })
-        .await
-    }
-
-    /// Shared guarded write + live runtime rebuild for permission pattern-rule
-    /// edits. `mutate` returns `false` for a no-op (no write, no rebuild).
-    async fn mutate_permission_rule<F>(&self, mutate: F) -> Result<SettingsOverview, String>
-    where
-        F: Fn(&mut toml::Table) -> Result<bool, String>,
-    {
-        self.mutate_live_config(
-            "Cannot change permissions while a turn is running; wait for it to finish or stop it first.",
-            "permission change",
-            |_, table| mutate(table),
-        )
-        .await
-    }
-
     /// Set the dedicated title-generation model (T19).
     ///
     /// `model` is a catalog model id, or `None` (also blank) for **Automatic**
@@ -6752,7 +6596,8 @@ impl AppRuntime {
             if title_model_setting(&raw) == requested {
                 drop(state);
                 let mut overview = overview_with_custom_agents(&runtime, &raw);
-                self.apply_live_settings(&runtime, &mut overview).await;
+                self.apply_live_settings(&runtime, &raw, &mut overview)
+                    .await;
                 return Ok(overview);
             }
         }
@@ -7162,7 +7007,8 @@ impl AppRuntime {
             if !mutate(&runtime, &mut raw)? {
                 drop(state);
                 let mut overview = overview_with_custom_agents(&runtime, &raw);
-                self.apply_live_settings(&runtime, &mut overview).await;
+                self.apply_live_settings(&runtime, &raw, &mut overview)
+                    .await;
                 return Ok(overview);
             }
         }
@@ -9796,8 +9642,8 @@ impl AppRuntime {
         self.snapshot_with_turn().await.map(|(view, _)| view)
     }
 
-    /// Capture the paired control token under the same display lock as the
-    /// snapshot. It is only serialized for an authenticated paired client.
+    /// Capture paired control and local steering under the display lock.
+    /// Only the paired control endpoint exposes the active_turn_id field.
     pub(crate) async fn snapshot_with_turn(
         &self,
     ) -> Result<(WorkspaceSnapshot, Option<Uuid>), String> {
@@ -9809,6 +9655,7 @@ impl AppRuntime {
             running_session_id,
             running_session_ids,
             turn_id,
+            steer_turn_id,
             agent,
             foreground_shells,
             policy,
@@ -9830,6 +9677,7 @@ impl AppRuntime {
                 state.running_session_id,
                 state.running_session_ids(),
                 state.displayed_turn_id(),
+                state.steerable_turn().map(|turn| turn.id),
                 state.agent.clone(),
                 displayed_foreground_shells(&state),
                 context_policy(&state),
@@ -9896,6 +9744,7 @@ impl AppRuntime {
             reasoning_effort,
             reasoning_variants: variants,
             busy,
+            steer_turn_id: if stale { None } else { steer_turn_id },
             running_session_id,
             running_session_ids,
             foreground_shells,

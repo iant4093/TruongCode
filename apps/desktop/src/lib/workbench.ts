@@ -61,9 +61,11 @@ import {
   sortSessionsNewestFirst,
   upsertSession,
 } from './sessions';
+import { hydrateSteer, type Steering } from './steering';
 
 /** Everything the workbench renders for the active workspace. */
 export interface WorkbenchState extends TodoView {
+  steering?: Steering;
   contextHistory: ContextHistory;
   workspacePath: string;
   modelId: string;
@@ -314,6 +316,7 @@ function ensureStreamingTurn(
       turns: [...state.turns, turn],
       streamingTurnId: turnId,
       busy: true,
+      steering: state.steering === undefined || state.busy ? state.steering : { kind: 'recover' },
       cancelling: false,
       retryStatus: null,
     },
@@ -632,6 +635,7 @@ function beginRequest(
     ...state,
     counter,
     busy: true,
+    steering: state.steering === undefined ? undefined : { kind: origin === 'optimistic' ? 'sending' : 'recover' },
     cancelling: false,
     retryStatus: null,
     runningSessionIds,
@@ -653,6 +657,7 @@ export function rollbackOptimisticTurn(state: WorkbenchState, turnId: string): W
     ...state,
     turns,
     busy: false,
+    steering: state.steering === undefined ? undefined : null,
     cancelling: false,
     retryStatus: null,
     runningSessionIds,
@@ -855,7 +860,10 @@ export function stateFromSnapshot(
         turn.blocks.length === 0 &&
         turn.tools.length === 0
       ) {
-        return old;
+        // Persistence can beat the injection event. A saved user message
+        // must never be requeued when the turn subsequently finishes.
+        return old.steerPending && turn.request?.id && old.request?.id === turn.request.id
+          ? { ...old, steerPending: false } : old;
       }
       if (sameRenderedReply(old, turn)) {
         turn = { ...turn, renderKey: old.renderKey ?? old.id };
@@ -914,7 +922,7 @@ export function stateFromSnapshot(
     : null;
   const base = previous ?? initialState();
 
-  return {
+  return hydrateSteer({
     workspacePath: snapshot.workspace_path,
     recentReceipts: recentReceipts(
       previous?.workspacePath === snapshot.workspace_path ? previous.recentReceipts : undefined,
@@ -962,7 +970,7 @@ export function stateFromSnapshot(
     announcement: fresh ? '' : base.announcement,
     streamingTurnId,
     counter: base.counter,
-  };
+  }, snapshot, previous);
 }
 
 /**
@@ -1013,7 +1021,7 @@ export function stateFromSessionDetail(
     }
     streamingTurnId = turns[lastIndex].id;
   }
-  return {
+  return hydrateSteer({
     ...state,
     activeSessionId: session.id,
     activeSession: session,
@@ -1043,7 +1051,7 @@ export function stateFromSessionDetail(
     selectedToolCallId: null,
     streamingTurnId,
     announcement: `Loaded ${sessionTitle(session)}.`,
-  };
+  }, detail, state);
 }
 
 // ---------------------------------------------------------------------------
@@ -1266,6 +1274,7 @@ function applyTurnFinished(
   let next: WorkbenchState = {
     ...state,
     busy: false,
+    steering: state.steering === undefined ? undefined : null,
     cancelling: false,
     retryStatus: null,
     runningSessionIds,
@@ -1399,6 +1408,7 @@ function applySteerInjected(
     ...state,
     turns,
     busy: true,
+    steering: state.steering === undefined || state.busy ? state.steering : { kind: 'recover' },
     runningSessionIds,
     runningSessionId: state.activeSessionId ?? legacyRunningId(runningSessionIds, null, false),
     streamingTurnId: targetId,

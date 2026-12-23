@@ -136,6 +136,63 @@ async function pickerKey(key: string, init: KeyboardEventInit = {}) {
   await act(async () => { await vi.dynamicImportSettled(); });
 }
 
+it('scopes the rebound command palette to the selected source lines and stages one quote without sending', async () => {
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ keymapOverrides: { commandPalette: ['F2'] } }));
+  await mount('[Source](src/lines.rs#L2-L3)');
+  await activate(link);
+  const commands = () => pickerKey('F2', { code: 'F2', ctrlKey: false });
+  await commands();
+  // The link highlight is a destination, never a user selection.
+  expect(container.querySelector('.palette-search-input')).toBeNull();
+  await activate('[data-line="2"] button');
+  await activate('[data-line="3"] button', 'click', { shiftKey: true });
+  await pickerKey('k', { code: 'KeyK' });
+  expect(container.querySelector('.palette-search-input')).toBeNull();
+  expect(container.querySelector<HTMLButtonElement>('.file-context-bar button')?.title).toContain('F2');
+  await commands();
+  const field = container.querySelector<HTMLInputElement>('.palette-search-input')!;
+  expect(field).not.toBeNull();
+  expect(document.activeElement).toBe(field);
+  expect(container.querySelectorAll('.palette-row')).toHaveLength(1);
+  expect(container.querySelector('.palette-row')?.textContent).toContain('Add selection to chat');
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, 'context.addSelection');
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await act(async () => {
+    field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  });
+  expect(container.querySelector('.palette-search-input, .file-viewer-layer')).toBeNull();
+  expect(container.querySelectorAll('.composer-quote')).toHaveLength(1);
+  expect(container.querySelector('.composer-quote')?.getAttribute('data-quote-detail')).toBe('src/lines.rs:2-3');
+  expect(container.querySelector('.composer-quote')?.textContent).toContain('two');
+  expect(container.querySelector('.composer-quote')?.textContent).toContain('three');
+  expect(bridge.read).toHaveBeenCalledTimes(1);
+  expect(bridge.invoke.mock.calls.some(([name]) => ['send_prompt', 'search_workspace_files'].includes(name))).toBe(false);
+});
+
+it('drops the selection palette on a permission interruption and never replays an old choice', async () => {
+  await mount('[Source](src/lines.rs)');
+  await activate(link);
+  await activate('[data-line="2"] button');
+  const commands = () => pickerKey('k', { code: 'KeyK', shiftKey: true });
+  await commands();
+  const old = container.querySelector<HTMLElement>('.palette-row')!;
+  expect(old).not.toBeNull();
+  const request = { id: 'prompt', action: 'read', target: 'src/lines.rs', session_id: SESSION_ID } as const;
+  await act(async () => bridge.agent?.({ payload: { type: 'permission_requested', request } }));
+  await commands();
+  expect(container.querySelector('.file-viewer-layer[inert]')).not.toBeNull();
+  expect(container.querySelector('.palette-row')).toBeNull();
+  await act(async () => bridge.agent?.({
+    payload: { type: 'permission_resolved', request_id: request.id, decision: 'deny' },
+  }));
+  await act(async () => old.click());
+  expect(container.querySelector('.file-viewer-layer:not([inert])')).not.toBeNull();
+  expect(container.querySelector('.palette-row, .composer-quote')).toBeNull();
+  expect(bridge.read).toHaveBeenCalledTimes(1);
+});
+
 async function mountFileHistory() {
   const current: FileTabs = {
     root: SESSION_ID, workspace: '/work/demo',

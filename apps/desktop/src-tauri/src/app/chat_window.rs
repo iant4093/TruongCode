@@ -15,8 +15,15 @@ fn local_command(text: &str, name: &str) -> bool {
     let separator = |c: char| {
         c.is_whitespace()
             || c.is_control()
+            // Match format controls in the composer prefix check (Unicode
+            // 17 Cf), retaining the reserved slot in the bidi isolate range.
             || matches!(c,
-                '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+                '\u{ad}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}'
+                | '\u{890}'..='\u{891}' | '\u{8e2}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}' | '\u{13430}'..='\u{1343f}'
+                | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0001}'
+                | '\u{e0020}'..='\u{e007f}'
             )
     };
     text.trim_start_matches(separator)
@@ -33,6 +40,10 @@ pub(super) fn goal_command(text: &str) -> bool {
     local_command(text, "/goal")
 }
 
+pub(super) fn setup_command(text: &str) -> bool {
+    local_command(text, "/secret") || local_command(text, "/connect")
+}
+
 /// Setup commands may contain credentials. Never pass them through a
 /// literal text transport, including when the caller bypasses the UI.
 pub(crate) fn external_text(text: &str) -> bool {
@@ -44,14 +55,7 @@ pub(crate) fn external_text(text: &str) -> bool {
     {
         return false;
     }
-    let command = text
-        .trim_start_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}')
-        .split(|ch: char| ch.is_whitespace() || matches!(ch, '=' | '\u{feff}'))
-        .next()
-        .unwrap_or_default();
-    !["/secret", "/connect"]
-        .iter()
-        .any(|word| command.eq_ignore_ascii_case(word))
+    !setup_command(text)
 }
 
 #[derive(PartialEq)]

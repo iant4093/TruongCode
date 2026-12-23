@@ -1,4 +1,4 @@
-// Pure presentation data for Settings (T6.3 + T9 parity): nav order, the eight
+// Pure presentation data for Settings (T6.3 + T9 parity): nav order, the nine
 // permission actions with labels/descriptions, Allow/Ask/Deny metadata, and
 // helpers that group models by provider / split providers into connected vs
 // available for the Models and Providers pages. The editable keyboard-shortcut
@@ -18,6 +18,7 @@ import type {
   ModelDto,
   PermissionEffect,
   PermissionSetting,
+  SettingsOverview,
   SetupInfo,
   SetupProvider,
 } from '../contract';
@@ -341,6 +342,80 @@ export function permissionPatternNote(
   if (!setting.has_pattern_rules) return null;
   const count = Math.max(0, Math.trunc(setting.pattern_count));
   return `Replaces ${count} pattern ${count === 1 ? 'rule' : 'rules'} for this action with one rule.`;
+}
+
+export type PermissionChange =
+  | { kind: 'mode'; action: string; effect: PermissionEffect; replaceRevision?: string }
+  | { kind: 'add' | 'remove'; action: string; effect: PermissionEffect; pattern: string };
+
+export function hasPermissionRevision(overview: SettingsOverview | null): boolean {
+  return !!overview && Object.hasOwn(overview, 'permission_revision');
+}
+
+export function permissionWorkspaceMatches(overview: SettingsOverview, workspace: string): boolean {
+  return (overview.openai_decisions_workspace === undefined || overview.openai_decisions_workspace === workspace) &&
+    (overview.google_decisions_workspace === undefined || overview.google_decisions_workspace === workspace) &&
+    (overview.compatible_skills_workspace === undefined || overview.compatible_skills_workspace === workspace);
+}
+
+/** Only an absent field on a host that has never offered revisions is legacy. */
+export function permissionRevision(overview: SettingsOverview | null, required: boolean): string | null {
+  if (!overview) return null;
+  if (!hasPermissionRevision(overview)) return required ? null : 'legacy';
+  const revision = overview.permission_revision;
+  return typeof revision === 'string' && /^[0-9a-f]{64}$/.test(revision) ? revision : null;
+}
+
+function permissionEffect(value: unknown): value is PermissionEffect {
+  return value === 'allow' || value === 'ask' || value === 'deny';
+}
+
+/** In particular, a legacy shell string can hide a bash table in rules.
+ * Never permit a simple save when the flags and the actual list disagree. */
+export function reviewedPermission(overview: SettingsOverview | null, action: string): PermissionSetting | null {
+  if (!Array.isArray(overview?.permissions) || !PERMISSION_ACTION_META.some((item) => item.action === action)) return null;
+  const matches = overview.permissions.filter((row) => row?.action === action);
+  const row = matches[0];
+  if (matches.length !== 1 || !row || !permissionEffect(row.effect) || typeof row.has_pattern_rules !== 'boolean' ||
+      !Array.isArray(row.rules) || row.pattern_count !== row.rules.length ||
+      (!row.has_pattern_rules && row.rules.length) || !row.rules.every((rule) =>
+        rule?.action === action && typeof rule.pattern === 'string' && permissionEffect(rule.effect))) return null;
+  return row;
+}
+
+export function canChangePermission(
+  overview: SettingsOverview | null, revision: string | null, change: PermissionChange,
+): boolean {
+  const row = reviewedPermission(overview, change.action);
+  if (!row || !revision || revision !== permissionRevision(overview, false) || !permissionEffect(change.effect)) return false;
+  if (change.kind === 'mode') {
+    return row.has_pattern_rules
+      ? revision !== 'legacy' && change.replaceRevision === revision
+      : change.replaceRevision === undefined && change.effect !== row.effect;
+  }
+  const matching = row.rules.filter((rule) => rule.pattern === change.pattern);
+  return matching.length <= 1 && (change.kind === 'add'
+    ? validatePermissionPattern(change.pattern) === null
+    : matching[0]?.effect === change.effect);
+}
+
+/** Verify the affected row before adopting a reply. A host may return the
+ * same revision for a no-op pattern addition. */
+export function confirmsPermission(
+  overview: SettingsOverview, revision: string, change: PermissionChange, previous: SettingsOverview | null,
+): boolean {
+  const row = reviewedPermission(overview, change.action);
+  const next = permissionRevision(overview, revision !== 'legacy');
+  if (!row || !next) return false;
+  if (revision !== 'legacy' && revision === next) {
+    if (change.kind !== 'add' || !reviewedPermission(previous, change.action)?.rules.some((rule) =>
+      rule.pattern === change.pattern && rule.effect === change.effect)) return false;
+  }
+  if (change.kind === 'mode') return !row.has_pattern_rules && row.effect === change.effect;
+  const matching = row.rules.filter((rule) => rule.pattern === change.pattern);
+  return change.kind === 'add'
+    ? matching.length === 1 && matching[0]?.effect === change.effect
+    : !matching.length;
 }
 
 /** Largest accepted permission pattern length; mirrors the Rust host. */

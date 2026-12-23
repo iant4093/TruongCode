@@ -99,8 +99,8 @@ impl SqliteRepository {
 
     /// As in [Self::forget_approvals], but acquire a final owner guard while
     /// the deletion can still be rolled back. The guard lives through commit.
-    /// The callback runs with the database locked and must be nonblocking,
-    /// without calling back into the repository. Returning None cancels.
+    /// The callback runs with the database locked. Never wait on a host
+    /// lock or call back into the repository. Returning None cancels.
     pub fn forget_approvals_if<G>(
         &self,
         workspace: &str,

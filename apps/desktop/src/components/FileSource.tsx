@@ -16,6 +16,20 @@ export interface FileContextActions {
   shortcut: string;
   ariaShortcut?: string;
   matches: (event: KeyboardEvent) => boolean;
+  commands?: {
+    shortcut: string;
+    matches: (event: KeyboardEvent) => boolean;
+    current: () => boolean;
+  };
+}
+
+export interface FileSelectionCommand {
+  file: WorkspaceFileContent;
+  origin: HTMLElement;
+  description: string;
+  current: () => boolean;
+  restoreSelection?: () => void;
+  add: () => void;
 }
 
 type SourceRange = { anchor: number; focus: number };
@@ -207,9 +221,11 @@ function selectedRange(root: HTMLElement): SourceRange | null {
 
 export function FileSource({
   file, context, initialLine, initialColumn, initialEndLine, suspended, find, wrapLines = false, commentsReady,
+  onSelectionCommands,
 }: {
   file: WorkspaceFileContent;
   context?: FileContextActions;
+  onSelectionCommands?: (command: FileSelectionCommand | null) => void;
   commentsReady?: () => boolean;
   initialLine?: number;
   initialColumn?: number;
@@ -275,6 +291,14 @@ export function FileSource({
     : null;
   const interactive = context !== undefined;
   const canAdd = Boolean(interactive && selection && !problem && !suspended);
+  const activeSelection = useRef<SourceRange | null>(null);
+  useLayoutEffect(() => {
+    activeSelection.current = canAdd && !editingComment ? selection : null;
+    // The range belongs to this component. Invalidate a pending command
+    // immediately even when a selection update does not re-render the viewer.
+    onSelectionCommands?.(null);
+    return () => { activeSelection.current = null; };
+  }, [canAdd, selection, editingComment]);
   const notes = context?.comments?.items;
   const fingerprint = useSourceFingerprint(file, notes !== undefined);
   const markers = useMemo(() => {
@@ -375,10 +399,51 @@ export function FileSource({
   useEffect(() => {
     if (!context || !canAdd || suspended || editingComment) return;
     function onKey(event: KeyboardEvent) {
-      if (event.isComposing || event.defaultPrevented || event.repeat ||
+      const code = root.current;
+      if (!code || code.closest('[inert]') || event.isComposing || event.keyCode === 229 ||
+          event.defaultPrevented || event.repeat ||
           (event.target instanceof Element && event.target.closest('.file-find-bar')) ||
           document.activeElement?.closest('.file-find-bar, .source-comments') ||
-          getContextMenuRequest() || !context?.matches(event)) return;
+          getContextMenuRequest()) return;
+      const commands = context?.commands;
+      if (commands && onSelectionCommands && commands.matches(event)) {
+        const panel = code.closest('.file-viewer-panel');
+        const focus = document.activeElement;
+        if (!panel || !selection || !commands.current() ||
+            (focus !== document.body && !panel.contains(focus)) ||
+            (event.target instanceof Element && event.target !== document.body && !panel.contains(event.target)) ||
+            focus?.closest('input, textarea, [contenteditable=true]')) return;
+        // Native text selection can change before selectionchange fires. Never
+        // substitute a prior line selection for text in another part of the UI.
+        const native = document.getSelection();
+        let restoreSelection: (() => void) | undefined;
+        if (native && !native.isCollapsed) {
+          const range = selectedRange(code);
+          if (range?.anchor !== start || range.focus !== end) return;
+          // Focusing the filter clears the browser highlight. Retain only
+          // endpoints in this source, including backwards selections. A
+          // later syntax-highlighting pass may have replaced those nodes.
+          const { anchorNode, anchorOffset, focusNode, focusOffset } = native;
+          restoreSelection = () => {
+            if (!native.isCollapsed || !anchorNode || !focusNode ||
+                !code.contains(anchorNode) || !code.contains(focusNode)) return;
+            try { native.setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset); }
+            catch { /* The complete lines remain visibly selected. */ }
+          };
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        onSelectionCommands({
+          file,
+          origin: focus instanceof HTMLElement && panel.contains(focus) ? focus : code,
+          description: 'Add ' + (start === end ? 'line ' : 'lines ') + label + ' from the open file',
+          current: () => activeSelection.current === selection && code.isConnected && commands.current(),
+          restoreSelection,
+          add,
+        });
+        return;
+      }
+      if (!context?.matches(event)) return;
       event.preventDefault();
       event.stopPropagation();
       add();
@@ -412,6 +477,8 @@ export function FileSource({
                 {problem ?? reference ?? (selection ? (start === end ? 'Line ' : 'Lines ') + label : 'Select text or Shift-click line numbers')}
               </span>
               <button className="button button-quiet" type="button" disabled={!canAdd}
+                title={canAdd && context.commands?.shortcut
+                  ? 'Find “Add selection to chat” in Commands (' + context.commands.shortcut + ')' : undefined}
                 aria-keyshortcuts={context.ariaShortcut} onClick={add}>
                 Add to chat {context.shortcut && <kbd>{context.shortcut}</kbd>}
               </button>

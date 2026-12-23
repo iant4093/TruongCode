@@ -73,6 +73,8 @@ afterEach(() => {
   vi.unstubAllGlobals();
   localStorage.clear();
   for (const name of ['send_prompt', 'reply_permission', 'set_permission', 'new_session',
+    'set_permission_here', 'add_permission_rule', 'remove_permission_rule',
+    'add_permission_rule_here', 'remove_permission_rule_here', 'preview_project_approvals', 'forget_project_approvals',
     'subscribe_settings_window', 'settings_window_control', 'settings_window_action']) {
     expect(host.invoke.mock.calls.some(([command]) => command === name)).toBe(false);
   }
@@ -102,6 +104,20 @@ it('opens the current page only on success and leaves the draft and any later pa
   expect(last.preferences).toEqual(displayPrefs(loadPreferences()));
   expect(JSON.stringify(last)).not.toContain('private');
   expect(last.preferences).not.toHaveProperty('openTabs');
+});
+
+it('cannot write or review permission rules from the detached display settings channel', async () => {
+  await settings();
+  await click(pop);
+  const request = { workspace_path: '/work/demo', revision: '0'.repeat(64), action: 'shell', effect: 'allow' };
+  const previous = loadPreferences();
+  await action({ type: 'change', patch: { permission_revision: request.revision } });
+  await action({ type: 'open', tab: 'permissions', request });
+  for (const type of ['set_permission_here', 'add_permission_rule_here', 'remove_permission_rule_here',
+    'preview_project_approvals', 'forget_project_approvals']) await action({ type, request });
+  expect(one('#settings-tab-permissions')?.getAttribute('aria-selected')).not.toBe('true');
+  expect(loadPreferences()).toEqual(previous);
+  expect(JSON.stringify(host.open.mock.calls)).not.toContain('permission_revision');
 });
 
 it('routes only display changes and host navigation, ignoring stale callbacks and preserving unrelated state', async () => {

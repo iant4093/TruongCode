@@ -75,6 +75,8 @@ mod aside_host;
 #[path = "goal_host.rs"]
 mod goal_host;
 pub use aside_guard::Guard;
+#[path = "approvals.rs"]
+pub(in crate::tui) mod approvals;
 mod attention;
 mod clipboard;
 #[path = "clipboard_host.rs"]
@@ -861,7 +863,17 @@ impl Host {
                 client = None;
                 self.state.editor_context = None;
             }
-            if dirty {
+            // A key already waiting before a new prompt was drawn cannot
+            // confirm it. Leave the prompt unarmed until typeahead drains.
+            let buffered = if dirty && self.state.awaiting_approval_frame() {
+                std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(std::pin::Pin::new(&mut input).poll_peek(cx).is_ready())
+                })
+                .await
+            } else {
+                false
+            };
+            if dirty && !buffered {
                 colors.apply(self.state.colors, self.state.view.colors);
                 self.prepare_file_search(true);
                 if !title_failed && super::terminal::title::update(&self.state).is_err() {
@@ -952,7 +964,13 @@ impl Host {
             let leader = self.state.leader_deadline();
             let forget = self.state.file_menu.forget_deadline();
             let folder = self.state.status_deadline();
-            let wake = leader.into_iter().chain(forget).chain(folder).min();
+            let approvals = self.state.approval_deadline();
+            let wake = leader
+                .into_iter()
+                .chain(forget)
+                .chain(folder)
+                .chain(approvals)
+                .min();
             tokio::select! {
                 biased;
                 _ = async {
@@ -963,6 +981,10 @@ impl Host {
                     if wake == leader {self.state.leader_at = None;}
                     if wake == forget {self.state.file_menu.cancel_forget();}
                     if wake == folder {self.state.status_folder = None;}
+                    if wake == approvals {
+                        self.state.close_overlay();
+                        self.state.push_notice(NoticeKind::Warning,"Approval review expired. Reopen /approvals.");
+                    }
                     dirty = true;
                 }
                 maybe_input = input.next() => {
@@ -1126,6 +1148,9 @@ impl Host {
             Event::Resize(_, _) | Event::FocusLost | Event::Paste(_)
         ) {
             self.state.invalidate_local_scope();
+            if let Overlay::Approvals(menu) = &mut self.state.overlay {
+                menu.disarm();
+            }
             if let Overlay::Mcp(menu) = &mut self.state.overlay {
                 menu.disarm_help();
             }
@@ -1196,6 +1221,7 @@ impl Host {
                         Overlay::Diff(_)
                             | Overlay::Agent { .. }
                             | Overlay::Handoffs(_)
+                            | Overlay::Approvals(_)
                             | Overlay::Aside(_)
                             | Overlay::Goal(_)
                             | Overlay::DirectoryCopy(_)
@@ -1552,6 +1578,14 @@ impl Host {
         {
             return;
         }
+        if matches!(self.state.overlay, Overlay::Approvals(_))
+            && !matches!(
+                effect,
+                Effect::ForgetApprovals(_) | Effect::Quit | Effect::CancelTurn
+            )
+        {
+            return;
+        }
         if matches!(self.state.overlay, Overlay::Handoffs(_))
             && !matches!(
                 effect,
@@ -1778,6 +1812,8 @@ impl Host {
             Effect::Workers(id) => self.workers_action(id).await,
             Effect::DraftGitReview(ticket) => self.draft_git_review(ticket),
             Effect::Diff(ticket) => self.open_diff(ticket),
+            Effect::OpenApprovals(session) => self.open_approvals(session),
+            Effect::ForgetApprovals(ticket) => self.forget_approvals(ticket),
             Effect::OpenHandoffs(session) => self.open_handoffs(session),
             Effect::SaveHandoffs(ticket) => self.save_handoffs(ticket),
             Effect::Aside(ticket) => self.aside_action(ticket),
@@ -2446,6 +2482,7 @@ impl Host {
                     | Overlay::Workers(_)
                     | Overlay::Diff(_)
                     | Overlay::Handoffs(_)
+                    | Overlay::Approvals(_)
                     | Overlay::Aside(_)
                     | Overlay::Goal(_)
                     | Overlay::DirectoryCopy(_)
@@ -3986,6 +4023,7 @@ impl Host {
                         | Overlay::Workers(_)
                         | Overlay::Diff(_)
                         | Overlay::Handoffs(_)
+                        | Overlay::Approvals(_)
                         | Overlay::Aside(_)
                         | Overlay::Goal(_)
                         | Overlay::DirectoryCopy(_)
@@ -4270,6 +4308,7 @@ pub(crate) fn report_mcp_outcomes(runtime: &Runtime) {
 #[cfg(test)]
 mod tests {
     mod agent_picker;
+    mod approvals;
     mod aside;
     mod attention;
     mod clipboard_image;

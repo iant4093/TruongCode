@@ -62,7 +62,7 @@ struct Owner {
     window: u64,
     runtime: Weak<Runtime>,
     session: Option<SessionOwner>,
-    started: Instant,
+    expires_at: Instant,
     wall: SystemTime,
 }
 
@@ -72,7 +72,7 @@ impl Owner {
             && state.idle_for_maintenance()
             && state.aside.is_none()
             && self.window == host.review_window.load(Ordering::Acquire)
-            && self.started.elapsed() < LIFETIME
+            && Instant::now() < self.expires_at
             && self.wall.elapsed().is_ok_and(|age| age < LIFETIME)
             && state
                 .runtime
@@ -117,7 +117,7 @@ impl AppRuntime {
                 window,
                 runtime: Arc::downgrade(&runtime),
                 session: state.session.as_ref().map(SessionOwner::capture),
-                started: Instant::now(),
+                expires_at: Instant::now().checked_add(LIFETIME).ok_or(CHANGED)?,
                 wall: SystemTime::now(),
             };
             if !owner.current(self, &state) || self.update_in_progress.load(Ordering::Acquire) {
@@ -329,7 +329,7 @@ mod tests {
                 let mut state = host.inner.lock().await;
                 let owner = &mut state.project_approvals.pending.as_mut().unwrap().owner;
                 if clock {
-                    owner.started -= LIFETIME;
+                    owner.expires_at = Instant::now();
                 } else {
                     owner.wall -= LIFETIME;
                 }

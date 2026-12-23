@@ -50,6 +50,7 @@ use crate::tui::state::{
 };
 use crate::tui::theme::Theme;
 
+mod approvals;
 mod aside;
 mod checkout;
 pub(super) mod credentials;
@@ -97,6 +98,8 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
         goal::draw(frame, menu);
     } else if let Some(menu) = state.displayed_aside() {
         aside::draw(frame, menu);
+    } else if let Some(menu) = state.displayed_approvals() {
+        approvals::draw(frame, menu);
     } else if let Some(menu) = state.displayed_handoffs() {
         session_settings::draw(frame, menu);
     } else if let Some(menu) = state.displayed_diff() {
@@ -186,6 +189,27 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     }
     if let Overlay::Aside(menu) = &mut state.overlay {
         menu.invalidate();
+    }
+    if matches!(state.overlay, Overlay::Approvals(_)) {
+        let complete = state
+            .displayed_approvals()
+            .map(|menu| approvals::draw(frame, menu));
+        if let Some(complete) = complete {
+            if let Overlay::Approvals(menu) = &mut state.overlay {
+                menu.painted(complete);
+            }
+        } else {
+            if let Overlay::Approvals(menu) = &mut state.overlay {
+                menu.disarm();
+            }
+            frame.render_widget(
+                Paragraph::new("Review expired or interrupted · Esc Close"),
+                frame.area(),
+            );
+        }
+        super::theme::colors::finish(frame, state.monochrome());
+        state.debug.painted(start.elapsed());
+        return;
     }
     let handoffs = state
         .displayed_handoffs()
@@ -2296,6 +2320,7 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
         Overlay::Debug(_)
         | Overlay::Todos(_)
         | Overlay::Handoffs(_)
+        | Overlay::Approvals(_)
         | Overlay::Aside(_)
         | Overlay::Goal(_)
         | Overlay::DirectoryCopy(_)
@@ -3246,6 +3271,7 @@ fn render_modal_overlays(
         Overlay::Debug(_)
         | Overlay::Todos(_)
         | Overlay::Handoffs(_)
+        | Overlay::Approvals(_)
         | Overlay::Aside(_)
         | Overlay::Goal(_)
         | Overlay::DirectoryCopy(_) => {}

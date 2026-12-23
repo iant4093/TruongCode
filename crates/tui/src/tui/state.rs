@@ -254,6 +254,10 @@ pub enum Effect {
     OpenHandoffs(Uuid),
     /// Redeem a single approval for the currently displayed change.
     SaveHandoffs(Uuid),
+    /// Review saved groups in the current project.
+    OpenApprovals(Uuid),
+    /// Redeem one approval removal after its impact was shown.
+    ForgetApprovals(Uuid),
     /// Review or send the approved, one-use side question.
     Aside(Uuid),
     /// A key-bound copy or fresh edit of a visible side answer.
@@ -1283,6 +1287,8 @@ pub enum Overlay {
     Diff(Box<diff::Menu>),
     /// Global consent for terminal chat actions.
     Handoffs(Box<super::app::session_settings::Review>),
+    /// Grouped allow counts, kept private in both terminal layouts.
+    Approvals(Box<super::app::approvals::Review>),
     /// A private, transient side question outside the transcript.
     Aside(Box<super::aside::Menu>),
     /// A foreground-only, billed session goal or its stored progress.
@@ -1445,6 +1451,7 @@ impl Overlay {
                 | Overlay::Workers(_)
                 | Overlay::Diff(_)
                 | Overlay::Handoffs(_)
+                | Overlay::Approvals(_)
                 | Overlay::Aside(_)
                 | Overlay::Goal(_)
                 | Overlay::DirectoryCopy(_)
@@ -1955,6 +1962,9 @@ impl AppState {
     }
 
     pub(super) fn direct_prompt_warning(&self, text: &str) -> Option<&'static str> {
+        if super::app::approvals::command(text) {
+            return Some(super::app::approvals::DIRECT);
+        }
         match self.native_prompt_command(text)? {
             BuiltinCommand::Review => Some("Type /review directly to inspect Git changes."),
             BuiltinCommand::Init => Some("Type /init directly to prepare a draft."),
@@ -4053,6 +4063,7 @@ impl AppState {
                 | Overlay::Workers(_)
                 | Overlay::Diff(_)
                 | Overlay::Handoffs(_)
+                | Overlay::Approvals(_)
                 | Overlay::Aside(_)
                 | Overlay::Goal(_)
                 | Overlay::DirectoryCopy(_)
@@ -4347,6 +4358,7 @@ impl AppState {
             Overlay::Workers(menu) => menu.step(delta > 0, false),
             Overlay::Diff(menu) => menu.scroll(delta > 0, 1),
             Overlay::Handoffs(_)
+            | Overlay::Approvals(_)
             | Overlay::Aside(_)
             | Overlay::Goal(_)
             | Overlay::DirectoryCopy(_) => {}
@@ -4553,6 +4565,7 @@ impl AppState {
             | Overlay::Workers(_)
             | Overlay::Diff(_)
             | Overlay::Handoffs(_)
+            | Overlay::Approvals(_)
             | Overlay::Aside(_)
             | Overlay::Goal(_)
             | Overlay::DirectoryCopy(_)
@@ -4735,6 +4748,7 @@ impl AppState {
                         | BuiltinCommand::Workers
                         | BuiltinCommand::Diff
                         | BuiltinCommand::Handoffs
+                        | BuiltinCommand::Approvals
                         | BuiltinCommand::Aside
                         | BuiltinCommand::Goal
                         | BuiltinCommand::Media
@@ -4804,6 +4818,10 @@ impl AppState {
                     BuiltinCommand::Workers => self.request_workers(true),
                     BuiltinCommand::Diff => self.request_diff(true),
                     BuiltinCommand::Handoffs => self.request_handoffs(true),
+                    BuiltinCommand::Approvals => {
+                        self.prepare_approvals();
+                        Vec::new()
+                    }
                     BuiltinCommand::Aside => self.request_aside(true),
                     BuiltinCommand::Goal => self.request_goal(true),
                     BuiltinCommand::Export => self.request_export(true),

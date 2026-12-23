@@ -155,6 +155,21 @@ impl AppState {
         }
     }
 
+    pub(in crate::tui) fn prepare_approvals(&mut self) {
+        self.suppress_repeat = true;
+        let draft = self.composer.text();
+        if self.direct_command_id().is_some()
+            && "/approvals"
+                .get(..draft.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&draft))
+        {
+            self.composer.set_text("/approvals");
+            self.mark_local_command(self.composer.text());
+        } else {
+            self.push_notice(NoticeKind::Warning, crate::tui::app::approvals::DIRECT);
+        }
+    }
+
     pub(in crate::tui) fn prepare_attachment(&mut self) {
         self.composer.set_text("/attach ");
         self.mark_local_command(self.composer.text());
@@ -177,10 +192,12 @@ impl AppState {
         let text = self.composer.text();
         // Prompt commands share the edit chain, never the consent
         // to read an excerpt or a reference.
-        let prefix = [VERB, "/init", "/review", "/attach"].iter().any(|verb| {
-            verb.get(..text.len())
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&text))
-        });
+        let prefix = [VERB, "/init", "/review", "/attach", "/approvals"]
+            .iter()
+            .any(|verb| {
+                verb.get(..text.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&text))
+            });
         if prefix
             || reference(&text)
             || self.native_prompt_command(&text).is_some()

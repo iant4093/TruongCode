@@ -183,7 +183,8 @@ import {
   type ContextMenuIcon,
 } from './ContextMenu';
 
-import { FileSource, type FileContextActions } from './FileSource';
+import { CommandPalette } from './CommandPalette';
+import { FileSource, type FileContextActions, type FileSelectionCommand } from './FileSource';
 import { indexOffice } from '../lib/officeFind';
 import { OfficeReader } from './OfficeReader';
 import { FileFindBar, FileFindButton, useFileFind } from './FileFindBar';
@@ -707,8 +708,55 @@ export function FileViewer({
     };
   }, [watchEvent]);
 
+  // The viewer is modal. Offer its own single-command palette, keeping the
+  // global palette, session picker and workspace search out of this scope.
+  const [command, setCommand] = useState<FileSelectionCommand | null>(null);
+  const pending = useRef<FileSelectionCommand | null>(null);
+  const restore = useRef<FileSelectionCommand | null>(null);
+  function available(request: FileSelectionCommand) {
+    return ready && file === request.file && mode === 'source' && file.path === path &&
+      (!tabs || tabs.tabs.active === path) && !suspended && !refreshing && !checkingPreview &&
+      !refreshInFlightRef.current && freshness === 'current' && !getContextMenuRequest() &&
+      !!fileContext?.commands && request.current();
+  }
+  function openCommands(request: FileSelectionCommand) {
+    if (pending.current || !available(request)) return;
+    pending.current = request;
+    setCommand(request);
+  }
+  function finishCommands(add: boolean) {
+    if (!command || pending.current !== command) return;
+    pending.current = null;
+    restore.current = command;
+    setCommand(null);
+    if (add && available(command)) command.add();
+  }
+  useLayoutEffect(() => {
+    if (command) {
+      if (!available(command)) finishCommands(false);
+      return;
+    }
+    const previous = restore.current;
+    restore.current = null;
+    if (!previous || suspended || !panelRef.current?.contains(previous.origin) || getContextMenuRequest()) return;
+    if (document.activeElement === document.body) previous.origin.focus({ preventScroll: true });
+    if (document.activeElement === previous.origin && available(previous)) previous.restoreSelection?.();
+  });
+  useEffect(() => {
+    if (!command || suspended) return;
+    function toggle(event: KeyboardEvent) {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
+          getContextMenuRequest() || !fileContext?.commands?.matches(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) finishCommands(false);
+    }
+    window.addEventListener('keydown', toggle, true);
+    return () => window.removeEventListener('keydown', toggle, true);
+  });
+
   useFileViewerKeys({
-    tabs, suspended, onClose, panel: panelRef, handleFind: find.handleKey,
+    tabs, suspended: suspended || !!command, onClose, panel: panelRef, handleFind: find.handleKey,
     fullscreen: imageFullscreen, exitFullscreen: () => setImageFullscreen(false),
   });
 
@@ -1422,8 +1470,8 @@ export function FileViewer({
     }
   }
 
-  return (
-    <div className="file-viewer-layer" role="presentation" inert={suspended}>
+  const viewer = (
+    <div className="file-viewer-layer" role="presentation" inert={suspended || !!command}>
       <div
         ref={panelRef}
         className={tabs ? 'file-viewer-panel has-tabs' : 'file-viewer-panel'}
@@ -1431,7 +1479,7 @@ export function FileViewer({
         aria-modal="true"
         aria-labelledby="file-viewer-title"
       >
-        {tabs && <FileTabsBar {...tabs} suspended={suspended} />}
+        {tabs && <FileTabsBar {...tabs} suspended={suspended || !!command} />}
         <header className="file-viewer-head">
           <span className="file-viewer-icon" aria-hidden="true">
             <HeaderIcon size={17} strokeWidth={1.7} />
@@ -1652,6 +1700,7 @@ export function FileViewer({
                 </div>
               )}
               <FileSource file={file} context={fileContext} suspended={suspended} initialLine={line}
+                onSelectionCommands={(request) => request ? openCommands(request) : finishCommands(false)}
                 initialColumn={initialColumn} initialEndLine={initialEndLine}
                 commentsReady={() => !refreshInFlightRef.current && activePathRef.current === file.path &&
                   !refreshing && !checkingPreview && freshness === 'current'}
@@ -1661,5 +1710,18 @@ export function FileViewer({
         </div>
       </div>
     </div>
+  );
+  return (
+    <>
+      {viewer}
+      {command && !suspended && (
+        <CommandPalette mode="commands" sessions={[]} commands={[{
+          id: 'add-file-selection', label: 'Add selection to chat', description: command.description,
+          keywords: ['context.addSelection', 'source', 'code', 'quote', 'composer', 'prompt'],
+          shortcut: fileContext?.shortcut,
+        }]} onCommand={(id) => finishCommands(id === 'add-file-selection')}
+          onDismiss={() => finishCommands(false)} onOpenSession={() => {}} onOpenFile={() => {}} />
+      )}
+    </>
   );
 }

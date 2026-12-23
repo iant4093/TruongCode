@@ -38,6 +38,7 @@ export type PaletteCommandId =
   | 'home'
   | 'search-sessions'
   | 'find-in-session'
+  | 'add-file-selection'
   | 'open-file'
   | 'toggle-files'
   | 'worker-sessions'

@@ -740,6 +740,8 @@ export interface ProposedMove {
 }
 
 export interface WorkspaceSnapshot {
+  /** Exact steerable run in the displayed chat. Absent only on older hosts. */
+  steer_turn_id?: string | null;
   /** Present on desktop refresh only for a completed, reviewed proposal. */
   proposed_move?: ProposedMove;
   context_policy?: ContextPolicy;
@@ -796,6 +798,7 @@ export interface WorkspaceSnapshot {
 
 /** Returned by `new_session` and `load_session`. */
 export interface SessionDetail {
+  steer_turn_id?: string | null;
   context_policy?: ContextPolicy;
   session: SessionDto;
   messages: MessageDto[];
@@ -843,6 +846,16 @@ export interface SendPromptResult {
 export interface SteerPromptResult {
   session_id: string;
   message_id: string;
+}
+
+export interface SteerOwner {
+  workspace_path: string;
+  session_id: string;
+  created_at: number;
+}
+
+export interface SteerTurn extends SteerOwner {
+  turn_id: string;
 }
 
 /** Returned by `undo_snapshot` / `redo_snapshot` (T58 added stack depths). */
@@ -1540,6 +1553,15 @@ export function steerPrompt(prompt: string, sessionId?: string): Promise<SteerPr
     'steer_prompt',
     sessionId === undefined ? { prompt } : { prompt, sessionId },
   );
+}
+
+/** Recover the run for a displayed chat started by an event, never on submit. */
+export function currentSteerTurn(request: SteerOwner): Promise<string | null> {
+  return invoke<string | null>('current_steer_turn', { request });
+}
+
+export function steerActiveTurn(target: SteerTurn, prompt: string): Promise<SteerPromptResult> {
+  return invoke<SteerPromptResult>('steer_active_turn', { request: { ...target, prompt } });
 }
 
 /**
@@ -2275,6 +2297,8 @@ export interface CompactionOverview {
 
 /** Settings overview returned by `get_settings_overview` / `set_permission` / MCP mutations. */
 export interface SettingsOverview {
+  /** Opaque native revision of the global permissions. Absent on older hosts. */
+  permission_revision?: string | null;
   /** Absent on older hosts. Never infer editable defaults from missing state. */
   compaction?: CompactionOverview;
   /** Absolute path of the global config file. */
@@ -2797,12 +2821,26 @@ export function forgetProjectApprovals(
   });
 }
 
-/**
- * Set one global permission action to allow/ask/deny. The host writes the
- * global config (preserving other keys, replacing only that action's rules),
- * rebuilds the permission engine live (busy turns are refused), and resolves
- * with the refreshed overview. Project rules keep narrowing.
- */
+interface PermissionWrite {
+  workspace_path: string;
+  revision: string;
+  action: string;
+  effect: PermissionEffect;
+}
+
+export function setPermissionHere(request: PermissionWrite & { replace_patterns: boolean }): Promise<SettingsOverview> {
+  return invoke('set_permission_here', { request });
+}
+
+export function addPermissionRuleHere(request: PermissionWrite & { pattern: string }): Promise<SettingsOverview> {
+  return invoke('add_permission_rule_here', { request });
+}
+
+export function removePermissionRuleHere(request: PermissionWrite & { pattern: string }): Promise<SettingsOverview> {
+  return invoke('remove_permission_rule_here', { request });
+}
+
+/** Simple non-table changes on hosts predating permission revisions. */
 export function setPermission(
   action: string,
   effect: PermissionEffect,

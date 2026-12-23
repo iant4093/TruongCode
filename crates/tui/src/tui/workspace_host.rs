@@ -434,6 +434,10 @@ impl Host {
         }
     }
 
+    pub(super) fn workspace_shells_idle(&self) -> bool {
+        checkout::check_shells(&self.runtime.repository, &self.runtime.workspace_key).is_ok()
+    }
+
     pub(super) fn workspace_identity_matches(&self) -> bool {
         self.state.workspace_root == self.runtime.workspace_root
             && self.workspaces.current.is_some()

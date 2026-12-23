@@ -1403,3 +1403,86 @@ async fn webfetch_markdown_keeps_version_numbers_and_command_flags_in_prose() {
         assert!(output.content.contains(expected), "{:?}", output.content);
     }
 }
+
+#[tokio::test]
+async fn webfetch_cancelled_before_or_during_approval_never_connects() {
+    struct CancelOnRequest(CancellationToken, bool);
+    #[async_trait]
+    impl PermissionRequester for CancelOnRequest {
+        async fn request(
+            &self,
+            request: PermissionRequest,
+        ) -> Result<PermissionDecision, PermissionError> {
+            assert_eq!(request.action, PermissionAction::Webfetch);
+            self.0.cancel();
+            if self.1 {
+                std::future::pending::<()>().await;
+            }
+            Ok(PermissionDecision::Allow)
+        }
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let args = json!({"url":format!("http://{}/",listener.local_addr().unwrap())});
+    let permissions = Permissions::allowing();
+    let (_root, ctx) = temp_context(permissions.clone());
+    ctx.cancel.cancel();
+    assert!(matches!(
+        WebfetchTool.execute(args.clone(), &ctx).await,
+        Err(ToolError::Cancelled)
+    ));
+    assert!(permissions.requests().is_empty());
+    for pending in [true, false] {
+        let (_root, mut ctx) = temp_context(Permissions::allowing());
+        ctx.permission_requester = Arc::new(CancelOnRequest(ctx.cancel.clone(), pending));
+        let result = tokio::select! {
+            _ = listener.accept() => panic!("cancelled permission reached the server"),
+            result = tokio::time::timeout(Duration::from_secs(3),WebfetchTool.execute(args.clone(),&ctx))=>result,
+        };
+        assert!(matches!(result, Ok(Err(ToolError::Cancelled))));
+    }
+}
+
+#[tokio::test]
+async fn webfetch_cancels_silent_headers_and_incomplete_bodies_without_waiting_for_timeout() {
+    for body_started in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let args = json!({"url":format!("http://{}/",listener.local_addr().unwrap()),"timeout":90});
+        let permissions = Permissions::allowing();
+        let (_root, ctx) = temp_context(permissions.clone());
+        let cancel = ctx.cancel.clone();
+        let task = tokio::spawn(async move { WebfetchTool.execute(args, &ctx).await });
+        let (mut client, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut headers = Vec::new();
+        while !headers.ends_with(b"\r\n\r\n") {
+            headers.push(
+                tokio::time::timeout(Duration::from_secs(5), client.read_u8())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+            assert!(headers.len() < 8192);
+        }
+        if body_started {
+            client.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nContent-Type: text/plain\r\n\r\npartial").await.unwrap();
+            tokio::task::yield_now().await;
+        }
+        assert!(!task.is_finished());
+        cancel.cancel();
+        let outcome = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(outcome, Err(ToolError::Cancelled)));
+        assert_eq!(permissions.requests().len(), 1);
+        // Dropping an unfinished HTTP/1 response closes its connection.
+        // Windows may signal a reset rather than an EOF here.
+        let mut extra = [0u8; 1];
+        let closed = tokio::time::timeout(Duration::from_secs(5), client.read(&mut extra))
+            .await
+            .unwrap();
+        assert!(matches!(closed, Ok(0) | Err(_)));
+    }
+}

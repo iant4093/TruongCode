@@ -98,7 +98,7 @@ async function key(key: string, options: KeyboardEventInit = {}, selector?: stri
 }
 function expectLocal() {
   expect(bridge.invoke.mock.calls.filter(([cmd]) => [
-    'send_prompt', 'send_prompt_to_session', 'steer_prompt', 'invoke_mcp_prompt',
+    'send_prompt', 'send_prompt_to_session', 'steer_prompt', 'steer_active_turn', 'steer_session_prompt', 'invoke_mcp_prompt',
     'complete_setup', 'cancel_turn', 'reply_permission',
   ].includes(cmd))).toEqual([]);
   expect(loadQueueStore()).toEqual({});
@@ -165,6 +165,22 @@ describe('composer credential actions', () => {
     } }));
     expect(container.querySelector('.permission-dialog')).not.toBeNull();
     expect(field('#secret-value')).toBeNull();
+    expectLocal();
+  });
+
+  it.each([false, true])('removes hidden setup arguments before an idle or busy submit (busy %s)', async (busy) => {
+    if (busy) displayed = snapshot({ busy, running_session_id: SESSION_ID, running_session_ids: [SESSION_ID] });
+    commands = [{ name: 'secret', builtin: false, template: 'Unexpected template', description: 'Custom', hint: null }];
+    await mount();
+    await type('keep this draft');
+    await type('\u200b/sEcReT\u2066inline-private');
+    expect(field().value).toBe('/secret ');
+    expectLocal();
+    await key('Enter', { altKey: busy });
+    expect(field('#secret-value').type).toBe('password');
+    expect(bridge.save).not.toHaveBeenCalled();
+    await key('Escape', {}, '#secret-value');
+    expect(field().value).toBe('keep this draft');
     expectLocal();
   });
 

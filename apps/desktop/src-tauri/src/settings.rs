@@ -110,7 +110,7 @@ pub fn canonical_effect(effect: &str) -> Result<&'static str, String> {
 
 /// Config keys that can carry an action in the `[permissions]` table. `bash` is
 /// the TUI/config alias for `shell`; writing `shell` removes both keys.
-fn permission_keys(action: &str) -> &'static [&'static str] {
+pub(crate) fn permission_keys(action: &str) -> &'static [&'static str] {
     match action {
         "read" => &["read"],
         "edit" => &["edit"],
@@ -123,6 +123,24 @@ fn permission_keys(action: &str) -> &'static [&'static str] {
         "browser" => &["browser"],
         _ => &[],
     }
+}
+
+pub(crate) fn check_single_permission_key(
+    permissions: &toml::Table,
+    action: &str,
+) -> Result<(), String> {
+    if permission_keys(action)
+        .iter()
+        .filter(|key| permissions.contains_key(**key))
+        .nth(1)
+        .is_some()
+    {
+        return Err(
+            "Both shell and bash are configured. Combine them before editing individual rules."
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 fn effect_from_value(value: &toml::Value) -> Option<&'static str> {
@@ -199,19 +217,19 @@ pub fn permission_setting(table: &toml::Table, action: &str) -> PermissionSettin
     let pattern_rules = permission_rules(table, action);
     let rule_count = u32::try_from(pattern_rules.len()).unwrap_or(u32::MAX);
     let permissions = table.get("permissions").and_then(toml::Value::as_table);
-    let mut value = None;
-    for key in permission_keys(action) {
-        if let Some(found) = permissions.and_then(|map| map.get(*key)) {
-            value = Some(found);
-            break;
-        }
-    }
+    // The canonical key still supplies the displayed default, but changing
+    // that default removes every alias. Never hide a second pattern table.
+    let mut values = permission_keys(action)
+        .iter()
+        .filter_map(|key| permissions.and_then(|map| map.get(*key)));
+    let value = values.next();
+    let other_table = values.any(toml::Value::is_table);
     match value {
         Some(toml::Value::String(raw)) => PermissionSettingDto {
             action: action.to_owned(),
             effect: canonical_effect(raw).unwrap_or("ask").to_owned(),
-            has_pattern_rules: false,
-            pattern_count: 0,
+            has_pattern_rules: other_table,
+            pattern_count: rule_count,
             rules: pattern_rules,
         },
         Some(toml::Value::Table(rules)) => {
@@ -237,8 +255,8 @@ pub fn permission_setting(table: &toml::Table, action: &str) -> PermissionSettin
         _ => PermissionSettingDto {
             action: action.to_owned(),
             effect: "ask".to_owned(),
-            has_pattern_rules: false,
-            pattern_count: 0,
+            has_pattern_rules: other_table,
+            pattern_count: rule_count,
             rules: pattern_rules,
         },
     }
@@ -1576,6 +1594,7 @@ impl LocalFeature {
 /// Build the settings overview from the global config path + parsed table.
 pub fn build_settings_overview(config_path: &Path, table: &toml::Table) -> SettingsOverview {
     SettingsOverview {
+        permission_revision: None,
         compaction: None,
         config_path: config_path.display().to_string(),
         title_model: title_model_setting(table),
@@ -2089,6 +2108,7 @@ pub fn add_permission_rule(
         );
     };
     let keys = permission_keys(action);
+    check_single_permission_key(permissions, action)?;
     let existing_key = keys
         .iter()
         .copied()
@@ -2158,6 +2178,7 @@ pub fn remove_permission_rule(
             "No pattern rules are configured for `{action}`; refresh and try again."
         ));
     };
+    check_single_permission_key(permissions, action)?;
     let Some(existing_key) = keys
         .iter()
         .copied()

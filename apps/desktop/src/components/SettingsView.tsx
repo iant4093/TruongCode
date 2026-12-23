@@ -123,6 +123,8 @@ export function SettingsView({
   overview,
   overviewLoading,
   overviewError,
+  permissionLocked,
+  requirePermissionRevision,
   projectApprovals,
   permissionPending,
   permissionError,
@@ -256,6 +258,8 @@ export function SettingsView({
   overview: SettingsOverview | null;
   overviewLoading: boolean;
   overviewError: string | null;
+  permissionLocked?: boolean;
+  requirePermissionRevision?: boolean;
   projectApprovals?: ProjectApprovalControls;
   permissionPending: string | null;
   permissionError: string | null;
@@ -348,7 +352,7 @@ export function SettingsView({
   onPopOut?: () => void;
   popOutBlocked?: boolean;
   onRefreshOverview: () => void;
-  onSetPermission: (action: string, effect: PermissionEffect) => void;
+  onSetPermission: (action: string, effect: PermissionEffect, replaceRevision?: string) => void;
   onAddPermissionRule: (
     action: string,
     pattern: string,
@@ -928,6 +932,9 @@ export function SettingsView({
 
           {activeTab === 'permissions' && (
             <PermissionsPanel
+              key={projectApprovals?.owner}
+              permissionLocked={permissionLocked}
+              requirePermissionRevision={requirePermissionRevision}
               phase={phase}
               busy={board.busy}
               locked={inFlight}

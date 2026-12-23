@@ -107,6 +107,7 @@ impl Row {
             Diff => ("Review live file changes", "Session", ""),
             Todos => ("Review session tasks", "Session", ""),
             Handoffs => ("Manage terminal chat handoffs", "System", ""),
+            Approvals => ("Review saved project approvals", "System", ""),
             Aside => ("Ask a side question", "Session", ""),
             Goal => ("Manage goal", "Session", ""),
             Editor => ("Edit in external editor", "Prompt", "Ctrl+X E"),
@@ -219,6 +220,9 @@ impl Row {
         }
         if !state.prompt_available() {
             return Some("Finish the pending decision first.");
+        }
+        if self.action == Action::Native(Approvals) && !state.allow_approvals() {
+            return Some(super::app::approvals::IDLE);
         }
         if self.action == Action::Native(Goal) && !state.goal_available() {
             return Some(super::goal::IDLE);
@@ -794,6 +798,7 @@ impl AppState {
                 Find | Timeline => self.open_navigation(native == Timeline, ""),
                 Diagnostics => self.open_diagnostics("", false),
                 Todos => self.open_todos(false),
+                Approvals => return self.request_approvals(false),
                 Handoffs => return self.request_handoffs(false),
                 Aside => return self.request_aside(false),
                 Goal => return self.request_goal(false),

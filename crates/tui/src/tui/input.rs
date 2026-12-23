@@ -726,6 +726,12 @@ impl AppState {
                 }
                 return self.request_aside(true);
             }
+            if super::app::approvals::command(&self.composer.text()) {
+                if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
+                    return Vec::new();
+                }
+                return self.request_approvals(true);
+            }
             if super::app::session_settings::command(&self.composer.text()) {
                 if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
                     return Vec::new();
@@ -743,6 +749,7 @@ impl AppState {
         if popup_open {
             if matches!(key.code, KeyCode::Enter | KeyCode::Tab)
                 && (self.init_selected()
+                    || self.command_selected(super::completions::BuiltinCommand::Approvals)
                     || self.command_selected(super::completions::BuiltinCommand::Review))
                 && (key.kind != KeyEventKind::Press || !key.modifiers.is_empty())
             {
@@ -1201,7 +1208,10 @@ impl AppState {
             return;
         }
         if !self.view.mouse_capture
-            || matches!(self.overlay, Overlay::Credentials(_) | Overlay::Handoffs(_))
+            || matches!(
+                self.overlay,
+                Overlay::Credentials(_) | Overlay::Handoffs(_) | Overlay::Approvals(_)
+            )
             || self.pending_question.is_some()
             || self.pending_secret.is_some()
         {
@@ -1710,6 +1720,9 @@ impl AppState {
         }
         if matches!(self.overlay, Overlay::Aside(_)) {
             return self.aside_key(key);
+        }
+        if matches!(self.overlay, Overlay::Approvals(_)) {
+            return self.approval_key(key);
         }
         if matches!(self.overlay, Overlay::Handoffs(_)) {
             return self.handoff_key(key);

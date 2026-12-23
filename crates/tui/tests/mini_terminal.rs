@@ -3677,6 +3677,81 @@ fn mini_pty_folder_selection_requires_the_complete_path_before_enter() {
 }
 
 #[test]
+fn terminal_project_approvals_require_visible_confirmation_and_stay_out_of_scrollback() {
+    use opencode_core::{PermissionAction, PermissionEffect};
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        let project = canonicalize_workspace(&root.path().join("project")).unwrap();
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            project.clone(),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let key = normalize_path(&project);
+        let record = db
+            .upsert_approval(
+                &key,
+                PermissionAction::Shell,
+                "PRIVATE_SHELL_MATCH",
+                PermissionEffect::Allow,
+            )
+            .unwrap();
+        term.send(b"/approvals\r");
+        term.wait("Saved project approvals");
+        term.wait("Run shell commands");
+        term.wait("Enter Review");
+        term.wait("\x1b[?25l");
+        // Even two decoded key presses are pre-approval input if they
+        // were already queued before this new confirmation was drawn.
+        term.send(b"\r\x19");
+        term.wait("Ctrl+Y Forget");
+        term.wait("\x1b[?25l");
+        term.resize(9, 26);
+        term.wait("Resize to review");
+        term.wait("\x1b[?25l");
+        term.send(b"\x19");
+        term.wait("\x1b[?25l");
+        term.resize(26, 104);
+        term.wait("Saved project approvals");
+        term.wait("Enter Review");
+        term.wait("\x1b[?25l");
+        assert_eq!(db.list_approvals(&key).unwrap(), [record]);
+        term.send(b"\r");
+        term.wait("Ctrl+Y Forget");
+        term.wait("\x1b[?25l");
+        term.send(b"\x19");
+        if mini {
+            term.wait("Scrollback on");
+        } else {
+            term.wait("\x1b[?25h");
+        }
+        assert!(db.list_approvals(&key).unwrap().is_empty());
+        term.shutdown();
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("PRIVATE_SHELL_MATCH"));
+        let public = Pty::primary(&term.bytes);
+        for hidden in [
+            "Saved project approvals",
+            "Run shell commands",
+            "Ctrl+Y Forget",
+            "Enter Review",
+        ] {
+            assert!(!public.contains(hidden), "{public}");
+        }
+    }
+}
+
+#[test]
 fn terminal_project_worktrees_require_visible_selection_and_return_to_the_same_project() {
     for mini in [true, false] {
         let root = tempfile::tempdir().unwrap();

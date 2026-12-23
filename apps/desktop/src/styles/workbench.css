@@ -7386,6 +7386,27 @@ html[data-resolved-scheme='light'] .move-target-glyph {
 .settings-approvals-confirm p { flex-basis: 100%; }
 .settings-approvals-confirm .button.button-danger-quiet { color: var(--danger-text); }
 
+#settings-panel-permissions .settings-error-row { flex-wrap: wrap; }
+#settings-panel-permissions .settings-error-row > span { flex: 1 1 180px; overflow-wrap: anywhere; }
+
+.permission-replace {
+  max-height: calc(100vh - 48px);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.permission-replace strong { display: block; color: var(--text-primary); margin-top: 6px; }
+.permission-replace .confirm-actions { flex-wrap: wrap; }
+
+:root:not([data-resolved-scheme='light']) .permission-replace .button-danger {
+  color: var(--danger-text);
+  border-color: var(--danger-text);
+  background: var(--danger-bg);
+}
+:root:not([data-resolved-scheme='light']) .permission-replace .button-danger:hover:not(:disabled) {
+  background: var(--surface-stage);
+}
+
 .settings-permission-card {
   margin-top: 12px;
   overflow: hidden;
@@ -7614,13 +7635,20 @@ html[data-resolved-scheme='light'] .move-target-glyph {
 }
 
 .settings-permission-rule-pattern {
-  overflow: hidden;
+  min-width: 0;
   color: var(--text-primary);
   font-family: var(--font-mono);
   font-size: 11px;
   line-height: 1.45;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Keep the distinguishing suffix visible before an individual removal. */
+@media (max-width: 560px) {
+  .settings-permission-rule { flex-wrap: wrap; }
+  .settings-permission-rule-pattern { flex-basis: 100%; }
+  .settings-permission-rule-arrow { display: none; }
 }
 
 .settings-permission-rule-arrow {

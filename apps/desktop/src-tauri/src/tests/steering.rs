@@ -1,0 +1,195 @@
+//! Deterministic barriers at the real permission boundary keep each
+//! scripted turn open until all owner and handoff checks have run.
+use super::*;
+use crate::app::steering::STALE;
+
+const CURRENT: &str = "current_steer_turn";
+const DELIVER: &str = "steer_active_turn";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steering_uses_the_visible_primary_turn_and_never_redirects_to_a_later_turn() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(write_tool_turn("first.txt", "first\n")),
+        ScriptedTurn::new(text_turn("first ok")),
+        ScriptedTurn::new(write_tool_turn("second.txt", "second\n")),
+        ScriptedTurn::new(text_turn("second ok")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (host, _sink) = start_runtime(&fixture).await;
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    app.manage(Arc::clone(&host));
+    let main = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let session = host.new_session().await.unwrap().session;
+    let target = json!({"workspace_path":workspace_key(&fixture.workspace),"session_id":session.id,"created_at":session.created_at});
+    let current = || invoke_ipc(&main, CURRENT, json!({"request":target}));
+    let args = |id: Uuid, text: &str| {
+        let mut request = target.clone();
+        request["turn_id"] = json!(id);
+        request["prompt"] = json!(text);
+        json!({"request":request})
+    };
+    for prompt in [
+        "/secret private",
+        "\u{200e}/connect=private",
+        "\u{ad}/SECRET\u{200b}private",
+    ] {
+        let error = host.send_prompt(prompt).await.unwrap_err();
+        assert!(!error.contains("private"));
+    }
+    assert_eq!(provider.request_count(), 0);
+    assert_eq!(current().unwrap(), Value::Null);
+    let idle = invoke_ipc(&main, "bootstrap", json!({})).unwrap();
+    assert_eq!(idle.get("steer_turn_id"), Some(&Value::Null));
+    let first = host
+        .send_prompt("first step")
+        .await
+        .unwrap()
+        .turn_id
+        .unwrap();
+    let pending = wait_for_pending_permission(&host).await;
+    assert_eq!(current().unwrap(), json!(first));
+    assert_eq!(host.bootstrap().await.unwrap().steer_turn_id, Some(first));
+    let refused = args(first, "never deliver this");
+    for label in ["settings", "chat-side"] {
+        let child = WebviewWindowBuilder::new(&app, label, Default::default())
+            .build()
+            .unwrap();
+        for (command, payload) in [
+            (CURRENT, json!({"request":target})),
+            (DELIVER, refused.clone()),
+        ] {
+            assert_eq!(
+                invoke_ipc(&child, command, payload).unwrap_err(),
+                "This command is unavailable from this window."
+            );
+        }
+    }
+    for (key, value) in [
+        ("session_id", json!(Uuid::new_v4())),
+        ("created_at", json!(session.created_at + 1)),
+        ("workspace_path", json!("/other")),
+    ] {
+        let mut wrong = target.clone();
+        wrong[key] = value.clone();
+        assert_eq!(
+            invoke_ipc(&main, CURRENT, json!({"request":wrong})).unwrap_err(),
+            STALE
+        );
+        let mut wrong = refused.clone();
+        wrong["request"][key] = value;
+        assert_eq!(invoke_ipc(&main, DELIVER, wrong).unwrap_err(), STALE);
+    }
+    let mut extra = refused.clone();
+    extra["request"]["model"] = json!("different");
+    assert!(invoke_ipc(&main, DELIVER, extra).is_err());
+    assert!(invoke_ipc(&main, DELIVER, args(first, "/goal pause")).is_err());
+    assert!(invoke_ipc(&main, DELIVER, args(first, "/btw status")).is_err());
+    assert_eq!(
+        invoke_ipc(&main, DELIVER, args(Uuid::new_v4(), "wrong turn")).unwrap_err(),
+        STALE
+    );
+
+    for prompt in [
+        "/secret private",
+        "\u{2066}/connect=private",
+        "\u{e0001}/CONNECT\u{200b}private",
+    ] {
+        assert!(!invoke_ipc(&main, DELIVER, args(first, prompt))
+            .unwrap_err()
+            .to_string()
+            .contains("private"));
+        assert!(host.steer_prompt(prompt).await.is_err());
+        assert!(host
+            .steer_session_prompt(&session.id.to_string(), prompt)
+            .await
+            .is_err());
+    }
+    let other = host.new_session().await.unwrap();
+    assert_eq!(other.steer_turn_id, None);
+    assert_eq!(current().unwrap_err(), STALE);
+    assert_eq!(
+        invoke_ipc(&main, DELIVER, refused.clone()).unwrap_err(),
+        STALE
+    );
+    let back = host.load_session(&session.id.to_string()).await.unwrap();
+    assert_eq!(back.steer_turn_id, Some(first));
+    assert_eq!(current().unwrap(), json!(first));
+    let text = "an accepted message from the first queue";
+    let accepted = invoke_ipc(&main, DELIVER, args(first, text)).unwrap();
+    assert_eq!(accepted["session_id"], json!(session.id));
+    let message = Uuid::parse_str(accepted["message_id"].as_str().unwrap()).unwrap();
+    assert!(host
+        .reply_permission(&pending.id.to_string(), PermissionDecision::Allow)
+        .await
+        .unwrap());
+    let finished = wait_until_idle(&host, EVENT_TIMEOUT).await;
+    assert_eq!(finished.steer_turn_id, None);
+    assert_eq!(current().unwrap(), Value::Null);
+    assert!(finished.messages.iter().any(|row| row.id == message
+        && row.role == Role::User
+        && row.parts == [MessagePart::text(text)]));
+    assert_eq!(
+        invoke_ipc(&main, DELIVER, refused.clone()).unwrap_err(),
+        STALE
+    );
+
+    let second = host
+        .send_prompt("next step")
+        .await
+        .unwrap()
+        .turn_id
+        .unwrap();
+    let next = wait_for_pending_permission(&host).await;
+    assert_ne!(first, second);
+    assert_eq!(current().unwrap(), json!(second));
+    assert_eq!(invoke_ipc(&main, DELIVER, refused).unwrap_err(), STALE);
+    assert!(host
+        .reply_permission(&next.id.to_string(), PermissionDecision::Allow)
+        .await
+        .unwrap());
+    let final_state = wait_until_idle(&host, EVENT_TIMEOUT).await;
+    let json = serde_json::to_string(&final_state.messages).unwrap();
+    assert!(!json.contains("never deliver this") && !json.contains("wrong turn"));
+    assert_eq!(json.matches(text).count(), 1);
+    assert_eq!(non_title_requests(&provider).len(), 4);
+    assert!(!provider
+        .requests()
+        .iter()
+        .any(|r| r.contains("never deliver this")));
+    host.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[test]
+fn steering_setup_actions_reject_credentials_without_shadowing_longer_names() {
+    use crate::app::chat_window::external_text;
+    for sep in [
+        " ",
+        "\t",
+        "\u{0}",
+        "\u{ad}",
+        "\u{180e}",
+        "\u{2065}",
+        "\u{feff}",
+        "\u{1d173}",
+        "\u{e007f}",
+    ] {
+        for name in ["/secret", "/connect", "/btw", "/goal"] {
+            assert!(!external_text(&format!("{sep}{name}{sep}private")));
+            assert!(!external_text(&format!("{sep}{name}=private")));
+        }
+    }
+    for text in [
+        "/connection",
+        "/secrets list",
+        "/goalkeeper x",
+        "look at /secret commands",
+    ] {
+        assert!(external_text(text), "{text}");
+    }
+}

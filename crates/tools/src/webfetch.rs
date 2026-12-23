@@ -148,8 +148,11 @@ impl Tool for WebfetchTool {
         }
 
         // The permission target is the exact URL string as supplied by the model.
-        ctx.check_permission(PermissionAction::Webfetch, args.url.clone())
-            .await?;
+        cancellable(
+            ctx,
+            ctx.check_permission(PermissionAction::Webfetch, args.url.clone()),
+        )
+        .await??;
 
         // HTTP failures must not echo URLs containing credentials, query
         // tokens, private paths or server-supplied redirect destinations.
@@ -165,11 +168,9 @@ impl Tool for WebfetchTool {
             .build()
             .map_err(|error| ToolError::Other(format!("failed to build HTTP client: {error}")))?;
 
-        let mut response = client
-            .get(parsed)
-            .header(ACCEPT, args.format.accept())
-            .send()
-            .await
+        let request = client.get(parsed).header(ACCEPT, args.format.accept());
+        let mut response = cancellable(ctx, request.send())
+            .await?
             .map_err(|error| map_request_error(&origin, timeout, error))?;
 
         let status = response.status();
@@ -204,9 +205,8 @@ impl Tool for WebfetchTool {
         }
 
         let mut body: Vec<u8> = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
+        while let Some(chunk) = cancellable(ctx, response.chunk())
+            .await?
             .map_err(|error| map_request_error(&origin, timeout, error))?
         {
             if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
@@ -216,9 +216,11 @@ impl Tool for WebfetchTool {
         }
 
         let bytes = body.len();
-        let converted = tokio::task::spawn_blocking(move || args.format.render(body, kind))
-            .await
-            .map_err(|_| ToolError::Other("Could not process the web response.".into()))??;
+        let converted = cancellable(ctx, async {
+            tokio::task::spawn_blocking(move || args.format.render(body, kind)).await
+        })
+        .await?
+        .map_err(|_| ToolError::Other("Could not process the web response.".into()))??;
         let (content, truncated) = truncate_to_byte_cap(converted, MAX_TOOL_OUTPUT_BYTES);
 
         Ok(ToolOutput {
@@ -235,6 +237,20 @@ impl Tool for WebfetchTool {
             truncated,
             images: Vec::new(),
         })
+    }
+}
+
+// Direct callers may keep polling after cancelling the turn. Drop an
+// outstanding permission or HTTP future promptly, even when nothing arrives.
+// A synchronous permission reply can cancel its own turn during this poll.
+async fn cancellable<T>(
+    ctx: &ToolContext,
+    work: impl std::future::Future<Output = T>,
+) -> Result<T, ToolError> {
+    tokio::select! {
+        biased;
+        _ = ctx.cancel.cancelled() => Err(ToolError::Cancelled),
+        value = work => if ctx.cancel.is_cancelled() {Err(ToolError::Cancelled)} else {Ok(value)},
     }
 }
 

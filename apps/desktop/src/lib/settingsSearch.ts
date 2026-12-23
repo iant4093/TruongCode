@@ -92,7 +92,7 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
   ],
   server: [['Server', 'connection local runtime status']],
   permissions: [
-    ['Permissions', 'allow deny ask approval rules glob read edit bash shell webfetch browser mcp'],
+    ['Permissions', 'allow deny ask approval rules replace global patterns glob read edit bash shell webfetch browser mcp'],
     ['Saved project approvals', 'review forget remove revoke reset always allow remembered paid classifications'],
   ],
   mcp: [['MCP servers', 'model context protocol remote local stdio oauth resources tools import']],

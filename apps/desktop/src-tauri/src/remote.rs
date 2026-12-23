@@ -126,6 +126,10 @@ impl RemoteBackend for AppRuntime {
             }
             let mut value = serde_json::to_value(snapshot)
                 .map_err(|error| format!("failed to encode state: {error}"))?;
+            // Local steering eligibility is not part of the paired protocol.
+            if let Some(fields) = value.as_object_mut() {
+                fields.remove("steer_turn_id");
+            }
             if let Some(turn) = turn {
                 value["active_turn_id"] = json!(turn);
             }

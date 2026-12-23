@@ -12925,7 +12925,14 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
     let overview = invoke_ipc(&webview, "get_settings_overview", json!({}))
         .expect("get_settings_overview IPC ok");
     let object = overview.as_object().expect("overview object");
-    assert_eq!(object.len(), 37, "exact overview keys: {object:?}");
+    assert_eq!(object.len(), 38, "exact overview keys: {object:?}");
+    let revision = object["permission_revision"]
+        .as_str()
+        .expect("permission receipt");
+    assert_eq!(revision.len(), 64);
+    assert!(revision
+        .bytes()
+        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
     assert_eq!(overview["compatible_skills"], false);
     assert_eq!(overview["compatible_skills_blocked"], false);
     assert_eq!(
@@ -37239,6 +37246,7 @@ mod mcp_apps;
 mod model_choice;
 mod move_review;
 mod opencode_settings;
+mod permission_settings;
 mod project_approvals;
 mod recordings;
 mod references;
@@ -37254,6 +37262,7 @@ mod session_imports;
 mod session_ownership;
 mod settings_window;
 mod stats;
+mod steering;
 mod task_replay;
 mod worker_activity;
 mod worker_guards;

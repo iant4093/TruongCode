@@ -596,6 +596,10 @@ pub struct CompactionOverview {
 /// `f32`, so the overview is `PartialEq` rather than `Eq`.)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SettingsOverview {
+    /// Main document receipt for the ordered global permission rules.
+    /// Offline and superseded overviews cannot authorize an edit.
+    #[serde(default)]
+    pub permission_revision: Option<String>,
     /// Populated from a live, authenticated runtime. Offline snapshots
     /// must not imply that a particular provider or context is available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1349,6 +1353,10 @@ pub struct WorkspaceSnapshot {
     pub reasoning_variants: Vec<ReasoningVariantDto>,
     /// `true` while a turn is running.
     pub busy: bool,
+    /// In-memory identity of this primary turn when it accepts targeted
+    /// steering. Null for drafts, workers, pending starts and stopping turns.
+    #[serde(default)]
+    pub steer_turn_id: Option<Uuid>,
     /// T56: session whose turn is currently running, or `None` when idle.
     /// May differ from `session` when another session is being viewed while
     /// the turn keeps running in the background (one running turn per
@@ -1407,6 +1415,10 @@ pub struct SessionDetail {
     /// another session than the one loaded here).
     #[serde(default)]
     pub busy: bool,
+    /// In-memory identity of this primary turn when it accepts targeted
+    /// steering. Null for drafts, workers, pending starts and stopping turns.
+    #[serde(default)]
+    pub steer_turn_id: Option<Uuid>,
     /// T56: session whose turn is currently running, if any. Lets the
     /// frontend keep the running-tab indicator and the "turn is running in
     /// another session" notice accurate after `load_session`.
@@ -1816,6 +1828,7 @@ mod tests {
             reasoning_effort: Some(ReasoningEffort::High),
             reasoning_variants: variants.clone(),
             busy: false,
+            steer_turn_id: None,
             running_session_id: None,
             running_session_ids: Vec::new(),
             foreground_shells: Vec::new(),
@@ -1836,6 +1849,7 @@ mod tests {
             "reasoning_effort",
             "reasoning_variants",
             "busy",
+            "steer_turn_id",
             "running_session_id",
             "session",
             "sessions",
@@ -1847,6 +1861,7 @@ mod tests {
         }
         assert_eq!(value["reasoning_effort"], "high");
         assert!(value["running_session_id"].is_null());
+        assert!(value["steer_turn_id"].is_null());
         assert_eq!(
             value["reasoning_variants"].as_array().map(Vec::len),
             Some(6)

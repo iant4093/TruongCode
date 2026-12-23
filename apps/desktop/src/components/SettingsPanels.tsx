@@ -1,9 +1,9 @@
-// Settings depth panels (T6.3): global Permissions editor (7 actions, Allow /
+// Settings depth panels (T6.3): global Permissions editor (9 actions, Allow /
 // Ask / Deny), global MCP server management (T13: add/edit/enable-disable/
 // remove with confirmation) and the keyboard-shortcuts reference. They sit
 // inside the tabbed SettingsView and keep the template's clean Codex Dark card
 // language.
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import {
   Check,
@@ -34,6 +34,7 @@ import { pickOpencodeMcpFile, previewOpencodeMcpImport } from '../contract';
 import { copyToClipboard } from '../lib/clipboard';
 import type { ProjectApprovalControls } from '../lib/projectApprovals';
 import { ApprovalReviewCard } from './ApprovalReviewCard';
+import { PermissionReplaceDialog, type PermissionReplacement } from './PermissionReplaceDialog';
 import { describeError } from '../lib/format';
 import {
   MAX_CHORDS_PER_ACTION,
@@ -66,7 +67,9 @@ import {
   permissionEffectLabel,
   permissionEffectMeta,
   permissionPatternNote,
+  permissionRevision,
   permissionRulesLabel,
+  reviewedPermission,
   validatePermissionPattern,
 } from '../lib/settings';
 import type { ShellPhase } from './Sidebar';
@@ -115,13 +118,13 @@ function ConfigPathRow({ path }: { path: string }) {
   );
 }
 
-function RetryRow({ error, onRetry }: { error: string; onRetry: () => void }) {
+function RetryRow({ error, onRetry, label = 'Retry' }: { error: string; onRetry: () => void; label?: string }) {
   return (
     <div className="error-banner settings-error-row" role="alert">
       <span>{error}</span>
-      <button type="button" className="button button-quiet settings-retry" onClick={onRetry}>
+      <button type="button" tabIndex={0} className="button button-quiet settings-retry" onClick={onRetry}>
         <RefreshCw size={13} aria-hidden="true" />
-        Retry
+        {label}
       </button>
     </div>
   );
@@ -147,9 +150,8 @@ function UnavailablePanel({ phase }: { phase: ShellPhase }) {
 /**
  * Expandable per-action pattern-rule editor (T19): lists the explicit global
  * rules in engine evaluation order with remove buttons, plus an inline add form
- * (pattern + effect). Validation mirrors the host; errors from the host land in
- * the panel-level error banner. The simple Allow/Ask/Deny control above still
- * replaces all rules for the action (with the warning note).
+ * (pattern + effect). A separate confirmation guards full-table replacements.
+ * Keep patterns out of the panel-level error banner and global notices.
  */
 function PermissionRuleEditor({
   action,
@@ -197,8 +199,8 @@ function PermissionRuleEditor({
     <div className="settings-permission-rules-panel" id={`permission-rules-${action}`}>
       {rules.length > 0 ? (
         <ul className="settings-permission-rule-list" aria-label={`${label} pattern rules`}>
-          {rules.map((rule) => {
-            const key = `${rule.pattern}\u0000${rule.effect}`;
+          {rules.map((rule, index) => {
+            const key = `${index}\u0000${rule.pattern}\u0000${rule.effect}`;
             return (
               <li key={key} className="settings-permission-rule" data-pattern={rule.pattern}>
                 <code className="settings-permission-rule-pattern">{rule.pattern}</code>
@@ -211,6 +213,7 @@ function PermissionRuleEditor({
                 <button
                   type="button"
                   className="icon-button settings-permission-rule-remove"
+                  tabIndex={0}
                   aria-label={`Remove pattern rule ${rule.pattern} (${permissionEffectLabel(rule.effect)})`}
                   title="Remove pattern rule"
                   disabled={disabled || removing !== null}
@@ -247,6 +250,7 @@ function PermissionRuleEditor({
           spellCheck={false}
         />
         <select
+          tabIndex={0}
           className="text-input settings-permission-effect-select"
           aria-label={`Effect for the new ${label} rule`}
           value={effect}
@@ -259,7 +263,7 @@ function PermissionRuleEditor({
             </option>
           ))}
         </select>
-        <button type="submit" className="button settings-permission-rule-add" disabled={disabled}>
+        <button type="submit" tabIndex={0} className="button settings-permission-rule-add" disabled={disabled}>
           {pending ? <Spinner size={12} /> : <Plus size={13} aria-hidden="true" />}
           Add rule
         </button>
@@ -283,6 +287,8 @@ export function PermissionsPanel({
   overview,
   loading,
   error,
+  permissionLocked = false,
+  requirePermissionRevision = false,
   projectApprovals,
   pendingAction,
   actionError,
@@ -299,11 +305,13 @@ export function PermissionsPanel({
   overview: SettingsOverview | null;
   loading: boolean;
   error: string | null;
+  permissionLocked?: boolean;
+  requirePermissionRevision?: boolean;
   projectApprovals?: ProjectApprovalControls;
   pendingAction: string | null;
   actionError: string | null;
   onRetry: () => void;
-  onSetPermission: (action: string, effect: PermissionEffect) => void;
+  onSetPermission: (action: string, effect: PermissionEffect, replaceRevision?: string) => void;
   onAddPermissionRule: (
     action: string,
     pattern: string,
@@ -315,19 +323,39 @@ export function PermissionsPanel({
     effect: PermissionEffect,
   ) => Promise<boolean>;
 }) {
-  const rows = overview?.permissions ?? [];
-  const disabled = busy || locked || pendingAction !== null;
-  // First action that already carries pattern rules opens by default so the
-  // rules are visible without a click; the user can collapse or open any other
-  // action. `undefined` = not initialized yet, `null` = all collapsed.
+  const revision = permissionRevision(overview, requirePermissionRevision);
+  const invalid = !!overview && (!revision || !Array.isArray(overview.permissions) ||
+    overview.permissions.length > PERMISSION_ACTION_META.length ||
+    overview.permissions.some((row) => !row || !reviewedPermission(overview, row.action)));
+  const disabled = busy || locked || loading || permissionLocked || invalid ||
+    error !== null || actionError !== null || pendingAction !== null;
+  const [replacement, setReplacement] = useState<PermissionReplacement | null>(null);
+  const origin = useRef<HTMLButtonElement | null>(null);
+  const panel = useRef<HTMLElement>(null);
+  const reviewing = !disabled && replacement && replacement.revision === revision ? replacement : null;
+
+  useLayoutEffect(() => { setReplacement(null); }, [overview, disabled]);
+  useLayoutEffect(() => {
+    if (!origin.current || reviewing || pendingAction) return;
+    const target = origin.current;
+    origin.current = null;
+    // After pointer dismissal, focus can fall back to this Settings panel.
+    // Never move it away from a control the user has since focused.
+    const active = document.activeElement;
+    if (!target.isConnected || (active !== document.body && active !== panel.current?.parentElement) ||
+        document.querySelector('[aria-modal="true"]')) return;
+    if (target.disabled) panel.current?.querySelector<HTMLButtonElement>('.settings-retry')?.focus();
+    else target.focus();
+  }, [reviewing, pendingAction]);
+
+  // Keep the first-open behaviour on legacy hosts. A reviewed replacement
+  // shows only counts and effects until the user asks to see patterns.
   const [expandedAction, setExpandedAction] = useState<string | null | undefined>(undefined);
-  useEffect(() => {
-    if (expandedAction !== undefined || overview === null) return;
-    setExpandedAction(overview.permissions.find((row) => row.rules.length > 0)?.action ?? null);
-  }, [overview, expandedAction]);
+  const visibleAction = expandedAction === undefined && revision === 'legacy' && !invalid
+    ? overview?.permissions.find((row) => row.rules.length > 0)?.action : expandedAction;
 
   return (
-    <section aria-labelledby="settings-permissions-title">
+    <section ref={panel} aria-labelledby="settings-permissions-title">
       <SectionTitle>
         <span id="settings-permissions-title">Permissions</span>
       </SectionTitle>
@@ -341,8 +369,8 @@ export function PermissionsPanel({
         ))}
       </div>
       <p className="settings-note">
-        Project rules only narrow. Global <strong>Deny</strong> is absolute. Allow / Ask / Deny
-        replaces pattern rules; use <strong>Pattern rules</strong> for exceptions.
+        These global rules apply to every project. Project rules can restrict them further.
+        Global <strong>Deny</strong> always wins. Use <strong>Pattern rules</strong> for exceptions.
       </p>
 
       {phase !== 'ready' ? (
@@ -353,19 +381,15 @@ export function PermissionsPanel({
           <span>Loading permissions…</span>
         </div>
       ) : error !== null && overview === null ? (
-        <RetryRow error={`Could not load permissions: ${error}`} onRetry={onRetry} />
+        <RetryRow error="Could not load permissions." onRetry={onRetry} />
       ) : overview === null ? (
         <RetryRow error="Permissions are not available yet." onRetry={onRetry} />
       ) : (
         <>
           <ConfigPathRow path={overview.config_path} />
-          {error !== null && (
-            <RetryRow error={`Could not refresh permissions: ${error}`} onRetry={onRetry} />
-          )}
-          {actionError !== null && (
-            <div className="error-banner settings-error-row" role="alert">
-              <span>{actionError}</span>
-            </div>
+          {!loading && (error !== null || actionError !== null || invalid) && (
+            <RetryRow label="Refresh permissions"
+              error={actionError ?? 'Could not verify the current permissions.'} onRetry={onRetry} />
           )}
           {busy && (
             <p className="settings-busy-note" role="status">
@@ -389,16 +413,17 @@ export function PermissionsPanel({
           <div className="card settings-permission-card">
             <div className="settings-permission-list">
               {PERMISSION_ACTION_META.map((meta) => {
-                const setting = rows.find((row) => row.action === meta.action);
+                const setting = reviewedPermission(overview, meta.action);
                 const current = (setting?.effect ?? 'ask') as PermissionEffect;
                 const currentMeta = permissionEffectMeta(current);
                 const patternNote = setting ? permissionPatternNote(setting) : null;
                 const rules = setting?.rules ?? [];
                 const rulesLabel = setting ? permissionRulesLabel(setting) : 'Pattern rules';
                 const hasPatternRules = setting?.has_pattern_rules ?? false;
-                const expanded = expandedAction === meta.action;
+                const expanded = visibleAction === meta.action;
                 const pending = pendingAction === meta.action;
-                const rowDisabled = disabled || rows.length === 0;
+                const rowDisabled = disabled || !setting;
+                const legacyTable = hasPatternRules && revision === 'legacy';
                 return (
                   <div
                     key={meta.action}
@@ -421,7 +446,9 @@ export function PermissionsPanel({
                           {meta.description}
                         </div>
                         {patternNote !== null && (
-                          <div className="settings-permission-pattern-note">{patternNote}</div>
+                          <div className="settings-permission-pattern-note" id={'pattern-note-' + meta.action}>
+                            {patternNote} {legacyTable ? 'Update the desktop app to replace these rules.' : 'Requires confirmation.'}
+                          </div>
                         )}
                       </div>
                       <div
@@ -439,22 +466,30 @@ export function PermissionsPanel({
                               role="radio"
                               aria-checked={selected}
                               aria-label={`${option.label} — ${option.hint}`}
-                              title={
-                                selected && hasPatternRules
-                                  ? `Replace all pattern rules with ${option.label}`
-                                  : option.hint
-                              }
+                              tabIndex={0}
+                              aria-haspopup={hasPatternRules ? 'dialog' : undefined}
+                              aria-describedby={hasPatternRules ? 'pattern-note-' + meta.action : undefined}
+                              title={hasPatternRules ? 'Review replacing pattern rules with ' + option.label : option.hint}
                               className={`settings-permission-choice is-${option.effect}${
                                 selected ? ' is-active' : ''
                               }`}
-                              disabled={rowDisabled}
-                              onClick={() => {
-                                if (rowDisabled) return;
-                                // Clicking the active choice normally is a no-op; with
-                                // pattern rules it replaces them with one catch-all rule.
-                                if (!selected || hasPatternRules) {
-                                  onSetPermission(meta.action, option.effect);
+                              disabled={rowDisabled || legacyTable}
+                              onKeyDown={(event) => {
+                                if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+                              }}
+                              onClick={(event) => {
+                                if (rowDisabled || legacyTable || reviewing || !revision || event.detail > 1) return;
+                                if (!hasPatternRules) {
+                                  if (!selected) onSetPermission(meta.action, option.effect);
+                                  return;
                                 }
+                                origin.current = event.currentTarget;
+                                setReplacement({
+                                  action: meta.action, effect: option.effect, revision, count: rules.length,
+                                  effects: PERMISSION_EFFECT_META.map(({ effect, label }) =>
+                                    rules.filter((rule) => rule.effect === effect).length + ' ' + label,
+                                  ).join(' · '),
+                                });
                               }}
                             >
                               {pending && selected && <Spinner size={12} />}
@@ -467,6 +502,7 @@ export function PermissionsPanel({
                     <div className="settings-permission-rules">
                       <button
                         type="button"
+                        tabIndex={0}
                         className="settings-permission-rules-toggle"
                         aria-expanded={expanded}
                         aria-controls={`permission-rules-${meta.action}`}
@@ -499,9 +535,15 @@ export function PermissionsPanel({
             </div>
           </div>
           <p className="settings-footnote">
-            Each click saves immediately. Adding a pattern keeps the current effect as the
-            catch-all.
+            Simple rules save immediately. Replacing pattern rules always requires confirmation.
           </p>
+          {reviewing && (
+            <PermissionReplaceDialog review={reviewing} onCancel={() => setReplacement(null)}
+              onConfirm={() => {
+                setReplacement(null);
+                onSetPermission(reviewing.action, reviewing.effect, reviewing.revision);
+              }} />
+          )}
         </>
       )}
     </section>

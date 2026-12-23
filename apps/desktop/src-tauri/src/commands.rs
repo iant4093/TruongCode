@@ -396,6 +396,24 @@ pub(crate) async fn stop_session_job(
         .await
 }
 
+/// Recover the live steering target for an already displayed chat.
+#[tauri::command]
+pub(crate) async fn current_steer_turn(
+    state: State<'_, Arc<AppRuntime>>,
+    request: crate::app::steering::Chat,
+) -> Result<Option<uuid::Uuid>, String> {
+    state.current_steer_turn(request).await
+}
+
+/// Steering cannot switch to a replacement turn, even in the same session.
+#[tauri::command]
+pub(crate) async fn steer_active_turn(
+    state: State<'_, Arc<AppRuntime>>,
+    request: crate::app::steering::Steer,
+) -> Result<SteerPromptResult, String> {
+    state.steer_active_turn(request).await
+}
+
 /// T55: steer the running turn. The prompt is injected at the next step
 /// boundary and persisted as a normal user message carrying `message_id`;
 /// the runner emits `steer_injected` when it is saved. Refused cleanly when no
@@ -667,7 +685,31 @@ pub async fn set_permission(
     action: String,
     effect: String,
 ) -> Result<SettingsOverview, String> {
-    state.inner().set_permission(&action, &effect).await
+    state.inner().set_simple_permission(&action, &effect).await
+}
+
+#[tauri::command]
+pub(crate) async fn set_permission_here(
+    state: State<'_, Arc<AppRuntime>>,
+    request: crate::app::permission_settings::DefaultEdit,
+) -> Result<SettingsOverview, String> {
+    state.set_permission_here(request).await
+}
+
+#[tauri::command]
+pub(crate) async fn add_permission_rule_here(
+    state: State<'_, Arc<AppRuntime>>,
+    request: crate::app::permission_settings::RuleEdit,
+) -> Result<SettingsOverview, String> {
+    state.edit_permission_rule_here(request, true).await
+}
+
+#[tauri::command]
+pub(crate) async fn remove_permission_rule_here(
+    state: State<'_, Arc<AppRuntime>>,
+    request: crate::app::permission_settings::RuleEdit,
+) -> Result<SettingsOverview, String> {
+    state.edit_permission_rule_here(request, false).await
 }
 
 /// Set the dedicated title-generation model (`null`/blank = Automatic); persists

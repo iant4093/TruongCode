@@ -126,6 +126,10 @@ impl AppState {
             }
             return;
         }
+        if let super::state::Overlay::Approvals(menu) = &mut self.overlay {
+            menu.disarm();
+            return;
+        }
         if let super::state::Overlay::Goal(menu) = &mut self.overlay {
             menu.error = Some("Type the objective here. Paste is disabled.");
             menu.invalidate();

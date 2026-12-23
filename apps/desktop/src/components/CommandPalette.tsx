@@ -108,6 +108,7 @@ import type { ClosedHit } from '../lib/closedTabs';
 import type { WorkerChoice } from '../lib/workerTranscript';
 
 const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
+  'add-file-selection': FileText,
   'search-commands': Command,
   'select-project': FolderSearch,
   'select-draft-workspace': GitFork,

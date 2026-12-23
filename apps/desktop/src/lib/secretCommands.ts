@@ -12,20 +12,23 @@ export interface SetupCommand {
   input: string;
 }
 
-const prefix = /^\s*\/(secret|connect)(?=$|[\s=])/i;
+// Match the native local-command boundary before the composer snapshots
+// history, expands a shadowing template, or stores a pending draft.
+const leading = /^[\s\p{Cc}\p{Cf}\u2065]+/u;
+const prefix = /^[\s\p{Cc}\p{Cf}\u2065]*\/(secret|connect)(?=$|[\s=\p{Cc}\p{Cf}\u2065])/iu;
 
 export function isSetupCommand(raw: string): boolean {
   return prefix.test(raw);
 }
 
 export function isSetupPrefix(raw: string): boolean {
-  const input = raw.trimStart().toLowerCase();
+  const input = raw.replace(leading, '').toLowerCase();
   return !!input && ('/secret'.startsWith(input) || '/connect'.startsWith(input));
 }
 
 // Keep side questions out of persistent composer history as well. This
 // parser never interprets a question as a setup command or credentials.
-const sidePrefix = /^[\s\p{Cc}\p{Cf}]*\/btw(?=$|[\s=\p{Cc}\p{Cf}])/iu;
+const sidePrefix = /^[\s\p{Cc}\p{Cf}\u2065]*\/btw(?=$|[\s=\p{Cc}\p{Cf}\u2065])/iu;
 
 export function sideCommand(raw: string): string | null {
   const match = sidePrefix.exec(raw);
@@ -36,7 +39,7 @@ export function sideCommand(raw: string): string | null {
 
 // A goal is managed locally until an explicit, separate review. Never
 // interpret the objective as a template argument, queue item or setup key.
-const goalPrefix = /^[\s\p{Cc}\p{Cf}]*\/goal(?=$|[\s=\p{Cc}\p{Cf}])/iu;
+const goalPrefix = /^[\s\p{Cc}\p{Cf}\u2065]*\/goal(?=$|[\s=\p{Cc}\p{Cf}\u2065])/iu;
 
 export function goalCommand(raw: string): string | null {
   const match = goalPrefix.exec(raw);
@@ -49,14 +52,14 @@ export function isPrivateCommand(raw: string): boolean {
 }
 
 export function isPrivatePrefix(raw: string): boolean {
-  const input = raw.trimStart().toLowerCase();
+  const input = raw.replace(leading, '').toLowerCase();
   return isSetupPrefix(raw) || (!!input && ('/btw'.startsWith(input) || '/goal'.startsWith(input)));
 }
 
 export function setupCommand(raw: string): SetupCommand | null {
   const match = prefix.exec(raw);
   if (!match) return null;
-  const action = match[1].toLowerCase() as SetupAction;
+  const action: SetupAction = match[1].toLowerCase() === 'connect' ? 'connect' : 'secret';
   const rest = raw.slice(match[0].length);
   const bare = !rest;
   // Accept an ASCII name only. A pasted second argument, assignment,
