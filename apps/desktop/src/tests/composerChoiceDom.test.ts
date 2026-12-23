@@ -46,20 +46,26 @@ function mount(initial: Partial<Props> = {}) {
     act(() => root.render(createElement(Composer, props)));
   }
   refresh({});
-  const input = host.querySelector('textarea')!;
-  act(() => {
-    input.focus();
-    // jsdom leaves the caret before a pre-filled token. Match a typed one.
-    input.setSelectionRange(input.value.length, input.value.length);
-  });
+  const field = () => host.querySelector('textarea')!;
+  function focusEnd() {
+    const current = field();
+    act(() => {
+      current.focus();
+      // jsdom leaves the caret before a pre-filled token. Match a typed one.
+      current.setSelectionRange(current.value.length, current.value.length);
+      current.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+  }
+  const input = field();
+  focusEnd();
   function key(key: string, modifiers: KeyboardEventInit = {}) {
     const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key, code: key, ...modifiers });
-    act(() => { input.dispatchEvent(event); });
+    act(() => { field().dispatchEvent(event); });
     return event.defaultPrevented;
   }
   const selected = () => host.querySelector<HTMLElement>('[role="option"][aria-selected="true"]');
   const unchanged = () => Object.entries(actions).forEach(([name, fn]) => expect(fn, name).not.toHaveBeenCalled());
-  return { host, input, refresh, key, selected, unchanged, ...actions };
+  return { host, input, field, focusEnd, refresh, key, selected, unchanged, ...actions };
 }
 
 it('tracks a reviewed file across another group arriving and updates the active descendant', () => {
@@ -154,18 +160,23 @@ it('keeps a cancelled composition bound to its prior menu and accepts a committe
 });
 
 it('discards stale state on a new draft, owner, session, workspace or history restoration', () => {
-  const { refresh, selected, key, input, unchanged } = mount();
+  const { refresh, selected, key, field, focusEnd, unchanged } = mount();
   for (const change of [
     { fileMentionOwner: 'generation-b' }, { sessionId: SESSION_ID_2 },
     { workspacePath: '/other' }, { historySignal: 1 }, { value: '@a' },
   ]) {
-    key('ArrowDown');
+    const before = field();
+    expect(key('ArrowDown'), JSON.stringify(change)).toBe(true);
+    expect(selected()?.textContent, JSON.stringify(change)).toBe('beta');
     refresh({ files: [] });
     expect(selected()).toBeNull();
     refresh({ ...change, files });
     expect(selected()?.textContent).toBe('alpha');
+    const newEditor = 'fileMentionOwner' in change || 'sessionId' in change || 'workspacePath' in change;
+    expect(before.isConnected).toBe(!newEditor);
+    if (newEditor) focusEnd();
   }
-  expect(input.value).toBe('@a');
+  expect(field().value).toBe('@a');
   unchanged();
 });
 

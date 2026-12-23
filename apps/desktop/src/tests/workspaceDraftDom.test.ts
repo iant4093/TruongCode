@@ -273,6 +273,28 @@ describe('pending project drafts', () => {
     expectNoSideEffects();
   });
 
+  it('retires the native undo stack when changing projects and ignores a detached field’s late edit', async () => {
+    saveWorkspaceDrafts({ entries: [alpha, bravo].map(workspace => ({ workspace, text: 'Same draft' })) });
+    await mount();
+    const original = input();
+    await project(bravo);
+    const second = input();
+    expect(original.isConnected).toBe(false);
+    expect(second).not.toBe(original);
+    await act(async () => {
+      original.dispatchEvent(new InputEvent('beforeinput', { inputType: 'historyUndo', bubbles: true }));
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(original, 'Stale project edit');
+      original.dispatchEvent(new InputEvent('input', { inputType: 'historyUndo', bubbles: true }));
+    });
+    expect(second.value).toBe('Same draft');
+    await project(alpha);
+    expect(second.isConnected).toBe(false);
+    expect(input()).not.toBe(original);
+    expect(input().value).toBe('Same draft');
+    expect(JSON.stringify(localStorage)).not.toContain('Stale project edit');
+    expectNoSideEffects();
+  });
+
   it('keeps the current editor location until the delayed session actually opens', async () => {
     const first = session();
     const second = session({ id: SESSION_ID_2, title: 'Second' });
@@ -288,12 +310,15 @@ describe('pending project drafts', () => {
     const text = 'wrapped\n'.repeat(50);
     await type(text);
     const row = (id: string) => '.session-row[data-session-id="' + id + '"]';
+    const leaving = input();
     input().scrollTop = 14;
     await click(row(second.id));
+    expect(input()).toBe(leaving);
     expect(input().value).toBe(text);
     input().setSelectionRange(36, 48, 'backward');
     input().scrollTop = 119;
     await act(async () => resume());
+    expect(leaving.isConnected).toBe(false);
     expect(input().value).toBe('');
     await type('short');
     input().setSelectionRange(1, 3, 'forward');
@@ -507,6 +532,33 @@ describe('pending project drafts', () => {
     expect(loadAccessModes()).toEqual({ [SESSION_ID]: 'acceptEdits' });
     expect(draftAt(loadWorkspaceDrafts(), alpha)).toBeUndefined();
     expect(draftAt(loadWorkspaceDrafts(), bravo)).toEqual({ workspace: bravo, text: 'Other project', queue });
+  });
+
+  it('keeps the focused follow-up editor, composition and selection through a verified first send', async () => {
+    let admit!: () => void;
+    bridge.send.mockImplementationOnce(() => new Promise(resolve => {
+      admit = () => resolve({ session_id: SESSION_ID, created_workspace: alpha, created_session_at: 100 });
+    }));
+    await mount();
+    await type('First prompt');
+    await enter();
+    const field = input();
+    await act(async () => {
+      field.focus();
+      field.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    });
+    await type('Follow up 漢字');
+    field.setSelectionRange(2, 7, 'backward');
+    expect(field.dataset.composing).toBe('true');
+    await act(async () => admit());
+    expect(input()).toBe(field);
+    expect(document.activeElement).toBe(field);
+    expect(field.value).toBe('Follow up 漢字');
+    expect(field.dataset.composing).toBe('true');
+    expect([field.selectionStart, field.selectionEnd, field.selectionDirection]).toEqual([2, 7, 'backward']);
+    await act(async () => { field.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+    expect(field.dataset.composing).toBeUndefined();
+    expect(bridge.send).toHaveBeenCalledTimes(1);
   });
 
   it('clears a retained first prompt before adoption and never migrates private recovery rows', async () => {

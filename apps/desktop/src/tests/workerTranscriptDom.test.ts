@@ -2073,6 +2073,7 @@ describe('automatic delivery during inline queue edits', () => {
     ['save', 1, 'Original', 'Updated in the queue'],
   ] as const)('holds the whole queue after a missed turn, including after %s on row %i', async (action, index, head, tail) => {
     await setup();
+    const draft = container.querySelector<HTMLTextAreaElement>('.composer-input')!;
     const input = await start(index);
     await finish();
     expectNoSubmissions();
@@ -2083,6 +2084,8 @@ describe('automatic delivery during inline queue edits', () => {
     expect(container.querySelector('.followup-queue-note')?.textContent).toContain('Send next');
     await click('.followup-queue-edit-' + action);
     expect(field()).toBeNull();
+    expect(input.isConnected).toBe(false);
+    expect(container.querySelector('.composer-input')).toBe(draft);
     expect(saved()).toEqual([head, tail]);
     // A second natural completion, and Alt+Enter in a different input, must
     // not implicitly send the old or new version of an interrupted edit.

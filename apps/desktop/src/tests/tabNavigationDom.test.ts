@@ -141,8 +141,28 @@ describe('keyboard tab loads', () => {
     await press('F2', { code: 'F2' });
     await finish(beta);
     expect(active()).toBe('Beta2');
+    expect(document.activeElement).toBe(composer());
     expect(loads()).toEqual([beta.id]);
   });
+
+  it.each(['blur editor', 'switch focus', 'switch back'])(
+    'abandons queued hops after a user focus change (%s) across a replaced editor', async (reason) => {
+      await mount();
+      const original = composer();
+      await next();
+      await next(true);
+      await act(async () => {
+        if (reason === 'blur editor') original.blur();
+        else tab('Alpha').focus();
+        if (reason === 'switch back') original.focus();
+      });
+      await finish(beta);
+      expect(original.isConnected).toBe(false);
+      expect(composer().value).toBe('B draft');
+      expect(active()).toBe('Beta');
+      expect(loads()).toEqual([beta.id]);
+      expect(document.activeElement).toBe(reason === 'switch focus' ? tab('Alpha') : document.body);
+    });
 
   it('returns to the exact origin after reversing during the first load', async () => {
     await mount();

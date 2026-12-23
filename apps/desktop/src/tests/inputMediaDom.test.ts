@@ -2085,6 +2085,7 @@ it.each(['late', 'bootstrap', 'replacement', 'legacy'] as const)(
     await enter();
     expect(sent).toHaveLength(1);
     await type('Follow up');
+    const followUp = input();
     expect(await textTransfer('drop', 'Staged follow-up only')).toBe(true);
     expect(count()).toBe(1);
     if (delivery === 'bootstrap') {
@@ -2099,6 +2100,7 @@ it.each(['late', 'bootstrap', 'replacement', 'legacy'] as const)(
       });
     }
     expect(count()).toBe(delivery === 'replacement' || delivery === 'legacy' ? 0 : 1);
+    expect(followUp.isConnected).toBe(delivery !== 'replacement' && delivery !== 'legacy');
     expect(input().value).toBe('Follow up');
     expect(JSON.stringify(localStorage)).not.toContain('Staged follow-up only');
     expect(sent).toHaveLength(1);

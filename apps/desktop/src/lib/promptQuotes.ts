@@ -52,7 +52,7 @@ function excerpt(block: string): PromptPart {
 /** A presentation hint only. Typed Markdown can be identical to a composed
  * quote. Never infer who wrote a passage, identify a comment, follow a path
  * or derive an action from the label. Preserve every plain span in order. */
-export function promptQuotePreview(text: string): PromptPart[] | null {
+function quotedPromptParts(text: string): PromptPart[] | null {
   if (!text.startsWith(header + '> [')) return null;
   const prefix = text.slice(0, prefixBudget);
   const result: PromptPart[] = [{ kind: 'plain', text: header }];
@@ -75,13 +75,39 @@ export function promptQuotePreview(text: string): PromptPart[] | null {
     const block = prefix.slice(start, end);
     if (block.length > blockBudget || !canonical(block)) break;
     prose(start, true);
-    result.push(excerpt(block));
+    result.push({ kind: 'quote', text: block });
     last = end;
     const separator = prefix.indexOf('\n\n> [', end);
     if (separator < 0 || separator + 2 - end > betweenBudget) break;
     start = separator + 2;
   }
-  if (!result.some(part => part.kind === 'excerpt')) return null;
+  if (last === header.length) return null;
   prose(text.length, false);
   return result;
+}
+
+export function promptQuotePreview(text: string): PromptPart[] | null {
+  const parts = quotedPromptParts(text)?.map(part => part.kind === 'quote' ? excerpt(part.text) : part);
+  return parts?.some(part => part.kind === 'excerpt') ? parts : null;
+}
+
+/** Use unmarked words for the message picker's initial excerpt. Keep the
+ * full label for literal searches, including matches inside the quote.
+ * Unlike the bubble, even a single quoted line can fill the entire row. */
+export function quotedPromptProse(text: string): string | undefined {
+  const parts = quotedPromptParts(text);
+  if (!parts) return undefined;
+  let prose = '';
+  for (const part of parts.slice(1)) {
+    if (part.kind !== 'plain') continue;
+    let separator = prose ? ' … ' : '… ';
+    for (const word of part.text.matchAll(/\S+/gu)) {
+      // Keep a little more than findSnippet's 52-unit display window so
+      // it can align at a grapheme boundary when the row becomes visible.
+      prose += separator + word[0].slice(0, 96);
+      if (prose.length >= 96) return prose.slice(0, 96).replace(/[\uD800-\uDBFF]$/, '');
+      separator = ' ';
+    }
+  }
+  return prose || undefined;
 }

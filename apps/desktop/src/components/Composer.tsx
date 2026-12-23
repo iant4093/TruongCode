@@ -279,6 +279,7 @@ function ComposerImpl({
   attachReferenceRef,
   fileMentionRef,
   fileMentionOwner,
+  editorOwner,
   viewport,
   composeTarget,
   ownsDictation,
@@ -391,6 +392,8 @@ function ComposerImpl({
   attachReferenceRef?: Ref<ReferenceCommand>;
   fileMentionRef?: Ref<(path: string) => FileMentionTarget | null>;
   fileMentionOwner?: string | null;
+  /** The browser's native undo stack belongs to this draft alone. */
+  editorOwner?: number;
   viewport?: ComposerViewport;
   composeTarget?: Ref<ComposeTarget>;
   /** Issued only to a primary prompt. Changes on every owner or input revision. */
@@ -580,6 +583,7 @@ function ComposerImpl({
   } | null;
 }) {
   const modelLabel = modelDisplayLabel(models, modelId);
+  const editorKey = editorOwner ?? JSON.stringify([workspacePath, sessionId, fileMentionOwner]);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const popupRef = useRef<HTMLDivElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -675,7 +679,7 @@ function ComposerImpl({
       directoryBefore.current = null;
       beforeInput.current = null;
     };
-  }, [hasMarks, sessionId, workspacePath, fileMentionOwner, attachmentHistory]);
+  }, [hasMarks, sessionId, workspacePath, fileMentionOwner, editorKey, attachmentHistory]);
   useLayoutEffect(() => () => attachmentHistory.clear(), [fileMentionOwner, attachmentHistory]);
   const queueErrors = attachments.every(isPendingImage) ? IMAGE_ERRORS : ATTACHMENT_ERRORS;
   const [accessOpen, setAccessOpen] = useState(false);
@@ -696,8 +700,8 @@ function ComposerImpl({
     viewport?: ComposerViewport;
     saved?: ReturnType<ComposerViewport['take']>;
   } | null>(null);
-  // The ref changes only on navigation. React detaches it before replacing
-  // the textarea value, when its previous scroll range is still available.
+  // Save while the outgoing field still has its scroll range. On a verified
+  // first send the new viewport is bound to the original, still-live field.
   const bindEditor = useCallback((field: HTMLTextAreaElement | null) => {
     if (!field) return;
     textareaRef.current = field;
@@ -1182,13 +1186,15 @@ function ComposerImpl({
 
   useLayoutEffect(() => {
     resize();
-  }, [value, resize]);
+  }, [value, resize, editorKey]);
 
   useLayoutEffect(() => {
-    const field = textareaRef.current;
-    if (!viewport || !field) return;
+    // A verified new chat can arrive mid-keystroke in a follow-up. Keep
+    // the live caret and IME session when its existing editor is retained.
     setComposing(false);
-    const saved = mounted.current?.saved;
+    const field = textareaRef.current;
+    if (!mounted.current?.viewport || !field) return;
+    const saved = mounted.current.saved;
     const end = field.value.length;
     if (!end) return;
     // Set selection before the offset. The native scrollTop setter clamps to
@@ -1196,7 +1202,7 @@ function ComposerImpl({
     field.setSelectionRange(saved?.start ?? end, saved?.end ?? end, saved?.direction);
     setCaret(saved?.start ?? end);
     field.scrollTop = saved?.top ?? 0;
-  }, [viewport]);
+  }, [editorKey]);
 
   // Place the caret after an `@` file insertion once React has written the new
   // draft into the textarea.
@@ -1548,13 +1554,12 @@ function ComposerImpl({
     setPlusBusy(null);
     setPreview(null);
     setAccessOpen(false);
-    setComposing(false);
     attachmentHistory.clear();
     return () => {
       reader.current?.release();
       reader.current = null;
     };
-  }, [sessionId, workspacePath, attachmentHistory]);
+  }, [sessionId, workspacePath, editorKey, attachmentHistory]);
 
   function reviewWorkspaceFile() {
     const field = textareaRef.current;
@@ -3095,6 +3100,7 @@ function ComposerImpl({
           </button>
         </div>}
         <textarea
+          key={editorKey}
           ref={bindEditor}
           id={sizeId + '-field'}
           className="composer-input"

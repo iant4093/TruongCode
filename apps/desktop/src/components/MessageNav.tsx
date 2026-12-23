@@ -172,7 +172,7 @@ export function MessageNav({ pickerKeymap, readingKeys, rows, onPick, onDismiss,
             const plain = !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey;
             if (e.key === 'Enter') {
               e.preventDefault();
-              if (fork && (!plain || e.repeat)) return;
+              if (e.repeat || (fork && !plain)) return;
               if (current) onPick(current.turnId);
               else if (full) fork.onFull();
             } else if (plain && (e.key === 'PageDown' || e.key === 'PageUp')) {

@@ -34,7 +34,7 @@ function sameOrder(tabs: readonly OpenTab[], order: readonly OpenTab[]) {
  * No debounce, speculative loads or persisted keyboard history. */
 export class KeyboardTabLoad {
   private readonly controller = new AbortController();
-  private readonly anchor = document.activeElement;
+  private anchor = document.activeElement;
   private queued: QueuedTab | null = null;
 
   constructor(readonly target: TabDestination, keymap: EffectiveKeymap, mac: boolean) {
@@ -64,6 +64,15 @@ export class KeyboardTabLoad {
     this.controller.abort();
   };
 
+  // A confirmed hop can replace the focused textarea before the next
+  // keyboard destination loads. Accept only that exact detachment. Any
+  // focus change, edit or pointer action still cancels through the listeners.
+  releaseEditor(field: HTMLTextAreaElement) {
+    if (this.anchor === field && !field.isConnected && document.activeElement === document.body) {
+      this.anchor = document.body;
+    }
+  }
+
   get current() {
     return !this.controller.signal.aborted && !document.hidden && document.activeElement === this.anchor;
   }
@@ -72,7 +81,7 @@ export class KeyboardTabLoad {
     return this.queued !== null;
   }
 
-  focus = () => this.current && (!this.queued || this.queued.destination.sessionId === this.target.sessionId) &&
+  focus = () => this.current && !this.queued &&
     (this.anchor === document.body || this.anchor?.matches('.composer-input') === true);
 
   pick(tabs: readonly OpenTab[], pick: TabPick, resolve: (id: string) => TabDestination | undefined) {

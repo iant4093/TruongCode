@@ -1126,6 +1126,8 @@ interface AppState {
   pendingAttachments: PendingAttachment[];
   attachmentRead: symbol | null;
   composerOwner: number;
+  /** One native textarea per draft. A confirmed first send keeps its editor. */
+  composerEditor: number;
   composerRevision: number;
   movingShells?: ShellTarget[];
   movedShells?: ShellTarget;
@@ -2091,6 +2093,7 @@ function initialAppState(): AppState {
     pendingAttachments: [],
     attachmentRead: null,
     composerOwner: 0,
+    composerEditor: 0,
     composerRevision: 0,
     rejected: [],
     sendingTurnId: null,
@@ -2350,6 +2353,13 @@ export function App() {
   const settlingFailures = useRef(new Set<TabFailure>());
   const keyboardTab = useRef<{ load: KeyboardTabLoad; valid: (s: AppState) => boolean } | null>(null);
   useEffect(() => () => keyboardTab.current?.load.cancel(), []);
+  const departingEditor = useRef<{ key: number; field: HTMLTextAreaElement } | null>(null);
+  useLayoutEffect(() => {
+    const previous = departingEditor.current;
+    if (previous?.key !== state.composerEditor) return;
+    departingEditor.current = null;
+    keyboardTab.current?.load.releaseEditor(previous.field);
+  }, [state.composerEditor]);
   const [draftBook, setDraftBook] = useState(() => loadWorkspaceDrafts());
   const draftBookRef = useRef(draftBook);
   const [draftQueues] = useState(() => new WorkspaceDraftQueues());
@@ -2400,7 +2410,7 @@ export function App() {
   const fileMentionEpoch = useRef(0);
   const directoryIntent = useRef<DirectoryIntent | null>(null);
   const draftRead = useRef<AttachmentRead | null>(null);
-  const update = useCallback((updater: (current: AppState) => AppState) => {
+  const update = useCallback((updater: (current: AppState) => AppState, adoptedDraftOwner?: number) => {
     let next = updater(ref.current);
     if (next === ref.current) return;
     // A partial refresh or hidden-board cache cannot downgrade a current host.
@@ -2818,6 +2828,15 @@ export function App() {
         (next.sideQuestion || next.goalSession || next.workspaceStats || next.workerActivity || next.sessionJobs || currentPermission(next.board.permissions))) {
       next = { ...next, focusSignal: previous.focusSignal };
     }
+    if (changedOwner || previous.board.activeSession?.created_at !== next.board.activeSession?.created_at) {
+      // Native undo can replay an earlier chat's edits into a reused textarea,
+      // even when the drafts have identical text. Only the confirmed creation
+      // receipt below can continue editing in the same field across owners.
+      const adopting = adoptedDraftOwner === previous.composerOwner && previous.board.activeSessionId === null &&
+        previous.board.workspacePath === next.board.workspacePath && next.board.activeSession?.parent_id === null &&
+        next.board.activeSessionId === next.board.activeSession.id;
+      if (!adopting) next = { ...next, composerEditor: previous.composerEditor + 1 };
+    }
     if (changedOwner) {
       // Opening or closing setup retires pending reads, but the same tab's
       // draft can keep its staged content. Media limits and fees are reviewed
@@ -3054,6 +3073,12 @@ export function App() {
     // Once interrupted, the queued keyboard switch must stay cancelled.
     const pending = keyboardTab.current;
     if (pending && next.pendingSessionId !== null && !pending.valid(next)) pending.load.cancel();
+    if (previous.composerEditor !== next.composerEditor) {
+      const field = document.activeElement;
+      departingEditor.current = pending?.valid(previous) && next.board.activeSessionId === pending.load.target.sessionId &&
+        field instanceof HTMLTextAreaElement && field.matches('.composer-input')
+        ? { key: next.composerEditor, field } : null;
+    }
     if (changedOwner) lastAllowed.current = null;
     if (previous.board.permissions !== next.board.permissions) {
       for (const item of previous.board.permissions) {
@@ -3487,6 +3512,7 @@ export function App() {
       replaced: false, early: [], needsSync: false,
     };
     const checkout = checkoutIntent(ref.current);
+    const draftOwner = ref.current.composerOwner;
     firstSendRef.current = first;
     try {
       const result = await send();
@@ -3539,7 +3565,7 @@ export function App() {
           : adoptSentSession(s.board, id, result.created_session_at),
         chatDocks: adoptDraftDock(s.chatDocks, first.workspace, id),
         sourceComments: adoptSourceComments(s.sourceComments, first.workspace, id),
-      }));
+      }), draftOwner);
       const migrated = migrateNewThreadData(id, destination);
       void rememberCheckout(checkout, first.workspace);
       // Only the confirmed root's early stream may fill this turn. An early
@@ -13199,7 +13225,9 @@ export function App() {
       update((s) => ({
         ...s,
         view: 'workbench',
-        ...returningTabFocus(s),
+        // A deferred duplicate keyboard hop reaches the already loaded
+        // session. Transfer focus only after its exact view is active.
+        ...(localTab && localFocus?.() ? sessionEntryFocus()(s, tab.sessionId) : returningTabFocus(s)),
         projectMenuAnchor: null,
         sessionMenu: null,
         searchInitialQuery: '',
@@ -16761,7 +16789,7 @@ export function App() {
   // overwritten until the user edits, sends, or switches sessions.
   const handleDraftChange = useCallback((input: string, media?: MediaChange, edit?: DirectoryEdit) => {
     const current = ref.current;
-    if (current.forkRequest || current.retainedSubmission) return;
+    if (state.composerEditor !== current.composerEditor || current.forkRequest || current.retainedSubmission) return;
     if (edit && (edit.before !== current.draft || state.composerOwner !== current.composerOwner ||
         state.preferences.activeTabId !== current.preferences.activeTabId ||
         (edit.files && edit.files !== current.composerMenu?.files))) return;
@@ -16783,7 +16811,7 @@ export function App() {
     );
     directoryIntent.current = edit && input === next && ref.current.draft === next &&
       current.composerOwner === ref.current.composerOwner ? advanceDirectoryIntent(previous, next, edit) : null;
-  }, [update, state.composerOwner, state.preferences.activeTabId]);
+  }, [update, state.composerEditor, state.composerOwner, state.preferences.activeTabId]);
 
   /**
    * Replace the staged attachment list (composer picker/paste/drop/remove).
@@ -22266,6 +22294,7 @@ export function App() {
               attachReferenceRef={attachReferenceRef}
               fileMentionRef={fileMentionRef}
               fileMentionOwner={state.composerOwner + '/' + state.preferences.activeTabId}
+              editorOwner={state.composerEditor}
               viewport={composerViewport}
               goalIndicator={goalIndicator}
               todoIndicator={todoIndicator}

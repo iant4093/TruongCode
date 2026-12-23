@@ -1,6 +1,7 @@
 import { findSnippet } from './find';
 import type { TurnView } from './ledger';
 import { historyContext } from './localContextHistory';
+import { quotedPromptProse } from './promptQuotes';
 
 type PromptTurn = Pick<TurnView, 'id' | 'request' | 'steerPending'>;
 
@@ -8,6 +9,8 @@ export interface PromptRow {
   turnId: string;
   number: number;
   label: string;
+  /** Display only. Keep the entire visible prompt searchable in label. */
+  prose?: string;
   createdAt: number | null;
 }
 
@@ -32,10 +35,13 @@ export function promptRows(turns: readonly PromptTurn[]): PromptRow[] {
     if (!prompt || turn.steerPending) continue;
     const attachments = prompt.attachments ?? prompt.images ?? [];
     const history = historyContext(prompt);
-    const text = (history?.prompt ?? prompt.text).trim().replace(/\s+/g, ' ');
+    const visible = history?.prompt ?? prompt.text;
+    const text = visible.trim().replace(/\s+/g, ' ');
+    const prose = quotedPromptProse(visible);
     const label = text || history?.files[0]?.name || attachments[0]?.name ||
       (attachments.length ? 'Image attachment' : 'User message');
-    rows.push({ turnId: turn.id, number: rows.length + 1, label, createdAt: prompt.createdAt });
+    rows.push({ turnId: turn.id, number: rows.length + 1, label, createdAt: prompt.createdAt,
+      ...(prose ? { prose } : {}) });
   }
   return rows;
 }
@@ -106,7 +112,10 @@ export function preparePromptSearch(rows: readonly PromptRow[]) {
       // excerpt until this option actually enters the visible list.
       matches.push({
         row, numbered,
-        get snippet() { return findSnippet(row.label, start, end, ascii ? 'ascii' : 'grapheme'); },
+        get snippet() {
+          if (index < 0 && row.prose) return findSnippet(row.prose, 0, 0);
+          return findSnippet(row.label, start, end, ascii ? 'ascii' : 'grapheme');
+        },
       });
     }
     return matches;
