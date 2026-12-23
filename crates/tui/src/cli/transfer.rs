@@ -79,6 +79,12 @@ use opencode_storage::repository::{
     NewSession, SessionDeleteReview, SessionRecord, SqliteRepository, StorageError,
 };
 
+/// Local session dates must be nonnegative and representable by the
+/// WebView and OpenCode (ECMAScript TimeClip, in epoch milliseconds).
+pub fn valid_import_timestamp(millis: i64) -> bool {
+    (0..=8_640_000_000_000_000).contains(&millis)
+}
+
 /// Maximum accepted import payload (32 MiB), aligned with the T20 export cap.
 pub const MAX_SESSION_IMPORT_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum number of messages accepted in one import.
@@ -735,8 +741,14 @@ pub fn parse_session_import(json: &str) -> Result<ParsedSessionImport, TransferE
         }
     }
 
-    if envelope.session.created_at.is_some_and(|value| value < 0)
-        || envelope.session.updated_at.is_some_and(|value| value < 0)
+    if envelope
+        .session
+        .created_at
+        .is_some_and(|value| !valid_import_timestamp(value))
+        || envelope
+            .session
+            .updated_at
+            .is_some_and(|value| !valid_import_timestamp(value))
     {
         return Err(invalid(
             "the session export has an invalid session timestamp",
@@ -770,7 +782,7 @@ pub fn parse_session_import(json: &str) -> Result<ParsedSessionImport, TransferE
     for (index, message) in envelope.messages.into_iter().enumerate() {
         let position = index + 1;
         let created_at = match message.created_at {
-            Some(value) if value < 0 => {
+            Some(value) if !valid_import_timestamp(value) => {
                 return Err(invalid(format!(
                     "message {position} has an invalid timestamp"
                 )))
@@ -1170,6 +1182,39 @@ mod tests {
     use super::*;
     use opencode_core::document::MAX_DOCUMENT_BYTES;
     use opencode_core::image::encode_base64;
+
+    #[test]
+    fn portable_session_dates_stay_in_the_shared_date_range() {
+        use serde_json::json;
+        let last = 8_640_000_000_000_000_i64;
+        let payload = json!({
+            "session": {"created_at": 0, "updated_at": last},
+            "messages": [
+                {"role":"user", "created_at":0, "parts":[{"type":"text","text":"first"}]},
+                {"role":"assistant", "created_at":last, "parts":[{"type":"text","text":"last"}]}
+            ]
+        });
+        let imported = parse_session_import(&payload.to_string()).expect("range endpoints");
+        assert_eq!(imported.messages[0].created_at, 0);
+        assert_eq!(imported.messages[1].created_at, last);
+        for key in [
+            "/session/created_at",
+            "/session/updated_at",
+            "/messages/1/created_at",
+        ] {
+            for invalid in [-1, last + 1, i64::MAX] {
+                let mut payload = payload.clone();
+                *payload.pointer_mut(key).expect("known property") = json!(invalid);
+                let message = parse_session_import(&payload.to_string())
+                    .expect_err("out of range")
+                    .to_string();
+                assert!(
+                    message.contains("invalid") && message.contains("timestamp"),
+                    "{key}: {message}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn provider_replay_survives_sqlite_but_never_portable_history() {

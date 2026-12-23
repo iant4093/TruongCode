@@ -223,7 +223,8 @@ impl McpClient {
                 if !self.modern || modern::valid_schema(&tool.input_schema) {
                     return true;
                 }
-                tracing::warn!(server = %self.server, tool = %tool.name, "invalid MCP routing schema, skipping tool");
+                hidden.insert(tool.name.clone());
+                tracing::warn!(server = %self.server, "invalid MCP routing schema, skipping tool");
                 false
             }));
             match page.next_cursor {

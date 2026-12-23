@@ -40,6 +40,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use opencode_core::now_millis;
+use opencode_tui::questions::has_forbidden_control;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -194,22 +195,16 @@ pub fn parse_question_id(raw: &str) -> Result<Uuid, QuestionError> {
         .map_err(|error| QuestionError::InvalidId(raw.to_owned(), error.to_string()))
 }
 
-/// Whether `text` contains a character that must not appear in user-facing
-/// questions/answers. Newlines and tabs are allowed only where `multiline` is
-/// true; every other ASCII/Unicode control character is rejected.
-fn has_forbidden_control(text: &str, multiline: bool) -> bool {
-    text.chars()
-        .any(|character| character.is_control() && !(multiline && matches!(character, '\n' | '\t')))
-}
-
 /// Trim and bound one model-supplied text field.
 fn clean_text(raw: &str, field: &str, max: usize, multiline: bool) -> Result<String, String> {
+    if has_forbidden_control(raw, multiline) {
+        return Err(format!(
+            "{field} must not contain control characters or invisible formatting"
+        ));
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(format!("{field} must not be empty"));
-    }
-    if has_forbidden_control(trimmed, multiline) {
-        return Err(format!("{field} must not contain control characters"));
     }
     let chars = trimmed.chars().count();
     if chars > max {
@@ -230,12 +225,14 @@ fn clean_optional_text(
     let Some(raw) = raw else {
         return Ok(None);
     };
+    if has_forbidden_control(raw, multiline) {
+        return Err(format!(
+            "{field} must not contain control characters or invisible formatting"
+        ));
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(None);
-    }
-    if has_forbidden_control(trimmed, multiline) {
-        return Err(format!("{field} must not contain control characters"));
     }
     let chars = trimmed.chars().count();
     if chars > max {
@@ -606,6 +603,9 @@ impl QuestionBroker {
                 "a question set must contain at least one question".to_owned(),
             ));
         }
+        // The broker also accepts direct callers. Check all display
+        // fields before publishing a form or resolving labels by index.
+        let questions = validate_questions(&questions).map_err(QuestionError::InvalidAnswer)?;
         let mut inner = self.lock();
         if inner.pending.len() >= MAX_PENDING {
             return Err(QuestionError::TooManyPending(MAX_PENDING));
@@ -1200,6 +1200,57 @@ mod tests {
             }]
         )
         .is_ok());
+    }
+
+    #[test]
+    fn invisible_question_fields_or_ipc_answers_never_change_the_pending_form() {
+        let (broker, sink) = broker();
+        let session = Uuid::new_v4();
+        let mut invalid = prompt("Pick");
+        invalid.options[0].label = "Be\u{200b}ta".into();
+        assert!(matches!(
+            broker.ask(session, "blocked".into(), vec![invalid]),
+            Err(QuestionError::InvalidAnswer(_))
+        ));
+        assert!(sink.asked().is_empty());
+        let wait = broker
+            .ask(session, "valid".into(), vec![prompt("Pick")])
+            .unwrap();
+        let id = wait.id();
+        let before = broker.pending();
+        for bad in [
+            "\u{202e}hidden",
+            "label\u{2066}",
+            "\u{feff}suffix",
+            "tag\u{e0073}",
+            "line\u{2028}",
+        ] {
+            let answer = QuestionAnswerInput {
+                selected: vec![],
+                custom: Some(bad.to_owned()),
+            };
+            assert!(matches!(
+                broker.answer(id, &[answer]),
+                Err(QuestionError::InvalidAnswer(_))
+            ));
+            assert_eq!(broker.pending(), before);
+            assert!(sink.resolved().is_empty());
+        }
+        let allowed = "فارسی می\u{200c}توان\nक्\u{200d}ष\te\u{301} 🇻🇳 👩\u{200d}💻";
+        broker
+            .answer(
+                id,
+                &[QuestionAnswerInput {
+                    selected: vec![],
+                    custom: Some(allowed.into()),
+                }],
+            )
+            .unwrap();
+        let QuestionOutcome::Answered(values) = wait.into_receiver().1.try_recv().unwrap() else {
+            panic!("expected an answer")
+        };
+        assert_eq!(values[0].custom.as_deref(), Some(allowed));
+        assert_eq!(sink.resolved().len(), 1);
     }
 
     #[tokio::test]

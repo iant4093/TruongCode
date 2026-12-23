@@ -1152,3 +1152,54 @@ mod question_pointer {
         endpoint.shutdown();
     }
 }
+
+#[tokio::test]
+async fn unsupported_custom_input_keeps_the_entire_answer_and_caret_until_a_visible_correction() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    let session = host.session_id;
+    let wait = ask_form(&mut host, session, question_args_one());
+    for key in [
+        KeyCode::Up,
+        KeyCode::Enter,
+        KeyCode::Char('A'),
+        KeyCode::Char('B'),
+        KeyCode::Left,
+    ] {
+        terminal_key(&mut host, key).await;
+    }
+    paint(&mut host);
+    for event in [
+        Event::Paste("reject\u{202e}whole".into()),
+        Event::Key(KeyEvent::new(KeyCode::Char('\u{200b}'), KeyModifiers::NONE)),
+        Event::Paste("reject\u{e0074}whole".into()),
+    ] {
+        host.handle_terminal_event(event).await;
+        terminal_key(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.questions.pending().len(), 1);
+        let screen = paint(&mut host);
+        assert!(
+            screen.contains("Invisible or control characters blocked"),
+            "{screen}"
+        );
+        let form = host.state.pending_question.as_ref().unwrap();
+        let draft = form.draft().unwrap();
+        assert!(form.editing_custom);
+        assert_eq!(draft.custom_text(), "AB");
+        assert_eq!(draft.cursor, 1);
+        assert!(draft.selected.is_empty());
+        assert!(!screen.contains("reject") && !screen.contains("whole"));
+        terminal_key(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.questions.pending().len(), 1);
+    }
+    let correction = "मी ک\u{200c}ش क्\u{200d}ष e\u{301} 🇻🇳 👩\u{200d}💻";
+    host.handle_terminal_event(Event::Paste(correction.into()))
+        .await;
+    assert!(!paint(&mut host).contains("Invisible or control"));
+    terminal_key(&mut host, KeyCode::Enter).await;
+    let result = answers(wait);
+    assert_eq!(result[0].custom, Some(format!("A{correction}B")));
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}

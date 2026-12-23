@@ -319,6 +319,8 @@ function normalizeParentId(raw: unknown): { ok: true; value: string | null } | {
  */
 export function validateStoredReviewComment(raw: unknown): ReviewComment | null {
   if (!isRecord(raw)) return null;
+  // Limit work before normalizing paths, trimming or iterating code points.
+  if (Object.values(raw).some(value => typeof value === 'string' && value.length > 32_768)) return null;
   if (typeof raw.id !== 'string') return null;
   const id = raw.id.trim();
   if (id.length === 0 || id.length > 200) return null;
@@ -481,25 +483,39 @@ function validatedList(
   );
 }
 
-function parseStoredReviewComments(raw: string | null): ReviewComment[] | null {
-  if (typeof raw !== 'string' || raw.trim().length === 0) return null;
+export const MAX_REVIEW_RECORD_CHARS = 5 * 1024 * 1024;
+
+/** Reading is tolerant, but a partial or newer record must not be replaced
+ * with just the subset of comments this version understands. */
+export function decodeReviewComments(raw: string | null): {
+  comments: ReviewComment[] | null;
+  blocked: boolean;
+  revision?: string;
+} {
+  const empty = { comments: null, blocked: false };
+  const blocked = { comments: null, blocked: true };
+  if (typeof raw !== 'string') return empty;
+  if (raw.length > MAX_REVIEW_RECORD_CHARS) return blocked;
+  if (!raw.trim()) return empty;
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
-    return null;
+    return empty;
   }
   // T77 also accepted a bare array (hand-written/older payloads).
-  if (Array.isArray(parsed)) return validatedList(parsed);
-  if (!isRecord(parsed)) return null;
-  if (
-    parsed.version !== REVIEW_COMMENTS_VERSION &&
-    parsed.version !== REVIEW_COMMENTS_LEGACY_VERSION
-  ) {
-    return null;
-  }
-  if (!Array.isArray(parsed.comments)) return null;
-  return validatedList(parsed.comments);
+  const bare = Array.isArray(parsed);
+  if (!bare && (!isRecord(parsed) ||
+      (parsed.version !== REVIEW_COMMENTS_VERSION && parsed.version !== REVIEW_COMMENTS_LEGACY_VERSION))) return blocked;
+  const rows = bare ? parsed : isRecord(parsed) ? parsed.comments : null;
+  if (!Array.isArray(rows) || rows.length > MAX_REVIEW_COMMENTS * 4) return blocked;
+  const comments = validatedList(rows);
+  const revision = isRecord(parsed) ? parsed.revision : undefined;
+  const partial = comments.length !== rows.length ||
+    (isRecord(parsed) && Object.keys(parsed).some(key => !['version', 'comments', 'revision'].includes(key))) ||
+    (revision !== undefined && (typeof revision !== 'string' || !/^rc-[a-z0-9-]{1,64}$/i.test(revision))) ||
+    rows.some(row => Object.keys(row).some(key => !Object.hasOwn(comments[0]!, key)));
+  return { comments, blocked: partial, revision: typeof revision === 'string' ? revision : undefined };
 }
 
 function readStoredString(storage: ReviewCommentStorage, key: string): string | null {
@@ -524,11 +540,11 @@ function readStoredString(storage: ReviewCommentStorage, key: string): string | 
 export function loadReviewComments(storage?: ReviewCommentStorage | null): ReviewComment[] {
   const target = resolveStorage(storage);
   if (target === null) return [];
-  const current = parseStoredReviewComments(readStoredString(target, REVIEW_COMMENTS_STORAGE_KEY));
+  const current = decodeReviewComments(readStoredString(target, REVIEW_COMMENTS_STORAGE_KEY)).comments;
   if (current !== null) return current;
-  const legacy = parseStoredReviewComments(
+  const legacy = decodeReviewComments(
     readStoredString(target, REVIEW_COMMENTS_LEGACY_STORAGE_KEY),
-  );
+  ).comments;
   return legacy ?? [];
 }
 

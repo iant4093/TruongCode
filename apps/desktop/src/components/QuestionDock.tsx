@@ -33,6 +33,7 @@ import { questionSubmitKeyNote, type QuestionSubmitKey } from '../lib/preference
 import {
   buildQuestionAnswers,
   emptyDrafts,
+  hasDisallowedControl,
   questionEnterAction,
   questionNavigation,
   questionProgress,
@@ -44,6 +45,8 @@ import {
   type QuestionEnterTarget,
   type QuestionDraft,
 } from '../lib/questions';
+
+const blockedEdit = 'Invisible or control characters were blocked. Edit your answer or select an option to continue.';
 
 export interface QuestionDockProps {
   pending: PendingQuestion;
@@ -172,8 +175,14 @@ export function QuestionDock({
     save({ drafts, index: at });
   }
 
+  function rejectEdit(at: number) {
+    if (busy || obscured || minimized || at !== index) return;
+    setFieldErrors((current) => ({ ...current, [at]: blockedEdit }));
+  }
+
   function updateDraft(index: number, next: QuestionDraft) {
     if (busy || obscured) return;
+    if (next.other && hasDisallowedControl(next.custom)) return rejectEdit(index);
     save({ index: page.index, drafts: drafts.map((draft, i) => i === index ? next : draft) });
     setFieldErrors((current) => {
       if (!(index in current)) return current;
@@ -187,6 +196,7 @@ export function QuestionDock({
   function advance() {
     if (busy) return;
     if (!multi || review) return submitDock();
+    if (fieldErrors[index] === blockedEdit) return focusQuestion(index);
     const error = validateQuestionDraft(pending.questions[index], drafts[index]);
     if (error) {
       setFieldErrors((current) => ({ ...current, [index]: error }));
@@ -198,6 +208,10 @@ export function QuestionDock({
 
   function submitDock() {
     if (busy || obscured || minimized) return;
+    // A rejected edit leaves a potentially valid *older* draft. Do not
+    // submit it in response to a trailing Enter or a jump to review.
+    const blocked = drafts.findIndex((_, i) => fieldErrors[i] === blockedEdit);
+    if (blocked >= 0) return choose(blocked);
     const result = buildQuestionAnswers(pending, drafts);
     if (!result.ok) {
       // Mark every incomplete question and reveal the first one.
@@ -366,6 +380,7 @@ export function QuestionDock({
                 error={fieldErrors[index] ?? null}
                 busy={busy}
                 onChange={(next) => updateDraft(index, next)}
+                onInvalidEdit={() => rejectEdit(index)}
               />
             </div>
           ))}
@@ -451,6 +466,7 @@ function QuestionField({
   error,
   busy,
   onChange,
+  onInvalidEdit,
 }: {
   prompt: QuestionPrompt;
   index: number;
@@ -460,6 +476,7 @@ function QuestionField({
   error: string | null;
   busy: boolean;
   onChange: (next: QuestionDraft) => void;
+  onInvalidEdit: () => void;
 }) {
   const groupName = `question-${baseId}-${index}`;
   const errorId = errorIdFor(index);
@@ -559,6 +576,13 @@ function QuestionField({
               spellCheck={false}
               onFocus={() => {
                 if (!prompt.options.length && !draft.other) onChange(toggleOther(draft, prompt, true));
+              }}
+              onPaste={(event) => {
+                // Match the textarea's standard Windows line ending conversion.
+                const text = event.clipboardData.getData('text/plain').replaceAll('\r\n', '\n');
+                if (!hasDisallowedControl(text)) return;
+                event.preventDefault();
+                onInvalidEdit();
               }}
               onChange={(event) => onChange(setCustomText(draft, prompt, event.target.value))}
             />

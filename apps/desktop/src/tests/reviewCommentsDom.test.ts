@@ -1117,3 +1117,386 @@ function whereSource(
     current_branch: 'feature',
   };
 }
+
+describe('review comments from other windows', () => {
+  function external(rows: ReturnType<typeof stored>) {
+    const oldValue = localStorage.getItem(REVIEW_COMMENTS_STORAGE_KEY);
+    const newValue = JSON.stringify({ version: REVIEW_COMMENTS_VERSION, comments: rows });
+    localStorage.setItem(REVIEW_COMMENTS_STORAGE_KEY, newValue);
+    act(() => {
+      window.dispatchEvent(new StorageEvent('storage', {
+        key: REVIEW_COMMENTS_STORAGE_KEY, newValue, oldValue, storageArea: localStorage,
+      }));
+    });
+  }
+
+  it('synchronizes an idle panel and removes a deleted thread without reviving it during another add', async () => {
+    await renderPanel();
+    await addComment('new:2', 'before');
+    const first = stored()[0]!;
+    external([{ ...first, body: 'other edit' }]);
+    expect(articles()[0]!.textContent).toContain('other edit');
+    external([]);
+    expect(articles()).toHaveLength(0);
+    await addComment('new:3', 'fresh');
+    expect(stored().map(row => row.body)).toEqual(['fresh']);
+  });
+
+  it('keeps an unsaved edit intact after a conflicting write, then shows the latest value on cancel', async () => {
+    await renderPanel();
+    const id = await addComment('new:2', 'before');
+    click(commentAction(id, 'edit'));
+    typeInto(textarea(), 'my edit');
+    const input = textarea();
+    input.setSelectionRange(1, 4);
+    external([{ ...stored()[0]!, body: 'another edit' }]);
+    click(composerAction('save-comment'));
+    await settle();
+    expect(container.querySelector('[data-review-storage-warning]')?.textContent).toContain('changed in another window');
+    expect(textarea()).toBe(input);
+    expect([input.value, input.selectionStart, input.selectionEnd]).toEqual(['my edit', 1, 4]);
+    expect(stored().map(row => row.body)).toEqual(['another edit']);
+    click(composerAction('cancel-composer'));
+    await settle();
+    expect(articles()[0]!.textContent).toContain('another edit');
+  });
+
+  it('keeps undo through unrelated writes but retires it on a changed thread even if later reverted', async () => {
+    await renderPanel();
+    const id = await addComment('new:2', 'mine');
+    await addComment('new:3', 'other');
+    const [mine, other] = stored();
+    click(commentAction(id, 'edit'));
+    typeInto(textarea(), 'draft');
+    click(composerAction('cancel-composer'));
+    external([mine!, { ...other!, body: 'different' }]);
+    await settle();
+    const prior = undoDraft()!;
+    expect(prior).toBeTruthy();
+    external([mine!, other!, { ...mine!, id: 'new-reply', parentId: id, body: 'reply' }]);
+    await settle();
+    expect(undoDraft()).toBeNull();
+    external([mine!, other!]);
+    await settle();
+    click(prior);
+    expect(undoDraft()).toBeNull();
+    expect(composerEl()).toBeNull();
+    expect(stored()[0]!.body).toBe('mine');
+  });
+
+  it('matches imported ids literally when returning focus to an updated card', async () => {
+    await renderPanel();
+    await addComment('new:2', 'first');
+    const first = stored()[0]!;
+    external([first, { ...first, id: 'id"] [data-x="', body: 'second', createdAt: first.createdAt + 1 }]);
+    const button = (name: string) =>
+      articles()[1]!.querySelector<HTMLButtonElement>('[data-review-comment-action="' + name + '"]')!;
+    click(button('delete'));
+    click(button('cancel-delete'));
+    expect(document.activeElement).toBe(button('delete'));
+    expect(stored()).toHaveLength(2);
+  });
+
+  it('checks the displayed thread before deleting and cannot cascade over a new reply', async () => {
+    await renderPanel();
+    const id = await addComment('new:2', 'root');
+    click(commentAction(id, 'delete'));
+    const first = stored()[0]!;
+    const reply = { ...first, parentId: first.id, id: 'reply', body: 'incoming', createdAt: first.createdAt + 1 };
+    external([first, reply]);
+    click(commentAction(id, 'confirm-delete'));
+    expect(container.querySelector('[data-review-storage-warning]')?.textContent).toContain('changed in another window');
+    expect(stored()).toHaveLength(2);
+    click(commentAction(id, 'cancel-delete'));
+    await settle();
+    expect(container.textContent).toContain('incoming');
+  });
+
+  it('merges newly persisted rows while another draft is open, including other workspaces', async () => {
+    await renderPanel();
+    await addComment('new:2', 'first');
+    await openComposer('new:3');
+    typeInto(textarea(), 'here');
+    const first = stored()[0]!;
+    external([{ ...first, body: 'latest' }, { ...first, id: 'elsewhere', workspacePath: WORKSPACE_B, body: 'private' }]);
+    click(composerAction('save-comment'));
+    await settle();
+    expect(stored().map(item => item.body).sort()).toEqual(['here', 'latest', 'private']);
+    expect(container.textContent).toContain('latest');
+    expect(container.textContent).not.toContain('private');
+  });
+
+  it('leaves unreadable records and a new draft untouched instead of replacing them', async () => {
+    await renderPanel();
+    await openComposer('new:2');
+    typeInto(textarea(), 'new thought');
+    const future = '{"version":18,"comments":[]}';
+    localStorage.setItem(REVIEW_COMMENTS_STORAGE_KEY, future);
+    click(composerAction('save-comment'));
+    expect(textarea().value).toBe('new thought');
+    expect(container.querySelector('[data-review-storage-warning]')?.textContent).toContain('No changes were written');
+    expect(localStorage.getItem(REVIEW_COMMENTS_STORAGE_KEY)).toBe(future);
+  });
+
+  it.each(['editing', 'closing', 'workspace'])('retires an unacquired lock after %s', async change => {
+    let signal!: AbortSignal;
+    let finish!: () => void;
+    const request = vi.fn((_key: string, options: { signal: AbortSignal }) => {
+      signal = options.signal;
+      return new Promise<void>(resolve => { finish = resolve; });
+    });
+    const original = Object.getOwnPropertyDescriptor(navigator, 'locks');
+    Object.defineProperty(navigator, 'locks', { configurable: true, value: { request } });
+    try {
+      await renderPanel();
+      await openComposer('new:2');
+      typeInto(textarea(), 'keep this');
+      click(composerAction('save-comment'));
+      click(composerAction('save-comment'));
+      expect(request).toHaveBeenCalledOnce();
+      expect(signal.aborted).toBe(false);
+      if (change === 'editing') typeInto(textarea(), 'keep this too');
+      else if (change === 'closing') await rerender({ open: false });
+      else await rerender({ workspacePath: WORKSPACE_B });
+      expect(signal.aborted).toBe(true);
+      await act(async () => finish());
+      expect(stored()).toEqual([]);
+      if (change === 'editing') expect(textarea().value).toBe('keep this too');
+    } finally {
+      if (original) Object.defineProperty(navigator, 'locks', original);
+      else Reflect.deleteProperty(navigator, 'locks');
+    }
+  });
+});
+
+function undoDraft(): HTMLButtonElement | null {
+  return container.querySelector('[data-review-discarded] button');
+}
+
+describe('ReviewPanel — recover a discarded draft', () => {
+  it('returns focus, the exact text and a backward selection to the original old side only on Undo', async () => {
+    await renderPanel({ expanded: true });
+    await openComposer('old:2');
+    const text = '  🪴 older line\nkeep this  ';
+    typeInto(textarea(), text);
+    textarea().setSelectionRange(2, 9, 'backward');
+    pressKey(textarea(), 'Escape', { isComposing: true });
+    pressKey(textarea(), 'Escape', { keyCode: 229 });
+    pressKey(textarea(), 'Escape', { repeat: true });
+    expect(textarea().value).toBe(text);
+    pressKey(textarea(), 'Escape');
+    await settle();
+    expect(document.activeElement).toBe(lineButton('old:2'));
+    pressKey(lineButton('old:2'), 'Escape', { repeat: true });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(composerEl()).toBeNull();
+    expect(stored()).toEqual([]);
+    expect(JSON.stringify(localStorage)).not.toContain('older line');
+    const undo = undoDraft()!;
+    expect(undo.getAttribute('aria-label')).toBe('Undo discarded comment');
+    expect(undo.closest('[role="status"]')?.textContent).toContain('Comment draft discarded');
+    expect(undo.closest('[role="status"]')?.textContent).not.toContain('older line');
+    click(undo);
+    await settle();
+    expect(undoDraft()).toBeNull();
+    expect(document.activeElement).toBe(textarea());
+    expect(composerEl()?.getAttribute('data-review-composer')).toBe('old:2');
+    const input = textarea();
+    expect([input.value, input.selectionStart, input.selectionEnd, input.selectionDirection])
+      .toEqual([text, 2, 9, 'backward']);
+    expect(stored()).toEqual([]);
+    click(composerAction('save-comment'));
+    await settle();
+    expect(stored()).toMatchObject([{ side: 'old', line: 2, body: text.trim() }]);
+    expect(undoDraft()).toBeNull();
+  });
+
+  it('keeps a changed editor through a gutter, thread, collapse, source or refresh action', async () => {
+    vi.mocked(reviewChanges).mockResolvedValue(makeReview(undefined, whereSource('session', null, 'Session')));
+    await renderPanel();
+    const id = await addComment('new:3', 'original');
+    await openComposer('new:2');
+    const input = textarea();
+    typeInto(input, 'my note');
+    input.setSelectionRange(1, 3);
+    for (const target of [
+      lineButton('new:3'), lineButton('old:2'), commentAction(id, 'edit'),
+      commentAction(id, 'reply'), commentAction(id, 'delete'), sourceTab('uncommitted'),
+      container.querySelector<HTMLButtonElement>('[data-testid="review-collapse-all"]')!,
+      container.querySelector<HTMLButtonElement>('[data-testid="review-collapse-file"]')!,
+      container.querySelector<HTMLButtonElement>('[aria-label="Refresh changes"]')!,
+    ]) {
+      expect(target.disabled).toBe(false);
+      click(target);
+      await settle();
+      expect(textarea()).toBe(input);
+      expect([input.value, input.selectionStart, input.selectionEnd]).toEqual(['my note', 1, 3]);
+      expect(document.activeElement).toBe(input);
+      expect(undoDraft()).toBeNull();
+      expect(container.querySelector('[data-review-comment-confirm]')).toBeNull();
+    }
+    expect(reviewChanges).toHaveBeenCalledTimes(1);
+    click(toggleButton());
+    await settle();
+    expect(composerEl()).toBeNull();
+    expect(toggleButton().getAttribute('aria-pressed')).toBe('false');
+    click(undoDraft()!);
+    await settle();
+    expect(toggleButton().getAttribute('aria-pressed')).toBe('true');
+    expect(textarea().value).toBe('my note');
+    expect(stored().map(comment => comment.body)).toEqual(['original']);
+  });
+
+  it('keeps a branch draft on whitespace or base switch and allows both inputs after cancellation', async () => {
+    vi.mocked(reviewChanges).mockImplementation(async (source = 'session') =>
+      makeReview(undefined, whereSource(source, 'main', 'diff')));
+    await renderPanel();
+    click(sourceTab('branch'));
+    await settle();
+    await openComposer('new:3');
+    typeInto(textarea(), 'do not replace');
+    const base = container.querySelector<HTMLSelectElement>('[data-testid="review-base-select"]')!;
+    const ignore = container.querySelector<HTMLInputElement>('[data-testid="review-ignore-whitespace"]')!;
+    expect(base.disabled).toBe(true);
+    expect(ignore.disabled).toBe(false);
+    click(ignore);
+    await settle();
+    expect(ignore.checked).toBe(false);
+    expect(textarea().value).toBe('do not replace');
+    click(composerAction('cancel-composer'));
+    expect(undoDraft()).not.toBeNull();
+    expect(base.disabled).toBe(false);
+    click(ignore);
+    await settle();
+    expect(ignore.checked).toBe(true);
+    expect(undoDraft()).toBeNull();
+  });
+
+  it('waits for a draft before coalescing turn refreshes and never reuses a replaced anchor', async () => {
+    await renderPanel();
+    await openComposer('new:2');
+    const input = textarea();
+    typeInto(input, 'This was hello');
+    const replacement = { ...APP_FILE, diff: APP_DIFF.replace('hello', 'goodbye') };
+    vi.mocked(reviewChanges).mockResolvedValue(makeReview([replacement]));
+    await rerender({ refreshKey: 1 });
+    await rerender({ refreshKey: 2 });
+    expect(container.textContent).toContain('Review will refresh');
+    expect(reviewChanges).toHaveBeenCalledTimes(1);
+    expect(textarea()).toBe(input);
+    expect(input.value).toBe('This was hello');
+    click(composerAction('save-comment'));
+    await settle();
+    expect(reviewChanges).toHaveBeenCalledTimes(2);
+    expect(composerEl()).toBeNull();
+    expect(stored()[0]!.lineText).toContain('hello');
+    expect(thread('new:2')?.querySelector('[data-review-comment-status]')?.getAttribute('data-review-comment-status'))
+      .toBe('changed');
+    expect(container.textContent).not.toContain('Review will refresh');
+    expect(undoDraft()).toBeNull();
+  });
+
+  it('never offers an unchanged edit or a blank draft, and supersedes an old Undo on a new editor', async () => {
+    await renderPanel();
+    const id = await addComment('new:2', 'existing');
+    click(commentAction(id, 'edit'));
+    click(composerAction('cancel-composer'));
+    expect(undoDraft()).toBeNull();
+    await openComposer('new:2');
+    typeInto(textarea(), '   ');
+    pressKey(textarea(), 'Escape');
+    expect(undoDraft()).toBeNull();
+    click(commentAction(id, 'edit'));
+    typeInto(textarea(), 'unpublished');
+    click(composerAction('cancel-composer'));
+    const previous = undoDraft()!;
+    expect(previous).toBeTruthy();
+    await openComposer('new:3');
+    typeInto(textarea(), 'another');
+    expect(undoDraft()).toBeNull();
+    click(previous);
+    expect(textarea().value).toBe('another');
+    expect(stored()[0]!.body).toBe('existing');
+  });
+
+  it('can restore detached edits while code is collapsed and never leaves an invisible pristine editor', async () => {
+    await renderPanel();
+    const id = await addComment('new:5', 'original');
+    await openComposer('new:2');
+    const collapse = () => click(container.querySelector<HTMLButtonElement>('[data-testid="review-collapse-file"]')!);
+    collapse();
+    collapse();
+    expect(composerEl()).toBeNull();
+    expect(undoDraft()).toBeNull();
+    vi.mocked(reviewChanges).mockResolvedValue(makeReview([{ ...APP_FILE, diff: APP_DIFF
+      .replace('@@ -1,4 +1,5 @@', '@@ -1,3 +1,4 @@').replace(' export const done = true;\n', '') }]));
+    await rerender({ refreshKey: 1 });
+    collapse();
+    click(commentAction(id, 'edit'));
+    typeInto(textarea(), 'detached');
+    click(composerAction('cancel-composer'));
+    click(undoDraft()!);
+    await settle();
+    expect(textarea().value).toBe('detached');
+    expect(document.activeElement).toBe(textarea());
+    expect(composerEl()?.getAttribute('data-review-composer')).toBe('detached:' + id);
+    expect(stored()[0]!.body).toBe('original');
+  });
+
+  it('expires even when the cleanup timer is delayed', async () => {
+    await renderPanel();
+    vi.useFakeTimers();
+    try {
+      await openComposer('new:2');
+      typeInto(textarea(), 'unsaved');
+      pressKey(textarea(), 'Escape');
+      expect(undoDraft()).not.toBeNull();
+      act(() => { vi.advanceTimersByTime(20_000); });
+      expect(undoDraft()).toBeNull();
+      await openComposer('new:2');
+      typeInto(textarea(), 'expired');
+      pressKey(textarea(), 'Escape');
+      vi.setSystemTime(Date.now() + 21_000);
+      click(undoDraft()!);
+      expect(undoDraft()).toBeNull();
+      expect(composerEl()).toBeNull();
+      expect(stored()).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(['session', 'workspace', 'file', 'close', 'source', 'review'] as const)(
+    'retires Undo across a %s change, including away and back',
+    async change => {
+      await renderPanel();
+      await openComposer('new:2');
+      typeInto(textarea(), 'never revive me');
+      pressKey(textarea(), 'Escape');
+      const old = undoDraft()!;
+      expect(old).toBeTruthy();
+      if (change === 'file') {
+        click(row(GONE_FILE.path));
+        await settle();
+        click(row(PATH));
+      } else if (change === 'source') {
+        click(sourceTab('uncommitted'));
+        await settle();
+        click(sourceTab('session'));
+      } else {
+        if (change === 'workspace') await rerender({ workspacePath: WORKSPACE_B });
+        if (change === 'session') await rerender({ sessionId: SESSION_ID_2 });
+        if (change === 'close') await rerender({ open: false });
+        if (change === 'review') await rerender({ refreshKey: 1 });
+        await rerender(baseProps());
+      }
+      await settle();
+      expect(undoDraft()).toBeNull();
+      click(old);
+      expect(composerEl()).toBeNull();
+      await openComposer('new:2');
+      expect(textarea().value).toBe('');
+      expect(stored()).toEqual([]);
+    },
+  );
+});

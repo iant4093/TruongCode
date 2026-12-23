@@ -37,6 +37,8 @@ export interface MarkdownOptions {
 
 /** Label/tooltip providers for the Markdown session-link extension (T44). */
 export interface SessionMentionRenderOptions {
+  /** Actual rendered tokens in document order, excluding code and link text. */
+  rendered?: (id: string, raw: string) => void;
   /** Chip text for a session id (title or short-id fallback). */
   label: (id: string) => string;
   /** Optional hover/accessible description; defaults to `Open session: <label>`. */
@@ -158,12 +160,13 @@ function sessionMentionExtension(
     renderer(token) {
       const id = String(token.id ?? '');
       const raw = typeof token.raw === 'string' ? token.raw : '';
+      options.rendered?.(id, raw);
       const label = options.label(id);
       const title = options.title ? options.title(id) : `Open session: ${label}`;
       const aria = `Open session: ${label}`;
       // Every dynamic value is escaped; DOMPurify runs afterwards too.
       return (
-        `<button type="button" class="session-link md-session-link"` +
+        `<button type="button" class="session-link md-session-link" aria-keyshortcuts="Shift+F10"` +
         ` data-session-id="${escapeHtml(id)}"` +
         ` data-session-raw="${escapeHtml(raw)}"` +
         ` title="${escapeHtml(title)}"` +

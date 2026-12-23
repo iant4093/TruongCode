@@ -260,6 +260,81 @@ fn model_visible(tool: &Value) -> bool {
     }
 }
 
+/// JSON Schema objects and lists of required property names are unordered.
+/// Normalize at discovery so both the provider prompt and a retained tool
+/// handle survive a refresh that only permuted these entries.
+fn tool_schema(raw: Option<&Value>) -> Option<Value> {
+    let mut schema = match raw {
+        // Legacy servers sometimes omit the schema for no-argument tools.
+        None => return Some(json!({"type":"object","properties":{}})),
+        Some(value) => value.clone(),
+    };
+    let fields = schema.as_object_mut()?;
+    if fields.get("type").is_some_and(|kind| kind != "object")
+        || fields
+            .get("properties")
+            .is_some_and(|props| !props.is_object())
+    {
+        return None;
+    }
+    fields.entry("type").or_insert_with(|| json!("object"));
+    fields.entry("properties").or_insert_with(|| json!({}));
+    schema.sort_all_objects();
+    sort_required(&mut schema)?;
+    Some(schema)
+}
+
+/// Follow schema positions, never literal data. A default, enum or example
+/// may itself contain a list called "required" with significant order.
+fn sort_required(schema: &mut Value) -> Option<()> {
+    if schema.is_boolean() {
+        return Some(());
+    }
+    for (keyword, value) in schema.as_object_mut()? {
+        match keyword.as_str() {
+            "required" => {
+                let names = value.as_array_mut()?;
+                if !names.iter().all(Value::is_string) {
+                    return None;
+                }
+                names.sort_unstable_by(|a, b| a.as_str().cmp(&b.as_str()));
+                if names.windows(2).any(|pair| pair[0] == pair[1]) {
+                    return None;
+                }
+            }
+            "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas" => {
+                for sub in value.as_object_mut()?.values_mut() {
+                    sort_required(sub)?;
+                }
+            }
+            "items" if value.is_array() => {
+                for sub in value.as_array_mut()? {
+                    sort_required(sub)?;
+                }
+            }
+            "allOf" | "oneOf" | "anyOf" | "prefixItems" => {
+                for sub in value.as_array_mut()? {
+                    sort_required(sub)?;
+                }
+            }
+            "items"
+            | "contains"
+            | "not"
+            | "if"
+            | "then"
+            | "else"
+            | "propertyNames"
+            | "contentSchema"
+            | "additionalItems"
+            | "additionalProperties"
+            | "unevaluatedProperties"
+            | "unevaluatedItems" => sort_required(value)?,
+            _ => {}
+        }
+    }
+    Some(())
+}
+
 /// Parse one `tools/list` result page.
 pub(crate) fn parse_tools_page(result: &Value) -> Result<ToolsPage, McpError> {
     let Some(object) = result.as_object() else {
@@ -292,9 +367,12 @@ pub(crate) fn parse_tools_page(result: &Value) -> Result<ToolsPage, McpError> {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
-        let input_schema = match raw.get("inputSchema") {
-            Some(schema @ Value::Object(_)) => schema.clone(),
-            _ => json!({ "type": "object", "properties": {} }),
+        let Some(input_schema) = tool_schema(raw.get("inputSchema")) else {
+            // The wire action is keyed by name, including across pages.
+            // Do not expose an ambiguous alias with a looser schema.
+            hidden.push(name.to_owned());
+            tracing::warn!("ignoring MCP tool with malformed input schema");
+            continue;
         };
         tools.push(McpToolDescriptor {
             name: name.to_owned(),
@@ -506,6 +584,70 @@ impl SseDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schemas_sort_required_names_only_in_schema_positions() {
+        let input = json!({
+            "required":["z","a"],
+            "properties":{
+                "z":{"enum":["z","a"],"examples":[{"required":["z","a"]}]},
+                "a":{"default":{"required":[2,1]},"oneOf":[
+                    {"required":["b","a"],"properties":{"b":false,"a":true}},
+                    {"const":{"required":["b","a"]}}
+                ]},
+                "required":{"type":"array","items":{"required":["y","p"]}}
+            },
+            "$defs":{"required":{"required":["right","left"]}},
+            "additionalProperties":false
+        });
+        let canonical = tool_schema(Some(&input)).unwrap();
+        assert_eq!(canonical["type"], "object");
+        assert_eq!(canonical["required"], json!(["a", "z"]));
+        assert_eq!(canonical["properties"]["z"], input["properties"]["z"]);
+        let a = &canonical["properties"]["a"];
+        assert_eq!(a["default"], input["properties"]["a"]["default"]);
+        assert_eq!(a["oneOf"][0]["required"], json!(["a", "b"]));
+        assert_eq!(a["oneOf"][1]["const"]["required"], json!(["b", "a"]));
+        assert_eq!(
+            canonical["properties"]["required"]["items"]["required"],
+            json!(["p", "y"])
+        );
+        assert_eq!(
+            canonical["$defs"]["required"]["required"],
+            json!(["left", "right"])
+        );
+        assert_eq!(canonical["additionalProperties"], false);
+        assert_eq!(tool_schema(Some(&canonical)), Some(canonical));
+        assert_eq!(input["required"], json!(["z", "a"]));
+    }
+
+    #[test]
+    fn malformed_tool_inputs_never_become_looser_no_argument_descriptors() {
+        for invalid in [
+            Value::Null,
+            json!([]),
+            json!({"type":"string"}),
+            json!({"properties":[]}),
+            json!({"required":true}),
+            json!({"required":["x",1]}),
+            json!({"required":["x","x"]}),
+            json!({"properties":{"n":{"items":{"required":"x"}}}}),
+        ] {
+            let page = parse_tools_page(&json!({"tools":[
+                {"name":"unsafe","inputSchema":invalid},
+                {"name":"legacy"},
+                {"name":"valid","inputSchema":{"properties":{"value":true}}}
+            ]}))
+            .unwrap();
+            assert_eq!(page.hidden, ["unsafe"]);
+            assert_eq!(page.tools.len(), 2);
+            assert_eq!(
+                page.tools[0].input_schema,
+                json!({"type":"object","properties":{}})
+            );
+            assert_eq!(page.tools[1].input_schema["properties"]["value"], true);
+        }
+    }
 
     #[test]
     fn notification_limit_counts_unfinished_lines_and_multiline_data_across_chunks() {

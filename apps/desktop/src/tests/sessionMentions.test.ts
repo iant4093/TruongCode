@@ -9,6 +9,7 @@ import {
   MAX_SESSION_MENTIONS_PER_TEXT,
   SESSION_LINK_LABEL_MAX_CHARS,
   buildSessionLinkIndex,
+  copyableSessionTitle,
   filterMentionSessions,
   isMentionableSessionId,
   matchSessionMentionAtStart,
@@ -279,6 +280,15 @@ describe('sessionMentions / tokenizeSessionMentions', () => {
 });
 
 describe('session chip labels and title index', () => {
+  it('copies a full trusted title with interior spacing and refuses invisible or multiline values', () => {
+    const long = '🔎'.repeat(120);
+    expect(copyableSessionTitle(long)).toBe(long);
+    expect(copyableSessionTitle('  Work  session — 前端 ')).toBe('Work  session — 前端');
+    for (const value of [undefined, null, {}, ' ', 'a\nb', '\u2068test', 'a\u2028b', '\uD800', long + '!']) {
+      expect(copyableSessionTitle(value)).toBeNull();
+    }
+  });
+
   it('short id and fallback labels', () => {
     expect(shortSessionId(ID_A)).toBe('550e8400');
     expect(shortSessionId(ID_UPPER)).toBe('550e8400');

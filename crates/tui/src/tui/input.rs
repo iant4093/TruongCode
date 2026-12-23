@@ -2556,6 +2556,11 @@ fn apply_question_key(modal: &mut QuestionModal, key: &KeyEvent, tabbed: bool) -
             modal.error = None;
         }
         KeyCode::Enter => {
+            // The previous answer is still valid after a rejected edit.
+            // A trailing Enter must never silently submit that older value.
+            if modal.error.as_deref() == Some(crate::questions::UNSUPPORTED_ANSWER) {
+                return QuestionKeyStep::Consumed;
+            }
             if modal.editing_custom {
                 return submit_current_question(modal);
             }
@@ -2587,7 +2592,10 @@ fn apply_question_key(modal: &mut QuestionModal, key: &KeyEvent, tabbed: bool) -
         }
         KeyCode::Char(' ') if !modal.editing_custom => select_question_choice(modal),
         KeyCode::Char(ch) => {
-            if ch.is_control() {
+            if crate::questions::unsupported_answer_char(ch) {
+                if modal.editing_custom || Some(modal.highlighted) == other_row {
+                    modal.error = Some(crate::questions::UNSUPPORTED_ANSWER.into());
+                }
                 return QuestionKeyStep::Consumed;
             }
             if !modal.editing_custom {

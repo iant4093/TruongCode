@@ -437,7 +437,7 @@ import { Sidebar } from './components/Sidebar';
 import { SidebarRail } from './components/SidebarRail';
 import { useSidebarPeek } from './lib/sidebarPeek';
 import { TopTabsBar } from './components/TopTabsBar';
-import { TurnCard } from './components/TurnCard';
+import { TurnCard, type SessionChipMenu } from './components/TurnCard';
 import { timelineDetail } from './lib/timelineDetail';
 import { useMcpAppViews } from './lib/mcpAppViews';
 import {
@@ -552,7 +552,9 @@ import {
   type SidebarScopeMode,
 } from './lib/sidebarProjects';
 import { adjacentSessionId, fallbackSessionId, sessionSubtreeIds, sessionTitle, validateSessionTitle } from './lib/sessions';
-import { normalizeSessionId, sessionMentionDirectory } from './lib/sessionMentions';
+import {
+  copyableSessionTitle, normalizeSessionId, sessionLinkLabel, sessionLinkTitle, sessionMentionDirectory,
+} from './lib/sessionMentions';
 import {
   destination,
   initialNavigation,
@@ -2195,6 +2197,7 @@ export function App() {
   const [automaticProgress, setAutomaticProgress] = useState(new Map<string, ReplyProgress<PermissionRequest>>());
   const lastAllowed = useRef<string | null>(null);
   const replyMount = useRef(0);
+  const chipMenuSequence = useRef(0);
   const questionLoad = useRef(0);
   useEffect(() => () => {
     replyMount.current += 1;
@@ -3371,6 +3374,7 @@ export function App() {
     handleRewindToMessage,
     reviewRequestDraft,
     openSessionLink,
+    openSessionChipMenu,
   });
 
   // An editor installed under the workspace cannot be launched on Windows.
@@ -11445,6 +11449,85 @@ export function App() {
     void handleOpenSession(sessionId, { fromMention: true, link: { owner } });
   }
 
+  function openSessionChipMenu(
+    chip: SessionChipMenu,
+    shown: ReturnType<typeof sessionMentionDirectory>,
+    origin: number,
+    tab: AppState['preferences']['activeTabId'],
+  ) {
+    const { id, turn, anchor, point } = chip;
+    const owner = shown.owner(id);
+    if (owner === null) return;
+    const target = shown.get(id);
+    const { activeSessionId, activeSession, workspacePath } = ref.current.board;
+    const mount = replyMount.current;
+    const sequence = ++chipMenuSequence.current;
+    const menuId = 'session-chip-menu-' + sequence;
+
+    // A generated token identifies the link. Its visible label alone isn't
+    // sufficient: it can be truncated, duplicated or renamed in another tab.
+    const current = () => {
+      const s = ref.current;
+      if (mount !== replyMount.current || chipMenuSequence.current !== sequence ||
+          s.composerOwner !== origin || s.preferences.activeTabId !== tab ||
+          s.board.workspacePath !== workspacePath || s.board.activeSessionId !== activeSessionId ||
+          s.board.activeSession?.created_at !== activeSession?.created_at ||
+          !workbenchInputAvailable(s) || s.workspaceDock.expanded ||
+          !s.board.turns.includes(turn) || !chip.current() ||
+          anchor.textContent !== sessionLinkLabel(id, target?.title) ||
+          anchor.title !== sessionLinkTitle(id, target) || !currentSessionLink(s, id, owner)) return false;
+      const saved = readSessionState();
+      if (!saved || saved.hidden.includes(id) || saved.archived.includes(id)) return false;
+      if (shown.sameSources(s.board, s.overview)) return true;
+      const latest = sessionMentionDirectory(s.board, s.overview, s.board.activeSessionId,
+        s.sessionUi.hidden, s.sessionUi.archived, s.pendingDelete?.hiddenIds ?? NO_SESSION_IDS);
+      const now = latest.owner(id);
+      return now !== null && now?.workspace === owner?.workspace && now?.createdAt === owner?.createdAt &&
+        latest.get(id)?.title === target?.title;
+    };
+    if (!current()) return;
+
+    const focused = (area?: HTMLTextAreaElement) => !getContextMenuRequest() &&
+      document.activeElement === (area ?? anchor) && current();
+    const activate = () => {
+      // ContextMenu dismisses its request synchronously, before invoking the
+      // item. Only its still-focused rendered instance may transfer focus.
+      if (document.activeElement?.closest('[data-context-menu]')?.id !== menuId ||
+          getContextMenuRequest() || !current()) return false;
+      anchor.focus({ preventScroll: true });
+      return focused();
+    };
+    const copy = async (value: string, message: string) => {
+      if (!activate()) return;
+      const copied = await copyToClipboard(value, focused, anchor);
+      if (focused()) pushToast(copied ? 'success' : 'error', copied ? message : 'Could not copy to the clipboard.');
+    };
+    const items: ContextMenuItem[] = [];
+    if (id !== activeSessionId) items.push({
+      id: 'session-chip-open', label: 'Open session', icon: FolderOpen,
+      onSelect: () => { if (activate()) openSessionLink(id, owner, origin); },
+    });
+    // An unresolved link may be opened explicitly via the existing native
+    // owner check. Opening the menu itself never looks up an unfamiliar ID.
+    if (owner && target) {
+      items.push({
+        id: 'session-chip-copy-id', label: 'Copy session ID', icon: Copy,
+        onSelect: () => copy(id, 'Session ID copied.'),
+      });
+      const title = copyableSessionTitle(target.title);
+      if (title) items.push({
+        id: 'session-chip-copy-title', label: 'Copy session title', icon: Copy,
+        onSelect: () => copy(title, 'Session title copied.'),
+      });
+    }
+    if (items.length) showContextMenu({
+      ...point, label: 'Session reference actions', menuId, testId: 'context-menu-session-chip',
+      anchor, width: 220, estimatedHeight: 16 + 32 * items.length,
+      restoreFocus: () => { if (current()) anchor.focus({ preventScroll: true }); },
+      sections: [{ id: 'session-reference', items }],
+    });
+  }
+
   function handleOpenHome() {
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure || isUpdateInFlight(cur.update.phase)) {
@@ -18549,6 +18632,9 @@ export function App() {
   const handleOpenSessionLink = useCallback((id: string) => {
     actionsRef.current.openSessionLink(id, sessionLinkIndex.owner(id), state.composerOwner);
   }, [sessionLinkIndex, state.composerOwner]);
+  const handleSessionChipMenu = useCallback((chip: SessionChipMenu) => {
+    actionsRef.current.openSessionChipMenu(chip, sessionLinkIndex, state.composerOwner, state.preferences.activeTabId);
+  }, [sessionLinkIndex, state.composerOwner, state.preferences.activeTabId]);
   const turns = board.turns;
   const transcriptDetail = useMemo(() => timelineDetail(state.preferences), [state.preferences]);
   const previewTurn = !board.busy && !workerParent && !state.workspaceBusy &&
@@ -19519,6 +19605,7 @@ export function App() {
     handleRewindToMessage,
     reviewRequestDraft,
     openSessionLink,
+    openSessionChipMenu,
   };
 
   // --- Mount / listeners ---------------------------------------------------
@@ -20882,6 +20969,7 @@ export function App() {
                           onReviewDraft={handleReviewDraft}
                           sessionLinks={sessionLinkIndex}
                           onOpenSessionLink={handleOpenSessionLink}
+                          onSessionChipMenu={handleSessionChipMenu}
                           navigation={fileNavigation}
                           foldUserMessages={state.preferences.foldUserMessages}
                           detail={transcriptDetail}

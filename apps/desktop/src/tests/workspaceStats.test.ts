@@ -13,6 +13,16 @@ const sample: WorkspaceStats = {
 const checked = (changes: Partial<WorkspaceStats>) => checkedStats({ ...sample, ...changes }, id, 4, 'seven_days');
 
 describe('Workspace usage reports', () => {
+  it('bounds UTC days before formatting the chart with Intl', () => {
+    const range = (end: number): Partial<WorkspaceStats> => ({
+      first_day: end - 6, last_day: end, activity: [[end, 3]],
+    });
+    const result = checked(range(100_000_000));
+    expect(Number.isFinite(new Date(result.last_day * 86_400_000).getTime())).toBe(true);
+    expect(() => checked(range(100_000_001))).toThrow();
+    expect(() => checked(range(5))).toThrow();
+  });
+
   it('only projects complete tool outcomes matching the row and period totals', () => {
     const totals = { succeeded: 4, failed: 1, unfinished: 3 };
     const outcomes = { succeeded: 3, failed: 1, unfinished: 0 };

@@ -17,7 +17,7 @@
 // plain/code. User text, reasoning, compaction summaries and tool output keep
 // their existing rendering (no diagrams).
 import { memo, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { MouseEvent as ReactMouseEvent, ReactNode, Ref } from 'react';
+import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent, ReactNode, Ref } from 'react';
 import {
   Check,
   ChevronRight,
@@ -46,7 +46,7 @@ import { historyContext } from '../lib/localContextHistory';
 import { liveRun } from '../lib/liveText';
 import { copyToClipboard } from '../lib/clipboard';
 import { estimateContextMenuHeight, messageMenuSections } from '../lib/contextMenu';
-import { composerFallback, findCodeBlockText, selectElementText } from '../lib/fieldEdit';
+import { composerFallback, findCodeBlockText, pointFromElement, selectElementText } from '../lib/fieldEdit';
 import { oversizedPrompt, promptChunks, promptPreview } from '../lib/promptLayout';
 import { turnAnchorMessageId, turnAssistantAnchorMessageId } from '../lib/messageHistory';
 import {
@@ -68,7 +68,7 @@ import {
 } from '../lib/sessionMentions';
 import { emitToast } from '../lib/toastBus';
 import { showContextMenu, toContextSections, type ContextMenuIcon } from './ContextMenu';
-import { MarkdownView } from './MarkdownView';
+import { bindSessionChip, MarkdownView, sessionChipToken } from './MarkdownView';
 import { StreamingText } from './StreamingText';
 import type { FileNavigation } from '../lib/fileNavigation';
 import { NoticeBanner } from './Notice';
@@ -146,15 +146,19 @@ function SessionChip({
   title: string;
   onOpen: (sessionId: string) => void;
 }) {
+  const bind = useCallback((button: HTMLButtonElement | null) =>
+    button ? bindSessionChip(button, { id, raw }) : undefined, [id, raw]);
   return (
     <button
       type="button"
+      ref={bind}
+      aria-keyshortcuts="Shift+F10"
       className="session-link turn-session-link"
       data-session-id={id}
       data-session-raw={raw}
       title={title}
       aria-label={title}
-      onClick={() => onOpen(id)}
+      onClick={(event) => { if (sessionChipToken(event.currentTarget)?.id === id) onOpen(id); }}
     >
       <span className="session-link-label">{label}</span>
     </button>
@@ -296,6 +300,14 @@ function FoldablePrompt({ text, reveal, onResize, children, selectAll, messageId
   );
 }
 
+export interface SessionChipMenu {
+  id: string;
+  anchor: HTMLButtonElement;
+  point: { x: number; y: number };
+  turn: TurnView;
+  current: () => boolean;
+}
+
 function TurnCardImpl({
   turn,
   appViews,
@@ -306,6 +318,7 @@ function TurnCardImpl({
   onReviewDraft,
   sessionLinks,
   onOpenSessionLink,
+  onSessionChipMenu,
   navigation,
   foldUserMessages = false,
   detail = COMPACT,
@@ -330,6 +343,7 @@ function TurnCardImpl({
   sessionLinks: SessionLinkLookup;
   /** T44: open a session from a chip (stable; App switches cross-workspace). */
   onOpenSessionLink: (sessionId: string) => void;
+  onSessionChipMenu?: (menu: SessionChipMenu) => void;
   navigation?: FileNavigation;
   foldUserMessages?: boolean;
   detail?: TimelineDetail;
@@ -429,11 +443,36 @@ function TurnCardImpl({
     }, COPY_FEEDBACK_MS);
   }
 
+  function chipMenu(event: ReactKeyboardEvent<HTMLElement> | ReactMouseEvent<HTMLElement>) {
+    const target = event.target instanceof Element ? event.target : null;
+    const anchor = target?.closest<HTMLButtonElement>('button.session-link');
+    const article = event.currentTarget;
+    if (!anchor || !onSessionChipMenu || !article.contains(anchor)) return false;
+    event.preventDefault();
+    event.stopPropagation();
+    const token = sessionChipToken(anchor);
+    if (!token || ('key' in event && (event.repeat || document.activeElement !== anchor))) return true;
+    const point = 'clientX' in event && (event.clientX || event.clientY)
+      ? { x: event.clientX, y: event.clientY } : pointFromElement(anchor);
+    onSessionChipMenu({
+      id: token.id, anchor, turn, point,
+      current: () => article.contains(anchor) && sessionChipToken(anchor) === token,
+    });
+    return true;
+  }
+
+  function handleChipKey(event: ReactKeyboardEvent<HTMLElement>) {
+    if (event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229 ||
+        event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) chipMenu(event);
+  }
+
   // T27: right-click on the user bubble or assistant response opens a compact
   // copy menu for this message (Copy message / Copy selection / Copy code /
   // Select all). Buttons, links and inputs keep their own handling: the
   // document fallback shows link/edit/generic menus for those targets.
   function handleTurnContextMenu(event: ReactMouseEvent<HTMLElement>) {
+    if (event.defaultPrevented || chipMenu(event)) return;
     const target = event.target instanceof Element ? event.target : null;
     if (!target) return;
     if (
@@ -592,6 +631,7 @@ function TurnCardImpl({
       data-prompt-turn={turn.request && !turn.steerPending ? '' : undefined}
       aria-current={navigationTarget ? 'true' : undefined}
       onContextMenu={handleTurnContextMenu}
+      onKeyDown={handleChipKey}
     >
       {turn.request && (
         <div className="turn-request-row">

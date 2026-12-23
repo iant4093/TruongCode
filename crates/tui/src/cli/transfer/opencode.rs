@@ -12,9 +12,10 @@ use serde::{
 use serde_json::value::RawValue;
 
 use super::{
-    invalid, now_millis, sanitize_import_title, too_large, validate_parts, ImportedMessage,
-    MessagePart, ParsedSessionImport, Role, TransferError, Uuid, MAX_IMPORT_MESSAGES,
-    MAX_IMPORT_PARTS_PER_MESSAGE, MAX_IMPORT_TOTAL_PARTS, MAX_SESSION_IMPORT_BYTES,
+    invalid, now_millis, sanitize_import_title, too_large, valid_import_timestamp, validate_parts,
+    ImportedMessage, MessagePart, ParsedSessionImport, Role, TransferError, Uuid,
+    MAX_IMPORT_MESSAGES, MAX_IMPORT_PARTS_PER_MESSAGE, MAX_IMPORT_TOTAL_PARTS,
+    MAX_SESSION_IMPORT_BYTES,
 };
 
 #[derive(Deserialize)]
@@ -183,7 +184,7 @@ fn parse(json: &str, include_media: bool) -> Result<ParsedSessionImport, Transfe
             return Err(invalid("invalid or repeated OpenCode message ID"));
         }
         let created_at = time.map_or(now, |time| time.created);
-        if created_at < 0 {
+        if !valid_import_timestamp(created_at) {
             return Err(invalid("invalid OpenCode message timestamp"));
         }
         let mut parts = Vec::new();
@@ -275,6 +276,34 @@ mod tests {
         ] {
             let payload = json!({"info":{"id":"ses_1"},"messages":messages});
             assert!(parse_opencode_text(&payload.to_string()).is_err());
+        }
+    }
+
+    #[test]
+    fn legacy_and_current_opencode_dates_follow_native_import_bounds() {
+        let last = 8_640_000_000_000_000_i64;
+        for value in [0, last, last + 1, -1, i64::MAX] {
+            for message in [
+                json!({"id":"msg_a","type":"user","time":{"created":value},"text":"hello"}),
+                json!({"info":{"id":"msg_a","role":"user","time":{"created":value}},
+                    "parts":[{"type":"text","text":"hello"}]}),
+            ] {
+                let payload = export(json!([message]));
+                for parse in [parse_opencode_text, parse_opencode_media] {
+                    let result = parse(&payload);
+                    if value == 0 || value == last {
+                        assert_eq!(
+                            result.expect("valid boundary").messages[0].created_at,
+                            value
+                        );
+                    } else {
+                        let error = result.expect_err("invalid date");
+                        assert!(error
+                            .to_string()
+                            .contains("invalid OpenCode message timestamp"));
+                    }
+                }
+            }
         }
     }
 

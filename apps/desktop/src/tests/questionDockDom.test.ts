@@ -269,6 +269,43 @@ describe('QuestionDock rendering', () => {
 });
 
 describe('QuestionDock validation', () => {
+  it('blocks whole concealed pastes, retains the selection and waits for a correction', () => {
+    const onDraft = vi.fn();
+    const harness = renderDock({
+      pending: pending([{ question: 'Name?', options: [], multiple: false, custom: true }]),
+      onDraft,
+    });
+    const input = customInput(harness.container, 'Name?');
+    typeInto(input, 'keep this');
+    input.setSelectionRange(2, 6);
+    onDraft.mockClear();
+    function paste(text: string) {
+      const event = new Event('paste', { bubbles: true, cancelable: true });
+      Object.defineProperty(event, 'clipboardData', {
+        value: { getData: (format: string) => format === 'text/plain' ? text : '' },
+      });
+      act(() => { input.dispatchEvent(event); });
+      return event.defaultPrevented;
+    }
+    expect(paste('prefix\u202esuffix')).toBe(true);
+    expect(onDraft).not.toHaveBeenCalled();
+    expect(input.value).toBe('keep this');
+    expect([input.selectionStart, input.selectionEnd]).toEqual([2, 6]);
+    expect(errors(harness.container)[0]).toContain('Invisible or control');
+    submit(harness.container);
+    expect(harness.onSubmit).not.toHaveBeenCalled();
+    typeInto(input, 'unwanted\u200banswer');
+    expect(input.value).toBe('keep this');
+    expect(onDraft).not.toHaveBeenCalled();
+    expect(errors(harness.container)[0]).toContain('Invisible or control');
+    expect(paste('Title\r\nمی\u200cتوان 👩\u200d💻')).toBe(false);
+    const corrected = 'Title\nمی\u200cتوان 👩\u200d💻';
+    typeInto(input, corrected);
+    expect(errors(harness.container)).toEqual([]);
+    submit(harness.container);
+    expect(harness.onSubmit).toHaveBeenCalledWith([{ selected: [], custom: corrected }]);
+  });
+
   it('shows inline required errors for every unanswered question and focuses the first', () => {
     const harness = renderDock();
     submit(harness.container);

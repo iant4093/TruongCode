@@ -1008,3 +1008,102 @@ fn manager_cap_matches_the_runtime_loader() {
         manager.notices
     );
 }
+
+#[test]
+fn manager_and_runtime_resolve_disabled_overrides_and_restore_after_deletion() {
+    let f = Fixture::new();
+    f.write(
+        &f.global("audit"),
+        &agent_md("Reviewer", "Original instructions."),
+    );
+    f.write(
+        &f.project("audit"),
+        "---\ndisabled: true\ncolor: blue\n---\n",
+    );
+    let manager = load_custom_agent_manager(&f.paths).expect("load manager");
+    assert!(manager.agents.is_empty());
+    assert_eq!(
+        manager.agents,
+        load_custom_agents(&f.paths).expect("runtime").agents
+    );
+    assert_eq!(manager.entries.len(), 2);
+    let project = &manager.entries[0];
+    assert!(project.hidden);
+    assert_eq!(project.extra_fields, ["color"]);
+    assert!(project.definition.body.is_empty());
+    assert!(manager.entries[1].shadowed);
+    assert!(!manager.entries[1].hidden);
+    let mut edit = input("audit", ConfigScope::Project);
+    save_custom_agent(&f.paths, &edit).expect("enable edited project agent");
+    let enabled = fs::read_to_string(f.project("audit")).expect("saved file");
+    assert_eq!(enabled.matches("disabled:").count(), 1);
+    assert!(enabled.contains("disabled: false\n"));
+    assert!(enabled.contains("color: blue\n"));
+    let manager = load_custom_agent_manager(&f.paths).expect("load manager");
+    assert_eq!(manager.agents["audit"].body, edit.prompt);
+    assert!(manager.entries[0].overrides_global);
+    edit.hidden = true;
+    save_custom_agent(&f.paths, &edit).expect("disable project agent again");
+    let disabled = fs::read_to_string(f.project("audit")).expect("saved file");
+    assert_eq!(disabled.matches("disabled:").count(), 1);
+    assert!(disabled.contains("disabled: true\n"));
+    assert!(disabled.contains("color: blue\n"));
+    assert!(load_custom_agents(&f.paths)
+        .expect("disabled")
+        .agents
+        .is_empty());
+    fs::remove_file(f.project("audit")).expect("remove project override");
+    assert_eq!(
+        load_custom_agents(&f.paths).expect("restored").agents["audit"].body,
+        "Original instructions."
+    );
+}
+
+#[test]
+fn same_scope_enable_only_restores_alias_fields_and_preserves_restrictions() {
+    let f = Fixture::new();
+    let alias = f.paths.project_agent_alias_dir.join("audit.md");
+    f.write(&alias, "---\ndisable: true\nmode: primary\nmodel: example/model\nsteps: 3\npermission:\n  shell: deny\n---\nAlias prompt.");
+    f.write(&f.project("audit"), "---\ndisabled: false\n---\n");
+    let manager = load_custom_agent_manager(&f.paths).expect("manager");
+    assert_eq!(
+        manager.agents,
+        load_custom_agents(&f.paths).expect("runtime").agents
+    );
+    let agent = &manager.agents["audit"];
+    assert_eq!(agent.body, "Alias prompt.");
+    assert_eq!(agent.mode, CustomAgentMode::Primary);
+    assert_eq!(agent.model.as_deref(), Some("example/model"));
+    assert_eq!(agent.max_steps_per_turn, Some(3));
+    assert_eq!(agent.permissions[0].effect, PermissionEffect::Deny);
+    assert_eq!(agent.path, f.project("audit"));
+    assert_eq!(manager.entries.len(), 2);
+    assert!(manager.entries[1].hidden && manager.entries[1].alias);
+    assert!(!manager.entries[0].hidden && !manager.entries[0].shadowed);
+    f.write(
+        &f.project("audit"),
+        "---\ndisabled: false\npermission:\n  shell: allow\n---\n",
+    );
+    assert!(load_custom_agent_manager(&f.paths)
+        .expect("invalid override")
+        .agents
+        .is_empty());
+}
+
+#[test]
+fn new_project_agent_can_explicitly_replace_a_disabled_global_without_inheriting_grants() {
+    let f = Fixture::new();
+    f.write(
+        &f.global("inactive"),
+        "---\ndisabled: true\npermission:\n  shell: allow\n---\nOld body.",
+    );
+    let new = input("inactive", ConfigScope::Project);
+    save_custom_agent(&f.paths, &new).expect("create local definition");
+    let agent = &load_custom_agents(&f.paths).expect("runtime").agents["inactive"];
+    assert_eq!(agent.scope, ConfigScope::Project);
+    assert_eq!(agent.body, new.prompt);
+    assert!(agent.permissions.is_empty());
+    assert!(fs::read_to_string(f.project("inactive"))
+        .expect("file")
+        .contains("disabled: false\n"));
+}

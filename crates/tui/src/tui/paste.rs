@@ -69,8 +69,13 @@ impl AppState {
             let Some(draft) = form.drafts.get_mut(form.index) else {
                 return;
             };
+            if text.len() <= 4 * MAX_CUSTOM_ANSWER_CHARS
+                && crate::questions::has_forbidden_control(text, false)
+            {
+                form.error = Some(crate::questions::UNSUPPORTED_ANSWER.into());
+                return;
+            }
             if text.len() > 4 * MAX_CUSTOM_ANSWER_CHARS
-                || text.chars().any(char::is_control)
                 || draft.custom.len() + text.chars().count() > MAX_CUSTOM_ANSWER_CHARS
             {
                 form.error = Some(format!(

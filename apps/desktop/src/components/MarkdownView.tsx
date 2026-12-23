@@ -32,12 +32,31 @@ import { replyTarget, type FileNavigation } from '../lib/fileNavigation';
 import { splitMermaidFences } from '../lib/mermaidFences';
 import { APPEARANCE_CHANGE_EVENT } from '../lib/preferences';
 import {
+  parseSessionMention,
   sessionLinkLabel,
   sessionLinkTitle,
   SESSION_MENTION_PREFIX,
   type SessionLinkLookup,
 } from '../lib/sessionMentions';
 import { MermaidDiagram } from './MermaidDiagram';
+
+// Bind actions to the renderer's token. Repeated labels, altered data
+// attributes and cloned markup must never reassign a chip to another chat.
+type ChipToken = { id: string; raw: string };
+const chipTokens = new WeakMap<HTMLButtonElement, ChipToken>();
+
+export function bindSessionChip(button: HTMLButtonElement, token: ChipToken) {
+  if (parseSessionMention(token.raw) !== token.id || button.dataset.sessionId !== token.id ||
+      button.dataset.sessionRaw !== token.raw) return;
+  chipTokens.set(button, token);
+  return () => { if (chipTokens.get(button) === token) chipTokens.delete(button); };
+}
+
+export function sessionChipToken(button: HTMLButtonElement) {
+  const token = chipTokens.get(button);
+  return token && button.isConnected && !button.disabled && !button.closest('[inert],[hidden]') &&
+    button.dataset.sessionId === token.id && button.dataset.sessionRaw === token.raw ? token : null;
+}
 
 const MarkdownViewImpl: FC<{
   text: string;
@@ -105,15 +124,21 @@ const MarkdownViewImpl: FC<{
   // T104: with `mermaid` enabled, split fences before rendering so only the
   // non-Mermaid Markdown goes through marked → DOMPurify. With no fences the
   // output is the exact single-container HTML as before.
-  const { rendered, pending, hasSyntax, paged } = useMemo(() => {
+  const { rendered, pending, hasSyntax, paged, chips } = useMemo(() => {
     // Let the Markdown renderer identify actual code. Inline examples, raw
     // HTML, diagrams and unfenced prose must not start grammar downloads.
     const missing = new Set<string>();
     const budget = markdownSyntaxBudget();
     let hasSyntax = false;
     let paged = false;
+    const chips: ChipToken[] = [];
+    const sessionMention = renderOptions.sessionMention && {
+      ...renderOptions.sessionMention,
+      rendered: (id: string, raw: string) => { chips.push({ id, raw }); },
+    };
     const render = (source: string) => renderMarkdown(source, {
       ...renderOptions,
+      sessionMention,
       highlight(code, lang) {
         const language = bundledLanguage(lang);
         if (!language) return null;
@@ -143,8 +168,16 @@ const MarkdownViewImpl: FC<{
           ),
         }
       : { kind: 'single' as const, html: render(text) };
-    return { rendered, hasSyntax, paged, pending: [...missing].sort().join(' ') };
+    return { rendered, hasSyntax, paged, chips, pending: [...missing].sort().join(' ') };
   }, [text, renderOptions, mermaid, appearanceTick]);
+
+  useLayoutEffect(() => {
+    if (!chips.length || !root.current) return;
+    const buttons = root.current.querySelectorAll<HTMLButtonElement>('button.md-session-link');
+    if (buttons.length !== chips.length) return;
+    const release = chips.map((token, index) => bindSessionChip(buttons[index], token));
+    return () => { for (const unbind of release) unbind?.(); };
+  }, [chips]);
 
   // Keep the same subscription during streaming unless the missing
   // languages or active palette change. Never retry on each text delta.
@@ -215,15 +248,13 @@ const MarkdownViewImpl: FC<{
     if (event.type === 'auxclick') return;
     // T44: session chips are real <button>s; Enter/Space and click both land
     // here. The raw stored message text is never touched.
-    const sessionChip = target?.closest<HTMLElement>('[data-session-id]');
+    const sessionChip = target?.closest<HTMLButtonElement>('button.md-session-link');
     if (sessionChip && event.currentTarget.contains(sessionChip)) {
-      const sessionId = sessionChip.dataset.sessionId ?? '';
-      if (sessionId.length > 0 && onOpenSessionLink) {
-        event.preventDefault();
-        event.stopPropagation();
-        onOpenSessionLink(sessionId);
-        return;
-      }
+      event.preventDefault();
+      event.stopPropagation();
+      const token = sessionChipToken(sessionChip);
+      if (token) onOpenSessionLink?.(token.id);
+      return;
     }
     const button = target?.closest<HTMLButtonElement>('[data-code-copy]');
     if (!button || !event.currentTarget.contains(button)) return;

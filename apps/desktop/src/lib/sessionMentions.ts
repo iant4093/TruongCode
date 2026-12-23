@@ -17,6 +17,7 @@ import { validAccessWorkspace } from './workspaceAccess';
 import { formatRelativeTime, truncate } from './format';
 import { homeSessionProject, homeSessionTitle, compareHomeSessions } from './home';
 import type { SessionUiState } from './sessionState';
+import { SESSION_TITLE_MAX_CHARS, validateSessionTitle } from './sessions';
 import { workspaceBasename } from './view';
 
 /** Prefix of an inline session mention token (`@session:<uuid>`). */
@@ -211,6 +212,14 @@ export function parseSessionMention(text: string): string | null {
   return match.id;
 }
 
+/** A chip's trimmed full title may be copied only from trusted session
+ * metadata. Skip synthetic short labels, malformed and multi-line titles. */
+export function copyableSessionTitle(value: unknown): string | null {
+  if (typeof value !== 'string' || value.length > 2 * SESSION_TITLE_MAX_CHARS ||
+      /[\p{Cc}\p{Cs}\p{Bidi_Control}\u2028\u2029]/u.test(value) || validateSessionTitle(value)) return null;
+  return value.trim();
+}
+
 /** Short fallback label for an unknown/untitled session: first 8 UUID chars. */
 export function shortSessionId(id: string): string {
   const normalized = normalizeSessionId(id);
@@ -361,6 +370,12 @@ export function sessionMentionDirectory(
 
   let suggestions: HomeSession[] | undefined;
   return {
+    /** The app updates these sources immutably. Visibility is checked
+     * independently against the live and stored choices on every action. */
+    sameSources(next: typeof board, home: typeof overview) {
+      return next.workspacePath === local && next.sessions === board.sessions &&
+        next.activeSession === board.activeSession && home === overview;
+    },
     get(id: string): SessionLinkTarget | undefined {
       const row = inventory().get(id);
       return row ? { id, title: row.title, workspacePath: row.workspace_path ?? local } : undefined;

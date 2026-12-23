@@ -899,6 +899,42 @@ describe('ReviewPanel — resolve, reopen and collapsed resolved threads (T97)',
     expect(lineButton('new:2').querySelector('[data-review-comment-count]')?.textContent).toBe('2');
   });
 
+  it('preserves reply identity, including when hiding and undoing a nested resolved draft', async () => {
+    await renderPanel();
+    const rootId = await addComment('new:2', 'root');
+    const child = await addReply(rootId, 'first');
+    click(replyButton(child));
+    typeInto(textarea(), 'draft to first');
+    const editor = textarea();
+    click(replyButton(rootId));
+    click(commentAction(rootId, 'resolve'));
+    await settle();
+    expect(textarea()).toBe(editor);
+    expect(composerEl()?.dataset.reviewComposerReplyTo).toBe(child);
+    expect(stored()[0]!.resolved).toBe(false);
+    click(composerAction('cancel-composer'));
+    click(commentAction(rootId, 'resolve'));
+    await settle();
+    expect(container.querySelector('[data-review-discarded]')).toBeNull();
+    click(threadAction(rootId, 'show-thread'));
+    click(replyButton(child));
+    typeInto(textarea(), 'resolved reply');
+    for (const action of ['hide-thread', 'filter']) {
+      click(action === 'filter' ? showResolvedToggle() : threadAction(rootId, 'hide-thread'));
+      await settle();
+      expect(composerEl()).toBeNull();
+      click(q<HTMLButtonElement>('[data-review-discarded] button'));
+      await settle();
+      expect(composerEl()?.dataset.reviewComposerParent).toBe(rootId);
+      expect(composerEl()?.dataset.reviewComposerReplyTo).toBe(child);
+      expect(textarea().value).toBe('resolved reply');
+      expect(document.activeElement).toBe(textarea());
+      expect(stored()).toHaveLength(2);
+      expect(stored()[0]!.resolved).toBe(true);
+      expect(showResolvedToggle().getAttribute('aria-pressed')).toBe('true');
+    }
+  });
+
   it('closes a reply composer on a resolved thread when Show resolved hides it', async () => {
     await renderPanel();
     const rootId = await addComment('new:2', 'root');

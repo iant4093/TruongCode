@@ -268,6 +268,19 @@ describe('session mention links (T44)', () => {
     expect(html).toContain('</button>.');
   });
 
+  it('reports only real, ordered chip tokens for context actions and preserves original spelling', () => {
+    const a = '@session:' + A.toUpperCase();
+    const b = '@session:' + B;
+    const tokens: string[][] = [];
+    const html = renderMarkdown([a, '\x60' + b + '\x60', '[' + b + '](file.ts)', '**' + b + '**',
+      '\x60\x60\x60\n' + a + '\n\x60\x60\x60', a].join('\n\n'), {
+      sessionMention: { ...mentionOptions().sessionMention, rendered: (id, raw) => { tokens.push([id, raw]); } },
+    });
+    expect(tokens).toEqual([[A, a], [B, b], [A, a]]);
+    expect(buttonCount(html)).toBe(tokens.length);
+    expect(html.match(/aria-keyshortcuts="Shift\+F10"/g)).toHaveLength(tokens.length);
+  });
+
   it('leaves raw tokens untouched when no sessionMention option is supplied', () => {
     const html = renderMarkdown(`See @session:${A}.`);
     expect(buttonCount(html)).toBe(0);

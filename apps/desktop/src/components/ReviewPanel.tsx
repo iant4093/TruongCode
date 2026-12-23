@@ -159,7 +159,6 @@ import {
   formatReviewCommentTime,
   formatReviewCommentTimestamp,
   isReviewReply,
-  loadReviewComments,
   MAX_REVIEW_COMMENT_BODY,
   nextReviewCommentId,
   normalizeCommentPath,
@@ -177,13 +176,14 @@ import {
   reviewThreadCountLabel,
   reviewThreadRootId,
   reviewThreadSnippet,
-  saveReviewComments,
   setCommentResolved,
   type ResolvedReviewComment,
   type ReviewAnchorLine,
   type ReviewComment,
   type ReviewThread,
 } from '../lib/reviewComments';
+import { useReviewDraftUndo, type ReviewComposerState } from '../lib/reviewDraftUndo';
+import { useReviewCommentStorage } from '../lib/reviewCommentStorage';
 import { resolveToolChange, type ToolChangeRequest } from '../lib/toolChange';
 import { exactFileReview, matchesFilesRequest, unavailableFileReview, type FilesReviewRequest } from '../lib/reviewFile';
 import { ReviewDiff } from './ReviewDiff';
@@ -230,25 +230,6 @@ export interface ReviewPanelProps {
 }
 
 type ReviewPhase = 'idle' | 'loading' | 'ready' | 'error';
-
-/** Inline comment composer state (new comment or edit of an existing one). */
-interface ReviewComposerState {
-  mode: 'new' | 'edit' | 'reply';
-  /** Row anchor for new comments and anchored edits; `null` for detached edits. */
-  anchor: ReviewAnchorLine | null;
-  /** Where the composer renders: the anchor key or `detached:<commentId>`. */
-  targetKey: string;
-  commentId: string | null;
-  /** T97 reply mode: comment being replied to (root or reply). */
-  replyToId: string | null;
-  /** T97 reply mode: root thread the reply attaches to (`reply:<rootId>` key). */
-  parentId: string | null;
-  /** Human `path:line` (original anchor for edits) shown in the composer head. */
-  detailLabel: string;
-  body: string;
-  /** Validation error from the last save attempt (cleared on edit). */
-  error: string;
-}
 
 const STATUS_MARK: Record<ReviewFileStatus, string> = {
   modified: 'M',
@@ -324,15 +305,24 @@ export function ReviewPanel({
   const whitespaceActive = reviewIgnoreWhitespaceActive(ignoreWhitespace, source);
   // T77: all local review comments (every workspace) + per-workspace view.
   const workspace = workspacePath ?? '';
-  const [allComments, setAllComments] = useState<ReviewComment[]>(() =>
-    loadReviewComments(),
-  );
-  const allCommentsRef = useRef<ReviewComment[]>(allComments);
+  const [composer, setComposer] = useState<ReviewComposerState | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const pinnedComment = !!(composer || confirmDeleteId);
+  // A finished turn can request a refresh while typing. Keep the exact
+  // displayed diff and its anchors until the user finishes this comment.
+  const displayRefresh = pinnedComment && open && review && loadedFor.current?.sessionId === sessionId &&
+    loadedFor.current.workspace === workspace ? loadedFor.current.refreshKey : refreshKey;
+  const commentScope = useMemo(() => open && phase === 'ready' && review && selectedPath ? {} : null,
+    [open, phase, review, sessionId, workspace, source, base, whitespaceActive, selectedPath, refreshKey,
+      composer, confirmDeleteId]);
+  const {
+    comments: allComments, current: allCommentsRef, write: writeComments, busy: savingComment,
+    warning: storageWarning, repair: repairComments,
+  } = useReviewCommentStorage(commentScope, composer, confirmDeleteId);
   const workspaceComments = useMemo(
     () => commentsForWorkspace(allComments, workspace),
     [allComments, workspace],
   );
-  const [storageWarning, setStorageWarning] = useState(false);
   const [showComments, setShowComments] = useState(true);
   // T97: "Show resolved" filter (default on) and which resolved threads are
   // expanded from their compact bar. Both are in-memory, per panel session:
@@ -342,8 +332,6 @@ export function ReviewPanel({
   const [expandedResolved, setExpandedResolved] = useState<ReadonlySet<string>>(
     () => new Set<string>(),
   );
-  const [composer, setComposer] = useState<ReviewComposerState | null>(null);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   // T92: per-file collapse state (file paths whose diff body is collapsed).
   // In-memory only: resets on close/reopen, session/workspace/source/base
   // switches; a refresh keeps the collapsed state for files still present.
@@ -395,6 +383,10 @@ export function ReviewPanel({
     setPathQuery('');
     setPathComposition(null);
   }, [open, sessionId, workspace, source, base, fileRequest]);
+  useLayoutEffect(() => {
+    setComposer(null);
+    setConfirmDeleteId(null);
+  }, [fileRequest, native]);
   const diffRef = useRef<HTMLDivElement | null>(null);
   const layout = useReviewLayout(diffRef, open && phase === 'ready');
 
@@ -476,7 +468,7 @@ export function ReviewPanel({
       return;
     }
     if (fileRequest) {
-      if (composer || confirmDeleteId || waitingForExport) return;
+      if ((review && pinnedComment) || waitingForExport) return;
       if (!matchesFilesRequest(fileRequest, sessionId, workspace)) {
         setPayload(null);
         setError(unavailableFileReview);
@@ -553,7 +545,7 @@ export function ReviewPanel({
           setSelectedPath(null);
           return;
         }
-        loadedFor.current = { sessionId, workspace, refreshKey, reloadKey };
+        loadedFor.current = { sessionId, workspace, refreshKey: displayRefresh, reloadKey };
         setPayload({ review: next, file: fileRequest, native });
         setPhase('ready');
         if (fileRequest) {
@@ -588,7 +580,7 @@ export function ReviewPanel({
     return () => {
       cancelled = true;
     };
-  }, [open, sessionId, source, base, refreshKey, reloadKey, workspace, whitespaceActive, change, fileRequest, native, waitingForExport]);
+  }, [open, sessionId, source, base, displayRefresh, reloadKey, workspace, whitespaceActive, change, fileRequest, native, waitingForExport]);
 
   useLayoutEffect(() => {
     if (!open || !fileRequest || fileRequest.anchor !== document.activeElement) return;
@@ -668,7 +660,7 @@ export function ReviewPanel({
   // Keep the loaded Review untouched for copy, export and file actions.
   // Only display, line anchors and Find may see extra context.
   const context = useReviewContext(
-    native && canOpenFile && loadedFor.current?.refreshKey === refreshKey && loadedFor.current.reloadKey === reloadKey &&
+    native && canOpenFile && loadedFor.current?.refreshKey === displayRefresh && loadedFor.current.reloadKey === reloadKey &&
       !fileRequest && !selectedCollapsed && !whitespaceActive &&
       review?.source === source && (base === null || review.base === base) ? review : null,
     selected,
@@ -823,31 +815,47 @@ export function ReviewPanel({
     });
   }, [files]);
 
-  const commitComments = useCallback((next: ReviewComment[]) => {
-    allCommentsRef.current = next;
-    setAllComments(next);
-    // localStorage is best-effort: the comment still shows for this tab when
-    // the write fails (quota/private mode) and a warning explains the limit.
-    const saved = saveReviewComments(next);
-    setStorageWarning(!saved);
-  }, []);
+  const draftScope = useMemo(() =>
+    canOpenFile && selected && !confirmDeleteId &&
+      displayRefresh === refreshKey ? {} : null,
+    [canOpenFile, selected, selectedAnchors, selectedCollapsed, confirmDeleteId,
+      review, workspace, sessionId, source, base, whitespaceActive, displayRefresh, refreshKey, reloadKey]);
+  const discarded = useReviewDraftUndo(draftScope, composer, allComments, textareaRef);
 
-  // Autofocus the composer textarea whenever a new composer target opens (and
-  // when switching between add/edit on the same line).
-  const composerTargetKey = composer?.targetKey ?? null;
-  const composerMode = composer?.mode ?? null;
-  useEffect(() => {
-    if (composerTargetKey === null) return;
-    const node = textareaRef.current;
-    if (node === null) return;
-    node.focus({ preventScroll: true });
-    const end = node.value.length;
-    try {
-      node.setSelectionRange(end, end);
-    } catch {
-      // Some embedded webviews/jsdom builds lack setSelectionRange; focus is enough.
+  function keepDraft() {
+    if (!discarded.dirty) return false;
+    emitToast('info', 'Save or cancel the comment first');
+    textareaRef.current?.focus();
+    return true;
+  }
+
+  function dismissDraft() {
+    discarded.remember();
+    setComposer(null);
+  }
+
+  // A pristine editor needs no Undo, but must not survive as a hidden
+  // editor when an action removes or replaces its line.
+  function canReplaceEditor() {
+    if (keepDraft()) return false;
+    setComposer(null);
+    setConfirmDeleteId(null);
+    return true;
+  }
+
+  function undoDismissal() {
+    if (patchBusy || savingComment || getContextMenuRequest() ||
+        document.querySelector('[aria-modal="true"], dialog[open]')) return;
+    const draft = discarded.undo?.();
+    if (!draft) return;
+    const root = draft.parentId ?? draft.commentId;
+    if (root !== null && resolvedThreadIds.has(root)) {
+      setShowResolved(true);
+      setExpandedResolved(previous => new Set(previous).add(root));
     }
-  }, [composerTargetKey, composerMode]);
+    setShowComments(true);
+    setComposer(draft);
+  }
 
   // Inline delete confirmation focuses Cancel (not Delete) so Enter alone can
   // never remove a comment; the destructive button needs a deliberate move.
@@ -865,26 +873,35 @@ export function ReviewPanel({
       node = panelRef.current?.querySelector<HTMLButtonElement>(
         `[data-review-comment-button="${focusRequest.key}"]`,
       ) ?? null;
-    } else if (focusRequest.kind === 'comment') {
-      node = panelRef.current?.querySelector<HTMLButtonElement>(
-        `[data-review-comment-id="${focusRequest.commentId}"] [data-review-comment-action="${focusRequest.action}"]`,
-      ) ?? null;
     } else {
-      node = panelRef.current?.querySelector<HTMLButtonElement>(
-        `[data-review-thread-id="${focusRequest.rootId}"] [data-review-comment-action="${focusRequest.action}"]`,
-      ) ?? null;
+      // Stored IDs are data, never CSS selectors.
+      const attr = focusRequest.kind === 'comment' ? 'data-review-comment-id' : 'data-review-thread-id';
+      const id = focusRequest.kind === 'comment' ? focusRequest.commentId : focusRequest.rootId;
+      const target = Array.from(panelRef.current?.querySelectorAll('[' + attr + ']') ?? [])
+        .find(element => element.getAttribute(attr) === id);
+      node = target?.querySelector<HTMLButtonElement>(`[data-review-comment-action="${focusRequest.action}"]`) ?? null;
     }
     node?.focus({ preventScroll: true });
+    // A short dock scrolls as a whole. Keep a returning gutter or action
+    // visible above the sticky Undo notice without moving the workbench.
+    const panel = panelRef.current;
+    const notice = panel?.querySelector<HTMLElement>('[data-review-discarded]');
+    if (panel && node && notice && getComputedStyle(notice).position === 'sticky') {
+      const scale = panel.getBoundingClientRect().height / panel.offsetHeight || 1;
+      const covered = node.getBoundingClientRect().bottom - notice.getBoundingClientRect().top;
+      if (covered >= 0) panel.scrollTop += Math.ceil(covered / scale) + 5;
+    }
     setFocusRequest(null);
   }, [focusRequest]);
 
   const openComposerForLine = (anchor: ReviewAnchorLine) => {
-    setShowComments(true);
-    setConfirmDeleteId(null);
     if (composer !== null && composer.mode === 'new' && composer.targetKey === anchor.key) {
       textareaRef.current?.focus();
       return;
     }
+    if (keepDraft()) return;
+    setShowComments(true);
+    setConfirmDeleteId(null);
     setComposer({
       mode: 'new',
       anchor,
@@ -903,6 +920,7 @@ export function ReviewPanel({
   };
 
   const startEditComment = (comment: ReviewComment, anchor: ReviewAnchorLine | null) => {
+    if (composer?.commentId !== comment.id && keepDraft()) return;
     setShowComments(true);
     setConfirmDeleteId(null);
     const reply = isReviewReply(comment);
@@ -931,6 +949,7 @@ export function ReviewPanel({
   };
 
   const startReplyComment = (target: ReviewComment, root: ReviewComment) => {
+    if (composer?.replyToId !== target.id && keepDraft()) return;
     setShowComments(true);
     setConfirmDeleteId(null);
     const rootId = root.id;
@@ -976,7 +995,7 @@ export function ReviewPanel({
   const cancelComposer = () => {
     const active = composer;
     if (active === null) return;
-    setComposer(null);
+    dismissDraft();
     if (active.mode === 'reply') {
       if (active.replyToId !== null) {
         setFocusRequest({ kind: 'comment', commentId: active.replyToId, action: 'reply' });
@@ -1005,7 +1024,7 @@ export function ReviewPanel({
     );
   };
 
-  const saveComposer = () => {
+  const saveComposer = () => writeComments(commitComments => {
     const active = composer;
     if (active === null) return;
     if (active.mode === 'reply') {
@@ -1027,7 +1046,7 @@ export function ReviewPanel({
         textareaRef.current?.focus();
         return;
       }
-      commitComments(result.comments);
+      if (!commitComments(result.comments)) return;
       setShowComments(true);
       const rootId = active.parentId;
       setExpandedResolved((previous) => {
@@ -1059,7 +1078,7 @@ export function ReviewPanel({
       }
       const target = allCommentsRef.current.find((comment) => comment.id === commentId);
       const editingReply = target !== undefined && isReviewReply(target);
-      if (result.changed) commitComments(result.comments);
+      if (result.changed && !commitComments(result.comments)) return;
       setComposer(null);
       if (editingReply) {
         setFocusRequest({ kind: 'comment', commentId, action: 'edit' });
@@ -1086,11 +1105,11 @@ export function ReviewPanel({
       textareaRef.current?.focus();
       return;
     }
-    commitComments(result.comments);
+    if (!commitComments(result.comments)) return;
     setShowComments(true);
     setComposer(null);
     setFocusRequest({ kind: 'line', key: active.anchor.key });
-  };
+  });
 
   const cancelDelete = () => {
     const id = confirmDeleteId;
@@ -1098,13 +1117,13 @@ export function ReviewPanel({
     if (id !== null) setFocusRequest({ kind: 'comment', commentId: id, action: 'delete' });
   };
 
-  const confirmDeleteComment = (commentId: string) => {
+  const confirmDeleteComment = (commentId: string) => writeComments(commitComments => {
     const before = allCommentsRef.current;
     const target = before.find((comment) => comment.id === commentId) ?? null;
     const next = removeReviewComment(before, commentId);
     const removedIds =
       next === before ? new Set<string>() : new Set(before.filter((c) => !next.includes(c)).map((c) => c.id));
-    if (next !== before) commitComments(next);
+    if (next !== before && !commitComments(next)) return;
     setConfirmDeleteId(null);
     if (composer !== null) {
       const editingRemoved =
@@ -1132,7 +1151,7 @@ export function ReviewPanel({
         }
       }
     }
-  };
+  });
 
   const sendCommentToChat = (comment: ReviewComment, root: ReviewComment | null = null) => {
     // T97: a reply's quote carries the root excerpt + `Reply:` body; a root's
@@ -1147,16 +1166,20 @@ export function ReviewPanel({
     const next = !showComments;
     setShowComments(next);
     if (!next) {
-      setComposer(null);
+      dismissDraft();
       setConfirmDeleteId(null);
     }
   };
 
   // --- T97: resolve / reopen / show resolved / expand resolved threads -------
   const resolveThread = (rootId: string, nextResolved: boolean) => {
+    if (composerThreadRoot(composer) !== rootId || !keepDraft()) saveResolution(rootId, nextResolved);
+  };
+
+  const saveResolution = (rootId: string, nextResolved: boolean) => writeComments(commitComments => {
     const result = setCommentResolved(allCommentsRef.current, rootId, nextResolved, Date.now());
     if (!result.ok) return;
-    if (result.changed) commitComments(result.comments);
+    if (result.changed && !commitComments(result.comments)) return;
     setConfirmDeleteId(null);
     if (composer !== null && composerThreadRoot(composer) === rootId) setComposer(null);
     setExpandedResolved((previous) => {
@@ -1172,7 +1195,7 @@ export function ReviewPanel({
       rootId,
       action: nextResolved ? 'reopen' : 'resolve',
     });
-  };
+  });
 
   const expandResolvedThread = (rootId: string) => {
     setShowComments(true);
@@ -1188,7 +1211,7 @@ export function ReviewPanel({
 
   const collapseResolvedThread = (rootId: string) => {
     setConfirmDeleteId(null);
-    if (composer !== null && composerThreadRoot(composer) === rootId) setComposer(null);
+    if (composer !== null && composerThreadRoot(composer) === rootId) dismissDraft();
     setExpandedResolved((previous) => {
       if (!previous.has(rootId)) return previous;
       const next = new Set(previous);
@@ -1209,12 +1232,12 @@ export function ReviewPanel({
     setExpandedResolved(new Set<string>());
     if (composer !== null && composer.mode !== 'new') {
       const rootId = composerThreadRoot(composer);
-      if (rootId !== null && resolvedThreadIds.has(rootId)) setComposer(null);
+      if (rootId !== null && resolvedThreadIds.has(rootId)) dismissDraft();
     }
   };
 
   const onComposerKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.nativeEvent.isComposing) return;
+    if (event.nativeEvent.isComposing || event.keyCode === 229 || event.getModifierState('AltGraph')) return;
     if (
       event.key === 'Escape' &&
       !event.metaKey &&
@@ -1224,7 +1247,7 @@ export function ReviewPanel({
     ) {
       event.preventDefault();
       event.stopPropagation();
-      cancelComposer();
+      if (!event.repeat) cancelComposer();
       return;
     }
     if (
@@ -1235,7 +1258,7 @@ export function ReviewPanel({
     ) {
       event.preventDefault();
       event.stopPropagation();
-      saveComposer();
+      if (!event.repeat) saveComposer();
     }
   };
 
@@ -1348,7 +1371,6 @@ export function ReviewPanel({
       }
     }
   }, [open, marks, selectedCollapsed, layout.wrapped]);
-  const pinnedComment = !!(composer || confirmDeleteId);
   const chooseFile = (path: string) => {
     if (pinnedComment) return;
     find.dismiss();
@@ -1357,6 +1379,7 @@ export function ReviewPanel({
 
   const toggleSelectedCollapsed = () => {
     if (selected === null || !selectedCollapsible) return;
+    if (!selectedCollapsed && !canReplaceEditor()) return;
     setFileCollapsed(selected.path, !selectedCollapsed);
   };
 
@@ -1366,6 +1389,7 @@ export function ReviewPanel({
       setCollapsedPaths(new Set<string>());
       return;
     }
+    if (!canReplaceEditor()) return;
     setCollapsedPaths(new Set(collapsibleFiles.map((file) => file.path)));
     clearTranscriptSelection();
     setSelectionQuote(null);
@@ -1521,6 +1545,7 @@ export function ReviewPanel({
       event.stopPropagation();
       // T77: Esc backs out of the innermost comment UI first (composer, then
       // delete confirmation), so it can never close the panel and lose a draft.
+      if (event.repeat) return;
       if (composer !== null) {
         cancelComposer();
         return;
@@ -1713,6 +1738,7 @@ export function ReviewPanel({
               type="button"
               className="button button-primary review-comment-save"
               data-review-comment-action="save-comment"
+              aria-busy={savingComment || undefined}
               title={
                 replyMode
                   ? 'Save reply (⌘/Ctrl+Enter)'
@@ -1720,7 +1746,7 @@ export function ReviewPanel({
               }
               onClick={saveComposer}
             >
-              {replyMode ? 'Reply' : 'Save'}
+              {savingComment ? 'Saving…' : replyMode ? 'Reply' : 'Save'}
             </button>
           </div>
         </div>
@@ -1875,7 +1901,7 @@ export function ReviewPanel({
               className="review-comment-action review-comment-action-danger"
               data-review-comment-action="delete"
               aria-label={reply ? `Delete reply on ${loc}` : `Delete comment on ${loc}`}
-              onClick={() => setConfirmDeleteId(comment.id)}
+              onClick={() => { if (canReplaceEditor()) setConfirmDeleteId(comment.id); }}
             >
               Delete
             </button>
@@ -2117,7 +2143,7 @@ export function ReviewPanel({
                   title={sourceTitle(option)}
                   data-review-source={option}
                   onClick={() => {
-                    if (disabled || active) return;
+                    if (disabled || active || keepDraft()) return;
                     consumedChange.current = change;
                     setSource(option);
                   }}
@@ -2143,9 +2169,12 @@ export function ReviewPanel({
               <select
                 className="review-base-select"
                 aria-label="Base branch"
+                disabled={discarded.dirty}
+                title={discarded.dirty ? 'Save or cancel the comment first' : undefined}
                 data-testid="review-base-select"
                 value={baseValue}
                 onChange={(event) => {
+                  if (keepDraft()) return;
                   const next = event.target.value;
                   setBase(next.length > 0 ? next : null);
                 }}
@@ -2186,7 +2215,7 @@ export function ReviewPanel({
               aria-describedby={whitespaceSupported ? undefined : 'review-whitespace-hint'}
               checked={whitespaceActive}
               disabled={!whitespaceSupported}
-              onChange={(event) => setIgnoreWhitespace(event.target.checked)}
+              onChange={(event) => { if (!keepDraft()) setIgnoreWhitespace(event.target.checked); }}
             />
             <span>{REVIEW_IGNORE_WHITESPACE_LABEL}</span>
           </label>
@@ -2270,7 +2299,7 @@ export function ReviewPanel({
                 className="icon-button review-action"
                 aria-label="Refresh changes"
                 title="Refresh changes"
-                onClick={refresh}
+                onClick={() => { if (canReplaceEditor()) refresh(); }}
                 disabled={loading || (!!fileRequest && pinnedComment)}
               >
                 <RefreshCw
@@ -2402,10 +2431,27 @@ export function ReviewPanel({
           </div>
         )}
 
+        {displayRefresh !== refreshKey && (
+          <div className="review-draft-notice" role="status">Changes pending. Review will refresh when you finish this comment.</div>
+        )}
+        {discarded.undo && (
+          <div className="review-draft-notice" role="status" data-review-discarded>
+            <span>Comment draft discarded</span>
+            <button type="button" className="button button-quiet" disabled={savingComment || patchBusy}
+              aria-label="Undo discarded comment" onClick={undoDismissal}>
+              <RotateCcw size={12} aria-hidden="true" /> Undo
+            </button>
+          </div>
+        )}
         {storageWarning && (
           <div className="review-storage-warning" role="alert" data-review-storage-warning>
             <AlertTriangle size={12} aria-hidden="true" />
-            <span>{REVIEW_COMMENT_ERRORS.storage}</span>
+            <span>{storageWarning}</span>
+            {repairComments && (
+              <button type="button" className="button button-quiet"
+                title="Use the current saved revision in this browser. No comments will be changed or sent."
+                disabled={savingComment} onClick={repairComments}>Use saved comments</button>
+            )}
           </div>
         )}
 

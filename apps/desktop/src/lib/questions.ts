@@ -149,15 +149,18 @@ export function isPendingQuestionPayload(value: unknown): value is PendingQuesti
     if (typeof item !== 'object' || item === null) return false;
     const question = item as Record<string, unknown>;
     return (
-      typeof question.question === 'string' &&
-      (question.header === undefined || typeof question.header === 'string') &&
+      typeof question.question === 'string' && !hasDisallowedControl(question.question) &&
+      (question.header === undefined ||
+        (typeof question.header === 'string' && !hasDisallowedControl(question.header, false))) &&
       (question.multiple === undefined || typeof question.multiple === 'boolean') &&
       (question.custom === undefined || typeof question.custom === 'boolean') &&
       Array.isArray(question.options) && question.options.length <= 8 &&
       question.options.every((option) => {
         if (typeof option !== 'object' || option === null) return false;
         const row = option as Record<string, unknown>;
-        return typeof row.label === 'string' && (row.description === undefined || typeof row.description === 'string');
+        return typeof row.label === 'string' && !hasDisallowedControl(row.label, false) &&
+          (row.description === undefined ||
+            (typeof row.description === 'string' && !hasDisallowedControl(row.description, false)));
       })
     );
   });
@@ -361,12 +364,19 @@ export function setCustomText(
   };
 }
 
-/** Control characters the backend rejects in custom answers (newline/tab allowed). */
-function hasDisallowedControl(text: string): boolean {
+// Match opencode_tui::questions::has_forbidden_control before trimming.
+// Keep ZWNJ and ZWJ for Persian, Indic and joined emoji.
+export function hasDisallowedControl(text: string, multiline = true): boolean {
   for (const character of text) {
     const code = character.codePointAt(0) ?? 0;
-    if (code < 0x20 && code !== 0x09 && code !== 0x0a) return true;
-    if (code >= 0x7f && code <= 0x9f) return true;
+    if (multiline && (code === 0x09 || code === 0x0a)) continue;
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f) ||
+        code === 0xad || code === 0x34f || code === 0x61c || code === 0x180e ||
+        code === 0x200b || code === 0x200e || code === 0x200f ||
+        (code >= 0x2028 && code <= 0x202e) || (code >= 0x2060 && code <= 0x206f) ||
+        (code >= 0xd800 && code <= 0xdfff) || code === 0xfeff ||
+        (code >= 0xfff9 && code <= 0xfffb) || code === 0xe0001 ||
+        (code >= 0xe0020 && code <= 0xe007f)) return true;
   }
   return false;
 }
@@ -379,15 +389,15 @@ export function validateQuestionDraft(prompt: QuestionPrompt, draft: QuestionDra
   const selected = inRangeSelection(prompt, draft.selected);
   const hasOption = selected.length > 0;
   const otherActive = prompt.custom && draft.other;
+  if (otherActive && hasDisallowedControl(draft.custom)) {
+    return 'Your answer contains characters that are not allowed.';
+  }
   const customText = otherActive ? draft.custom.trim() : '';
   // Rust uses chars().count(), so astral characters count once.
   if (customText.length > QUESTION_CUSTOM_MAX_CHARS &&
       (customText.length > 2 * QUESTION_CUSTOM_MAX_CHARS ||
        Array.from(customText).length > QUESTION_CUSTOM_MAX_CHARS)) {
     return `Your answer must be at most ${QUESTION_CUSTOM_MAX_CHARS} characters.`;
-  }
-  if (hasDisallowedControl(customText)) {
-    return 'Your answer contains characters that are not allowed.';
   }
   if (prompt.multiple) {
     if (!hasOption && customText.length === 0) {

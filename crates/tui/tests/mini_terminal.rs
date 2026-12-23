@@ -4029,18 +4029,79 @@ fn approval_cassette(name: &str, arguments: serde_json::Value) -> String {
     }).join("\n")
 }
 
+/// Mini can briefly paint the streaming reply in the private transcript
+/// before the same reply is printed in the native terminal. Only the fresh
+/// native assistant block, followed by the ready prompt, proves completion.
+fn native_approval_reply(frame: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(frame) else {
+        return false;
+    };
+    let Some((_, native)) = text.split_once(LEAVE) else {
+        return false;
+    };
+    let Some((_, after)) = native.split_once("\r\n  Assistant\r\n  All done\r\n  Done ") else {
+        return false;
+    };
+    let Some((summary, prompt)) = after.split_once("Scrollback on") else {
+        return false;
+    };
+    !native.contains(ENTER)
+        && !native.contains(LEAVE)
+        && native.matches("All done").count() == 1
+        && !["\x1b[J", "\x1b[2J", "\x1b[2K"]
+            .iter()
+            .any(|erase| after.contains(erase))
+        && summary.contains(" Ready ")
+        && prompt.ends_with("Type to edit")
+}
+
+#[test]
+fn native_approval_requires_the_current_complete_reply_after_the_private_frame() {
+    let block = "\x1b[J  > Prompt sent\r\n  Assistant\r\n  All done\r\n  Done · 2 steps\r\n";
+    let ready = " Mini   build   Ready   F12 transcript\r\n Scrollback on\r\n > Type to edit";
+    let frame = format!("{LEAVE}{block}{ready}");
+    assert!(native_approval_reply(frame.as_bytes()));
+    let private = "\x1b[5;1H◆ All\x1b[5;7Hdone";
+    assert!(native_approval_reply(
+        format!("{private}{frame}").as_bytes()
+    ));
+    for invalid in [
+        format!("{block}{LEAVE}{ready}"),
+        format!("{private}{LEAVE}{ready}"),
+        format!("{LEAVE}{block}{block}{ready}"),
+        format!("{LEAVE}{block}\x1b[2J{ready}"),
+        format!("{LEAVE}{ENTER}{block}{ready}"),
+        frame.replace("All done", "done"),
+        frame.replace("All done", "All done?"),
+        frame.replace("Assistant", "Tool"),
+        frame.replace("Ready", "Working"),
+        frame.replace("Type to edit", ""),
+    ] {
+        assert!(!native_approval_reply(invalid.as_bytes()), "{invalid:?}");
+    }
+}
+
 fn wait_for_approval_reply(term: &mut Pty, mini: bool) {
-    term.wait("done");
-    // Ratatui can move to column five over the unchanged blank between
-    // words on the full-screen surface. Check the entire visible reply.
-    let reply = &term.bytes[..term.mark];
-    assert!(reply.ends_with(b"All done") || (!mini && reply.ends_with(b"All\x1b[20;5Hdone")));
-    // Full-screen text streams before the final SSE event. Only the
-    // completion notice and restored composer prove Ctrl+C means quit.
+    let fresh = term.mark;
     if mini {
+        term.wait(LEAVE);
+        term.wait("All done");
         term.wait("Scrollback on");
         term.wait("Type to edit");
+        let frame = &term.bytes[fresh..term.mark];
+        assert!(
+            native_approval_reply(frame),
+            "Unexpected Mini approval frame: {:?}",
+            String::from_utf8_lossy(frame)
+        );
     } else {
+        term.wait("done");
+        // Ratatui can move to column five over the unchanged blank between
+        // words on the full-screen surface. Check the entire visible reply.
+        let reply = &term.bytes[fresh..term.mark];
+        assert!(reply.ends_with(b"All done") || reply.ends_with(b"All\x1b[20;5Hdone"));
+        // Full-screen text streams before the final SSE event. Only the
+        // completion notice and restored composer prove Ctrl+C means quit.
         term.wait_for_draft_frame("Turn complete");
     }
 }
@@ -6152,6 +6213,37 @@ async fn terminal_question_requires_fresh_input_after_advancing_or_editing_a_hid
                 term.wait("\x1b[?25l");
                 assert_eq!(server.request_count(), 1);
             }
+            // A busy tick may redraw at the new size before Crossterm
+            // delivers SIGWINCH. Require a fresh input-driven paint, since
+            // the resize itself correctly disarms buffered confirmation.
+            if multiple {
+                // Move across the last M in MORE_CUSTOM and back again.
+                // Both deltas start in the same cell at this exact size.
+                term.send(b"\x1b[D");
+                term.wait("\x1b[20;28H");
+                term.wait("▏");
+                term.wait("M\x1b");
+                term.wait("\x1b[?25l");
+                term.send(b"\x1b[C");
+                term.wait("\x1b[20;28H");
+                term.wait("M\x1b");
+                term.wait("▏");
+                term.wait("\x1b[?25l");
+            } else {
+                // Revisit the final field and return to the same review.
+                // The "Enter" prefix of its footer is already painted.
+                term.send(b"\x1b[Z");
+                term.wait("Question 2 of 2");
+                term.wait("EXPLICIT_DESTINATION");
+                term.wait("\x1b[?25l");
+                term.send(b"\t");
+                term.wait("Review answers");
+                term.wait("READ_FILES");
+                term.wait("EXPLICIT_DESTINATION");
+                term.wait("submit · Tab revise · Esc skip");
+                term.wait("\x1b[?25l");
+            }
+            assert_eq!(server.request_count(), 1);
             term.send(b"\r");
             wait_for_approval_reply(&mut term, mini);
             term.shutdown();
@@ -6319,6 +6411,68 @@ async fn terminal_question_pointer_clicks_navigate_and_wheel_pages_never_submit(
             "SHOULD_NOT_INFER",
             "EXPLICIT_DESTINATION",
             "Review answers",
+        ] {
+            assert!(!primary.contains(marker), "{primary}");
+        }
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_question_blocks_entire_concealed_pastes_and_waits_for_a_visible_correction() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let prompts = serde_json::json!({"questions":[
+            {"question":"Choose a workflow","options":[{"label":"READ_FILES"}]}
+        ]});
+        let cassette = root.path().join("questions.jsonl");
+        fs::write(&cassette, approval_cassette("question", prompts)).unwrap();
+        let server = MockCassetteServer::start(cassette).await;
+        let mut term = if mini {
+            Pty::launch(root.path(), server.base_url(), &["--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), server.base_url(), &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        term.send(b"test options\r");
+        term.wait("Question 1 of 1");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[A\x1b[200~PRIVATE_OLD\x1b[201~");
+        term.wait("PRIVATE_OLD");
+        term.wait("\x1b[?25l");
+        term.send("\x1b[200~REJECT_PREFIX\u{202e}REJECT_SUFFIX\x1b[201~\r".as_bytes());
+        term.wait("blocked");
+        term.wait("\x1b[?25l");
+        term.resize(32, 112);
+        term.wait("Invisible or control characters blocked. Edit your answer to continue.");
+        term.wait("PRIVATE_OLD");
+        term.wait("\x1b[?25l");
+        assert_eq!(server.request_count(), 1);
+        term.send(b"\r\x1b[200~_CORRECTED\x1b[201~");
+        term.wait("CORRECTED");
+        term.wait("\x1b[?25l");
+        assert_eq!(server.request_count(), 1);
+        term.send(b"\r");
+        wait_for_approval_reply(&mut term, mini);
+        term.shutdown();
+        assert_eq!(server.request_count(), 2);
+        let requests = server.recorded_requests();
+        assert!(requests[1].body.contains("PRIVATE_OLD_CORRECTED"));
+        for rejected in ["REJECT_PREFIX", "REJECT_SUFFIX", "\u{202e}"] {
+            assert!(!requests.iter().any(|r| r.body.contains(rejected)));
+            assert!(!term
+                .bytes
+                .windows(rejected.len())
+                .any(|w| w == rejected.as_bytes()));
+        }
+        let primary = Pty::primary(&term.bytes);
+        for marker in [
+            "PRIVATE_OLD",
+            "CORRECTED",
+            "Invisible or control characters",
         ] {
             assert!(!primary.contains(marker), "{primary}");
         }

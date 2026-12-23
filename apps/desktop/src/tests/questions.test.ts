@@ -73,6 +73,43 @@ const draft = (overrides: Partial<QuestionDraft> = {}): QuestionDraft => ({
 });
 
 describe('question payload guards', () => {
+  it('rejects concealed controls in every displayed field and untrimmed answers', () => {
+    const pending = multiQuestion();
+    for (const code of [0x07, 0xad, 0x34f, 0x61c, 0x180e, 0x200b, 0x200e, 0x200f, 0x2028, 0x2029,
+      0x202a, 0x202e, 0x2060, 0x2066, 0x206f, 0xd800, 0xfeff, 0xfff9, 0xfffb, 0xe0001, 0xe0061, 0xe007f]) {
+      const concealed = String.fromCodePoint(code);
+      for (const prompt of [
+        single({ question: 'Question' + concealed }), single({ header: concealed + 'Title' }),
+        single({ options: [{ label: 'Opt' + concealed + 'ion' }, { label: 'Option' }] }),
+        single({ options: [{ label: 'Option', description: concealed + 'Description' }] }),
+      ]) {
+        expect(isPendingQuestionPayload({ ...pending, questions: [prompt] })).toBe(false);
+      }
+      const invalid = draft({ other: true, custom: concealed + 'answer' });
+      expect(buildQuestionAnswers({ ...pending, questions: [single()] }, [invalid])).toMatchObject({
+        ok: false, index: 0, error: 'Your answer contains characters that are not allowed.',
+      });
+    }
+    for (const field of ['header', 'label', 'description']) {
+      const prompt = single({ options: [{ label: 'OK' }] });
+      if (field === 'header') prompt.header = 'Bad\ntitle';
+      else if (field === 'label') prompt.options[0].label = 'Bad\nlabel';
+      else prompt.options[0].description = 'Bad\tdescription';
+      expect(isPendingQuestionPayload({ ...pending, questions: [prompt] })).toBe(false);
+    }
+  });
+
+  it('retains joined scripts, flags and emoji in multiline questions and answers', () => {
+    const line = 'עברית می\u200cتوان ک\u200dش क्\u200dष e\u0301 🇻🇳 👩\u200d💻';
+    const custom = 'First line\n' + line + '\twords';
+    const item = single({ question: custom, options: [{ label: line }] });
+    const pending = { ...multiQuestion(), questions: [item] };
+    expect(isPendingQuestionPayload(pending)).toBe(true);
+    expect(buildQuestionAnswers(pending, [draft({ other: true, custom })])).toEqual({
+      ok: true, answers: [{ selected: [], custom }],
+    });
+  });
+
   it('accepts the Rust PendingQuestion shape and rejects malformed payloads', () => {
     const pending = multiQuestion();
     expect(isPendingQuestionPayload(pending)).toBe(true);

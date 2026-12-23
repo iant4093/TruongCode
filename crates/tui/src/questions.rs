@@ -218,22 +218,37 @@ pub fn parse_question_id(raw: &str) -> Result<Uuid, QuestionError> {
         .map_err(|error| QuestionError::InvalidId(raw.to_owned(), error.to_string()))
 }
 
-/// Whether `text` contains a character that must not appear in user-facing
-/// questions/answers. Newlines and tabs are allowed only where `multiline` is
-/// true; every other ASCII/Unicode control character is rejected.
-fn has_forbidden_control(text: &str, multiline: bool) -> bool {
+/// Reject terminal controls and invisible formatting that could change
+/// what readers think they selected. Keep ordinary RTL letters, combining
+/// marks and ZWNJ/ZWJ for scripts and emoji. Check *before* trimming, since
+/// whitespace can include control and Unicode line separator characters.
+pub fn has_forbidden_control(text: &str, multiline: bool) -> bool {
     text.chars()
-        .any(|character| character.is_control() && !(multiline && matches!(character, '\n' | '\t')))
+        .any(|ch| unsupported_answer_char(ch) && !(multiline && matches!(ch, '\n' | '\t')))
 }
+
+pub(crate) fn unsupported_answer_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(ch,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{180e}' | '\u{200b}' |
+            '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' |
+            '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
+        )
+}
+
+pub(crate) const UNSUPPORTED_ANSWER: &str =
+    "Invisible or control characters blocked. Edit your answer to continue.";
 
 /// Trim and bound one model-supplied text field.
 fn clean_text(raw: &str, field: &str, max: usize, multiline: bool) -> Result<String, String> {
+    if has_forbidden_control(raw, multiline) {
+        return Err(format!(
+            "{field} must not contain control characters or invisible formatting"
+        ));
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(format!("{field} must not be empty"));
-    }
-    if has_forbidden_control(trimmed, multiline) {
-        return Err(format!("{field} must not contain control characters"));
     }
     let chars = trimmed.chars().count();
     if chars > max {
@@ -254,12 +269,14 @@ fn clean_optional_text(
     let Some(raw) = raw else {
         return Ok(None);
     };
+    if has_forbidden_control(raw, multiline) {
+        return Err(format!(
+            "{field} must not contain control characters or invisible formatting"
+        ));
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(None);
-    }
-    if has_forbidden_control(trimmed, multiline) {
-        return Err(format!("{field} must not contain control characters"));
     }
     let chars = trimmed.chars().count();
     if chars > max {
@@ -615,6 +632,9 @@ impl QuestionBroker {
                 "a question set must contain at least one question".to_owned(),
             ));
         }
+        // The broker also accepts direct callers. Check all display
+        // fields before publishing a form or resolving labels by index.
+        let questions = validate_questions(&questions).map_err(QuestionError::InvalidAnswer)?;
         let mut inner = self.lock();
         if inner.pending.len() >= MAX_PENDING {
             return Err(QuestionError::TooManyPending(MAX_PENDING));
@@ -1524,6 +1544,95 @@ mod tests {
         assert_eq!(output.metadata, json!({ "status": "skipped" }));
         assert!(!output.truncated);
         assert!(output.diff.is_none());
+    }
+
+    #[test]
+    fn hidden_controls_are_rejected_before_trim_or_question_delivery() {
+        let (broker, sink) = broker();
+        for ch in [
+            '\u{ad}',
+            '\u{34f}',
+            '\u{61c}',
+            '\u{180e}',
+            '\u{200b}',
+            '\u{200e}',
+            '\u{200f}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{202a}',
+            '\u{202e}',
+            '\u{2060}',
+            '\u{2066}',
+            '\u{206f}',
+            '\u{feff}',
+            '\u{fff9}',
+            '\u{fffb}',
+            '\u{e0001}',
+            '\u{e0061}',
+            '\u{e007f}',
+        ] {
+            for field in ["question", "header", "label", "description"] {
+                let mut item = prompt("Pick");
+                let value = format!("PRIVATE{ch}");
+                match field {
+                    "question" => item.question = value,
+                    "header" => item.header = Some(value),
+                    "label" => item.options[1].label = value,
+                    _ => item.options[0].description = Some(value),
+                }
+                let error = validate_questions(std::slice::from_ref(&item)).unwrap_err();
+                assert!(error.contains(field) && error.contains("control characters"));
+                assert!(!error.contains("PRIVATE"));
+                assert!(matches!(
+                    broker.ask(Uuid::new_v4(), "bad".into(), vec![item]),
+                    Err(QuestionError::InvalidAnswer(_))
+                ));
+            }
+            let bad = QuestionAnswerInput {
+                selected: Vec::new(),
+                custom: Some(format!("{ch}answer")),
+            };
+            assert!(validate_answers(&[prompt("Pick")], &[bad])
+                .unwrap_err()
+                .contains("control characters"));
+        }
+        assert!(broker.pending().is_empty());
+        assert!(sink.asked().is_empty());
+    }
+
+    #[test]
+    fn multilingual_questions_and_custom_answers_round_trip_without_rewriting_joiners() {
+        let value =
+            "தமிழ் فارسی می\u{200c}توان ک\u{200d}ش क्ष क्\u{200d}ष e\u{301} עברית 🇻🇳 👩\u{200d}💻";
+        let multiline = format!("First line\n{value}\twords");
+        let mut item = prompt(&multiline);
+        item.header = Some("עברית 🇻🇳".into());
+        item.options[0].label = value.to_string();
+        item.options[0].description = Some(multiline.clone());
+        assert!(validate_questions(std::slice::from_ref(&item))
+            .unwrap_err()
+            .contains("description"));
+        item.options[0].description = Some(value.to_string());
+        let questions = validate_questions(std::slice::from_ref(&item)).unwrap();
+        assert_eq!(questions, [item]);
+        let selected = QuestionAnswerInput {
+            selected: vec![0],
+            custom: None,
+        };
+        assert_eq!(
+            validate_answers(&questions, &[selected]).unwrap()[0].labels,
+            [value]
+        );
+        let custom = QuestionAnswerInput {
+            selected: vec![],
+            custom: Some(multiline.clone()),
+        };
+        assert_eq!(
+            validate_answers(&questions, &[custom]).unwrap()[0]
+                .custom
+                .as_ref(),
+            Some(&multiline)
+        );
     }
 
     #[tokio::test]

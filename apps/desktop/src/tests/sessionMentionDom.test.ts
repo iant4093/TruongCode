@@ -3,6 +3,7 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
+import { SESSION_STATE_STORAGE_KEY } from '../lib/sessionState';
 import { assistantMessage, MESSAGE_ID, MESSAGE_ID_2, NOW, session, SESSION_ID_2, snapshot, userMessage } from './fixtures';
 
 const invoke = vi.hoisted(() => vi.fn());
@@ -33,8 +34,12 @@ let root: Root;
 let host: HTMLDivElement;
 const lookup = vi.fn();
 const opened = vi.fn();
-async function render(rows = [current, next], sessions = [recent]) {
-  const token = '@session:' + next.id;
+const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+const command = Object.getOwnPropertyDescriptor(document, 'execCommand');
+const writeText = vi.fn();
+const exec = vi.fn();
+async function render(rows = [current, next], sessions = [recent], mention = next.id) {
+  const token = '@session:' + mention;
   invoke.mockImplementation(async (name: string) => {
     switch (name) {
       case 'bootstrap': return snapshot({
@@ -63,6 +68,10 @@ beforeEach(() => {
   vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
   localStorage.clear();
   invoke.mockReset();
+  writeText.mockReset().mockResolvedValue(undefined);
+  exec.mockReset().mockReturnValue(true);
+  Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+  Object.defineProperty(document, 'execCommand', { value: exec, configurable: true });
   lookup.mockReset();
   opened.mockReset();
   host = document.createElement('div');
@@ -73,9 +82,195 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
+  if (clipboard) Object.defineProperty(navigator, 'clipboard', clipboard);
+  else Reflect.deleteProperty(navigator, 'clipboard');
+  if (command) Object.defineProperty(document, 'execCommand', command);
+  else Reflect.deleteProperty(document, 'execCommand');
   vi.unstubAllGlobals();
   localStorage.clear();
   expect(invoke.mock.calls.filter(([name]) => ['send_prompt', 'new_session', 'delete_session'].includes(name))).toEqual([]);
+});
+
+const chipMenu = () => document.querySelector<HTMLElement>('[data-context-menu="context-menu-session-chip"]');
+const actions = () => [...chipMenu()?.querySelectorAll('button') ?? []].map((b) => b.dataset.menuItem);
+const choose = (action: string) => act(async () => {
+  const button = chipMenu()?.querySelector<HTMLButtonElement>('[data-menu-item="session-chip-' + action + '"]');
+  expect(button).toBeTruthy();
+  button!.click();
+});
+const openMenu = (anchor: HTMLButtonElement, key?: string) => act(async () => {
+  if (key) {
+    anchor.focus();
+    anchor.dispatchEvent(new KeyboardEvent('keydown', { key, shiftKey: key === 'F10', bubbles: true, cancelable: true }));
+  } else {
+    anchor.querySelector('span')!.dispatchEvent(new MouseEvent('contextmenu', {
+      bubbles: true, cancelable: true, button: 2, clientX: 91, clientY: 122,
+    }));
+  }
+});
+
+it('offers exact ID and full title from the named chat on both kinds of chip without loading any chat', async () => {
+  const title = '  Tokyo 東京  •  ' + 'résumé '.repeat(12) + 'End  ';
+  await render([current, { ...next, title }]);
+  await type('Unsent text stays here');
+  const [question, answer] = chips();
+  for (const button of [question, answer]) {
+    expect(button.getAttribute('aria-keyshortcuts')).toBe('Shift+F10');
+    expect(button.textContent).not.toContain('End');
+  }
+  await openMenu(question);
+  expect(actions()).toEqual(['session-chip-open', 'session-chip-copy-id', 'session-chip-copy-title']);
+  expect(chipMenu()?.textContent).not.toContain(next.id);
+  expect(chipMenu()?.textContent).not.toContain('Tokyo');
+  expect(writeText).not.toHaveBeenCalled();
+  await choose('copy-id');
+  expect(writeText).toHaveBeenCalledExactlyOnceWith(next.id);
+  expect(document.activeElement).toBe(question);
+  await openMenu(answer, 'F10');
+  await choose('copy-title');
+  expect(writeText.mock.calls).toEqual([[next.id], [title.trim()]]);
+  expect(document.activeElement).toBe(answer);
+  expect(chipMenu()).toBeNull();
+  expect(prompt().value).toBe('Unsent text stays here');
+  expect(calls('open_session_anywhere')).toEqual([]);
+  expect(calls('closed_chat_owners')).toEqual([]);
+});
+
+it('offers copy only for the current chat', async () => {
+  await render([current], [], current.id);
+  await openMenu(chips()[0], 'ContextMenu');
+  expect(actions()).toEqual(['session-chip-copy-id', 'session-chip-copy-title']);
+  await choose('copy-title');
+  expect(writeText).toHaveBeenCalledExactlyOnceWith(current.title);
+  expect(calls('open_session_anywhere')).toEqual([]);
+});
+
+it('resolves an unknown target only on explicit Open and uses the normal protected opener', async () => {
+  await render([current], []);
+  await openMenu(chips()[1]);
+  expect(actions()).toEqual(['session-chip-open']);
+  expect(calls('closed_chat_owners')).toEqual([]);
+  lookup.mockReturnValueOnce([{ id: next.id, created_at: next.created_at, workspace_path: away }]);
+  opened.mockReturnValueOnce(snapshot({ workspace_path: away, session: remote, sessions: [remote] }));
+  await choose('open');
+  expect(calls('closed_chat_owners')).toEqual([{ sessionIds: [next.id] }]);
+  expect(calls('open_session_anywhere')).toEqual([{
+    sessionId: next.id, expectedWorkspace: away, expectedCreatedAt: next.created_at,
+  }]);
+  expect(writeText).not.toHaveBeenCalled();
+});
+
+it('checks exact destination metadata on an explicitly opened cross-project reference', async () => {
+  await render([current], [remote]);
+  await openMenu(chips()[0], 'F10');
+  await choose('copy-title');
+  expect(writeText).toHaveBeenCalledExactlyOnceWith(remote.title);
+  opened.mockReturnValueOnce(snapshot({ workspace_path: away, session: remote, sessions: [remote] }));
+  await openMenu(chips()[1], 'ContextMenu');
+  await choose('open');
+  expect(calls('closed_chat_owners')).toEqual([]);
+  expect(calls('open_session_anywhere')).toEqual([{
+    sessionId: remote.id, expectedWorkspace: away, expectedCreatedAt: remote.created_at,
+  }]);
+});
+
+it.each([' ', 'line\nbreak', 'text\u202Ereversed', 'a'.repeat(121)])(
+  'does not offer title copy for blank, unsafe or malformed titles (%#)', async (title) => {
+    await render([current, { ...next, title }], []);
+    await openMenu(chips()[0]);
+    expect(actions()).toEqual(['session-chip-open', 'session-chip-copy-id']);
+    await choose('copy-id');
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(next.id);
+  },
+);
+
+it.each(['archived', 'hidden', 'child', 'ambiguous', 'reused'])(
+  'does not disclose metadata or activate an unavailable %s chip', async (reason) => {
+    if (reason === 'archived' || reason === 'hidden') {
+      localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ [reason]: [next.id] }));
+    }
+    const row = reason === 'child' ? { ...next, parent_id: current.id } : next;
+    await render([current, row], reason === 'ambiguous' ? [remote]
+      : reason === 'reused' ? [{ ...recent, created_at: recent.created_at + 1 }] : []);
+    for (const anchor of chips()) {
+      expect(anchor.textContent).not.toContain(next.title);
+      await openMenu(anchor, 'F10');
+      expect(chipMenu()).toBeNull();
+      await openMenu(anchor);
+      expect(chipMenu()).toBeNull();
+    }
+    expect(writeText).not.toHaveBeenCalled();
+    expect(calls('open_session_anywhere')).toEqual([]);
+    expect(calls('closed_chat_owners')).toEqual([]);
+  },
+);
+
+it('rejects cloned or reassigned chips even with identical visible names', async () => {
+  const second = { ...next, id: '3'.repeat(8) + '-3333-4333-8333-' + '3'.repeat(12) };
+  await render([current, next, second], []);
+  for (const anchor of chips()) {
+    const clone = anchor.cloneNode(true) as HTMLButtonElement;
+    anchor.after(clone);
+    await openMenu(clone);
+    expect(chipMenu()).toBeNull();
+    await act(async () => clone.click());
+    clone.remove();
+    await openMenu(anchor, 'F10');
+    anchor.dataset.sessionId = second.id;
+    anchor.dataset.sessionRaw = '@session:' + second.id;
+    await choose('copy-id');
+    await openMenu(anchor);
+    expect(chipMenu()).toBeNull();
+    await act(async () => anchor.click());
+  }
+  expect(writeText).not.toHaveBeenCalled();
+  expect(calls('open_session_anywhere')).toEqual([]);
+  expect(calls('closed_chat_owners')).toEqual([]);
+});
+
+it.each(['copy-id', 'copy-title', 'open'])('rechecks local visibility before %s when hidden from another window', async (action) => {
+  await render();
+  await openMenu(chips()[0]);
+  localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ hidden: [next.id] }));
+  await choose(action);
+  expect(writeText).not.toHaveBeenCalled();
+  expect(calls('open_session_anywhere')).toEqual([]);
+  expect(calls('closed_chat_owners')).toEqual([]);
+});
+
+it('restores only the original chip after a focused native selection fallback', async () => {
+  await render();
+  const anchor = chips()[1];
+  writeText.mockRejectedValueOnce(new Error('denied'));
+  await openMenu(anchor);
+  await choose('copy-title');
+  expect(writeText).toHaveBeenCalledExactlyOnceWith(next.title);
+  expect(exec).toHaveBeenCalledExactlyOnceWith('copy');
+  expect(document.activeElement).toBe(anchor);
+  expect(document.querySelector('body > textarea')).toBeNull();
+});
+
+it.each(['typing', 'hidden', 'renamed', 'unmounted'])('retires a deferred fallback after %s', async (reason) => {
+  await render();
+  let reject!: (reason: Error) => void;
+  writeText.mockReturnValueOnce(new Promise<void>((_, fail) => { reject = fail; }));
+  const anchor = chips()[1];
+  await openMenu(anchor, 'F10');
+  await choose('copy-id');
+  expect(writeText).toHaveBeenCalledExactlyOnceWith(next.id);
+  if (reason === 'typing') await type('Focus moved');
+  if (reason === 'hidden') localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ archived: [next.id] }));
+  if (reason === 'renamed') anchor.title = 'No longer current';
+  if (reason === 'unmounted') {
+    act(() => root.unmount());
+    root = createRoot(host);
+  }
+  await act(async () => reject(new Error('denied')));
+  expect(exec).not.toHaveBeenCalled();
+  if (reason === 'typing') {
+    expect(document.activeElement).toBe(prompt());
+    expect(prompt().value).toBe('Focus moved');
+  }
 });
 
 it('shows one current mention in the picker, names the overflow control and connects the empty state', async () => {

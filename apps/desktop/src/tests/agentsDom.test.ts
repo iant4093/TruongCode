@@ -293,6 +293,7 @@ describe('AgentsPanel — custom agents list (T82)', () => {
     const helper = rows[3] as HTMLLIElement;
     expect(helper.textContent).toContain('All');
     expect(helper.textContent).toContain('Hidden — not loaded');
+    expect(helper.querySelector('[title*="disabled, disable, or hidden"]')).not.toBeNull();
     expect(helper.textContent).toContain('Tools: All except: write, bash');
 
     const legacy = rows[4] as HTMLLIElement;
@@ -542,6 +543,9 @@ describe('AgentsPanel — custom agents list (T82)', () => {
     expect((container.querySelector('input[name="agent-mode"][value="primary"]') as HTMLInputElement).checked).toBe(true);
     expect(container.querySelector('#agent-mode-help')?.textContent).toContain('main chat agent');
     expect(container.querySelector('#agent-hidden')?.getAttribute('aria-describedby')).toBe('agent-hidden-hint');
+    const hint = container.querySelector('#agent-hidden-hint')?.textContent;
+    expect(hint).toContain('disabled: true');
+    expect(hint).toContain('lower-priority agents with the same name');
     expect(container.textContent).toContain('9/32');
     expect(container.textContent).toContain('15/240');
     expect(container.textContent).toContain('61/32768 bytes');

@@ -82,6 +82,7 @@ const MAX_MODEL_ID_CHARS: usize = 200;
 
 // Both native formats finish validation before entering the same guarded
 // session creation path. The parsers themselves remain explicit and separate.
+use opencode_tui::cli::transfer::valid_import_timestamp;
 pub use opencode_tui::cli::transfer::{ImportedMessage, ParsedSessionImport};
 
 /// The destination shown when a session picker opened, including a fresh draft.
@@ -199,8 +200,14 @@ pub fn parse_session_import(json: &str) -> Result<ParsedSessionImport, String> {
     }
 
     // Session metadata: tolerate missing/unknown fields, validate what is used.
-    if envelope.session.created_at.is_some_and(|value| value < 0)
-        || envelope.session.updated_at.is_some_and(|value| value < 0)
+    if envelope
+        .session
+        .created_at
+        .is_some_and(|value| !valid_import_timestamp(value))
+        || envelope
+            .session
+            .updated_at
+            .is_some_and(|value| !valid_import_timestamp(value))
     {
         return Err("The session export has an invalid session timestamp.".to_owned());
     }
@@ -233,7 +240,7 @@ pub fn parse_session_import(json: &str) -> Result<ParsedSessionImport, String> {
     for (index, message) in envelope.messages.into_iter().enumerate() {
         let position = index + 1;
         let created_at = match message.created_at {
-            Some(value) if value < 0 => {
+            Some(value) if !valid_import_timestamp(value) => {
                 return Err(format!("Message {position} has an invalid timestamp."))
             }
             Some(value) => value,
@@ -814,6 +821,37 @@ mod tests {
         let parsed = parse_session_import(&payload.to_string()).expect("fallbacks 3");
         assert_eq!(parsed.mode, None);
         assert_eq!(parsed.model_id, "");
+    }
+
+    #[test]
+    fn portable_session_dates_stay_in_the_shared_date_range() {
+        use serde_json::json;
+        let last = 8_640_000_000_000_000_i64;
+        let payload = json!({
+            "session": {"created_at": 0, "updated_at": last},
+            "messages": [
+                {"role":"user", "created_at":0, "parts":[{"type":"text","text":"first"}]},
+                {"role":"assistant", "created_at":last, "parts":[{"type":"text","text":"last"}]}
+            ]
+        });
+        let imported = parse_session_import(&payload.to_string()).expect("range endpoints");
+        assert_eq!(imported.messages[0].created_at, 0);
+        assert_eq!(imported.messages[1].created_at, last);
+        for key in [
+            "/session/created_at",
+            "/session/updated_at",
+            "/messages/1/created_at",
+        ] {
+            for invalid in [-1, last + 1, i64::MAX] {
+                let mut payload = payload.clone();
+                *payload.pointer_mut(key).expect("known property") = json!(invalid);
+                let message = parse_session_import(&payload.to_string()).expect_err("out of range");
+                assert!(
+                    message.contains("invalid") && message.contains("timestamp"),
+                    "{key}: {message}"
+                );
+            }
+        }
     }
 
     #[test]

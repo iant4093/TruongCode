@@ -27,7 +27,7 @@
 //! | `tools` | Either a comma/space-separated strict allowlist (`read, glob, grep`) or an indented OpenCode-style boolean map (`write: false`); default = full parent toolset minus `subagent` |
 //! | `temperature` | Optional finite value `0..=2`, applied to the child's provider requests |
 //! | `steps` / `maxSteps` | Optional child step budget (1–100) |
-//! | `hidden` / `disable` | `true` skips the definition with a notice |
+//! | `disabled` / `disable` / `hidden` | Disable this agent by name, including lower-priority files. `disabled` takes precedence over `disable` |
 //! | `permission` | OpenCode-style map: an action key maps to `allow`, `ask` or `deny`, or to an indented pattern→effect map. Enforced per agent (T85): global agents may allow/ask/deny; project agents can only narrow (their `allow` entries are dropped with a notice) |
 //!
 //! T85 turns the previously ignored `permission` frontmatter into per-agent
@@ -49,9 +49,9 @@
 //!
 //! * [`load_custom_agent_manager`] lists **every** valid project/global file
 //!   (including alias-folder rows, global rows shadowed by a project
-//!   definition and files disabled with `hidden: true` / `disable: true`) plus
-//!   the effective runtime map and non-fatal notices. The runtime loader
-//!   [`load_custom_agents`] keeps its existing behavior unchanged.
+//!   definition and files disabled with `disabled: true` or a legacy flag) plus
+//!   the effective runtime map and non-fatal notices. Both views use the same
+//!   precedence rules and active-agent limit.
 //! * [`save_custom_agent`] creates or edits one Markdown file. `Project` writes
 //!   `<workspace>/.opencode/agents/<name>.md`; `Global` writes
 //!   `<global config dir>/agents/<name>.md` — `agents/` is the canonical
@@ -120,7 +120,7 @@ pub const RESERVED_PRIMARY_AGENT_NAMES: [&str; 1] = ["build"];
 pub const RESERVED_MANAGER_AGENT_NAMES: [&str; 4] = ["build", "plan", "explore", "general"];
 /// Frontmatter keys owned by the T82/T85 editor. Every other key (including
 /// `color`, `top_p`, …) is preserved verbatim when editing.
-const MANAGED_AGENT_FRONTMATTER_KEYS: [&str; 11] = [
+const MANAGED_AGENT_FRONTMATTER_KEYS: [&str; 12] = [
     "description",
     "mode",
     "model",
@@ -132,6 +132,7 @@ const MANAGED_AGENT_FRONTMATTER_KEYS: [&str; 11] = [
     "max_steps",
     "hidden",
     "disable",
+    "disabled",
 ];
 /// Largest number of tool names in one managed `tools` policy.
 pub const CUSTOM_AGENT_TOOLS_MAX_COUNT: usize = 64;
@@ -266,144 +267,43 @@ pub struct LoadedCustomAgents {
 /// Within a layer the `agent/` alias directory is read before `agents/`, so
 /// `agents/` wins on a name collision; project definitions override global
 /// ones. Missing directories are fine. A per-file problem (malformed
-/// frontmatter, invalid name/value, oversize or symlinked file, disabled
-/// agent) skips just that file and records a notice. A directory that exists
+/// frontmatter, invalid name/value, oversize or symlinked file) skips that
+/// file and records a notice. A disable directive masks the name even if the
+/// disabled file has no prompt or has invalid optional fields. A directory that exists
 /// but cannot be listed is a typed [`ConfigError::Read`].
 pub fn load_custom_agents(paths: &ConfigPaths) -> Result<LoadedCustomAgents, ConfigError> {
-    let mut loaded = LoadedCustomAgents::default();
-    let directories = [
-        (&paths.global_agent_alias_dir, ConfigScope::Global),
-        (&paths.global_agents_dir, ConfigScope::Global),
-        (&paths.project_agent_alias_dir, ConfigScope::Project),
-        (&paths.project_agents_dir, ConfigScope::Project),
-    ];
-    for (directory, scope) in directories {
+    load_agent_layers(paths, None)
+}
+
+#[derive(Default)]
+struct AgentSelection {
+    loaded: LoadedCustomAgents,
+    disabled: BTreeSet<String>,
+    // A canonical toggle can reuse a disabled alias from the same layer.
+    // Never carry a trusted prompt or its permission grants into a project.
+    dormant_aliases: BTreeMap<String, CustomAgentDefinition>,
+}
+
+fn load_agent_layers(
+    paths: &ConfigPaths,
+    mut rows: Option<&mut Vec<AgentRowCandidate>>,
+) -> Result<LoadedCustomAgents, ConfigError> {
+    let mut selection = AgentSelection::default();
+    for (directory, scope, alias) in [
+        (&paths.global_agent_alias_dir, ConfigScope::Global, true),
+        (&paths.global_agents_dir, ConfigScope::Global, false),
+        (&paths.project_agent_alias_dir, ConfigScope::Project, true),
+        (&paths.project_agents_dir, ConfigScope::Project, false),
+    ] {
         if scope == ConfigScope::Project {
             guard_discovery_parent(&paths.workspace_root, directory)?;
         }
-        load_directory(directory, scope, &mut loaded)?;
+        if alias {
+            selection.dormant_aliases.clear();
+        }
+        collect_agent_rows(directory, scope, alias, rows.as_deref_mut(), &mut selection)?;
     }
-    Ok(loaded)
-}
-
-fn load_directory(
-    directory: &Path,
-    scope: ConfigScope,
-    loaded: &mut LoadedCustomAgents,
-) -> Result<(), ConfigError> {
-    // Never follow a symlinked agents directory (it could point outside the
-    // workspace or global config dir). Missing directories are fine.
-    match fs::symlink_metadata(directory) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            loaded.notices.push(format!(
-                "skipped custom agents directory `{}`: symlinks are not followed",
-                directory.display()
-            ));
-            return Ok(());
-        }
-        Ok(metadata) if !metadata.is_dir() => return Ok(()),
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(source) => {
-            return Err(ConfigError::Read {
-                path: directory.to_path_buf(),
-                source,
-            })
-        }
-    }
-    let entries = match fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(source) => {
-            return Err(ConfigError::Read {
-                path: directory.to_path_buf(),
-                source,
-            })
-        }
-    };
-
-    let mut candidates: Vec<(String, PathBuf)> = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|source| ConfigError::Read {
-            path: directory.to_path_buf(),
-            source,
-        })?;
-        let path = entry.path();
-        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
-            loaded.notices.push(format!(
-                "skipped custom agent with a non-UTF-8 filename in `{}`",
-                directory.display()
-            ));
-            continue;
-        };
-        if file_name.starts_with('.') {
-            continue;
-        }
-        if path.extension().and_then(|extension| extension.to_str()) != Some("md") {
-            continue;
-        }
-        // Never follow symlinks for agent definitions (a symlink could point
-        // outside the workspace or global config dir). Directories are ignored.
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) => {
-                loaded.notices.push(format!(
-                    "skipped custom agent `{}`: could not inspect it ({error})",
-                    path.display()
-                ));
-                continue;
-            }
-        };
-        if metadata.file_type().is_symlink() {
-            loaded.notices.push(format!(
-                "skipped symlinked custom agent `{}` (symlinks are not followed)",
-                path.display()
-            ));
-            continue;
-        }
-        if !metadata.file_type().is_file() {
-            continue;
-        }
-        candidates.push((file_name.to_owned(), path));
-    }
-    candidates.sort_by(|left, right| left.0.cmp(&right.0));
-
-    for (file_name, path) in candidates {
-        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
-            loaded.notices.push(format!(
-                "skipped custom agent `{}`: filename is not valid UTF-8",
-                path.display()
-            ));
-            continue;
-        };
-        let name = stem.to_owned();
-        if let Err(reason) = validate_loaded_agent_name(&name) {
-            loaded.notices.push(format!(
-                "skipped `{}` ({file_name}): {reason}",
-                path.display()
-            ));
-            continue;
-        }
-        let replacing_existing = loaded.agents.contains_key(&name);
-        if !replacing_existing && loaded.agents.len() >= CUSTOM_AGENT_MAX_COUNT {
-            loaded.notices.push(format!(
-                "skipped `{}` ({file_name}): custom agent limit of {CUSTOM_AGENT_MAX_COUNT} reached",
-                path.display()
-            ));
-            continue;
-        }
-        match load_one(&name, &path, scope, &mut loaded.notices) {
-            Ok(definition) => {
-                loaded.agents.insert(name, definition);
-            }
-            Err(reason) => {
-                loaded
-                    .notices
-                    .push(format!("skipped custom agent `{name}`: {reason}"));
-            }
-        }
-    }
-    Ok(())
+    Ok(selection.loaded)
 }
 
 fn validate_loaded_agent_name(name: &str) -> Result<(), String> {
@@ -444,35 +344,7 @@ fn validate_loaded_agent_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn load_one(
-    name: &str,
-    path: &Path,
-    scope: ConfigScope,
-    notices: &mut Vec<String>,
-) -> Result<CustomAgentDefinition, String> {
-    parse_agent_file(name, path, scope, false, notices).map(|parsed| parsed.definition)
-}
-
-/// One parsed agent file. `hidden` records a `hidden: true` / `disable: true`
-/// definition that the runtime loader skips; the manager lists it so it can be
-/// edited and re-enabled.
-struct ParsedAgent {
-    definition: CustomAgentDefinition,
-    hidden: bool,
-    extra_fields: Vec<String>,
-}
-
-/// Parse one agent Markdown file. With `allow_hidden = false` (the runtime
-/// loader) a `hidden: true` / `disable: true` file returns the same skip error
-/// as before; with `allow_hidden = true` (the manager) the parsed row is
-/// returned with `hidden = true` and a skip notice is recorded.
-fn parse_agent_file(
-    name: &str,
-    path: &Path,
-    scope: ConfigScope,
-    allow_hidden: bool,
-    notices: &mut Vec<String>,
-) -> Result<ParsedAgent, String> {
+fn read_agent_document(path: &Path, scope: ConfigScope) -> Result<frontmatter::Document, String> {
     let metadata = fs::symlink_metadata(path)
         .map_err(|error| format!("`{}`: could not inspect the file ({error})", path.display()))?;
     if metadata.file_type().is_symlink() {
@@ -497,34 +369,42 @@ fn parse_agent_file(
             ))
         }
     };
-    let document = frontmatter::parse(&source)
-        .map_err(|message| format!("`{}`: {message}", path.display()))?;
+    frontmatter::parse(&source).map_err(|message| format!("`{}`: {message}", path.display()))
+}
 
-    // `hidden` / `disable`: the runtime loader skips the definition entirely;
-    // the manager lists it as a disabled row so it can be edited/re-enabled.
-    let mut hidden_key: Option<&'static str> = None;
-    for key in ["hidden", "disable"] {
-        if let Some(raw) = document.get(key) {
-            let value = parse_bool(raw).map_err(|message| format!("`{key}`: {message}"))?;
-            if value {
-                hidden_key = Some(key);
-                if !allow_hidden {
-                    return Err(format!(
-                        "`{}`: `{key}: true` disables this definition",
-                        path.display()
-                    ));
-                }
-            }
-        }
+fn disabled_directive(
+    document: &frontmatter::Document,
+) -> Result<Option<(&'static str, bool)>, String> {
+    let flag = |key: &'static str| {
+        document
+            .get(key)
+            .map(|raw| {
+                parse_bool(raw)
+                    .map(|value| (key, value))
+                    .map_err(|message| format!("`{key}`: {message}"))
+            })
+            .transpose()
+    };
+    // Preserve TruongCode's existing independent hidden switch. Prefer the
+    // current OpenCode spelling when a legacy definition contains both.
+    let hidden = flag("hidden")?;
+    if matches!(hidden, Some((_, true))) {
+        return Ok(hidden);
     }
-    if let Some(key) = hidden_key {
-        notices.push(format!(
-            "skipped custom agent `{name}`: `{}`: `{key}: true` disables this definition",
-            path.display()
-        ));
+    if let Some(value) = flag("disabled")? {
+        return Ok(Some(value));
     }
-    let hidden = hidden_key.is_some();
+    Ok(flag("disable")?.or(hidden))
+}
 
+fn parse_agent_fields(
+    name: &str,
+    path: &Path,
+    scope: ConfigScope,
+    document: frontmatter::Document,
+    hidden: bool,
+    notices: &mut Vec<String>,
+) -> Result<(CustomAgentDefinition, Vec<String>), String> {
     // `mode`: `primary` is selectable as the main chat agent, `subagent` is
     // tool-only and `all` (the default) is both (T65).
     let mode = match document
@@ -544,7 +424,7 @@ fn parse_agent_file(
     };
 
     let body = document.body.trim().to_owned();
-    if body.is_empty() {
+    if body.is_empty() && !hidden {
         return Err(format!("`{}`: missing prompt body", path.display()));
     }
     if body.len() > CUSTOM_AGENT_MAX_BYTES {
@@ -562,6 +442,7 @@ fn parse_agent_file(
         .filter(|value| !value.is_empty())
     {
         Some(value) => value.to_owned(),
+        None if body.is_empty() && hidden => format!("Disabled agent {name}"),
         None => first_body_line(&body).unwrap_or_default(),
     };
     if description.is_empty() {
@@ -700,11 +581,7 @@ fn parse_agent_file(
         path: path.to_path_buf(),
         scope,
     };
-    Ok(ParsedAgent {
-        definition,
-        hidden,
-        extra_fields,
-    })
+    Ok((definition, extra_fields))
 }
 
 fn parse_tools(
@@ -1043,7 +920,7 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
 ///
 /// Unlike the effective runtime map, the manager lists **every** valid
 /// project/global file: alias-folder rows, global rows shadowed by a same-named
-/// project definition, and disabled (`hidden: true` / `disable: true`) files
+/// project definition, and disabled (`disabled: true` or a legacy flag) files
 /// stay visible so they can still be edited or removed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CustomAgentFileEntry {
@@ -1061,8 +938,7 @@ pub struct CustomAgentFileEntry {
     /// always target the canonical `agents/` folder, so alias rows are
     /// read-only in the manager.
     pub alias: bool,
-    /// True when the file has `hidden: true` or `disable: true`; the runtime
-    /// loader skips it until the flag is removed.
+    /// True when the file is disabled directly or inherits a disable directive.
     pub hidden: bool,
     /// Other frontmatter keys (for example `color`, `top_p`) preserved
     /// verbatim when the file is edited. `permission` is managed since T85.
@@ -1099,7 +975,7 @@ struct AgentRowCandidate {
 /// This is the manager view: malformed frontmatter, symlinked files or
 /// directories, invalid names/values and reserved built-in names are skipped
 /// with a human-readable notice (the runtime loader's notices are preserved),
-/// while `hidden`/`disable` files are listed as disabled rows. Only a
+/// while `disabled`/`disable`/`hidden` files are listed as disabled rows. Only a
 /// directory that exists but cannot be listed is a typed [`ConfigError::Read`].
 /// The effective map matches [`load_custom_agents`] (same precedence, same
 /// 64-agent cap).
@@ -1107,45 +983,7 @@ pub fn load_custom_agent_manager(
     paths: &ConfigPaths,
 ) -> Result<LoadedCustomAgentManager, ConfigError> {
     let mut candidates: Vec<AgentRowCandidate> = Vec::new();
-    let mut notices: Vec<String> = Vec::new();
-    let directories = [
-        (&paths.global_agent_alias_dir, ConfigScope::Global, true),
-        (&paths.global_agents_dir, ConfigScope::Global, false),
-        (&paths.project_agent_alias_dir, ConfigScope::Project, true),
-        (&paths.project_agents_dir, ConfigScope::Project, false),
-    ];
-    for (directory, scope, alias) in directories {
-        if scope == ConfigScope::Project {
-            guard_discovery_parent(&paths.workspace_root, directory)?;
-        }
-        collect_agent_rows(directory, scope, alias, &mut candidates, &mut notices)?;
-    }
-
-    // Effective definitions in the exact runtime loader order (global alias,
-    // global canonical, project alias, project canonical) so project overrides
-    // global and `agents/` wins over `agent/` within a layer.
-    let mut agents: BTreeMap<String, CustomAgentDefinition> = BTreeMap::new();
-    for candidate in &candidates {
-        if candidate.hidden {
-            continue;
-        }
-        let name = &candidate.definition.name;
-        let replacing = agents.contains_key(name);
-        if !replacing && agents.len() >= CUSTOM_AGENT_MAX_COUNT {
-            let file_name = candidate
-                .definition
-                .path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("?");
-            notices.push(format!(
-                "skipped `{}` ({file_name}): custom agent limit of {CUSTOM_AGENT_MAX_COUNT} reached",
-                candidate.definition.path.display()
-            ));
-            continue;
-        }
-        agents.insert(name.clone(), candidate.definition.clone());
-    }
+    let LoadedCustomAgents { agents, notices } = load_agent_layers(paths, Some(&mut candidates))?;
 
     let global_present: BTreeSet<String> = candidates
         .iter()
@@ -1199,9 +1037,10 @@ fn collect_agent_rows(
     directory: &Path,
     scope: ConfigScope,
     alias: bool,
-    candidates: &mut Vec<AgentRowCandidate>,
-    notices: &mut Vec<String>,
+    mut candidates: Option<&mut Vec<AgentRowCandidate>>,
+    selection: &mut AgentSelection,
 ) -> Result<(), ConfigError> {
+    let notices = &mut selection.loaded.notices;
     match fs::symlink_metadata(directory) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             notices.push(format!(
@@ -1281,7 +1120,7 @@ fn collect_agent_rows(
 
     for (file_name, path) in files {
         let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
-            notices.push(format!(
+            selection.loaded.notices.push(format!(
                 "skipped custom agent `{}`: filename is not valid UTF-8",
                 path.display()
             ));
@@ -1289,23 +1128,123 @@ fn collect_agent_rows(
         };
         let name = stem.to_owned();
         if let Err(reason) = validate_loaded_agent_name(&name) {
-            notices.push(format!(
+            selection.loaded.notices.push(format!(
                 "skipped `{}` ({file_name}): {reason}",
                 path.display()
             ));
             continue;
         }
-        match parse_agent_file(&name, &path, scope, true, notices) {
-            Ok(parsed) => candidates.push(AgentRowCandidate {
-                definition: parsed.definition,
-                alias,
-                hidden: parsed.hidden,
-                extra_fields: parsed.extra_fields,
-            }),
-            Err(reason) => notices.push(format!("skipped custom agent `{name}`: {reason}")),
+        let at_limit = !selection.loaded.agents.contains_key(&name)
+            && selection.loaded.agents.len() >= CUSTOM_AGENT_MAX_COUNT;
+        if at_limit {
+            selection.loaded.notices.push(format!(
+                "skipped `{}` ({file_name}): custom agent limit of {CUSTOM_AGENT_MAX_COUNT} reached",
+                path.display()
+            ));
+            if candidates.is_none() {
+                continue;
+            }
+        }
+        match selection.resolve_file(&name, &path, scope, alias, at_limit) {
+            Ok(row) => {
+                if let Some(rows) = candidates.as_deref_mut() {
+                    rows.push(row);
+                }
+            }
+            Err(reason) => selection
+                .loaded
+                .notices
+                .push(format!("skipped custom agent `{name}`: {reason}")),
         }
     }
     Ok(())
+}
+
+impl AgentSelection {
+    fn resolve_file(
+        &mut self,
+        name: &str,
+        path: &Path,
+        scope: ConfigScope,
+        alias: bool,
+        at_limit: bool,
+    ) -> Result<AgentRowCandidate, String> {
+        let document = read_agent_document(path, scope)?;
+        let directive = disabled_directive(&document)?;
+        let hidden = directive.map_or_else(|| self.disabled.contains(name), |(_, value)| value);
+        if hidden {
+            // Apply a deliberate disable before parsing optional fields. A
+            // bad mode or tool list must not revive a lower-priority agent.
+            if !at_limit {
+                self.disabled.insert(name.to_owned());
+                self.loaded.agents.remove(name);
+            }
+            let reason = match directive {
+                Some((key, _)) => format!("`{key}: true` disables this definition"),
+                None => "this name is disabled in an earlier file".to_owned(),
+            };
+            self.loaded.notices.push(format!(
+                "skipped custom agent `{name}`: `{}`: {reason}",
+                path.display()
+            ));
+        }
+
+        // A toggle-only canonical file can re-enable an alias without losing
+        // its model, tools or permission restrictions. Do not silently drop
+        // additional fields, or revive a trusted agent through a project file.
+        let toggle_only = !hidden
+            && !alias
+            && directive.is_some()
+            && document.body.trim().is_empty()
+            && document
+                .frontmatter
+                .iter()
+                .all(|(key, _)| matches!(key.as_str(), "disabled" | "disable" | "hidden"));
+        let (definition, extra_fields) = if toggle_only {
+            let mut definition = self
+                .dormant_aliases
+                .remove(name)
+                .filter(|agent| agent.scope == scope)
+                .ok_or_else(|| {
+                    format!(
+                        "`{}`: missing prompt body or disabled alias in the same scope",
+                        path.display()
+                    )
+                })?;
+            definition.path = path.to_owned();
+            (definition, Vec::new())
+        } else {
+            parse_agent_fields(
+                name,
+                path,
+                scope,
+                document,
+                hidden,
+                &mut self.loaded.notices,
+            )?
+        };
+
+        if !at_limit {
+            if !hidden {
+                self.disabled.remove(name);
+                self.loaded
+                    .agents
+                    .insert(name.to_owned(), definition.clone());
+            } else if alias
+                && !definition.body.is_empty()
+                && self.dormant_aliases.len() < CUSTOM_AGENT_MAX_COUNT
+            {
+                self.dormant_aliases
+                    .insert(name.to_owned(), definition.clone());
+            }
+        }
+        Ok(AgentRowCandidate {
+            definition,
+            alias,
+            hidden,
+            extra_fields,
+        })
+    }
 }
 
 /// Input for [`save_custom_agent`] (T82): validated editor fields.
@@ -1332,7 +1271,7 @@ pub struct CustomAgentInput {
     pub permissions: Vec<PermissionRule>,
     /// Required system prompt body (Markdown, ≤ 32 KiB including frontmatter).
     pub prompt: String,
-    /// True writes `hidden: true` (the agent is listed but not loaded).
+    /// True writes `disabled: true` and the legacy `hidden: true` flag.
     pub hidden: bool,
     /// Project (`.opencode/agents`) or global (`agents/`) layer.
     pub scope: ConfigScope,
@@ -1862,6 +1801,7 @@ fn preserved_unknown_permission_lines(document: &frontmatter::Document) -> Vec<S
 fn render_managed_agent_fields(
     agent: &NormalizedAgent,
     preserved_permissions: &[String],
+    explicit_enable: bool,
 ) -> String {
     let mut output = String::new();
     output.push_str(&format!(
@@ -1896,15 +1836,18 @@ fn render_managed_agent_fields(
     if let Some(steps) = agent.steps {
         output.push_str(&format!("steps: {steps}\n"));
     }
+    // Make a deliberate enable survive a lower-priority disable directive.
     if agent.hidden {
-        output.push_str("hidden: true\n");
+        output.push_str("disabled: true\nhidden: true\n");
+    } else if explicit_enable {
+        output.push_str("disabled: false\n");
     }
     output
 }
 
-fn render_new_agent(agent: &NormalizedAgent) -> String {
+fn render_new_agent(agent: &NormalizedAgent, overrides_global: bool) -> String {
     let mut output = String::from("---\n");
-    output.push_str(&render_managed_agent_fields(agent, &[]));
+    output.push_str(&render_managed_agent_fields(agent, &[], overrides_global));
     output.push_str("---\n\n");
     output.push_str(&agent.prompt);
     output.push('\n');
@@ -1912,7 +1855,7 @@ fn render_new_agent(agent: &NormalizedAgent) -> String {
 }
 
 /// Rewrite an existing agent file: the managed keys (`description`, `mode`,
-/// `model`, `tools`, `permission`, `temperature`, `steps`, `hidden`, `disable`)
+/// `model`, `tools`, `permission`, `temperature`, `steps`, `hidden`, `disabled`, `disable`)
 /// are replaced, the body is replaced, and every other frontmatter line
 /// (unknown keys, ignored OpenCode fields, comments, maps, ordering) is kept
 /// verbatim. Unknown `permission` action groups inside the managed block are
@@ -1980,7 +1923,11 @@ fn render_existing_agent(
             output.push('\n');
         }
     }
-    output.push_str(&render_managed_agent_fields(agent, &preserved_permissions));
+    output.push_str(&render_managed_agent_fields(
+        agent,
+        &preserved_permissions,
+        true,
+    ));
     output.push_str("---\n\n");
     output.push_str(&agent.prompt);
     output.push('\n');
@@ -2110,7 +2057,14 @@ pub fn save_custom_agent(
         })?;
         render_existing_agent(&source, &target, &agent).map_err(AgentStoreError::Invalid)?
     } else {
-        render_new_agent(&agent)
+        // Standalone definitions keep their compact serialization.
+        let overrides_global = input.scope == ConfigScope::Project
+            && [&paths.global_agent_alias_dir, &paths.global_agents_dir]
+                .iter()
+                .any(|folder| {
+                    fs::symlink_metadata(folder.join(format!("{}.md", agent.name))).is_ok()
+                });
+        render_new_agent(&agent, overrides_global)
     };
 
     if rendered.len() > CUSTOM_AGENT_MAX_BYTES {

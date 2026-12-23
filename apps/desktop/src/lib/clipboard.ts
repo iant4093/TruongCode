@@ -10,15 +10,29 @@ import { isTauri } from './tauri';
  * API is unavailable or rejected (for example a restricted WebView or a
  * non-secure preview context). Resolves `true` when the text was copied.
  */
-export async function copyToClipboard(value: string, stillCurrent?: () => boolean): Promise<boolean> {
+export async function copyToClipboard(
+  value: string,
+  stillCurrent?: (fallback?: HTMLTextAreaElement) => boolean,
+  source?: HTMLElement,
+): Promise<boolean> {
   if (stillCurrent && !stillCurrent()) return false;
+  // A failed write can complete after the user has already moved away
+  // from the initiating control, even if it later regains focus.
+  const host = source?.ownerDocument.defaultView;
+  let left = false;
+  const blur = () => { left = true; };
   try {
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      source?.addEventListener('blur', blur);
+      host?.addEventListener('blur', blur);
       await navigator.clipboard.writeText(value);
       return true;
     }
   } catch {
-    // Clipboard permission denied — fall through to the selection fallback.
+    if (left) return false;
+  } finally {
+    source?.removeEventListener('blur', blur);
+    host?.removeEventListener('blur', blur);
   }
   // A rejected async write may outlive the document that requested it.
   if (typeof document === 'undefined' || (stillCurrent && !stillCurrent())) return false;
@@ -31,8 +45,17 @@ export async function copyToClipboard(value: string, stillCurrent?: () => boolea
     area.style.top = '-1000px';
     area.style.opacity = '0';
     document.body.appendChild(area);
+    if (source) area.focus({ preventScroll: true });
     area.select();
-    return (!stillCurrent || stillCurrent()) && document.execCommand('copy');
+    // Selecting the fallback can move focus. Let the guard recognize this
+    // exact temporary textarea, then restore only if no one else took focus.
+    try {
+      return (!stillCurrent || stillCurrent(area)) && document.execCommand('copy');
+    } finally {
+      if (source?.isConnected && document.activeElement === area && stillCurrent?.(area)) {
+        source.focus({ preventScroll: true });
+      }
+    }
   } catch {
     return false;
   } finally {

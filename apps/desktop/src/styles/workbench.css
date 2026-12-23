@@ -29090,9 +29090,11 @@ html[data-resolved-scheme='light'] .topbar-action-sep {
   color: var(--text-muted);
 }
 
+.review-draft-notice,
 .review-storage-warning {
   flex: none;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   padding: 6px 12px;
@@ -29103,9 +29105,19 @@ html[data-resolved-scheme='light'] .topbar-action-sep {
   line-height: 1.4;
 }
 
+.review-draft-notice {
+  color: var(--text-muted);
+  background: var(--surface-card);
+  justify-content: space-between;
+}
+
+.review-draft-notice .button { min-height: 24px; padding: 2px 6px; }
+
 .review-storage-warning svg {
   flex: none;
 }
+
+.review-storage-warning span { flex: 1 1 16em; overflow-wrap: anywhere; }
 
 .review-row-comment-count {
   flex: none;
@@ -29982,6 +29994,18 @@ html[data-resolved-scheme='light'] .browser-diag-error {
   .dock-panel.review-panel {
     overflow-y: auto;
   }
+
+  /* The toolbar may already be scrolled away when a comment closes. */
+  .review-panel .review-draft-notice {
+    order: 1;
+    position: sticky;
+    bottom: 0;
+    z-index: 3;
+    border-top: 1px solid var(--border-subtle);
+    border-bottom: 0;
+  }
+
+  .review-panel:has(.review-draft-notice) { scroll-padding-bottom: 42px; }
 
   .review-panel .review-body,
   .review-panel .review-diff-pane {

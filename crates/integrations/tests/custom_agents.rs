@@ -688,3 +688,119 @@ fn build_agent_name_is_reserved_for_the_built_in_primary() {
         loaded.custom_agent_notices
     );
 }
+
+#[test]
+fn explicit_disable_masks_all_lower_definitions_even_without_a_prompt() {
+    let f = Fixture::new();
+    for (i, directive) in [
+        "disabled: true",
+        "disable: true",
+        "hidden: true",
+        "disabled: true\nmode: INVALID",
+        "disabled: true\ndisable: false",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let file = format!("masked{i}.md");
+        for dir in [
+            &f.paths.global_agent_alias_dir,
+            &f.paths.global_agents_dir,
+            &f.paths.project_agent_alias_dir,
+        ] {
+            f.write(
+                &dir.join(&file),
+                &agent_md("Old agent", "Do not reactivate."),
+            );
+        }
+        f.write(
+            &f.paths.project_agents_dir.join(&file),
+            &format!("---\n{directive}\n---\n"),
+        );
+    }
+    f.write(
+        &f.paths.project_agents_dir.join("open.md"),
+        &agent_md("Available", "Still enabled."),
+    );
+    let config = f.load();
+    assert_eq!(
+        config
+            .custom_agents
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["open"]
+    );
+    let notices = config.custom_agent_notices.join("\n");
+    assert!(
+        notices.contains("`disabled: true` disables this definition"),
+        "{notices}"
+    );
+    assert!(notices.contains("invalid mode"), "{notices}");
+    assert!(!notices.contains("Do not reactivate."), "{notices}");
+}
+
+#[test]
+fn modern_flag_precedes_legacy_without_enabling_hidden_grants_or_erasing_legacy_fields() {
+    let f = Fixture::new();
+    f.write(
+        &f.paths.global_agents_dir.join("suspended.md"),
+        "---\ndisabled: true\npermission:\n  shell: allow\n---\nTrusted prompt.",
+    );
+    f.write(
+        &f.paths.project_agents_dir.join("suspended.md"),
+        "---\ndisabled: false\n---\n",
+    );
+    f.write(
+        &f.paths.global_agents_dir.join("inherited.md"),
+        "---\ndisabled: true\n---\n",
+    );
+    f.write(
+        &f.paths.project_agents_dir.join("inherited.md"),
+        &agent_md("Project", "Must stay disabled."),
+    );
+    f.write(&f.paths.project_agents_dir.join("active.md"),
+        "---\ndisabled: false\ndisable: true\nmode: subagent\nmodel: demo/reviewer\ntools: read, grep\npermission:\n  shell: allow\n  edit: deny\n---\nReview.");
+    f.write(
+        &f.paths.project_agents_dir.join("hidden.md"),
+        "---\ndisabled: false\nhidden: true\n---\nOff.",
+    );
+    f.write(
+        &f.paths.project_agents_dir.join("broken.md"),
+        "---\ndisabled:\n  tool: true\n---\nOff.",
+    );
+    let loaded = f.load();
+    assert_eq!(
+        loaded
+            .custom_agents
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["active"]
+    );
+    let active = &loaded.custom_agents["active"];
+    assert_eq!(active.mode, CustomAgentMode::Subagent);
+    assert_eq!(active.model.as_deref(), Some("demo/reviewer"));
+    assert_eq!(
+        active.tools,
+        CustomAgentToolPolicy::Allow(vec!["read".to_owned(), "grep".to_owned()])
+    );
+    assert_eq!(active.permissions.len(), 1);
+    assert_eq!(
+        active.permissions[0].effect,
+        opencode_core::permission::PermissionEffect::Deny
+    );
+    assert!(loaded
+        .custom_agent_notices
+        .iter()
+        .any(|notice| notice.contains("`disabled`: expected")));
+    f.write(
+        &f.paths.project_agents_dir.join("suspended.md"),
+        "---\ndisabled: false\npermission:\n  shell: allow\n---\nNew project body.",
+    );
+    let updated = f.load();
+    let agent = &updated.custom_agents["suspended"];
+    assert_eq!(agent.scope, ConfigScope::Project);
+    assert_eq!(agent.body, "New project body.");
+    assert!(agent.permissions.is_empty());
+}

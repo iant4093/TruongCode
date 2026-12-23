@@ -119,6 +119,7 @@ fn run_mock_stdio_server(mode: &str) {
             | "live_drop_call"
             | "live_visibility"
             | "live_collisions"
+            | "live_schema"
     );
     let mut live_changed = false;
     for line in stdin.lock().lines() {
@@ -146,6 +147,16 @@ fn run_mock_stdio_server(mode: &str) {
         }
         let response = if matches!(mode, "app" | "no_app" | "app_modern") {
             app_reply(mode, &id, method, &params)
+        } else if mode == "modern_schema" {
+            let mut reply = modern_reply(&id, method, &params);
+            if method == "tools/list" {
+                let tools = reply["result"]["tools"].as_array_mut().unwrap();
+                tools[0]["inputSchema"]["required"] = json!(["place", "count"]);
+                // An invalid routing annotation for a duplicate original
+                // name cannot be bypassed using a second descriptor.
+                tools.push(live_tool("ambiguous"));
+            }
+            reply
         } else if mode == "modern" {
             modern_reply(&id, method, &params)
         } else if live {
@@ -509,6 +520,27 @@ fn live_response(mode: &str, id: &Value, method: &str, params: &Value, changed: 
         "tools/list" => {
             if changed && mode == "live_broken" {
                 return rpc_error(id, -32000, "tools/list refresh failed");
+            }
+            if mode == "live_schema" {
+                let order = if changed {
+                    json!(["x", "y"])
+                } else {
+                    json!(["y", "x"])
+                };
+                let mut retained = live_tool("ping");
+                retained["inputSchema"] = json!({
+                    "type":"object","properties":{"y":{"type":"integer"},"x":{"type":"string"}},
+                    "required":order
+                });
+                let mut altered = live_tool("pong");
+                altered["inputSchema"] = json!({
+                    "type":"object","properties":{"values":{"enum":order}}
+                });
+                let malformed = json!({"name":"ambiguous","inputSchema":{"required":"x"}});
+                return rpc_result(
+                    id,
+                    json!({"tools":[retained,altered,malformed,live_tool("ambiguous")]}),
+                );
             }
             if mode == "live_collisions" {
                 let mut first = live_tool("read.data");
@@ -4289,6 +4321,50 @@ async fn wait_for_catalog_change(
 }
 
 #[tokio::test]
+async fn schema_refresh_reuses_unchanged_handles_but_keeps_enum_order_significant() {
+    let (manager, info) =
+        connected_manager(stdio_config("live", "live_schema", None), SMALL_TIMEOUT).await;
+    assert_eq!(info.tool_count, 2);
+    let mut changes = manager.subscribe_changes();
+    let before = manager.tools();
+    let retained = find_tool(&before, "live_ping");
+    let replaced = find_tool(&before, "live_pong");
+    assert_eq!(
+        retained.definition().parameters["required"],
+        json!(["x", "y"])
+    );
+    assert_eq!(
+        replaced.definition().parameters["properties"]["values"]["enum"],
+        json!(["y", "x"])
+    );
+    let temp = TempDir::new().unwrap();
+    let (ctx, _) = allowing_context(&temp);
+    let args = json!({"x":"test","y":1});
+    assert_eq!(
+        retained.execute(args.clone(), &ctx).await.unwrap().content,
+        "pong"
+    );
+    assert_eq!(collect_catalog_changes(&mut changes, 4).await.len(), 4);
+    let after = manager.tools();
+    assert_eq!(
+        tool_names(&after),
+        BTreeSet::from(["live_ping".into(), "live_pong".into()])
+    );
+    assert!(Arc::ptr_eq(&retained, &find_tool(&after, "live_ping")));
+    let replacement = find_tool(&after, "live_pong");
+    assert!(!Arc::ptr_eq(&replaced, &replacement));
+    assert_eq!(
+        replacement.definition().parameters["properties"]["values"]["enum"],
+        json!(["x", "y"])
+    );
+    assert!(
+        matches!(replaced.execute(json!({}),&ctx).await,Err(ToolError::Other(message)) if message.contains("changed"))
+    );
+    assert_eq!(retained.execute(args, &ctx).await.unwrap().content, "pong");
+    manager.shutdown().await;
+}
+
+#[tokio::test]
 async fn hiding_a_tool_cannot_transfer_its_permission_name_to_a_colliding_tool() {
     let (manager, info) =
         connected_manager(stdio_config("live", "live_collisions", None), SMALL_TIMEOUT).await;
@@ -5223,6 +5299,23 @@ fn modern_reply(id: &Value, method: &str, params: &Value) -> Value {
         _ => return rpc_error(id, -32601, "unexpected method"),
     };
     rpc_result(id, result)
+}
+
+#[tokio::test]
+async fn modern_discovery_canonicalizes_schemas_without_bypassing_header_checks() {
+    let mut config = stdio_config("modern", "modern_schema", None);
+    config.protocol = Some(opencode_integrations::mcp::McpProtocol::Modern);
+    let (manager, info) = connected_manager(config, SMALL_TIMEOUT).await;
+    assert_eq!(info.tool_count, 1);
+    let tool = find_tool(&manager.tools(), "modern_ping");
+    let schema = tool.definition().parameters;
+    assert_eq!(schema["required"], json!(["count", "place"]));
+    assert_eq!(
+        schema["properties"]["place"]["properties"]["label"]["x-mcp-header"],
+        "Place"
+    );
+    assert_eq!(schema["properties"]["count"]["x-mcp-header"], "Count");
+    manager.shutdown().await;
 }
 
 #[tokio::test]

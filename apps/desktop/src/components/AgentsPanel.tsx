@@ -775,8 +775,8 @@ export function CustomAgentModal({
             <span>
               <span className="agents-hidden-label">Hidden (disabled)</span>
               <span id="agent-hidden-hint" className="muted commands-hint">
-                Writes <code>hidden: true</code>: the file stays listed here and editable, but the runtime
-                skips it until you re-enable it. Unchecking removes the flag.
+                Writes <code>disabled: true</code> and <code>hidden: true</code>. This also disables
+                lower-priority agents with the same name. Uncheck to enable this definition.
               </span>
             </span>
           </label>
@@ -1214,7 +1214,7 @@ export function AgentsPanel({
                         {row.hidden && (
                           <Badge
                             tone="warn"
-                            title="This file has hidden: true or disable: true; the runtime skips it until you re-enable it."
+                            title="The agent is disabled by this file or an earlier definition. Check disabled, disable, or hidden in the agent files."
                           >
                             Hidden — not loaded
                           </Badge>

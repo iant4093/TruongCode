@@ -45,6 +45,51 @@ describe('copyToClipboard', () => {
     expect(area.remove).toHaveBeenCalledTimes(2);
   });
 
+  it.each(['source', 'window'])('retires a delayed %s fallback after focus leaves and returns', async (where) => {
+    let reject!: (reason: Error) => void;
+    const host = new EventTarget();
+    const source = Object.assign(new EventTarget(), { ownerDocument: { defaultView: host } });
+    const createElement = vi.fn();
+    vi.stubGlobal('navigator', { clipboard: { writeText: () => new Promise((_, fail) => { reject = fail; }) } });
+    vi.stubGlobal('document', { createElement });
+    const copy = copyToClipboard('text', () => true, source as unknown as HTMLElement);
+    const blurred = where === 'window' ? host : source;
+    blurred.dispatchEvent(new Event('blur'));
+    blurred.dispatchEvent(new Event('focus'));
+    reject(new Error('denied'));
+    await expect(copy).resolves.toBe(false);
+    expect(createElement).not.toHaveBeenCalled();
+  });
+
+  it.each(['normal', 'selection', 'command', 'throw', 'removed'])(
+    'only restores the exact live source while its fallback owns focus (%s)', async (mode) => {
+      const source = Object.assign(new EventTarget(), {
+        ownerDocument: { defaultView: null }, focus: vi.fn(), isConnected: true,
+      });
+      const page = { activeElement: source as unknown, body: { appendChild: vi.fn() } };
+      const area = {
+        value: '', style: {}, setAttribute: vi.fn(), remove: vi.fn(),
+        focus: () => { page.activeElement = area; },
+        select: () => { if (mode === 'selection') page.activeElement = {}; },
+      };
+      const execCommand = vi.fn(() => {
+        if (mode === 'command') page.activeElement = {};
+        if (mode === 'removed') source.isConnected = false;
+        if (mode === 'throw') throw new Error('denied');
+        return true;
+      });
+      vi.stubGlobal('navigator', {});
+      vi.stubGlobal('document', Object.assign(page, { createElement: () => area, execCommand }));
+      const guard = vi.fn((fallback?: HTMLTextAreaElement) => page.activeElement === (fallback ?? source));
+      const copied = await copyToClipboard('test', guard, source as unknown as HTMLElement);
+      expect(guard.mock.calls.some(([fallback]) => Object.is(fallback, area))).toBe(true);
+      expect(execCommand).toHaveBeenCalledTimes(mode === 'selection' ? 0 : 1);
+      expect(copied).toBe(mode !== 'throw' && mode !== 'selection');
+      expect(source.focus).toHaveBeenCalledTimes(mode === 'normal' || mode === 'throw' ? 1 : 0);
+      expect(area.remove).toHaveBeenCalledOnce();
+    },
+  );
+
   it('uses the async Clipboard API when it is available', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     vi.stubGlobal('navigator', { clipboard: { writeText } });
