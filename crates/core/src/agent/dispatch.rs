@@ -256,8 +256,9 @@ impl AgentRunner {
         };
 
         let args = call.argument_value();
+        let resource_read = args.is_object() && super::tool_documents::resource_call(tool.as_ref());
         let mcp_documents = args.is_object()
-            && super::tool_documents::mcp_call(tool.as_ref())
+            && (resource_read || super::tool_documents::mcp_call(tool.as_ref()))
             && super::tool_documents::supported(&self.config);
         let native_pdf = call.name == "read"
             && args.get("native_pdf").and_then(serde_json::Value::as_bool) == Some(true);
@@ -354,10 +355,7 @@ impl AgentRunner {
                         truncated: truncated.truncated || output.truncated,
                         diff: output.diff,
                         images: sanitized_images.images,
-                        documents: if call.name == "read_mcp_resource"
-                            || native_pdf
-                            || mcp_documents
-                        {
+                        documents: if resource_read || native_pdf || mcp_documents {
                             output.documents
                         } else {
                             Vec::new()

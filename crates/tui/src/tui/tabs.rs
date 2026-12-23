@@ -773,6 +773,8 @@ impl AppState {
     }
 
     pub(super) fn tab_request(&mut self, action: TabAction, slash: bool) -> Vec<Effect> {
+        // Even requesting the already-active tab should bring it back into view.
+        self.tab_pointer.clear();
         // A reducer-only activation cannot prove the clicked source is
         // still visible and authorized. Only the host clears this guard.
         if self.tab_link.is_some() && matches!(action, TabAction::Select(_) | TabAction::Close(_)) {

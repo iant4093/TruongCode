@@ -268,7 +268,7 @@ pub(super) fn model_visible(tool: &Value) -> bool {
 /// JSON Schema objects and lists of required property names are unordered.
 /// Normalize at discovery so both the provider prompt and a retained tool
 /// handle survive a refresh that only permuted these entries.
-fn tool_schema(raw: Option<&Value>) -> Option<Value> {
+pub(super) fn tool_schema(raw: Option<&Value>) -> Option<Value> {
     let mut schema = match raw {
         // Legacy servers sometimes omit the schema for no-argument tools.
         None => return Some(json!({"type":"object","properties":{}})),
@@ -483,7 +483,7 @@ fn summary_label(value: &str, limit: usize) -> Option<&str> {
         .is_some_and(|s| s.eq_ignore_ascii_case("data:")))
     .then_some(value)
 }
-fn summary_mime(value: &str) -> &str {
+pub(super) fn summary_mime(value: &str) -> &str {
     super::images::bare_mime(value)
         .filter(|mime| {
             let token = |s: &str| {

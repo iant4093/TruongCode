@@ -4246,6 +4246,74 @@ fn terminal_transcript_selection_cancels_without_a_clipboard_write() {
 }
 
 #[test]
+fn terminal_vertical_wheel_moves_the_real_tab_column_and_never_creates_one_in_mini() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        fs::create_dir_all(&paths.data_dir).unwrap();
+        fs::write(
+            paths.data_dir.join("tui-view.json"),
+            r#"{"tab_strip":"always","vertical_tabs":true,"animations":false}"#,
+        )
+        .unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            let mut term = Pty::launch(root.path(), url, &["--replay-limit", "1"]);
+            term.wait("Scrollback on");
+            term.send(F12);
+            term
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait(ENTER);
+        term.wait_for_draft_frame("RECENT_REPLY");
+        for i in 2..=12 {
+            let draft = format!("TAB_WHEEL_DRAFT_{i:02}");
+            term.send(format!("\x0e\x1b[200~{draft}\x1b[201~").as_bytes());
+            term.wait_for_draft_frame(&draft);
+        }
+        term.resize(12, 116);
+        if !mini {
+            term.wait("Open tabs · 12");
+            term.wait("↑7");
+        }
+        term.wait_for_draft_frame("TAB_WHEEL_DRAFT_12");
+        let before = term.mark;
+        // Three ticks move the first visible tab from 8 to 5. Fence each
+        // gesture with a draft edit, then verify the full line after reflow.
+        term.send(b"\x1b[<64;4;3M\x1b[<64;4;3M\x1b[<64;4;3M\x1b[200~WHEEL_ACK\x1b[201~");
+        term.wait_for_draft_frame("WHEEL_ACK");
+        if !mini {
+            assert!(!String::from_utf8_lossy(&term.bytes[before..]).contains("scrolled"));
+        }
+        term.send(b"\x1b[<0;4;3M\x1b[<0;4;3m\x1b[200~CLICK_ACK\x1b[201~");
+        term.wait_for_draft_frame("CLICK_ACK");
+        term.resize(14, 114);
+        if mini {
+            term.wait_for_draft_frame("TAB_WHEEL_DRAFT_12WHEEL_ACKCLICK_ACK");
+            assert!(!String::from_utf8_lossy(&term.bytes).contains("Open tabs ·"));
+        } else {
+            term.wait_for_draft_frame("TAB_WHEEL_DRAFT_05CLICK_ACK");
+        }
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for forbidden in [
+            "TAB_WHEEL_DRAFT",
+            "WHEEL_ACK",
+            "CLICK_ACK",
+            "private_title",
+            "Open tabs ·",
+        ] {
+            assert!(!public.contains(forbidden), "{forbidden}");
+        }
+    }
+}
+
+#[test]
 fn terminal_vertical_tabs_keep_session_titles_private_across_resize_and_keyboard_switching() {
     for mini in [false, true] {
         let root = tempfile::tempdir().unwrap();

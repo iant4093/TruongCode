@@ -8,6 +8,7 @@ import * as recordings from '../lib/recordings';
 import { resolveQuoteSelection } from '../lib/messageQuotesDom';
 import { enqueuePrompt, loadQueueStore, queueForSession, saveQueueStore } from '../lib/followups';
 import { loadPreferences, PREFS_STORAGE_KEY, type UiPreferences } from '../lib/preferences';
+import { TRANSCRIPT_PLACES_KEY } from '../lib/transcriptPlaceStore';
 import { paletteSettings } from '../lib/settingsSearch';
 import {
   SESSION_ID, SESSION_ID_2, CHILD_SESSION_ID, MESSAGE_ID, MESSAGE_ID_2, NOW,
@@ -100,7 +101,7 @@ it('opens Timeline from the switcher and saves its controls without touching the
   expect(get('.workbench-shell').dataset.timelineWidth).toBe('comfortable');
   expect(get('.workbench-shell').hasAttribute('data-wrap-code')).toBe(false);
   expect(get('.turn-fold-toggle')).toBeNull();
-  for (const term of ['timeline', 'wide', 'wrap code', 'fold user', 'scroll on send', 'find previews']) {
+  for (const term of ['timeline', 'wide', 'wrap code', 'fold user', 'scroll on send', 'find previews', 'remember reading position']) {
     expect(paletteSettings(term)[0]?.tab).toBe('timeline');
   }
   await type('.composer-input', 'Keep me');
@@ -110,12 +111,12 @@ it('opens Timeline from the switcher and saves its controls without touching the
   await act(async () => { await vi.dynamicImportSettled(); });
   expect(get('#settings-tab-timeline').getAttribute('aria-selected')).toBe('true');
   await click('[aria-label="Timeline width"] button:last-child');
-  for (const label of ['Wrap code blocks', 'Collapse long messages', 'Scroll to bottom on send', 'Find previews']) {
+  for (const label of ['Wrap code blocks', 'Collapse long messages', 'Scroll to bottom on send', 'Find previews', 'Remember reading position']) {
     await click('[role="switch"][aria-label="' + label + '"]');
   }
   expect(loadPreferences()).toMatchObject({
     timelineWidth: 'wide', wrapCodeBlocks: true, foldUserMessages: true, scrollToBottomOnSubmit: false,
-    findPreviews: true,
+    findPreviews: true, rememberTranscriptPosition: true,
   });
   await click('.settings-back-link');
   expect(get('.workbench-shell').dataset.timelineWidth).toBe('wide');
@@ -860,7 +861,7 @@ it('changes a whole activity preset in one edit and persists a custom preference
   expect((get('.composer-input') as HTMLTextAreaElement).value).toBe('Keep this local text');
 });
 
-async function readerTabs() {
+async function readerTabs(rememberTranscriptPosition = false) {
   const chats = [session(), session({ id: SESSION_ID_2, title: 'Other chat' })];
   const detail = (index: number) => {
     const selected = chats[index]!;
@@ -882,10 +883,88 @@ async function readerTabs() {
   });
   localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
     openTabs: chats.map((chat, index) => ({ id: 'tab-' + index, sessionId: chat.id })),
-    activeTabId: 'tab-0', scrollToBottomOnSubmit: true, reduceMotion: 'off',
+    activeTabId: 'tab-0', scrollToBottomOnSubmit: true, reduceMotion: 'off', rememberTranscriptPosition,
   }));
   await act(async () => root.render(createElement(App)));
 }
+
+it('returns to a saved reply on a new App mount, clears it on opt-out and never fetches history for restoration', async () => {
+  const digests = vi.spyOn(crypto.subtle, 'digest');
+  let count = 0;
+  async function settle() {
+    while (count < digests.mock.results.length) {
+      const batch = digests.mock.results.slice(count);
+      count += batch.length;
+      await act(async () => { await Promise.all(batch.map(result => result.value)); });
+    }
+  }
+  const scroll = () => get('.workbench-scroll');
+  const size = (property: 'scrollHeight' | 'clientHeight', value: number) => {
+    const fallback = Object.getOwnPropertyDescriptor(Element.prototype, property)!.get!;
+    return vi.spyOn(Element.prototype, property, 'get').mockImplementation(function (this: Element) {
+      return this.matches('.workbench-scroll') ? value : fallback.call(this);
+    });
+  };
+  const height = size('clientHeight', 360);
+  const total = size('scrollHeight', 1800);
+  const original = HTMLElement.prototype.getBoundingClientRect;
+  let promptHeight = 200;
+  const layout = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+    .mockImplementation(function (this: HTMLElement) {
+      if (this.matches('.workbench-scroll')) return new DOMRect(0, 0, 640, 360);
+      if (this.matches('[data-turn-id]')) return new DOMRect(0, (this.previousElementSibling ? 1456 : 0) - scroll().scrollTop, 640, 1440);
+      if (this.matches('.turn-response')) return new DOMRect(0, promptHeight - scroll().scrollTop, 640, 1100);
+      return original.call(this);
+    });
+  const read = (top: number) => act(async () => {
+    scroll().scrollTop = top;
+    scroll().dispatchEvent(new Event('scroll'));
+    window.dispatchEvent(new Event('pagehide'));
+  });
+  try {
+    await readerTabs(true);
+    await settle();
+    expect(localStorage.getItem(TRANSCRIPT_PLACES_KEY)).toBeNull();
+    await read(260);
+    const raw = localStorage.getItem(TRANSCRIPT_PLACES_KEY)!;
+    expect(raw).not.toMatch(/Saved answer|Line 1|work\/demo/);
+    expect(JSON.parse(raw).rows).toMatchObject([{ session: SESSION_ID, area: 'response', offset: -60 }]);
+    act(() => root.unmount());
+    promptHeight = 280;
+    displayed.messages.push(userMessage('cccccccc-cccc-4ccc-8ccc-cccccccccccc', 'Added while away', NOW + 2));
+    root = createRoot(container);
+    await act(async () => root.render(createElement(App)));
+    await settle();
+    expect(scroll().scrollTop).toBe(340);
+    expect(get('.jump-latest')).not.toBeNull();
+    expect(bridge.invoke.mock.calls.filter(([cmd]) => cmd === 'load_session' || cmd === 'open_session_anywhere')).toEqual([]);
+    // Jumping to a final prompt can pin to the end with its announcement still active.
+    await act(async () => { scroll().focus(); });
+    await key(']', { code: 'BracketRight', ctrlKey: true, altKey: true }, scroll());
+    expect(scroll().scrollTop).toBe(1440);
+    expect(JSON.parse(localStorage.getItem(TRANSCRIPT_PLACES_KEY)!).rows).toEqual([]);
+    await read(330);
+    expect(JSON.parse(localStorage.getItem(TRANSCRIPT_PLACES_KEY)!).rows[0].offset).toBe(-50);
+    await read(1440);
+    expect(JSON.parse(localStorage.getItem(TRANSCRIPT_PLACES_KEY)!).rows).toEqual([]);
+    await read(320);
+    await key('o', { code: 'KeyO', ctrlKey: true });
+    await type('.palette-search-input', 'remember reading position');
+    await click('.palette-setting-row[aria-label="Remember reading position"]');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await click('[role="switch"][aria-label="Remember reading position"]');
+    expect(loadPreferences().rememberTranscriptPosition).toBe(false);
+    expect(localStorage.getItem(TRANSCRIPT_PLACES_KEY)).toBeNull();
+    await click('.settings-back-link');
+    await read(440);
+    expect(localStorage.getItem(TRANSCRIPT_PLACES_KEY)).toBeNull();
+  } finally {
+    layout.mockRestore();
+    height.mockRestore();
+    total.mockRestore();
+    digests.mockRestore();
+  }
+});
 
 it('restores the reply offset in each tab after more messages arrive, then follows an explicit send', async () => {
   await readerTabs();

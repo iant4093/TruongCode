@@ -1300,6 +1300,14 @@ export function TimelinePanel({ preferences, onChangePreferences }: DisplayPanel
             onChange={(scrollToBottomOnSubmit) => onChangePreferences({ scrollToBottomOnSubmit })}
           />
         </Row>
+        <Row title="Remember reading position"
+          description="Return to your place in main chats after restarting. Turning this off clears saved positions on this device.">
+          <ToggleSwitch
+            label="Remember reading position"
+            checked={preferences.rememberTranscriptPosition}
+            onChange={(rememberTranscriptPosition) => onChangePreferences({ rememberTranscriptPosition })}
+          />
+        </Row>
         <Row title="Find previews"
           description="Hover or click the match count in Find to preview nearby results. Use ↑ and ↓ to browse, then Enter to jump.">
           <ToggleSwitch

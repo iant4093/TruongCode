@@ -1,15 +1,22 @@
 import { captureFindPosition, restoreFindPosition, type FindPosition } from './findPosition';
+import { TranscriptPlaceStore, type ReadingPosition } from './transcriptPlaceStore';
 import { normalizeSessionId } from './sessionMentions';
 import type { TurnView } from './ledger';
 import type { WorkbenchState } from './workbench';
 
-type Board = Pick<WorkbenchState, 'workspacePath' | 'activeSessionId' | 'activeSession' | 'turns'>;
+type Board = Pick<WorkbenchState, 'workspacePath' | 'activeSessionId' | 'activeSession' | 'turns'> &
+  Partial<Pick<WorkbenchState, 'sessions'>>;
 type Owner = { key: string; created: number; parent: string | null };
-type Place = Pick<FindPosition, 'turnId' | 'offset' | 'probe' | 'height'> & Owner & {
-  area: 'request' | 'response' | 'turn';
-  started: number;
-  request: boolean;
-};
+type Place = ReadingPosition & Owner;
+type ReadView = () => { board: Board; scroller: HTMLElement | null; following: boolean } | null;
+
+function primary(board: Board) {
+  const chat = board.activeSession;
+  if (!chat || chat.parent_id !== null || !board.sessions) return false;
+  const matching = board.sessions.filter(row => normalizeSessionId(row.id) === chat.id);
+  return matching.length === 1 && matching[0]?.id === chat.id && matching[0].parent_id === null &&
+    matching[0].created_at === chat.created_at;
+}
 
 const key = (workspace: string, session: string) => JSON.stringify([workspace, session]);
 
@@ -48,13 +55,63 @@ export {
   type Owner as TranscriptOwner,
 };
 
-/** In-memory reading positions. Only IDs, times and geometry outlive a
- * display switch. Never keep a message, rendered node or pixel scrollback. */
+/** Same-run positions remain independent of the opt-in restart cache.
+ * Only IDs, times and geometry outlive a display switch. */
 export class TranscriptPlaces {
   private readonly saved = new Map<string, Place>();
   private displayed: Owner | null = null;
   private stop?: () => void;
   private unpin?: () => void;
+  private readonly store = new TranscriptPlaceStore();
+  private pending?: { timer: number; deadline: number; read: ReadView };
+
+  prepare(workspace: string) { return this.store.prepare(workspace); }
+
+  // Enabling the setting mid-chat starts recording at this position.
+  // It must never move a reader who is already using the chat.
+  attach(board: Board) {
+    if (this.store.recording || !sameOwner(this.displayed, owner(board)) || !primary(board)) return;
+    this.store.open(board.workspacePath, board.activeSessionId!, board.activeSession!.created_at);
+  }
+
+  disable() {
+    this.stopSaving();
+    return this.store.disable();
+  }
+
+  private stopSaving() {
+    if (this.pending) window.clearTimeout(this.pending.timer);
+    this.pending = undefined;
+  }
+
+  // No layout reads or storage calls per scroll event. Save after three
+  // seconds of quiet, or at most six seconds into continuous scrolling.
+  schedule(read: ReadView) {
+    if (!this.store.recording || this.unpin || document.hidden) return;
+    const now = performance.now();
+    const deadline = this.pending?.deadline ?? now + 6000;
+    this.stopSaving();
+    const delay = Math.max(0, Math.min(3000, deadline - now));
+    this.pending = { read, deadline, timer: window.setTimeout(() => this.flush(), delay) };
+  }
+
+  flush() {
+    const read = this.pending?.read;
+    this.stopSaving();
+    const view = read?.();
+    if (!view || !this.displayed || this.unpin || !sameOwner(this.displayed, owner(view.board)) ||
+        !primary(view.board)) return;
+    if (view.following) this.store.save(null);
+    else {
+      const place = this.capture(view.board, view.scroller, this.displayed);
+      if (place) this.store.save(place);
+    }
+  }
+
+  bottom() {
+    this.stopSaving();
+    this.store.save(null);
+  }
 
   cancelRestore() { this.stop?.(); }
 
@@ -67,6 +124,7 @@ export class TranscriptPlaces {
   // one of its intermediate frames unless the reader took over scrolling.
   latest(scroller: HTMLElement, reduceMotion: boolean) {
     this.cancel();
+    this.bottom();
     if (!reduceMotion) {
       const controller = new AbortController();
       const end = () => {
@@ -90,11 +148,15 @@ export class TranscriptPlaces {
   }
 
   forget(workspace: string, sessions: Iterable<string>) {
-    for (const id of sessions) {
+    const ids = new Set(sessions);
+    this.store.forget(workspace, ids);
+    for (const id of ids) {
       const address = key(workspace, id);
       this.saved.delete(address);
       if (this.displayed?.key === address) {
         this.cancel();
+        this.stopSaving();
+        this.store.close();
         this.displayed = null;
       }
     }
@@ -105,39 +167,61 @@ export class TranscriptPlaces {
    * Return true if the next transcript needs a fresh scroll container. */
   leave(board: Board, scroller: HTMLElement | null, following: boolean): boolean {
     const jumping = !!this.unpin;
+    this.stopSaving();
     this.cancel();
     const previous = this.displayed;
     this.displayed = null;
     if (jumping && scroller) {
+      this.store.close();
       // The destination needs a fresh element to isolate native motion.
       scroller.scrollTo({ top: scroller.scrollTop, behavior: 'instant' });
       return true;
     }
-    if (following || !previous || !sameOwner(previous, owner(board))) return false;
+    if (previous && sameOwner(previous, owner(board))) {
+      const place = following ? null : this.capture(board, scroller, previous);
+      if (place) {
+        this.saved.set(previous.key, place);
+        if (this.saved.size > 64) this.saved.delete(this.saved.keys().next().value!);
+      }
+      if (this.store.recording && !document.hidden && (following || place) && primary(board)) this.store.save(place);
+    }
+    this.store.close();
+    return false;
+  }
+
+  private capture(board: Board, scroller: HTMLElement | null, previous: Owner): Place | null {
     const position = captureFindPosition(scroller, false);
-    if (!position || position.pinned) return false;
+    if (!position || position.pinned) return null;
     const { section, turnId, probe, offset, height } = position;
     const match = locate(board.turns, turnId);
     const turns = scroller?.querySelector(':scope > .transcript-content > .turns');
-    if (!match || turns?.children.item(match.index) !== position.turn) return false;
-    this.saved.set(previous.key, {
+    if (!match || turns?.children.item(match.index) !== position.turn) return null;
+    return {
       ...previous, turnId, started: match.started, request: match.request, probe, offset, height,
       area: section === position.turn ? 'turn' : section.classList.contains('turn-response') ? 'response' : 'request',
-    });
-    if (this.saved.size > 64) this.saved.delete(this.saved.keys().next().value!);
-    return false;
+    };
   }
 
   /** Consume once, before the new transcript paints. An explicit destination
    * always supersedes a remembered one, including if it later goes missing. */
-  enter(board: Board, scroller: HTMLElement | null, explicit: boolean, current: () => Board) {
+  enter(board: Board, scroller: HTMLElement | null, explicit: boolean, current: () => Board, remember = false) {
     this.cancel();
+    this.stopSaving();
+    this.store.close();
     const displayed = owner(board);
     this.displayed = displayed;
     if (!displayed) return false;
-    const place = this.saved.get(displayed.key);
+    const stored = remember && primary(board)
+      ? this.store.open(board.workspacePath, board.activeSessionId!, displayed.created) : undefined;
+    const place = this.saved.get(displayed.key) ?? (stored && { ...stored, ...displayed });
     this.saved.delete(displayed.key);
-    if (explicit || !scroller || !place || !sameOwner(displayed, place)) return false;
+    if (!explicit && scroller && place && sameOwner(displayed, place) &&
+        this.restore(board, scroller, place, displayed, current)) return true;
+    this.store.save(null);
+    return false;
+  }
+
+  private restore(board: Board, scroller: HTMLElement, place: Place, displayed: Owner, current: () => Board) {
     const match = locate(board.turns, place.turnId);
     if (!match || match.started !== place.started || match.request !== place.request) return false;
     const content = scroller.querySelector(':scope > .transcript-content');

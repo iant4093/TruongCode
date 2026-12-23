@@ -5129,7 +5129,10 @@ fn render_tab_column(
     let count = tabs
         .len()
         .min(height.saturating_sub(1 + usize::from(overflow)));
-    let start = active.saturating_sub(count / 2).min(tabs.len() - count);
+    let start = map
+        .as_ref()
+        .and_then(|map| state.tab_pointer.start(map, state, count))
+        .unwrap_or_else(|| active.saturating_sub(count / 2).min(tabs.len() - count));
     let mut header = if compact {
         "Tabs".to_owned()
     } else if width < 18 {
@@ -5166,6 +5169,8 @@ fn render_tab_column(
             more
         } else if width < 10 {
             "^X T".to_owned()
+        } else if map.is_some() && width >= more.chars().count() + 27 {
+            format!(" {more}Ctrl+X T all tabs · Wheel")
         } else {
             format!(" {more}Ctrl+X T all tabs")
         };

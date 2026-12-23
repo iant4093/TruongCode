@@ -197,21 +197,31 @@ impl McpClient {
         let mut events = Vec::new();
         let mut bytes = 0;
         let mut truncated = types.len() > MAX_TYPES;
-        for item in types.into_iter().take(MAX_TYPES) {
-            if !item["delivery"]
-                .as_array()
-                .is_some_and(|modes| modes.iter().any(|v| v == "push"))
-                || !item["inputSchema"].is_object()
-                || !item["payloadSchema"].is_object()
+        // A duplicated identity is ambiguous even if only one declaration
+        // would otherwise be visible. Never substitute the other declaration.
+        let mut names = BTreeMap::new();
+        for name in types.iter().filter_map(|item| item["name"].as_str()) {
+            *names.entry(name).or_insert(0usize) += 1;
+        }
+        for item in types.iter().take(MAX_TYPES) {
+            let Some(event) = item["name"].as_str() else {
+                continue;
+            };
+            if valid_identifier(event, MAX_NAME_CHARS) != Some(event)
+                || names.get(event) != Some(&1)
+                || !protocol::assistant_content(item)
+                || !item["delivery"].as_array().is_some_and(|modes| {
+                    modes.iter().all(Value::is_string) && modes.iter().any(|v| v == "push")
+                })
+                || item
+                    .get("description")
+                    .is_some_and(|text| !text.is_string())
+                || protocol::tool_schema(Some(&item["inputSchema"])).is_none()
+                || protocol::tool_schema(Some(&item["payloadSchema"])).is_none()
+                || !modern::valid_schema(&item["inputSchema"])
             {
                 continue;
             }
-            let Some(event) = item["name"]
-                .as_str()
-                .and_then(|s| valid_identifier(s, MAX_NAME_CHARS))
-            else {
-                continue;
-            };
             let mut entry = json!({
                 "server": self.server, "event": event,
                 "args": item["inputSchema"], "data": item["payloadSchema"]

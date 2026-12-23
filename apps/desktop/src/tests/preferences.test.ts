@@ -25,6 +25,7 @@ import {
   questionSubmitKeyNote,
   questionSubmitKeyOptions,
   reduceMotionDescription,
+  savePreferenceEdit,
   savePreferences,
   saveBackgroundTabs,
   toggleFavouriteModel,
@@ -62,6 +63,21 @@ function models(ids: string[]): ModelDto[] {
 }
 
 describe('UI preference defaults', () => {
+  it('keeps reading positions opt-in and rejects a stale change without overwriting other display preferences', () => {
+    for (const rememberTranscriptPosition of [undefined, false, 1, 'true', {}]) {
+      expect(parsePreferences({ rememberTranscriptPosition }).rememberTranscriptPosition).toBe(false);
+    }
+    const storage = memoryStorage();
+    const initial = loadPreferences(storage);
+    const enabled = { ...initial, rememberTranscriptPosition: true };
+    expect(savePreferenceEdit(initial, enabled, storage)).toMatchObject({ rememberTranscriptPosition: true });
+    expect(loadPreferences(storage).rememberTranscriptPosition).toBe(true);
+    expect(savePreferenceEdit(initial, { ...initial, wrapCodeBlocks: true }, storage)).not.toBe('stale');
+    // An explicit reset from a window that still sees the old default is stale.
+    expect(savePreferenceEdit(initial, initial, storage, { rememberTranscriptPosition: false })).toBe('stale');
+    expect(savePreferenceEdit(initial, enabled, storage)).toMatchObject({ rememberTranscriptPosition: true });
+    expect(loadPreferences(storage)).toMatchObject({ rememberTranscriptPosition: true, wrapCodeBlocks: true });
+  });
   it('only opts into the Windows system tray with a saved boolean', () => {
     const storage = memoryStorage();
     expect(defaultPreferences().closeToTray).toBe(false);
@@ -149,6 +165,7 @@ describe('UI preference defaults', () => {
       wrapFileLines: false,
       foldUserMessages: true,
       scrollToBottomOnSubmit: true,
+      rememberTranscriptPosition: false,
       findPreviews: false,
       showSources: false,
       colorScheme: 'dark',

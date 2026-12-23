@@ -2808,10 +2808,15 @@ export function App() {
       }
       lastSessionKeyRef.current = null;
       promptFolds.reconcile(next.board);
-    } else if (next.findOpen || next.messageNavAnnouncement?.turnId) {
-      transcriptPlaces.cancel();
-    } else if (next.pendingSessionId || next.workspaceBusy || (next.navigating && !previous.navigating) || next.followLatest) {
-      transcriptPlaces.cancelRestore();
+    } else {
+      // A jump to the last prompt or Send may leave a prompt announcement
+      // active. The end pin still takes precedence over a saved position.
+      if (!next.findOpen && !previous.followLatest && next.followLatest) transcriptPlaces.bottom();
+      if (next.findOpen || next.messageNavAnnouncement?.turnId) {
+        transcriptPlaces.cancel();
+      } else if (next.pendingSessionId || next.workspaceBusy || (next.navigating && !previous.navigating) || next.followLatest) {
+        transcriptPlaces.cancelRestore();
+      }
     }
     if (next.movedShells && (changedOwner || !next.board.busy)) {
       next = { ...next, movedShells: undefined };
@@ -6159,6 +6164,10 @@ export function App() {
         narrowGlobalAccess();
         next.autoAcceptPermissions = false;
       }
+      if (patch.rememberTranscriptPosition !== undefined) {
+        pushToast('warning', 'Could not save the reading position setting.');
+        return false;
+      }
       if (patch.snoozeTabs !== undefined) {
         pushToast('warning', 'Could not save the tab snooze setting.');
         return false;
@@ -6168,6 +6177,9 @@ export function App() {
       next = saved;
     }
     if (prev.rememberChatPanels && !next.rememberChatPanels) writeChatDocks([]);
+    if (prev.rememberTranscriptPosition && !next.rememberTranscriptPosition && !transcriptPlaces.disable()) {
+      pushToast('warning', 'Reading positions are off, but the saved positions could not be cleared.');
+    }
     const enablingDesktopNotification =
       (patch.notifyAgent === true && !prev.notifyAgent) ||
       (patch.notifyPermissions === true && !prev.notifyPermissions) ||
@@ -6398,6 +6410,7 @@ export function App() {
         return;
       }
       const snapshot = await openWorkspace(picked);
+      if (ref.current.preferences.rememberTranscriptPosition) await transcriptPlaces.prepare(snapshot.workspace_path);
       lastResyncAtRef.current = Date.now();
       lastTurnCountRef.current = 0;
       lastSessionKeyRef.current = null;
@@ -8816,6 +8829,7 @@ export function App() {
   async function loadInitial() {
     try {
       const snapshot = await bootstrap();
+      if (ref.current.preferences.rememberTranscriptPosition) await transcriptPlaces.prepare(snapshot.workspace_path);
       lastResyncAtRef.current = Date.now();
       const restoredDraft = draftForSession(snapshot.session?.id ?? null);
       update((s) => ({
@@ -12218,6 +12232,7 @@ export function App() {
       const snapshot = await openSessionAnywhere(sessionId, expected && {
         expectedWorkspace: expected.workspace, expectedCreatedAt: expected.createdAt,
       });
+      if (ref.current.preferences.rememberTranscriptPosition) await transcriptPlaces.prepare(snapshot.workspace_path);
       if (link && replyMount.current !== mount) return;
       if (((link || background || candidate || search) && expected && !matchesRestoredSnapshot(snapshot, sessionId, expected)) ||
           ((search || project?.current) && snapshot.sessions.filter((row) => row.id === sessionId).length !== 1)) {
@@ -15981,6 +15996,7 @@ export function App() {
     update((s) => ({ ...s, workspaceBusy: true, workspaceError: null }));
     try {
       const snapshot = recall ? await restoreDraftCheckout(recall.source, recall.target) : await openWorkspace(path);
+      if (ref.current.preferences.rememberTranscriptPosition) await transcriptPlaces.prepare(snapshot.workspace_path);
       if (recall && (snapshot.workspace_path !== path || snapshot.session !== null ||
           ref.current.composerOwner !== origin.composerOwner || ref.current.board.workspacePath !== recall.source.path)) {
         update((s) => ({ ...s, workspaceBusy: false }));
@@ -17419,6 +17435,13 @@ export function App() {
   }
 
   // --- Scroll / follow -----------------------------------------------------
+  const readingView = useCallback(() => {
+    const cur = ref.current;
+    if (!cur.preferences.rememberTranscriptPosition || cur.phase !== 'ready' || cur.view !== 'workbench' ||
+        cur.setupReconfigure || cur.findOpen || cur.workspaceBusy || cur.pendingSessionId) return null;
+    return { board: cur.board, scroller: scrollerRef.current, following: cur.followLatest };
+  }, []);
+
   // A manually expanded prompt also changes the distance to the bottom.
   // Recheck before ResizeObserver can scroll its first lines out of view.
   const handleScroll = useCallback(() => {
@@ -17432,12 +17455,13 @@ export function App() {
       update((s) => ({ ...s, messageNavAnnouncement: null }));
     }
     const near = el.scrollHeight - el.scrollTop - el.clientHeight <= 56;
+    if (!near && ref.current.preferences.rememberTranscriptPosition) transcriptPlaces.schedule(readingView);
     update((s) =>
       s.followLatest === near && s.showJump === !near
         ? s
         : { ...s, followLatest: near, showJump: !near },
     );
-  }, [update]);
+  }, [update, readingView, transcriptPlaces]);
 
   function jumpToLatest() {
     promptCursor.current = null;
@@ -19134,15 +19158,18 @@ export function App() {
         !!latest?.autoAcceptPermissions && storedAutoAccept(event.newValue);
       const changed = latest && (before.snoozeTabs !== latest.snoozeTabs ||
         JSON.stringify(before.snoozedTabs) !== JSON.stringify(latest.snoozedTabs));
-      if (!changed && before.autoAcceptPermissions === autoAcceptPermissions) return;
+      const rememberTranscriptPosition = latest?.rememberTranscriptPosition === true;
+      if (before.rememberTranscriptPosition && !rememberTranscriptPosition) transcriptPlaces.disable();
+      if (!changed && before.autoAcceptPermissions === autoAcceptPermissions &&
+          before.rememberTranscriptPosition === rememberTranscriptPosition) return;
       update((s) => ({ ...s, snoozeDialog: changed ? null : s.snoozeDialog, preferences: {
-        ...s.preferences, autoAcceptPermissions,
+        ...s.preferences, autoAcceptPermissions, rememberTranscriptPosition,
         ...(changed && { snoozeTabs: latest.snoozeTabs, snoozedTabs: latest.snoozedTabs }),
       } }));
     };
     window.addEventListener('storage', sync);
     return () => window.removeEventListener('storage', sync);
-  }, [update]);
+  }, [update, transcriptPlaces]);
 
   // One deadline while the main window is in the foreground. A background
   // window neither polls nor restores tabs. Recheck on focus and relaunch.
@@ -20618,6 +20645,29 @@ export function App() {
     [],
   );
 
+  // A settings change can enable saving while a chat is already open.
+  // Start tracking without replaying a previous visit over a live reader.
+  useEffect(() => {
+    if (!state.preferences.rememberTranscriptPosition || state.phase !== 'ready') return;
+    let live = true;
+    void transcriptPlaces.prepare(board.workspacePath).then(() => {
+      const view = readingView();
+      if (!live || !view || view.board.workspacePath !== board.workspacePath) return;
+      transcriptPlaces.attach(view.board);
+      if (!view.following) transcriptPlaces.schedule(readingView);
+    });
+    const flush = () => transcriptPlaces.flush();
+    const onVisibility = () => { if (document.hidden) flush(); };
+    window.addEventListener('pagehide', flush);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      live = false;
+      window.removeEventListener('pagehide', flush);
+      document.removeEventListener('visibilitychange', onVisibility);
+      flush();
+    };
+  }, [state.preferences.rememberTranscriptPosition, state.phase, board.workspacePath, transcriptPlaces, readingView]);
+
   // Restore before the normal new-chat auto-follow effect. Count the
   // entire arriving snapshot, including output added while we were away.
   useLayoutEffect(() => {
@@ -20628,7 +20678,8 @@ export function App() {
         current.composerOwner !== state.composerOwner || current.view !== state.view) return;
     if (refocus && document.activeElement === document.body) scrollerRef.current?.focus({ preventScroll: true });
     const explicit = current.findOpen || !!current.messageNavAnnouncement || !!pendingPromptJump.current;
-    if (transcriptPlaces.enter(current.board, scrollerRef.current, explicit, () => ref.current.board)) {
+    if (transcriptPlaces.enter(current.board, scrollerRef.current, explicit, () => ref.current.board,
+        current.preferences.rememberTranscriptPosition)) {
       lastSessionKeyRef.current = current.board.activeSessionId;
       lastTurnCountRef.current = current.board.turns.length;
       handleScroll();

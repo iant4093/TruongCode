@@ -45,6 +45,8 @@ use uuid::Uuid;
 
 #[path = "mcp/cancellation.rs"]
 mod cancellation;
+#[path = "mcp/events.rs"]
+mod events;
 #[path = "mcp/progress.rs"]
 mod progress;
 #[path = "mcp/roots.rs"]
@@ -187,6 +189,12 @@ fn run_mock_stdio_server(mode: &str) {
         }
         let response = if matches!(mode, "app" | "no_app" | "app_modern") {
             app_reply(mode, &id, method, &params)
+        } else if mode == "event_shapes" {
+            let mut reply = modern_reply(&id, method, &params);
+            if method == "events/list" && params.get("cursor").is_none() {
+                events::add_event_cases(&mut reply["result"]["events"]);
+            }
+            reply
         } else if mode == "modern_schema" {
             let mut reply = modern_reply(&id, method, &params);
             if method == "tools/list" {
@@ -5476,6 +5484,10 @@ async fn stateless_only_rejects_legacy_while_auto_negotiates_a_fresh_session() {
 
 impl HttpMock {
     async fn stateless(rejected: Option<i64>) -> Self {
+        Self::stateless_with_schema(rejected, None).await
+    }
+
+    async fn stateless_with_schema(rejected: Option<i64>, schema: Option<Value>) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -5496,7 +5508,13 @@ impl HttpMock {
                     let id = &request.body["id"];
                     let result = match rejected {
                         Some(code) => rpc_error(id, code, "rejected"),
-                        None => modern_reply(id, method, &request.body["params"]),
+                        None => {
+                            let mut response = modern_reply(id, method, &request.body["params"]);
+                            if let ("tools/list", Some(schema)) = (method, &schema) {
+                                response["result"]["tools"][0]["inputSchema"] = schema.clone();
+                            }
+                            response
+                        }
                     };
                     // A bad server may send a legacy identifier even on a stateless reply.
                     // The client must neither reuse it nor DELETE it on shutdown.
@@ -6303,5 +6321,49 @@ async fn restricted_prompt_messages_cannot_become_submissions() {
     assert!(result.submission_text().contains("Assistant: public"));
     assert!(!format!("{result:?}").contains("private"));
     assert!(!result.submission_text().contains("private"));
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn modern_http_uses_only_schema_annotations_ignoring_example_and_default_data() {
+    use opencode_integrations::mcp::McpProtocol;
+    let schema = json!({
+        "type":"object",
+        "properties":{
+            "route":{"type":"object",
+                "default":{"x-mcp-header":"not an annotation","city":"private example"},
+                "properties":{
+                    "city":{"type":"string","x-mcp-header":"City"},
+                    "x-mcp-header":{"type":"string"}
+                }},
+            "settings":{"type":"object","examples":[{"x-mcp-header":"City"}]}
+        },
+        "examples":[{"route":{"city":"test city","x-mcp-header":"ignore"}}]
+    });
+    let mock = HttpMock::stateless_with_schema(None, Some(schema.clone())).await;
+    let manager = McpManager::with_timeout(SMALL_TIMEOUT);
+    let mut config = mock.config("examples");
+    config.protocol = Some(McpProtocol::Modern);
+    let connected = manager.connect(&config).await.unwrap();
+    assert_eq!(connected.tool_count, 1);
+    let tool = find_tool(&manager.tools(), "examples_ping");
+    assert_eq!(tool.definition().parameters, schema);
+    let temp = TempDir::new().unwrap();
+    let (ctx, _) = allowing_context(&temp);
+    for city in [None, Some("Hanoi")] {
+        let mut input = json!({"settings":{"x-mcp-header":"City"}});
+        if let Some(city) = city {
+            input["route"] = json!({"x-mcp-header":"Injected","city":city});
+        }
+        assert_eq!(
+            tool.execute(input.clone(), &ctx).await.unwrap().content,
+            "pong"
+        );
+        let sent = mock.recorded();
+        let last = sent.last().unwrap();
+        assert_eq!(last.body["params"]["arguments"], input);
+        assert_eq!(last.header("mcp-param-city"), city);
+        assert_eq!(last.header("mcp-param-injected"), None);
+    }
     manager.shutdown().await;
 }

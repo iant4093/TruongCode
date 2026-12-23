@@ -562,6 +562,178 @@ async fn long_tab_columns_follow_key_selection_without_enabling_hidden_rows() {
     provider.shutdown();
 }
 
+async fn many_tabs(f: &TuiFixture, compact: bool) -> Host {
+    let (mut host, _) = vertical(f).await;
+    for i in 4..=10 {
+        let id = new_tab(&mut host).await;
+        host.rename_session(id, format!("Choice {i}"));
+    }
+    if compact {
+        host.state.view.tab_width = 5;
+    }
+    host.state.composer.set_text("leave this draft alone");
+    host
+}
+
+fn top(host: &mut Host) -> usize {
+    let frame = lines(host, W, 12);
+    frame[2]
+        .trim_start()
+        .trim_start_matches('>')
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .unwrap_or_else(|_| panic!("missing tab number {frame:?}"))
+}
+
+#[tokio::test]
+async fn vertical_wheel_scrolls_only_the_column_even_in_bursts_and_at_either_edge() {
+    use MouseEventKind::{ScrollDown, ScrollUp};
+    let provider = MockAnthropic::start().await;
+    for compact in [false, true] {
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = many_tabs(&f, compact).await;
+        let ids = order(&host);
+        let plain = KeyModifiers::NONE;
+        assert_eq!(top(&mut host), 6);
+        if !compact {
+            assert!(lines(&mut host, W, 12)[7].contains("Ctrl+X T all tabs · Wheel"));
+        }
+        assert!(!send(&mut host, ScrollDown, 2, 3, plain).await);
+        assert_eq!(host.state.scroll_back, 0);
+        for row in [1, 3, 7] {
+            assert!(send(&mut host, ScrollUp, 2, row, plain).await);
+        }
+        assert!(host.state.tab_pointer.awaiting_column());
+        assert!(host.awaiting_confirmation_frame());
+        // A press from before the scroll was painted cannot select either
+        // the old first row (6) or the still-invisible new first row (3).
+        send(&mut host, Down(Left), 2, 2, plain).await;
+        send(&mut host, Up(Left), 2, 2, plain).await;
+        assert_eq!(host.session_id, ids[9]);
+        assert_eq!(top(&mut host), 3);
+        assert!(!host.state.tab_pointer.awaiting_column());
+        assert_eq!(host.state.composer.text(), "leave this draft alone");
+        assert_eq!(host.state.scroll_back, 0);
+        assert_eq!(ids, order(&host));
+        assert!(send(&mut host, ScrollUp, 2, 2, plain).await);
+        assert!(send(&mut host, ScrollUp, 2, 2, plain).await);
+        assert_eq!(top(&mut host), 1);
+        assert!(!send(&mut host, ScrollUp, 2, 2, plain).await);
+        assert!(!send(&mut host, ScrollDown, 2, 3, KeyModifiers::SHIFT).await);
+        assert_eq!(host.state.scroll_back, 0);
+        assert_eq!(top(&mut host), 1);
+        assert!(send(&mut host, ScrollDown, 2, 4, plain).await);
+        assert_eq!(top(&mut host), 2);
+        assert!(send(&mut host, Down(Left), 2, 2, plain).await);
+        assert!(send(&mut host, Up(Left), 2, 2, plain).await);
+        assert_eq!(host.session_id, ids[1]);
+        assert_eq!(host.state.composer.text(), "private beta");
+        assert_eq!(top(&mut host), 1);
+        for _ in 0..4 {
+            assert!(send(&mut host, ScrollDown, 2, 4, plain).await);
+        }
+        assert_eq!(top(&mut host), 5);
+        host_key(&mut host, KeyCode::Char('2'), KeyModifiers::CONTROL).await;
+        assert_eq!(host.session_id, ids[1]);
+        assert_eq!(top(&mut host), 1);
+        host_key(&mut host, KeyCode::Char('9'), KeyModifiers::CONTROL).await;
+        assert_eq!(host.session_id, ids[8]);
+        assert_eq!(top(&mut host), 6);
+        assert_eq!(order(&host), ids);
+    }
+    assert!(provider.turn_requests().is_empty());
+}
+
+#[tokio::test]
+async fn vertical_wheel_preserves_pointer_authority_and_ignores_stale_rows_after_reflow() {
+    use MouseEventKind::{ScrollDown, ScrollUp};
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = many_tabs(&f, false).await;
+    let ids = order(&host);
+    let plain = KeyModifiers::NONE;
+    assert_eq!(top(&mut host), 6);
+    assert!(host
+        .state
+        .tab_pointer
+        .moved_screen(ratatui::layout::Size::new(W, 13)));
+    assert!(!host
+        .state
+        .tab_pointer
+        .moved_screen(ratatui::layout::Size::new(W, 12)));
+    assert!(send(&mut host, Down(Left), 4, 2, plain).await);
+    assert!(send(&mut host, Drag(Left), 4, 4, plain).await);
+    assert!(send(&mut host, ScrollUp, 4, 2, plain).await);
+    assert_eq!(top(&mut host), 5);
+    send(&mut host, Up(Left), 4, 4, plain).await;
+    assert_eq!(order(&host), ids);
+    assert_eq!(host.session_id, ids[9]);
+    // The separator is owned by this column too, but a wheel cannot
+    // finish a resize or leave a stale hit when the viewport changes.
+    let border = lines(&mut host, W, 12)[1]
+        .chars()
+        .position(|c| c == '│')
+        .unwrap() as u16;
+    assert!(send(&mut host, Down(Left), border, 3, plain).await);
+    assert!(send(&mut host, Drag(Left), 8, 3, plain).await);
+    assert!(send(&mut host, ScrollUp, border, 3, plain).await);
+    assert_eq!(top(&mut host), 4);
+    send(&mut host, Up(Left), 8, 3, plain).await;
+    assert_eq!(host.state.view.tab_width, 0);
+    assert!(send(&mut host, Down(Middle), 4, 2, plain).await);
+    host.handle_terminal_event(Event::Resize(W, 24)).await;
+    lines(&mut host, W, 24);
+    send(&mut host, Up(Middle), 4, 2, plain).await;
+    assert_eq!(order(&host), ids);
+    assert!(!send(&mut host, ScrollUp, 4, 2, plain).await);
+    assert!(!send(&mut host, ScrollDown, 4, 5, plain).await);
+    assert_eq!(host.state.scroll_back, 0);
+    assert_eq!(top(&mut host), 6);
+    host.state.view.mouse_capture = false;
+    assert!(!send(&mut host, ScrollUp, 3, 3, plain).await);
+    assert_eq!(host.state.scroll_back, 0);
+    host.state.view.mouse_capture = true;
+    assert_eq!(top(&mut host), 6);
+    assert!(send(&mut host, ScrollUp, 3, 3, plain).await);
+    assert_eq!(top(&mut host), 5);
+    assert!(send(&mut host, ScrollUp, W - 1, 3, plain).await);
+    assert!(host.state.scroll_back > 0);
+    assert_eq!(top(&mut host), 5);
+    host.state
+        .transcript
+        .extend((0..32).map(|n| crate::tui::state::TranscriptEntry::User {
+            text: format!("line {n}"),
+        }));
+    host.state.follow_latest();
+    host.state.scroll_up(8);
+    assert_eq!(top(&mut host), 5);
+    assert_eq!(host.state.scroll_back, 8);
+    assert!(send(&mut host, ScrollDown, 4, 5, plain).await);
+    assert_eq!(top(&mut host), 6);
+    assert_eq!(host.state.scroll_back, 8);
+
+    // With a horizontal fallback, the same column number is chat again.
+    assert!(!lines(&mut host, 80, 12)[1].contains("Open tabs"));
+    assert!(send(&mut host, ScrollUp, 4, 3, plain).await);
+    assert!(host.state.scroll_back > 8);
+    host.state.follow_latest();
+    host.state.open_help();
+    lines(&mut host, W, 12);
+    assert!(host
+        .state
+        .scroll_tab_column(MouseEvent {
+            kind: ScrollUp,
+            column: 3,
+            row: 3,
+            modifiers: plain
+        })
+        .is_none());
+    assert_eq!(order(&host), ids);
+    assert!(provider.turn_requests().is_empty());
+}
+
 #[tokio::test]
 async fn vertical_width_drag_previews_before_commit_and_preserves_profiles_and_drafts() {
     use crate::tui::display::TranscriptDisplay;

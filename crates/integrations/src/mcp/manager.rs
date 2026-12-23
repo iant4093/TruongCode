@@ -1179,20 +1179,43 @@ impl McpManager {
             .any(|entry| entry.capabilities.events)
     }
 
-    pub(super) async fn event_catalog(&self, server: &str) -> Result<serde_json::Value, McpError> {
+    pub(super) fn event_target(&self, server: &str) -> Result<CatalogTarget, McpError> {
         let target = self.catalog_target(server)?;
         if !target.capabilities.events {
             return Err(McpError::Protocol(
                 "This server does not offer MCP events".into(),
             ));
         }
-        call_with_timeout(
+        Ok(target)
+    }
+
+    pub(super) async fn event_catalog(
+        &self,
+        target: &CatalogTarget,
+    ) -> Result<serde_json::Value, McpError> {
+        // Approval belongs to this connection. A server replacement may
+        // occur while prompting or while fetching a later page.
+        let check = || {
+            if self.lock_state().entries.iter().any(|entry| {
+                entry.info.name == target.server
+                    && entry.capabilities.events
+                    && Arc::ptr_eq(&entry.client, &target.client)
+            }) {
+                Ok(())
+            } else {
+                Err(McpError::Protocol("MCP event connection changed. Review the current server before listing events.".into()))
+            }
+        };
+        check()?;
+        let result = call_with_timeout(
             self.inner.request_timeout,
-            server,
+            &target.server,
             "events/list",
             target.client.list_events(),
         )
-        .await
+        .await;
+        check()?;
+        result
     }
 
     async fn fetch_catalog(

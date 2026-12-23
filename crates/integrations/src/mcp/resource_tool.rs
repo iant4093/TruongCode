@@ -96,6 +96,10 @@ impl Tool for ListMcpEventsTool {
             .ok_or_else(|| {
             ToolError::InvalidArguments("Invalid arguments: expected an MCP server name".into())
         })?;
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        let selected = self.manager.event_target(server);
         ctx.check_permission_with_description(
             PermissionAction::Mcp,
             format!("mcp events: {server}"),
@@ -105,13 +109,16 @@ impl Tool for ListMcpEventsTool {
             ),
         )
         .await?;
-        let mut result = self
-            .manager
-            .event_catalog(server)
-            .await
-            .map_err(resource_tool_error)?;
+        let target = selected.map_err(resource_tool_error)?;
+        let mut result = tokio::select! {
+            biased;
+            _=ctx.cancel.cancelled()=>return Err(ToolError::Cancelled),
+            data=self.manager.event_catalog(&target)=>data.map_err(resource_tool_error)?,
+        };
         result["notice"] = Value::String(UNTRUSTED_NOTICE.to_owned());
-        Ok(ToolOutput::text(result.to_string()))
+        let mut output = ToolOutput::text(result.to_string());
+        output.truncated = result["truncated"] == true;
+        Ok(output)
     }
 }
 
@@ -249,6 +256,25 @@ impl Tool for ReadMcpResourceTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        self.read(args, ctx, false).await
+    }
+
+    async fn execute_with_native_documents(
+        &self,
+        args: Value,
+        ctx: &ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        self.read(args, ctx, true).await
+    }
+}
+
+impl ReadMcpResourceTool {
+    async fn read(
+        &self,
+        args: Value,
+        ctx: &ToolContext,
+        native: bool,
+    ) -> Result<ToolOutput, ToolError> {
         let args: ReadArgs = serde_json::from_value(args)
             .map_err(|error| ToolError::InvalidArguments(format!("Invalid arguments: {error}")))?;
         let uri = args.uri.trim();
@@ -274,12 +300,19 @@ impl Tool for ReadMcpResourceTool {
         // Resolve locally before waiting. Never send a reviewed URI to a
         // replacement connection, even if it advertises the same server name.
         let selected = self.manager.resource_target(server, uri);
-        ctx.check_permission(PermissionAction::Read, target).await?;
+        // Discovery metadata cannot tell us which documents the server will
+        // actually return. Disclose the maximum scope before either approval.
+        let review = native.then(|| {
+            "If this resource includes PDFs, the model may receive the complete files for this turn, including all pages, graphics and metadata.".to_owned()
+        });
+        ctx.check_permission_with_description(PermissionAction::Read, target, review.clone())
+            .await?;
         let (uri, destination) = selected.map_err(resource_tool_error)?;
         if server.is_none() {
-            ctx.check_permission(
+            ctx.check_permission_with_description(
                 PermissionAction::Read,
                 format!("mcp resource: {}:{uri}", destination.server),
+                review,
             )
             .await?;
         }

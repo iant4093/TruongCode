@@ -255,3 +255,64 @@ async fn inline_read_denial_keeps_text_and_retirement_never_releases_pending_byt
     }
     manager.shutdown().await;
 }
+
+#[tokio::test]
+async fn resource_read_approval_describes_possible_pdf_transfer_only_for_a_native_model() {
+    let temp = TempDir::new().unwrap();
+    let (manager, _) = connected_manager(extras_config("demo", "extras"), SMALL_TIMEOUT).await;
+    let tool = ReadMcpResourceTool::new(manager.clone());
+    for explicit in [true, false] {
+        for native in [true, false] {
+            // A tool argument must never grant the capability.
+            let mut args = json!({"uri":"fixture:///manual", "native_pdf": !native});
+            if explicit {
+                args["server"] = "demo".into();
+            }
+            let (ctx, requests) = allowing_context(&temp);
+            let output = if native {
+                tool.execute_with_native_documents(args.clone(), &ctx).await
+            } else {
+                tool.execute(args.clone(), &ctx).await
+            }
+            .unwrap();
+            assert_eq!(output.documents.len(), 2);
+            let recorded = requests.recorded();
+            let mut targets = vec!["mcp resource: demo:fixture:///manual"];
+            if !explicit {
+                targets.insert(0, "mcp resource: fixture:///manual");
+            }
+            assert_eq!(recorded.len(), targets.len());
+            for (request, target) in recorded.iter().zip(targets) {
+                assert_eq!(request.target, target);
+                assert_eq!(request.action, PermissionAction::Read);
+                if native {
+                    let message = request.description.as_deref().unwrap();
+                    for part in ["model", "PDF", "all pages", "metadata", "this turn"] {
+                        assert!(message.contains(part), "{message}");
+                    }
+                    assert!(!message.contains("fixture:"));
+                } else {
+                    assert!(request.description.is_none());
+                }
+            }
+            let deny = Arc::new(RecordingPermissionRequester::new(PermissionDecision::Deny));
+            let ctx = tool_context(&temp, deny.clone(), CancellationToken::new());
+            let result = if native {
+                tool.execute_with_native_documents(args, &ctx).await
+            } else {
+                tool.execute(args, &ctx).await
+            };
+            assert!(matches!(
+                result,
+                Err(ToolError::PermissionDenied {
+                    action: PermissionAction::Read,
+                    ..
+                })
+            ));
+            assert_eq!(deny.recorded().len(), 1);
+            assert_eq!(deny.recorded()[0].description, recorded[0].description);
+            assert_eq!(deny.recorded()[0].target, recorded[0].target);
+        }
+    }
+    manager.shutdown().await;
+}

@@ -10,7 +10,8 @@ fn display() -> Value {
         "timelineShell":"expanded","timelineEdits":"separate","timelineReasoning":"grouped",
         "timelineWorkers":"grouped","timelineNotices":"hidden","timelineTools":"separate",
         "timelineCommentary":"grouped",
-        "scrollToBottomOnSubmit":true,"findPreviews":true,"interfaceLayout":"side",
+        "scrollToBottomOnSubmit":true,"rememberTranscriptPosition":false,
+        "findPreviews":true,"interfaceLayout":"side",
         "sidebarVisible":true,"rememberChatPanels":true
     })
 }
@@ -101,6 +102,9 @@ async fn isolated_settings_window_reuses_one_child_and_the_live_workbench_channe
             json!({"tab":"timeline","preferences":display()})
         )
     );
+    let remember = json!({"type":"change","patch":{"rememberTranscriptPosition":true}});
+    submit(remember.clone()).unwrap();
+    assert_eq!(receive(), ("main".to_owned(), 11, remember));
     let inline = json!({"type":"open","tab":"providers"});
     submit(inline.clone()).unwrap();
     assert_eq!(receive(), ("main".to_owned(), 11, inline.clone()));
@@ -120,6 +124,8 @@ async fn isolated_settings_window_reuses_one_child_and_the_live_workbench_channe
         json!({"type":"change","patch":{"zoom":101}}),
         json!({"type":"change","patch":{"uiFont":[]}}),
         json!({"type":"change","patch":{"findPreviews":"true"}}),
+        json!({"type":"change","patch":{"rememberTranscriptPosition":"true"}}),
+        json!({"type":"change","patch":{"rememberTranscriptPosition":{"turn":"private"}}}),
         json!({"type":"change","patch":{"timelineShell":1}}),
         json!({"type":"change","patch":{"timelineReasoning":"separate"}}),
         json!({"type":"change","patch":{"timelineWorkers":"expanded"}}),

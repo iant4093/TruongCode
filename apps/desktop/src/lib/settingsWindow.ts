@@ -10,7 +10,7 @@ const DISPLAY_FIELDS = [
   ...DETAIL_KEYS,
   'colorScheme', 'themePreset', 'uiFont', 'codeFont', 'textRendering', 'zoom', 'reduceMotion', 'screenReader',
   'timelineWidth', 'wrapCodeBlocks', 'wrapFileLines', 'foldUserMessages', 'scrollToBottomOnSubmit',
-  'findPreviews', 'interfaceLayout', 'sidebarVisible', 'rememberChatPanels',
+  'rememberTranscriptPosition', 'findPreviews', 'interfaceLayout', 'sidebarVisible', 'rememberChatPanels',
 ] as const satisfies readonly (keyof UiPreferences)[];
 type Field = typeof DISPLAY_FIELDS[number];
 export type DisplayPrefs = Pick<UiPreferences, Field>;

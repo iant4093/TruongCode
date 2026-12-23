@@ -132,8 +132,40 @@ struct Resize {
     target: Option<Position>,
 }
 
+// A wheel can advance several rows before the next frame is painted.
+// Keep its desired top separate from the still-visible pointer targets.
+#[derive(Debug, Clone, Copy)]
+struct Column {
+    area: Rect,
+    viewport: Rect,
+    owner: Uuid,
+    epoch: u64,
+    count: usize,
+    index: usize,
+    first: Identity,
+}
+
+impl Column {
+    fn matches(self, map: &Projection) -> bool {
+        map.width_limit > 0
+            && self.area == map.area
+            && self.viewport == map.viewport
+            && self.owner == map.owner
+            && self.epoch == map.epoch
+            && self.count == map.count
+    }
+    fn painted(self, map: &Projection) -> bool {
+        self.matches(map)
+            && map
+                .hits
+                .first()
+                .is_some_and(|h| h.index == self.index && h.owner == self.first)
+    }
+}
+
 #[derive(Debug, Default)]
 pub(in crate::tui) struct Pointer {
+    column: Option<Column>,
     map: Option<Projection>,
     press: Option<Press>,
     resize: Option<Resize>,
@@ -143,7 +175,39 @@ impl Pointer {
     pub(in crate::tui) fn clear(&mut self) {
         *self = Self::default();
     }
+    // An edit invalidates every mouse target. Keep the independent tab
+    // position only while the same column, chat and rows still fit.
+    pub(in crate::tui) fn invalidate_hits(&mut self) {
+        self.map = None;
+        self.press = None;
+        self.resize = None;
+    }
+    pub(in crate::tui) fn has_column(&self) -> bool {
+        self.map.as_ref().is_some_and(|map| map.width_limit > 0)
+    }
+    pub(in crate::tui) fn moved_screen(&self, size: ratatui::layout::Size) -> bool {
+        self.map
+            .as_ref()
+            .is_some_and(|map| map.viewport.as_size() != size)
+    }
+    pub(in crate::tui) fn awaiting_column(&self) -> bool {
+        self.column
+            .zip(self.map.as_ref())
+            .is_some_and(|(column, map)| !column.painted(map))
+    }
+
+    pub(super) fn start(&self, map: &Projection, state: &AppState, rows: usize) -> Option<usize> {
+        let column = self.column?;
+        (column.matches(map)
+            && column.index <= map.count.saturating_sub(rows)
+            && state.tabs.open.get(column.index)?.identity() == column.first)
+            .then_some(column.index)
+    }
+
     pub(super) fn bind(&mut self, map: Option<Projection>) {
+        self.column = self
+            .column
+            .filter(|column| map.as_ref().is_some_and(|map| column.painted(map)));
         if self.map != map {
             self.press = None;
             self.resize = None;
@@ -178,6 +242,60 @@ impl AppState {
             && self.tab_switch_ready()
     }
 
+    /// Own wheel events throughout the painted vertical column, even at a
+    /// boundary. Do not fall through to chat scrolling or start a tab action.
+    pub(in crate::tui) fn scroll_tab_column(&mut self, event: MouseEvent) -> Option<bool> {
+        if !self.tab_pointer_ready() {
+            return None;
+        }
+        let map = self.tab_pointer.map.as_ref()?;
+        let point = Position::new(event.column, event.row);
+        if map.width_limit == 0
+            || !(map.area.contains(point)
+                || (point.x == map.area.right() && map.width_at(point).is_some()))
+        {
+            return None;
+        }
+        let up = match event.kind {
+            MouseEventKind::ScrollUp => true,
+            MouseEventKind::ScrollDown => false,
+            _ => return None,
+        };
+        if !map.current(self) {
+            self.tab_pointer.clear();
+            return Some(true);
+        }
+        let cancel = self.tab_pointer.press.is_some() || self.tab_pointer.resize.is_some();
+        self.tab_pointer.press = None;
+        self.tab_pointer.resize = None;
+        let visible = map.hits.len();
+        if !event.modifiers.is_empty() || visible == 0 || visible >= map.count {
+            return Some(cancel);
+        }
+        let start = self
+            .tab_pointer
+            .start(map, self, visible)
+            .unwrap_or(map.hits[0].index);
+        let index = if up {
+            start.saturating_sub(1)
+        } else {
+            (start + 1).min(map.count - visible)
+        };
+        if index == start {
+            return Some(cancel);
+        }
+        self.tab_pointer.column = Some(Column {
+            area: map.area,
+            viewport: map.viewport,
+            owner: map.owner,
+            epoch: map.epoch,
+            count: map.count,
+            index,
+            first: self.tabs.open[index].identity(),
+        });
+        Some(true)
+    }
+
     // None passes through to the scrollbar. Some consumes the gesture.
     // A release away from the last drag target cannot change focus or order.
     pub(in crate::tui) fn tab_mouse(
@@ -189,6 +307,9 @@ impl AppState {
         if !map.current(self) || !self.tab_pointer_ready() {
             self.tab_pointer.clear();
             return None;
+        }
+        if self.tab_pointer.awaiting_column() {
+            return Some(Vec::new());
         }
         let point = Position::new(event.column, event.row);
         if let Some(mut resize) = self.tab_pointer.resize.take() {

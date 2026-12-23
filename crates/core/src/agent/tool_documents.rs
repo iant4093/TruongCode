@@ -39,8 +39,15 @@ fn native(model: &ModelSpec) -> bool {
         && model.input_media.as_ref().and_then(|m| m.pdf) == Some(PdfInput::Native)
 }
 
+pub(super) fn resource_call(tool: &dyn crate::Tool) -> bool {
+    tool.name() == RESOURCE
+        && tool.is_read_only()
+        && tool.permission_action() == Some(crate::PermissionAction::Read)
+}
+
 pub(super) fn mcp_call(tool: &dyn crate::Tool) -> bool {
-    tool.permission_action() == Some(crate::PermissionAction::Mcp)
+    tool.name() != RESOURCE
+        && tool.permission_action() == Some(crate::PermissionAction::Mcp)
         && !tool.is_read_only()
         && crate::document::mcp_document_tool_name(tool.name())
 }
@@ -86,12 +93,11 @@ impl ToolDocuments {
                 continue;
             }
             let documents = std::mem::take(&mut result.documents);
-            if (result.name != RESOURCE
-                && result.name != "read"
-                && !config
-                    .tools
-                    .iter()
-                    .any(|tool| tool.name() == result.name && mcp_call(tool.as_ref())))
+            if (result.name != "read"
+                && !config.tools.iter().any(|tool| {
+                    tool.name() == result.name
+                        && (mcp_call(tool.as_ref()) || resource_call(tool.as_ref()))
+                }))
                 || result.is_error
                 || result.cancelled
                 || result.call_id.is_empty()

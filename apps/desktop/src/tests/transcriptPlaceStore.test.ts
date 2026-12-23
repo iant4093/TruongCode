@@ -1,0 +1,281 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { PREFS_STORAGE_KEY } from '../lib/preferences';
+import { SESSION_STATE_STORAGE_KEY } from '../lib/sessionState';
+import { TranscriptPlaces } from '../lib/transcriptPlace';
+import { TranscriptPlaceStore, TRANSCRIPT_PLACES_KEY, type ReadingPosition } from '../lib/transcriptPlaceStore';
+import { createTurn } from '../lib/ledger';
+import { MESSAGE_ID, NOW, SESSION_ID, SESSION_ID_2, session } from './fixtures';
+
+const path = 'D:/Projects/private-repo';
+const anchor: ReadingPosition = {
+  turnId: 'turn-' + MESSAGE_ID, started: NOW, area: 'response', height: 720, probe: 24, offset: -14, request: true,
+};
+const enable = (value: unknown) =>
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ rememberTranscriptPosition: value }));
+const raw = () => localStorage.getItem(TRANSCRIPT_PLACES_KEY);
+const saved = () => JSON.parse(raw() ?? '{"rows":[]}') as {
+  revision?: number; rows: Array<ReadingPosition & { workspace: string; session: string; created: number }>;
+};
+const prepare = async () => {
+  const store = new TranscriptPlaceStore();
+  await store.prepare(path);
+  return store;
+};
+
+beforeEach(() => {
+  localStorage.clear();
+  enable(true);
+});
+afterEach(() => {
+  localStorage.clear();
+  document.body.replaceChildren();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+it('persists only a verified workspace digest, primary and turn identities, and a bounded offset', async () => {
+  const one = await prepare();
+  one.open(path, SESSION_ID, NOW);
+  const untrusted = { ...anchor, workspace: 'folder', key: 'raw owner', title: 'private', text: 'message' };
+  one.save(untrusted);
+  expect(saved().rows).toEqual([{ ...anchor, created: NOW, session: SESSION_ID, workspace: expect.stringMatching(/^[0-9a-f]{64}$/) }]);
+  expect(raw()).not.toMatch(/private|folder|raw owner|message/);
+  const first = raw();
+  one.save(anchor);
+  expect(raw()).toEqual(first);
+  const two = await prepare();
+  expect(two.open(path, SESSION_ID, NOW)).toMatchObject(anchor);
+  await two.prepare('/elsewhere');
+  expect(two.open('/elsewhere', SESSION_ID, NOW)).toBeUndefined();
+  expect(two.open(path, SESSION_ID_2, NOW)).toBeUndefined();
+  expect(two.open(path, SESSION_ID, NOW - 1)).toBeUndefined();
+  two.save(null);
+  expect(raw()).toEqual(first);
+  expect(two.open(path, SESSION_ID, NOW + 1)).toBeUndefined();
+  two.save(null);
+  expect(saved().rows).toHaveLength(0);
+});
+
+it('does not read or write through a disabled preference, malformed owner or unavailable digest', async () => {
+  const store = await prepare();
+  const lookup = vi.spyOn(Storage.prototype, 'getItem');
+  for (const value of [false, 1, 'true', null, {}]) {
+    enable(value);
+    store.open(path, SESSION_ID, NOW);
+    store.save(anchor);
+    expect(store.recording).toBe(false);
+  }
+  expect(lookup).not.toHaveBeenCalledWith(TRANSCRIPT_PLACES_KEY);
+  enable(true);
+  await store.prepare('/work/../escape');
+  vi.spyOn(crypto.subtle, 'digest').mockRejectedValueOnce(new Error('unsupported'));
+  await store.prepare('/insecure');
+  for (const owner of ['/work/../escape', '/insecure', '/unknown']) {
+    store.open(owner, SESSION_ID, NOW);
+    expect(store.recording).toBe(false);
+  }
+  for (const id of ['not an id', ' ' + SESSION_ID, '00000000-0000-0000-0000-000000000000']) {
+    store.open(path, id, NOW);
+    expect(store.recording).toBe(false);
+  }
+  expect(raw()).toBeNull();
+});
+
+it('preserves other owners through bounded eviction, deletion and late writes', async () => {
+  const store = await prepare();
+  for (let i = 0; i < 66; i++) {
+    const id = '11110000-1111-4111-8111-' + String(i).padStart(12, '0');
+    store.open(path, id, NOW);
+    store.save(anchor);
+  }
+  expect(saved().rows).toHaveLength(64);
+  const first = saved().rows[0]!.session;
+  expect(first.endsWith('000000000002')).toBe(true);
+  await store.prepare('/elsewhere');
+  store.forget('/elsewhere', new Set([first]));
+  expect(saved().rows).toHaveLength(64);
+  const stale = await prepare();
+  stale.open(path, first, NOW);
+  store.forget(path, new Set([first]));
+  stale.save({ ...anchor, offset: 0 });
+  expect(saved().rows).toHaveLength(63);
+  expect(saved().rows.some(row => row.session === first)).toBe(false);
+});
+
+it('never overwrites a newer position, a cleared end pin or a revoked preference from a stale reader', async () => {
+  const left = await prepare();
+  const right = await prepare();
+  left.open(path, SESSION_ID, NOW);
+  right.open(path, SESSION_ID, NOW);
+  left.save(anchor);
+  right.save({ ...anchor, offset: -80 });
+  expect(saved().rows[0]?.offset).toBe(anchor.offset);
+  right.open(path, SESSION_ID, NOW);
+  left.save(null);
+  right.save({ ...anchor, offset: -20 });
+  expect(saved().rows).toEqual([]);
+  left.save(anchor);
+  enable(false);
+  left.save({ ...anchor, offset: -40 });
+  expect(saved().rows[0]?.offset).toBe(anchor.offset);
+  expect(right.disable()).toBe(true);
+  expect(raw()).toBeNull();
+  enable(true);
+  left.save({ ...anchor, offset: -30 });
+  expect(raw()).toBeNull();
+});
+
+it('rejects malformed or ambiguous storage and preserves it for an explicit reset', async () => {
+  const store = await prepare();
+  store.open(path, SESSION_ID, NOW);
+  store.save(anchor);
+  const row = saved().rows[0]!;
+  const bad = [
+    '{', 'null', ' '.repeat(32769),
+    JSON.stringify({ revision: 0, rows: [row] }),
+    JSON.stringify({ revision: 2, rows: [row, row] }),
+    JSON.stringify({ revision: 1, rows: [null] }),
+    ...[{ request: 1 }, { unexpected: 'payload' }, { workspace: '/folder' }, { session: 'alias' },
+      { height: 0 }, { offset: -721 }, { probe: 25 }, { area: 'tool' }, { turnId: 'turn-temp' }, { started: 0.5 }]
+      .map(data => JSON.stringify({ revision: 1, rows: [{ ...row, ...data }] })),
+  ];
+  for (const value of bad) {
+    localStorage.setItem(TRANSCRIPT_PLACES_KEY, value);
+    expect(store.open(path, SESSION_ID, NOW)).toBeUndefined();
+    expect(store.recording).toBe(false);
+    store.save(anchor);
+    expect(raw()).toEqual(value);
+  }
+  enable(false);
+  expect(store.disable()).toBe(true);
+  expect(raw()).toBeNull();
+});
+
+it.each(['hidden', 'archived'])('checks %s state before lookup and before each delayed write', async (field) => {
+  const store = await prepare();
+  store.open(path, SESSION_ID, NOW);
+  store.save(anchor);
+  localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ [field]: [SESSION_ID] }));
+  store.save({ ...anchor, offset: 0 });
+  expect(store.open(path, SESSION_ID, NOW)).toBeUndefined();
+  expect(store.recording).toBe(false);
+  expect(saved().rows[0]?.offset).toBe(anchor.offset);
+});
+
+it('survives denied reads, writes and cleanup without interrupting the reader', async () => {
+  const store = await prepare();
+  store.open(path, SESSION_ID, NOW);
+  const deny = () => { throw new Error('denied'); };
+  vi.spyOn(Storage.prototype, 'setItem').mockImplementationOnce(deny);
+  store.save(anchor);
+  expect(raw()).toBeNull();
+  vi.spyOn(Storage.prototype, 'getItem').mockImplementationOnce(deny);
+  expect(store.open(path, SESSION_ID, NOW)).toBeUndefined();
+  expect(store.recording).toBe(false);
+  enable(false);
+  vi.spyOn(Storage.prototype, 'removeItem').mockImplementationOnce(deny);
+  expect(store.disable()).toBe(false);
+});
+
+async function display(options: { child?: boolean; expired?: boolean; duplicate?: boolean; missing?: boolean } = {}) {
+  const activeSession = session({ parent_id: options.child ? SESSION_ID_2 : null });
+  const board = {
+    workspacePath: path, activeSession, activeSessionId: SESSION_ID,
+    sessions: options.duplicate ? [activeSession, activeSession] : options.missing ? [] : [activeSession],
+    turns: [createTurn(anchor.turnId, { id: MESSAGE_ID, text: 'Private', createdAt: NOW }, NOW)],
+  };
+  if (options.expired) board.turns[0]!.startedAt = NOW + 1;
+  const scroller = document.createElement('div');
+  scroller.innerHTML = '<div class="transcript-content"><div class="turns"><article data-turn-id="' +
+    anchor.turnId + '"><div class="turn-response"></div></article></div></div>';
+  document.body.appendChild(scroller);
+  Object.defineProperties(scroller, { scrollHeight: { value: 720 }, clientHeight: { value: 240 } });
+  scroller.getBoundingClientRect = () => new DOMRect(0, 0, 640, 240);
+  const box = () => new DOMRect(0, -scroller.scrollTop, 640, 720);
+  scroller.querySelector('article')!.getBoundingClientRect = box;
+  scroller.querySelector('.turn-response')!.getBoundingClientRect = box;
+  const places = new TranscriptPlaces();
+  await places.prepare(path);
+  const enter = (explicit = false) => places.enter(board, scroller, explicit, () => board, true);
+  const read = vi.fn(() => ({ board, scroller, following: false }));
+  return { scroller, places, board, read, enter };
+}
+
+it('coalesces scrolls, flushes on demand, and reads the visible geometry at the quiet or maximum deadline', async () => {
+  const { places, enter, scroller, read } = await display();
+  enter();
+  vi.useFakeTimers();
+  for (const top of [10, 20, 30]) {
+    scroller.scrollTop = top;
+    places.schedule(read);
+    vi.advanceTimersByTime(1999);
+    expect(read).not.toHaveBeenCalled();
+  }
+  vi.advanceTimersByTime(3);
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(saved().rows[0]?.offset).toBe(-30);
+  scroller.scrollTop = 80;
+  places.schedule(read);
+  vi.advanceTimersByTime(2999);
+  expect(read).toHaveBeenCalledTimes(1);
+  vi.advanceTimersByTime(1);
+  expect(saved().rows[0]?.offset).toBe(-80);
+  scroller.scrollTop = 120;
+  places.schedule(read);
+  places.flush();
+  expect(saved().rows[0]?.offset).toBe(-120);
+  places.schedule(read);
+  places.bottom();
+  vi.runAllTimers();
+  expect(read).toHaveBeenCalledTimes(3);
+  expect(saved().rows).toEqual([]);
+});
+
+it.each(['child', 'duplicate', 'missing'] as const)('never writes a %s session', async (kind) => {
+  const { places, enter, scroller, board, read } = await display({ [kind]: true });
+  enter();
+  scroller.scrollTop = 75;
+  places.schedule(read);
+  places.flush();
+  places.leave(board, scroller, false);
+  expect(read).not.toHaveBeenCalled();
+  expect(raw()).toBeNull();
+});
+
+it('rejects a stale scheduled display and skips writes while the document is hidden', async () => {
+  const { places, enter, scroller, board, read } = await display();
+  enter();
+  scroller.scrollTop = 25;
+  places.schedule(read);
+  board.activeSession.created_at++;
+  places.flush();
+  expect(raw()).toBeNull();
+  board.activeSession.created_at--;
+  const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+  places.schedule(read);
+  places.flush();
+  places.leave(board, scroller, false);
+  expect(raw()).toBeNull();
+  hidden.mockRestore();
+  enter();
+  places.schedule(read);
+  places.forget(path, [SESSION_ID]);
+  places.flush();
+  places.leave(board, scroller, false);
+  expect(raw()).toBeNull();
+});
+
+it.each(['explicit', 'expired'] as const)('a fresh view discards the stored anchor on %s navigation', async (kind) => {
+  const first = await display();
+  first.enter();
+  first.scroller.scrollTop = 90;
+  first.places.leave(first.board, first.scroller, false);
+  expect(saved().rows[0]?.offset).toBe(-90);
+  const second = await display({ expired: kind === 'expired' });
+  expect(second.enter(kind === 'explicit')).toBe(false);
+  expect(second.scroller.scrollTop).toBe(0);
+  expect(saved().rows).toHaveLength(0);
+  const reloaded = await display();
+  expect(reloaded.enter()).toBe(false);
+});

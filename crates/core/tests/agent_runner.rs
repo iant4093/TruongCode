@@ -283,7 +283,8 @@ impl Tool for MockTool {
     }
 
     fn permission_action(&self) -> Option<PermissionAction> {
-        None
+        // Match the built-in resource reader when replaying tool attachments.
+        (self.name == "read_mcp_resource").then_some(PermissionAction::Read)
     }
 
     fn is_read_only(&self) -> bool {
@@ -6477,7 +6478,14 @@ async fn mcp_document_dispatch_checks_effective_route_tool_and_arguments_indepen
         }
     }
     let mcp = Some(PermissionAction::Mcp);
+    let read = Some(PermissionAction::Read);
     for (name, action, read_only, native, accepted) in [
+        ("read_mcp_resource", read, true, true, true),
+        ("read_mcp_resource", read, true, false, false),
+        ("read_mcp_resource", read, false, true, false),
+        ("read_mcp_resource", None, true, true, false),
+        ("read_mcp_resource", mcp, false, true, false),
+        ("other_mcp_resource", read, true, true, false),
         ("report_export", mcp, false, true, true),
         ("report_export", mcp, false, false, false),
         ("report_export", mcp, true, true, false),

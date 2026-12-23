@@ -961,6 +961,7 @@ impl Host {
             })
             || self.state.awaiting_question_frame()
             || self.state.awaiting_tool_frame()
+            || self.state.tab_pointer.awaiting_column()
             || (self.state.remembering_setting() && self.state.tabs.memory_frame.is_none())
             || self.state.restored_review().is_some_and(|r| !r.painted)
             || self.state.visible_timeline_review().is_some_and(|review| {
@@ -1273,10 +1274,12 @@ impl Host {
                             if let Event::Mouse(mouse) = &event {
                                 // The backend may have changed size before the
                                 // corresponding resize event reached this stream.
-                                use crossterm::event::MouseEventKind::{Down, Drag, Up};
-                                if mouse_capture && matches!(mouse.kind, Down(_) | Drag(_) | Up(_)) {
+                                use crossterm::event::MouseEventKind::{Down, Drag, Up, ScrollUp, ScrollDown};
+                                if mouse_capture && (matches!(mouse.kind, Down(_) | Drag(_) | Up(_))
+                                    || (self.state.tab_pointer.has_column() && matches!(mouse.kind, ScrollUp | ScrollDown))) {
                                     let size=terminal.size()?;
                                     if self.state.selection.moved_screen(size)
+                                        || self.state.tab_pointer.moved_screen(size)
                                         || self.background_pointer.as_ref().is_some_and(|target| target.screen!=size)
                                         || self.state.tool_pointer.as_ref().is_some_and(|target| target.screen!=size)
                                     {
@@ -1760,7 +1763,11 @@ impl Host {
         let reflowed = self.question_screen.acknowledged(&event, &self.state);
         if !matches!(event, Event::Mouse(_)) {
             self.state.question_pointer.cancel();
-            self.state.tab_pointer.clear();
+            if matches!(event, Event::Key(_) | Event::Paste(_)) {
+                self.state.tab_pointer.invalidate_hits();
+            } else {
+                self.state.tab_pointer.clear();
+            }
             self.state.scrollbar_input = None;
             if let Some(menu) = self.state.timeline_menu_mut() {
                 menu.pointer.release();
@@ -2122,8 +2129,16 @@ impl Host {
                         return true;
                     }
                 }
-                if blocked || wheel || !self.state.tab_pointer_ready() {
+                if !blocked && wheel {
+                    if let Some(changed) = self.state.scroll_tab_column(mouse) {
+                        self.state.scrollbar_input = None;
+                        return changed;
+                    }
+                }
+                if blocked || !self.state.tab_pointer_ready() {
                     self.state.tab_pointer.clear();
+                } else if wheel {
+                    self.state.tab_pointer.invalidate_hits();
                 } else if let Some(effects) = self.state.tab_mouse(mouse, || {
                     let directory =
                         crate::runtime::canonicalize_workspace(&self.runtime.loaded.paths.data_dir)

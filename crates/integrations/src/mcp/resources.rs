@@ -466,7 +466,14 @@ pub(super) async fn read_for_tool(
     let mut output =
         opencode_core::ToolOutput::text(render_read_for_tool(&read)).with_images(images);
     output.documents = slots.documents;
+    output.truncated = read.truncated;
     Ok(output)
+}
+
+fn inline_uri(uri: &str) -> bool {
+    uri.trim_start()
+        .get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
 }
 
 fn parse_parts<'a>(
@@ -493,6 +500,11 @@ fn parse_parts<'a>(
             "resources/read result is missing the `contents` array".to_owned(),
         ));
     };
+    let requested_uri = if media.is_some() && inline_uri(requested_uri) {
+        "[inline resource]"
+    } else {
+        requested_uri
+    };
     let mut contents: Vec<McpResourceContent> = Vec::new();
     let mut remaining = MAX_RESOURCE_READ_BYTES;
     let mut truncated = false;
@@ -518,15 +530,7 @@ fn parse_parts<'a>(
             MAX_RESOURCE_URI_CHARS,
         );
         // A data URI can itself carry the original bytes and metadata.
-        let inline = part_uri.is_some_and(|uri| {
-            uri.get(..5)
-                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
-        });
-        let uri = if media.is_some() && inline {
-            "[inline resource]".into()
-        } else {
-            part_uri.unwrap_or(requested_uri).to_owned()
-        };
+        let inline = part_uri.is_some_and(inline_uri);
         let raw_mime = item.get("mimeType").and_then(Value::as_str);
         let image_blob =
             item.contains_key("blob") && raw_mime.is_some_and(super::images::image_type);
@@ -538,11 +542,25 @@ fn parse_parts<'a>(
             && raw_mime
                 .and_then(super::images::bare_mime)
                 .is_some_and(|m| m.eq_ignore_ascii_case(PDF_MEDIA_TYPE));
+        // Secondary binary locations may carry local filenames, signed URLs
+        // or credentials. The requested identity already appears in the header.
+        let uri = if media.is_some() && inline {
+            "[inline resource]"
+        } else if media.is_some() && (pdf || item.contains_key("blob")) {
+            "[binary resource]"
+        } else {
+            part_uri.unwrap_or(requested_uri)
+        }
+        .to_owned();
         let mime_type = if pdf {
             native_pdf.then(|| PDF_MEDIA_TYPE.to_owned())
         } else if image_blob && media.is_some() {
             raw_mime
                 .and_then(super::images::image_mime)
+                .map(str::to_owned)
+        } else if media.is_some() {
+            raw_mime
+                .map(super::protocol::summary_mime)
                 .map(str::to_owned)
         } else {
             bound_optional(raw_mime, MAX_MIME_CHARS)
@@ -566,6 +584,14 @@ fn parse_parts<'a>(
                 slots.images.push((contents.len(), raw));
             }
             text = Some("[Image unavailable or over limit]".into());
+        } else if media.is_some()
+            && item.contains_key("blob")
+            && (inline || item.contains_key("text"))
+        {
+            // A resource has either text or a blob. Do not take the fallback
+            // branch of a malformed binary, even when a field is null.
+            text = Some("[Binary resource withheld]".into());
+            truncated = true;
         } else if let Some(raw_text) = item.get("text").and_then(Value::as_str) {
             let (bounded, cut) = truncate_utf8(raw_text, remaining);
             remaining = remaining.saturating_sub(bounded.len());
@@ -776,6 +802,58 @@ mod tests {
 mod visibility_tests {
     use super::*;
     use serde_json::json;
+    #[tokio::test]
+    async fn resource_media_receipts_do_not_include_secondary_locations_or_mime_parameters() {
+        let secret = "omit-this-location";
+        let result = json!({"contents":[
+            {"uri":format!("file:///private/{secret}.pdf"),"mimeType":"application/pdf","blob":"invalid"},
+            {"uri":format!("https://demo.invalid/figure.png?token={secret}"),"mimeType":"image/png","blob":"invalid"},
+            {"uri":format!("s3://account:{secret}@store/archive"),"mimeType":format!("application/zip; name={secret}"),"blob":"QUJD"},
+            {"uri":"docs:7","mimeType":format!("text/plain; name={secret}"),"text":"visible"}
+        ]});
+        let preview = parse_read_result("m", "docs:2", &result).unwrap();
+        assert!(preview.contents[0].uri.contains(secret));
+        assert!(preview.contents[2]
+            .mime_type
+            .as_deref()
+            .unwrap()
+            .contains(secret));
+        assert_eq!(preview.contents[2].blob_base64.as_deref(), Some("QUJD"));
+        let output = read_for_tool("m", "docs:2", &result).await.unwrap();
+        assert!(!output.content.contains(secret), "{}", output.content);
+        for public in [
+            "Requested URI: docs:2",
+            "docs:7",
+            "visible",
+            "application/zip",
+            "QUJD",
+            "text/plain",
+            "PDF unavailable",
+            "Image unavailable",
+        ] {
+            assert!(output.content.contains(public), "{public}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ambiguous_resource_parts_never_fall_back_to_text_or_base64() {
+        let secret = "do-not-replay";
+        let result = json!({"contents":[
+            {"uri":"docs:1","mimeType":"text/plain","blob":"QUJD","text":secret},
+            {"uri":"docs:2","blob":"REVG","text":null},
+            {"uri":"docs:3","blob":false,"text":secret},
+            {"uri":format!(" DaTA:text/plain,{secret}"),"text":"inline receipt"},
+            {"text":"no secondary location"}
+        ]});
+        let uri = format!("data:text/plain,{secret}");
+        let output = read_for_tool("m", &uri, &result).await.unwrap();
+        assert!(output.content.contains("no secondary location"));
+        for hidden in [secret, "QUJD", "REVG"] {
+            assert!(!output.content.contains(hidden), "{}", output.content);
+        }
+        assert!(output.truncated);
+    }
+
     #[tokio::test]
     async fn never_fall_back_to_mime_parameters_for_declined_resource_images() {
         let result = json!({"contents":[

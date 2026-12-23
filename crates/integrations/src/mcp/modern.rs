@@ -126,19 +126,29 @@ fn parameters(
                 fields.insert(key, value);
             }
             for (key, child) in object {
-                if key == "properties" && location != Location::Unsupported && child.is_object() {
-                    if let Some(properties) = child.as_object() {
-                        for (property, definition) in properties {
-                            parameters(
-                                definition,
-                                args.and_then(|a| a.get(property)),
-                                Location::Property,
-                                fields,
-                            )?;
+                match key.as_str() {
+                    // These contain literal instances. A property named
+                    // x-mcp-header in a default or example is ordinary data.
+                    "const" | "default" | "enum" | "examples" | "example" => {}
+                    // A map's keys are user-selected names, not schema
+                    // keywords. Only a chain of properties mirrors an argument.
+                    "properties" | "patternProperties" | "dependentSchemas" | "dependencies"
+                    | "$defs" | "definitions" => {
+                        let map = child.as_object().ok_or_else(invalid)?;
+                        let reachable = key == "properties" && location != Location::Unsupported;
+                        for (property, definition) in map {
+                            let (value, location) = if reachable {
+                                (args.and_then(|a| a.get(property)), Location::Property)
+                            } else {
+                                (None, Location::Unsupported)
+                            };
+                            parameters(definition, value, location, fields)?;
                         }
                     }
-                } else if child.is_object() || child.is_array() {
-                    parameters(child, None, Location::Unsupported, fields)?;
+                    _ if child.is_object() || child.is_array() => {
+                        parameters(child, None, Location::Unsupported, fields)?;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -206,4 +216,76 @@ pub(super) fn route(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn header_annotations_are_distinct_from_instance_keys_and_schema_names() {
+        for (key, value) in [
+            ("example", json!({"x-mcp-header":false})),
+            ("examples", json!([{"x-mcp-header":"invalid name"}])),
+            ("const", json!({"x-mcp-header":"value"})),
+            ("default", json!({"x-mcp-header":"value"})),
+            ("enum", json!([{"x-mcp-header":"value"}])),
+            ("$defs", json!({"x-mcp-header":{"type":"string"}})),
+            (
+                "patternProperties",
+                json!({"x-mcp-header":{"type":"string"}}),
+            ),
+            ("properties", json!({"x-mcp-header":{"type":"string"}})),
+        ] {
+            let schema = json!({"type":"object",key:value});
+            assert!(valid_schema(&schema), "{key}");
+            let mut fields = HeaderMap::default();
+            parameters(
+                &schema,
+                Some(&json!({"x-mcp-header":"value"})),
+                Location::Root,
+                &mut fields,
+            )
+            .unwrap();
+            assert!(fields.is_empty());
+        }
+    }
+    #[test]
+    fn unreachable_header_annotations_are_rejected_even_inside_named_schema_maps() {
+        let annotation = json!({"type":"integer","x-mcp-header":"count"});
+        for key in [
+            "patternProperties",
+            "$defs",
+            "definitions",
+            "dependentSchemas",
+            "dependencies",
+        ] {
+            for name in ["sample", "default", "x-mcp-header"] {
+                let schema = json!({key:{name:{"properties":{"limit":annotation}}}});
+                assert!(!valid_schema(&schema), "{key}/{name}");
+            }
+        }
+        for key in [
+            "not",
+            "if",
+            "then",
+            "else",
+            "contains",
+            "items",
+            "additionalProperties",
+            "unevaluatedItems",
+            "propertyNames",
+            "contentSchema",
+        ] {
+            assert!(
+                !valid_schema(&json!({key:{"properties":{"limit":annotation}}})),
+                "{key}"
+            );
+        }
+        for key in ["oneOf", "allOf", "anyOf", "prefixItems"] {
+            assert!(
+                !valid_schema(&json!({key:[{"properties":{"limit":annotation}}]})),
+                "{key}"
+            );
+        }
+    }
 }

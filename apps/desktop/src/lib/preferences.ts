@@ -132,6 +132,8 @@ export interface UiPreferences extends TimelineDetail {
   wrapFileLines: boolean;
   foldUserMessages: boolean;
   scrollToBottomOnSubmit: boolean;
+  /** Opt in to keeping primary chat reading positions after a restart. */
+  rememberTranscriptPosition: boolean;
   findPreviews: boolean;
   /** Show a local summary of successful web tools after a turn finishes. */
   showSources: boolean;
@@ -232,6 +234,7 @@ export const DEFAULT_PREFERENCES: UiPreferences = {
   wrapFileLines: false,
   foldUserMessages: true,
   scrollToBottomOnSubmit: true,
+  rememberTranscriptPosition: false,
   findPreviews: false,
   showSources: false,
   colorScheme: 'dark',
@@ -483,6 +486,7 @@ export function parsePreferences(raw: unknown, isMac = detectMacForPreferences()
     wrapFileLines: boolOr(raw.wrapFileLines, DEFAULT_PREFERENCES.wrapFileLines),
     foldUserMessages: boolOr(raw.foldUserMessages, DEFAULT_PREFERENCES.foldUserMessages),
     scrollToBottomOnSubmit: boolOr(raw.scrollToBottomOnSubmit, DEFAULT_PREFERENCES.scrollToBottomOnSubmit),
+    rememberTranscriptPosition: raw.rememberTranscriptPosition === true,
     findPreviews: boolOr(raw.findPreviews, DEFAULT_PREFERENCES.findPreviews),
     showSources: raw.showSources === true,
     colorScheme: schemeOk ? (raw.colorScheme as ColorSchemePref) : DEFAULT_PREFERENCES.colorScheme,

@@ -44,6 +44,7 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
     ['Collapse long messages', 'fold user prompts requests read more expand show less'],
     ['Find previews', 'in session search match snippets hover transcript timeline'],
     ['Scroll to bottom on send', 'auto scroll submit jump latest follow stay in place'],
+    ['Remember reading position', 'scroll history resume restore reopen transcript restart launch conversation'],
   ],
   appearance: [
     ['Color scheme', 'dark light system colour'],
