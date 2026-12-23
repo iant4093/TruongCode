@@ -253,6 +253,7 @@ export function FileViewer({
   revealLabel,
   onClose,
   onRetry,
+  onSearchReference,
   onRefresh,
   watchEvent,
   initialWatchSeq,
@@ -294,6 +295,7 @@ export function FileViewer({
   revealLabel: string;
   onClose: () => void;
   onRetry: () => void;
+  onSearchReference?: (anchor: HTMLButtonElement) => void;
   /**
    * T83: re-read the open file in place (auto refresh or the Refresh button).
    * Resolves with the fresh snapshot when this request won the stale guard, or
@@ -2001,6 +2003,11 @@ export function FileViewer({
               <button type="button" className="button" onClick={onRetry}>
                 <RefreshCw size={13} aria-hidden="true" /> Retry
               </button>
+              {onSearchReference && (
+                <button type="button" className="button" onClick={(event) => onSearchReference(event.currentTarget)}>
+                  <Search size={13} aria-hidden="true" /> Search workspace files
+                </button>
+              )}
             </div>
           ) : file && previewKind !== 'none' && mode === 'preview' ? (
             previewKind === 'office' && file.office ? (

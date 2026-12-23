@@ -98,6 +98,7 @@ pub(crate) mod chat_window;
 mod compaction;
 mod draft_picks;
 pub(crate) mod file_outline;
+mod file_reference;
 mod file_search;
 pub(crate) mod fork;
 pub(crate) mod goal;
@@ -790,6 +791,9 @@ struct Inner {
     /// `running_session_id` below are derived summaries (see
     /// `sync_running_summary`); the registry is the source of truth.
     running: BTreeMap<Uuid, RunningTurn>,
+    // Per-host clock for Working. A later turn in the same session goes
+    // to the end, even across system clock changes and simultaneous sends.
+    last_start_order: u64,
     issued_steers: steering::Issued,
     /// T70: join handles for running turn tasks. A task removes its own entry
     /// when it settles; transitions/shutdown take handles they join.
@@ -915,6 +919,7 @@ impl Inner {
             session: None,
             runner: None,
             running: BTreeMap::new(),
+            last_start_order: 0,
             issued_steers: steering::Issued::default(),
             turn_tasks: BTreeMap::new(),
             retiring_tasks: Vec::new(),
@@ -1094,15 +1099,30 @@ impl Inner {
         (session.parent_id.is_none() && turn.command_parent.is_none()).then_some(turn.id)
     }
 
-    /// T70: every running (or starting) session id in stable order.
+    fn next_start_order(&mut self) -> u64 {
+        self.last_start_order = self.last_start_order.saturating_add(1);
+        self.last_start_order
+    }
+
+    /// Every active turn in start order, followed by reservations in stable
+    /// ID order. A reservation may overlap the turn as it takes ownership.
     fn running_session_ids(&self) -> Vec<String> {
-        let mut ids: Vec<Uuid> = self.running.keys().copied().collect();
-        for id in &self.pending_turns {
-            if !ids.contains(id) {
-                ids.push(*id);
-            }
-        }
-        ids.into_iter().map(|id| id.to_string()).collect()
+        let mut active: Vec<_> = self
+            .running
+            .iter()
+            .map(|(id, turn)| (turn.start_order, id))
+            .collect();
+        active.sort_unstable();
+        active
+            .into_iter()
+            .map(|(_, id)| id)
+            .chain(
+                self.pending_turns
+                    .iter()
+                    .filter(|id| !self.running.contains_key(*id)),
+            )
+            .map(ToString::to_string)
+            .collect()
     }
 
     fn goal_reservation(&self) -> Option<Uuid> {
@@ -1192,6 +1212,7 @@ const TURN_RETIRE_GRACE: std::time::Duration = std::time::Duration::from_millis(
 /// runtime (`Inner::runtime`/`bridge`) is separate; the frontend folds events
 /// by session id.
 struct RunningTurn {
+    start_order: u64,
     owner: SessionOwner,
     document: u64,
     // Only an explicitly reviewed goal gets a marker, set after the prompt
@@ -3477,9 +3498,11 @@ impl AppRuntime {
                     created_at: child_session.created_at,
                 });
             let finish = turn_bridge.defer_finish(child_session.id);
+            let start_order = state.next_start_order();
             state.running.insert(
                 child_session.id,
                 RunningTurn {
+                    start_order,
                     owner: child_owner.clone(),
                     document: self.review_window.load(Ordering::Acquire),
                     goal: None,
@@ -3751,9 +3774,11 @@ impl AppRuntime {
         }
         let finish = turn_bridge.defer_finish(session.id);
         let turn_id = Uuid::new_v4();
+        let start_order = state.next_start_order();
         state.running.insert(
             session.id,
             RunningTurn {
+                start_order,
                 owner,
                 document: self.review_window.load(Ordering::Acquire),
                 goal: goal.as_ref().map(|turn| Arc::clone(&turn.marker)),

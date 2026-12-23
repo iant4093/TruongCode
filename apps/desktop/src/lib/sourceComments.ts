@@ -54,6 +54,19 @@ export async function sourceFingerprint(file: Pick<WorkspaceFileContent, 'conten
   }
 }
 
+// The viewer and the staged quote can inspect the same immutable preview.
+// Share only the in-flight digest. A live fallback must expire on reopening.
+const checking = new WeakMap<WorkspaceFileContent, Promise<string>>();
+
+export function loadedSourceFingerprint(file: WorkspaceFileContent) {
+  let digest = checking.get(file);
+  if (!digest) {
+    digest = sourceFingerprint(file).finally(() => checking.delete(file));
+    checking.set(file, digest);
+  }
+  return digest;
+}
+
 function validSession(id: unknown): id is string {
   return typeof id === 'string' && id.length <= MAX_SESSION_LENGTH && /^[\w-]+$/.test(id) && id !== 'new';
 }

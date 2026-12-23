@@ -2216,6 +2216,7 @@ pub struct AppState {
     /// Coordinate mapping for the last unobscured interactive frame.
     pub(super) scrollbar_input: Option<scrollbar::Pointer>,
     pub(super) latest_pointer: Option<Box<super::display::Latest>>,
+    pub(super) slash_labels: Option<super::app::slash_pointer::Labels>,
     pub(super) tab_pointer: super::render::tab_strip::Pointer,
     pub(super) tab_mention: Option<Box<super::tabs::Mention>>,
     // Only the currently painted literal lookup can authorize a tab effect.
@@ -2536,6 +2537,7 @@ impl AppState {
             wheel: Default::default(),
             scrollbar_input: None,
             latest_pointer: None,
+            slash_labels: None,
             tab_pointer: Default::default(),
             tab_mention: None,
             tab_lookup_ticket: None,

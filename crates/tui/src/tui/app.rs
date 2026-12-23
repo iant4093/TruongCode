@@ -332,6 +332,7 @@ impl QuestionScreen {
 }
 
 mod background_pointer;
+pub(in crate::tui) mod slash_pointer;
 mod tool_pointer;
 use background_pointer::BackgroundPointer;
 
@@ -518,6 +519,7 @@ pub(crate) struct Host {
     question_screen: QuestionScreen,
     background_pointer: Option<Box<BackgroundPointer>>,
     queue_pointer: Option<Box<QueuePointer>>,
+    slash_pointer: slash_pointer::Pointer,
     /// T101: broker lifecycle events consumed by the event loop (asked /
     /// resolved) so the ask-user overlay follows the waiting tool exactly.
     question_rx: mpsc::UnboundedReceiver<QuestionEvent>,
@@ -869,6 +871,7 @@ impl Host {
             question_screen: QuestionScreen::default(),
             background_pointer: None,
             queue_pointer: None,
+            slash_pointer: Default::default(),
             question_rx,
             secrets,
             secret_store,
@@ -1073,7 +1076,8 @@ impl Host {
     /// The normal key handlers still own that input, including immediate
     /// cancellation. The next stage (or page) must earn its own fresh key.
     fn awaiting_confirmation_frame(&self) -> bool {
-        if self.state.history_barrier
+        if self.slash_pointer.waiting
+            || self.state.history_barrier
             || self.state.clipboard_barrier
             || self.state.current_saved_search().is_some_and(|menu| {
                 !menu.painted && !menu.detail && menu.pending.is_none() && !menu.query.is_empty()
@@ -1237,6 +1241,8 @@ impl Host {
                     self.background_pointer = None;
                     self.queue_pointer = None;
                     self.state.queue_labels = Default::default();
+                    self.state.slash_labels = None;
+                    self.slash_pointer = Default::default();
                     self.state.latest_pointer = None;
                     self.state.tool_pointer = None;
                     self.state.tab_mention = None;
@@ -1281,6 +1287,7 @@ impl Host {
                         .map_err(TuiError::Io)?;
                     self.paint_background_hint(completed.area.as_size());
                     self.paint_queue_labels(completed.area.as_size());
+                    self.paint_slash(completed.area.as_size());
                     self.question_screen
                         .painted(completed.area.as_size(), &self.state);
                     self.request_session_image();
@@ -1347,6 +1354,14 @@ impl Host {
                     match maybe_input {
                         Some(Ok(event)) => {
                             bell.input(&event);
+                            if matches!(self.state.overlay,Overlay::Slash{..})
+                                && matches!(event, Event::Mouse(_) | Event::Key(crossterm::event::KeyEvent{code:crossterm::event::KeyCode::Enter|crossterm::event::KeyCode::Tab,..}))
+                                && self.slash_pointer.screen_changed(terminal.size()?)
+                            {
+                                self.slash_pointer.invalidate();
+                                dirty=true;
+                                continue;
+                            }
                             if let Overlay::Update(menu) = &mut self.state.overlay {
                                 menu.check_screen(terminal.size()?);
                             }
@@ -1418,6 +1433,7 @@ impl Host {
                                         self.background_pointer=None;
                                         self.queue_pointer=None;
                                         self.state.latest_pointer=None;
+                                self.slash_pointer.invalidate();
                                         self.state.tool_pointer=None;
                                         self.state.tab_pointer.clear();
                                         self.state.scrollbar_input = None;
@@ -1430,6 +1446,7 @@ impl Host {
                                 self.background_pointer=None;
                                 self.queue_pointer=None;
                                 self.state.latest_pointer=None;
+                                self.slash_pointer.invalidate();
                                 self.state.tool_pointer=None;
                                 self.state.tab_pointer.clear();
                                 self.state.scrollbar_input = None;
@@ -1442,6 +1459,7 @@ impl Host {
                                 self.background_pointer=None;
                                 self.queue_pointer=None;
                                 self.state.latest_pointer=None;
+                                self.slash_pointer.invalidate();
                                 self.state.tool_pointer=None;
                                 self.state.scrollbar_input = None;
                                 dirty = true;
@@ -1856,6 +1874,13 @@ impl Host {
         // selection) breaks a background gesture, even between frames.
         let background = self.background_pointer.take();
         let queue = self.queue_pointer.take();
+        let slash_press = self.slash_pointer.take_press();
+        if matches!(
+            event,
+            Event::Resize(_, _) | Event::Paste(_) | Event::FocusLost | Event::FocusGained
+        ) {
+            self.slash_pointer.invalidate();
+        }
         let latest_press = self
             .state
             .latest_pointer
@@ -2037,7 +2062,10 @@ impl Host {
             return true;
         }
         match event {
-            Event::Key(key) => {
+            Event::Key(mut key) => {
+                if self.slash_key(&mut key) {
+                    return true;
+                }
                 // The user can navigate before the first draw, but only a
                 // visible field or a complete review can be confirmed.
                 if super::input::altgr_candidate(key, windows).is_some()
@@ -2259,6 +2287,11 @@ impl Host {
                     || self.terminal_action.is_some()
                     || self.state.session_id != Some(self.session_id)
                     || self.state.workspace_root != self.runtime.workspace_root;
+                if !blocked && !selected && self.slash_mouse(mouse, slash_press) {
+                    self.state.tab_pointer.clear();
+                    self.state.scrollbar_input = None;
+                    return true;
+                }
                 if !blocked && !wheel && !selected {
                     if self.state.latest_click(mouse, latest_press) {
                         return true;
@@ -5860,6 +5893,7 @@ mod tests {
     mod session_settings;
     mod sidebar;
     mod skill_menu;
+    mod slash_pointer;
     mod stats;
     mod tab_history;
     mod tab_pointer;

@@ -4,7 +4,7 @@ import type { WorkspaceFileContent } from '../contract';
 import type { QuoteDraft } from '../lib/messageQuotes';
 import { MAX_REVIEW_COMMENT_BODY, reviewCommentBodyLength, validateReviewCommentBody } from '../lib/reviewComments';
 import {
-  currentSourceComment, sourceCommentId, sourceCommentQuote, sourceFingerprint, sourceLineLabel,
+  currentSourceComment, sourceCommentId, sourceCommentQuote, loadedSourceFingerprint, sourceLineLabel,
   type SourceComment, type SourceCommentActions, type SourceRange,
 } from '../lib/sourceComments';
 import { CHANGED_SOURCE_COMMENT } from '../lib/sourceCommentStorage';
@@ -14,7 +14,7 @@ export function useSourceFingerprint(file: WorkspaceFileContent, enabled: boolea
   useEffect(() => {
     if (!enabled) return;
     let active = true;
-    void sourceFingerprint(file).then((value) => {
+    void loadedSourceFingerprint(file).then((value) => {
       if (active) setConfirmed({ file, value });
     });
     return () => { active = false; };
@@ -43,7 +43,7 @@ export function SourceComments({
   ready: () => boolean;
   onLocate: (range: SourceRange, focus: boolean) => void;
   onEditing: (editing: boolean) => void;
-  onAdd: (draft: QuoteDraft) => void;
+  onAdd: (draft: QuoteDraft, note: SourceComment) => void;
 }) {
   const [open, setOpen] = useState(false);
   const [editor, setEditor] = useState<Editor | null>(null);
@@ -161,7 +161,7 @@ export function SourceComments({
     if (typeof quote === 'string') setError(quote);
     else {
       setError(null);
-      onAdd(quote);
+      onAdd(quote, note);
     }
   }
 

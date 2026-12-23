@@ -214,6 +214,7 @@ import {
   type QuoteCommentAction,
 } from '../lib/messageQuotes';
 import { reviewQuoteTarget } from '../lib/reviewCommentReveal';
+import { sourceQuoteReview, type SourceQuoteChecks } from '../lib/sourceCommentQuotes';
 import { QuoteCommentEditor } from './QuoteCommentEditor';
 import type { FollowUpBehavior } from '../lib/preferences';
 import { useDictation } from '../lib/dictation';
@@ -275,6 +276,47 @@ interface PopupChoice {
   retiredSession?: string;
   /** Null after a refresh invalidates this choice, until a fresh gesture. */
   item: PopupItem | null;
+}
+
+function QuotePreview({ quote, checks, onKeep, disabled }: {
+  quote: MessageQuote;
+  checks?: SourceQuoteChecks;
+  onKeep?: (quote: MessageQuote) => void;
+  disabled: boolean;
+}) {
+  const review = sourceQuoteReview(checks, quote);
+  const press = useRef<SourceQuoteChecks | null>(null);
+  return (
+    <>
+      {review && (
+        <div className="composer-quote-review" data-review-needed={!review.approved || undefined}>
+          <span role="status">{review.message}</span>
+          {review.canKeep && onKeep && (
+            <button type="button" className="composer-quote-action" disabled={disabled}
+              aria-disabled={review.approved}
+              onPointerDown={() => { press.current = checks ?? null; }}
+              onPointerCancel={() => { press.current = null; }}
+              onKeyDown={event => {
+                if (event.key !== 'Enter' && event.key !== ' ') return;
+                if (event.repeat) event.preventDefault();
+                else press.current = checks ?? null;
+              }}
+              onClick={() => {
+                const pressed = press.current;
+                press.current = null;
+                if (!review.approved && (!pressed || pressed === checks)) onKeep(quote);
+              }}>
+              {review.approved ? 'Quoted text kept' : 'Keep quoted text'}
+            </button>
+          )}
+        </div>
+      )}
+      <div className="composer-quote-text" title={quote.text} data-testid="composer-quote-preview"
+        tabIndex={review ? 0 : undefined}>
+        {quote.text}
+      </div>
+    </>
+  );
 }
 
 function ComposerImpl({
@@ -385,6 +427,9 @@ function ComposerImpl({
   quotes,
   onQuoteComment,
   onRevealReview,
+  sourceChecks,
+  sourceReviewSignal,
+  onKeepSourceQuote,
   quoteCommentLocked = false,
   onRemoveQuote,
   onClearQuotes,
@@ -571,6 +616,9 @@ function ComposerImpl({
   /** T46: quote cards attached to this composer (in-memory, per session). */
   quotes: readonly MessageQuote[];
   onQuoteComment?: (quote: MessageQuote, action: QuoteCommentAction) => boolean;
+  sourceChecks?: SourceQuoteChecks;
+  sourceReviewSignal?: number;
+  onKeepSourceQuote?: (quote: MessageQuote) => void;
   onRevealReview?: (quote: MessageQuote, anchor: HTMLButtonElement) => void;
   quoteCommentLocked?: boolean;
   /** Remove one quote card by id. */
@@ -593,6 +641,18 @@ function ComposerImpl({
   const popupRef = useRef<HTMLDivElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const plusRef = useRef<HTMLButtonElement>(null);
+  // After an explicit blocked send, expose the first pending decision even
+  // when it is the last of several long quotes. Never move editor focus.
+  const reviewShown = useRef(sourceReviewSignal);
+  useLayoutEffect(() => {
+    if (reviewShown.current === sourceReviewSignal) return;
+    reviewShown.current = sourceReviewSignal;
+    const item = wrapRef.current?.querySelector<HTMLElement>('.composer-quote-review[data-review-needed]');
+    if (!item) return;
+    const target = item.querySelector('button') ?? item;
+    revealInComposer(item.closest('.composer-quotes'), target);
+    revealInComposer(item.closest('.composer-staged'), target);
+  }, [sourceReviewSignal]);
   const [plusOpen, setPlusOpen] = useState(false);
   const [plusBusy, setPlusBusy] = useState<PlusMenuAction | null>(null);
   const [reference, setReference] = useState<{ read: AttachmentRead; anchor: HTMLElement | null } | null>(null);
@@ -2918,13 +2978,8 @@ function ComposerImpl({
                       <X size={12} strokeWidth={2} aria-hidden="true" />
                     </button>
                   </div>
-                  <div
-                    className="composer-quote-text"
-                    title={quote.text}
-                    data-testid="composer-quote-preview"
-                  >
-                    {quote.text}
-                  </div>
+                  <QuotePreview quote={quote} checks={sourceChecks} onKeep={onKeepSourceQuote}
+                    disabled={locked || quoteCommentLocked || editingComment} />
                   {onQuoteComment && quote.commentDraft !== undefined ? (
                     <QuoteCommentEditor
                       quote={quote}

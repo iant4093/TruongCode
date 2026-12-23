@@ -5,6 +5,7 @@ import {
   LEGACY_SOURCE_COMMENTS_KEY as LEGACY, SOURCE_COMMENTS_KEY as KEY,
   encodeSourceComments, readSourceRecord, sourceCommentId, type StoredSourceComment,
 } from './sourceComments';
+import { sameSourceComment as equal } from './sourceCommentQuotes';
 
 type Row = StoredSourceComment;
 type Mismatch = { observed?: string; revision?: string };
@@ -16,12 +17,6 @@ const UNREADABLE = 'This device has unreadable or incompatible file comments. Th
 const STORAGE = 'Could not save file comments on this device. Check available storage and try again.';
 const BUSY = 'File comment storage is busy. Try again.';
 const REVISION = 'File comments are out of sync. Review the saved comments before using this device’s copy.';
-
-function equal(a?: Row, b?: Row) {
-  return a === b || (!!a && !!b && a.id === b.id && a.workspace === b.workspace &&
-    a.session === b.session && a.path === b.path && a.first === b.first && a.last === b.last &&
-    a.fingerprint === b.fingerprint && a.body === b.body);
-}
 
 function same(a: Row[], b: Row[]) {
   return a.length === b.length && a.every((row, i) => equal(row, b[i]));

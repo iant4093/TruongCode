@@ -114,7 +114,7 @@ export function InboxList({
       row.pinned ? 'Pinned' : '',
       row.unread ? 'Unread' : '',
       row.muted ? 'Muted' : '',
-      row.running ? (stopping ? 'Stopping…' : 'Running') : '',
+      row.workerRunning ? 'Worker running' : row.running ? (stopping ? 'Stopping…' : 'Running') : '',
       waiting ? `Waiting on ${waiting.toLowerCase()}` : '',
       row.archived ? 'Archived' : '',
     ].filter((flag) => flag.length > 0);
@@ -156,6 +156,7 @@ export function InboxList({
           data-unread={row.unread ? 'true' : undefined}
           data-muted={row.muted ? 'true' : undefined}
           data-running={row.running ? 'true' : undefined}
+          data-worker-running={row.workerRunning || undefined}
           data-stopping={stopping ? 'true' : undefined}
           data-waiting={row.waiting ?? undefined}
           data-pinned={row.pinned ? 'true' : undefined}
@@ -205,15 +206,15 @@ export function InboxList({
                   <BellOff size={11} strokeWidth={1.8} />
                 </span>
               )}
-              {row.running && (
+              {(row.running || row.workerRunning) && (
                 <span
                   className={`inbox-row-running${stopping ? ' is-stopping' : ''}`}
                   data-testid={`inbox-running-${session.id}`}
                   data-stopping={stopping ? 'true' : undefined}
-                  title={stopping ? 'Stopping…' : 'Turn running'}
+                  title={row.workerRunning ? 'Worker running' : stopping ? 'Stopping…' : 'Turn running'}
                 >
                   <Loader2 size={11} className="spin" aria-hidden="true" />
-                  <span className="sr-only">{stopping ? 'Stopping…' : 'Running'}</span>
+                  <span className="sr-only">{row.workerRunning ? 'Worker running' : stopping ? 'Stopping…' : 'Running'}</span>
                 </span>
               )}
             </span>
@@ -295,8 +296,10 @@ export function InboxList({
             {waiting}
           </span>
         )}
-        {draft.running && (
-          <span className="inbox-row-status inbox-row-status-working">Working</span>
+        {(draft.running || draft.workerRunning) && (
+          <span className="inbox-row-status inbox-row-status-working">
+            {draft.workerRunning ? 'Worker running' : 'Working'}
+          </span>
         )}
         <span className="inbox-row-draft-tag">Draft</span>
         {age.length > 0 && <span className="inbox-row-age">{age}</span>}
@@ -346,6 +349,7 @@ export function InboxList({
           data-testid={`inbox-draft-row-${sessionId ?? 'new'}`}
           data-unread={draft.unread ? 'true' : undefined}
           data-running={draft.running ? 'true' : undefined}
+          data-worker-running={draft.workerRunning || undefined}
           data-waiting={draft.waiting ?? undefined}
           title={tooltip}
           disabled={disabled}

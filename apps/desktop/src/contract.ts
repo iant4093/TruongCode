@@ -4783,6 +4783,18 @@ export function workspaceFileStat(path: string, expectedWorkspace?: string): Pro
   return invoke<WorkspaceFileStat>('workspace_file_stat', expectedWorkspace === undefined ? { path } : { path, expectedWorkspace });
 }
 
+/** The normal poll also returns exists=false for inaccessible entries. Only
+ * the strict scoped check can offer a search after an exact preview fails. */
+export async function missingFileReference(path: string, expectedWorkspace: string): Promise<boolean> {
+  if (!path || !expectedWorkspace) return false;
+  try {
+    const stat = await invoke<WorkspaceFileStat>('workspace_file_stat', { path, expectedWorkspace, missingReference: true });
+    return stat?.path === path && stat.exists === false && stat.size === 0 && stat.mtime_ms === 0;
+  } catch {
+    return false;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // T105 — real workspace filesystem watcher (`workspace-files-changed`)
 // ---------------------------------------------------------------------------

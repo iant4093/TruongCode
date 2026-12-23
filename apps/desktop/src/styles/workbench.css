@@ -25438,6 +25438,37 @@ html[data-resolved-scheme='light'] .composer-popup-session-meta {
   opacity: 0.45;
 }
 
+.composer-quote-review {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 3px 8px;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.composer-quote-review .composer-quote-action {
+  max-width: 100%;
+  font-weight: 600;
+  white-space: normal;
+  text-decoration: underline;
+}
+
+.composer-quote-review .composer-quote-action[aria-disabled="true"] {
+  cursor: default;
+  text-decoration: none;
+}
+
+.composer-quote-review + .composer-quote-text {
+  display: block;
+  max-height: 7em;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
 .composer-quote-comment {
   display: -webkit-box;
   -webkit-box-orient: vertical;

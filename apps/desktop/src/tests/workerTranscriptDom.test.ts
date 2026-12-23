@@ -21,6 +21,7 @@ const bridge = vi.hoisted(() => ({
   commands: [] as ComposerCommand[],
   prompts: [] as ComposerMcpPrompt[],
   catalog: null as null | ((event: { payload: McpCatalogChangedEvent }) => void),
+  fileChange: null as null | ((event: { payload: unknown }) => void),
   agentEvent: null as null | ((event: { payload: AgentEvent }) => void),
 }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: bridge.invoke }));
@@ -29,6 +30,7 @@ vi.mock('@tauri-apps/api/app', () => ({ getVersion: async () => '1.0.0' }));
 vi.mock('../components/TerminalPanel', () => ({ TerminalPanel: () => null }));
 vi.mock('@tauri-apps/api/event', () => ({
   listen: async (name: string, receive: typeof bridge.agentEvent) => {
+    if (name === 'workspace-files-changed') bridge.fileChange = receive as typeof bridge.fileChange;
     if (name === 'agent-event') bridge.agentEvent = receive;
     if (name === 'mcp-catalog-changed') bridge.catalog = receive as unknown as typeof bridge.catalog;
     return () => {};
@@ -83,6 +85,7 @@ beforeEach(() => {
   bridge.cd.mockReset();
   bridge.commands = [];
   bridge.prompts = [];
+  bridge.fileChange = null;
   bridge.agentEvent = null;
   bridge.catalog = null;
   container = document.createElement('div');
@@ -2312,8 +2315,8 @@ describe('Session file tabs', () => {
   });
   const read = vi.fn();
   let indexPath = '';
-  async function mountReader(asWorker = false, draft = false) {
-    await mount(false, false, asWorker ? undefined : 'build', draft);
+  async function mountReader(asWorker = false, draft = false, busy = false) {
+    await mount(busy, false, asWorker ? undefined : 'build', draft);
     read.mockReset();
     const host = bridge.invoke.getMockImplementation()!;
     bridge.invoke.mockImplementation((command, options) => {
@@ -2567,6 +2570,132 @@ describe('Session file tabs', () => {
     }]]);
     expect(container.querySelector('.composer-quote')).toBeNull();
     expect(loadSourceComments().map(({ body }) => body)).toEqual(['First note', 'What changed?']);
+  });
+
+  const review = () => container.querySelector<HTMLElement>('.composer-quote-review');
+  const sourcePath = 'src/quoted.ts';
+  async function stageSource(busy = false) {
+    await mountReader(false, false, busy);
+    await open(sourcePath);
+    await comment('Original comment');
+    await commentAction('Add to chat', notes()[0]);
+    expect(review()).toBeNull();
+    return typeDraft('Keep this draft.');
+  }
+
+  async function watcher(path = sourcePath, workspace = '/work/demo') {
+    await act(async () => bridge.fileChange!({ payload: {
+      workspace, paths: [{ path, kind: 'changed' }], count: 1, truncated: false, seq: 1,
+    } }));
+  }
+
+  it('invalidates only the matching File quote without reading a closed file, and consumes Keep on failure', async () => {
+    const input = await stageSource();
+    await watcher('src/unrelated.ts');
+    await watcher(sourcePath, '/work/different');
+    expect(review()).toBeNull();
+    await watcher();
+    expect(review()?.textContent).toContain('file may have changed');
+    await enterDraft();
+    expectNoSubmissions();
+    await commentAction('Keep quoted text');
+    await watcher();
+    expect(review()?.textContent).toContain('Keep quoted text');
+    await enterDraft();
+    expectNoSubmissions();
+    await commentAction('Keep quoted text');
+    expect(review()?.textContent).toContain('Quoted text kept');
+    const host = bridge.invoke.getMockImplementation()!;
+    bridge.invoke.mockImplementation(async (command, args) => {
+      if (command === 'send_prompt') throw new Error('Synthetic rejection');
+      return host(command, args);
+    });
+    await enterDraft();
+    const sends = () => bridge.invoke.mock.calls.filter(([cmd]) => cmd === 'send_prompt');
+    expect(sends()).toEqual([['send_prompt', {
+      prompt: 'Quoted context:\n> [File comment · src/quoted.ts:2] private text\n> Comment: Original comment\n\nKeep this draft.',
+    }]]);
+    expect(input.value).toBe('Keep this draft.');
+    expect(review()?.textContent).toContain('Keep quoted text');
+    await enterDraft();
+    expect(sends()).toHaveLength(1);
+    expect(read).toHaveBeenCalledOnce();
+  });
+
+  it('restores a deleted source on exact Undo but keeps the frozen text when the original is edited', async () => {
+    const input = await stageSource();
+    await open(sourcePath);
+    await commentsReady();
+    await commentAction('Comments (1)');
+    await commentAction('Delete', notes()[0]);
+    expect(review()?.textContent).toContain('deleted');
+    await commentAction('Undo delete');
+    expect(review()).toBeNull();
+    await commentAction('Edit', notes()[0]);
+    await writeComment('Newer private comment');
+    await commentAction('Save comment');
+    await esc();
+    expect(review()?.textContent).toContain('original file comment changed');
+    const staged = container.querySelector('.composer-quote')!;
+    expect(staged.textContent).toContain('Original comment');
+    expect(staged.textContent).not.toContain('Newer private comment');
+    await enterDraft(true);
+    expect(queueForSession(loadQueueStore(), owner.id)).toEqual([]);
+    await click('.composer-quote-remove');
+    expect(review()).toBeNull();
+    expect(input.value).toBe('Keep this draft.');
+    expect(loadSourceComments()[0].body).toBe('Newer private comment');
+    expectNoSubmissions();
+  });
+
+  it('observes already displayed source changes even without a watcher or another file read', async () => {
+    const input = await stageSource();
+    await open(sourcePath);
+    await commentsReady();
+    expect(review()).toBeNull();
+    read.mockResolvedValueOnce(text(sourcePath, 'changed outside selection\nprivate text\nlast'));
+    await click('[data-refresh-file]');
+    await commentsReady();
+    await esc();
+    expect(review()?.textContent).toContain('file may have changed');
+    await enterDraft();
+    expect(input.value).toBe('Keep this draft.');
+    expectNoSubmissions();
+    expect(read).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(['send', 'queue', 'steer'])('rechecks a kept File quote during %s command expansion', async method => {
+    const prompt = {
+      connection: 'first-client', name: 'review', server: 'peer.one', command: 'peer_one:review',
+      title: null, hint: null, description: 'Review',
+      arguments: [{ name: 'topic', required: true, description: null }],
+    };
+    bridge.prompts = [prompt];
+    const input = await stageSource(method !== 'send');
+    await watcher();
+    await typeDraft('/peer_one:review topic');
+    const host = bridge.invoke.getMockImplementation()!;
+    let finish!: () => void;
+    bridge.invoke.mockImplementation(async (name, args) => {
+      if (name !== 'invoke_mcp_prompt') return host(name, args);
+      await new Promise<void>(resolve => { finish = resolve; });
+      return { server: prompt.server, name: prompt.name, text: 'Expansion', truncated: false };
+    });
+    await enterDraft(method === 'queue');
+    expect(finish).toBeUndefined();
+    await commentAction('Keep quoted text');
+    await enterDraft(method === 'queue');
+    expect(finish).toBeTypeOf('function');
+    const [original] = loadSourceComments();
+    // No storage event has reached this window yet. Check at dispatch.
+    localStorage.setItem(SOURCE_COMMENTS_KEY, JSON.stringify({ version: 2, comments: [{ ...original, first: 1 }] }));
+    await act(async () => finish());
+    expect(review()?.textContent).toContain('could not be verified');
+    expect(review()?.textContent).toContain('Keep quoted text');
+    expect(input.value).toBe('/peer_one:review topic');
+    expect(read).toHaveBeenCalledOnce();
+    expect(queueForSession(loadQueueStore(), owner.id)).toEqual([]);
+    expectNoSubmissions();
   });
 
   it('keeps the old anchor through delete and undo across refresh, then permits explicit reattachment', async () => {

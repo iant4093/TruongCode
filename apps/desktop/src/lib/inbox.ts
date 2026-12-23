@@ -13,8 +13,8 @@
 //  * Needs attention waiting on a permission/question (current board or the
 //                    running turn) or unread (T20); muted suppresses the unread
 //                    dot/mark, so muted threads only appear here while waiting;
-//  * Working         every running turn (T70; one or more sessions across
-//                    projects) when not already waiting/unread/drafted;
+//  * Working         one root per active family, in native run order, when
+//                    not already waiting/unread/drafted;
 //  * Pinned          pinned, non-archived threads in pin order;
 //  * Recent          every remaining non-archived thread, newest first (Show
 //                    more reveals all; the group is never truncated here);
@@ -44,6 +44,7 @@ import type { HomeOverview, ProjectDto, SessionDto } from '../contract';
 import { rootSessionIdFor } from './accessMode';
 import { homeSessionToDto } from './home';
 import { normalizeProjectPath } from './projects';
+import { sessionRoots } from './sessionTree';
 import { workspaceBasename } from './view';
 import type { InboxGroupKey } from './sidebarCollapse';
 
@@ -142,6 +143,8 @@ export interface InboxSessionRow {
   /** Non-null when the thread waits on a permission (approval) or question. */
   waiting: InboxWaitingKind | null;
   running: boolean;
+  /** A visible descendant is busy but the primary has no turn of its own. */
+  workerRunning?: boolean;
   /** Saved composer draft text (`''` when none). */
   draft: string;
   hasDraft: boolean;
@@ -165,6 +168,7 @@ export interface InboxDraftRow {
   muted: boolean;
   waiting: InboxWaitingKind | null;
   running: boolean;
+  workerRunning?: boolean;
   archived: boolean;
   /** T71: non-default selection labels for the new-thread draft (e.g. `Accept edits`). */
   flags?: readonly string[];
@@ -235,6 +239,38 @@ function compareNewestFirst(left: InboxSessionRow, right: InboxSessionRow): numb
   return left.session.id.localeCompare(right.session.id);
 }
 
+/** Only the current board contains an authoritative worker tree. Never join
+ * a partial worker path to a top-level chat found in another project. */
+function visibleRoots(
+  input: InboxInput,
+  workspace: string,
+  hidden: ReadonlySet<string>,
+  archived: ReadonlySet<string>,
+  pending: ReadonlySet<string>,
+) {
+  if (!workspace) return new Map<string, string | null>();
+  const local = new Map<string, SessionDto>();
+  const blocked = new Set<string>();
+  for (const session of input.sessions) {
+    const { id, created_at } = session;
+    if (typeof id !== 'string' || !id || id.trim() !== id || /[\u0000-\u001f\u007f]/.test(id) ||
+        local.has(id) || hidden.has(id) || archived.has(id) || pending.has(id) ||
+        !Number.isSafeInteger(created_at) || created_at < 0 ||
+        ('workspace_path' in session && (typeof session.workspace_path !== 'string' ||
+          normalizeProjectPath(session.workspace_path) !== workspace))) {
+      blocked.add(id);
+    }
+    local.set(id, session);
+  }
+  for (const home of input.overview?.sessions ?? []) {
+    const row = local.get(home.id);
+    if (row && (row.parent_id !== null || home.parent_id !== null || row.created_at !== home.created_at ||
+        normalizeProjectPath(home.workspace_path) !== workspace)) blocked.add(home.id);
+  }
+  for (const id of blocked) local.delete(id);
+  return sessionRoots([...local.values()]);
+}
+
 /**
  * One-line preview snippet for a draft: the first non-empty line with runs of
  * whitespace collapsed, capped at `INBOX_DRAFT_SNIPPET_LENGTH` with an ellipsis.
@@ -300,8 +336,12 @@ export function buildInboxModel(input: InboxInput): InboxModel {
   // 1) Merge the active board (authoritative, first) with the bounded overview.
   //    Children are excluded: the Inbox lists top-level threads only.
   const merged = new Map<string, { session: SessionDto; workspacePath: string }>();
+  const workers = new Set<string>();
   for (const session of input.sessions) {
-    if (session.parent_id !== null) continue;
+    if (session.parent_id !== null) {
+      if (runningIds.has(session.id)) workers.add(session.id);
+      continue;
+    }
     merged.set(session.id, { session, workspacePath });
   }
   for (const home of input.overview?.sessions ?? []) {
@@ -311,6 +351,16 @@ export function buildInboxModel(input: InboxInput): InboxModel {
       session: homeSessionToDto(home),
       workspacePath: normalizeProjectPath(home.workspace_path),
     });
+  }
+
+  // The host supplies oldest live runs first, with pending starts last.
+  // Set insertion order keeps a family at its earliest still-active run.
+  // Preserve direct activity separately for session-scoped actions.
+  const roots = workers.size ? visibleRoots(input, workspacePath, hiddenIds, archivedIds, pendingDeletedIds) : null;
+  const activeFamilies = new Set<string>();
+  for (const id of runningIds) {
+    const root = workers.has(id) ? roots?.get(id) : id;
+    if (root) activeFamilies.add(root);
   }
 
   // 2) Apply the local overlay, dropping hidden / pending-deleted threads. The
@@ -342,7 +392,8 @@ export function buildInboxModel(input: InboxInput): InboxModel {
       unread: unreadIds.has(id) && !muted,
       muted,
       waiting: waitingBySession.get(id) ?? null,
-      running: runningIds.has(id),
+      running: runningIds.has(id) && !workers.has(id),
+      workerRunning: activeFamilies.has(id) && !runningIds.has(id),
       draft,
       hasDraft: draft.trim().length > 0,
     });
@@ -394,6 +445,7 @@ export function buildInboxModel(input: InboxInput): InboxModel {
       muted: row.muted,
       waiting: row.waiting,
       running: row.running,
+      workerRunning: row.workerRunning,
       archived: row.archived,
     });
   }
@@ -438,14 +490,14 @@ export function buildInboxModel(input: InboxInput): InboxModel {
   );
   const placed = new Set(needs.map((row) => row.session.id));
 
-  // 5) Working: the single running turn, when nothing above already showed it.
-  const working = newest(
-    remaining.filter(
-      (row) => !placed.has(row.session.id) && row.running && !row.archived,
-    ),
-    compareNewestFirst,
-  );
-  for (const row of working) placed.add(row.session.id);
+  // 5) Working: edits to a title or updated_at cannot reorder active runs.
+  const working: InboxSessionRow[] = [];
+  for (const id of activeFamilies) {
+    const row = rows.get(id);
+    if (!row || row.archived || placed.has(id) || draftedIds.has(id)) continue;
+    working.push(row);
+    placed.add(id);
+  }
 
   // 6) Pinned: pin order (T20), non-archived and not already shown above.
   const pinned = newest(

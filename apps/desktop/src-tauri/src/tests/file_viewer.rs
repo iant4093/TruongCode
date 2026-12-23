@@ -89,3 +89,64 @@ async fn file_viewer_scopes_plain_reads_media_stats_and_retries_across_projects(
     host.shutdown().await;
     provider.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_reference_stat_requires_exact_project_and_genuine_absence() {
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let next = fixture.add_workspace("other-viewer");
+    fixture.write_workspace_file("present.rs", "fn main() {}");
+    std::fs::create_dir(fixture.workspace_root().join("src")).expect("src");
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .expect("app");
+    let host = AppRuntime::start(fixture.options(), Arc::new(RecordingSink::new())).await;
+    app.manage(Arc::clone(&host));
+    let main = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("main");
+    let old = host.bootstrap().await.expect("bootstrap").workspace_path;
+    let stat = |path: &str, workspace: Option<&str>| {
+        invoke_ipc(
+            &main,
+            "workspace_file_stat",
+            json!({"path":path,"expectedWorkspace":workspace,"missingReference":true}),
+        )
+    };
+    for name in ["missing.rs", "src/another.rs", "lib/another.rs"] {
+        let result = stat(name, Some(&old)).expect("missing reference");
+        assert_eq!(
+            result,
+            json!({"path":name,"exists":false,"size":0,"mtime_ms":0})
+        );
+    }
+    for name in [
+        "",
+        "present.rs",
+        "src",
+        "present.rs/x.rs",
+        "../secret.rs",
+        ".git/config",
+        "a/.env",
+        "secrets/name.json",
+        "id_rsa.pub",
+        "auth.json",
+        "src/a:12",
+        "/etc/path.rs",
+        "X:/dir/a.rs",
+        r"src\hidden.rs",
+        "src/./foo.rs",
+        "x//a.rs",
+    ] {
+        assert!(stat(name, Some(&old)).is_err(), "{name}");
+    }
+    for key in [None, Some(""), Some("stale")] {
+        assert!(stat("missing.rs", key).is_err());
+    }
+    host.open_workspace(&next.to_string_lossy())
+        .await
+        .expect("switch");
+    assert!(stat("missing.rs", Some(&old)).is_err());
+    host.shutdown().await;
+    provider.shutdown().await;
+}

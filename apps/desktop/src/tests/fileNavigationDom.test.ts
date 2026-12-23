@@ -1836,3 +1836,93 @@ it.each(['wrong file', 'binary', 'media', 'read failure', 'changed call', 'focus
     if (reason === 'focus moved') expect(document.activeElement).toBe(container.querySelector(disclosure));
   },
 );
+
+const searchFile = '.file-viewer-message.is-error button:nth-of-type(2)';
+const inlineCode = 'code[data-inline-file]';
+
+function failedReference(probe = async (path: string): Promise<unknown> => ({ path, exists: false, size: 0, mtime_ms: 0 })) {
+  const handler = bridge.invoke.getMockImplementation()!;
+  const search = vi.fn(async () => ['a', 'b'].map((dir) => ({dir, name: 'main.rs', path: dir + '/main.rs'})));
+  bridge.invoke.mockImplementation((name, args) => {
+    if (name === 'workspace_file_stat' && args?.missingReference) return probe(args.path);
+    if (name === 'search_workspace_files') return search();
+    return handler(name, args);
+  });
+  bridge.read.mockRejectedValueOnce(new Error('File unavailable'));
+  return search;
+}
+
+it.each([
+  [String.fromCharCode(96) + 'main.rs:2:1' + String.fromCharCode(96), inlineCode],
+  ['[source](main.rs#L2C1)', link],
+])('offers a scoped search after an absent file without reading either result until chosen: %s', async (body, selector) => {
+  const search = failedReference();
+  await mount(body);
+  expect(bridge.read).not.toHaveBeenCalled();
+  await activate(selector);
+  expect(bridge.invoke).toHaveBeenCalledWith('workspace_file_stat', {
+    path: 'main.rs', expectedWorkspace: '/work/demo', missingReference: true,
+  });
+  expect(search).not.toHaveBeenCalled();
+  expect(container.querySelector(searchFile)?.textContent).toContain('Search workspace files');
+  await activate(searchFile);
+  await act(async () => { await vi.dynamicImportSettled(); });
+  const input = container.querySelector<HTMLInputElement>('.quick-open-input')!;
+  expect(input).toBe(document.activeElement);
+  expect(input.value).toBe('main.rs:2:1');
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 160)); });
+  expect(search).toHaveBeenCalledTimes(1);
+  expect(bridge.invoke).toHaveBeenCalledWith('search_workspace_files',expect.objectContaining({
+    query: 'main.rs', expectedWorkspace: '/work/demo',
+  }));
+  expect(container.querySelectorAll('.quick-open-row')).toHaveLength(2);
+  expect(bridge.read).toHaveBeenCalledTimes(1);
+  await pickerKey('ArrowDown', {ctrlKey:false});
+  await pickerKey('Enter', {ctrlKey:false});
+  expect(bridge.read.mock.calls.map(([path]) => path)).toEqual(['main.rs','b/main.rs']);
+  expect(container.querySelector('.file-viewer-line[data-jump]')?.textContent).toContain('two');
+  expect(container.querySelector('.quick-open-input')).toBeNull();
+  await pickerKey('p');
+  expect(container.querySelector<HTMLInputElement>('.quick-open-input')?.value).toBe('');
+});
+
+it('drops late absence replies after a successful retry of the same path', async () => {
+  let complete!: () => void;
+  const search = failedReference(async (path) => {
+    await new Promise<void>((resolve) => { complete = resolve; });
+    return { path, exists: false, size: 0, mtime_ms: 0 };
+  });
+  await mount('[source](main.rs)');
+  await activate(link);
+  await activate('.file-viewer-message.is-error button');
+  await act(async () => complete());
+  expect(container.querySelector(searchFile)).toBeNull();
+  expect(container.querySelector('.file-viewer-message.is-error')).toBeNull();
+  expect(bridge.read).toHaveBeenCalledTimes(2);
+  expect(search).not.toHaveBeenCalled();
+});
+
+it.each(['[source](/work/demo/main.rs)', '[source](auth.json)', '[source](.config/main.rs)', '[source](notes.md#idea)'])(
+  'never offers search or requests an absence check for %s', async (body) => {
+    const probe = vi.fn();
+    const search = failedReference(probe);
+    await mount(body);
+    await activate(link);
+    expect(probe).not.toHaveBeenCalled();
+    expect(container.querySelector(searchFile)).toBeNull();
+    expect(search).not.toHaveBeenCalled();
+  },
+);
+
+it.each([undefined, {path:'different', exists:false, size:0, mtime_ms:0}, {path:'main.rs',exists:true,size:0,mtime_ms:0}])(
+  'preserves the read error and Retry when a probe fails or disagrees: %o', async (reply) => {
+    const search = failedReference(async () => { if (!reply) throw new Error('access denied'); return reply; });
+    await mount('[source](main.rs)');
+    await activate(link);
+    expect(container.querySelector('.file-viewer-message.is-error')?.textContent).toContain('File unavailable');
+    expect(container.querySelector(searchFile)).toBeNull();
+    expect(search).not.toHaveBeenCalled();
+    await activate('.file-viewer-message.is-error button');
+    expect(bridge.read).toHaveBeenCalledTimes(2);
+  },
+);

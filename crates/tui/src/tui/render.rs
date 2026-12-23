@@ -30,6 +30,7 @@ use opencode_core::permission::engine::requires_one_time_consent;
 use opencode_core::permission::{PermissionAction, PermissionDecision, PermissionRequest};
 use opencode_core::todo::TodoStatus;
 
+use super::app::slash_pointer::Labels as SlashLabels;
 use crate::tui::clipboard::selection::Projection as TextProjection;
 use crate::tui::completions::{BuiltinCommand, FileMatch, MAX_COMPLETION_ITEMS};
 use crate::tui::display::Setting;
@@ -140,6 +141,7 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     state.enable_question_tabs();
     state.queue_labels = Default::default();
     state.background_hint = None;
+    state.slash_labels = None;
     let prior_latest = state.latest_pointer.take();
     let prior_question = state.question_page.take();
     let prior_pointer = std::mem::take(&mut state.question_pointer);
@@ -686,6 +688,7 @@ fn draw_chat(
     state.bind_scrollbar(viewport.as_ref().and_then(|view| view.track));
     state.tab_pointer.bind(modals.tabs);
     state.queue_labels = modals.queue_labels;
+    state.slash_labels = modals.slash_labels;
     state.background_hint = modals.background_hint;
     state.permission_view = modals.permission;
     state.mark_tool_frame(modals.secret_visible);
@@ -778,6 +781,7 @@ struct ModalLayout {
     local_session: Option<uuid::Uuid>,
     saved_ready: bool,
     file_path: Option<FilePaint>,
+    slash_labels: Option<SlashLabels>,
     navigation: Option<super::find::Selection>,
     tabs: Option<tab_strip::Projection>,
     queue_labels: super::queue::Labels,
@@ -818,6 +822,7 @@ fn draw_frame(
                 local_session: None,
                 saved_ready: false,
                 file_path: None,
+                slash_labels: None,
                 tabs: None,
                 queue_labels: Default::default(),
                 latest: None,
@@ -927,7 +932,8 @@ fn draw_frame(
         );
     }
     let background_hint = render_footer(frame, footer_area, state, &theme);
-    let file_path = render_completion_popups(frame, area, composer_area, state, &theme);
+    let (file_path, slash_labels) =
+        render_completion_popups(frame, area, composer_area, state, &theme);
     let mut modals = render_modal_overlays(frame, area, state, &theme, width);
     modals.steer_visible = state.restored_review().is_some()
         && !super::find::active(state)
@@ -935,6 +941,7 @@ fn draw_frame(
         && footer_area.height > 0
         && footer_area.width >= 16;
     modals.file_path = file_path;
+    modals.slash_labels = slash_labels;
     if let Some(find) = preview {
         modals.navigation = Some(find.selection);
     }
@@ -2880,6 +2887,9 @@ fn footer_with_hint(
             add_key_hint(&mut spans, "↑ ↓", "select", theme);
             add_key_hint(&mut spans, "Enter / Tab", "run", theme);
             add_key_hint(&mut spans, "Esc", "close", theme);
+            if state.view.mouse_capture && state.composer.plain_queue_input() {
+                add_key_hint(&mut spans, "Click / wheel", "select", theme);
+            }
         }
         Overlay::Files { .. } if state.file_menu.awaiting_scan() => {
             add_key_hint(&mut spans, "Esc", "close", theme);
@@ -3563,7 +3573,7 @@ fn render_completion_popups(
     composer_area: Rect,
     state: &AppState,
     theme: &Theme,
-) -> Option<FilePaint> {
+) -> (Option<FilePaint>, Option<SlashLabels>) {
     let chrome = PopupChrome {
         area,
         composer_area,
@@ -3573,18 +3583,26 @@ fn render_completion_popups(
             query,
             selected,
             matches,
-        } => render_slash_popup(frame, chrome, state, query, *selected, matches, theme),
+        } => {
+            return (
+                None,
+                render_slash_popup(frame, chrome, state, query, *selected, matches, theme),
+            )
+        }
         Overlay::Files {
             query,
             selected,
             matches,
             ..
         } if state.prompt_available() => {
-            return render_file_popup(frame, chrome, state, query, *selected, matches, theme);
+            return (
+                render_file_popup(frame, chrome, state, query, *selected, matches, theme),
+                None,
+            );
         }
         _ => {}
     }
-    None
+    (None, None)
 }
 
 fn popup_rect(area: Rect, composer_area: Rect, width: u16, desired_height: u16) -> Option<Rect> {
@@ -3640,7 +3658,7 @@ fn render_slash_popup(
     selected: usize,
     matches: &[usize],
     theme: &Theme,
-) {
+) -> Option<SlashLabels> {
     let PopupChrome {
         area,
         composer_area,
@@ -3656,9 +3674,7 @@ fn render_slash_popup(
     };
     let width = area.width.saturating_sub(4).min(82 * columns as u16);
     let desired_height = u16::try_from(visible_rows.div_ceil(columns) + 2).unwrap_or(u16::MAX);
-    let Some(rect) = popup_rect(area, composer_area, width, desired_height) else {
-        return;
-    };
+    let rect = popup_rect(area, composer_area, width, desired_height)?;
     let title = if query.is_empty() {
         " commands ".to_owned()
     } else {
@@ -3669,8 +3685,10 @@ fn render_slash_popup(
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     if inner.width == 0 || inner.height == 0 {
-        return;
+        return None;
     }
+    let mut labels =
+        (state.view.mouse_capture && state.prompt_available()).then(|| SlashLabels::new(rect));
     let total_width = usize::from(inner.width);
     let inner_height = usize::from(inner.height);
     if matches.is_empty() {
@@ -3681,7 +3699,7 @@ fn render_slash_popup(
             ))),
             inner,
         );
-        return;
+        return None;
     }
     let window = visible_window(selected, matches.len(), inner_height * columns);
     // Prefer the column containing per-command agent/model/subtask hints.
@@ -3724,11 +3742,39 @@ fn render_slash_popup(
                 Some(summary) => format!("{}  ·  {summary}", command.description),
                 None => command.description.clone(),
             };
+            let label = format!("/{}", command.name);
+            // Long names otherwise run directly into their description.
+            let detail = if label.chars().count() >= 12 {
+                format!("  {detail}")
+            } else {
+                detail
+            };
+            // Two cells precede the verb (the cursor and a space).
+            // Exclude clipped names and leave the outside border inert.
+            if let Some(labels) = labels.as_mut().filter(|_| {
+                Span::raw(&label).width() + 2 <= inner_width
+                    && !command
+                        .name
+                        .chars()
+                        .any(|c| c.is_control() || c.is_whitespace())
+            }) {
+                labels.add(
+                    Rect::new(
+                        inner.x + (column * left_width) as u16,
+                        inner.y + lines.len() as u16,
+                        inner_width as u16,
+                        1,
+                    ),
+                    position,
+                    command_index,
+                    command,
+                );
+            }
             lines.push(completion_row(
                 is_selected,
                 inner_width,
                 theme,
-                &format!("/{}", command.name),
+                &label,
                 &detail,
                 command.hint.as_deref(),
             ));
@@ -3741,6 +3787,7 @@ fn render_slash_popup(
         );
         frame.render_widget(Paragraph::new(Text::from(lines)), column);
     }
+    labels
 }
 
 fn render_file_popup(
@@ -4236,6 +4283,7 @@ fn render_modal_overlays(
         local_session,
         saved_ready,
         file_path: None,
+        slash_labels: None,
         navigation,
         tabs: None,
         queue_labels: Default::default(),

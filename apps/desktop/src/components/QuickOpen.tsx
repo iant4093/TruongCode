@@ -55,6 +55,7 @@ export function QuickOpen({
   tabs,
   canCopyPath,
   initialScope = 'workspace',
+  initialQuery = '',
   recentFiles = [],
   reopenPath,
   onReopen,
@@ -76,6 +77,7 @@ export function QuickOpen({
   tabs?: FileTabs;
   canCopyPath?: () => boolean;
   initialScope?: QuickOpenScope;
+  initialQuery?: string;
   recentFiles?: readonly WorkspaceFileMatch[];
   reopenPath?: string;
   onReopen?: () => void;
@@ -87,7 +89,7 @@ export function QuickOpen({
   onOpenInEditor: (path: string, editorId: string | null) => void;
   onReveal: (path: string) => void;
 }) {
-  const [query, setQuery] = useState('');
+  const [query, setQuery] = useState(initialQuery);
   const [matches, setMatches] = useState<WorkspaceFileMatch[]>([]);
   const [selection, setSelection] = useState<QuickOpenScope>(initialScope);
   const scope = tabs ? selection : 'workspace';

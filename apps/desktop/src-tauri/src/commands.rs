@@ -2336,7 +2336,13 @@ pub async fn workspace_file_stat(
     state: State<'_, Arc<AppRuntime>>,
     path: String,
     expected_workspace: Option<String>,
+    missing_reference: Option<bool>,
 ) -> Result<WorkspaceFileStat, String> {
+    if missing_reference == Some(true) {
+        return state
+            .stat_missing_reference(&path, expected_workspace.as_deref().unwrap_or_default())
+            .await;
+    }
     state
         .inner()
         .stat_file_scoped(&path, expected_workspace.as_deref())

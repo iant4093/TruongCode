@@ -263,6 +263,7 @@ import {
   openPreviewBrowserLink,
   readWorkspaceFile,
   readViewerSnapshot,
+  missingFileReference,
   readDiagnosticFile,
   regenerateRemotePin,
   startRemote,
@@ -374,9 +375,13 @@ import {
 import { languageServerStatus } from './lib/languageServers';
 import {
   adoptSourceComments, commentsForSource, loadSourceComments, replaceSourceComments,
+  loadedSourceFingerprint, readSourceRecord, SOURCE_COMMENTS_KEY, LEGACY_SOURCE_COMMENTS_KEY,
   type SourceComment, type StoredSourceComment,
 } from './lib/sourceComments';
 import { useSourceCommentStorage } from './lib/sourceCommentStorage';
+import {
+  bindSourceQuote, checkSourceQuotes, hasSourceQuote, keepSourceQuote, needsSourceReview, type SourceQuoteChecks,
+} from './lib/sourceCommentQuotes';
 import {
   adoptDraftFiles, changeFileTabs, filesForBoard, loadFileTabs, putFileTabs,
   recentFileMatches, rememberFilePosition, saveFileTabs, validTabPath,
@@ -917,6 +922,7 @@ import { subscribeToasts } from './lib/toastBus';
 import { watchToastPlacement } from './lib/toastPlacement';
 import { isTauri, openExternalUrl } from './lib/tauri';
 import type { FileNavigation } from './lib/fileNavigation';
+import { referenceQuery } from './lib/referenceSearch';
 import { matchesTimelineFile, type ToolChangeRequest } from './lib/toolChange';
 import type { FilesReviewRequest } from './lib/reviewFile';
 import type { ReviewFileMemory } from './lib/reviewFileMemory';
@@ -1172,6 +1178,8 @@ interface AppState {
    * send/queue, restored when a send fails. Drafts persist the raw text only.
    */
   quotes: readonly MessageQuote[];
+  sourceChecks: SourceQuoteChecks;
+  sourceReviewSignal: number;
   /** Bumped only on real history recall/restore so typing never moves the caret. */
   historyNavSignal: number;
   focusSignal: number;
@@ -1467,6 +1475,8 @@ interface AppState {
   /** T17 Quick Open file picker (⌘P). */
   quickOpenOpen: boolean;
   quickOpenScope: QuickOpenScope;
+  quickOpenQuery?: string;
+  fileViewerSearch?: string;
   /** T17 read-only workspace file viewer (opened from Quick Open). */
   fileViewerOpen: boolean;
   fileViewerPath: string;
@@ -2122,6 +2132,8 @@ function initialAppState(): AppState {
     rejected: [],
     sendingTurnId: null,
     quotes: [],
+    sourceChecks: new Map(),
+    sourceReviewSignal: 0,
     historyNavSignal: 0,
     focusSignal: 0,
     searchFocusSignal: 0,
@@ -2597,6 +2609,10 @@ export function App() {
         fileViewerError: null,
       };
     }
+    if (!next.quickOpenOpen && next.quickOpenQuery) next = { ...next, quickOpenQuery: undefined };
+    if ((!next.fileViewerOpen || !next.fileViewerError) && next.fileViewerSearch) {
+      next = { ...next, fileViewerSearch: undefined };
+    }
     const change = next.reviewChange;
     if (change && (!dockTabOpen(next.workspaceDock, 'review') || next.view !== 'workbench' ||
         next.phase !== 'ready' || next.setupReconfigure || next.workspaceBusy || next.navigating ||
@@ -2923,6 +2939,9 @@ export function App() {
         ...next, renameOpen: false, renameTarget: null, renameSuggest: false,
         renameBusy: false, renameError: null,
       };
+    }
+    if (next.quotes !== previous.quotes || next.sourceComments !== previous.sourceComments || promptOwnerChanged) {
+      next = checkSourceQuotes(next);
     }
     if (changedOwner || changedInputs(previous, next) ||
         previous.board.modelId !== next.board.modelId || previous.board.agent !== next.board.agent ||
@@ -3265,6 +3284,33 @@ export function App() {
     state.sourceComments, () => ref.current.sourceComments,
     sourceComments => update(s => ({ ...s, sourceComments })), message => pushToast('warning', message),
   );
+
+  // Use only the preview the user already opened. A late digest cannot
+  // clear a newer file change or authorize another staged card.
+  useLayoutEffect(() => {
+    const file = state.fileViewerFile;
+    const path = file?.path ?? state.fileViewerPath;
+    if (!state.fileViewerOpen || !hasSourceQuote(ref.current.quotes, path)) return;
+    if (file?.binary || state.fileViewerError) {
+      update(s => checkSourceQuotes(s, { fileChanged: name => name === path }));
+    } else if (file) {
+      const digest = loadedSourceFingerprint(file);
+      update(s => checkSourceQuotes(s, { preview: { path, digest } }));
+      void digest.then(result => update(s => checkSourceQuotes(s, { preview: { path, digest, result } })));
+    }
+  }, [state.fileViewerFile, state.fileViewerError, state.fileViewerPath, state.fileViewerOpen, update]);
+
+  useEffect(() => {
+    // Even an unreadable external revision (which the editor rightly refuses
+    // to install) should invalidate a pending approval.
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === SOURCE_COMMENTS_KEY || event.key === LEGACY_SOURCE_COMMENTS_KEY || event.key === null) {
+        update(s => checkSourceQuotes(s, { saved: readSourceRecord }));
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [update]);
 
   // --- Composer drafts + prompt history store (T18) -----------------------
   // Loaded once synchronously at mount so the first session switch / reload
@@ -4543,9 +4589,23 @@ export function App() {
     }
   }
 
+  function reviewedSourceQuotes(start: AppState) {
+    const cur = ref.current;
+    if (cur.sourceChecks !== start.sourceChecks) return false;
+    if (!cur.sourceChecks.size) return true;
+    const checked = checkSourceQuotes(cur, { saved: readSourceRecord });
+    if (checked === cur && !needsSourceReview(checked)) return true;
+    update(() => ({ ...checked, sourceReviewSignal: cur.sourceReviewSignal + 1 }));
+    pushToast('warning', needsSourceReview(checked)
+      ? 'Review the file quote before sending. Keep the quoted text or remove it.'
+      : 'The file comment changed. Check the quote and try again.');
+    return false;
+  }
+
   function validSubmission(start: AppState) {
     const now = ref.current;
-    return sameSubmission(start, now) && now.view === 'workbench' && !now.shellMode &&
+    return sameSubmission(start, now) && start.sourceChecks === now.sourceChecks &&
+      now.view === 'workbench' && !now.shellMode &&
       !navigationLocked(now) && workerParentId(now.board) === null &&
       !now.secretRequests.pending.length && !now.questions.pending.length;
   }
@@ -4598,11 +4658,11 @@ export function App() {
       pushToast('info', `Queue is full (${MAX_QUEUE_ITEMS}). Send or remove a queued prompt first.`);
       return true;
     };
-    if (noSpace()) return;
+    if (noSpace() || !reviewedSourceQuotes(cur)) return;
     // T57: queue the expanded MCP prompt text (arguments validated first); on
     // error the raw command draft, quotes and queue stay untouched.
     const expanded = prepared === undefined ? await expandCommandDraft(cur.draft) : prepared;
-    if (!validSubmission(cur)) return;
+    if (!validSubmission(cur) || !reviewedSourceQuotes(ref.current)) return;
     if (expanded !== null && 'busy' in expanded) return;
     if (expanded !== null && 'error' in expanded) {
       pushToast('error', expanded.error);
@@ -4728,10 +4788,11 @@ export function App() {
       pushToast('warning', 'This turn cannot accept a steer. Your draft is unchanged.');
       return;
     }
+    if (!reviewedSourceQuotes(cur)) return;
     // T57: steer carries the expanded MCP prompt text. On a validation
     // or transport error the original command remains in the editor.
     const expanded = await expandCommandDraft(cur.draft);
-    if (!validSubmission(cur)) return;
+    if (!validSubmission(cur) || !reviewedSourceQuotes(ref.current)) return;
     if (cur.preferences.activeTabId !== ref.current.preferences.activeTabId ||
         (target ? target !== activeSteer(ref.current.board) || !workbenchInputAvailable(ref.current) ||
           queueSteersRef.current.has(target.turn.session_id)
@@ -4782,6 +4843,7 @@ export function App() {
         return;
       }
       if (target || ref.current.board.steering !== undefined) {
+        if (sameSubmission(cur, ref.current)) update(s => checkSourceQuotes(s, { retry: true }));
         pushToast('warning', 'Could not steer that turn. Your draft was not sent as a follow-up.');
         return;
       }
@@ -4798,6 +4860,7 @@ export function App() {
         pushToast('info', 'Couldn’t steer — queued as a follow-up.');
         await handleQueueDraft(intent, expanded);
       } else {
+        update(s => checkSourceQuotes(s, { retry: true }));
         pushToast('error', message);
       }
       return;
@@ -4882,6 +4945,7 @@ export function App() {
   function rejectDirectSteer(entry: DirectSteer, start: AppState) {
     if (!directSteers.pending.has(entry)) return;
     if (sameSubmission(start, ref.current)) {
+      update(s => checkSourceQuotes(s, { retry: true }));
       pauseSteerQueue(entry.target.turn.session_id);
       directSteers.pending.delete(entry);
       pushToast('warning', 'Could not verify delivery. Your draft is unchanged. Check the chat before trying again.');
@@ -7526,6 +7590,9 @@ export function App() {
     const event = parseWorkspaceFilesChangedEvent(rawEvent);
     if (event === null) return;
     const cur = ref.current;
+    if (cur.sourceChecks.size && workspacePathMatches(event.workspace, cur.board.workspacePath)) {
+      update(s => checkSourceQuotes(s, { fileChanged: path => !!matchWorkspaceChange(event, path) }));
+    }
     const pending = pendingSource.current;
     if (pending && workspacePathMatches(event.workspace, pending.workspace) &&
         matchWorkspaceChange(event, pending.path)) pending.changed = true;
@@ -8956,11 +9023,11 @@ export function App() {
   }
 
   function restoreDraft(s: AppState, failed: RejectedDraft): AppState {
-    return {
+    return checkSourceQuotes({
       ...s, draft: failed.draft, pendingAttachments: failed.pendingAttachments, quotes: failed.quotes,
       fast: null, historyCursor: null, historyDraft: '', focusSignal: s.focusSignal + 1,
       rejected: s.rejected.filter(row => row !== failed),
-    };
+    }, { retry: true, saved: readSourceRecord });
   }
 
   function resolveRejectedDraft(failed: UnsentMessage, restore: boolean) {
@@ -9018,7 +9085,7 @@ export function App() {
     const restore = original && cur.composerRevision === clearedRevision && canRestoreDraft(next, failed);
     let saved: UnsentMessage | undefined;
     if (retained) {
-      next = { ...next, retainedSubmission: undefined };
+      next = checkSourceQuotes({ ...next, retainedSubmission: undefined }, { retry: true, saved: readSourceRecord });
     } else if (restore) {
       persistDraftForSession(id, failed.draft);
       next = restoreDraft(next, failed);
@@ -9076,6 +9143,7 @@ export function App() {
     ) {
       return;
     }
+    if (!reviewedSourceQuotes(cur)) return;
     // Validate before an MCP prompt can run, preserving text, media, quotes
     // and the selected model when the current request cannot be accepted.
     const files = stagedMedia(cur.pendingAttachments);
@@ -9119,6 +9187,10 @@ export function App() {
     }
     if (expanded !== null && 'error' in expanded) {
       pushToast('error', expanded.error);
+      sendInFlightRef.current = false;
+      return;
+    }
+    if (!reviewedSourceQuotes(current)) {
       sendInFlightRef.current = false;
       return;
     }
@@ -14855,7 +14927,7 @@ export function App() {
   }
 
   /** Open the Quick Open modal (⌘P / palette). */
-  function openQuickOpen(scope: QuickOpenScope = 'workspace', anchor?: HTMLElement) {
+  function openQuickOpen(scope: QuickOpenScope = 'workspace', anchor?: HTMLElement, query?: string) {
     const cur = ref.current;
     if (cur.quickOpenOpen) return;
     if (!canUseWorkbenchOverlay() || cur.findOpen || cur.workspaceBusy ||
@@ -14865,7 +14937,7 @@ export function App() {
       active instanceof HTMLElement && active !== document.body ? active : null;
     update((s) => ({
       ...s,
-      quickOpenOpen: true, quickOpenScope: scope,
+      quickOpenOpen: true, quickOpenScope: scope, quickOpenQuery: query,
       projectMenuAnchor: null,
       worktreeMenuAnchor: null,
       worktreeCreateError: null,
@@ -14937,7 +15009,8 @@ export function App() {
 
   async function loadFileViewer(
     path: string, line?: number, changedTabs?: FileTabs,
-    { heading, endLine, column, preview, diagnosticWorkspace }: {
+    { heading, endLine, column, preview, diagnosticWorkspace, search }: {
+      search?: string;
       heading?: string; endLine?: number; column?: number; preview?: WorkspaceFileContent; diagnosticWorkspace?: string;
     } = {},
   ) {
@@ -14989,6 +15062,12 @@ export function App() {
         fileViewerFile: null,
         fileViewerError: diagnosticWorkspace ? 'Could not open that source file in this project.' : describeError(reason),
       }));
+      // Only metadata for a deliberate click. A separate user action is
+      // required before the existing, project-scoped picker can list files.
+      if (search && !diagnosticWorkspace && current() && await missingFileReference(path, cur.board.workspacePath) &&
+          current() && ref.current.fileViewerError) {
+        update((s) => ({ ...s, fileViewerSearch: search }));
+      }
     }
   }
 
@@ -15561,7 +15640,7 @@ export function App() {
       }
       case 'open-file': {
         quickOpenReturnFocusRef.current = paletteAnchor;
-        update((s) => ({ ...s, view: 'workbench', quickOpenOpen: true, quickOpenScope: 'workspace' }));
+        update((s) => ({ ...s, view: 'workbench', quickOpenOpen: true, quickOpenScope: 'workspace', quickOpenQuery: undefined }));
         return;
       }
       case 'new-session':
@@ -17084,6 +17163,16 @@ export function App() {
     return s.view !== 'workbench' || s.shellMode || displayTransitionLocked(s) ||
       parent !== null || !!s.questions.pending.length || !!s.secretRequests.pending.length;
   }
+
+  const handleKeepSourceQuote = useCallback((quote: MessageQuote) => {
+    const cur = ref.current;
+    if (cur.composerOwner !== state.composerOwner || cur.sourceChecks !== state.sourceChecks ||
+        cur.preferences.activeTabId !== state.preferences.activeTabId || quoteCommentLocked(cur) ||
+        !primaryComposerAvailable(cur) || editingQuoteComment(cur.quotes) || !cur.quotes.includes(quote)) return;
+    const checked = checkSourceQuotes(cur, { saved: readSourceRecord });
+    update(() => checked === cur ? keepSourceQuote(cur, quote) : checked);
+    if (checked !== cur) pushToast('warning', 'The file comment changed again. Review the quote.');
+  }, [state.composerOwner, state.sourceChecks, state.preferences.activeTabId, update]);
 
   const handleQuoteComment = useCallback((target: MessageQuote, action: QuoteCommentAction) => {
     const cur = ref.current;
@@ -20041,7 +20130,8 @@ export function App() {
           return;
         }
         fileViewerReturnFocusRef.current = anchor;
-        void loadFileViewer(target.path, target.line, undefined, target);
+        const search = referenceQuery(target, anchor, origin.workspacePath);
+        void loadFileViewer(target.path, target.line, undefined, { ...target, search });
       },
     };
   }, [board.activeSessionId, board.activeSession?.created_at, board.workspacePath, state.composerOwner, state.preferences.activeTabId]);
@@ -22524,6 +22614,9 @@ export function App() {
               localContextEnabled={primaryAvailable}
               media={media}
               quotes={state.quotes}
+              sourceChecks={state.sourceChecks}
+              sourceReviewSignal={state.sourceReviewSignal}
+              onKeepSourceQuote={handleKeepSourceQuote}
               onQuoteComment={handleQuoteComment}
               onRevealReview={handleRevealReview}
               quoteCommentLocked={quoteCommentLocked(state, workerParent)}
@@ -23196,6 +23289,14 @@ export function App() {
               revealLabel={REVEAL_LABEL}
               onClose={() => closeFileViewer()}
               onRetry={retryFileViewer}
+              onSearchReference={state.fileViewerSearch ? (anchor) => {
+                const cur = ref.current;
+                if (!anchor.isConnected || anchor.closest('[inert],[hidden]') || !fileLinkAvailable(cur) ||
+                    !cur.fileViewerError || !cur.fileViewerSearch || cur.fileViewerSearch !== state.fileViewerSearch ||
+                    cur.fileViewerPath !== state.fileViewerPath || cur.navigating || cur.questions.pending.length ||
+                    cur.secretRequests.pending.length || !sameFileOwner(cur, state)) return;
+                openQuickOpen('workspace', anchor, cur.fileViewerSearch);
+              } : undefined}
               onRefresh={refreshFileViewer}
               watchEvent={state.fileViewerWatch}
               wrapLines={state.preferences.wrapFileLines}
@@ -23220,10 +23321,14 @@ export function App() {
                     repair: sourceOwner.session && sourceStore.repair
                       ? sourceStore.repair.bind(null, currentFileContext) : undefined,
                   },
-                  onAdd: (draft) => {
-                    if (!currentFileContext() ||
-                        (draft.role === 'file-comment' && ref.current.sourceComments !== state.sourceComments) ||
-                        !handleAddQuote(draft)) return;
+                  onAdd: (draft, note) => {
+                    if (!currentFileContext()) return;
+                    if (draft.role === 'file-comment') {
+                      if (!note || !fileComments.includes(note) || ref.current.sourceComments !== state.sourceComments ||
+                          !sameFileOwner(state, ref.current)) return;
+                      bindSourceQuote(draft, { ...note, ...sourceOwner }, board.activeSession?.created_at);
+                    }
+                    if (!handleAddQuote(draft)) return;
                     // Adding context already signals the composer to focus.
                     // A later viewer restore can steal focus from a new edit.
                     closeFileViewer(false);
@@ -23479,6 +23584,7 @@ export function App() {
           tabs={openFiles}
           canCopyPath={() => state.quickOpenWatchTick === ref.current.quickOpenWatchTick && quickOpenCurrent()}
           initialScope={state.quickOpenScope}
+          initialQuery={state.quickOpenQuery}
           recentFiles={recentFiles}
           matchesReopen={(event) => resolveKeymapAction(event, keymapFor(ref.current)) === 'reopenClosedTab'}
           reopenPath={openFiles.closed[0]}

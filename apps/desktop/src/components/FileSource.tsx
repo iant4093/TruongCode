@@ -6,13 +6,13 @@ import type { FindOverlayRect } from '../lib/findDom';
 import { reviewLanguageForPath, tokenizeLines } from '../lib/reviewHighlight';
 import { HighlightedLine, useCodeHighlight } from './CodeTokens';
 import { fileQuoteDetail, MAX_FILE_CONTEXT_CHARS, type QuoteDraft } from '../lib/messageQuotes';
-import { currentSourceComment, type SourceCommentActions } from '../lib/sourceComments';
+import { currentSourceComment, type SourceComment, type SourceCommentActions } from '../lib/sourceComments';
 import { SourceComments, useSourceFingerprint } from './SourceComments';
 import type { OutlineJump } from './FileOutline';
 import { getContextMenuRequest } from './ContextMenu';
 
 export interface FileContextActions {
-  onAdd: (draft: QuoteDraft) => void;
+  onAdd: (draft: QuoteDraft, note?: SourceComment) => void;
   comments?: SourceCommentActions;
   shortcut: string;
   ariaShortcut?: string;
@@ -539,7 +539,7 @@ export function FileSource({
               range={selection && !incomplete ? { first: start, last: end } : null}
               suspended={suspended || !context?.comments}
               ready={() => !!context?.comments && (commentsReady?.() ?? true)}
-              onAdd={draft => context?.onAdd(draft)} onEditing={setEditingComment}
+              onAdd={(draft, note) => context?.onAdd(draft, note)} onEditing={setEditingComment}
               onLocate={({ first, last }, focus) => {
                 setSelection({ anchor: first, focus: last });
                 setCursor(first);

@@ -23,6 +23,7 @@
 
 import type { TurnView } from './ledger';
 import { inheritReviewTarget } from './reviewCommentReveal';
+import { inheritSourceQuote } from './sourceCommentQuotes';
 
 /**
  * Where a quote was captured from: the T46 transcript roles plus T49 Terminal
@@ -311,6 +312,7 @@ export function addMessageQuote(
     ...(detail !== undefined ? { detail } : null),
   };
   inheritReviewTarget(draft, quote);
+  inheritSourceQuote(draft, quote);
   return { quotes: [...quotes, quote], added: true, reason: 'added', quote };
 }
 
@@ -358,6 +360,7 @@ export function changeQuoteComment(
     }
   }
   inheritReviewTarget(target, next);
+  inheritSourceQuote(target, next);
   return quotes.map((quote) => quote === target ? next : quote);
 }
 

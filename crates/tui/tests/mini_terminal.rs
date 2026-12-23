@@ -7814,6 +7814,10 @@ fn tool_control(term: &mut Pty, rows: u16, cols: u16, label: &str) -> (u16, u16)
     term.resize(rows, cols);
     term.wait_for_draft_frame(label);
     let frame = String::from_utf8_lossy(&term.bytes[start..term.mark]);
+    control_position(&frame, rows, cols, label)
+}
+
+fn control_position(frame: &str, rows: u16, cols: u16, label: &str) -> (u16, u16) {
     let (mut column, mut row) = (1usize, 1usize);
     for sequence in frame.split("\x1b[").skip(1) {
         let Some(i) = sequence.find(|c: char| ('@'..='~').contains(&c)) else {
@@ -8758,6 +8762,101 @@ fn terminal_tabs_return_to_the_selected_prompt_after_other_writes_and_resize() {
             assert!(!public.contains(private), "{public}");
         }
         assert_eq!(db.load_messages(row.id).unwrap(), expected);
+    }
+}
+
+#[test]
+fn terminal_slash_click_selects_only_and_buffered_enter_never_opens_the_highlight() {
+    // A completion popup deliberately hides the caret. Wait for its
+    // complete footer and cursor command, even if a PTY read splits them.
+    fn painted_row(frame: &str, y: u16) -> String {
+        let start = format!("\x1b[{y};1H");
+        let (_, line) = frame.rsplit_once(&start).unwrap();
+        let mut parts = line.split("\x1b[");
+        let mut text = parts.next().unwrap().to_owned();
+        for part in parts {
+            let end = part.find(|ch: char| ('@'..='~').contains(&ch)).unwrap();
+            if part.as_bytes()[end] != b'm' {
+                break;
+            }
+            text.push_str(&part[end + 1..]);
+        }
+        text.trim_end().to_owned()
+    }
+    fn help_position(term: &mut Pty, rows: u16, cols: u16) -> (u16, u16) {
+        let start = term.mark;
+        term.resize(rows, cols);
+        term.wait("/help ");
+        term.wait("Click / wheel");
+        term.wait("\x1b[?25l");
+        let frame = String::from_utf8_lossy(&term.bytes[start..term.mark]);
+        control_position(&frame, rows, cols, "/help ")
+    }
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let args: &[&str] = if mini {
+            &["mini", "--scrollback", "--replay-limit", "8"]
+        } else {
+            &["tui"]
+        };
+        let cmd = Pty::fixture_command(path, "http://127.0.0.1:1", args, None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(path.join("config"), path.join("data"), path.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let owner = db.list_sessions().unwrap().pop().unwrap();
+        let before = db.load_messages(owner.id).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        term.wait(if mini { "Type to edit" } else { "\x1b[?25h" });
+        term.send(b"/");
+        term.wait("Click / wheel");
+        term.wait("\x1b[?25l");
+        let (x, y) = help_position(&mut term, 20, 140);
+        assert!(x > 64);
+        let mark = term.mark;
+        term.send(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m\r").as_bytes());
+        // A paint with the new highlight is required before a fresh key
+        // can execute it. The selected span repaints in a new color.
+        term.wait("/help ");
+        term.wait("\x1b[?25l");
+        let (fresh_x, fresh_y) = help_position(&mut term, 20, 144);
+        assert!(fresh_x > 64);
+        assert_eq!((fresh_x, fresh_y), (x + 2, y));
+        // At 23 lines /help fits in column one. Remap the highlight by
+        // command identity across this reflow, never by its stale column.
+        let (reflow_x, reflow_y) = help_position(&mut term, 23, 144);
+        assert_eq!((reflow_x, reflow_y), (6, 18));
+        let frame = String::from_utf8_lossy(&term.bytes[mark..term.mark]);
+        assert!(frame.contains("Click / wheel"));
+        assert!(painted_row(&frame, 18).contains("▸ /help       Show keys and commands"));
+        if mini {
+            assert_eq!(painted_row(&frame, 22), "› /");
+        } else {
+            assert!(frame.contains("completion open"));
+            assert!(painted_row(&frame, 20).contains("prompt · completion open"));
+            assert!(painted_row(&frame, 21).starts_with("│/ "));
+        }
+        assert_eq!(
+            painted_row(&frame, 23),
+            " ↑ ↓  select ·  Enter / Tab  run ·  Esc  close ·  Click / wheel  select"
+        );
+        assert!(!frame.contains("close help"));
+        term.send(if mini { b"\t" } else { b"\r" });
+        term.wait("close help");
+        term.send(b"\x1b");
+        term.wait(if mini { LEAVE } else { "\x1b[?25h" });
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for text in [
+            "private_question",
+            "/help ",
+            "Click / wheel",
+            "close help",
+            "completion open",
+        ] {
+            assert!(!public.contains(text), "{text}");
+        }
+        assert_eq!(db.load_messages(owner.id).unwrap(), before);
     }
 }
 
