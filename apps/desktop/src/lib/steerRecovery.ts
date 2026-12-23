@@ -1,6 +1,6 @@
-import { displayedQueueTarget } from './followups';
+import { displayedQueueTarget, plainSteerText } from './followups';
 import { MAX_DRAFT_LENGTH } from './drafts';
-import { SteerDelivery } from './queueSteer';
+import { SteerDelivery, type QueueSteer, type Withdrawal } from './queueSteer';
 import { isPrivateCommand, isPrivatePrefix } from './secretCommands';
 import { keepRejectedDraft, type RejectedDraft } from './sendRecovery';
 import type { ActiveSteer } from './steering';
@@ -32,7 +32,41 @@ export interface DirectSteer {
 }
 
 export interface SteerRecovery extends DirectSteer {
-  status: 'absent' | 'unknown';
+  status: 'absent' | 'unknown' | 'withdrawn';
+}
+
+export type PendingSteer = { withdrawal: Withdrawal } & (
+  { kind: 'direct'; entry: DirectSteer } | { kind: 'queue'; entry: QueueSteer }
+);
+
+/** Capture immutable button state at the admission / delivery boundary,
+ * never by consulting a mutable receipt while React renders. */
+export function pendingSteers(
+  direct: Iterable<DirectSteer>, queued: Iterable<QueueSteer>,
+): PendingSteer[] {
+  const entries: PendingSteer[] = [];
+  for (const entry of direct) {
+    const withdrawal = entry.delivery.withdrawal;
+    if (withdrawal) entries.push({ kind: 'direct', entry, withdrawal });
+  }
+  for (const entry of queued) {
+    const withdrawal = entry.delivery?.withdrawal;
+    if (withdrawal) entries.push({ kind: 'queue', entry, withdrawal });
+  }
+  // A repeated receipt cannot identify which local message to retain.
+  const ids = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const { withdrawal: { id } } of entries) {
+    if (ids.has(id)) duplicates.add(id);
+    ids.add(id);
+  }
+  return duplicates.size ? entries.filter(({ withdrawal }) => !duplicates.has(withdrawal.id)) : entries;
+}
+
+export function canQueueWithdrawn(entry: SteerRecovery): boolean {
+  const { restore, delivery, status } = entry;
+  return status === 'withdrawn' && !!restore && !restore.quotes.length && !restore.pendingAttachments.length &&
+    restore.draft.trim() === delivery.prompt && plainSteerText(delivery.prompt);
 }
 
 function sameChat(a: ActiveSteer, b: ActiveSteer) {

@@ -76,6 +76,7 @@ mod settings;
 mod sidebar;
 mod stash;
 mod stats;
+mod steers;
 pub(super) mod tab_strip;
 mod timeline;
 mod todos;
@@ -90,7 +91,9 @@ const MAX_COMPACTION_LINES: usize = 16;
 
 /// Render one complete frame of the TUI.
 pub fn draw(frame: &mut Frame, state: &AppState) {
-    if let Some((review, prompt)) = state.displayed_queue_steer() {
+    if matches!(state.overlay, Overlay::PendingSteers(_)) && state.prompt_available() {
+        steers::draw(frame, state);
+    } else if let Some((review, prompt)) = state.displayed_queue_steer() {
         draw_queue_steer(frame, review, prompt);
     } else if let Some(review) = state.visible_timeline_review() {
         timeline::draw(frame, review);
@@ -135,6 +138,20 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     }
     if !state.accepts_scrollbar() {
         state.scrollbar_input = None;
+    }
+    if matches!(state.overlay, Overlay::PendingSteers(_)) && state.prompt_available() {
+        let page = steers::draw(frame, state);
+        if let Overlay::PendingSteers(menu) = &mut state.overlay {
+            if let Some(page) = page {
+                menu.page = page;
+                menu.screen = Some(frame.area().as_size());
+            } else {
+                menu.invalidate();
+            }
+        }
+        super::theme::colors::finish(frame, state.monochrome());
+        state.debug.painted(start.elapsed());
+        return;
     }
     if let Some((review, prompt)) = state.displayed_queue_steer() {
         let page = draw_queue_steer(frame, review, prompt);
@@ -2018,6 +2035,8 @@ fn render_composer(
     } else if state.busy {
         if state.cancelling {
             "cancelling — waiting for the runner to stop…".to_owned()
+        } else if state.pending_steer_id().is_some() {
+            "Ctrl+S Review pending steer · Esc cancels the turn".to_owned()
         } else {
             if state.goal_active() {
                 "Goal running · Esc pauses this turn".to_owned()
@@ -2458,6 +2477,7 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
         | Overlay::Aside(_)
         | Overlay::Goal(_)
         | Overlay::DirectoryCopy(_)
+        | Overlay::PendingSteers(_)
         | Overlay::Credentials(_) => {}
         Overlay::Lineage(_) => {
             add_key_hint(&mut spans, "↑↓", "select", theme);
@@ -2782,7 +2802,16 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
                     add_key_hint(&mut spans, "Ctrl+B", "background", theme);
                 }
                 if !state.cancelling && !state.has_files() {
-                    add_key_hint(&mut spans, "Ctrl+S", "steer", theme);
+                    add_key_hint(
+                        &mut spans,
+                        "Ctrl+S",
+                        if state.pending_steer_id().is_some() {
+                            "review pending"
+                        } else {
+                            "steer"
+                        },
+                        theme,
+                    );
                     if state
                         .session_id
                         .is_some_and(|session| state.followups.running(session))
@@ -3412,7 +3441,8 @@ fn render_modal_overlays(
         | Overlay::Approvals(_)
         | Overlay::Aside(_)
         | Overlay::Goal(_)
-        | Overlay::DirectoryCopy(_) => {}
+        | Overlay::DirectoryCopy(_)
+        | Overlay::PendingSteers(_) => {}
         Overlay::Lineage(menu) => render_lineage(frame, area, menu, theme),
         Overlay::Queue(menu) => render_queue(frame, area, state, menu, theme),
         Overlay::Media(menu) => media::render_browser(frame, area, menu, theme),

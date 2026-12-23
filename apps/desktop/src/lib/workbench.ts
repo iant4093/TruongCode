@@ -698,6 +698,17 @@ export function beginSteerTurn(
   return { ...state, turns: [...state.turns, turn], announcement: 'Steered the running turn.' };
 }
 
+/** Remove only the untouched optimistic card after a confirmed withdrawal.
+ * Persisted messages, tools and the current streaming target are never discarded. */
+export function removePendingSteer(state: WorkbenchState, messageId: string, text: string): WorkbenchState {
+  const id = 'turn-' + messageId;
+  const pending = state.turns.find((turn) => turn.id === id);
+  if (!pending?.steerPending || state.streamingTurnId === id || !pending.request?.steered ||
+      pending.request.id !== messageId || pending.request.text !== text || pending.steps ||
+      pending.tools.length || pending.blocks.length || pending.notices.length) return state;
+  return { ...state, turns: state.turns.filter((turn) => turn !== pending), announcement: 'Steer withdrawn.' };
+}
+
 /**
  * The first receipt is the owner of a newly created root. An early event
  * can contradict that receipt, never authorize adoption on its own.

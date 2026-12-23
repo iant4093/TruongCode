@@ -1,9 +1,10 @@
-//! A cheap invalidation fence for a text-only window. Covers unseen history
+//! A cheap invalidation fence for chat windows and turn recovery. Covers unseen history
 //! (including attachments and messages before the visible slice) without
 //! reading payloads or duplicating them into the window process.
 //!
 //! A client reviewing an idle primary can request a row. The
-//! first change removes it. Other sessions never acquire a revision here.
+//! first change removes it. Turn undo can also pin a linked child without
+//! reading its transcript or conferring any display rights to it.
 
 use super::{SqliteRepository, StorageError};
 use rusqlite::{Connection, OptionalExtension};
@@ -59,7 +60,7 @@ pub(in crate::repository) fn ensure_table(db: &Connection) -> Result<(), Storage
     Ok(())
 }
 
-pub(super) fn current(db: &Connection, id: Uuid) -> Result<Option<Uuid>, StorageError> {
+pub(crate) fn current(db: &Connection, id: Uuid) -> Result<Option<Uuid>, StorageError> {
     let value: Option<String> = db
         .query_row(
             "SELECT revision FROM chat_window_reviews WHERE session_id=?1",
@@ -72,7 +73,7 @@ pub(super) fn current(db: &Connection, id: Uuid) -> Result<Option<Uuid>, Storage
         .transpose()
 }
 
-pub(super) fn review(db: &Connection, id: Uuid) -> Result<Option<Uuid>, StorageError> {
+pub(crate) fn review(db: &Connection, id: Uuid) -> Result<Option<Uuid>, StorageError> {
     if db.is_readonly(rusqlite::MAIN_DB)? {
         return Ok(None);
     }

@@ -387,6 +387,13 @@ impl AppRuntime {
                 state.rewind = None;
             }
             if state
+                .turn_redo
+                .as_ref()
+                .is_some_and(|slot| slot.document() == previous)
+            {
+                state.turn_redo = None;
+            }
+            if state
                 .pending_import
                 .as_ref()
                 .is_some_and(|review| review.document() == previous)

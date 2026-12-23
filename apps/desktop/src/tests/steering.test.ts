@@ -1,8 +1,8 @@
 import { expect, it } from 'vitest';
 import type { WorkspaceSnapshot } from '../contract';
-import { activeSteer, acceptedSteer, resolveSteer, steerOwner } from '../lib/steering';
+import { activeSteer, acceptedSteer, resolveSteer, sameSteerTurn, steerOwner } from '../lib/steering';
 import {
-  applyAgentEvent, beginOptimisticTurn, beginSteerTurn, rollbackOptimisticTurn, stateFromSessionDetail,
+  applyAgentEvent, beginOptimisticTurn, beginSteerTurn, removePendingSteer, rollbackOptimisticTurn, stateFromSessionDetail,
   stateFromSnapshot,
 } from '../lib/workbench';
 import { NOW, SESSION_ID, SESSION_ID_2, session, snapshot, userMessage } from './fixtures';
@@ -15,6 +15,29 @@ const running = (extra: Partial<WorkspaceSnapshot> = {}) => snapshot({
   busy: true, steer_turn_id: run, running_session_ids: [SESSION_ID], running_session_id: SESSION_ID,
   messages: [userMessage('first', 'First request')], ...extra,
 });
+it('withdraws only the exact empty pending card without disturbing the active stream', () => {
+  const original = stateFromSnapshot(running());
+  const target = activeSteer(original)!;
+  expect(sameSteerTurn(activeSteer(stateFromSnapshot(running())), target)).toBe(true);
+  expect(sameSteerTurn(null, target)).toBe(false);
+  expect(sameSteerTurn({ ...target, model: 'other' }, target)).toBe(false);
+  expect(sameSteerTurn({ ...target, turn: { ...target.turn, turn_id: other } }, target)).toBe(false);
+  const a = beginSteerTurn(original, { messageId: message, text: 'identify' });
+  const b = beginSteerTurn(a, { messageId: other, text: 'identify' });
+  const cleaned = removePendingSteer(b, message, 'identify');
+  expect(cleaned.turns).toEqual([...original.turns, b.turns.at(-1)]);
+  expect(cleaned.streamingTurnId).toBe(original.streamingTurnId);
+  expect(removePendingSteer(a, message, 'changed')).toBe(a);
+  const selected = { ...a, streamingTurnId: a.turns.at(-1)!.id };
+  expect(removePendingSteer(selected, message, 'identify')).toBe(selected);
+  const started = { ...a, turns: a.turns.map((turn) => ({ ...turn, steps: 1 })) };
+  expect(removePendingSteer(started, message, 'identify')).toBe(started);
+  const delivered = applyAgentEvent(a, {
+    type: 'steer_injected', message_id: message, session_id: SESSION_ID, text: 'identify',
+  }, NOW);
+  expect(removePendingSteer(delivered, message, 'identify')).toBe(delivered);
+});
+
 const done = { type: 'turn_finished', session_id: SESSION_ID, reason: 'completed', steps: 2 } as const;
 
 it('adopts only a displayed primary from a live snapshot or session detail and keeps capability on partial replies', () => {

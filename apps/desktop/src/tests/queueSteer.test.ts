@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import {
   canSteerQueued, enqueuePrompt, loadQueueStore, matchesSavedQueues, migrateNewThreadQueue,
-  moveQueuedPrompt, queueForSession, queueTarget, saveQueueStore, updateQueuedPrompt,
+  moveQueuedPrompt, queueForSession, queueTarget, saveQueueAppend, saveQueueStore, updateQueuedPrompt,
   type EnqueueOptions, type QueueStore,
 } from '../lib/followups';
 import { SteerDelivery } from '../lib/queueSteer';
@@ -74,6 +74,65 @@ it('never persists eligibility and refuses rewritten, malformed or unavailable s
   expect(matchesSavedQueues(store, storage)).toBe(false);
   expect(matchesSavedQueues(store, null)).toBe(false);
   expect(matchesSavedQueues(store, { ...storage, getItem: () => { throw new Error(); } })).toBe(false);
+});
+
+it('only a current admitted receipt can withdraw once, including a race with completion', () => {
+  const delivery = new SteerDelivery('Exact');
+  expect(delivery.withdrawal).toBeNull();
+  delivery.admitted(MESSAGE_ID);
+  const offer = delivery.withdrawal!;
+  expect(offer).toEqual({ id: MESSAGE_ID, status: 'ready' });
+  expect(delivery.beginWithdrawal({ ...offer })).toBe(false);
+  expect(delivery.beginWithdrawal(offer)).toBe(true);
+  expect(delivery.withdrawal?.status).toBe('waiting');
+  delivery.admitted(MESSAGE_ID_2);
+  expect(delivery.beginWithdrawal(offer)).toBe(false);
+  expect(delivery.finished()).toBeUndefined();
+  expect(delivery.withdrawal).toBeNull();
+  expect(delivery.settleWithdrawal(true)).toBe('withdrawn');
+  expect(delivery.settleWithdrawal(true)).toBeUndefined();
+  expect(delivery.finished()).toBeUndefined();
+});
+
+it('refusal or interception defers to injection and one final check without another withdrawal', () => {
+  for (const order of ['injected', 'finished', 'refused']) {
+    const delivery = new SteerDelivery('Exact');
+    delivery.admitted(MESSAGE_ID);
+    const offer = delivery.withdrawal!;
+    expect(delivery.beginWithdrawal(offer)).toBe(true);
+    if (order === 'injected') {
+      expect(delivery.injected(MESSAGE_ID, 'Exact')).toBe('delivered');
+      expect(delivery.settleWithdrawal(true)).toBeUndefined();
+    } else if (order === 'finished') {
+      expect(delivery.finished()).toBeUndefined();
+      expect(delivery.settleWithdrawal(false)).toEqual({ check: MESSAGE_ID });
+    } else {
+      expect(delivery.settleWithdrawal(false)).toBeUndefined();
+      expect(delivery.withdrawal?.status).toBe('unconfirmed');
+      expect(delivery.beginWithdrawal(delivery.withdrawal!)).toBe(false);
+      expect(delivery.finished()).toEqual({ check: MESSAGE_ID });
+    }
+    expect(delivery.finished()).toBeUndefined();
+    expect(delivery.beginWithdrawal(offer)).toBe(false);
+    expect(delivery.withdrawal).toBeNull();
+  }
+});
+
+it('only adds a retained steer to a current, writable queue without eviction', () => {
+  let saved: string | null = null;
+  const storage = { getItem: () => saved, setItem: (_key: string, value: string) => { saved = value; } };
+  const first = typed('One').store;
+  const second = typed('Two', {}, first).store;
+  expect(saveQueueAppend({}, first, null)).toBe(false);
+  expect(saveQueueAppend(first, second, storage)).toBe(false);
+  expect(saveQueueAppend({}, first, { ...storage, setItem() {} })).toBe(false);
+  expect(saveQueueAppend({}, first, storage)).toBe(true);
+  expect(saveQueueAppend({}, second, storage)).toBe(false);
+  expect(saveQueueAppend(first, {}, storage)).toBe(false);
+  expect(saveQueueAppend(first, second, { ...storage, getItem() { throw Error('Unavailable'); } })).toBe(false);
+  expect(loadQueueStore(storage)).toEqual(first);
+  expect(saveQueueAppend(first, second, storage)).toBe(true);
+  expect(loadQueueStore(storage)).toEqual(second);
 });
 
 it('binds broadcasts by both text and ID, including the event-before-admission race', () => {

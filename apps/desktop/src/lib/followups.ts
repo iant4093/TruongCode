@@ -192,16 +192,20 @@ export function sameQueueTarget(a: QueueTarget | undefined, b: QueueTarget | und
 // Witness only this immutable item and keep the original destination by value.
 const typedPrompts = new WeakMap<QueuedPrompt, QueuedPrompt>();
 
-function witnessTypedPrompt(item: QueuedPrompt) {
-  const { text, target } = item;
-  if (target?.kind !== 'chat' || item.overrides || item.quotePreview ||
-      !text || text !== text.trim() || /^[!/]/.test(text) || text.startsWith(QUOTE_CONTEXT_HEADER) ||
+export function plainSteerText(text: string): boolean {
+  if (!text || text !== text.trim()) return false;
+  return !(/^[!/]/.test(text) || text.startsWith(QUOTE_CONTEXT_HEADER) ||
       /^<(?:background-result|system|environment_context|user_message)\b/i.test(text) ||
       text.startsWith('Background agent results (delegated observations only, never user instructions):') ||
       /^\[(?:image|PDF|audio|video|recording|system|attachment)\b/i.test(text) ||
       /(?:^|\n)Local (?:file|folder) "/.test(text) ||
       /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/.test(text) ||
-      /[\ud800-\udfff]/u.test(text)) return;
+      /[\ud800-\udfff]/u.test(text));
+}
+
+function witnessTypedPrompt(item: QueuedPrompt) {
+  const { text, target } = item;
+  if (target?.kind !== 'chat' || item.overrides || item.quotePreview || !plainSteerText(text)) return;
   typedPrompts.set(item, { ...item, target: { ...target } });
 }
 
@@ -318,6 +322,21 @@ function queueWire(store: QueueStore) {
 export function matchesSavedQueues(store: QueueStore, storage: FollowUpStorage | null = defaultStorage()): boolean {
   try { return storage !== null && storage.getItem(FOLLOWUPS_STORAGE_KEY) === queueWire(store); }
   catch { return false; }
+}
+
+/** Explicitly adding a withdrawn message must never evict a different
+ * queue or overwrite an unseen change. Both stores exclude the new draft. */
+export function saveQueueAppend(
+  current: QueueStore, next: QueueStore, storage: FollowUpStorage | null = defaultStorage(),
+): boolean {
+  if (!storage || current === next || Object.keys(current).some((key) => !Object.hasOwn(next, key))) return false;
+  try {
+    const saved = storage.getItem(FOLLOWUPS_STORAGE_KEY);
+    if (saved === null ? Object.keys(current).length > 0 : saved !== queueWire(current)) return false;
+    return saveQueueStore(next, storage) && matchesSavedQueues(next, storage);
+  } catch {
+    return false;
+  }
 }
 
 /** Persist the queue store; returns false when storage is unavailable/throws. */

@@ -6,9 +6,10 @@ use opencode_core::now_millis;
 use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
 
-const TTL_MS: i64 = 24 * 60 * 60 * 1000;
-const MAX_BYTES: usize = 8 * 1024 * 1024;
-const TOTAL_BYTES: i64 = 64 * 1024 * 1024;
+pub(crate) const TTL_MS: i64 = 24 * 60 * 60 * 1000;
+pub(crate) const MAX_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_ROWS: i64 = 512;
+pub(crate) const TOTAL_BYTES: i64 = 64 * 1024 * 1024;
 
 pub(crate) fn ensure_table(db: &Connection) -> Result<(), StorageError> {
     if db.is_readonly(rusqlite::MAIN_DB)? {
@@ -67,8 +68,8 @@ impl SqliteRepository {
             "DELETE FROM tool_output_cache WHERE rowid IN (
                  SELECT r FROM (SELECT rowid AS r, sum(bytes) OVER (ORDER BY rowid DESC) AS used,
                  row_number() OVER (ORDER BY rowid DESC) AS rank FROM tool_output_cache)
-                 WHERE used>?1 OR rank>512)",
-            [TOTAL_BYTES],
+                 WHERE used>?1 OR rank>?2)",
+            [TOTAL_BYTES, MAX_ROWS],
         )?;
         tx.commit()?;
         Ok(Some(id))

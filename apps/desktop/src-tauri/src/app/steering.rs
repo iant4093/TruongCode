@@ -38,6 +38,18 @@ pub(crate) struct Delivery {
     prompt: String,
 }
 
+/// Only an ID issued by this host for this displayed turn can be withdrawn.
+/// The original prompt never needs to cross the bridge again.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Withdrawal {
+    workspace_path: String,
+    session_id: Uuid,
+    created_at: i64,
+    turn_id: Uuid,
+    message_id: Uuid,
+}
+
 struct Receipt {
     owner: SessionOwner,
     turn: Uuid,
@@ -98,6 +110,7 @@ impl Inner {
             || turn.command_parent.is_some()
             || turn.session_id != chat.id
             || turn.runner.config().session_id != chat.id
+            || turn.runner.config().workspace_root != turn.runtime.workspace_root
             || turn.runner.is_cancelled()
         {
             return None;
@@ -170,6 +183,50 @@ impl AppRuntime {
         };
         state.issued_steers.remember(receipt);
         Ok(result)
+    }
+
+    /// A true result means a pending entry was removed under the runner's
+    /// queue lock. All other results leave normal delivery reconciliation
+    /// in charge. Neither this call nor a retry changes shell ownership.
+    pub(crate) async fn withdraw_active_steer(&self, request: Withdrawal) -> bool {
+        let state = self.inner.lock().await;
+        let Ok(Some(turn)) = state.displayed_steer(
+            &request.workspace_path,
+            request.session_id,
+            request.created_at,
+        ) else {
+            return false;
+        };
+        let Some(receipt) = state.issued_steers.find(request.message_id) else {
+            return false;
+        };
+        if turn.id != request.turn_id
+            || receipt.turn != turn.id
+            || receipt.owner.id != request.session_id
+            || receipt.owner.workspace != request.workspace_path
+            || receipt.owner.created_at != request.created_at
+            || receipt.owner.parent.is_some()
+        {
+            return false;
+        }
+        // Verify the persisted chat generation and archive decision in a
+        // single read. Keep the display lock through the synchronous claim.
+        let current = turn
+            .runtime
+            .repository
+            .unarchived_session_owners(&[request.session_id], false);
+        if !current.is_ok_and(|owners| {
+            matches!(owners.as_slice(),
+            [(id, workspace, created)] if *id == receipt.owner.id &&
+                workspace == &receipt.owner.workspace && *created == receipt.owner.created_at)
+        }) {
+            return false;
+        }
+        turn.runner
+            .withdraw_pending_steer(opencode_core::agent::SteerReceipt {
+                session_id: request.session_id,
+                message_id: request.message_id,
+            })
     }
 
     /// Recover a missed injection event. Absence while the original runner

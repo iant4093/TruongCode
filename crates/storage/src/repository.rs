@@ -41,6 +41,7 @@ use crate::migrations::{LATEST_SCHEMA_VERSION, MIGRATIONS};
 
 mod approvals;
 mod chat_window;
+pub(crate) use chat_window::revision::{current as current_revision, review as pin_revision};
 mod export_pick;
 mod export_shape;
 mod goals;
@@ -176,6 +177,12 @@ impl fmt::Debug for SqliteRepository {
 }
 
 impl SqliteRepository {
+    /// Recovery belongs to the original open database, not another
+    /// connection or a replacement database at the same path.
+    pub(crate) fn connection_identity(&self) -> std::sync::Weak<Mutex<Connection>> {
+        Arc::downgrade(&self.connection)
+    }
+
     /// Open (creating it if necessary) the SQLite database at `path` and apply
     /// pending migrations.
     ///

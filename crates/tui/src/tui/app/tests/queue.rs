@@ -1033,3 +1033,396 @@ async fn direct_steer_turn_finalizes_only_after_the_same_job_result_and_keeps_in
     assert!(endpoint.turn_requests().is_empty());
     endpoint.shutdown();
 }
+
+mod pending_steers {
+    use super::*;
+
+    async fn held_turn() -> (
+        TuiFixture,
+        Box<Host>,
+        MockAnthropic,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (arrived, ready) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        let endpoint = MockAnthropic::start_with_gate(
+            vec![text_sse("initial answer"), text_sse("later answer")],
+            Some((arrived, held)),
+        )
+        .await;
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        let mut host = Box::new(test_host(&fixture).await);
+        host.rename_session(host.session_id, "Named".into());
+        submit_draft(&mut host, "current job").await;
+        tokio::time::timeout(Duration::from_secs(10), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        (fixture, host, endpoint, release)
+    }
+
+    fn ctrl(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+    fn plain(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+    async fn press(host: &mut Host, key: KeyEvent) {
+        host.handle_terminal_event(Event::Key(key)).await;
+    }
+    async fn direct(host: &mut Host, text: &str) {
+        host.state.composer.set_text(text);
+        press(host, ctrl('s')).await;
+        assert!(host.state.composer.is_empty());
+    }
+    async fn open(host: &mut Host) -> String {
+        assert!(host.state.pending_steer_id().is_some());
+        press(host, ctrl('s')).await;
+        assert!(host.awaiting_confirmation_frame());
+        let text = display(host, 80, 18);
+        assert!(text.contains("Pending steer"), "{text}");
+        assert!(!host.awaiting_confirmation_frame());
+        text
+    }
+
+    #[tokio::test]
+    async fn moves_only_the_visible_pending_prompt_and_never_drains_the_queue() {
+        let (_fixture, mut host, endpoint, release) = held_turn().await;
+        queue_text(&mut host, "already waiting").await;
+        direct(&mut host, "first instruction").await;
+        direct(&mut host, "second instruction 雪").await;
+        assert_eq!(host.runner.pending_steers(), 2);
+        assert!(display(&mut host, 110, 25).contains("Ctrl+S Review pending steer"));
+        let screen = open(&mut host).await;
+        assert!(screen.contains("first instruction") && screen.contains("1 of 2"));
+        assert!(!screen.contains("second instruction"));
+        assert!(!format!("{:?}", host.state.overlay).contains("instruction"));
+        press(&mut host, plain(KeyCode::Down)).await;
+        press(&mut host, ctrl('q')).await;
+        assert_eq!(host.runner.pending_steers(), 2);
+        let screen = display(&mut host, 54, 16);
+        assert!(
+            screen.contains("2 of 2")
+                && screen.contains("second instruction 雪")
+                && screen.contains("Move to paused queue"),
+            "{screen}"
+        );
+        press(&mut host, ctrl('q')).await;
+        assert_eq!(host.runner.pending_steers(), 1);
+        assert_eq!(waiting(&host), ["already waiting", "second instruction 雪"]);
+        assert!(!host.state.followups.running(host.session_id));
+        assert!(host.state.overlay.is_none() && host.state.composer.is_empty());
+        release.send(()).unwrap();
+        assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+        host.drain_events();
+        let requests = endpoint.turn_requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].matches("first instruction").count(), 1);
+        for body in &requests {
+            assert!(!body.contains("second instruction") && !body.contains("already waiting"));
+        }
+        assert_eq!(waiting(&host), ["already waiting", "second instruction 雪"]);
+        assert!(!host.state.followups.has_direct(host.session_id));
+        assert!(host.active_job.is_none());
+        endpoint.shutdown();
+    }
+
+    #[tokio::test]
+    async fn restores_marks_and_caret_without_steering_or_queuing_typeahead() {
+        let (_fixture, mut host, endpoint, release) = held_turn().await;
+        host.state.view.paste_summary = true;
+        let input = "  α pending\nsecond line\nthird line  ";
+        host.state.handle_paste(input);
+        host_key(&mut host, KeyCode::Left, KeyModifiers::SHIFT).await;
+        let selection = host.state.composer.selection().unwrap();
+        let cursor = host.state.composer.cursor();
+        let history = host.state.composer.history().to_vec();
+        press(&mut host, ctrl('s')).await;
+        assert_eq!(host.runner.pending_steers(), 1);
+        let screen = open(&mut host).await;
+        assert!(screen.contains("Ctrl+U Restore") && screen.contains("Move unavailable"));
+        press(&mut host, ctrl('q')).await;
+        assert_eq!(host.runner.pending_steers(), 1);
+        press(&mut host, ctrl('u')).await;
+        assert_eq!(host.runner.pending_steers(), 0);
+        assert!(host.awaiting_confirmation_frame());
+        for key in [
+            ctrl('s'),
+            ctrl('q'),
+            plain(KeyCode::F(8)),
+            plain(KeyCode::Enter),
+        ] {
+            press(&mut host, key).await;
+        }
+        assert_eq!(host.runner.pending_steers(), 0);
+        assert!(waiting(&host).is_empty());
+        assert_eq!(host.state.composer.text(), input);
+        assert_eq!(host.state.composer.cursor(), cursor);
+        assert_eq!(host.state.composer.selection(), Some(selection));
+        assert_eq!(host.state.composer.history(), history);
+        assert!(host.state.context_hint().unwrap().contains("show paste"));
+        display(&mut host, 12, 6);
+        press(&mut host, ctrl('s')).await;
+        assert_eq!(host.runner.pending_steers(), 0);
+        assert!(display(&mut host, 100, 25).contains("Restored steer"));
+        assert!(!host.awaiting_confirmation_frame());
+        release.send(()).unwrap();
+        next_turn(&mut host).await;
+        assert_eq!(endpoint.turn_requests().len(), 1);
+        assert_eq!(host.state.composer.text(), input);
+        endpoint.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_withdrawn_queue_receipt_stays_in_its_original_paused_slot() {
+        let (_fixture, mut host, endpoint, release) = held_turn().await;
+        for text in ["first", "keep this one", "last"] {
+            queue_text(&mut host, text).await;
+        }
+        workspace_shortcut(&mut host, 'q').await;
+        host_key_plain(&mut host, KeyCode::Down).await;
+        review_steer(&mut host).await;
+        ctrl_key(&mut host, 'y').await;
+        assert!(host.state.followups.delivery_pending(host.session_id));
+        let screen = open(&mut host).await;
+        assert!(screen.contains("keep this one") && screen.contains("original stays paused"));
+        assert!(!screen.contains("Discard") && !screen.contains("Restore"));
+        for key in [
+            ctrl('u'),
+            plain(KeyCode::Delete),
+            plain(KeyCode::Delete),
+            plain(KeyCode::Enter),
+        ] {
+            press(&mut host, key).await;
+            display(&mut host, 80, 18);
+        }
+        assert_eq!(host.runner.pending_steers(), 1);
+        press(&mut host, plain(KeyCode::F(8))).await;
+        assert_eq!(host.runner.pending_steers(), 0);
+        assert!(!host.state.followups.delivery_pending(host.session_id));
+        assert!(host.state.composer.is_empty());
+        release.send(()).unwrap();
+        next_turn(&mut host).await;
+        assert!(!host.state.followups.running(host.session_id));
+        assert_eq!(waiting(&host), ["first", "keep this one", "last"]);
+        assert_eq!(endpoint.turn_requests().len(), 1);
+        endpoint.shutdown();
+    }
+
+    #[tokio::test]
+    async fn discard_needs_complete_pages_and_fresh_delete_after_every_repaint() {
+        let (_fixture, mut host, endpoint, release) = held_turn().await;
+        let text = (0..24)
+            .map(|i| format!("row {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        direct(&mut host, &text).await;
+        let delete = plain(KeyCode::Delete);
+        let page = plain(KeyCode::PageDown);
+        let screen = open(&mut host).await;
+        assert!(screen.contains("PgDn to review") && !screen.contains("row 23"));
+        for key in [ctrl('u'), ctrl('q'), delete, delete] {
+            press(&mut host, key).await;
+        }
+        assert_eq!(host.runner.pending_steers(), 1);
+        for change in [
+            Event::Resize(80, 18),
+            Event::FocusLost,
+            Event::Paste("Del".into()),
+        ] {
+            for _ in 0..2 {
+                press(&mut host, page).await;
+                display(&mut host, 80, 18);
+            }
+            press(&mut host, delete).await;
+            press(&mut host, delete).await;
+            assert_eq!(host.runner.pending_steers(), 1);
+            let screen = display(&mut host, 80, 18);
+            assert!(
+                screen.contains("row 23") && screen.contains("Del again"),
+                "{screen}"
+            );
+            repeat(&mut host, KeyCode::Delete);
+            host.handle_terminal_event(change).await;
+            press(&mut host, delete).await;
+            assert_eq!(host.runner.pending_steers(), 1);
+            let screen = display(&mut host, 80, 18);
+            assert!(screen.contains("row 0") && !screen.contains("Del again"));
+        }
+        display(&mut host, 16, 6);
+        assert!(host.awaiting_confirmation_frame());
+        press(&mut host, delete).await;
+        let screen = display(&mut host, 90, 35);
+        assert!(screen.contains("row 23") && !screen.contains("Del again"));
+        press(&mut host, delete).await;
+        assert!(display(&mut host, 90, 35).contains("Del again"));
+        press(&mut host, delete).await;
+        assert_eq!(host.runner.pending_steers(), 0);
+        assert!(host.state.composer.is_empty() && host.state.queued().is_none());
+        release.send(()).unwrap();
+        next_turn(&mut host).await;
+        assert_eq!(endpoint.turn_requests().len(), 1);
+        assert!(!host.state.followups.has_direct(host.session_id));
+        endpoint.shutdown();
+    }
+
+    #[tokio::test]
+    async fn stale_overlay_ownership_consumed_tickets_and_interruption_never_remove_a_prompt() {
+        let provider = MockAnthropic::start().await;
+        for case in [
+            "cancelled",
+            "job",
+            "session",
+            "directory",
+            "model",
+            "owner",
+            "policy",
+            "busy",
+            "epoch",
+            "revision",
+            "permission",
+            "escape",
+            "paste",
+            "resize",
+            "duplicate",
+            "key",
+        ] {
+            let fixture = TuiFixture::new(&provider.base_url);
+            let mut host = test_host(&fixture).await;
+            prepare_steer_job(&mut host);
+            let id = host.session_id;
+            let receipt = Uuid::new_v4();
+            tracked_direct(&mut host, "keep this private", receipt);
+            open(&mut host).await;
+            let effects = host.state.handle_key(ctrl('u'), Instant::now());
+            let [Effect::PendingSteer(ticket)] = effects.as_slice() else {
+                panic!("missing withdrawal ticket")
+            };
+            let ticket = *ticket;
+            // No generic, stale or synthesized effect can withdraw.
+            host.execute_effect(effects[0].clone()).await;
+            assert!(host.state.pending_steer_view().is_some());
+            let mut key = ctrl('u');
+            match case {
+                "cancelled" => host.runner.cancel(),
+                "job" => host.active_job = Some(host.job_seq + 1),
+                "session" => host.state.session_id = Some(Uuid::new_v4()),
+                "directory" => host.state.workspace_root = fixture.workspace.join("moved"),
+                "model" => host.state.model_id = "different".into(),
+                "owner" => host
+                    .runtime
+                    .repository
+                    .set_session_archived(id, true)
+                    .unwrap(),
+                "policy" => fixture.write_global_config("[permissions]\nread = 'deny'\n"),
+                "busy" => host.state.busy = false,
+                "epoch" => host.state.transcript_epoch += 1,
+                "revision" => host.state.followups.pause(),
+                "permission" => host.state.present_permission(PermissionRequest {
+                    id: Uuid::new_v4(),
+                    session_id: id,
+                    action: PermissionAction::Read,
+                    target: "pending".into(),
+                    description: None,
+                }),
+                "escape" => press(&mut host, plain(KeyCode::Esc)).await,
+                "paste" => {
+                    host.handle_terminal_event(Event::Paste("ctrl+u".into()))
+                        .await;
+                }
+                "resize" => {
+                    host.handle_terminal_event(Event::Resize(60, 14)).await;
+                }
+                "duplicate" => {
+                    host.pending_steer_from_key(key, Uuid::new_v4());
+                }
+                "key" => key = ctrl('q'),
+                _ => unreachable!(),
+            }
+            host.pending_steer_from_key(key, ticket);
+            host.pending_steer_from_key(ctrl('u'), ticket);
+            assert_eq!(
+                host.state.followups.pending(id).next().unwrap().receipt,
+                receipt,
+                "{case}"
+            );
+            assert!(
+                host.state.composer.is_empty() && waiting(&host).is_empty(),
+                "{case}"
+            );
+            assert!(!host.state.transcript.iter().any(|entry|matches!(entry,TranscriptEntry::Notice{text,..} if text.contains("Could not withdraw."))),"{case}");
+        }
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_claimed_receipt_awaits_the_original_delivery_check() {
+        let (_fixture, mut host, endpoint, release) = held_turn().await;
+        direct(&mut host, "already in flight").await;
+        open(&mut host).await;
+        release.send(()).unwrap();
+        // The runner owns this message now, but the terminal has not yet
+        // processed either the injection event or the matching job result.
+        let result = tokio::time::timeout(Duration::from_secs(10), host.bg_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(result, Background::Turn { .. }));
+        assert_eq!(host.runner.pending_steers(), 0);
+        press(&mut host, ctrl('u')).await;
+        assert!(host.state.composer.is_empty() && waiting(&host).is_empty());
+        assert!(host.state.followups.has_direct(host.session_id));
+        assert!(display(&mut host, 110, 26).contains("Could not withdraw"));
+        host.handle_background(result).await;
+        host.drain_events();
+        assert!(!host.state.followups.has_direct(host.session_id));
+        assert!(host.state.steer_hint().is_none());
+        let requests = endpoint.turn_requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].matches("already in flight").count(), 1);
+        endpoint.shutdown();
+    }
+
+    #[tokio::test]
+    async fn external_context_sensitive_values_and_full_queues_do_not_become_plain_rows() {
+        let (_fixture, mut host, endpoint, release) = held_turn().await;
+        host.state.composer.set_external_prompt("external text");
+        press(&mut host, ctrl('s')).await;
+        assert!(open(&mut host).await.contains("Move unavailable"));
+        press(&mut host, ctrl('q')).await;
+        assert_eq!(host.runner.pending_steers(), 1);
+        assert!(waiting(&host).is_empty());
+        press(&mut host, ctrl('u')).await;
+        assert_eq!(host.state.composer.text(), "external text");
+        host.state.composer.clear();
+        for _ in 0..5 {
+            queue_text(&mut host, "waiting").await;
+        }
+        direct(&mut host, "pending outside queue").await;
+        assert!(open(&mut host).await.contains("Move unavailable"));
+        press(&mut host, plain(KeyCode::F(8))).await;
+        assert_eq!(host.runner.pending_steers(), 1);
+        assert_eq!(waiting(&host), ["waiting"; 5]);
+        host.secret_store
+            .set(
+                &host.runtime.workspace_root,
+                "QUEUE_TEST",
+                "pending outside queue",
+                EnvSecretScope::Project,
+            )
+            .unwrap();
+        press(&mut host, ctrl('u')).await;
+        assert_eq!(host.runner.pending_steers(), 1);
+        assert!(host.state.composer.is_empty());
+        press(&mut host, ctrl('s')).await;
+        assert!(host.state.overlay.is_none());
+        assert!(!display(&mut host, 100, 20).contains("pending outside queue"));
+        host.runner.cancel();
+        drop(release);
+        next_turn(&mut host).await;
+        assert_eq!(endpoint.turn_requests().len(), 1);
+        assert_eq!(waiting(&host), ["waiting"; 5]);
+        endpoint.shutdown();
+    }
+}

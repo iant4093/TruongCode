@@ -874,6 +874,7 @@ async fn cancellation_clears_pending_steers_and_drops_them_from_history() {
     assert_eq!(h.runner.pending_steers(), 1);
 
     h.runner.cancel();
+    assert!(!h.runner.withdraw_pending_steer(receipt));
     release.notify_one();
     let outcome = handle
         .await
@@ -1076,4 +1077,212 @@ async fn steering_interrupts_passive_shell_wait_and_keeps_the_tool_pair() {
     );
     assert_eq!(messages[3].id, receipt.message_id);
     assert_eq!(message_text(&messages[3]), "change direction");
+}
+
+#[tokio::test]
+async fn withdrawal_from_a_clone_preserves_other_receipts_and_restores_queue_space() {
+    let (tool, entered, release) = gate_tool("gate");
+    let (finish, claimed, answer) = Script::paused(text_step("done"), 1);
+    let mut h = harness(Options {
+        scripts: vec![
+            Script::chunks(tool_step("call-1", "gate", json!({}))),
+            finish,
+        ],
+        tools: vec![tool],
+        ..Options::new(Vec::new())
+    });
+    let handle = h.spawn_turn("original");
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+    let peer = (*h.runner).clone();
+    let mut receipts: Vec<_> = (0..MAX_PENDING_STEERS)
+        .map(|_| h.runner.steer("same words").unwrap())
+        .collect();
+    assert_eq!(peer.steer("extra"), Err(SteerError::TooMany));
+    let discard = receipts.remove(1);
+    let mut foreign = discard;
+    foreign.session_id = Uuid::new_v4();
+    assert!(!peer.withdraw_pending_steer(foreign));
+    let mut unknown = discard;
+    unknown.message_id = Uuid::new_v4();
+    assert!(!peer.withdraw_pending_steer(unknown));
+    let other = AgentRunner::new(h.runner.config().clone());
+    assert!(!other.withdraw_pending_steer(discard));
+    assert_eq!(peer.pending_steers(), MAX_PENDING_STEERS);
+
+    assert!(peer.withdraw_pending_steer(discard));
+    assert!(!h.runner.withdraw_pending_steer(discard));
+    assert_eq!(h.runner.pending_steers(), MAX_PENDING_STEERS - 1);
+    receipts.push(h.runner.steer("replacement").unwrap());
+    let expected: Vec<_> = receipts.iter().map(|r| r.message_id).collect();
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), claimed.notified())
+        .await
+        .unwrap();
+    assert_eq!(h.runner.pending_steers(), 0);
+    for receipt in &receipts {
+        assert!(!h.runner.withdraw_pending_steer(*receipt));
+    }
+    answer.notify_one();
+    let outcome = handle.await.unwrap().unwrap();
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    assert_eq!(outcome.steps, 2);
+    assert!(!peer.withdraw_pending_steer(receipts[0]));
+    h.drain_events();
+    let events: Vec<_> = h
+        .events()
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::SteerInjected { message_id, .. } => Some(*message_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(events, expected);
+    let requests = h.provider.requests();
+    assert_eq!(requests.len(), 2);
+    let stored = h.messages();
+    for messages in [&stored, &requests[1].messages] {
+        let ids: Vec<_> = messages
+            .iter()
+            .filter(|message| message.role == Role::User)
+            .skip(1)
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(ids, expected);
+        assert!(messages.iter().all(|m| m.id != discard.message_id));
+    }
+    assert_tool_calls_paired(&stored);
+}
+
+#[tokio::test]
+async fn withdrawn_final_prompt_never_surfaces_or_spends_a_step_even_across_turns() {
+    let (first, entered1, release1) = Script::paused(text_step("first"), 1);
+    let (second, entered2, release2) = Script::paused(text_step("second"), 1);
+    let mut h = harness(Options::new(vec![first, second]));
+    let mut stale = None;
+    for (number, entered, release) in [(1, entered1, release1), (2, entered2, release2)] {
+        let handle = h.spawn_turn("original");
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        let current = h.runner.steer("private withdrawn prompt").unwrap();
+        if let Some(old) = stale {
+            assert!(!h.runner.withdraw_pending_steer(old));
+            assert_eq!(h.runner.pending_steers(), 1);
+        }
+        assert!(h.runner.withdraw_pending_steer(current));
+        assert_eq!(h.runner.pending_steers(), 0);
+        stale = Some(current);
+        release.notify_one();
+        let outcome = handle.await.unwrap().unwrap();
+        assert_eq!(outcome.reason, TurnStopReason::Completed);
+        assert_eq!(outcome.steps, 1);
+        assert!(!h.runner.withdraw_pending_steer(current));
+        assert_eq!(h.provider.requests().len(), number);
+        assert_eq!(h.messages().len(), number * 2);
+        h.drain_events();
+        assert!(!h
+            .events()
+            .iter()
+            .any(|event| matches!(event, AgentEvent::SteerInjected { .. })));
+        assert!(h
+            .messages()
+            .iter()
+            .chain(h.provider.requests().iter().flat_map(|r| &r.messages))
+            .all(|m| m.id != current.message_id
+                && !message_text(m).contains("private withdrawn prompt")));
+    }
+}
+
+#[tokio::test]
+async fn cancelled_channel_refuses_withdrawal_before_the_turn_guard_runs() {
+    let (step, entered, release) = Script::paused(text_step("unseen"), 1);
+    let mut h = harness(Options::new(vec![step]));
+    let turn = h.spawn_turn("original");
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+    let receipt = h.runner.steer("pending").unwrap();
+    // This runtime has one thread. The turn cannot drop its queue guard
+    // until we yield, so the refusal must come from the cancelled token.
+    h.cancel.cancel();
+    assert_eq!(h.runner.pending_steers(), 1);
+    assert!(!h.runner.withdraw_pending_steer(receipt));
+    assert_eq!(h.runner.pending_steers(), 1);
+    release.notify_one();
+    assert_eq!(
+        turn.await.unwrap().unwrap().reason,
+        TurnStopReason::Cancelled
+    );
+    assert_eq!(h.runner.pending_steers(), 0);
+    assert!(h.messages().iter().all(|m| m.id != receipt.message_id));
+    h.drain_events();
+    assert!(!h
+        .events()
+        .iter()
+        .any(|event| matches!(event, AgentEvent::SteerInjected { .. })));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_resume_only_spends_a_step_for_input_claimed_at_its_first_boundary() {
+    for withdraw in [true, false] {
+        let (store, entered, gate) = BlockingLoadStore::new();
+        let mut h = harness(Options {
+            store: Some(store),
+            ..Options::new(vec![Script::chunks(text_step("answer"))])
+        });
+        let prior = Message::text(h.session_id, Role::User, "already answered", 1);
+        h.store.save_message(&prior).unwrap();
+        h.store
+            .save_message(&Message::text(
+                h.session_id,
+                Role::Assistant,
+                "old answer",
+                2,
+            ))
+            .unwrap();
+        let runner = h.runner.clone();
+        let turn = tokio::spawn(async move { runner.run_background_resume_turn().await });
+        let blocked = tokio::time::timeout(Duration::from_secs(5), entered.notified()).await;
+        let accepted = h.runner.steer("fresh request");
+        let removed = withdraw
+            && accepted
+                .as_ref()
+                .is_ok_and(|receipt| h.runner.withdraw_pending_steer(*receipt));
+        // Release the blocking store before assertions, even on a regression.
+        let (mutex, condvar) = &*gate;
+        *mutex.lock().unwrap() = true;
+        condvar.notify_all();
+        blocked.unwrap();
+        let receipt = accepted.unwrap();
+        assert_eq!(removed, withdraw);
+        let outcome = turn.await.unwrap().unwrap();
+        assert_eq!(outcome.reason, TurnStopReason::Completed);
+        h.drain_events();
+        let requests = h.provider.requests();
+        let events: Vec<_> = h
+            .events()
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::SteerInjected { message_id, .. } => Some(*message_id),
+                _ => None,
+            })
+            .collect();
+        let saved = h.messages();
+        assert_eq!(saved[0].id, prior.id);
+        if withdraw {
+            assert!(requests.is_empty() && events.is_empty());
+            assert_eq!(outcome.steps, 0);
+            assert_eq!(saved.len(), 2);
+        } else {
+            assert_eq!(requests.len(), 1);
+            assert_eq!(outcome.steps, 1);
+            assert_eq!(events, [receipt.message_id]);
+            assert_eq!(requests[0].messages.last().unwrap().id, receipt.message_id);
+            assert_eq!(saved.len(), 4);
+            assert_eq!(saved[2].id, receipt.message_id);
+        }
+        assert!(!h.runner.withdraw_pending_steer(receipt));
+    }
 }

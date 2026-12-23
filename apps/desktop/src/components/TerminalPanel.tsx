@@ -186,6 +186,7 @@ import {
   terminalSearchOptions,
   terminalSearchShortcutLabel,
   terminalSearchStatus,
+  terminalSelectionQuery,
   validateTerminalSearchQuery,
   type TerminalSearchFlags,
   type TerminalSearchResult,
@@ -263,6 +264,13 @@ interface TerminalRuntime {
   nativePasteFallback: boolean;
   textInput?: ReturnType<typeof terminalTextInput>;
   launch: number;
+}
+
+function focusedPasteInput(runtime: TerminalRuntime, target: EventTarget | null) {
+  const area = runtime.term.textarea;
+  return area && area === target && area.isConnected && runtime.container.contains(area) &&
+    !area.disabled && !area.readOnly && !area.closest('[inert], [hidden]') &&
+    !document.hidden && document.activeElement === area && document.hasFocus() ? area : null;
 }
 
 function stopTerminalOutput(runtime: TerminalRuntime) {
@@ -438,7 +446,7 @@ function TerminalPanelImpl({
   const [dragging, setDragging] = useState(false);
   // T103: in-panel search UI (per panel; the query/toggles are remembered while
   // the app is open, never persisted to disk).
-  const [search, setSearchState] = useState<TerminalSearchUiState>(DEFAULT_SEARCH_UI_STATE);
+  const [typedSearch, setSearchState] = useState<TerminalSearchUiState>(DEFAULT_SEARCH_UI_STATE);
   const [searchResult, setSearchResult] = useState<TerminalSearchResult>(
     EMPTY_TERMINAL_SEARCH_RESULT,
   );
@@ -508,6 +516,35 @@ function TerminalPanelImpl({
   const owner = useMemo(() => ({ workspace: workspacePath, chat }),
     [workspacePath, chat?.sessionId, chat?.createdAt, chat?.parentId]);
   const ownerRef = useRef(owner);
+  // Selected output is a separate, short-lived literal search. A typed
+  // query and its flags can continue to follow deliberate tab switches.
+  const [temporary, setTemporary] = useState<{
+    source: { key: number; id: string; launch: number; owner: typeof owner; buffer: string };
+    query: string;
+    caseSensitive: boolean;
+    wholeWord: boolean;
+  } | null>(null);
+  const selection = temporary && open && visible && typedSearch.open &&
+    temporary.source.owner === owner && temporary.source.key === activeKey &&
+    tabs.some((tab) => tab.key === activeKey && tab.id === temporary.source.id && tab.status === 'running')
+    ? temporary : null;
+  const search = useMemo<TerminalSearchUiState>(() => selection ? {
+    open: true, query: selection.query, regex: false,
+    caseSensitive: selection.caseSensitive, wholeWord: selection.wholeWord,
+  } : typedSearch, [selection, typedSearch]);
+  const selectionSource = selection?.source;
+  const selectionRef = useRef(selectionSource);
+  selectionRef.current = selectionSource;
+  // A pending browser gesture owns no clipboard text. Keep the original
+  // textarea weakly so a delayed event cannot target a recycled tab or
+  // keep an entire closed xterm alive.
+  const pasteGesture = useRef<{
+    field: WeakRef<HTMLTextAreaElement>;
+    owner: typeof owner;
+    id: string;
+    launch: number;
+    revision: number;
+  } | null>(null);
   const requested = useRef(new Map<number, typeof owner>());
   useLayoutEffect(() => { ownerRef.current = owner; }, [owner]);
   const toggleChordsRef = useRef<readonly string[]>(toggleChords);
@@ -523,6 +560,21 @@ function TerminalPanelImpl({
   const searchRef = useRef<TerminalSearchUiState>(DEFAULT_SEARCH_UI_STATE);
   searchRef.current = search;
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  // Give the temporary text its own browser undo history. When a search
+  // continues on another owner only transfer focus if this field held it.
+  const transferFocus = useRef(false);
+  const bindSearchInput = useCallback((field: HTMLInputElement | null) => {
+    if (!field) return;
+    searchInputRef.current = field;
+    if (transferFocus.current && document.activeElement === document.body && openRef.current && visibleRef.current) {
+      field.focus({ preventScroll: true });
+    }
+    transferFocus.current = false;
+    return () => {
+      transferFocus.current = document.activeElement === field;
+      searchInputRef.current = null;
+    };
+  }, []);
   const openSearchRef = useRef<() => void>(() => undefined);
   const runSearchRef = useRef<(direction: TerminalSearchDirection) => void>(() => undefined);
   // Last search inputs seen by the live-search effect, so it can tell a new
@@ -532,11 +584,13 @@ function TerminalPanelImpl({
     TerminalSearchUiState & {
       activeKey: number | null;
       palette: TerminalPalettePreference;
+      temporary: boolean;
     }
   >({
     ...DEFAULT_SEARCH_UI_STATE,
     activeKey: null,
     palette: DEFAULT_TERMINAL_PALETTE,
+    temporary: false,
   });
 
   const runtimesRef = useRef<Map<number, TerminalRuntime>>(new Map());
@@ -565,6 +619,7 @@ function TerminalPanelImpl({
     const previous = activeKeyRef.current;
     if (previous === key) return;
     actionRevision.current++;
+    setTemporary(null);
     paneInteraction.current = inPane;
     setSplit(selectTerminalSide(splitRef.current, previous, key));
     activeKeyRef.current = key;
@@ -647,6 +702,11 @@ function TerminalPanelImpl({
       const key = activeKeyRef.current;
       const runtime = key === null ? undefined : runtimesRef.current.get(key);
       if (!state.open || runtime === undefined) return;
+      const source = selectionRef.current;
+      if (source && (source.key !== key || source.owner !== ownerRef.current ||
+          source.launch !== runtime.launch || source.buffer !== runtime.term.buffer.active.type ||
+          !openRef.current || !visibleRef.current ||
+          !tabsRef.current.some((tab) => tab.key === key && tab.id === source.id && tab.status === 'running'))) return;
       const query = state.query;
       const error = validateTerminalSearchQuery(query, state.regex);
       if (error !== null) {
@@ -702,6 +762,20 @@ function TerminalPanelImpl({
       }
       return;
     }
+    const key = activeKeyRef.current;
+    const tab = tabsRef.current.find((candidate) => candidate.key === key);
+    const runtime = key === null ? undefined : runtimesRef.current.get(key);
+    if (key !== null && runtime && tab?.id && tab.status === 'running' && openRef.current &&
+        visibleRef.current && !document.hidden && runtime.container.isConnected &&
+        runtime.container.clientWidth && runtime.container.clientHeight &&
+        !runtime.container.closest('[hidden], [inert], [aria-hidden="true"]') && runtime.term.hasSelection()) {
+      const query = terminalSelectionQuery(runtime.term);
+      if (query) setTemporary({
+        source: { key, id: tab.id, launch: runtime.launch, owner: ownerRef.current,
+          buffer: runtime.term.buffer.active.type },
+        query, caseSensitive: current.caseSensitive, wholeWord: false,
+      });
+    }
     setSearchState((previous) => (previous.open ? previous : { ...previous, open: true }));
   }, [setMenu]);
 
@@ -710,6 +784,7 @@ function TerminalPanelImpl({
       const key = activeKeyRef.current;
       const runtime = key === null ? undefined : runtimesRef.current.get(key);
       if (runtime) clearRuntimeSearch(runtime);
+      setTemporary(null);
       setSearchState((current) => (current.open ? { ...current, open: false } : current));
       setSearchResult(EMPTY_TERMINAL_SEARCH_RESULT);
       setSearchError(null);
@@ -717,6 +792,22 @@ function TerminalPanelImpl({
     },
     [clearRuntimeSearch, focusRuntime],
   );
+
+  useLayoutEffect(() => {
+    if (!temporary?.source) return;
+    if (!selectionSource) {
+      setTemporary(null);
+      return;
+    }
+    const runtime = runtimesRef.current.get(selectionSource.key);
+    if (!runtime) return;
+    const changes = runtime.term.buffer.onBufferChange(() => {
+      if (selectionRef.current !== selectionSource) return;
+      clearRuntimeSearch(runtime, false);
+      setTemporary(null);
+    });
+    return () => changes.dispose();
+  }, [temporary?.source, selectionSource, clearRuntimeSearch]);
 
   // Mutable mirrors so the xterm key handler / async mount callback always call
   // the latest callbacks without re-creating runtimes on every render.
@@ -798,14 +889,16 @@ function TerminalPanelImpl({
         tabsRef.current.some((row) => row.key === key && row.id === tab.id && row.status === 'running');
       let text = nativeText;
       if (text === undefined) {
-        const clip = await readClipboardText().catch(() => null);
+        // A denied native menu read may fall back to the WebView. Revoke
+        // access before that second read as well as before delivery.
+        const clip = await readClipboardText(current).catch(() => null);
         if (!current()) return;
         if (clip === null) {
           // The next paste chord can use the WebView's clipboard event.
           // Its capture handler below applies this same review before xterm.
           runtime.nativePasteFallback = true;
           setNotice(
-            `Clipboard access is blocked here — press ${pasteShortcutLabel(isMacPlatform())} again to paste.`
+            `Clipboard access is blocked here — press ${pasteShortcutLabel(isMacPlatform())} to paste.`
           );
           return;
         }
@@ -970,7 +1063,26 @@ function TerminalPanelImpl({
           }
           return false;
         }
-        if (isTerminalPasteShortcut(event, mac)) {
+        const insert = !mac && event.key === 'Insert' && event.shiftKey &&
+          !event.altKey && !event.ctrlKey && !event.metaKey;
+        if (isTerminalPasteShortcut(event, mac) || insert) {
+          // Decline xterm's key translation, but leave the WebView's paste
+          // default intact. The paste capture below owns the only read.
+          if (term.textarea || event.target || insert) {
+            const field = focusedPasteInput(runtime, event.target);
+            const id = running();
+            if (!field || !id || event.defaultPrevented || event.repeat || menuValueRef.current ||
+                pendingPaste.current || pasteBlockedRef.current) {
+              event.preventDefault();
+              if (field && !id) setNotice('Wait for a running terminal before pasting.');
+              return false;
+            }
+            pasteGesture.current = { field: new WeakRef(field), owner: ownerRef.current, id,
+              launch: runtime.launch, revision: ++actionRevision.current };
+            return false;
+          }
+          // A keyboard callback without a DOM input cannot generate paste.
+          // Keep the explicit clipboard path for those clients.
           if (runtime.nativePasteFallback) {
             runtime.nativePasteFallback = false;
             return true; // let our native paste capture handler read the clipboard
@@ -1639,7 +1751,7 @@ function TerminalPanelImpl({
   // actual palette (same query/toggles, highlights stay visible).
   useEffect(() => {
     const previous = previousSearchRef.current;
-    previousSearchRef.current = { ...search, activeKey, palette };
+    previousSearchRef.current = { ...search, activeKey, palette, temporary: !!selectionSource };
     if (!search.open) return;
     const queryChanged = previous.query !== search.query;
     const flagsChanged =
@@ -1653,9 +1765,10 @@ function TerminalPanelImpl({
       const previousRuntime = runtimesRef.current.get(previous.activeKey);
       if (previousRuntime) clearRuntimeSearch(previousRuntime);
     }
-    if (opened || retargeted || flagsChanged || paletteChanged) runTerminalSearch('restart');
-    else if (queryChanged) runTerminalSearch('start');
-  }, [search, activeKey, visible, tabs.length, palette, clearRuntimeSearch, runTerminalSearch]);
+    if (opened || retargeted || flagsChanged || paletteChanged || previous.temporary !== !!selectionSource) {
+      runTerminalSearch('restart');
+    } else if (queryChanged) runTerminalSearch('start');
+  }, [search, activeKey, visible, tabs.length, palette, selectionSource, clearRuntimeSearch, runTerminalSearch]);
 
   // Measure the actual dock, which can change width independently from the
   // window (sidebar, file drawer, zoom). Keep the chosen ratio while compact.
@@ -2027,10 +2140,22 @@ function TerminalPanelImpl({
   const handleSearchQueryChange = useCallback((event: ChangeEvent<HTMLInputElement>) => {
     // Never trim: spaces are meaningful in terminal output (indentation, etc.).
     const query = event.target.value;
+    const source = selectionRef.current;
+    if (source && query) {
+      setTemporary((current) => current?.source === source ? { ...current, query } : current);
+      return;
+    }
+    if (source) setTemporary(null);
     setSearchState((current) => ({ ...current, query }));
   }, []);
 
   const toggleSearchFlag = useCallback((flag: keyof TerminalSearchFlags) => {
+    const source = selectionRef.current;
+    if (source) {
+      if (flag !== 'regex') setTemporary((current) => current?.source === source
+        ? { ...current, [flag]: !current[flag] } : current);
+      return;
+    }
     setSearchState((current) => ({ ...current, [flag]: !current[flag] }));
   }, []);
 
@@ -2086,6 +2211,9 @@ function TerminalPanelImpl({
   const copyHint = mac ? '⌘C' : 'Ctrl+Shift+C';
   const pasteHint = pasteShortcutLabel(mac);
   const findHint = terminalSearchShortcutLabel(mac);
+  const selectionHint = selection
+    ? 'Temporary selection search. Close to restore your last search or clear to start a new one.'
+    : undefined;
   const searchStatus = terminalSearchStatus(search.query, searchResult, searchError);
   const searchHasMatches =
     searchError === null && search.query.length > 0 && searchResult.resultCount > 0;
@@ -2254,6 +2382,11 @@ function TerminalPanelImpl({
                   prefix.keyDown(event, runtimesRef.current.get(tab.key)?.term.textarea);
                 } : undefined}
                 onKeyUpCapture={prefix.keyUp}
+                onFocusCapture={() => {
+                  // A detached input can be reinserted and refocused without
+                  // ever delivering blur. It needs a fresh gesture as well.
+                  if (pasteGesture.current) actionRevision.current++;
+                }}
                 onBlurCapture={() => {
                   prefix.cancel();
                   if (!pendingPaste.current) actionRevision.current++;
@@ -2261,8 +2394,26 @@ function TerminalPanelImpl({
                 onPasteCapture={(event) => {
                   // xterm listens on both the textarea and its container.
                   // Capture first to prevent a native paste bypass or duplicate.
+                  const suppressed = event.defaultPrevented;
                   event.preventDefault();
                   event.stopPropagation();
+                  const gesture = pasteGesture.current;
+                  pasteGesture.current = null;
+                  const runtime = runtimesRef.current.get(tab.key);
+                  if (suppressed || !runtime || menuValueRef.current || pasteBlockedRef.current ||
+                      pendingPaste.current || activeKeyRef.current !== tab.key ||
+                      !openRef.current || !visibleRef.current || !(event.target instanceof HTMLTextAreaElement) ||
+                      !event.target.isConnected || !runtime.container.contains(event.target)) return;
+                  // Native Edit > Paste may arrive without a preceding key.
+                  // A keyboard paste also requires the exact launch and chat
+                  // that received the chord, even after a focus round trip.
+                  if (runtime.term.textarea || runtime.term.element || gesture) {
+                    const field = focusedPasteInput(runtime, event.target);
+                    if (!field || !tab.id || tab.status !== 'running' ||
+                        (gesture && (gesture.field.deref() !== field || gesture.owner !== ownerRef.current ||
+                          gesture.launch !== runtime.launch || gesture.id !== tab.id ||
+                          gesture.revision !== actionRevision.current))) return;
+                  }
                   let text: string;
                   try {
                     text = event.clipboardData.getData('text/plain');
@@ -2360,11 +2511,14 @@ function TerminalPanelImpl({
           >
             <Search size={14} className="terminal-search-icon" aria-hidden="true" />
             <input
-              ref={searchInputRef}
+              key={selection ? 'selection' : 'typed'}
+              ref={bindSearchInput}
               type="text"
               className="terminal-search-input"
               aria-label="Find in terminal"
               placeholder="Find in terminal"
+              title={selectionHint}
+              aria-description={selectionHint}
               value={search.query}
               spellCheck={false}
               autoComplete="off"
@@ -2404,7 +2558,8 @@ function TerminalPanelImpl({
                 className="terminal-search-button"
                 aria-label="Regular expression"
                 aria-pressed={search.regex}
-                title="Regular expression (regex)"
+                disabled={!!selection}
+                title={selection ? 'Clear the selection search before typing a pattern.' : 'Regular expression (regex)'}
                 data-testid="terminal-search-regex"
                 onMouseDown={keepSearchFocus}
                 onClick={() => toggleSearchFlag('regex')}

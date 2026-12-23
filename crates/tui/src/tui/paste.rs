@@ -21,6 +21,10 @@ impl AppState {
             review.paste_blocked = true;
             return;
         }
+        if let super::state::Overlay::PendingSteers(menu) = &mut self.overlay {
+            menu.invalidate();
+            return;
+        }
         if let super::state::Overlay::DirectoryCopy(menu) = &mut self.overlay {
             menu.paste_blocked = true;
             menu.disarm();

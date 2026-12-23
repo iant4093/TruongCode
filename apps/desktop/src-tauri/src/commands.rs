@@ -405,6 +405,15 @@ pub(crate) async fn current_steer_turn(
     state.current_steer_turn(request).await
 }
 
+/// Only a positive response authorizes returning a pending steer to the user.
+#[tauri::command]
+pub(crate) async fn withdraw_active_steer(
+    state: State<'_, Arc<AppRuntime>>,
+    request: crate::app::steering::Withdrawal,
+) -> Result<bool, String> {
+    Ok(state.withdraw_active_steer(request).await)
+}
+
 /// Confirm receipt of a locally queued follow-up after a missed event.
 #[tauri::command]
 pub(crate) async fn queued_steer_delivered(
@@ -1161,6 +1170,50 @@ pub async fn fork_session_from_message(
         .inner()
         .fork_session_from_message(&session_id, &message_id)
         .await
+}
+
+/// A separate preview type on the host prevents a reversible undo
+/// ticket from ever authorizing the permanent operation.
+#[tauri::command]
+pub(crate) async fn prepare_session_turn_undo(
+    state: State<'_, Arc<AppRuntime>>,
+    session_id: String,
+    message_id: String,
+    expected_workspace: String,
+) -> Result<crate::app::rewind::Preview, String> {
+    state
+        .prepare_session_turn_undo(&session_id, &message_id, &expected_workspace)
+        .await
+}
+
+#[tauri::command]
+pub(crate) async fn undo_session_turn(
+    state: State<'_, Arc<AppRuntime>>,
+    session_id: String,
+    message_id: String,
+    ticket: uuid::Uuid,
+) -> Result<crate::app::rewind::Undone, String> {
+    state
+        .undo_session_turn(&session_id, &message_id, ticket)
+        .await
+}
+
+#[tauri::command]
+pub(crate) async fn redo_session_turn(
+    state: State<'_, Arc<AppRuntime>>,
+    session_id: String,
+    ticket: uuid::Uuid,
+) -> Result<WorkspaceSnapshot, String> {
+    state.redo_session_turn(&session_id, ticket).await
+}
+
+#[tauri::command]
+pub(crate) async fn discard_turn_redo(
+    state: State<'_, Arc<AppRuntime>>,
+    ticket: uuid::Uuid,
+) -> Result<(), String> {
+    state.discard_turn_redo(ticket).await;
+    Ok(())
 }
 
 /// The renderer can select a message, never a snapshot or a path.

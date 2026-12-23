@@ -1,6 +1,8 @@
 //! Review the current chat's waiting prompts in memory. Opening the editor
 //! pauses the waiting items. Only a separate, fully reviewed steer can
 //! deliver an item to the already running primary turn.
+pub(super) mod withdraw;
+
 use super::find::timeline::Page;
 use opencode_core::model::ModelSpec;
 use opencode_storage::repository::SessionRecord;
@@ -110,7 +112,7 @@ impl AppState {
         if let Some(session) = self.session_id {
             self.followups.interrupt(session);
         }
-        if matches!(self.overlay, Overlay::Queue(_)) {
+        if matches!(self.overlay, Overlay::Queue(_) | Overlay::PendingSteers(_)) {
             self.close_queue();
         }
     }
@@ -406,6 +408,16 @@ impl AppState {
         }
         Vec::new()
     }
+}
+
+pub(super) fn plain_steer(text: &str, guard: &crate::runtime::aside::Guard) -> bool {
+    !text.is_empty()
+        && text.trim() == text
+        && !text.starts_with(['/', '!'])
+        && !text.starts_with("[Forwarded from chat ")
+        && !opencode_core::agent::contains_background_result(text)
+        && !super::credentials::reserved(text)
+        && guard.automatic(text)
 }
 
 const UNAVAILABLE: &str = "Steer needs a running text turn in this chat. Your queue stayed paused.";

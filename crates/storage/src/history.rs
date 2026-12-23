@@ -27,6 +27,8 @@
 
 use std::collections::HashMap;
 
+pub(crate) mod redo;
+
 use opencode_core::message::{Message, MessagePart, Role};
 use opencode_core::now_millis;
 use opencode_core::snapshot::SnapshotRecord;
@@ -68,6 +70,9 @@ pub enum HistoryError {
     /// Interactive review refuses to materialize an oversized transcript.
     #[error("this chat exceeds the interactive fork limit of 128 MiB or 100,000 parts")]
     ForkTooLarge,
+    /// Bound the native turn-undo buffer before retaining any row payloads.
+    #[error("the selected history is too large for a reversible undo")]
+    UndoTooLarge,
 }
 
 /// Binds an interactive selection to one primary session, its agent and the

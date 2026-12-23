@@ -2,7 +2,7 @@
 // validation, Enter/arrow direction mapping, match-count status copy, addon
 // options and Dark/Light highlight decorations (with a contrast check).
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import type { TerminalShortcutEvent } from '../lib/terminal';
 import {
@@ -16,6 +16,7 @@ import {
   terminalSearchOptions,
   terminalSearchShortcutLabel,
   terminalSearchStatus,
+  terminalSelectionQuery,
   validateTerminalSearchQuery,
   type TerminalSearchKeyEvent,
 } from '../lib/terminalSearch';
@@ -61,6 +62,57 @@ function contrast(foreground: string, background: string): number {
   const darker = Math.min(a, b);
   return (lighter + 0.05) / (darker + 0.05);
 }
+
+describe('visible terminal selection', () => {
+  function example(text: string) {
+    const range = { start: { x: 1, y: 15 }, end: { x: 4, y: 15 } };
+    const settings = { wrapped: true, concealed: false };
+    const getSelection = vi.fn(() => text);
+    const getCell = vi.fn(() => ({ isInvisible: () => settings.concealed ? 1 : 0 }));
+    const active = { viewportY: 15, getLine: () => ({ isWrapped: settings.wrapped, getCell }) };
+    const term = {
+      rows: 5, cols: 120, buffer: { active }, getSelection, getSelectionPosition: () => range,
+    };
+    const read = () => terminalSelectionQuery(term as unknown as Parameters<typeof terminalSelectionQuery>[0]);
+    return { range, settings, read, getSelection, getCell };
+  }
+
+  it('keeps spaces, punctuation and up to 200 bytes of Unicode across soft wraps', () => {
+    const sample = '🪴'.repeat(50);
+    expect(example(sample).read()).toBe(sample);
+    expect(example(sample + 'a').read()).toBeNull();
+    const wrapped = example(' literal [a-z]* 👩‍💻 ');
+    wrapped.range.start.x = 117;
+    wrapped.range.end.y++;
+    expect(wrapped.read()).toBe(' literal [a-z]* 👩‍💻 ');
+    expect(wrapped.getCell).toHaveBeenCalledTimes(7);
+  });
+
+  it.each(['', '   ', 'a\nb', 'x\ry', 'a\tb', '\u2028', 'one\u2029two', 'x\u202ey', 'x\u200by', '\udfff',
+    '\u200d', '\u2800', '\u00ad'])(
+    'rejects empty, multiline and hidden selections (%#)', text => {
+      expect(example(text).read()).toBeNull();
+    },
+  );
+
+  it.each(['offscreen', 'partial', 'concealed', 'multiple', 'reversed', 'invalid', 'unbounded'])(
+    'does not extract terminal text when a selected range is %s', kind => {
+      const { range, settings, read, getSelection, getCell } = example('must stay in pane');
+      switch (kind) {
+        case 'offscreen': range.start.y--; break;
+        case 'partial': range.end.y = 20; break;
+        case 'concealed': settings.concealed = true; break;
+        case 'multiple': range.end.y++; settings.wrapped = false; break;
+        case 'reversed': range.end.x = 0; break;
+        case 'invalid': range.start.x = Number.NaN; break;
+        case 'unbounded': range.end.y = 19; break;
+      }
+      expect(read()).toBeNull();
+      expect(getSelection).not.toHaveBeenCalled();
+      if (kind === 'unbounded') expect(getCell).not.toHaveBeenCalled();
+    },
+  );
+});
 
 describe('terminalSearch — T103 pure helpers', () => {
   it('labels the fixed terminal search chord per platform', () => {

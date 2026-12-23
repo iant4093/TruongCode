@@ -22,6 +22,9 @@ use std::{
 };
 use uuid::Uuid;
 
+mod undo;
+pub use undo::TurnRedo;
+
 fn storage(error: impl std::fmt::Display) -> SnapshotError {
     SnapshotError::Storage(error.to_string())
 }
@@ -280,14 +283,12 @@ impl Inner {
         self.rewind_targets(review, &db_path)
     }
 
-    fn rewind(
+    fn prepare_rewind(
         &self,
         repo: &SqliteRepository,
         review: &RewindReview,
         expected: Option<&[ReviewedFile]>,
-        still_allowed: impl FnOnce() -> bool,
-    ) -> Result<RewindOutcome, SnapshotError> {
-        let _guard = self.acquire_lock()?;
+    ) -> Result<Option<Batch>, SnapshotError> {
         // Resolve every record and stage the desired blobs without holding
         // a SQLite writer while Git runs. Project files remain unchanged.
         let targets = self.checked_targets(repo, review)?;
@@ -318,23 +319,50 @@ impl Inner {
             }
             files = Some(prepared);
         }
+        Ok(files)
+    }
+
+    fn rewind(
+        &self,
+        repo: &SqliteRepository,
+        review: &RewindReview,
+        expected: Option<&[ReviewedFile]>,
+        still_allowed: impl FnOnce() -> bool,
+    ) -> Result<RewindOutcome, SnapshotError> {
+        let _guard = self.acquire_lock()?;
+        let files = self.prepare_rewind(repo, review, expected)?;
         let mut connection = repo.lock().map_err(storage)?;
         let transaction = connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(storage)?;
         let mut outcome = review.stage(&transaction).map_err(storage)?;
+        if let Some(files) = &files {
+            outcome.restored_files = files.swaps.iter().map(|swap| swap.name.clone()).collect();
+        }
+        self.commit_files(transaction, files, still_allowed, |_| Ok(outcome))
+    }
+
+    // Keep every original leaf available until both the install and
+    // the optional in-memory receipt have succeeded and SQLite commits.
+    fn commit_files<T>(
+        &self,
+        transaction: rusqlite::Transaction<'_>,
+        files: Option<Batch>,
+        still_allowed: impl FnOnce() -> bool,
+        installed: impl FnOnce(Option<&Batch>) -> Result<T, SnapshotError>,
+    ) -> Result<T, SnapshotError> {
         let Some(mut files) = files else {
             if !still_allowed() {
                 return Err(io_error(stale()));
             }
+            let value = installed(None)?;
             transaction.commit().map_err(storage)?;
-            return Ok(outcome);
+            return Ok(value);
         };
-        outcome.restored_files = files.swaps.iter().map(|swap| swap.name.clone()).collect();
         self.verify_root().map_err(io_error)?;
-        if let Some(expected) = expected {
-            for (swap, file) in files.swaps.iter().zip(expected) {
-                if nearest(&swap.path).map_err(io_error)? != file.parent {
+        for swap in &files.swaps {
+            if let Some(expected) = swap.reviewed_parent {
+                if nearest(&swap.path).map_err(io_error)? != expected {
                     return Err(io_error(stale()));
                 }
             }
@@ -346,12 +374,15 @@ impl Inner {
             .install()
             .and_then(|()| self.verify_root())
             .map_err(io_error)
-            .and_then(|()| transaction.commit().map_err(storage));
-        if let Err(error) = result {
-            return Err(files.compensate(error));
+            .and_then(|()| installed(Some(&files)))
+            .and_then(|value| transaction.commit().map(|()| value).map_err(storage));
+        match result {
+            Err(error) => Err(files.compensate(error)),
+            Ok(value) => {
+                files.committed = true;
+                Ok(value)
+            }
         }
-        files.committed = true;
-        Ok(outcome)
     }
 
     fn rewind_targets(
@@ -455,7 +486,7 @@ fn storage_path(path: &Path, git: &Path, db_path: &Path) -> bool {
         })
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Stamp {
     id: Identity,
     len: u64,

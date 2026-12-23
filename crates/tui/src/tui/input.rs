@@ -132,7 +132,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+X Q or /queue", "Pause and filter · Ctrl+S review · Ctrl+Y steer the active turn"),
     ("Shift+↑ / ↓ in /queue", "Move prompt · PgUp / PgDn to read"),
     ("Enter or Ctrl+U in /queue", "Restore draft · Del twice removes"),
-    ("Ctrl+S", "Steer · restore when idle · shells run in background"),
+    ("Ctrl+S", "Steer or review · shells run in background"),
     ("Ctrl+N", "Start a new session"),
     (shortcuts::LEADER_DIGITS, "Browse tabs / select tab 1…10 · also Ctrl+1…0"),
     ("Ctrl+Tab / Ctrl+Shift+Tab", "Next / previous tab · keep turns running"),
@@ -321,11 +321,12 @@ impl AppState {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
-        // A Ctrl+S followed by an already buffered Enter can only restore
-        // the draft. Even a held Enter must wait for new deliberate input.
-        if key.code == KeyCode::Enter
-            && !shift
-            && !alt
+        // Restoration cannot immediately turn into a send, another steer,
+        // or automatic follow-up through typeahead or held shortcuts.
+        let submits = (key.code == KeyCode::Enter && !shift && !alt)
+            || (key.code == KeyCode::F(8) && key.modifiers.is_empty())
+            || (ctrl && !alt && matches!(key.code, KeyCode::Char('s' | 'S' | 'q' | 'Q')));
+        if submits
             && self.overlay.is_none()
             && self.prompt_available()
             && self
@@ -635,6 +636,9 @@ impl AppState {
             && key.modifiers == KeyModifiers::CONTROL
             && matches!(key.code, KeyCode::Char('s' | 'S'))
         {
+            if let Some(receipt) = self.pending_steer_id() {
+                return vec![Effect::PendingSteer(receipt)];
+            }
             if let (Some(item), Some(session)) = (self.recoverable_steer(), self.session_id) {
                 return vec![Effect::RestoreSteer {
                     session,
@@ -1267,6 +1271,14 @@ impl AppState {
             }
             return;
         }
+        if let Overlay::PendingSteers(menu) = &mut self.overlay {
+            match kind {
+                MouseEventKind::ScrollUp => menu.navigate(-1),
+                MouseEventKind::ScrollDown => menu.navigate(1),
+                _ => {}
+            }
+            return;
+        }
         if let Overlay::Aside(menu) = &mut self.overlay {
             menu.wheel(kind);
             return;
@@ -1856,6 +1868,9 @@ impl AppState {
 
     fn handle_overlay_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         self.reset_interrupt();
+        if matches!(self.overlay, Overlay::PendingSteers(_)) {
+            return self.pending_steer_key(key);
+        }
         if self.settings_key(key) {
             return Vec::new();
         }

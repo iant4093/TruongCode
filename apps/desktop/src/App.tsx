@@ -193,6 +193,7 @@ import {
   backgroundSessionShells,
   currentSteerTurn,
   queuedSteerDelivered,
+  withdrawActiveSteer,
   steerActiveTurn,
   steerPrompt,
   stopSessionTurn,
@@ -282,8 +283,12 @@ import { RecordingIndicator } from './components/RecordingIndicator';
 import { DiagnosticHistory } from './lib/diagnosticHistory';
 import { providerReport, type ProviderReport } from './lib/providerDiagnostics';
 import { PendingStop } from './lib/pendingStop';
-import { acceptedSteer, activeSteer, resolveSteer, steerOwner, type ActiveSteer } from './lib/steering';
-import { DirectSteers, steerChatDisplayed, steerText, type DirectSteer, type SteerRecovery } from './lib/steerRecovery';
+import { acceptedSteer, activeSteer, resolveSteer, sameSteerTurn, steerOwner, type ActiveSteer } from './lib/steering';
+import {
+  canQueueWithdrawn, DirectSteers, pendingSteers, steerChatDisplayed, steerText,
+  type DirectSteer, type PendingSteer, type SteerRecovery,
+} from './lib/steerRecovery';
+import { PendingSteers } from './components/PendingSteers';
 import { SteerDelivery, type DeliveryAction, type QueueSteer } from './lib/queueSteer';
 import { GoalDialog, GoalIndicator, useGoalStatus } from './components/GoalDialog';
 import { goalIntent, goalTarget, sameGoalTarget, type GoalSession } from './lib/goal';
@@ -771,6 +776,7 @@ import {
   sameQueueTarget,
   canSteerQueued,
   matchesSavedQueues,
+  saveQueueAppend,
   FOLLOWUPS_STORAGE_KEY,
   loadQueueStore,
   parseQueueStore,
@@ -951,6 +957,7 @@ import {
   applyAgentEvent,
   beginOptimisticTurn,
   beginSteerTurn,
+  removePendingSteer,
   commandFailed,
   dismissAlert,
   dismissLedgerNotice,
@@ -2279,6 +2286,9 @@ export function App() {
   const pendingStop = useRef<PendingStop | null>(null);
   const steeringInFlight = useRef(new Set<string>());
   const [directSteers] = useState(() => new DirectSteers());
+  const withdrawnFocus = useRef<{ owner: number; key: number } | null>(null);
+  const recoverySummary = useRef<HTMLElement>(null);
+  const [withdrawals, setWithdrawals] = useState<readonly PendingSteer[]>([]);
   const [steerRecoveries, setSteerRecoveries] = useState(directSteers.recovery);
   useLayoutEffect(() => () => directSteers.clear(), [directSteers]);
   const stopConfirmations = useRef(new Set<number>());
@@ -4482,6 +4492,7 @@ export function App() {
   // broadcasts before any visible-session filtering and use one final
   // persistence check if the turn ended without a matching injection.
   function observeDirectSteer(entry: DirectSteer, action: DeliveryAction) {
+    syncWithdrawals();
     if (action === 'delivered') {
       const late = directSteers.recovery.find(old => old === entry);
       if (!directSteers.pending.delete(entry) && !late) return;
@@ -4511,7 +4522,90 @@ export function App() {
       !s.board.cancelling && !sendInFlightRef.current && canRestoreDraft(s, entry.restore);
   }
 
-  async function resolveDirectSteer(entry: SteerRecovery, action: 'copy' | 'restore' | 'discard') {
+  function syncWithdrawals() {
+    const rows = pendingSteers(directSteers.pending, queueSteersRef.current.values());
+    setWithdrawals((old) => old.length === rows.length && old.every((row, index) =>
+      row.entry === rows[index].entry && row.withdrawal === rows[index].withdrawal) ? old : rows);
+  }
+
+  async function withdrawSteer(row: PendingSteer, active: ActiveSteer | null) {
+    const cur = ref.current;
+    const { entry, withdrawal } = row;
+    const { delivery, target } = entry;
+    const id = target.turn.session_id;
+    const tracked = () => row.kind === 'direct' ? directSteers.pending.has(row.entry) :
+      queueSteersRef.current.get(id) === row.entry;
+    if (row.kind === 'queue' && (queueForSession(queuesRef.current, id) !== row.entry.items ||
+        !row.entry.items.includes(row.entry.item) || !canSteerQueued(row.entry.item, target.turn))) return;
+    if (!delivery || !tracked() || cur.composerOwner !== state.composerOwner ||
+        cur.preferences.activeTabId !== state.preferences.activeTabId || active !== activeSteer(cur.board) ||
+        !sameSteerTurn(active, target) || !primaryComposerAvailable(cur) || cur.shellMode || getContextMenuRequest() ||
+        cur.pendingDelete?.hiddenIds.includes(id) ||
+        !pendingSteers(directSteers.pending, queueSteersRef.current.values()).some((item) =>
+          item.entry === entry && item.withdrawal === withdrawal) ||
+        !delivery.beginWithdrawal(withdrawal)) return;
+    syncWithdrawals();
+
+    const focus = document.activeElement;
+    // A missing reply must not hold the normal post-turn delivery check forever.
+    let timeout: number | undefined;
+    let confirmed = false;
+    try {
+      confirmed = (await Promise.race([
+        withdrawActiveSteer(target.turn, withdrawal.id),
+        new Promise<false>((resolve) => { timeout = window.setTimeout(() => resolve(false), 10_000); }),
+      ])) === true;
+    } catch {
+      // Older hosts and ambiguous errors have no authority to discard a message.
+    } finally {
+      window.clearTimeout(timeout);
+    }
+    if (!tracked()) return;
+    const action = delivery.settleWithdrawal(confirmed);
+    if (action !== 'withdrawn') {
+      if (row.kind === 'direct') observeDirectSteer(row.entry, action);
+      else observeQueueSteer(row.entry, action);
+      return;
+    }
+    if (row.kind === 'queue') {
+      finishQueueSteer(row.entry, 'cancel');
+      if (sameQueueTarget(row.entry.item.target, displayedQueueTarget(ref.current.board))) {
+        pushToast('info', 'Steer withdrawn. Your message is still in the paused queue.');
+      }
+      return;
+    }
+    const direct = row.entry;
+    if (focus === document.activeElement && focus?.closest('.pending-steers')) {
+      withdrawnFocus.current = { owner: cur.composerOwner, key: direct.key };
+    }
+    retainDirectSteer(direct, 'withdrawn');
+    syncWithdrawals();
+    update((s) => {
+      if (!steerChatDisplayed(s.board, direct) ||
+          (s.board.busy && !sameSteerTurn(activeSteer(s.board), direct.target))) return s;
+      const board = removePendingSteer(s.board, withdrawal.id, delivery.prompt);
+      return board === s.board ? s : { ...s, board };
+    });
+  }
+
+  function queueWithdrawn(entry: SteerRecovery): boolean {
+    const cur = ref.current;
+    const id = entry.target.turn.session_id;
+    const target = displayedQueueTarget(cur.board);
+    if (!canQueueWithdrawn(entry) || !steerChatDisplayed(cur.board, entry) || !primaryComposerAvailable(cur) ||
+        queueControlsLocked(cur) || queues !== queuesRef.current || queueSteersRef.current.has(id) ||
+        hiddenDrainInFlightRef.current.has(id) || drainingRef.current === queueStorageKey(id) ||
+        queueForSession(queues, id).some((item) => !sameQueueTarget(item.target, target))) return false;
+
+    const next = enqueuePrompt(queues, id, entry.delivery.prompt, { target, typed: true });
+    if (!next.ok || !canSteerQueued(next.item, entry.target.turn) ||
+        !saveQueueAppend(withoutPending(queues), withoutPending(next.store))) return false;
+    pauseSteerQueue(id);
+    commitQueues(next.store, false);
+    return true;
+  }
+
+  async function resolveDirectSteer(entry: SteerRecovery, action: 'copy' | 'restore' | 'discard' | 'queue') {
     const current = () => {
       const cur = ref.current;
       return directSteers.recovery.includes(entry) && cur.composerOwner === state.composerOwner &&
@@ -4523,6 +4617,10 @@ export function App() {
     if (action === 'copy') {
       const copied = await copyToClipboard(entry.delivery.prompt, current);
       if (current()) pushToast(copied ? 'success' : 'error', copied ? 'Steer copied.' : 'Could not copy the steer.');
+      return;
+    }
+    if (action === 'queue' && !queueWithdrawn(entry)) {
+      pushToast('warning', 'Could not add to the saved queue. The withdrawn steer is still here for review.');
       return;
     }
     if (action === 'restore') {
@@ -4546,6 +4644,7 @@ export function App() {
     else map.delete(id);
     queueSteersRef.current = map;
     setQueueSteers(map);
+    syncWithdrawals();
   }
 
   function queueSteerCurrent(entry: QueueSteer) {
@@ -4602,6 +4701,7 @@ export function App() {
   }
 
   function observeQueueSteer(entry: QueueSteer, action: DeliveryAction) {
+    syncWithdrawals();
     if (!action || queueSteersRef.current.get(entry.target.turn.session_id) !== entry) return;
     if (action === 'delivered') {
       finishQueueSteer(entry, 'delivered');
@@ -10615,6 +10715,7 @@ export function App() {
       for (const id of survivors) removedIds.delete(id);
       const removed = [...removedIds];
       directSteers.clear(removedIds);
+      syncWithdrawals();
       setSteerRecoveries(directSteers.recovery);
       // Retire drafts only after the permanent delete succeeds. Pending
       // deletion, Undo, and failed requests must all keep the editor intact.
@@ -18424,6 +18525,11 @@ export function App() {
   const queueEntry = queueSession ? queueSteers.get(queueSession) : undefined;
   const queueReview = queueEntry && sameQueueTarget(queueEntry.item.target, displayedQueueTarget(board))
     ? queueEntry : undefined;
+  const withdrawalTarget = withdrawals.length && !state.shellMode &&
+    !state.pendingDelete?.hiddenIds.includes(board.activeSessionId ?? '') ? activeSteer(board) : null;
+  const withdrawalDisabled = !withdrawalTarget || !primaryComposerAvailable(state);
+  const queueWithdrawal = queueReview && withdrawalTarget ? withdrawals.find((row) =>
+    row.kind === 'queue' && row.entry === queueReview && sameSteerTurn(withdrawalTarget, row.entry.target)) : undefined;
   const queueTitle = queueTargetTurn && board.activeSession ? sessionTitle(board.activeSession) : '';
   const queueActions = useMemo(() => {
     if (!activeQueue.length) return null;
@@ -18441,6 +18547,11 @@ export function App() {
       steer: queueTargetTurn || queueReview ? {
         target: queueTargetTurn,
         review: queueReview,
+        withdrawal: queueWithdrawal ? {
+          state: queueWithdrawal.withdrawal,
+          disabled: withdrawalDisabled,
+          request: () => void withdrawSteer(queueWithdrawal, queueTargetTurn),
+        } : undefined,
         open(item: QueuedPrompt) {
           if (current() && queueTargetTurn) reviewQueueSteer({
             item, items: activeQueue, target: queueTargetTurn, title: queueTitle, owner: queueOwner,
@@ -18458,7 +18569,8 @@ export function App() {
       onClear() { if (current()) handleClearQueued(); },
       onSendNext() { if (current()) handleSendNext(); },
     };
-  }, [activeQueue, queueOwner, queueTab, queueSession, queueTargetTurn, queueReview, queueTitle]);
+  }, [activeQueue, queueOwner, queueTab, queueSession, queueTargetTurn, queueReview, queueTitle,
+    queueWithdrawal, withdrawalDisabled]);
   const runningSessionIds = runningSessionIdsOf(board);
   const hasRunning = runningSessionIds.length > 0;
   // Index only the immutable local list. Running ownership and the mutable
@@ -20760,11 +20872,22 @@ export function App() {
   const recovery = state.rejected && ownsRejectedDraft(state, state.rejected) && !state.shellMode
     ? state.rejected : null;
   const restoreBlocked = recovery && !canRestoreDraft(state, recovery);
+  const directPending = withdrawalTarget && !state.navigating && !state.workspaceBusy
+    ? withdrawals.filter((row) => row.kind === 'direct' && sameSteerTurn(withdrawalTarget, row.entry.target)) : [];
   const directReviews = state.shellMode || workerParent || state.workspaceBusy || state.navigating ||
     state.pendingDelete?.hiddenIds.includes(board.activeSessionId ?? '')
     ? [] : steerRecoveries.filter(entry => steerChatDisplayed(board, entry));
   const directReview = directReviews[0];
   const restoreSteer = directReview && canRestoreSteer(state, directReview);
+  const queueSteerRecovery = useMemo(() => directReview && canQueueWithdrawn(directReview), [directReview]);
+  useLayoutEffect(() => {
+    const focus = withdrawnFocus.current;
+    withdrawnFocus.current = null;
+    if (focus && state.composerOwner === focus.owner && focus.key === directReview?.key &&
+        document.activeElement === document.body && primaryComposerAvailable(state) && !getContextMenuRequest()) {
+      recoverySummary.current?.focus();
+    }
+  }, [directReview, state.composerOwner, steerRecoveries]);
 
   const unassigned = board.activeSessionId === null && !selectionBlocked && !state.modelPickerOpen &&
     !state.paletteOpen && !state.draft && !state.attachmentRead && !state.pendingAttachments.length &&
@@ -20852,6 +20975,10 @@ export function App() {
                 </button>
               </div>
             )}
+            {directPending.length > 0 && (
+              <PendingSteers key={'pending-steers-' + queueOwner} items={directPending} disabled={withdrawalDisabled}
+                onWithdraw={(row) => void withdrawSteer(row, withdrawalTarget)} />
+            )}
             {directReview && (
               <details className="steer-recovery" key={'steer-' + directReview.key}
                 onKeyDown={(event) => {
@@ -20861,9 +20988,10 @@ export function App() {
                     event.stopPropagation();
                   }
                 }}>
-                <summary>
+                <summary ref={recoverySummary}>
                   <span role="status">
-                    {directReview.status === 'absent' ? 'Steer not applied' : 'Steer delivery unconfirmed'}
+                    {directReview.status === 'withdrawn' ? 'Steer withdrawn'
+                      : directReview.status === 'absent' ? 'Steer not applied' : 'Steer delivery unconfirmed'}
                   </span>
                   {' · Review' + (directReviews.length > 1 ? ' (' + directReviews.length + ')' : '')}
                 </summary>
@@ -20881,6 +21009,11 @@ export function App() {
                         onClick={() => void resolveDirectSteer(directReview, 'restore')}>
                         <RotateCcw size={13} aria-hidden="true" /> Restore draft
                       </button>
+                    )}
+                    {queueSteerRecovery && (
+                      <button type="button" className="button button-quiet"
+                        disabled={queueLocked || !!queueEntry || !primaryComposerAvailable(state)}
+                        onClick={() => void resolveDirectSteer(directReview, 'queue')}>Add to paused queue</button>
                     )}
                     <button type="button" className="button button-quiet" aria-label="Copy steer text"
                       onClick={() => void resolveDirectSteer(directReview, 'copy')}>

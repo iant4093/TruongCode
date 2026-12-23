@@ -339,3 +339,206 @@ async fn rewind_refuses_to_disclose_or_follow_a_replacement_link() {
     assert_eq!(f.repository.load_messages(f.session).unwrap().len(), 2);
     f.stop().await;
 }
+
+impl ReviewHost {
+    async fn turn_preview(&self) -> Uuid {
+        let preview = self
+            .app
+            .prepare_session_turn_undo(
+                &self.session.to_string(),
+                &self.prompt.to_string(),
+                &self.workspace,
+            )
+            .await
+            .unwrap();
+        let wire = serde_json::to_value(preview).unwrap();
+        Uuid::parse_str(wire["ticket"].as_str().unwrap()).unwrap()
+    }
+    async fn undo_turn(&self, ticket: Uuid) -> Result<Value, String> {
+        self.app
+            .undo_session_turn(&self.session.to_string(), &self.prompt.to_string(), ticket)
+            .await
+            .map(|v| serde_json::to_value(v).unwrap())
+    }
+    async fn redo_ticket(&self) -> Uuid {
+        let undone = self.undo_turn(self.turn_preview().await).await.unwrap();
+        Uuid::parse_str(undone["redo"]["ticket"].as_str().unwrap()).unwrap()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turn_undo_never_falls_back_to_permanent_rewind_or_accepts_a_permanent_ticket() {
+    let f = ReviewHost::start(SPAN).await;
+    let permanent = f.ticket().await;
+    assert!(f.undo_turn(permanent).await.is_err());
+    f.unchanged("after\n", 2);
+    let reversible = f.turn_preview().await;
+    assert!(f.apply(reversible).await.is_err());
+    assert!(f.undo_turn(reversible).await.is_err());
+    let cancelled = f.turn_preview().await;
+    f.app.discard_rewind(cancelled).await;
+    assert!(f.undo_turn(cancelled).await.is_err());
+    let stale = f.turn_preview().await;
+    f.app.disconnect_reviews(false);
+    assert!(f.undo_turn(stale).await.is_err());
+    f.unchanged("after\n", 2);
+    f.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turn_undo_ipc_returns_an_inverse_scope_no_hidden_bodies_and_exactly_one_redo() {
+    const PREPARE: &str = "prepare_session_turn_undo";
+    const UNDO: &str = "undo_session_turn";
+    const REDO: &str = "redo_session_turn";
+    const DISCARD: &str = "discard_turn_redo";
+    let f = ReviewHost::start(SPAN).await;
+    let prior = f.repository.load_messages(f.session).unwrap();
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    app.manage(Arc::clone(&f.app));
+    let main = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let args = json!({"sessionId":f.session,"messageId":f.prompt,"expectedWorkspace":f.workspace});
+    let plan = invoke_ipc(&main, PREPARE, args.clone()).unwrap();
+    let ticket = &plan["ticket"];
+    let confirm = json!({"sessionId":f.session,"messageId":f.prompt,"ticket":ticket});
+    for label in ["settings", "chat-side"] {
+        let other = WebviewWindowBuilder::new(&app, label, Default::default())
+            .build()
+            .unwrap();
+        for (command, payload) in [
+            (PREPARE, args.clone()),
+            (UNDO, confirm.clone()),
+            (REDO, json!({"sessionId":f.session,"ticket":ticket})),
+            (DISCARD, json!({"ticket":ticket})),
+        ] {
+            assert_eq!(
+                invoke_ipc(&other, command, payload).unwrap_err(),
+                "This command is unavailable from this window."
+            );
+        }
+    }
+    let undone = invoke_ipc(&main, UNDO, confirm.clone()).unwrap();
+    assert_eq!(undone.as_object().unwrap().len(), 2);
+    assert_eq!(undone["snapshot"]["messages"], json!([]));
+    assert_eq!(undone["snapshot"]["session"]["id"], json!(f.session));
+    let redo = &undone["redo"];
+    assert_eq!(redo.as_object().unwrap().len(), 3);
+    assert_eq!(redo["restored_messages"], 2);
+    assert_ne!(&redo["ticket"], ticket);
+    assert_eq!(
+        redo["files"],
+        json!([
+            {"path":"edited.txt","action":"restore"},
+            {"path":"deleted.txt","action":"remove"},
+            {"path":"new.txt","action":"recreate"},
+            {"path":"absent.txt","action":"absent"},
+        ])
+    );
+    assert!(!undone.to_string().contains("change the project"));
+    assert!(!undone.to_string().contains("created content"));
+    assert!(invoke_ipc(&main, UNDO, confirm).is_err());
+    assert!(invoke_ipc(&main, REDO, json!({"sessionId":f.session,"ticket":ticket})).is_err());
+    let redo_args = json!({"sessionId":f.session,"ticket":redo["ticket"]});
+    assert!(invoke_ipc(
+        &main,
+        REDO,
+        json!({"sessionId":Uuid::new_v4(),"ticket":redo["ticket"]})
+    )
+    .is_err());
+    assert_eq!(f.fixture.read_workspace_file("edited.txt"), "before\n");
+    assert!(!f.fixture.workspace.join("new.txt").exists());
+    let restored = invoke_ipc(&main, REDO, redo_args.clone()).unwrap();
+    assert_eq!(restored["messages"][0]["id"], json!(f.prompt));
+    assert!(invoke_ipc(&main, REDO, redo_args).is_err());
+    assert_eq!(f.repository.load_messages(f.session).unwrap(), prior);
+    f.unchanged("after\n", 2);
+    assert_eq!(f.provider.request_count(), 0);
+    f.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turn_undo_redo_fails_closed_on_owner_discard_project_archive_or_message_change() {
+    for change in 0..6 {
+        let f = ReviewHost::start(SPAN).await;
+        let ticket = f.redo_ticket().await;
+        match change {
+            0 => f.app.disconnect_reviews(false),
+            1 => f.app.discard_turn_redo(ticket).await,
+            2 => f
+                .fixture
+                .write_workspace_file("edited.txt", "unrelated edit"),
+            3 => f.repository.set_session_archived(f.session, true).unwrap(),
+            4 => f
+                .fixture
+                .write_workspace_file("opencode.toml", "[permissions]\nedit='deny'\n"),
+            _ => {
+                f.repository
+                    .append_message(&test_message(
+                        f.session,
+                        Role::User,
+                        vec![MessagePart::text("later chat")],
+                        10,
+                    ))
+                    .unwrap();
+            }
+        }
+        let messages = f.repository.load_messages(f.session).unwrap();
+        assert!(
+            f.app
+                .redo_session_turn(&f.session.to_string(), ticket)
+                .await
+                .is_err(),
+            "case {change}"
+        );
+        assert_eq!(f.repository.load_messages(f.session).unwrap(), messages);
+        assert_eq!(
+            f.fixture.read_workspace_file("edited.txt"),
+            if change == 2 {
+                "unrelated edit"
+            } else {
+                "before\n"
+            }
+        );
+        assert!(!f.fixture.workspace.join("new.txt").exists());
+        f.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turn_undo_redo_keeps_a_busy_job_safe_and_revokes_the_receipt_when_leaving_the_chat() {
+    use opencode_core::background_shells::BackgroundShells;
+    let f = ReviewHost::start(SPAN).await;
+    let ticket = f.redo_ticket().await;
+    let claim = BackgroundShells::global()
+        .claim_workdir(&f.fixture.workspace)
+        .unwrap();
+    assert_eq!(
+        f.app
+            .redo_session_turn(&f.session.to_string(), ticket)
+            .await
+            .unwrap_err(),
+        "Close running terminals and jobs in this workspace before rewinding files."
+    );
+    drop(claim);
+    f.app
+        .redo_session_turn(&f.session.to_string(), ticket)
+        .await
+        .unwrap();
+    f.unchanged("after\n", 2);
+    let ticket = f.redo_ticket().await;
+    f.app.new_session().await.unwrap();
+    f.app
+        .open_session_anywhere(&f.session.to_string())
+        .await
+        .unwrap();
+    assert!(f
+        .app
+        .redo_session_turn(&f.session.to_string(), ticket)
+        .await
+        .is_err());
+    assert_eq!(f.fixture.read_workspace_file("edited.txt"), "before\n");
+    f.stop().await;
+}

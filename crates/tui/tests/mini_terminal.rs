@@ -3999,6 +3999,110 @@ fn mini_pty_folder_selection_requires_the_complete_path_before_enter() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_pending_steer_restore_and_park_are_private_and_need_fresh_input() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let cassette = root.path().join("pending-steer.jsonl");
+        let reply = include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+            .lines()
+            .nth(3)
+            .unwrap();
+        fs::write(&cassette, format!("{reply}\n{reply}\n")).unwrap();
+        let (arrived, ready) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        let server = MockCassetteServer::start_with_gate(cassette, Some((arrived, held))).await;
+        let mut term = if mini {
+            Pty::launch(root.path(), server.base_url(), &["--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), server.base_url(), &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        term.send(b"hold this response\r");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while server.request_count() == 0 {
+            term.pump();
+            assert!(Instant::now() < deadline && term.child.try_wait().unwrap().is_none());
+        }
+        tokio::time::timeout(Duration::from_secs(10), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        term.send(b"\x1b[200~PENDING_PRIVATE\x1b[201~");
+        term.wait_for_draft_frame("PENDING_PRIVATE");
+        term.send(b"\x13");
+        term.wait("Ctrl+S Review pending");
+
+        // Buffered restore and queue shortcuts cannot act on a new review.
+        term.send(b"\x13\x15\x11");
+        term.wait("Pending steer 1 of 1");
+        term.wait("PENDING_PRIVATE");
+        term.wait("Ctrl+U Restore to draft");
+        term.wait("Move to paused queue");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[3~\x1b[3~");
+        term.wait("Del again");
+        term.wait("\x1b[?25l");
+        term.resize(31, 112);
+        term.wait("Pending steer 1 of 1");
+        term.wait("Ctrl+U Restore to draft");
+        term.wait("\x1b[?25l");
+
+        // Withdraw into an editable prompt. Even a steer or queue key
+        // already inside the PTY cannot resubmit that prompt.
+        term.send(b"\x15\x13\x11\r");
+        term.wait_for_draft_frame("Restored steer");
+        term.resize(32, 108);
+        term.wait("PENDING_PRIVATE");
+        term.wait_for_draft_frame("review before sending");
+        assert_eq!(server.request_count(), 1);
+
+        // Deliberately steer again after seeing the restored text. Move
+        // only that second, newly admitted receipt to the paused queue.
+        term.send(b"\x13");
+        term.wait("Ctrl+S Review pending");
+        term.send(b"\x13");
+        term.wait("Pending steer 1 of 1");
+        term.wait("PENDING_PRIVATE");
+        term.wait("Move to paused queue");
+        term.wait("\x1b[?25l");
+        term.send(b"\x11");
+        term.wait(if mini {
+            "Working"
+        } else {
+            "Review the paused prompt"
+        });
+        term.send(b"\x18q");
+        term.wait("Queued prompts");
+        term.wait("PENDING_PRIVATE");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b");
+        term.wait(if mini { "Working" } else { "\x1b[?25l" });
+        release.send(()).unwrap();
+        term.wait(if mini { "Ready" } else { "ready" });
+        term.shutdown();
+        let requests = server.recorded_requests();
+        assert_eq!(requests.len(), 1);
+        assert!(!requests[0].body.contains("PENDING_PRIVATE"));
+        let public = Pty::primary(&term.bytes);
+        for hidden in [
+            "PENDING_PRIVATE",
+            "Ctrl+U Restore",
+            "Pending steer 1",
+            "Queued prompts",
+            "Move to paused queue",
+            "Del again",
+            "review before sending",
+        ] {
+            assert!(!public.contains(hidden), "{hidden}");
+        }
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn terminal_direct_steer_recovery_needs_a_fresh_visible_send_and_keeps_mini_private() {
     for mini in [true, false] {
         let root = tempfile::tempdir().unwrap();

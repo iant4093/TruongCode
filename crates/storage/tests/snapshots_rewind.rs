@@ -824,3 +824,295 @@ async fn rewind_deleted_script_recovers_owner_execute_without_changing_live_perm
     }
     case.assert_clean();
 }
+
+mod turn_undo {
+    use super::*;
+    use opencode_storage::snapshots::{RewindAction, TurnRedo};
+    use std::sync::Arc;
+
+    async fn stage(case: &Case, selected: Uuid) -> Arc<TurnRedo> {
+        let preview = case
+            .manager
+            .preview_rewind(&case.repo, case.review(selected))
+            .await
+            .unwrap();
+        let (outcome, redo) = case
+            .manager
+            .undo_turn(&case.repo, Arc::new(preview), || true)
+            .await
+            .unwrap();
+        assert_eq!(redo.session(), &outcome.session);
+        assert_eq!(redo.restored_messages(), outcome.removed_messages);
+        case.assert_clean();
+        Arc::new(redo)
+    }
+
+    #[tokio::test]
+    async fn exact_turn_redo_includes_current_user_edits_new_deleted_and_missing_files_once() {
+        let case = Case::new();
+        case.message(Role::User, "previous");
+        let selected = case.message(Role::User, "prompt");
+        case.write("one", "old");
+        case.write("two", "deleted");
+        case.snapshot(selected, &["one", "two", "new", "missing"])
+            .await;
+        case.write("one", "first edit");
+        fs::remove_file(case.project.join("two")).unwrap();
+        fs::write(case.project.join("new"), [0, 234, 45, 127]).unwrap();
+        let assistant = case.message(Role::Assistant, "second");
+        case.snapshot(assistant, &["one"]).await;
+        case.write("one", "latest user edit");
+        case.write("unrelated", "preserve me");
+        let messages = case.repo.load_messages(case.session.id).unwrap();
+        let snapshots = case.repo.list_snapshots(case.session.id).unwrap();
+        let redo = stage(&case, selected).await;
+        assert_eq!(case.read("one"), "old");
+        assert_eq!(case.read("two"), "deleted");
+        assert!(!case.project.join("new").exists());
+        assert_eq!(redo.restored_messages(), 2);
+        assert_eq!(
+            redo.files().collect::<Vec<_>>(),
+            [
+                ("one", RewindAction::Restore),
+                ("two", RewindAction::Remove),
+                ("new", RewindAction::Recreate),
+                ("missing", RewindAction::AlreadyAbsent),
+            ]
+        );
+        assert_eq!(
+            case.repo.load_messages(case.session.id).unwrap(),
+            messages[..1]
+        );
+        case.write("unrelated", "changed independently");
+        let restored = case
+            .manager
+            .redo_turn(&case.repo, redo.clone(), || true)
+            .await
+            .unwrap();
+        assert_eq!(restored.id, case.session.id);
+        assert!(restored.updated_at > redo.session().updated_at);
+        assert_eq!(case.read("one"), "latest user edit");
+        assert!(!case.project.join("two").exists());
+        assert_eq!(
+            fs::read(case.project.join("new")).unwrap(),
+            [0, 234, 45, 127]
+        );
+        assert!(!case.project.join("missing").exists());
+        assert_eq!(case.read("unrelated"), "changed independently");
+        assert_eq!(case.repo.load_messages(case.session.id).unwrap(), messages);
+        assert_eq!(
+            case.repo.list_snapshots(case.session.id).unwrap(),
+            snapshots
+        );
+        assert!(case
+            .manager
+            .redo_turn(&case.repo, redo, || true)
+            .await
+            .is_err());
+        assert_eq!(case.manager.ephemeral_count(), 0);
+        case.assert_clean();
+    }
+
+    #[tokio::test]
+    async fn changed_bytes_even_under_the_same_stamp_prevent_partial_file_or_message_redo() {
+        let case = Case::new();
+        let selected = case.message(Role::User, "prompt");
+        case.write("first", "before");
+        case.write("last", "initial");
+        case.snapshot(selected, &["first", "last"]).await;
+        case.write("first", "after");
+        case.write("last", "after");
+        let redo = stage(&case, selected).await;
+        let path = case.project.join("last");
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        case.write("last", "changed");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert!(case
+            .manager
+            .redo_turn(&case.repo, redo, || true)
+            .await
+            .is_err());
+        assert_eq!(case.read("first"), "before");
+        assert_eq!(case.read("last"), "changed");
+        assert!(case.repo.load_messages(case.session.id).unwrap().is_empty());
+        case.assert_clean();
+    }
+
+    #[tokio::test]
+    async fn a_late_redo_target_replacement_never_removes_unreviewed_bytes() {
+        let case = Case::new();
+        let selected = case.message(Role::User, "prompt");
+        case.write("first", "before");
+        case.snapshot(selected, &["first", "new"]).await;
+        case.write("first", "after");
+        case.write("new", "created");
+        let redo = stage(&case, selected).await;
+        let path = case.project.join("new");
+        assert!(case
+            .manager
+            .redo_turn(&case.repo, redo, move || {
+                fs::write(path, "external").unwrap();
+                true
+            })
+            .await
+            .is_err());
+        assert_eq!(case.read("first"), "before");
+        assert_eq!(case.read("new"), "external");
+        assert!(case.repo.load_messages(case.session.id).unwrap().is_empty());
+        case.assert_clean();
+    }
+
+    #[tokio::test]
+    async fn redo_does_not_cross_database_manager_archive_or_an_intervening_send() {
+        let case = Case::new();
+        let selected = case.message(Role::User, "prompt");
+        let review = Arc::new(
+            case.manager
+                .preview_rewind(&case.repo, case.review(selected))
+                .await
+                .unwrap(),
+        );
+        assert!(case
+            .manager
+            .undo_turn(&case.repo, review, || false)
+            .await
+            .is_err());
+        assert_eq!(case.repo.load_messages(case.session.id).unwrap().len(), 1);
+        let redo = stage(&case, selected).await;
+        assert_eq!(redo.files().len(), 0);
+        let other = SqliteRepository::open(case.manager.db_path()).unwrap();
+        assert!(case
+            .manager
+            .redo_turn(&other, redo.clone(), || true)
+            .await
+            .is_err());
+        let manager = GitSnapshotManager::new(
+            case.project.clone(),
+            case._temp.path().join("state"),
+            case.manager.db_path().to_path_buf(),
+        )
+        .unwrap();
+        assert!(manager
+            .redo_turn(&case.repo, redo.clone(), || true)
+            .await
+            .is_err());
+        assert!(case
+            .manager
+            .redo_turn(&case.repo, redo.clone(), || false)
+            .await
+            .is_err());
+        assert!(case.repo.load_messages(case.session.id).unwrap().is_empty());
+        case.repo
+            .set_session_archived(case.session.id, true)
+            .unwrap();
+        case.repo
+            .set_session_archived(case.session.id, false)
+            .unwrap();
+        assert!(case
+            .manager
+            .redo_turn(&case.repo, redo, || true)
+            .await
+            .is_err());
+        let second = case.message(Role::User, "later");
+        let redo = stage(&case, second).await;
+        let latest = case.message(Role::User, "new history");
+        assert!(case
+            .manager
+            .redo_turn(&case.repo, redo, || true)
+            .await
+            .is_err());
+        let messages = case.repo.load_messages(case.session.id).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].id, latest);
+        case.assert_clean();
+    }
+
+    #[tokio::test]
+    async fn deferred_commit_error_reverses_redo_and_the_original_receipt_remains_retryable() {
+        let case = Case::new();
+        let selected = case.message(Role::User, "prompt");
+        case.write("first", "before");
+        case.snapshot(selected, &["first", "new"]).await;
+        case.write("first", "after");
+        case.write("new", "added");
+        let redo = stage(&case, selected).await;
+        case.sql()
+            .execute_batch(
+                "
+            CREATE TABLE force_abort(id TEXT REFERENCES sessions(id) DEFERRABLE INITIALLY DEFERRED);
+            CREATE TRIGGER fail_redo AFTER INSERT ON messages BEGIN
+                INSERT INTO force_abort VALUES('not a session');
+            END;",
+            )
+            .unwrap();
+        let result = case
+            .manager
+            .redo_turn(&case.repo, redo.clone(), || true)
+            .await;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("FOREIGN KEY constraint failed"));
+        assert_eq!(case.read("first"), "before");
+        assert!(!case.project.join("new").exists());
+        assert!(case.repo.load_messages(case.session.id).unwrap().is_empty());
+        case.assert_clean();
+        case.sql().execute_batch("DROP TRIGGER fail_redo;").unwrap();
+        case.manager
+            .redo_turn(&case.repo, redo, || true)
+            .await
+            .unwrap();
+        assert_eq!(case.read("first"), "after");
+        assert_eq!(case.read("new"), "added");
+        case.assert_clean();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn undo_redo_rejects_link_retargeting_and_recovers_the_original_executable_mode() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let case = Case::new();
+        let selected = case.message(Role::User, "prompt");
+        fs::create_dir(case.project.join("dir")).unwrap();
+        case.snapshot(selected, &["dir/entry"]).await;
+        let path = case.project.join("dir/entry");
+        case.write("dir/entry", "script");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o750)).unwrap();
+        let redo = stage(&case, selected).await;
+        fs::rename(case.project.join("dir"), case.project.join("held")).unwrap();
+        let outside = case._temp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        symlink(&outside, case.project.join("dir")).unwrap();
+        assert!(case
+            .manager
+            .redo_turn(&case.repo, redo.clone(), || true)
+            .await
+            .is_err());
+        assert!(!outside.join("entry").exists());
+        fs::remove_file(case.project.join("dir")).unwrap();
+        fs::rename(case.project.join("held"), case.project.join("dir")).unwrap();
+        symlink(outside.join("entry"), &path).unwrap();
+        assert!(case
+            .manager
+            .redo_turn(&case.repo, redo.clone(), || true)
+            .await
+            .is_err());
+        assert!(!outside.join("entry").exists());
+        fs::remove_file(&path).unwrap();
+        case.manager
+            .redo_turn(&case.repo, redo, || true)
+            .await
+            .unwrap();
+        assert_eq!(case.read("dir/entry"), "script");
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o7777,
+            0o750
+        );
+        case.assert_clean();
+    }
+}

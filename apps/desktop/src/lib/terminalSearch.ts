@@ -9,6 +9,7 @@
 // against the terminal buffer — nothing here fakes or filters output.
 
 import type { ISearchOptions } from '@xterm/addon-search';
+import type { Terminal } from '@xterm/xterm';
 import type { ResolvedScheme } from './themes';
 import type { TerminalShortcutEvent } from './terminal';
 import {
@@ -18,6 +19,44 @@ import {
 
 /** `SearchAddon` default: at most this many matches are highlighted/counted. */
 export const TERMINAL_SEARCH_HIGHLIGHT_LIMIT = 1000;
+
+const MAX_SELECTION_BYTES = 200;
+
+/** xterm's getSelection includes scrollback and even cells concealed by
+ * SGR 8. Check the visible range and cell attributes before extracting any
+ * text. Wrapped screen rows may belong to the same logical line. */
+export function terminalSelectionQuery(
+  term: Pick<Terminal, 'cols' | 'rows' | 'buffer' | 'getSelectionPosition' | 'getSelection'>,
+): string | null {
+  try {
+    const range = term.getSelectionPosition();
+    if (!range) return null;
+    const { start, end } = range;
+    const { cols, rows, buffer: { active } } = term;
+    if (![start.x, start.y, end.x, end.y, cols, rows, active.viewportY].every(Number.isSafeInteger) ||
+        cols <= 0 || rows <= 0 || active.viewportY < 0 || start.y < active.viewportY ||
+        end.y < start.y || end.y >= active.viewportY + rows ||
+        start.x < 0 || start.x >= cols || end.x < 0 || end.x > cols) return null;
+    const span = (end.y - start.y) * cols + end.x - start.x;
+    if (span < 1 || span > MAX_SELECTION_BYTES * 2) return null;
+    for (let y = start.y; y <= end.y; y++) {
+      const line = active.getLine(y);
+      if (!line || (y > start.y && !line.isWrapped)) return null;
+      const right = y === end.y ? end.x : cols;
+      for (let x = y === start.y ? start.x : 0; x < right; x++) {
+        if (line.getCell(x)?.isInvisible() !== 0) return null;
+      }
+    }
+    const text = term.getSelection();
+    if (text.length > MAX_SELECTION_BYTES || !/[^\s\p{Default_Ignorable_Code_Point}\p{Mark}\u2800]/u.test(text) ||
+        /[\p{Cc}\p{Cs}\p{Zl}\p{Zp}\p{Bidi_Control}\u200b\u2060\ufeff]/u.test(text) ||
+        new TextEncoder().encode(text).length > MAX_SELECTION_BYTES) return null;
+    return text;
+  } catch {
+    // A closing, resized or older terminal may not expose the selection.
+    return null;
+  }
+}
 
 /** Toggles that map 1:1 onto the addon's search options. */
 export interface TerminalSearchFlags {

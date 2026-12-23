@@ -206,6 +206,8 @@ impl Preview {
             " Press Ctrl+C or Esc again to quit"
         } else if state.goal_active() {
             " Esc pauses   /goal for details"
+        } else if state.pending_steer_id().is_some() {
+            " Ctrl+S Review pending   Esc cancels"
         } else if state.busy {
             if compact {
                 " Esc cancels  Type for a follow-up"

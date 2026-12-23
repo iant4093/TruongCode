@@ -34,6 +34,17 @@ const RECOVERY: &str = concat!(
 );
 const MAX_AGE: Duration = Duration::from_secs(300);
 
+mod turn;
+use turn::RedoPreview;
+pub(super) use turn::TurnSlot;
+pub(crate) use turn::Undone;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Permanent,
+    Undo,
+}
+
 #[derive(Debug, Serialize)]
 pub(crate) struct Preview {
     ticket: Uuid,
@@ -47,7 +58,22 @@ struct FileEffect {
     action: &'static str,
 }
 
+impl FileEffect {
+    fn from_change((path, action): (&str, RewindAction)) -> Self {
+        Self {
+            path: path.to_owned(),
+            action: match action {
+                RewindAction::Restore => "restore",
+                RewindAction::Recreate => "recreate",
+                RewindAction::Remove => "remove",
+                RewindAction::AlreadyAbsent => "absent",
+            },
+        }
+    }
+}
+
 struct Owner {
+    action: Action,
     ticket: Uuid,
     session: SessionOwner,
     message: Uuid,
@@ -68,20 +94,7 @@ impl Slot {
     }
 
     pub(super) fn current(&self, state: &Inner) -> bool {
-        !state.retired
-            && !state.display_switching
-            && state
-                .session
-                .as_ref()
-                .is_some_and(|row| self.owner.session.matches(row))
-            && state
-                .runtime
-                .as_ref()
-                .is_some_and(|rt| self.owner.runtime.ptr_eq(&Arc::downgrade(rt)))
-            && state.runner.as_ref().is_some_and(|runner| {
-                self.owner.runner.ptr_eq(&Arc::downgrade(runner)) && !runner.is_cancelled()
-            })
-            && !state.session_turn_busy(self.owner.session.id)
+        self.owner.current(state)
             && self
                 .ready
                 .as_ref()
@@ -90,6 +103,23 @@ impl Slot {
 }
 
 impl Owner {
+    fn current(&self, state: &Inner) -> bool {
+        !state.retired
+            && !state.display_switching
+            && state
+                .session
+                .as_ref()
+                .is_some_and(|row| self.session.matches(row))
+            && state
+                .runtime
+                .as_ref()
+                .is_some_and(|rt| self.runtime.ptr_eq(&Arc::downgrade(rt)))
+            && state.runner.as_ref().is_some_and(|runner| {
+                self.runner.ptr_eq(&Arc::downgrade(runner)) && !runner.is_cancelled()
+            })
+            && !state.session_turn_busy(self.session.id)
+    }
+
     fn active(&self, app: &AppRuntime, rt: &Arc<Runtime>) -> bool {
         app.review_window.load(Ordering::Acquire) == self.document
             && !app.watch_shutdown.load(Ordering::Acquire)
@@ -282,6 +312,17 @@ impl AppRuntime {
         message_id: &str,
         workspace: Option<&str>,
     ) -> Result<Preview, String> {
+        self.prepare_history_change(session_id, message_id, workspace, Action::Permanent)
+            .await
+    }
+
+    async fn prepare_history_change(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        workspace: Option<&str>,
+        action: Action,
+    ) -> Result<Preview, String> {
         let session = parse_session_id(session_id)?;
         let message = parse_message_id(message_id)?;
         let _permit = self.rewind_previews.try_acquire().map_err(|_| CHANGED)?;
@@ -321,6 +362,7 @@ impl AppRuntime {
                 return Err(CHANGED.into());
             }
             let owner = Arc::new(Owner {
+                action,
                 session: SessionOwner::capture(row),
                 message,
                 ticket: Uuid::new_v4(),
@@ -347,18 +389,7 @@ impl AppRuntime {
         let reply = Preview {
             ticket: owner.ticket,
             removed_messages: checked.review().removed_messages(),
-            files: checked
-                .files()
-                .map(|(path, action)| FileEffect {
-                    path: path.to_owned(),
-                    action: match action {
-                        RewindAction::Restore => "restore",
-                        RewindAction::Recreate => "recreate",
-                        RewindAction::Remove => "remove",
-                        RewindAction::AlreadyAbsent => "absent",
-                    },
-                })
-                .collect(),
+            files: checked.files().map(FileEffect::from_change).collect(),
         };
         let mut state = self.inner.lock().await;
         if state.transitioning
@@ -395,6 +426,18 @@ impl AppRuntime {
         message_id: &str,
         ticket: Option<Uuid>,
     ) -> Result<WorkspaceSnapshot, String> {
+        self.confirm_history_change(session_id, message_id, ticket, Action::Permanent)
+            .await
+            .map(|(snapshot, _)| snapshot)
+    }
+
+    async fn confirm_history_change(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        ticket: Option<Uuid>,
+        action: Action,
+    ) -> Result<(WorkspaceSnapshot, Option<RedoPreview>), String> {
         let session = parse_session_id(session_id)?;
         let message = parse_message_id(message_id)?;
         let ticket = ticket.ok_or(CHANGED)?;
@@ -406,16 +449,30 @@ impl AppRuntime {
                 host.discard_rewind(ticket).await;
                 return Err(reason);
             }
-            let result = host.apply_rewind(session, message, ticket).await;
+            let result = host.apply_rewind(session, message, ticket, action).await;
             host.end_transition().await;
-            result?;
-            host.snapshot().await
+            let redo = result?;
+            let snapshot = host.snapshot().await?;
+            if snapshot
+                .session
+                .as_ref()
+                .is_none_or(|row| row.id != session)
+            {
+                return Err(CHANGED.into());
+            }
+            Ok((snapshot, redo))
         })
         .await
         .map_err(|_| CHANGED)?
     }
 
-    async fn apply_rewind(&self, session: Uuid, message: Uuid, ticket: Uuid) -> Result<(), String> {
+    async fn apply_rewind(
+        &self,
+        session: Uuid,
+        message: Uuid,
+        ticket: Uuid,
+        action: Action,
+    ) -> Result<Option<RedoPreview>, String> {
         let (runtime, owner, at, preview) = {
             let mut state = self.inner.lock().await;
             if state
@@ -427,6 +484,7 @@ impl AppRuntime {
             }
             let slot = state.rewind.take().ok_or(CHANGED)?;
             if !slot.current(&state)
+                || slot.owner.action != action
                 || slot.owner.session.id != session
                 || slot.owner.message != message
             {
@@ -450,42 +508,71 @@ impl AppRuntime {
         let host = self.handle.upgrade().ok_or(CHANGED)?;
         let rt = runtime.clone();
         let checked = preview.clone();
-        let result = runtime
-            .snapshot_manager
-            .confirm_rewind(&runtime.repository, preview, move || {
-                at.elapsed() < MAX_AGE && owner.allowed(&host, &rt, checked.review()).is_ok()
-            })
-            .await;
+        let plan = owner.clone();
+        let allowed =
+            move || at.elapsed() < MAX_AGE && plan.allowed(&host, &rt, checked.review()).is_ok();
+        let manager = &runtime.snapshot_manager;
+        let result = match action {
+            Action::Permanent => manager
+                .confirm_rewind(&runtime.repository, preview.clone(), allowed)
+                .await
+                .map(|o| (o, None)),
+            Action::Undo => manager
+                .undo_turn(&runtime.repository, preview.clone(), allowed)
+                .await
+                .map(|(o, redo)| (o, Some(redo))),
+        };
         // Failed installs can change freshness even after compensation.
         runtime.file_tracker.clear();
-        let outcome = result.map_err(|error| {
-            if error
-                .to_string()
-                .contains("Could not restore every previous file. Recovery files are in ")
-            {
-                RECOVERY
-            } else {
-                CHANGED
-            }
-        })?;
+        let (outcome, redo) = result.map_err(restore_error)?;
+        let mut state = self
+            .refresh_restored_chat(&runtime, outcome.session)
+            .await?;
+        let Some(redo) = redo else {
+            return Ok(None);
+        };
+        if !owner.current(&state) || !owner.active(self, &runtime) {
+            return Err(CHANGED.into());
+        }
+        let slot = TurnSlot::new(owner, preview, redo);
+        let reply = slot.preview();
+        state.turn_redo = Some(slot);
+        Ok(Some(reply))
+    }
+
+    async fn refresh_restored_chat(
+        &self,
+        runtime: &Runtime,
+        row: opencode_storage::repository::SessionRecord,
+    ) -> Result<tokio::sync::MutexGuard<'_, Inner>, String> {
+        let session = row.id;
         self.sink.refresh_session(session);
         runtime
             .snapshot_history
             .clear_session(&runtime.snapshot_manager, session);
         let mut state = self.inner.lock().await;
+        state.rewind = None;
+        state.turn_redo = None;
         if state.retired {
             return Err("the TruongCode runtime has been shut down".into());
         }
-        if state
-            .session
-            .as_ref()
-            .is_some_and(|s| s.id == outcome.session.id)
-        {
-            state.session = Some(outcome.session);
+        if state.session.as_ref().is_some_and(|s| s.id == row.id) {
+            state.session = Some(row);
             state.outlines = Default::default();
             state.tree_owner = None;
             state.review_export = Default::default();
         }
-        Ok(())
+        Ok(state)
+    }
+}
+
+fn restore_error(error: opencode_core::SnapshotError) -> &'static str {
+    if error
+        .to_string()
+        .contains("Could not restore every previous file. Recovery files are in ")
+    {
+        RECOVERY
+    } else {
+        CHANGED
     }
 }

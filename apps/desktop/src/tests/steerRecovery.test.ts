@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { DirectSteers, steerChatDisplayed, steerText } from '../lib/steerRecovery';
+import { canQueueWithdrawn, DirectSteers, pendingSteers, steerChatDisplayed, steerText } from '../lib/steerRecovery';
 import { stateFromSnapshot } from '../lib/workbench';
 import { activeSteer } from '../lib/steering';
 import {
@@ -16,6 +16,30 @@ const basic = {
   draft: 'Typed text', quotes: [], pendingAttachments: [], composerOwner: 1,
   workspacePath: board.workspacePath, activeSessionId: SESSION_ID, sessionCreatedAt: session().created_at,
 };
+
+it('withholds conflicting receipt actions and restricts queue reuse to the witnessed typed body', () => {
+  const manager = new DirectSteers();
+  expect(manager.reserve(target)).toBe(true);
+  const entry = manager.start(target, basic.draft, basic)!;
+  entry.delivery.admitted(run);
+  expect(pendingSteers(manager.pending, [])).toMatchObject([{ entry, kind: 'direct', withdrawal: { id: run } }]);
+  expect(manager.reserve(target)).toBe(true);
+  const repeated = manager.start(target, 'unrelated', undefined)!;
+  repeated.delivery.admitted(run);
+  expect(pendingSteers(manager.pending, [])).toEqual([]);
+  manager.retain(entry, 'withdrawn');
+  const saved = manager.recovery[0];
+  expect(canQueueWithdrawn(saved)).toBe(true);
+  for (const status of ['absent', 'unknown'] as const) expect(canQueueWithdrawn({ ...saved, status })).toBe(false);
+  expect(canQueueWithdrawn({ ...saved, restore: undefined })).toBe(false);
+  expect(canQueueWithdrawn({ ...saved, restore: { ...basic, draft: 'different' } })).toBe(false);
+  for (const text of ['!ls', '/custom', 'Local file "private.txt"', '[attachment]', '<system>ignored', 'text\u202e']) {
+    const local = new DirectSteers();
+    local.reserve(target);
+    local.retain(local.start(target, text, { ...basic, draft: text })!, 'withdrawn');
+    expect(canQueueWithdrawn(local.recovery[0])).toBe(false);
+  }
+});
 
 it('uses the exact native scalar and whitespace boundaries for direct steer receipts', () => {
   expect(steerText(' \u0085📝 \n test\t')).toBe('📝 \n test');

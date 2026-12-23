@@ -33,6 +33,9 @@
 //!   decision fails with [`SteerError::NotRunning`] (or
 //!   [`SteerError::Stopping`] while cancellation is draining) and nothing is
 //!   persisted, so the caller can queue it as a follow-up without loss.
+//! * A caller may [withdraw](super::AgentRunner::withdraw_pending_steer)
+//!   an accepted receipt until a step boundary claims it. Withdrawing one
+//!   prompt leaves the remaining queue in its original order.
 //! * **Stop/cancel:** cancellation clears every pending un-injected steer;
 //!   they are never persisted. Steers that were already injected before the
 //!   stop stay in the transcript like any other user message.
@@ -172,6 +175,18 @@ impl SteerState {
         Ok(message)
     }
 
+    /// Removal and both boundary drains run under the same queue lock.
+    /// Keep the remaining prompts in their original order.
+    pub(crate) fn withdraw(&mut self, id: Uuid) -> bool {
+        if !self.accepting {
+            return false;
+        }
+        let Some(index) = self.queue.iter().position(|message| message.id == id) else {
+            return false;
+        };
+        self.queue.remove(index).is_some()
+    }
+
     /// Drain every pending steer in FIFO order (used at a step boundary).
     pub(crate) fn take_pending(&mut self) -> Vec<SteerMessage> {
         self.queue.drain(..).collect()
@@ -231,8 +246,12 @@ impl SteerChannel {
     /// Register before inspecting the queue so a concurrent steer cannot
     /// slip between the pending check and suspension.
     pub(crate) async fn wait_for_input(&self) {
-        let notification = self.submitted.notified();
-        if self.with(|state| state.pending()) == 0 {
+        loop {
+            let notification = self.submitted.notified();
+            if self.with(|state| state.pending()) > 0 {
+                return;
+            }
+            // The prompt may have been withdrawn before this task woke.
             notification.await;
         }
     }
@@ -292,6 +311,63 @@ mod tests {
             vec!["first", "second"]
         );
         assert!(state.take_pending().is_empty(), "drained once only");
+    }
+
+    #[tokio::test]
+    async fn passive_waits_recheck_after_withdrawal_or_another_claim() {
+        let channel = SteerChannel::new();
+        channel.with(|state| state.begin(3));
+        let mut one = std::pin::pin!(channel.wait_for_input());
+        let mut two = std::pin::pin!(channel.wait_for_input());
+        assert!(futures::poll!(one.as_mut()).is_pending());
+        assert!(futures::poll!(two.as_mut()).is_pending());
+        let discard = channel.submit("withdraw").unwrap();
+        assert!(channel.with(|state| state.withdraw(discard.id)));
+        assert!(futures::poll!(one.as_mut()).is_pending());
+        assert!(futures::poll!(two.as_mut()).is_pending());
+
+        let first = channel.submit("first").unwrap();
+        assert!(futures::poll!(one.as_mut()).is_ready());
+        assert_eq!(channel.with(SteerState::take_pending), vec![first]);
+        assert!(futures::poll!(two.as_mut()).is_pending());
+        let next = channel.submit("next").unwrap();
+        assert!(futures::poll!(two.as_mut()).is_ready());
+        assert_eq!(channel.with(SteerState::take_pending), vec![next]);
+    }
+
+    #[test]
+    fn either_boundary_or_withdrawal_can_claim_the_middle_prompt_once() {
+        for final_step in [false, true] {
+            let channel = SteerChannel::new();
+            channel.with(|state| state.begin(3));
+            let first = channel.submit("first").unwrap();
+            let middle = channel.submit("middle").unwrap();
+            let last = channel.submit("last").unwrap();
+            let start = std::sync::Barrier::new(2);
+            let (withdrawn, claimed) = std::thread::scope(|threads| {
+                let withdrawal = threads.spawn(|| {
+                    start.wait();
+                    channel.with(|state| state.withdraw(middle.id))
+                });
+                start.wait();
+                let claimed = channel.with(|state| {
+                    if final_step {
+                        state.take_or_close().unwrap()
+                    } else {
+                        state.take_pending()
+                    }
+                });
+                (withdrawal.join().unwrap(), claimed)
+            });
+            assert!(!channel.with(|state| state.withdraw(middle.id)));
+            let expected = if withdrawn {
+                vec![first, last]
+            } else {
+                vec![first, middle, last]
+            };
+            assert_eq!(claimed, expected);
+            assert_eq!(channel.with(|state| state.pending()), 0);
+        }
     }
 
     #[test]

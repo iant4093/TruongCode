@@ -1434,6 +1434,20 @@ impl AgentRunner {
         })
     }
 
+    /// Withdraw this exact pending prompt before the turn claims it.
+    ///
+    /// A successful withdrawal guarantees this runner will neither persist
+    /// nor inject that prompt. The current step may already have observed
+    /// the interruption. A false result gives no delivery guarantee. Check
+    /// the original receipt before offering any replay.
+    pub fn withdraw_pending_steer(&self, receipt: SteerReceipt) -> bool {
+        self.steer.with(|state| {
+            self.session_id() == receipt.session_id
+                && !self.is_cancelled()
+                && state.withdraw(receipt.message_id)
+        })
+    }
+
     /// Number of accepted steers still waiting for the next step boundary.
     pub fn pending_steers(&self) -> usize {
         self.steer.with(|state| state.pending())
@@ -1875,24 +1889,19 @@ impl AgentRunner {
             // (the session/shells were removed, an inline bash_wait/bash_kill
             // claimed the notice, or a racing user turn already consumed it),
             // finish cleanly without a provider call so the previous user
-            // prompt is never answered twice. A steer accepted in the tiny
-            // window before this boundary still keeps the turn alive so the
-            // user's text is delivered rather than dropped.
-            if prompt.is_none()
-                && steps == 0
-                && persisted_notices == 0
-                && self.steer.with(|state| state.pending()) == 0
-            {
-                return Ok(self.finish_turn(0, TurnStopReason::Completed, None));
-            }
-
-            // T55: step boundary. Inject steers that were accepted while the
-            // previous step ran (after its tool results / compaction were
-            // persisted, and before this step's provider request is built) so
-            // they are normal user messages in history and visible to the
-            // model. The first iteration covers a steer submitted before the
-            // very first provider call.
-            let pending = self.steer.with(|state| state.take_pending());
+            // prompt is never answered twice. Claim or close atomically. A
+            // withdrawal between counting and draining could otherwise
+            // leave this turn with no input and still spend a provider call.
+            let pending = if prompt.is_none() && steps == 0 && persisted_notices == 0 {
+                let Some(pending) = self.steer.with(|state| state.take_or_close()) else {
+                    return Ok(self.finish_turn(0, TurnStopReason::Completed, None));
+                };
+                pending
+            } else {
+                // T55: inject prompts submitted during the previous step or
+                // before the first provider request, in order.
+                self.steer.with(|state| state.take_pending())
+            };
             if !pending.is_empty() {
                 if let Some(active) = goal.take() {
                     active.steered();

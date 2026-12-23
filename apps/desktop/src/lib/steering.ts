@@ -32,6 +32,13 @@ export function activeSteer(board: WorkbenchState): ActiveSteer | null {
     board.mode === slot.mode && sameOwner(steerOwner(board), slot.turn) ? slot : null;
 }
 
+/** Leaving a chat releases its display slot. A new slot can present the
+ * same outstanding receipt only after revalidating the entire route. */
+export function sameSteerTurn(active: ActiveSteer | null, target: ActiveSteer): boolean {
+  return !!active && sameOwner(active.turn, target.turn) && active.turn.turn_id === target.turn.turn_id &&
+    active.model === target.model && active.mode === target.mode && active.agent === target.agent;
+}
+
 function validId(id: unknown): id is string {
   return typeof id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id) &&
     id !== '00000000-0000-0000-0000-000000000000';

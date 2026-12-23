@@ -1566,6 +1566,16 @@ export function steerActiveTurn(target: SteerTurn, prompt: string): Promise<Stee
   return invoke<SteerPromptResult>('steer_active_turn', { request: { ...target, prompt } });
 }
 
+/** Only the displayed primary run may withdraw its own unclaimed receipt. */
+export function withdrawActiveSteer(target: SteerTurn, messageId: string): Promise<boolean> {
+  return invoke<boolean>('withdraw_active_steer', {
+    request: {
+      workspace_path: target.workspace_path, session_id: target.session_id, created_at: target.created_at,
+      turn_id: target.turn_id, message_id: messageId,
+    },
+  });
+}
+
 /** One exact delivery check when a finished run's injection event was missed. */
 export function queuedSteerDelivered(owner: SteerOwner, messageId: string, prompt: string): Promise<boolean | null> {
   return invoke<boolean | null>('queued_steer_delivered', {

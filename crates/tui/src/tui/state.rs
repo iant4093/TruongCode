@@ -234,6 +234,8 @@ pub enum Effect {
     /// Request admission of the displayed draft to the active parent turn.
     /// The host clears the draft only after the runner accepts it.
     Steer { session: Uuid },
+    /// A receipt or single-use withdrawal ticket from a physical key.
+    PendingSteer(Uuid),
     /// Bring one unconfirmed direct steer back to its own idle chat.
     RestoreSteer { session: Uuid, receipt: Uuid },
     /// Transfer only the foreground shells visible when the key was pressed.
@@ -756,6 +758,14 @@ pub(super) struct SteerDraft {
     selection: edit::Selection,
     marks: marks::Marks,
     external: bool,
+}
+
+impl SteerDraft {
+    /// A paused plain-text row cannot preserve external input or privacy
+    /// marks. Such a draft can still be restored intact for local editing.
+    pub(super) fn portable(&self) -> bool {
+        !self.external && !self.marks.memory_only && self.marks.mcp_pin.is_none()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1550,6 +1560,8 @@ pub enum Overlay {
     Fast(Box<FastReview>),
     /// Local, paused prompt queue. Never holds the queued prompts themselves.
     Queue(super::queue::QueueMenu),
+    /// Private, local options for an accepted mid-turn instruction.
+    PendingSteers(Box<super::queue::withdraw::Menu>),
     /// Local background shells for the displayed primary chat.
     Jobs(Box<jobs::Menu>),
     /// Worker metadata only. The host keeps any live cancellation handles.
@@ -1717,6 +1729,7 @@ impl Overlay {
                 | Overlay::Workspaces(_)
                 | Overlay::Tabs { .. }
                 | Overlay::Queue(_)
+                | Overlay::PendingSteers(_)
                 | Overlay::Media(_)
                 | Overlay::Jobs(_)
                 | Overlay::Workers(_)
@@ -4862,7 +4875,8 @@ impl AppState {
             | Overlay::Approvals(_)
             | Overlay::Aside(_)
             | Overlay::Goal(_)
-            | Overlay::DirectoryCopy(_) => {}
+            | Overlay::DirectoryCopy(_)
+            | Overlay::PendingSteers(_) => {}
             Overlay::Media(menu) => {
                 menu.select(wrap_index(menu.selected, menu.rows.len(), delta));
             }
@@ -5061,6 +5075,7 @@ impl AppState {
             | Overlay::Credentials(_)
             | Overlay::Workspaces(_)
             | Overlay::Queue(_)
+            | Overlay::PendingSteers(_)
             | Overlay::Media(_)
             | Overlay::Jobs(_)
             | Overlay::Workers(_)

@@ -11,7 +11,7 @@ import { DRAFTS_STORAGE_KEY, draftStorageKey, loadDrafts, saveDrafts } from '../
 import { MESSAGE_ID, MESSAGE_ID_2, SESSION_ID, SESSION_ID_2, session, snapshot, userMessage } from './fixtures';
 
 const bridge = vi.hoisted(() => ({
-  invoke: vi.fn(), steer: vi.fn(), resolve: vi.fn(), run: vi.fn(), delivered: vi.fn(),
+  invoke: vi.fn(), steer: vi.fn(), withdraw: vi.fn(), resolve: vi.fn(), run: vi.fn(), delivered: vi.fn(),
   receive: null as null | ((event: { payload: AgentEvent }) => void),
 }));
 vi.mock('@tauri-apps/api/core', () => bridge);
@@ -64,6 +64,7 @@ beforeEach(() => {
   bridge.receive = null;
   commands = [];
   bridge.steer.mockReset().mockResolvedValue(accepted);
+  bridge.withdraw.mockReset().mockResolvedValue(true);
   bridge.resolve.mockReset().mockResolvedValue(run);
   bridge.delivered.mockReset().mockResolvedValue(null);
   bridge.run.mockReset().mockResolvedValue({ session_id: SESSION_ID, turn_id: run });
@@ -72,6 +73,7 @@ beforeEach(() => {
       case 'bootstrap': return displayed;
       case 'load_session': return displayed;
       case 'steer_active_turn': return bridge.steer(args);
+      case 'withdraw_active_steer': return bridge.withdraw(args);
       case 'current_steer_turn': return bridge.resolve(args);
       case 'queued_steer_delivered': return bridge.delivered(args);
       case 'steer_prompt': return accepted;
@@ -417,6 +419,258 @@ const restoreSteer = () => get('.steer-recovery .button:not(.button-quiet)') as 
 const discardSteer = () => get('[aria-label="Discard saved steer"]');
 const click = (element: HTMLElement) => act(async () => element.click());
 const steer = async (prompt: string) => { await edit(prompt); await submit(); };
+
+const withdrawal = (position = 1) => get('[aria-label="Withdraw steer ' + position + '"]');
+const withdrawQueued = () => get('[aria-label="Withdraw steer to paused queue"]');
+const addWithdrawn = () => Array.from(host.querySelectorAll<HTMLButtonElement>('.steer-recovery button'))
+  .find((button) => button.textContent === 'Add to paused queue');
+const openPending = () => act(async () => {
+  const list = get('.pending-steers') as HTMLDetailsElement;
+  list.open = true;
+  list.dispatchEvent(new Event('toggle'));
+});
+const receipt = { request: { ...owner, turn_id: run, message_id: MESSAGE_ID_2 } };
+function stallWithdrawal() {
+  let finish!: (ack: unknown) => void;
+  bridge.withdraw.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  return (ack: unknown) => act(async () => finish(ack));
+}
+
+it('withdraws one admitted direct steer, keeps its original text and never overwrites a later draft', async () => {
+  await mount();
+  const text = '  stop here\n  another line  ';
+  await steer(text);
+  await edit('My next draft');
+  expect(get('.pending-steers').textContent).not.toContain('another line');
+  expect(review()).toBeNull();
+  await openPending();
+  expect(get('.pending-steer pre').textContent).toBe(text.trim());
+  const button = withdrawal();
+  const finish = stallWithdrawal();
+  await act(async () => {
+    button.focus();
+    for (const init of [{ repeat: true }, { isComposing: true }, { shiftKey: true }]) {
+      const event = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...init });
+      button.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(true);
+    }
+    button.click();
+    button.click();
+  });
+  expect(bridge.withdraw).toHaveBeenCalledExactlyOnceWith(receipt);
+  expect(button.getAttribute('aria-disabled')).toBe('true');
+  expect(get('[data-turn-id="turn-' + MESSAGE_ID_2 + '"]')).not.toBeNull();
+  expect(review()).toBeNull();
+  await finish(true);
+  expect(get('.pending-steers')).toBeNull();
+  expect(get('[data-turn-id="turn-' + MESSAGE_ID_2 + '"]')).toBeNull();
+  expect(get('[data-turn-id="turn-' + MESSAGE_ID + '"]')).not.toBeNull();
+  expect(review().textContent).toContain('Steer withdrawn');
+  expect(document.activeElement).toBe(get('.steer-recovery summary'));
+  expect(restoreSteer().disabled).toBe(true);
+  expect(field().value).toBe('My next draft');
+  expect(queued()).toEqual([]);
+  await finishRun();
+  expect(bridge.delivered).not.toHaveBeenCalled();
+  expect(field().value).toBe('My next draft');
+  await edit('');
+  await click(restoreSteer());
+  expect(field().value).toBe(text);
+  expect(sends()).toHaveLength(1);
+});
+
+it('moves a confirmed withdrawal only by explicit choice to the unchanged, paused queue', async () => {
+  await mount();
+  await take('Remains first');
+  await steer('Move me');
+  await edit('Keep editing');
+  expect(host.querySelectorAll('.pending-steers')).toHaveLength(1);
+  expect(host.querySelectorAll('.followup-queue')).toHaveLength(1);
+  await openPending();
+  await click(withdrawal());
+  expect(queued().map((item) => item.text)).toEqual(['Remains first']);
+  await edit('Keep editing');
+  const add = addWithdrawn()!;
+  await act(async () => { add.click(); add.click(); });
+  expect(queued().map((item) => item.text)).toEqual(['Remains first', 'Move me']);
+  expect(review()).toBeNull();
+  expect(field().value).toBe('Keep editing');
+  await finishRun();
+  expect(get('.followup-queue-note').textContent).toContain('paused');
+  expect(queued()).toHaveLength(2);
+  expect(sends()).toHaveLength(1);
+});
+
+it.each(['changed', 'unavailable', 'full'])('retains a withdrawal when the queue is %s', async (reason) => {
+  await mount();
+  if (reason === 'full') for (let i = 0; i < MAX_QUEUE_ITEMS; i++) await take('Stay ' + i);
+  await steer('Hold this here');
+  await openPending();
+  await click(withdrawal());
+  if (reason === 'changed') localStorage.setItem(FOLLOWUPS_STORAGE_KEY, '{bad');
+  if (reason === 'unavailable') vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw Error('Denied'); });
+  const previous = localStorage.getItem(FOLLOWUPS_STORAGE_KEY);
+  await click(addWithdrawn()!);
+  expect(localStorage.getItem(FOLLOWUPS_STORAGE_KEY)).toBe(previous);
+  expect(get('.steer-recovery-preview').textContent).toBe('Hold this here');
+  expect(bridge.withdraw).toHaveBeenCalledOnce();
+  expect(sends()).toHaveLength(1);
+});
+
+it('withdraws a non-head queued steer without replacing, removing or auto-draining any item', async () => {
+  await mount();
+  await take('First');
+  await take('Withdraw me');
+  const original = queued();
+  const raw = localStorage.getItem(FOLLOWUPS_STORAGE_KEY);
+  await edit('Another draft');
+  await showReview(1);
+  await click(confirm());
+  await act(async () => { withdrawQueued().focus(); withdrawQueued().click(); });
+  expect(bridge.withdraw).toHaveBeenCalledExactlyOnceWith(receipt);
+  expect(withdrawQueued()).toBeNull();
+  expect(review()).toBeNull();
+  expect(field().value).toBe('Another draft');
+  expect(document.activeElement).toBe(choose(1));
+  expect(get('.followup-queue-note').textContent).toContain('paused');
+  expect(localStorage.getItem(FOLLOWUPS_STORAGE_KEY)).toBe(raw);
+  await finishRun();
+  expect(queued()).toEqual(original);
+  expect(bridge.delivered).not.toHaveBeenCalled();
+  expect(sends()).toHaveLength(1);
+});
+
+it.each(['direct', 'queued'])('gives injection precedence over a late %s withdrawal reply', async (kind) => {
+  await mount();
+  const finish = stallWithdrawal();
+  if (kind === 'direct') {
+    await steer('Claimed');
+    await openPending();
+    await click(withdrawal());
+  } else {
+    await take('Claimed');
+    await showReview();
+    await click(confirm());
+    await click(withdrawQueued());
+  }
+  expect(bridge.withdraw).toHaveBeenCalledExactlyOnceWith(receipt);
+  await inject('Claimed');
+  await finish(true);
+  expect(queued()).toEqual([]);
+  expect(review()).toBeNull();
+  expect(get('.pending-steers')).toBeNull();
+  expect(get('[data-turn-id="turn-' + MESSAGE_ID_2 + '"]')).not.toBeNull();
+  await finishRun();
+  expect(bridge.delivered).not.toHaveBeenCalled();
+  expect(sends()).toHaveLength(1);
+});
+
+it.each([true, false])('waits through turn completion for the pending withdrawal result %s', async (ack) => {
+  await mount();
+  const finish = stallWithdrawal();
+  bridge.delivered.mockResolvedValueOnce(false);
+  await steer('Wait for the receipt');
+  await openPending();
+  await click(withdrawal());
+  await finishRun();
+  expect(bridge.delivered).not.toHaveBeenCalled();
+  expect(review()).toBeNull();
+  await finish(ack);
+  expect(bridge.delivered).toHaveBeenCalledTimes(ack ? 0 : 1);
+  expect(review().textContent).toContain(ack ? 'Steer withdrawn' : 'Steer not applied');
+  expect(!!addWithdrawn()).toBe(ack);
+  expect(sends()).toHaveLength(1);
+});
+
+it.each(['refused', 'legacy', 'malformed'])('does not discard, retry or requeue a %s withdrawal', async (reason) => {
+  await mount();
+  if (reason === 'legacy') bridge.withdraw.mockRejectedValueOnce('PRIVATE unknown method');
+  else bridge.withdraw.mockResolvedValueOnce(reason === 'refused' ? false : 'true');
+  await steer('Still pending');
+  await openPending();
+  await click(withdrawal());
+  expect(withdrawal().getAttribute('aria-disabled')).toBe('true');
+  await click(withdrawal());
+  expect(bridge.withdraw).toHaveBeenCalledExactlyOnceWith(receipt);
+  expect(host.textContent).not.toContain('PRIVATE');
+  expect(review()).toBeNull();
+  expect(queued()).toEqual([]);
+  await finishRun();
+  expect(bridge.delivered).toHaveBeenCalledOnce();
+  expect(review().textContent).toContain('Steer delivery unconfirmed');
+  expect(addWithdrawn()).toBeUndefined();
+  expect(sends()).toHaveLength(1);
+});
+
+it('releases verification after a lost withdrawal response and ignores a later acknowledgement', async () => {
+  await mount();
+  const finish = stallWithdrawal();
+  await steer('One verification only');
+  await openPending();
+  vi.useFakeTimers();
+  try {
+    await click(withdrawal());
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_001); });
+    expect(withdrawal().getAttribute('aria-disabled')).toBe('true');
+    expect(bridge.delivered).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+  await finish(true);
+  await finishRun();
+  expect(bridge.delivered).toHaveBeenCalledOnce();
+  expect(review().textContent).toContain('Steer delivery unconfirmed');
+  expect(addWithdrawn()).toBeUndefined();
+  expect(queued()).toEqual([]);
+  expect(sends()).toHaveLength(1);
+});
+
+it('keeps withdrawn expanded command text in memory only', async () => {
+  commands = [{ name: 'inspect', template: 'expanded $ARGUMENTS', hint: null, description: 'Inspect', builtin: false }];
+  await mount();
+  await steer('/inspect once');
+  await openPending();
+  await click(withdrawal());
+  expect(restoreSteer()).toBeNull();
+  expect(addWithdrawn()).toBeUndefined();
+  expect(get('.steer-recovery-preview').textContent).toBe('expanded once');
+  expect(JSON.stringify(localStorage)).not.toContain('expanded once');
+  await click(discardSteer());
+  await finishRun();
+  expect(review()).toBeNull();
+  expect(queued()).toEqual([]);
+  expect(sends()).toHaveLength(1);
+});
+
+it('rejects stale receipt buttons and keeps late withdrawal only in its original chat', async () => {
+  const other = session({ id: SESSION_ID_2, title: 'Other chat' });
+  const sessions = [session(), other];
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+    openTabs: [{ id: 'First', sessionId: SESSION_ID }, { id: 'Second', sessionId: SESSION_ID_2 }],
+    activeTabId: 'First',
+  }));
+  await mount(busy({ sessions }));
+  await steer('Only in the first chat');
+  await openPending();
+  const button = withdrawal();
+  const finish = stallWithdrawal();
+  await click(button);
+  displayed = busy({ sessions, session: other, messages: [], steer_turn_id: null });
+  await click(get('[role=tab][data-tab-id="Second"]'));
+  await edit('Only in the second chat');
+  await click(button);
+  await finish(true);
+  expect(review()).toBeNull();
+  expect(get('.pending-steers')).toBeNull();
+  expect(field().value).toBe('Only in the second chat');
+  expect(document.activeElement).toBe(field());
+  expect(bridge.withdraw).toHaveBeenCalledExactlyOnceWith(receipt);
+  displayed = busy({ sessions });
+  await click(get('[role=tab][data-tab-id="First"]'));
+  expect(review().textContent).toContain('Steer withdrawn');
+  expect(get('.steer-recovery-preview').textContent).toBe('Only in the first chat');
+  expect(sends()).toHaveLength(1);
+});
 
 it('keeps a missed direct steer outside a full queue and restores it only on an explicit choice', async () => {
   await mount();

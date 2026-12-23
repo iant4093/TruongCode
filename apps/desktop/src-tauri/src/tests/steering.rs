@@ -272,3 +272,106 @@ async fn steering_cancelled_after_acceptance_confirms_absence_only_after_run_end
     host.shutdown().await;
     provider.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steering_withdrawal_only_claims_the_exact_visible_pending_receipt_and_keeps_fifo() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(write_tool_turn("approved.txt", "done\n")),
+        ScriptedTurn::new(text_turn("finished")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (host, _) = start_runtime(&fixture).await;
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    app.manage(Arc::clone(&host));
+    let main = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let session = host.new_session().await.unwrap().session;
+    let turn = host.send_prompt("start").await.unwrap().turn_id.unwrap();
+    let pending = wait_for_pending_permission(&host).await;
+    let origin = json!({"workspace_path":workspace_key(&fixture.workspace),"session_id":session.id,"created_at":session.created_at,"turn_id":turn});
+    let steer = |text: &str| {
+        let mut payload = origin.clone();
+        payload["prompt"] = json!(text);
+        let result = invoke_ipc(&main, DELIVER, json!({"request":payload})).unwrap();
+        Uuid::parse_str(result["message_id"].as_str().unwrap()).unwrap()
+    };
+    let first = steer("first visible followup");
+    let removed = steer("withdraw this exact message");
+    let last = steer("last visible followup");
+    let mut request = origin.clone();
+    request["message_id"] = json!(removed);
+    const WITHDRAW: &str = "withdraw_active_steer";
+    let args = json!({"request":request});
+    let withdraw = || invoke_ipc(&main, WITHDRAW, args.clone()).unwrap();
+    for name in ["settings", "chat-side"] {
+        let child = WebviewWindowBuilder::new(&app, name, Default::default())
+            .build()
+            .unwrap();
+        assert_eq!(
+            invoke_ipc(&child, WITHDRAW, args.clone()).unwrap_err(),
+            "This command is unavailable from this window."
+        );
+    }
+    for (key, value) in [
+        ("turn_id", json!(Uuid::new_v4())),
+        ("workspace_path", json!("/another")),
+        ("created_at", json!(session.created_at + 1)),
+        ("session_id", json!(Uuid::new_v4())),
+        ("message_id", json!(Uuid::new_v4())),
+    ] {
+        let mut wrong = args.clone();
+        wrong["request"][key] = value;
+        assert_eq!(invoke_ipc(&main, WITHDRAW, wrong).unwrap(), false);
+    }
+    let mut invalid = args.clone();
+    invalid["request"]["prompt"] = json!("secret-text");
+    assert!(!invoke_ipc(&main, WITHDRAW, invalid)
+        .unwrap_err()
+        .to_string()
+        .contains("secret-text"));
+    host.new_session().await.unwrap();
+    assert_eq!(withdraw(), false);
+    host.load_session(&session.id.to_string()).await.unwrap();
+    let repo =
+        opencode_storage::repository::SqliteRepository::open(import_file_path(&fixture)).unwrap();
+    repo.set_session_archived(session.id, true).unwrap();
+    assert_eq!(withdraw(), false);
+    repo.set_session_archived(session.id, false).unwrap();
+    assert_eq!(withdraw(), true);
+    assert_eq!(withdraw(), false);
+    let mut check = request;
+    check.as_object_mut().unwrap().remove("turn_id");
+    check["prompt"] = json!("withdraw this exact message");
+    let delivered = || invoke_ipc(&main, CHECK, json!({"request":check})).unwrap();
+    // A lost withdrawal response cannot be interpreted as a second approval.
+    assert_eq!(delivered(), Value::Null);
+    assert!(host
+        .reply_permission(&pending.id.to_string(), PermissionDecision::Allow)
+        .await
+        .unwrap());
+    let done = wait_until_idle(&host, EVENT_TIMEOUT).await;
+    assert_eq!(delivered(), false);
+    let ids = done
+        .messages
+        .iter()
+        .filter(|m| [first, last, removed].contains(&m.id))
+        .map(|m| m.id)
+        .collect::<Vec<_>>();
+    assert_eq!(ids, [first, last]);
+    for id in [first, removed, last] {
+        let mut late = args.clone();
+        late["request"]["message_id"] = json!(id);
+        assert_eq!(invoke_ipc(&main, WITHDRAW, late).unwrap(), false);
+    }
+    assert_eq!(non_title_requests(&provider).len(), 2);
+    assert!(!provider
+        .requests()
+        .iter()
+        .any(|r| r.contains("withdraw this exact message")));
+    host.shutdown().await;
+    provider.shutdown().await;
+}

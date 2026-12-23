@@ -58,7 +58,7 @@ use opencode_core::snapshot::{SnapshotError, SnapshotManager, SnapshotRecord};
 use crate::migrations::{LATEST_SCHEMA_VERSION, MIGRATIONS};
 
 mod rewind;
-pub use rewind::{RewindAction, RewindPreview};
+pub use rewind::{RewindAction, RewindPreview, TurnRedo};
 mod rewind_io;
 pub(crate) mod staging;
 
@@ -132,14 +132,7 @@ impl TreeEntry {
         live: Option<std::fs::Permissions>,
     ) -> std::io::Result<()> {
         if let Some(permissions) = live {
-            // A new inode with different bytes must never inherit special
-            // execution privileges from the previous owner or file.
-            #[cfg(unix)]
-            let permissions = {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::Permissions::from_mode(permissions.mode() & 0o777)
-            };
-            return file.set_permissions(permissions);
+            return restore_live_permissions(file, permissions);
         }
         #[cfg(unix)]
         {
@@ -149,6 +142,20 @@ impl TreeEntry {
         }
         Ok(())
     }
+}
+
+fn restore_live_permissions(
+    file: &std::fs::File,
+    permissions: std::fs::Permissions,
+) -> std::io::Result<()> {
+    // A new inode with different bytes must never inherit special
+    // execution privileges from the previous owner or file.
+    #[cfg(unix)]
+    let permissions = {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::Permissions::from_mode(permissions.mode() & 0o777)
+    };
+    file.set_permissions(permissions)
 }
 
 struct RestoreTarget {

@@ -752,6 +752,7 @@ struct Inner {
     tree_owner: Option<FilesScope>,
     outlines: file_outline::Tickets,
     rewind: Option<rewind::Slot>,
+    turn_redo: Option<rewind::TurnSlot>,
     tree_inventory: Option<Arc<crate::workspace_files::Inventory>>,
     tree_inventory_request: Uuid,
     context_picker: std::sync::Weak<local_context::Owner>,
@@ -865,6 +866,7 @@ impl Inner {
             tree_owner: None,
             outlines: Default::default(),
             rewind: None,
+            turn_redo: None,
             tree_inventory: None,
             tree_inventory_request: Uuid::nil(),
             context_picker: std::sync::Weak::new(),
@@ -953,6 +955,7 @@ impl Inner {
     /// the per-session registry and the displayed session. Call after any
     /// change to `running`, `pending_turns`, `pending_new_session` or `session`.
     fn sync_running_summary(&mut self) {
+        self.revoke_stale_turn_redo();
         if self.rewind.as_ref().is_some_and(|slot| !slot.current(self)) {
             self.rewind = None;
         }
@@ -10085,7 +10088,9 @@ impl AppRuntime {
 
     /// Leave a lifecycle transition started by [`AppRuntime::begin_transition`].
     async fn end_transition(&self) {
-        self.inner.lock().await.transitioning = false;
+        let mut state = self.inner.lock().await;
+        state.transitioning = false;
+        state.revoke_stale_turn_redo();
     }
 
     /// Subscribe to a freshly built runtime's bus and spawn its bridge.

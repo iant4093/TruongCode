@@ -25,7 +25,8 @@ import {
 } from '../lib/followups';
 import { commandOverrideSummary } from '../lib/commands';
 import type { ActiveSteer } from '../lib/steering';
-import type { QueueSteer } from '../lib/queueSteer';
+import type { QueueSteer, Withdrawal } from '../lib/queueSteer';
+import { WithdrawSteer } from './PendingSteers';
 
 const COMPACT_QUEUE = '(max-height: 560px)';
 const EDIT_TOO_LONG = 'Prompt is too long to queue.';
@@ -43,6 +44,7 @@ export interface QueuedFollowUpsProps {
   steer?: {
     target: ActiveSteer | null;
     review?: QueueSteer;
+    withdrawal?: { state: Withdrawal; disabled: boolean; request: () => void };
     open: (item: QueuedPrompt) => void;
     cancel: () => void;
     confirm: () => void;
@@ -357,6 +359,9 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
                         if (event.detail <= 1) steer.confirm();
                       }}>Steer this turn</button>
                   </div>
+                ) : steer.withdrawal ? (
+                  <WithdrawSteer queued withdrawal={steer.withdrawal.state} onWithdraw={steer.withdrawal.request}
+                    disabled={steer.withdrawal.disabled || !busy || cancelling} />
                 ) : <span role="status">Waiting for this turn to apply the message…</span>}
               </li>
             );

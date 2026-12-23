@@ -420,6 +420,135 @@ async function openSearchViaButton(): Promise<void> {
   await flush();
 }
 
+function visibleSelection(text: string, index = 0) {
+  const instance = terminal(index);
+  instance.selection = text;
+  Object.assign(instance, {
+    getSelectionPosition: () => instance.hasSelection()
+      ? { start: { x: 0, y: 0 }, end: { x: text.length, y: 0 } } : undefined,
+  });
+  Object.assign(instance.buffer.active, {
+    getLine: () => ({ isWrapped: false, getCell: () => ({ isInvisible: () => 0 }) }),
+  });
+}
+
+describe('temporary terminal selection search', () => {
+  async function remember() {
+    render();
+    await flush();
+    await openSearchViaButton();
+    typeQuery('prior');
+    clickTestId('terminal-search-regex');
+    clickTestId('terminal-search-whole-word');
+    pressInput({ key: 'Escape' });
+    await flush();
+  }
+
+  it.each(['keyboard', 'menu', 'toolbar'])('uses only a temporary literal from %s', async (source) => {
+    const clipboard = vi.spyOn(await import('../lib/clipboard'), 'readClipboardText');
+    await remember();
+    const value = ' private 🪴[ ';
+    visibleSelection(value);
+    switch (source) {
+      case 'keyboard':
+        act(() => { terminal().keyHandler?.(new KeyboardEvent('keydown', { key: 'f', ctrlKey: true })); });
+        break;
+      case 'toolbar': await openSearchViaButton(); break;
+      case 'menu':
+        act(() => {
+          byTestId('terminal-pane')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+        });
+        clickTestId('terminal-menu-find');
+        break;
+    }
+    await flush();
+    const input = searchInput()!;
+    expect(input.value).toBe(value);
+    expect(document.activeElement).toBe(input);
+    expect([input.selectionStart, input.selectionEnd]).toEqual([0, value.length]);
+    expect(input.getAttribute('aria-description')).toContain('Temporary selection search');
+    expect(searchAddon().findNextCalls.at(-1)).toMatchObject({ term: value, options: { regex: false, wholeWord: false } });
+    expect(byTestId<HTMLButtonElement>('terminal-search-regex')?.disabled).toBe(true);
+    typeQuery('edited private[');
+    clickTestId('terminal-search-case');
+    await flush();
+    expect(searchAddon().findNextCalls.at(-1)).toMatchObject({
+      term: 'edited private[', options: { caseSensitive: true, regex: false },
+    });
+    pressInput({ key: 'Escape' });
+    await openSearchViaButton();
+    expect(input.isConnected).toBe(false);
+    expect(searchInput()?.value).toBe('prior');
+    expect(searchAddon().findNextCalls.at(-1)).toMatchObject({
+      term: 'prior', options: { regex: true, caseSensitive: false, wholeWord: true },
+    });
+    expect(JSON.stringify(localStorage)).not.toContain('private');
+    expect(clipboard).not.toHaveBeenCalled();
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+  });
+
+  it.each(['tab', 'chat', 'alternate', 'hidden', 'restart', 'workspace'])(
+    'restores the previous query on %s without passing the selection to another owner', async (change) => {
+      await remember();
+      visibleSelection('selected');
+      await openSearchViaButton();
+      const input = searchInput()!;
+      expect(input.value).toBe('selected');
+      const cleared = searchAddon().clearCalls;
+      switch (change) {
+        case 'tab': clickTestId('terminal-new-tab'); break;
+        case 'chat': render({ chat: { sessionId: 'other', createdAt: 57, parentId: null } }); break;
+        case 'alternate': act(() => terminal().switchBuffer('alternate')); break;
+        case 'hidden': render({ visible: false }); render(); break;
+        case 'restart':
+          act(() => listeners.exit?.({ id: 'term-1', code: 0, signal: null }));
+          clickTestId('terminal-restart-button');
+          break;
+        case 'workspace': render({ workspacePath: '/new' }); break;
+      }
+      await flush();
+      expect(input.isConnected).toBe(false);
+      if (!searchInput()) await openSearchViaButton();
+      expect(searchInput()?.value).toBe(change === 'workspace' ? '' : 'prior');
+      expect(byTestId<HTMLButtonElement>('terminal-search-regex')?.disabled).toBe(false);
+      if (change !== 'workspace') expect(searchAddon().clearCalls).toBeGreaterThan(cleared);
+      expect(xterm.searchAddons.flatMap((addon) => addon.findNextCalls)
+        .filter((call) => call.term === 'selected')).toHaveLength(1);
+      expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+    },
+  );
+
+  it('can clear the selection and type a new query with ordinary search controls', async () => {
+    await remember();
+    visibleSelection('selected');
+    await openSearchViaButton();
+    typeQuery('');
+    expect(document.activeElement).toBe(searchInput());
+    expect(byTestId<HTMLButtonElement>('terminal-search-regex')?.disabled).toBe(false);
+    typeQuery('user typed');
+    pressInput({ key: 'Escape' });
+    await openSearchViaButton();
+    expect(searchInput()?.value).toBe('user typed');
+  });
+
+  it('skips a selection in hidden or scrolled-away cells before reading it', async () => {
+    await remember();
+    visibleSelection('offscreen');
+    const read = vi.spyOn(terminal(), 'getSelection');
+    terminal().buffer.active.viewportY = 3;
+    await openSearchViaButton();
+    expect(read).not.toHaveBeenCalled();
+    expect(searchInput()?.value).toBe('prior');
+    pressInput({ key: 'Escape' });
+    visibleSelection('hidden');
+    terminal().buffer.active.viewportY = 0;
+    byTestId('terminal-xterm')!.setAttribute('inert', '');
+    await openSearchViaButton();
+    expect(read).not.toHaveBeenCalled();
+    expect(searchInput()?.value).toBe('prior');
+  });
+});
+
 describe('Focused terminal leader', () => {
   const key = { key: 'F2', code: 'F2' };
   const next = { key: 'k', code: 'KeyK' };
@@ -1610,6 +1739,162 @@ it('drops async clipboard content when a tab number is recycled', async () => {
   expect(contractMock.writeTerminal).not.toHaveBeenCalled();
 });
 
+describe('focused terminal clipboard events', () => {
+  const ctrl = { key: 'v', code: 'KeyV', ctrlKey: true, shiftKey: true };
+  const cmd = { key: 'v', code: 'KeyV', metaKey: true };
+  const insert = { key: 'Insert', code: 'Insert', shiftKey: true };
+
+  function attachInput(index = 0, pane = index) {
+    const shell = terminal(index);
+    const host = container.querySelectorAll('[data-testid="terminal-xterm"]')[pane];
+    const field = host.appendChild(document.createElement('textarea'));
+    shell.textarea = field;
+    const input = vi.fn();
+    field.addEventListener('keydown', (event) => {
+      if (shell.keyHandler?.(event) !== false) input();
+    });
+    const unreviewed = vi.fn();
+    field.addEventListener('paste', unreviewed);
+    const paste = vi.spyOn(shell, 'paste');
+    act(() => field.focus());
+    return { field, paste, input, unreviewed };
+  }
+
+  function deliver(target: HTMLElement, text: string) {
+    const event = new Event('paste', { bubbles: true, cancelable: true });
+    const read = vi.fn(() => text);
+    Object.defineProperty(event, 'clipboardData', { value: { getData: read } });
+    act(() => { target.dispatchEvent(event); });
+    expect(event.defaultPrevented).toBe(true);
+    return read;
+  }
+
+  it.each([[ctrl, false], [cmd, true], [insert, false]] as const)(
+    'uses one native gesture for %j with blocked async clipboard access', async (shortcut, mac) => {
+      Object.defineProperty(window.navigator, 'platform', { value: mac ? 'MacIntel' : 'Win32', configurable: true });
+      const clipboard = vi.spyOn(await import('../lib/clipboard'), 'readClipboardText').mockResolvedValue(null);
+      render();
+      await flush();
+      const { field, paste, input, unreviewed } = attachInput();
+      expect(dispatchKey(field, shortcut).defaultPrevented).toBe(false);
+      expect(input).not.toHaveBeenCalled();
+      expect(deliver(field, 'one gesture')).toHaveBeenCalledExactlyOnceWith('text/plain');
+      await flush();
+      expect(clipboard).not.toHaveBeenCalled();
+      expect(unreviewed).not.toHaveBeenCalled();
+      expect(paste).toHaveBeenCalledExactlyOnceWith('one gesture');
+      expect(byTestId('terminal-notice')).toBeNull();
+      expect(document.activeElement).toBe(field);
+    },
+  );
+
+  it('keeps quoted insert with the shell and reviews native Edit menu paste once', async () => {
+    const clipboard = vi.spyOn(await import('../lib/clipboard'), 'readClipboardText').mockResolvedValue(null);
+    render();
+    await flush();
+    const { field, input, paste, unreviewed } = attachInput();
+    expect(dispatchKey(field, { ...ctrl, shiftKey: false }).defaultPrevented).toBe(false);
+    expect(input).toHaveBeenCalledOnce();
+    expect(dispatchKey(field, { ...ctrl, repeat: true }).defaultPrevented).toBe(true);
+    expect(input).toHaveBeenCalledOnce();
+    expect(deliver(field, 'first\r\nsecond\n')).toHaveBeenCalledOnce();
+    expect(paste).not.toHaveBeenCalled();
+    expect(unreviewed).not.toHaveBeenCalled();
+    expect(document.activeElement?.textContent).toBe('Cancel');
+    const confirm = document.querySelector<HTMLButtonElement>('.terminal-paste-dialog .button-danger')!;
+    act(() => confirm.click());
+    expect(paste).toHaveBeenCalledExactlyOnceWith('first\rsecond');
+    expect(clipboard).not.toHaveBeenCalled();
+  });
+
+  it.each(['blur', 'detached', 'replaced', 'chat', 'hidden', 'blocked', 'typing', 'restart', 'peer', 'project'])(
+    'rejects an old native event after %s and accepts a fresh chord on the live terminal', async (change) => {
+      const clipboard = vi.spyOn(await import('../lib/clipboard'), 'readClipboardText').mockResolvedValue(null);
+      render();
+      await flush();
+      const first = attachInput();
+      let current = first;
+      expect(dispatchKey(first.field, ctrl).defaultPrevented).toBe(false);
+      switch (change) {
+        case 'blur': act(() => { first.field.blur(); first.field.focus(); }); break;
+        case 'detached': {
+          const parent = first.field.parentElement!;
+          act(() => { first.field.remove(); parent.append(first.field); first.field.focus(); });
+          break;
+        }
+        case 'replaced': current = attachInput(); break;
+        case 'chat': render({ chat: { sessionId: 'other', createdAt: 321, parentId: null } }); render(); break;
+        case 'hidden': render({ visible: false }); render(); break;
+        case 'blocked': render({ pasteBlocked: true }); render(); break;
+        case 'typing': act(() => terminal().dataCb?.('a')); break;
+        case 'restart':
+          act(() => listeners.exit?.({ id: 'term-1', code: 0, signal: null }));
+          clickTestId('terminal-restart-button');
+          break;
+        case 'peer':
+          clickTestId('terminal-new-tab');
+          await flush();
+          current = attachInput(1);
+          break;
+        case 'project':
+          render({ workspacePath: '/another' });
+          await flush();
+          current = attachInput(1, 0);
+          break;
+      }
+      await flush();
+      act(() => current.field.focus());
+      expect(deliver(current.field, 'discarded')).not.toHaveBeenCalled();
+      expect(first.paste).not.toHaveBeenCalled();
+      expect(current.paste).not.toHaveBeenCalled();
+      expect(dispatchKey(current.field, ctrl).defaultPrevented).toBe(false);
+      expect(deliver(current.field, 'new gesture')).toHaveBeenCalledOnce();
+      expect(current.paste).toHaveBeenCalledExactlyOnceWith('new gesture');
+      expect(clipboard).not.toHaveBeenCalled();
+    },
+  );
+
+  it('protects an unrelated textarea and declines a disconnected key before any clipboard read', async () => {
+    const clipboard = vi.spyOn(await import('../lib/clipboard'), 'readClipboardText').mockResolvedValue('unrelated');
+    render();
+    await flush();
+    const { field, paste } = attachInput();
+    const sibling = field.parentElement!.appendChild(document.createElement('textarea'));
+    act(() => sibling.focus());
+    expect(deliver(sibling, 'not xterm')).not.toHaveBeenCalled();
+    expect(dispatchKey(field, ctrl).defaultPrevented).toBe(true);
+    field.remove();
+    expect(dispatchKey(field, ctrl).defaultPrevented).toBe(true);
+    expect(clipboard).not.toHaveBeenCalled();
+    expect(paste).not.toHaveBeenCalled();
+  });
+
+  it('revokes a menu clipboard fallback before reading for a different shell owner', async () => {
+    let current: (() => boolean) | undefined;
+    let finish!: (text: string) => void;
+    const read = vi.spyOn(await import('../lib/clipboard'), 'readClipboardText')
+      .mockImplementationOnce((allowed) => new Promise((resolve) => {
+        current = allowed;
+        finish = resolve;
+      }));
+    render();
+    await flush();
+    const { field, paste } = attachInput();
+    act(() => { field.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })); });
+    clickTestId('terminal-menu-paste');
+    await flush();
+    expect(read).toHaveBeenCalledOnce();
+    expect(current?.()).toBe(true);
+    render({ chat: { sessionId: 'another', createdAt: 10, parentId: null } });
+    await flush();
+    expect(current?.()).toBe(false);
+    finish('discarded');
+    await flush();
+    expect(paste).not.toHaveBeenCalled();
+    expect(container.textContent).not.toContain('discarded');
+  });
+});
+
 describe('protected terminal paste', () => {
   const dialog = () => document.querySelector<HTMLDialogElement>('.terminal-paste-dialog');
   const confirm = () => dialog()!.querySelector<HTMLButtonElement>('.button-danger')!;
@@ -1779,6 +2064,27 @@ describe('side-by-side terminal ownership', () => {
     splitAction('New terminal on the right');
     await flush();
   }
+
+  it('seeds the clicked side only and releases its literal when the peer gains focus', async () => {
+    await splitNew();
+    visibleSelection('left needle', 0);
+    visibleSelection('right needle', 1);
+    context(1);
+    clickTestId('terminal-menu-find');
+    await flush();
+    expect(searchInput()?.value).toBe('left needle');
+    expect(searchAddon(0).findNextCalls.at(-1)?.term).toBe('left needle');
+    expect(searchAddon(1).findNextCalls).toEqual([]);
+    expect(terminal(1).selection).toBe('right needle');
+    context(2);
+    clickTestId('terminal-menu-find');
+    await flush();
+    expect(searchInput()?.value).toBe('right needle');
+    expect(searchAddon(1).findNextCalls.map((call) => call.term)).toEqual(['right needle']);
+    pressInput({ key: 'Escape' });
+    await openSearchViaButton();
+    expect(searchInput()?.value).toBe('');
+  });
 
   it('keeps a bounded visual bell on its tab through split swaps, reorder and exit', async () => {
     await splitNew();

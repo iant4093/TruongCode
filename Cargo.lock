@@ -3977,6 +3977,7 @@ dependencies = [
  "tokio",
  "uuid",
  "windows-sys 0.101.0",
+ "zeroize",
 ]
 
 [[package]]

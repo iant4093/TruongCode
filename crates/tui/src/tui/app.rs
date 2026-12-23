@@ -938,6 +938,7 @@ impl Host {
         }
         match &self.state.overlay {
             Overlay::Fast(review) => !review.visible,
+            Overlay::PendingSteers(menu) => menu.screen.is_none(),
             Overlay::Credentials(form) => !form.visible,
             Overlay::Export(menu) => {
                 !menu.visible && matches!(menu.phase, super::export::Phase::Review(_))
@@ -1136,6 +1137,11 @@ impl Host {
                             bell.input(&event);
                             if self.question_screen.drawn.is_some() {
                                 self.question_screen.verify(terminal.size()?, &mut self.state);
+                            }
+                            if let Overlay::PendingSteers(menu) = &mut self.state.overlay {
+                                if menu.screen.is_some() && menu.screen != Some(terminal.size()?) {
+                                    menu.invalidate();
+                                }
                             }
                             if let Event::Mouse(mouse) = &event {
                                 // The backend may have changed size before the
@@ -1419,6 +1425,9 @@ impl Host {
             if let Overlay::Queue(menu) = &mut self.state.overlay {
                 menu.disarm_steer();
             }
+            if let Overlay::PendingSteers(menu) = &mut self.state.overlay {
+                menu.invalidate();
+            }
             if matches!(self.state.overlay, Overlay::Files { .. }) {
                 self.state.file_menu.invalidate_view();
             }
@@ -1517,6 +1526,7 @@ impl Host {
                             | Overlay::Aside(_)
                             | Overlay::Goal(_)
                             | Overlay::DirectoryCopy(_)
+                            | Overlay::PendingSteers(_)
                     )
                 {
                     self.state.close_overlay();
@@ -1585,6 +1595,9 @@ impl Host {
                                 super::clipboard::send_reviewed,
                             ))
                             .await
+                        }
+                        Effect::PendingSteer(id) if !clipboard && local => {
+                            self.pending_steer_from_key(key, id)
                         }
                         Effect::CopyDirectory(id) if !clipboard => {
                             Box::pin(self.confirm_directory_copy(
@@ -1855,6 +1868,7 @@ impl Host {
             Overlay::Diagnostics(_)
                 | Overlay::Todos(_)
                 | Overlay::Palette(_)
+                | Overlay::PendingSteers(_)
                 | Overlay::DirectoryCopy(_)
         ) && !matches!(effect, Effect::Quit | Effect::CancelTurn)
         {
@@ -2098,7 +2112,7 @@ impl Host {
             }
             Effect::CopyDebug(ticket) => self.state.copy_debug(ticket).await,
             // Only handle_terminal_event carries proof of a physical key.
-            Effect::AsideAnswer(_) | Effect::CopyDirectory(_) => {}
+            Effect::AsideAnswer(_) | Effect::CopyDirectory(_) | Effect::PendingSteer(_) => {}
             Effect::Copy(_) => self
                 .state
                 .push_notice(NoticeKind::Warning, super::clipboard::DIRECT),
@@ -2525,8 +2539,12 @@ impl Host {
             })
     }
 
-    fn queued_steer_target(&self, source: super::queue::Source) -> Option<super::queue::Target> {
-        if self.active_job != Some(source.job)
+    fn active_steer_target(
+        &self,
+        session: Uuid,
+        job: u64,
+    ) -> Option<(super::queue::Target, crate::runtime::aside::Guard)> {
+        if self.active_job != Some(job)
             || self.handoff_wait.is_some()
             || self.proposed_move.is_some()
             || self.active_clipboard.is_some()
@@ -2538,8 +2556,8 @@ impl Host {
         {
             return None;
         }
-        let owner = self.prompt_owner(source.session)?;
-        let runner = self.active_parent(source.session)?;
+        let owner = self.prompt_owner(session)?;
+        let runner = self.active_parent(session)?;
         let config = runner.config();
         if runner.is_cancelled()
             || !self.same_tab_route(runner)
@@ -2548,44 +2566,111 @@ impl Host {
             || !self
                 .state
                 .tabs
-                .find(source.session)
+                .find(session)
                 .is_some_and(|tab| tab.owns(&owner))
             || self
                 .runtime
                 .repository
-                .unarchived_session_owners(&[source.session], false)
+                .unarchived_session_owners(&[session], false)
                 .ok()?
                 != [(owner.id, owner.workspace_path.clone(), owner.created_at)]
         {
             return None;
         }
-        let text = self.state.queued()?.get(source.index)?;
         let guard = crate::runtime::aside::Guard::new(&self.runtime, &self.secret_store).ok()?;
-        if text.is_empty()
-            || text.trim() != text
-            || text.starts_with(['/', '!'])
-            || text.starts_with("[Forwarded from chat ")
-            || opencode_core::agent::contains_background_result(text)
-            || super::credentials::reserved(text)
-            || !guard.automatic(text)
-            || [&config.model.id, &config.model.provider]
-                .into_iter()
-                .map(String::as_str)
-                .chain(self.active_agent.as_deref())
-                .any(|name| {
-                    name.is_empty()
-                        || name.chars().any(super::palette::unsafe_character)
-                        || !guard.safe(name)
-                })
+        if [&config.model.id, &config.model.provider]
+            .into_iter()
+            .map(String::as_str)
+            .chain(self.active_agent.as_deref())
+            .any(|name| {
+                name.is_empty()
+                    || name.chars().any(super::palette::unsafe_character)
+                    || !guard.safe(name)
+            })
         {
             return None;
         }
-        Some(super::queue::Target {
-            owner,
-            agent: self.active_agent.clone(),
-            model: config.model.clone(),
-            route: super::aside::Route(Arc::clone(&config.provider)),
-        })
+        Some((
+            super::queue::Target {
+                owner,
+                agent: self.active_agent.clone(),
+                model: config.model.clone(),
+                route: super::aside::Route(Arc::clone(&config.provider)),
+            },
+            guard,
+        ))
+    }
+
+    fn queued_steer_target(&self, source: super::queue::Source) -> Option<super::queue::Target> {
+        let (target, guard) = self.active_steer_target(source.session, source.job)?;
+        let text = self.state.queued()?.get(source.index)?;
+        super::queue::plain_steer(text, &guard).then_some(target)
+    }
+
+    fn fresh_pending_steers(&self) -> Option<super::queue::withdraw::Menu> {
+        let job = self.active_job?;
+        let (target, guard) = self.active_steer_target(self.session_id, job)?;
+        let directory = workspace_host::directory_id(&self.runtime.workspace_root).ok()?;
+        super::queue::withdraw::Menu::new(&self.state, target, directory, job, &guard)
+    }
+
+    /// Only the terminal key path can redeem this ticket. All validation
+    /// precedes the runner's atomic claim. There is no await or subsequent
+    /// policy check that could leave a successful withdrawal without a draft.
+    fn pending_steer_from_key(&mut self, key: crossterm::event::KeyEvent, id: Uuid) {
+        use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
+        if key.kind != KeyEventKind::Press {
+            return;
+        }
+        let open = self.state.pending_steer_id() == Some(id)
+            && key.modifiers == KeyModifiers::CONTROL
+            && matches!(key.code, KeyCode::Char('s' | 'S'));
+        if !open && self.state.pending_steer_view().is_none() {
+            return;
+        }
+        let Some(fresh) = self.fresh_pending_steers() else {
+            self.state.close_overlay();
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "Cannot verify this pending steer. No instruction was withdrawn.",
+            );
+            return;
+        };
+        if open {
+            self.state.overlay = Overlay::PendingSteers(Box::new(fresh));
+            self.state.suppress_repeat = true;
+            return;
+        }
+        let Overlay::PendingSteers(menu) = &mut self.state.overlay else {
+            return;
+        };
+        let Some((receipt, action)) = menu.redeem(id, key, &fresh) else {
+            self.state.close_overlay();
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "The review changed. No instruction was withdrawn.",
+            );
+            return;
+        };
+        let session = self.session_id;
+        let removed = self.active_parent(session).is_some_and(|runner| {
+            runner.withdraw_pending_steer(opencode_core::agent::SteerReceipt {
+                session_id: session,
+                message_id: receipt,
+            })
+        });
+        if removed {
+            self.state.pending_withdrawn(session, receipt, action);
+        } else {
+            // A boundary could already own the prompt. Keep its receipt
+            // authoritative until the existing delivery check resolves it.
+            self.state.close_overlay();
+            self.state.suppress_repeat = true;
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "Could not withdraw. Check delivery before sending again.",
+            );
+        }
     }
 
     fn queued_steer(&mut self, ticket: Uuid) {
@@ -2986,6 +3071,7 @@ impl Host {
             || matches!(
                 self.state.overlay,
                 Overlay::Queue(_)
+                    | Overlay::PendingSteers(_)
                     | Overlay::Credentials(_)
                     | Overlay::Media(_)
                     | Overlay::Jobs(_)
@@ -4554,6 +4640,7 @@ impl Host {
                         | Overlay::Approvals(_)
                         | Overlay::Aside(_)
                         | Overlay::Goal(_)
+                        | Overlay::PendingSteers(_)
                         | Overlay::DirectoryCopy(_)
                 ) {
                     self.deferred_shell = Some(session_id);

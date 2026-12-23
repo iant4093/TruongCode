@@ -62,6 +62,18 @@ impl Direct {
     }
 }
 
+/// Borrow only the locally tracked drafts. A runner count or a visible
+/// message from another source does not authorize an action.
+pub(super) struct Pending<'a> {
+    pub owner: &'a SessionRecord,
+    pub directory: Option<DirectoryId>,
+    pub job: u64,
+    pub receipt: Uuid,
+    pub queued: bool,
+    pub portable: bool,
+    pub text: &'a str,
+}
+
 #[derive(Default)]
 pub(super) struct Followups {
     direct: VecDeque<Direct>,
@@ -158,6 +170,67 @@ impl Followups {
 
     pub(super) fn has_direct(&self, session: Uuid) -> bool {
         self.direct.iter().any(|item| item.owner.id == session)
+    }
+
+    pub(super) fn pending(&self, session: Uuid) -> impl Iterator<Item = Pending<'_>> {
+        let direct = self
+            .direct
+            .iter()
+            .filter(move |item| item.owner.id == session && item.delivery == Delivery::Pending)
+            .map(|item| Pending {
+                owner: &item.owner,
+                directory: Some(item.directory),
+                job: item.job,
+                receipt: item.receipt,
+                queued: false,
+                portable: item.draft.portable(),
+                text: &item.draft.text,
+            });
+        let queued = self
+            .delivery
+            .as_ref()
+            .filter(|item| item.owner.id == session)
+            .and_then(|item| {
+                Some(Pending {
+                    owner: &item.owner,
+                    directory: None,
+                    job: item.job,
+                    receipt: item.receipt,
+                    queued: true,
+                    portable: false,
+                    text: self.list(session)?.get(item.row)?,
+                })
+            });
+        direct.chain(queued)
+    }
+
+    /// A queued steer stays in its original slot. Only a direct steer has
+    /// a separate draft to transfer. Authorization and withdrawal are
+    /// synchronous under the host's exclusive access to this list.
+    pub(super) fn take_withdrawn(&mut self, session: Uuid, receipt: Uuid) -> Option<SteerDraft> {
+        if self
+            .delivery
+            .as_ref()
+            .is_some_and(|item| item.owner.id == session && item.receipt == receipt)
+        {
+            self.delivery = None;
+            self.pause();
+            return None;
+        }
+        let i = self.direct.iter().position(|item| {
+            item.owner.id == session
+                && item.receipt == receipt
+                && item.delivery == Delivery::Pending
+        })?;
+        self.direct.remove(i).map(|item| item.draft)
+    }
+
+    pub(super) fn park_withdrawn(&mut self, session: Uuid, mut draft: SteerDraft) {
+        self.pause();
+        self.drafts
+            .entry(session)
+            .or_default()
+            .push_back(std::mem::take(&mut *draft.text));
     }
 
     fn recovery(&self, tab: &Tab) -> Option<&Direct> {
@@ -398,7 +471,7 @@ impl AppState {
     }
 
     pub(super) fn restored_review(&self) -> Option<super::state::RestoredSteer> {
-        if !self.tab_idle()
+        if !self.prompt_available()
             || !self.overlay.is_none()
             || self.worker_parent.is_some()
             || self.leader_pending()
@@ -414,6 +487,31 @@ impl AppState {
         self.followups.list(self.session_id?)
     }
 
+    pub(super) fn queue_limit(&self, draft: &str) -> Option<&'static str> {
+        if draft.len() > MAX_BYTES {
+            Some("A follow-up can contain up to 16 KiB. Your draft was kept.")
+        } else if self.queued().is_some_and(|list| list.len() >= PER_SESSION) {
+            Some("Five follow-ups are already queued. Your draft was kept.")
+        } else if self
+            .followups
+            .drafts
+            .values()
+            .map(VecDeque::len)
+            .sum::<usize>()
+            + self
+                .tabs
+                .running
+                .values()
+                .map(|activity| activity.queued)
+                .sum::<usize>()
+            >= TOTAL
+        {
+            Some("Queue full. Restore pending prompts in other sessions first.")
+        } else {
+            None
+        }
+    }
+
     pub(super) fn queue_draft(&mut self, session: Uuid, job: u64) {
         let draft = self.composer.text();
         let warning =
@@ -425,25 +523,8 @@ impl AppState {
                 }
             } else if !plain_prompt(&draft) || self.has_files() || !self.overlay.is_none() {
                 "Only plain text can be queued. Your draft was kept."
-            } else if draft.len() > MAX_BYTES {
-                "A follow-up can contain up to 16 KiB. Your draft was kept."
-            } else if self.queued().is_some_and(|list| list.len() >= PER_SESSION) {
-                "Five follow-ups are already queued. Your draft was kept."
-            } else if self
-                .followups
-                .drafts
-                .values()
-                .map(VecDeque::len)
-                .sum::<usize>()
-                + self
-                    .tabs
-                    .running
-                    .values()
-                    .map(|activity| activity.queued)
-                    .sum::<usize>()
-                >= TOTAL
-            {
-                "Queue full. Restore pending prompts in other sessions first."
+            } else if let Some(warning) = self.queue_limit(&draft) {
+                warning
             } else {
                 self.followups
                     .drafts
