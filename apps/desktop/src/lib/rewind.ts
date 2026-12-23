@@ -5,7 +5,7 @@ import { visibleWorkspacePath } from './visiblePath';
 import { validAccessWorkspace } from './workspaceAccess';
 import type { WorkbenchState } from './workbench';
 
-type Display = {
+export type RewindDisplay = {
   board: WorkbenchState;
   composerOwner: number;
   composerRevision: number;
@@ -13,6 +13,7 @@ type Display = {
 };
 
 export type RewindTarget = {
+  mode?: 'undo' | 'redo';
   sessionId: string;
   createdAt: number;
   workspace: string;
@@ -28,7 +29,7 @@ export type RewindTarget = {
 
 /** A context-menu anchor must still identify exactly one saved, visible
  * turn. Reusing an ID from a different tab or a restored chat is unsafe. */
-export function rewindTarget(state: Display, messageId: string): RewindTarget | null {
+export function rewindTarget(state: RewindDisplay, messageId: string): RewindTarget | null {
   const { board } = state;
   const chat = board.activeSession;
   if (!chat || !chat.id || chat.id !== board.activeSessionId || chat.parent_id !== null ||
@@ -46,7 +47,7 @@ export function rewindTarget(state: Display, messageId: string): RewindTarget | 
   };
 }
 
-export function ownsRewind(state: Display, target: RewindTarget, committed = false): boolean {
+export function ownsRewind(state: RewindDisplay, target: RewindTarget, committed = false): boolean {
   const { board } = state;
   const chat = board.activeSession;
   return target.owner === state.composerOwner && target.tab === state.preferences.activeTabId &&
@@ -56,10 +57,18 @@ export function ownsRewind(state: Display, target: RewindTarget, committed = fal
 }
 
 export function rewindSnapshotMatches(snapshot: WorkspaceSnapshot, target: RewindTarget): boolean {
-  return snapshot?.workspace_path === target.workspace && snapshot.session?.id === target.sessionId &&
-    snapshot.session.created_at === target.createdAt && snapshot.session.parent_id === null &&
-    Array.isArray(snapshot.messages) && snapshot.messages.every(row =>
-      row?.session_id === target.sessionId && row.id !== target.messageId);
+  if (snapshot?.workspace_path !== target.workspace || snapshot.session?.id !== target.sessionId ||
+      snapshot.session.created_at !== target.createdAt || snapshot.session.parent_id !== null ||
+      !Array.isArray(snapshot.messages)) return false;
+  let anchors = 0;
+  for (const row of snapshot.messages) {
+    if (row?.session_id !== target.sessionId || !row.id || typeof row.id !== 'string') return false;
+    if (row.id === target.messageId) {
+      if (row.role !== 'user' && row.role !== 'assistant') return false;
+      anchors++;
+    }
+  }
+  return anchors === (target.mode === 'redo' ? 1 : 0);
 }
 
 export function validRewindTicket(value: unknown): value is string {

@@ -845,10 +845,39 @@ export function desktopAction(text: string): { name: string; words: string; erro
   }
   const rest = text.slice(token[0].length);
   const words = rest.trim();
+  if ((name === 'undo' || name === 'redo') && /^ +turn *$/i.test(rest)) return { name, words: 'turn' };
   if (words && (!/^\s/u.test(rest) || (name !== 'agent' && name !== 'rename'))) {
     return { name, words: '', error: 'Check the arguments for /' + name + '.' };
   }
   return { name, words };
+}
+
+/** Only an explicit argument opts into the reviewed conversation history.
+ * Bare commands remain the independent file snapshot actions. */
+export function turnCommand(input: string): 'undo' | 'redo' | null {
+  if (!/^\s*\/(?:un|re)do /i.test(input)) return null;
+  const action = desktopAction(input);
+  return action?.words === 'turn' && (action.name === 'undo' || action.name === 'redo') ? action.name : null;
+}
+
+/** A separate completion keeps a file-only command and its reviewed
+ * argument visibly distinct. Never offer it for a shadowing template. */
+export function filterCommandPopup(
+  commands: readonly ComposerCommand[], query: string, limit = MAX_SLASH_ITEMS,
+): ComposerCommand[] {
+  if (!query) return filterCommands(commands, query, limit);
+  const options = [...commands];
+  for (const name of ['undo', 'redo']) {
+    const expanded = name + ' turn';
+    if (commands.some(row => row.builtin && row.name === name) &&
+        !commands.some(row => row.name.toLowerCase() === expanded)) {
+      options.push({
+        name: expanded, builtin: true, hint: null, template: null,
+        description: name === 'undo' ? 'Review last turn' : 'Review saved changes',
+      });
+    }
+  }
+  return filterCommands(options, query, limit);
 }
 
 /** Display order of the desktop command menu. */

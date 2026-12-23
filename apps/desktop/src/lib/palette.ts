@@ -69,6 +69,8 @@ export type PaletteCommandId =
   | 'import-opencode-files'
   | 'fork-session'
   | 'delete-session'
+  | 'undo-turn'
+  | 'redo-turn'
   | 'undo'
   | 'redo'
   | 'toggle-inspector'
@@ -180,6 +182,7 @@ export interface PaletteCommandInput {
   hasOtherTabs?: boolean;
   canReopenTab?: boolean;
   snoozedCount?: number;
+  turnHistory?: { undoBlocked?: string; redoBlocked?: string };
   sectionHistory?: { undo: boolean; redo: boolean };
   closedSearchShortcut?: string;
   canCycleAgent?: boolean;
@@ -223,6 +226,8 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
   const noSession = hasSession ? undefined : 'No active session';
   const primaryOnly = noSession ?? (input.worker ? 'Open a primary chat' : undefined);
   const busyReason = busy ? 'Unavailable while a turn is running' : undefined;
+  const undoTurnBlocked = primaryOnly ?? busyReason ?? input.turnHistory?.undoBlocked;
+  const redoTurnBlocked = primaryOnly ?? busyReason ?? input.turnHistory?.redoBlocked;
   const importBlocked = busyReason ?? input.importBlocked;
   const titleBlocked = noSession ?? busyReason ?? input.titleGenerationBlocked;
   const speedBlocked = input.worker ? 'Open a primary chat' : busyReason ??
@@ -452,6 +457,24 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       disabled: !hasSession,
       disabledReason: noSession,
     },
+    ...(input.turnHistory ? [
+      {
+        id: 'undo-turn' as const,
+        label: 'Undo last turn…',
+        description: 'Review the latest request, replies and file changes',
+        keywords: ['undo turn', '/undo turn', 'rewind', 'revert', 'chat', 'message'],
+        disabled: !!undoTurnBlocked,
+        disabledReason: undoTurnBlocked,
+      },
+      {
+        id: 'redo-turn' as const,
+        label: 'Redo turn…',
+        description: 'Review the messages and files from the last Undo',
+        keywords: ['redo turn', '/redo turn', 'restore', 'chat', 'message'],
+        disabled: !!redoTurnBlocked,
+        disabledReason: redoTurnBlocked,
+      },
+    ] : []),
     {
       id: 'undo',
       label: 'Undo latest snapshot',

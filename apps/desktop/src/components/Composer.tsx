@@ -159,8 +159,9 @@ import {
   applyMention,
   buildMentionItems,
   detectComposerTrigger,
+  turnCommand,
   directoryArgument,
-  filterCommands,
+  filterCommandPopup,
   filterWorkspaceFiles,
   groupMentionItems,
   indexedDirectories,
@@ -848,7 +849,12 @@ function ComposerImpl({
   const setup = useMemo(() => setupCommand(value), [value]);
   const aside = sideCommand(value) !== null;
   const goal = goalCommand(value) !== null;
-  const review = goal ? 'Manage goal' : aside ? 'Review side question' : null;
+  const turn = useMemo(() => {
+    const name = turnCommand(value);
+    return name && commands.some(command => command.builtin && command.name === name) ? name : null;
+  }, [value, commands]);
+  const review = goal ? 'Manage goal' : aside ? 'Review side question'
+    : turn === 'undo' ? 'Review last turn' : turn === 'redo' ? 'Review Redo' : null;
   const local = !!setup || !!review;
   const draftInfo = useMemo(() => local ? null : longDraft(value), [value, local]);
   const sizeId = useId();
@@ -906,7 +912,7 @@ function ComposerImpl({
         .map((path) => ({ kind: 'directory' as const, path }));
     }
     if (trigger.kind === 'slash') {
-      return filterCommands(commands, trigger.query, MAX_SLASH_ITEMS).map((command) => ({
+      return filterCommandPopup(commands, trigger.query, MAX_SLASH_ITEMS).map((command) => ({
         kind: 'command' as const,
         command,
       }));
@@ -2230,7 +2236,8 @@ function ComposerImpl({
     event.preventDefault();
     if (binding === 'unboundEnter' || event.repeat || !hasText) return;
     if (review) {
-      if (goal && (binding === 'composerQueue' || binding === 'composerQueueFirst')) return;
+      if ((goal || turn) && (binding === 'composerQueue' || binding === 'composerQueueFirst')) return;
+      if (turn && (busy || !canSend || binding === 'composerInPlace')) return;
       if (!locked && !cancelling && !attachmentBusy && !reader.current) onSend();
       return;
     }
@@ -2923,6 +2930,14 @@ function ComposerImpl({
               : 'Use /connect without arguments. Add your key in provider setup.'}</span>
           </div>
         )}
+        {turn && (
+          <div className="composer-mcp-hint" role="status">
+            <span className="composer-popup-badge">Local</span>
+            <span>{busy ? 'Finish the running turn first.' : turn === 'undo'
+              ? 'Review the last turn and its files before undoing.'
+              : 'Review the messages and files before restoring.'}</span>
+          </div>
+        )}
         {goal && (
           <div className="composer-mcp-hint" role="status">
             <span className="composer-popup-badge">Goal</span>
@@ -3231,7 +3246,7 @@ function ComposerImpl({
                 )}
                 {review ? (
                   <button type="button" className="button composer-queue" onClick={() => onSend()}
-                    disabled={locked || cancelling || !!attachmentBusy || !!plusBusy}
+                    disabled={!!turn || locked || cancelling || !!attachmentBusy || !!plusBusy}
                     aria-label={review} title={review}>
                     <MessageSquare size={14} aria-hidden="true" />
                     <span>Review</span>

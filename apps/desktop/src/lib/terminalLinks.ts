@@ -113,6 +113,70 @@ export function terminalLinkClick(event: MouseEvent, mac: boolean): boolean {
     !event.getModifierState?.('AltGraph') && (mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey);
 }
 
+export function terminalMouseTracking(term: Terminal | undefined): boolean {
+  return (term?.modes?.mouseTrackingMode ?? 'none') !== 'none';
+}
+
+/** xterm's linkifier calls activate on mouseup, even if it also sent the
+ * press to a program. Bind one local activation to the exact release. Never
+ * cancel the application's mouse handling or retain a path, URL or event. */
+export function terminalLinkGestures(
+  term: Terminal, host: HTMLElement, mac: boolean,
+  capture: () => (() => boolean) | null,
+) {
+  const doc = host.ownerDocument;
+  const releases = new WeakMap<MouseEvent, () => boolean>();
+  let generation = 0;
+  let pending: (() => boolean) | null = null;
+  function cancel() {
+    pending = null;
+    doc.removeEventListener('mousedown', cancel, true);
+    doc.removeEventListener('mouseup', release, true);
+    doc.defaultView?.removeEventListener('blur', cancel);
+  }
+  function revoke() {
+    generation++;
+    if (pending) cancel();
+  }
+  function release(event: MouseEvent) {
+    const current = pending;
+    cancel();
+    if (current && event.target instanceof Node && host.contains(event.target) &&
+        terminalLinkClick(event, mac) && current()) releases.set(event, current);
+  }
+  function press(event: MouseEvent) {
+    if (!terminalLinkClick(event, mac) || terminalMouseTracking(term)) return;
+    const owner = capture();
+    if (!owner) return;
+    const token = ++generation;
+    pending = () => token === generation && !terminalMouseTracking(term) && owner();
+    doc.addEventListener('mousedown', cancel, true);
+    doc.addEventListener('mouseup', release, true);
+    doc.defaultView?.addEventListener('blur', cancel);
+  }
+  // A program can enable and disable tracking in a single write before
+  // release or while a link confirmation is on screen. Observe DECSET
+  // without consuming any control sequence, including combined settings.
+  const mode = term.parser?.registerCsiHandler?.({ prefix: '?', final: 'h' }, (params) => {
+    if (params.some((n) => n === 9 || n === 1000 || n === 1002 || n === 1003)) revoke();
+    return false;
+  });
+  host.addEventListener('mousedown', press, true);
+  return {
+    revoke,
+    claim(event: MouseEvent) {
+      const current = releases.get(event);
+      releases.delete(event);
+      return current?.() ? current : null;
+    },
+    dispose() {
+      revoke();
+      host.removeEventListener('mousedown', press, true);
+      mode?.dispose();
+    },
+  };
+}
+
 /** WebLinksAddon reports one-based inclusive buffer cells when hovered.
  * Match the entire token again at activation and approval. Don't retain
  * unrelated command text, which can contain private inputs. */
@@ -148,6 +212,7 @@ export function terminalFileProvider(
   term: Terminal, mac: boolean, running: () => string | null,
   open: (location: TerminalLocation, id: string, directory?: DirectoryReview) => void,
   directories?: TerminalDirectories,
+  gestures?: ReturnType<typeof terminalLinkGestures>,
 ): ILinkProvider {
   return {
     provideLinks(y, callback) {
@@ -175,10 +240,14 @@ export function terminalFileProvider(
           range: { start, end: { x: last.x + width - 1, y: last.y } },
           text: row.text.slice(match.start, match.end),
           activate(event) {
-            if (!terminalLinkClick(event, mac) || term.hasSelection() || !live()) return;
+            const gesture = gestures?.claim(event);
+            if ((gestures && !gesture) || terminalMouseTracking(term) ||
+                !terminalLinkClick(event, mac) || term.hasSelection() || !live()) return;
             event.preventDefault();
-            if (directories) open(match.location, id, { ...directory, current: live });
-            else open(match.location, id);
+            if (directories || gesture) {
+              const current = () => (gesture?.() ?? !terminalMouseTracking(term)) && live();
+              open(match.location, id, { ...directory, current });
+            } else open(match.location, id);
           },
         });
       }

@@ -144,7 +144,7 @@ impl Host {
             review.rewind.is_some()
                 || review.fork.is_none()
                     && review.source.message.is_some()
-                    && matches!(key.code, KeyCode::Char('r' | 'R'))
+                    && matches!(key.code, KeyCode::Char('r' | 'R' | 'u' | 'U'))
         }) {
             return Box::pin(self.rewind_key(key)).await;
         }

@@ -3332,6 +3332,39 @@ export interface SessionRewindPreview {
   files: { path: string; action: RewindAction }[];
 }
 
+/** A Redo receipt contains only the inverse file list and saved message
+ * count. Removed messages and file data stay in the native recovery buffer. */
+export interface TurnRedoPreview {
+  ticket: string;
+  restored_messages: number;
+  files: SessionRewindPreview['files'];
+}
+
+export interface TurnUndoResult {
+  snapshot: WorkspaceSnapshot;
+  redo: TurnRedoPreview;
+}
+
+export function prepareSessionTurnUndo(
+  sessionId: string, messageId: string, expectedWorkspace: string,
+): Promise<SessionRewindPreview> {
+  return invoke<SessionRewindPreview>('prepare_session_turn_undo', { sessionId, messageId, expectedWorkspace });
+}
+
+export function undoSessionTurn(
+  sessionId: string, messageId: string, ticket: string,
+): Promise<TurnUndoResult> {
+  return invoke<TurnUndoResult>('undo_session_turn', { sessionId, messageId, ticket });
+}
+
+export function redoSessionTurn(sessionId: string, ticket: string): Promise<WorkspaceSnapshot> {
+  return invoke<WorkspaceSnapshot>('redo_session_turn', { sessionId, ticket });
+}
+
+export function discardTurnRedo(ticket: string): Promise<void> {
+  return invoke<void>('discard_turn_redo', { ticket });
+}
+
 /** A review carries the exact saved row count and visible project-relative
  * paths. File contents, snapshots and messages stay in the host. */
 export function prepareSessionRewind(

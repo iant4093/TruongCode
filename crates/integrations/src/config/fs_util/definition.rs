@@ -1,7 +1,11 @@
 //! Manage one Settings definition below the selected scope. Pin the
 //! directory for the whole write and publish a synced, private sibling.
 //! In particular, a failed rename must never delete the last good copy.
-use super::{linked, ConfigScope};
+use super::{
+    linked,
+    replacement::{wait_for_busy_rename, StagedConfigFile},
+    ConfigScope,
+};
 use crate::config::ConfigPaths;
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -18,6 +22,27 @@ use unix::Directory;
 mod windows;
 #[cfg(windows)]
 use windows::Directory;
+
+#[cfg(windows)]
+pub(super) type FileId = (u32, u32, u32);
+#[cfg(unix)]
+pub(super) type FileId = (u64, u64);
+
+pub(super) fn file_id(file: &File) -> io::Result<FileId> {
+    check_file(file)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if file.metadata()?.nlink() != 1 {
+            return Err(invalid());
+        }
+    }
+    #[cfg(windows)]
+    if !Directory::single_link(file)? {
+        return Err(invalid());
+    }
+    Directory::identity(file)
+}
 
 // Serialize the final comparison and publication across Settings windows.
 // A second editor cannot commit text rendered from an older definition.
@@ -168,11 +193,11 @@ fn publish(
     target: &OsStr,
     content: &str,
     replace: bool,
-    verify: impl FnOnce() -> io::Result<()>,
+    verify: impl Fn() -> io::Result<()>,
 ) -> io::Result<()> {
     // On create_new failure the name belongs to someone else. No cleanup.
     let mut file = dir.file(temporary, true)?;
-    let identity = Directory::identity(&file)?;
+    let proof = StagedConfigFile::new(&file, &[content.as_bytes()])?;
     let prepare = (|| {
         file.write_all(content.as_bytes())?;
         file.sync_all()?;
@@ -181,14 +206,18 @@ fn publish(
     drop(file);
     let owned = || {
         dir.file(temporary, false)
-            .and_then(|file| Directory::identity(&file))
-            .is_ok_and(|actual| actual == identity)
+            .and_then(|file| file_id(&file))
+            .is_ok_and(|id| id == proof.id)
     };
     let result = prepare.and_then(|()| {
-        if !owned() {
-            return Err(changed());
+        let start = std::time::Instant::now();
+        loop {
+            proof.verify_file(dir.file(temporary, false)?)?;
+            match dir.commit(temporary, target, replace) {
+                Err(error) if wait_for_busy_rename(start, &error) => verify()?,
+                result => return result,
+            }
         }
-        dir.commit(temporary, target, replace)
     });
     if result.is_err() && owned() {
         let _ = dir.remove(temporary, false);
@@ -336,6 +365,54 @@ mod tests {
             fs::read_to_string(old.join("example/SKILL.md")).unwrap(),
             "first"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn retry_after_a_sharing_violation_is_bound_to_the_original_review() {
+        use std::{cell::Cell, os::windows::fs::OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        for invalidate in [true, false] {
+            let (root, _paths) = fixture();
+            let target = root.path().join("saved.md");
+            fs::write(&target, "old").unwrap();
+            let dir = Directory::open(&root.path().canonicalize().unwrap()).unwrap();
+            let handle = Cell::new(Some(
+                File::options()
+                    .read(true)
+                    .share_mode(FILE_SHARE_READ)
+                    .open(&target)
+                    .unwrap(),
+            ));
+            let checks = Cell::new(0);
+            let result = publish(
+                &dir,
+                OsStr::new("stage.tmp"),
+                OsStr::new("saved.md"),
+                "updated",
+                true,
+                || {
+                    checks.set(checks.get() + 1);
+                    if checks.get() == 2 {
+                        drop(handle.take());
+                        if invalidate {
+                            fs::write(&target, "late edit")?;
+                        }
+                    }
+                    if fs::read_to_string(&target)? != "old" {
+                        return Err(changed());
+                    }
+                    Ok(())
+                },
+            );
+            assert!(checks.get() >= 2);
+            assert_eq!(result.is_err(), invalidate);
+            assert_eq!(
+                fs::read_to_string(&target).unwrap(),
+                if invalidate { "late edit" } else { "updated" }
+            );
+            assert!(!root.path().join("stage.tmp").exists());
+        }
     }
 
     #[cfg(windows)]

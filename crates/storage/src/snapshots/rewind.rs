@@ -23,7 +23,11 @@ use std::{
 use uuid::Uuid;
 
 mod undo;
-pub use undo::TurnRedo;
+pub use undo::{turn_undo_too_large, TurnRedo};
+
+fn review_limit() -> SnapshotError {
+    storage("rewind exceeds the file review limit")
+}
 
 fn storage(error: impl std::fmt::Display) -> SnapshotError {
     SnapshotError::Storage(error.to_string())
@@ -118,9 +122,7 @@ impl ReviewedFile {
             DiskEntry::Name(_) => {
                 let (dir, leaf) = parent(&target.path).map_err(io_error)?;
                 let before = stamp(&dir, leaf).map_err(io_error)?;
-                *remaining = remaining
-                    .checked_sub(before.len)
-                    .ok_or_else(|| storage("rewind exceeds the file review limit"))?;
+                *remaining = remaining.checked_sub(before.len).ok_or_else(review_limit)?;
                 let digest = content(&dir, leaf, before.len).map_err(io_error)?;
                 if before != stamp(&dir, leaf).map_err(io_error)? {
                     return Err(io_error(stale()));
@@ -288,6 +290,7 @@ impl Inner {
         repo: &SqliteRepository,
         review: &RewindReview,
         expected: Option<&[ReviewedFile]>,
+        check_size: impl FnOnce(&Inner) -> Result<(), SnapshotError>,
     ) -> Result<Option<Batch>, SnapshotError> {
         // Resolve every record and stage the desired blobs without holding
         // a SQLite writer while Git runs. Project files remain unchanged.
@@ -295,18 +298,21 @@ impl Inner {
         if expected.is_some_and(|files| files.len() != targets.len()) {
             return Err(io_error(stale()));
         }
+        if expected.is_some_and(|files| {
+            files.iter().zip(&targets).any(|(file, target)| {
+                file.name != target.name
+                    || file.blob.as_deref() != target.entry.as_ref().map(|entry| entry.oid.as_str())
+            })
+        }) {
+            return Err(io_error(stale()));
+        }
+        // Only the reviewed owner may inspect sizes in this hidden repository.
+        check_size(self)?;
         let mut files = None;
         if !targets.is_empty() {
             let mut prepared = Batch::new(&self.canonical_workspace_root).map_err(io_error)?;
             for (index, target) in targets.into_iter().enumerate() {
                 let checked = expected.map(|files| &files[index]);
-                if checked.is_some_and(|file| {
-                    file.name != target.name
-                        || file.blob.as_deref()
-                            != target.entry.as_ref().map(|entry| entry.oid.as_str())
-                }) {
-                    return Err(io_error(stale()));
-                }
                 prepared.prepare(self, target)?;
                 if let Some(file) = checked {
                     let swap = &mut prepared.swaps[index];
@@ -330,7 +336,7 @@ impl Inner {
         still_allowed: impl FnOnce() -> bool,
     ) -> Result<RewindOutcome, SnapshotError> {
         let _guard = self.acquire_lock()?;
-        let files = self.prepare_rewind(repo, review, expected)?;
+        let files = self.prepare_rewind(repo, review, expected, |_| Ok(()))?;
         let mut connection = repo.lock().map_err(storage)?;
         let transaction = connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -762,7 +768,12 @@ impl Batch {
         }
         if let Some(entry) = target.entry {
             let file = stash.file(&swap.proposed, true).map_err(io_error)?;
-            inner.git_output(&["cat-file", "blob", &entry.oid], Some(&[]), Some(&file))?;
+            inner.git_output(
+                &["cat-file", "blob", &entry.oid],
+                Some(&[]),
+                Some(&file),
+                None,
+            )?;
             let live = swap
                 .before
                 .as_ref()

@@ -370,6 +370,8 @@ export function tabMenuSections(options: TabMenuOptions): MenuSectionSpec[] {
 }
 
 export interface MessageHistoryMenuOptions {
+  /** Available for the main workbench with a native recovery buffer. */
+  undo?: boolean;
   /**
    * Persisted message id (the turn's user request or first assistant row) that
    * Fork from here / Rewind to here… operate on. `null` while the turn is an
@@ -519,11 +521,19 @@ export function messageMenuSections(options: MessageMenuOptions): MenuSectionSpe
             : 'Available once this message is saved',
           enabled: historyAvailable,
         },
+        ...(options.history.undo ? [{
+          id: 'undo-message',
+          label: 'Undo from here…',
+          description: historyAvailable
+            ? 'Review the changes and keep one Redo in this chat'
+            : 'Available once this message is saved',
+          enabled: historyAvailable,
+        }] : []),
         {
           id: 'rewind-message',
           label: 'Rewind to here…',
           description: historyAvailable
-            ? 'Remove this turn and later messages, restoring files'
+            ? 'Permanently remove this turn and later messages and restore files'
             : 'Available once this message is saved',
           enabled: historyAvailable,
           danger: true,

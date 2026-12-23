@@ -830,6 +830,42 @@ mod turn_undo {
     use opencode_storage::snapshots::{RewindAction, TurnRedo};
     use std::sync::Arc;
 
+    #[tokio::test]
+    async fn oversize_git_blobs_are_refused_before_any_restore_or_transaction() {
+        let case = Case::new();
+        let selected = case.message(Role::User, "prompt");
+        // One highly compressible Git blob would be extracted twice.
+        for name in ["first", "second"] {
+            fs::File::create_new(case.project.join(name))
+                .unwrap()
+                .set_len(32 * 1024 * 1024 + 1)
+                .unwrap();
+        }
+        case.snapshot(selected, &["first", "second"]).await;
+        for name in ["first", "second"] {
+            case.write(name, "edited")
+        }
+        let preview = case
+            .manager
+            .preview_rewind(&case.repo, case.review(selected))
+            .await
+            .unwrap();
+        let result = case
+            .manager
+            .undo_turn(&case.repo, Arc::new(preview), || {
+                panic!("must not reach final approval")
+            })
+            .await;
+        assert!(opencode_storage::snapshots::turn_undo_too_large(
+            &result.err().unwrap()
+        ));
+        assert_eq!(case.read("first"), "edited");
+        assert_eq!(case.read("second"), "edited");
+        assert_eq!(case.repo.load_messages(case.session.id).unwrap().len(), 1);
+        assert_eq!(case.repo.list_snapshots(case.session.id).unwrap().len(), 1);
+        case.assert_clean();
+    }
+
     async fn stage(case: &Case, selected: Uuid) -> Arc<TurnRedo> {
         let preview = case
             .manager

@@ -27,6 +27,7 @@ const BUSY: &str = "A turn is running in this workspace. Stop it first, then rew
 const CHANGED: &str = "The chat, files or permissions changed. Review the rewind again.";
 const JOBS: &str = "Close running terminals and jobs in this workspace before rewinding files.";
 const PROTECTED: &str = "Rewind is unavailable for one or more protected files.";
+const TOO_LARGE: &str = "This selection is too large for Undo. Choose fewer turns and try again.";
 const RESTORE: &str = "Could not restore the workspace snapshot; the transcript was not changed.";
 const RECOVERY: &str = concat!(
     "Some files could not be restored. Keep the recovery folder in the workspace ",
@@ -181,11 +182,15 @@ impl Owner {
         let mut bytes = 0usize;
         for (i, name) in review.recorded_paths().enumerate() {
             bytes = bytes.saturating_add(name.len());
-            if i >= 512
-                || bytes > 65536
-                || !displayable_path(&self.session.workspace, name)
-                || !guard.safe(name)
-            {
+            if i >= 512 || bytes > 65536 {
+                return Err(if self.action == Action::Undo {
+                    TOO_LARGE
+                } else {
+                    PROTECTED
+                }
+                .into());
+            }
+            if !displayable_path(&self.session.workspace, name) || !guard.safe(name) {
                 return Err(PROTECTED.into());
             }
         }
@@ -265,7 +270,15 @@ impl Owner {
             .snapshot_manager
             .preview_rewind(&rt.repository, review)
             .await
-            .map_err(|_| RESTORE)?;
+            .map_err(|e| {
+                if self.action == Action::Undo
+                    && opencode_storage::snapshots::turn_undo_too_large(&e)
+                {
+                    TOO_LARGE
+                } else {
+                    RESTORE
+                }
+            })?;
         let plan = self.clone();
         let host = app.handle.upgrade().ok_or(CHANGED)?;
         let runtime = rt.clone();
@@ -567,7 +580,9 @@ impl AppRuntime {
 }
 
 fn restore_error(error: opencode_core::SnapshotError) -> &'static str {
-    if error
+    if opencode_storage::snapshots::turn_undo_too_large(&error) {
+        TOO_LARGE
+    } else if error
         .to_string()
         .contains("Could not restore every previous file. Recovery files are in ")
     {

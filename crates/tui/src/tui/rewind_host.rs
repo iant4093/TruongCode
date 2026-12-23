@@ -1,6 +1,8 @@
 //! A timeline rewind is independent of the single-file undo/redo shortcuts.
 //! Only a painted saved prompt can propose a review. The final gesture has
 //! a distinct key and must follow the last page of a fresh file review.
+#[path = "rewind_host/turns.rs"]
+pub(super) mod turns;
 use super::{git_diff_host::Access, Background, Host, NoticeKind, SessionRecord};
 use crate::tui::{
     find::timeline::{Rewind, Source},
@@ -16,13 +18,14 @@ use opencode_storage::{
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
+const TOO_LARGE: &str = "This selection is too large for Undo. Choose fewer turns and try again.";
 const STALE: &str = "Rewind unavailable. Check file access, reopen this chat, then use /timeline.";
 const BUSY: &str =
     "Rewind needs an idle chat, empty draft and no queued prompts or running commands.";
 
 pub(super) struct Reply {
     ticket: Uuid,
-    preview: Option<Arc<RewindPreview>>,
+    preview: Result<Arc<RewindPreview>, &'static str>,
 }
 
 fn allowed(access: Option<Access>, review: &RewindReview) -> bool {
@@ -31,10 +34,13 @@ fn allowed(access: Option<Access>, review: &RewindReview) -> bool {
 }
 
 impl Host {
-    fn rewind_owner(&self, source: &Source) -> Result<SessionRecord, &'static str> {
-        if self.state.tab_has_draft(self.session_id)
-            || self.state.composer.has_recall_draft()
-            || self.state.followups.delivery_pending(self.session_id)
+    fn check_rewind_idle(&self) -> Result<(), &'static str> {
+        if self.state.followups.delivery_pending(self.session_id)
+            || self.state.followups.has_direct(self.session_id)
+            || self.state.followups.waiting(self.session_id)
+            || !self.live_tabs.is_empty()
+            || !self.state.tabs.running.is_empty()
+            || self.active_clipboard.is_some()
             || self.state.queued().is_some()
             || self.state.goal_run.is_some()
             || self.pending_turn.is_some()
@@ -47,6 +53,17 @@ impl Host {
         {
             return Err(BUSY);
         }
+        Ok(())
+    }
+
+    fn rewind_owner(&self, source: &Source) -> Result<SessionRecord, &'static str> {
+        self.check_rewind_idle()?;
+        if self.turn_redo.is_some() {
+            return Err("Use /redo turn first or start new work before removing more history.");
+        }
+        if self.state.tab_has_draft(self.session_id) || self.state.composer.has_recall_draft() {
+            return Err(BUSY);
+        }
         if !self.timeline_authorized(source) {
             return Err(STALE);
         }
@@ -54,7 +71,9 @@ impl Host {
     }
 
     pub(super) async fn rewind_key(&mut self, key: KeyEvent) -> bool {
-        if !matches!(key.code, KeyCode::Char('r' | 'R')) {
+        let undo = matches!(key.code, KeyCode::Char('u' | 'U'));
+        let draft = matches!(key.code, KeyCode::Char('d' | 'D'));
+        if !undo && !draft && !matches!(key.code, KeyCode::Char('r' | 'R')) {
             return false;
         }
         if key.kind != KeyEventKind::Press {
@@ -67,18 +86,41 @@ impl Host {
         else {
             return true;
         };
+        let plain = key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT;
         let result = match &review.rewind {
-            None if !review.paste_blocked
-                && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT) =>
+            None if !draft && !review.paste_blocked && plain => {
+                self.start_rewind_preview(review.source.clone(), undo)
+            }
+            Some(Rewind::Ready(_))
+                if draft
+                    && plain
+                    && review.reuse.is_some()
+                    && review.source.reusable_prompt()
+                    && !review.paste_blocked =>
             {
-                self.start_rewind_preview(review.source.clone())
+                if let Some(review) = self
+                    .state
+                    .timeline_menu_mut()
+                    .and_then(|menu| menu.review.as_mut())
+                {
+                    review.reuse = review.reuse.map(|reuse| !reuse);
+                    review.reset();
+                }
+                Ok(())
             }
             Some(Rewind::Ready(preview))
-                if key.modifiers == KeyModifiers::CONTROL && !review.paste_blocked =>
+                if !draft
+                    && undo == review.reuse.is_some()
+                    && (review.reuse != Some(true) || review.source.reusable_prompt())
+                    && key.modifiers == KeyModifiers::CONTROL
+                    && !review.paste_blocked =>
             {
                 let source = review.source.clone();
                 let preview = preview.clone();
-                Box::pin(self.commit_rewind(source, preview)).await
+                let reuse = review.reuse;
+                let result = Box::pin(self.commit_rewind(source, preview, reuse)).await;
+                self.state.history_barrier = true;
+                result
             }
             _ => return true,
         };
@@ -90,7 +132,7 @@ impl Host {
         true
     }
 
-    fn start_rewind_preview(&mut self, source: Source) -> Result<(), &'static str> {
+    fn start_rewind_preview(&mut self, source: Source, undo: bool) -> Result<(), &'static str> {
         let row = self.rewind_owner(&source)?;
         let id = source.message.ok_or(STALE)?;
         let permit = self
@@ -112,6 +154,7 @@ impl Host {
             .timeline_menu_mut()
             .and_then(|menu| menu.review.as_mut())
             .ok_or(STALE)?;
+        review.reuse = undo.then_some(false);
         review.rewind = Some(Rewind::Checking(token));
         review.reset();
         review.paste_blocked = false;
@@ -132,9 +175,15 @@ impl Host {
                 Ok(Some(review)) => snapshots
                     .preview_rewind(&repo, review)
                     .await
-                    .ok()
-                    .map(Arc::new),
-                _ => None,
+                    .map(Arc::new)
+                    .map_err(|error| {
+                        if undo && opencode_storage::snapshots::turn_undo_too_large(&error) {
+                            TOO_LARGE
+                        } else {
+                            STALE
+                        }
+                    }),
+                _ => Err(STALE),
             };
             if active.upgrade().is_some() {
                 let _ = sender.send(Background::Rewind(Reply { ticket, preview }));
@@ -150,13 +199,22 @@ impl Host {
         if !matches!(&review.rewind,Some(Rewind::Checking(token)) if **token==reply.ticket) {
             return;
         }
-        let Some(preview) = reply.preview.filter(|preview| {
-            self.rewind_owner(&review.source).is_ok()
-                && allowed(self.rewind_access(), preview.review())
-        }) else {
-            self.state.close_overlay();
-            self.state.push_notice(NoticeKind::Warning, STALE);
-            return;
+        let preview = self
+            .rewind_owner(&review.source)
+            .map_err(|_| STALE)
+            .and(reply.preview)
+            .and_then(|preview| {
+                allowed(self.rewind_access(), preview.review())
+                    .then_some(preview)
+                    .ok_or(STALE)
+            });
+        let preview = match preview {
+            Ok(preview) => preview,
+            Err(message) => {
+                self.state.close_overlay();
+                self.state.push_notice(NoticeKind::Warning, message);
+                return;
+            }
         };
         if let Some(review) = self
             .state
@@ -173,6 +231,7 @@ impl Host {
         &mut self,
         source: Source,
         preview: Arc<RewindPreview>,
+        reuse: Option<bool>,
     ) -> Result<(), &'static str> {
         let row = self.rewind_owner(&source)?;
         let id = source.message.ok_or(STALE)?;
@@ -191,6 +250,14 @@ impl Host {
         if &review != preview.review() || !allowed(self.rewind_access(), &review) {
             return Err(STALE);
         }
+        if let Some(keep) = reuse {
+            return Box::pin(self.commit_turn_undo(
+                preview,
+                &replay,
+                keep.then_some(source.text.as_str()),
+            ))
+            .await;
+        }
         let outcome = self
             .runtime
             .snapshot_manager
@@ -198,6 +265,16 @@ impl Host {
             .await;
         self.runtime.file_tracker.clear();
         let outcome=outcome.map_err(|_|"Rewind stopped. Saved chat kept. Check the workspace and any .truongcode-rewind-* recovery folder.")?;
+        self.apply_rewind_replay(&outcome.session, &replay);
+        self.unsent_rewind_prompt(&source.text);
+        self.state.push_notice(
+            NoticeKind::Success,
+            "Rewound. Edit the restored prompt before sending.",
+        );
+        Ok(())
+    }
+
+    fn apply_rewind_replay(&mut self, session: &SessionRecord, replay: &[Message]) {
         self.runtime
             .snapshot_history
             .clear_session(&self.runtime.snapshot_manager, self.session_id);
@@ -205,17 +282,19 @@ impl Host {
         self.lagged_turn = None;
         self.runner = self
             .runtime
-            .runner_for_agent(&outcome.session, self.active_agent.as_deref());
+            .runner_for_agent(session, self.active_agent.as_deref());
         self.runner_mcp_generation = self.runtime.mcp.tool_generation();
         self.state.scroll_back = 0;
-        self.state
-            .begin_retained_replay(&outcome.session, &replay, || {
-                super::excerpt_host::reference_protection(&self.runtime, &self.secret_store).ok()
-            });
+        self.state.begin_retained_replay(session, replay, || {
+            super::excerpt_host::reference_protection(&self.runtime, &self.secret_store).ok()
+        });
         self.state.set_model(&self.runtime.model.id);
         self.state.set_active_agent(self.active_agent.clone());
         self.refresh_agent_choices();
-        self.state.composer.set_external_prompt(&source.text);
+    }
+
+    fn unsent_rewind_prompt(&mut self, text: &str) {
+        self.state.composer.set_external_prompt(text);
         // Use the existing post-restore send barrier, including buffered
         // Enter, key-repeat filtering, and the minimum visible footer.
         self.state.composer.restored_steer = Some(RestoredSteer {
@@ -223,11 +302,6 @@ impl Host {
             uncertain: false,
             painted: false,
         });
-        self.state.push_notice(
-            NoticeKind::Success,
-            "Rewound. Edit the restored prompt before sending.",
-        );
-        Ok(())
     }
 }
 

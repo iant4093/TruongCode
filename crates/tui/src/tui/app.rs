@@ -366,6 +366,8 @@ pub(crate) struct Host {
     job_seq: u64,
     /// Only this turn and this visible transcript may repair lost deltas.
     live_prompt: Option<rewind_host::LivePrompt>,
+    // Native-only, bounded and destroyed on the next send or scope change.
+    turn_redo: Option<rewind_host::turns::Receipt>,
     lagged_turn: Option<(Uuid, u64, u64)>,
     active_job: Option<u64>,
     /// T98: session's persisted primary agent (`None` = Build).
@@ -715,6 +717,7 @@ impl Host {
             bells: Default::default(),
             job_seq: 0,
             live_prompt: None,
+            turn_redo: None,
             lagged_turn: None,
             active_job: None,
             active_agent: agent,
@@ -923,7 +926,8 @@ impl Host {
     /// The normal key handlers still own that input, including immediate
     /// cancellation. The next stage (or page) must earn its own fresh key.
     fn awaiting_confirmation_frame(&self) -> bool {
-        if self.state.awaiting_question_frame()
+        if self.state.history_barrier
+            || self.state.awaiting_question_frame()
             || self.state.awaiting_tool_frame()
             || self.state.restored_review().is_some_and(|r| !r.painted)
             || self.state.visible_timeline_review().is_some_and(|review| {
@@ -939,6 +943,7 @@ impl Host {
         match &self.state.overlay {
             Overlay::Fast(review) => !review.visible,
             Overlay::PendingSteers(menu) => menu.screen.is_none(),
+            Overlay::TurnRedo(menu) => menu.screen.is_none(),
             Overlay::Credentials(form) => !form.visible,
             Overlay::Export(menu) => {
                 !menu.visible && matches!(menu.phase, super::export::Phase::Review(_))
@@ -987,6 +992,7 @@ impl Host {
             self.options.mini_scrollback && super::terminal::inline::supported(),
         );
         loop {
+            self.expire_turn_redo();
             self.sync_workers();
             self.sync_jobs();
             if self.state.leader_at.is_some() && !self.state.leader_available() {
@@ -1043,6 +1049,7 @@ impl Host {
                     false
                 };
                 if native {
+                    self.state.history_barrier = false;
                     self.state.selection.clear();
                     self.state.prompt_images = None;
                     self.state.tab_pointer.clear();
@@ -1137,6 +1144,16 @@ impl Host {
                             bell.input(&event);
                             if self.question_screen.drawn.is_some() {
                                 self.question_screen.verify(terminal.size()?, &mut self.state);
+                            }
+                            if let Some(review) = self.state.timeline_menu_mut().and_then(|menu| menu.review.as_mut()) {
+                                if review.screen.is_some() && review.screen != Some(terminal.size()?) {
+                                    review.reset();
+                                }
+                            }
+                            if let Overlay::TurnRedo(menu) = &mut self.state.overlay {
+                                if menu.screen.is_some() && menu.screen != Some(terminal.size()?) {
+                                    menu.reset();
+                                }
                             }
                             if let Overlay::PendingSteers(menu) = &mut self.state.overlay {
                                 if menu.screen.is_some() && menu.screen != Some(terminal.size()?) {
@@ -1372,6 +1389,11 @@ impl Host {
     // repeated drag reports that leave the viewport unchanged.
     async fn handle_terminal_event(&mut self, event: Event) -> bool {
         use crossterm::event::MouseEventKind;
+        let reviewing = matches!(self.state.overlay, Overlay::TurnRedo(_));
+        self.expire_turn_redo();
+        if reviewing && !matches!(self.state.overlay, Overlay::TurnRedo(_)) {
+            return true;
+        }
         let reflowed = self.question_screen.acknowledged(&event, &self.state);
         if !matches!(event, Event::Mouse(_)) {
             self.state.question_pointer.cancel();
@@ -1382,8 +1404,10 @@ impl Host {
             }
         }
         if matches!(event, Event::FocusLost) {
-            if matches!(self.state.overlay, Overlay::DirectoryCopy(_))
-                || self.state.timeline_menu().is_some()
+            if matches!(
+                self.state.overlay,
+                Overlay::DirectoryCopy(_) | Overlay::TurnRedo(_)
+            ) || self.state.timeline_menu().is_some()
             {
                 self.state.close_overlay();
             }
@@ -1424,6 +1448,9 @@ impl Host {
         if matches!(event, Event::Resize(_, _) | Event::FocusLost) {
             if let Overlay::Queue(menu) = &mut self.state.overlay {
                 menu.disarm_steer();
+            }
+            if let Overlay::TurnRedo(menu) = &mut self.state.overlay {
+                menu.reset();
             }
             if let Overlay::PendingSteers(menu) = &mut self.state.overlay {
                 menu.invalidate();
@@ -1505,6 +1532,19 @@ impl Host {
                 if self.state.delete_confirmation_key(key) && !self.take_delete_frame() {
                     return true;
                 }
+                if matches!(self.state.overlay, Overlay::TurnRedo(_))
+                    && self.state.prompt_available()
+                    && key.modifiers == crossterm::event::KeyModifiers::CONTROL
+                    && matches!(key.code, crossterm::event::KeyCode::Char('y' | 'Y'))
+                {
+                    if !clipboard {
+                        Box::pin(self.confirm_turn_redo(key)).await;
+                        if self.state.overlay.is_none() {
+                            self.state.history_barrier = true;
+                        }
+                    }
+                    return true;
+                }
                 if self.state.timeline_menu().is_some()
                     && Box::pin(self.timeline_from_key(key, super::clipboard::send_reviewed)).await
                 {
@@ -1526,6 +1566,7 @@ impl Host {
                             | Overlay::Aside(_)
                             | Overlay::Goal(_)
                             | Overlay::DirectoryCopy(_)
+                            | Overlay::TurnRedo(_)
                             | Overlay::PendingSteers(_)
                     )
                 {
@@ -1595,6 +1636,9 @@ impl Host {
                                 super::clipboard::send_reviewed,
                             ))
                             .await
+                        }
+                        Effect::ReviewTurnRedo(id) if !clipboard && local => {
+                            self.review_turn_redo(key, id)
                         }
                         Effect::PendingSteer(id) if !clipboard && local => {
                             self.pending_steer_from_key(key, id)
@@ -1766,6 +1810,7 @@ impl Host {
             }
             _ => {}
         }
+        self.expire_turn_redo();
         self.bind_timeline();
         self.sync_file_search();
         self.sync_workers();
@@ -1868,6 +1913,7 @@ impl Host {
             Overlay::Diagnostics(_)
                 | Overlay::Todos(_)
                 | Overlay::Palette(_)
+                | Overlay::TurnRedo(_)
                 | Overlay::PendingSteers(_)
                 | Overlay::DirectoryCopy(_)
         ) && !matches!(effect, Effect::Quit | Effect::CancelTurn)
@@ -2030,6 +2076,22 @@ impl Host {
             self.state.worker_notice();
             return;
         }
+        if matches!(
+            effect,
+            Effect::Compact
+                | Effect::RunShell { .. }
+                | Effect::SetMode(_)
+                | Effect::SetAgent(_)
+                | Effect::ChangeDirectory { .. }
+                | Effect::SwitchModel(_)
+                | Effect::CycleModel { .. }
+                | Effect::CycleFavorite { .. }
+                | Effect::CycleVariant
+                | Effect::SaveCredentials(_)
+                | Effect::ToggleMcp(_)
+        ) {
+            self.discard_turn_redo();
+        }
         match effect {
             Effect::ChooseWorkspaceFile(id) => Box::pin(self.choose_workspace_file(id)).await,
             Effect::Excerpt { request, action } => self.excerpt_action(request, action),
@@ -2112,7 +2174,10 @@ impl Host {
             }
             Effect::CopyDebug(ticket) => self.state.copy_debug(ticket).await,
             // Only handle_terminal_event carries proof of a physical key.
-            Effect::AsideAnswer(_) | Effect::CopyDirectory(_) | Effect::PendingSteer(_) => {}
+            Effect::AsideAnswer(_)
+            | Effect::CopyDirectory(_)
+            | Effect::PendingSteer(_)
+            | Effect::ReviewTurnRedo(_) => {}
             Effect::Copy(_) => self
                 .state
                 .push_notice(NoticeKind::Warning, super::clipboard::DIRECT),
@@ -2956,6 +3021,7 @@ impl Host {
         {
             self.rebuild_runner();
         }
+        self.discard_turn_redo();
         // T58: accepting a new turn invalidates any pending redo (OpenCode
         // semantics: new work commits the undone state); undo history stays.
         // A reviewed handoff or goal invalidates redo in the commit
@@ -3071,6 +3137,7 @@ impl Host {
             || matches!(
                 self.state.overlay,
                 Overlay::Queue(_)
+                    | Overlay::TurnRedo(_)
                     | Overlay::PendingSteers(_)
                     | Overlay::Credentials(_)
                     | Overlay::Media(_)
@@ -3570,6 +3637,7 @@ impl Host {
         }
         match undo_last_snapshot(&self.runtime, self.session_id).await {
             Ok(outcome) => {
+                self.discard_turn_redo();
                 self.state.reset_diagnostics();
                 let list = if outcome.files.is_empty() {
                     "(no files recorded)".to_owned()
@@ -3604,6 +3672,7 @@ impl Host {
         }
         match redo_last_snapshot(&self.runtime, self.session_id).await {
             Ok(outcome) => {
+                self.discard_turn_redo();
                 self.state.reset_diagnostics();
                 let list = if outcome.files.is_empty() {
                     "(no files recorded)".to_owned()
@@ -4640,6 +4709,7 @@ impl Host {
                         | Overlay::Approvals(_)
                         | Overlay::Aside(_)
                         | Overlay::Goal(_)
+                        | Overlay::TurnRedo(_)
                         | Overlay::PendingSteers(_)
                         | Overlay::DirectoryCopy(_)
                 ) {

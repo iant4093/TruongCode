@@ -178,6 +178,8 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+X X or /export", "Save visible prompts and replies · Ctrl+Y confirms"),
     ("Ctrl+X B or /fork", "Branch before a prompt · /fork N copies through N"),
     ("/timeline", "Enter jumps · Tab previews · Ctrl+Y copies · F forks · R reviews a rewind"),
+    ("/undo turn", "Tab previews · U reviews turn undo · R permanently rewinds"),
+    ("/redo turn", "Review inverse changes · Ctrl+P keeps your draft · /redo alone is file-only"),
     ("/copy", "Copy the last reply · /copy id or /copy chat"),
     ("/copy dir","Review working directory · Ctrl+Y copies the full path"),
     ("/goal", "Review an objective · /goal pause, resume or clear"),
@@ -333,6 +335,18 @@ impl AppState {
                 .composer
                 .restored_steer
                 .is_some_and(|r| !r.painted || key.kind != KeyEventKind::Press)
+        {
+            return Vec::new();
+        }
+        // Legacy terminals encode held Ctrl+U as new presses. It must
+        // not fall through from Undo Turn into file-only undo on the
+        // first key after the host has committed the reviewed changes.
+        if self.history_barrier
+            && self.overlay.is_none()
+            && self.prompt_available()
+            && ctrl
+            && !alt
+            && matches!(key.code, KeyCode::Char('u' | 'U' | 'r' | 'R' | 'y' | 'Y'))
         {
             return Vec::new();
         }
@@ -1271,6 +1285,14 @@ impl AppState {
             }
             return;
         }
+        if let Overlay::TurnRedo(menu) = &mut self.overlay {
+            match kind {
+                MouseEventKind::ScrollUp => menu.scroll(KeyCode::Up),
+                MouseEventKind::ScrollDown => menu.scroll(KeyCode::Down),
+                _ => {}
+            }
+            return;
+        }
         if let Overlay::PendingSteers(menu) = &mut self.overlay {
             match kind {
                 MouseEventKind::ScrollUp => menu.navigate(-1),
@@ -1868,6 +1890,19 @@ impl AppState {
 
     fn handle_overlay_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         self.reset_interrupt();
+        if let Overlay::TurnRedo(menu) = &mut self.overlay {
+            if key.kind == KeyEventKind::Press
+                && (key.modifiers.is_empty() && matches!(key.code, KeyCode::Esc | KeyCode::Tab)
+                    || key.modifiers == KeyModifiers::CONTROL
+                        && matches!(key.code, KeyCode::Char('c' | 'C')))
+            {
+                self.close_overlay();
+                self.suppress_repeat = true;
+            } else if key.modifiers.is_empty() {
+                menu.scroll(key.code);
+            }
+            return Vec::new();
+        }
         if matches!(self.overlay, Overlay::PendingSteers(_)) {
             return self.pending_steer_key(key);
         }

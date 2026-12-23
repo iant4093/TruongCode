@@ -2305,6 +2305,18 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
 
 .composer-recovery strong { font-weight: 500; }
 .composer-recovery button { flex: none; }
+.turn-undo-bar {
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.turn-undo-bar > div { flex: 1 1 164px; }
+.turn-undo-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px;
+}
+.turn-undo-actions .button { padding-inline: 6px; }
 .pending-steers,
 .steer-recovery {
   min-width: 0;
@@ -6701,7 +6713,13 @@ body:has(> .context-menu) .toast-stack:not([inert]) {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.rewind-dialog .workspace-actions { flex-wrap: wrap; }
+.rewind-dialog .workspace-actions {
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-left: 0;
+  padding-left: 0;
+  border-left: 0;
+}
 
 @media (max-width: 460px) {
   .confirm-dialog.rewind-dialog { padding: 14px; }

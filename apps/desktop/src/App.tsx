@@ -143,7 +143,11 @@ import {
   removeWorktree,
   revealInFileManager,
   discardSessionRewind,
+  discardTurnRedo,
   prepareSessionRewind,
+  prepareSessionTurnUndo,
+  redoSessionTurn,
+  undoSessionTurn,
   rewindSessionToMessage,
   redoSnapshot,
   saveCustomAgent,
@@ -405,6 +409,7 @@ import { QueuedFollowUps } from './components/QueuedFollowUps';
 import { QuoteSelectionPopover } from './components/QuoteSelectionPopover';
 import { RenameSessionModal } from './components/RenameSessionModal';
 import { RewindConfirmModal } from './components/RewindConfirmModal';
+import { TurnUndoBar } from './components/TurnUndoBar';
 import { TodoIndicator } from './components/TodoIndicator';
 import { FilesPanel, FileViewer, Inspector, ReviewPanel, SettingsView, SetupView, TerminalPanel } from './components/DeferredPanels';
 import { PinFolderDialog, type PinControls, type PinDialog } from './components/PinFolders';
@@ -479,6 +484,9 @@ import {
   ownsRewind, rewindPreview, rewindSnapshotMatches, rewindTarget, validRewindTicket, type RewindTarget,
 } from './lib/rewind';
 import {
+  latestUndoMessage, ownsTurnRedo, turnRedoReceipt, turnRedoTarget, turnRetryAllowed, type TurnRedo,
+} from './lib/turnUndo';
+import {
   QUOTE_DUPLICATE_TOAST,
   QUOTE_LIMIT_TOAST,
   addMessageQuote,
@@ -508,6 +516,8 @@ import {
 import {
   buildDesktopCommands,
   desktopAction,
+  filterCommandPopup,
+  turnCommand,
   slashQuery,
   hasCommandControl,
   buildMcpPromptArguments,
@@ -1202,6 +1212,8 @@ interface AppState {
   /** App-wide command palette (⌘K / ⇧⌘P; Ctrl+K / Ctrl+Shift+P elsewhere). */
   paletteOpen: boolean;
   paletteReference?: { anchor: HTMLElement | null; phase: 'menu' | 'launch' };
+  /** Bound on opening, never reassigned to a new turn while the palette is visible. */
+  paletteTurns?: { undo: string | null; redo?: string };
   /** Captured when the menu opens. Never redirect an old action to another chat. */
   chatWindowOrigin: ChatWindowTarget | null;
   openingChatWindow: ChatWindowTarget | null;
@@ -1329,7 +1341,8 @@ interface AppState {
   tabFailures: readonly TabFailure[];
   backgroundTabs: readonly BackgroundTab[];
   /** T36: turn waiting for the rewind confirmation modal (null when closed). */
-  rewindTarget: RewindTarget | null;
+  rewindTarget: (RewindTarget & { typedCommand?: boolean }) | null;
+  turnRedo: TurnRedo | null;
   rewinding: boolean;
   rewindError: string | null;
   /** T89: session whose Move to workspace… dialog is open (null when closed). */
@@ -1655,6 +1668,10 @@ function sessionImportBlocked(s: AppState): string | undefined {
 
 function discardRewind(ticket: unknown) {
   if (validRewindTicket(ticket)) void discardSessionRewind(ticket).catch(() => { /* Also expires natively. */ });
+}
+
+function discardRedo(ticket: unknown) {
+  if (validRewindTicket(ticket)) void discardTurnRedo(ticket).catch(() => { /* Also released on native owner change. */ });
 }
 
 function discardSessionImport(ticket?: string) {
@@ -2138,6 +2155,7 @@ function initialAppState(): AppState {
     tabFailures: [],
     backgroundTabs: [],
     rewindTarget: null,
+    turnRedo: null,
     rewinding: false,
     rewindError: null,
     moveTarget: null,
@@ -2681,16 +2699,42 @@ export function App() {
     // Invalidate even an A → B → A transition within a single React commit.
     // Never restore a stale review after a draft edit, resync or another modal.
     const rewind = next.rewindTarget;
+    const changedRun = (rewind?.mode || next.turnRedo) && (
+      changedOwner || selectionOwnerChanged || next.phase !== 'ready' || next.view !== 'workbench' ||
+      next.workspaceBusy || next.navigating || next.pendingSessionId || next.sendingTurnId ||
+      next.board.busy || next.board.cancelling || next.selection || next.switchingEffort ||
+      next.compacting || next.enablingEditing ||
+      next.setupReconfigure || next.settingsOverview !== previous.settingsOverview ||
+      next.preferences.autoAcceptPermissions !== previous.preferences.autoAcceptPermissions
+    );
+    // A fresh receipt belongs to the just-installed snapshot. A no-op
+    // background refresh can rebuild the same transcript without revoking
+    // it. The native owner rechecks the entire revision before every Redo.
+    const redo = next.turnRedo;
+    if (redo && (!ownsTurnRedo(next, redo) || changedRun ||
+        (redo === previous.turnRedo && (
+          previous.board.activeSession?.updated_at !== next.board.activeSession?.updated_at ||
+          previous.board.activeSession?.title !== next.board.activeSession?.title ||
+          previous.board.turns.length !== next.board.turns.length ||
+          previous.board.turns.at(-1)?.id !== next.board.turns.at(-1)?.id)))) {
+      next = { ...next, turnRedo: null };
+    }
+    if (previous.turnRedo && previous.turnRedo.preview.ticket !== next.turnRedo?.preview.ticket) {
+      discardRedo(previous.turnRedo.preview.ticket);
+    }
     if (rewind && (next.phase !== 'ready' || next.view !== 'workbench' ||
+        (rewind.mode && next.rewinding && (changedRun || rewind.turns !== next.board.turns)) ||
+        (rewind.mode === 'redo' && rewind.preview && next.turnRedo?.preview !== rewind.preview) ||
         !ownsRewind(next, rewind, next.rewinding) || (!next.rewinding && !rewindAvailable(next)))) {
       next = { ...next, rewindTarget: null, rewinding: false, rewindError: null };
-    } else if (rewind?.expires && !next.rewinding) {
+    } else if ((rewind?.expires || (rewind?.mode === 'redo' && rewind.preview)) && !next.rewinding) {
       const blocked = rewindBlock(next);
       if (blocked) next = { ...next, rewindError: blocked,
         rewindTarget: { ...rewind, preview: undefined, preparing: false, expires: undefined } };
     }
     const oldReview = previous.rewindTarget?.preview;
-    if (oldReview && !previous.rewinding && oldReview !== next.rewindTarget?.preview) discardRewind(oldReview.ticket);
+    if (oldReview && previous.rewindTarget?.mode !== 'redo' && !previous.rewinding &&
+        oldReview !== next.rewindTarget?.preview) discardRewind(oldReview.ticket);
     // Revoke on the first transition, including a trip away and back to
     // the same tab or draft while a native picker is still resolving.
     if (next.importing && (previous.composerRevision !== next.composerRevision ||
@@ -2707,6 +2751,13 @@ export function App() {
         previous.workspaceDock !== next.workspaceDock || previous.attachmentRead !== next.attachmentRead ||
         previous.paletteOpen !== next.paletteOpen || previous.fileViewerOpen !== next.fileViewerOpen) {
       fileMentionEpoch.current++;
+    }
+    if (next.paletteTurns && (!next.paletteOpen || changedOwner ||
+        previous.composerRevision !== next.composerRevision ||
+        previous.preferences.activeTabId !== next.preferences.activeTabId ||
+        previous.board.turns !== next.board.turns || previous.turnRedo !== next.turnRedo ||
+        previous.board.activeSession?.updated_at !== next.board.activeSession?.updated_at)) {
+      next = { ...next, paletteTurns: undefined };
     }
     // A reference command belongs to the exact draft and tab that opened
     // the palette. A round trip through another tab revokes it permanently.
@@ -3028,18 +3079,21 @@ export function App() {
     rewindMounted.current = true;
     return () => {
       rewindMounted.current = false;
-      if (!ref.current.rewinding) discardRewind(ref.current.rewindTarget?.preview?.ticket);
+      if (!ref.current.rewinding && ref.current.rewindTarget?.mode !== 'redo') {
+        discardRewind(ref.current.rewindTarget?.preview?.ticket);
+      }
+      discardRedo(ref.current.turnRedo?.preview.ticket);
     };
   }, []);
   useLayoutEffect(() => {
     const target = state.rewindTarget;
-    if (!target?.expires || state.rewinding) return;
+    if (!target || (!target.expires && !(target.mode === 'redo' && target.preview)) || state.rewinding) return;
     const expires = target.expires;
     const invalidate = (reason: string) => {
       if (ref.current.rewindTarget === target && !ref.current.rewinding) failRewind(target, reason);
     };
     const check = () => {
-      if (Date.now() >= expires) return invalidate(REWIND_CHANGED);
+      if (expires && Date.now() >= expires) return invalidate(REWIND_CHANGED);
       const blocked = rewindBlock(ref.current, true);
       if (blocked) invalidate(blocked);
     };
@@ -3054,7 +3108,7 @@ export function App() {
       check();
     };
     check();
-    const timer = window.setTimeout(() => invalidate(REWIND_CHANGED), Math.max(0, expires - Date.now()));
+    const timer = expires ? window.setTimeout(() => invalidate(REWIND_CHANGED), Math.max(0, expires - Date.now())) : undefined;
     window.addEventListener('focus', check);
     window.addEventListener('storage', storage);
     return () => {
@@ -3613,7 +3667,7 @@ export function App() {
     const keepPromptFocus = document.activeElement?.matches('textarea.composer-input') === true;
     let resyncOk = true;
     let applied = false;
-    update((s) => ({ ...s, resyncing: true, keepPromptFocus }));
+    update((s) => ({ ...s, resyncing: true, keepPromptFocus, turnRedo: reload ? null : s.turnRedo }));
     try {
       const snapshot = reload
         ? await reloadWorkspace(effortOwner(origin).target)
@@ -4453,10 +4507,14 @@ export function App() {
   }
 
   function saveSteerDraft({ turn }: ActiveSteer, expected: string, next: string) {
-    const disk = replaceSavedDraft(turn.session_id, expected, next);
+    return saveMatchingDraft(turn.workspace_path, turn.session_id, expected, next);
+  }
+
+  function saveMatchingDraft(workspace: string, id: string, expected: string, next: string) {
+    const disk = replaceSavedDraft(id, expected, next);
     if (!disk) return false;
     draftsRef.current = projectPending(withoutPending(disk), draftsRef.current.new);
-    composerScroll.forget(turn.workspace_path, turn.session_id);
+    composerScroll.forget(workspace, id);
     setDraftsRevision(n => n + 1);
     return true;
   }
@@ -4875,6 +4933,11 @@ export function App() {
       .find((item) => item.builtin && item.name === action.name);
     if (!command || action.error) {
       pushToast('info', action.error ?? 'Select the workspace command from the menu.');
+      return true;
+    }
+    if ((action.name === 'undo' || action.name === 'redo') && action.words === 'turn') {
+      if (direct) openTurnCommand(action.name, 'composer');
+      else pushToast('info', 'Review the turn directly in the composer.');
       return true;
     }
     handleComposerCommand(command, action.words);
@@ -7143,6 +7206,7 @@ export function App() {
   function handleWindowFocus() {
     const cur = ref.current;
     const modalOpenNow =
+      !!cur.rewindTarget ||
       !!cur.importing ||
       cur.openCodeImport !== null ||
       cur.secretEditor !== null ||
@@ -10411,16 +10475,89 @@ export function App() {
         (checkStored && queueForSession(loadQueueStore(), session).length)) return REWIND_QUEUE;
   }
 
-  function handleRewindToMessage(messageId: string) {
+  function turnCommandBlocked(s: AppState, mode: 'undo' | 'redo', stored = false,
+    runs?: readonly string[]): string | undefined {
+    if (s.view !== 'workbench' || !s.board.activeSession || s.board.activeSession.parent_id !== null ||
+        s.board.activeSession.id !== s.board.activeSessionId) return 'Open a primary chat';
+    if (!rewindAvailable(s) || s.rewindTarget || s.rewinding) return 'Finish the current action first';
+    const reason = rewindBlock(s, stored, runs);
+    if (reason) return reason;
+    if (mode === 'undo' && !latestUndoMessage(s.board)) return 'No saved turn to undo';
+    if (mode === 'redo' && (!s.turnRedo || !ownsTurnRedo(s, s.turnRedo))) return 'No turn to redo in this chat';
+  }
+
+  function openTurnCommand(mode: 'undo' | 'redo', source: 'palette' | 'composer') {
+    const cur = ref.current;
+    const typed = source === 'composer';
+    if (getContextMenuRequest()) return;
+    if (typed) {
+      if (cur.paletteOpen || turnCommand(cur.draft) !== mode || !primaryComposerAvailable(cur)) return;
+      if (cur.historyCursor !== null || cur.historyDraft || cur.quotes.length || cur.pendingAttachments.length) {
+        pushToast('info', 'Use the command palette to review a turn while keeping this draft and context.');
+        return;
+      }
+    } else if (!cur.paletteOpen || !cur.paletteTurns || cur.paletteTurns !== state.paletteTurns ||
+        cur.paletteTurns.undo !== latestUndoMessage(cur.board) ||
+        cur.paletteTurns.redo !== cur.turnRedo?.preview.ticket) return;
+    const idle = typed ? cur : { ...cur, paletteOpen: false };
+    const blocked = turnCommandBlocked(idle, mode, true);
+    if (blocked) return pushToast('info', blocked);
+    if (!typed) closePalette(false);
+    const messageId = latestUndoMessage(cur.board);
+    if (mode === 'undo' && messageId) handleRewindToMessage(messageId, 'undo', typed);
+    else if (mode === 'redo' && cur.turnRedo) handleTurnRedo(cur.turnRedo, 'review', typed);
+  }
+
+  function handleRewindToMessage(messageId: string, mode?: 'undo', typedCommand = false) {
     const cur = ref.current;
     if (cur.rewindTarget || cur.rewinding || !rewindAvailable(cur)) return;
-    const target = rewindTarget(cur, messageId);
-    if (!target) {
+    const anchor = rewindTarget(cur, messageId);
+    if (!anchor) {
       pushToast('info', 'Choose a saved message in the current primary chat.');
       return;
     }
+    const target = { ...anchor, mode, typedCommand };
     update(s => ({ ...s, rewindTarget: target, rewindError: null }));
     void reviewRewind(target);
+  }
+
+  // File snapshot Undo/Redo is a different history. A failed request,
+  // including an empty stack, leaves the reversible turn intact.
+  function retireAfterSnapshot(redo: TurnRedo | null, sessionId: string) {
+    if (!redo || redo.sessionId !== sessionId) return;
+    update(s => s.turnRedo === redo ? { ...s, turnRedo: null } : s);
+  }
+
+  function canReuseTurn(s: AppState, redo: TurnRedo): boolean {
+    return !!redo.request && s.turnRedo === redo && ownsTurnRedo(s, redo) &&
+      primaryComposerAvailable(s) && composerEmpty(s) && !s.rejected && !s.fast &&
+      s.historyCursor === null && !s.historyDraft && !draftForSession(redo.sessionId);
+  }
+
+  function handleTurnRedo(redo: TurnRedo, action: 'review' | 'reuse' | 'forget', typedCommand = false) {
+    const cur = ref.current;
+    if (cur.turnRedo !== redo || cur.rewindTarget || cur.rewinding || getContextMenuRequest() ||
+        !rewindAvailable(cur) || !ownsTurnRedo(cur, redo)) return;
+    if (action === 'forget') {
+      update(s => ({ ...s, turnRedo: null, focusSignal: s.focusSignal + 1 }));
+      return;
+    }
+    const blocked = rewindBlock(cur, true);
+    if (blocked) return pushToast('info', blocked);
+    if (action === 'reuse') {
+      const field = composeInput.target.current?.field;
+      if (!redo.request || cur.composerRevision !== state.composerRevision || !canReuseTurn(cur, redo) ||
+          draftForSessionId(loadDrafts(), redo.sessionId) || !field?.isConnected || field.value || field.disabled ||
+          field.readOnly || field.dataset.composing || field.closest('[inert]') || document.querySelector('.dictation-status')) {
+        return pushToast('info', 'Finish or clear your current draft first.');
+      }
+      // Explicit recall, without saving it to disk or dispatching a command.
+      const draft = redo.request;
+      update(s => ({ ...s, draft, focusSignal: s.focusSignal + 1 }));
+      return;
+    }
+    const target = turnRedoTarget(cur, redo);
+    if (target) update(s => ({ ...s, rewindTarget: { ...target, typedCommand }, rewindError: null }));
   }
 
   function closeRewindModal(target: RewindTarget) {
@@ -10430,17 +10567,18 @@ export function App() {
     });
   }
 
-  function failRewind(target: RewindTarget, message: string) {
+  function failRewind(target: RewindTarget, message: string, release = false) {
     if (!rewindMounted.current) return;
     update(s => s.rewindTarget !== target ? s : {
       ...s, rewinding: false, rewindError: message,
+      turnRedo: release && (target.mode !== 'redo' || s.turnRedo?.preview === target.preview) ? null : s.turnRedo,
       rewindTarget: { ...target, preparing: false, preview: undefined, expires: undefined },
     });
   }
 
   async function reviewRewind(target: RewindTarget) {
     const cur = ref.current;
-    if (cur.rewindTarget !== target || target.preparing || target.preview || cur.rewinding ||
+    if (target.mode === 'redo' || cur.rewindTarget !== target || target.preparing || target.preview || cur.rewinding ||
         cur.rewindError === REWIND_RECOVERY || !ownsRewind(cur, target)) return;
     const blocked = rewindBlock(cur, true);
     if (blocked) {
@@ -10453,7 +10591,8 @@ export function App() {
     update(s => ({ ...s, rewindTarget: checking, rewindError: null }));
     if (ref.current.rewindTarget !== checking) return;
     try {
-      const reply = await prepareSessionRewind(target.sessionId, target.messageId, target.workspace);
+      const prepare = target.mode === 'undo' ? prepareSessionTurnUndo : prepareSessionRewind;
+      const reply = await prepare(target.sessionId, target.messageId, target.workspace);
       const now = ref.current;
       if (!rewindMounted.current || now.rewindTarget !== checking) return discardRewind(reply?.ticket);
       const preview = rewindPreview(reply, target.workspace);
@@ -10466,49 +10605,91 @@ export function App() {
       update(s => ({ ...s, rewindTarget: { ...checking, preparing: false, preview } }));
     } catch (reason) {
       const message = rewindFailureMessage(reason);
-      failRewind(checking, message === 'Could not rewind.' ? 'Could not review this rewind. Try again.' : message);
+      failRewind(checking, message !== 'Could not rewind.' ? message : target.mode === 'undo'
+        ? 'Could not review this Undo. Try again.' : 'Could not review this rewind. Try again.');
     }
   }
 
-  async function confirmRewind(target: RewindTarget) {
+  async function confirmRewind(target: NonNullable<AppState['rewindTarget']>) {
     const cur = ref.current;
     if (cur.rewindTarget !== target || cur.rewinding || cur.rewindError || !target.preview ||
-        !target.expires || target.preparing || getContextMenuRequest()) return;
+        (target.mode === 'redo' ? target.preview !== cur.turnRedo?.preview : !target.expires) ||
+        target.preparing || getContextMenuRequest()) return;
     flushPendingDeltas();
     const now = ref.current;
     if (now.rewindTarget !== target) return;
     const blocked = rewindBlock(now, true);
-    if (blocked || !ownsRewind(now, target) || Date.now() >= target.expires) {
+    if (blocked || !ownsRewind(now, target) || (target.expires && Date.now() >= target.expires)) {
       failRewind(target, blocked ?? REWIND_CHANGED);
       return;
     }
     update(s => ({ ...s, rewinding: true, rewindError: null }));
+    if (ref.current.rewindTarget !== target || !ref.current.rewinding) return;
+    const { sessionId, messageId, mode, preview: { ticket } } = target;
+    let returned: unknown;
     try {
-      const snapshot = await rewindSessionToMessage(target.sessionId, target.messageId, target.preview.ticket);
-      if (!rewindMounted.current || ref.current.rewindTarget !== target) return;
-      if (!ownsRewind(ref.current, target, true) || !rewindSnapshotMatches(snapshot, target)) {
-        failRewind(target, REWIND_CHANGED);
+      let snapshot: WorkspaceSnapshot;
+      let redo: TurnRedo | null = null;
+      if (mode === 'undo') {
+        const result = await undoSessionTurn(sessionId, messageId, ticket);
+        returned = result?.redo?.ticket;
+        snapshot = result?.snapshot;
+        redo = turnRedoReceipt(now, target, result?.redo);
+      } else if (mode === 'redo') {
+        snapshot = await redoSessionTurn(sessionId, ticket);
+      } else {
+        snapshot = await rewindSessionToMessage(sessionId, messageId, ticket);
+      }
+      const current = ref.current;
+      if (!rewindMounted.current || current.rewindTarget !== target) {
+        if (returned !== current.turnRedo?.preview.ticket) discardRedo(returned);
+        return;
+      }
+      if (!ownsRewind(current, target, true) || !rewindSnapshotMatches(snapshot, target) ||
+          (mode && (snapshot.busy !== false || snapshot.running_session_ids?.includes(sessionId) ||
+            snapshot.running_session_id === sessionId)) ||
+          (mode === 'undo' && (!redo || redo.preview.ticket === current.turnRedo?.preview.ticket))) {
+        if (returned !== current.turnRedo?.preview.ticket) discardRedo(returned);
+        failRewind(target, REWIND_CHANGED, true);
         return;
       }
       lastResyncAtRef.current = Date.now();
       lastTurnCountRef.current = 0;
       lastSessionKeyRef.current = null;
-      // Leave the unsent composer, parked history draft and every queue
-      // untouched. The active chat had to be free of queued follow-ups.
+      // Only consume the exact submitted slash command after success. A
+      // later edit, parked history draft, other window or palette action
+      // cannot erase the current draft. Keep context and every queue intact.
+      const restored = stateFromSnapshot(snapshot, current.board, { resetTodos: true });
+      const consumed = target.typedCommand && mode && current.composerRevision === target.revision &&
+        current.draft === now.draft && turnCommand(current.draft) === mode &&
+        current.historyCursor === null && !current.historyDraft && !current.pendingAttachments.length &&
+        !current.quotes.length && saveMatchingDraft(target.workspace, sessionId, current.draft, '');
       update(s => ({
         ...s,
-        board: { ...stateFromSnapshot(snapshot, s.board, { resetTodos: true }), diagnostics: {} },
+        draft: consumed ? '' : s.draft,
+        board: { ...restored, diagnostics: {} },
         rewinding: false,
         rewindTarget: null,
         rewindError: null,
+        turnRedo: redo,
         followLatest: true,
         showJump: false,
         focusSignal: s.focusSignal + 1,
         reviewRefreshKey: dockTabOpen(s.workspaceDock, 'review') ? s.reviewRefreshKey + 1 : s.reviewRefreshKey,
       }));
-      pushToast('success', REWOUND_TOAST);
+      if (target.typedCommand && !consumed) {
+        pushToast('warning', 'The turn changed. Your draft could not be cleared. Check it before submitting again.');
+      } else if (mode !== 'undo') pushToast('success', mode === 'redo' ? 'Turn restored.' : REWOUND_TOAST);
     } catch (reason) {
-      failRewind(target, rewindFailureMessage(reason));
+      if (returned !== ref.current.turnRedo?.preview.ticket) discardRedo(returned);
+      const release = mode === 'redo' && !turnRetryAllowed(reason);
+      let message = rewindFailureMessage(reason);
+      if (release && message !== REWIND_RECOVERY) {
+        message = 'Could not redo these changes. This Redo is no longer available.';
+      } else if (mode === 'undo' && message === 'Could not rewind.') {
+        message = 'Could not undo this turn.';
+      }
+      failRewind(target, message, release);
     }
   }
 
@@ -11821,6 +12002,7 @@ export function App() {
     update((s) => ({
       ...s,
       paletteOpen: true,
+      paletteTurns: { undo: latestUndoMessage(cur.board), redo: cur.turnRedo?.preview.ticket },
       paletteReference: isTauri() && attachReferenceRef.current && primaryComposerAvailable(cur)
         ? { anchor: paletteReturnFocusRef.current, phase: 'menu' } : undefined,
       chatWindowOrigin: isTauri() ? chatWindowTarget(cur) : null,
@@ -14609,6 +14791,10 @@ export function App() {
         update((s) => ({ ...s, paletteOpen: false, paletteReference: { ...target, phase: 'launch' } }));
         return;
       }
+      case 'undo-turn':
+      case 'redo-turn':
+        openTurnCommand(id === 'undo-turn' ? 'undo' : 'redo', 'palette');
+        return;
       case 'show-working-plan': {
         if (!cur.paletteOpen || state.composerOwner !== cur.composerOwner ||
             state.preferences.activeTabId !== cur.preferences.activeTabId ||
@@ -15304,7 +15490,7 @@ export function App() {
     if (
       cur.phase !== 'ready' ||
       cur.board.busy ||
-      cur.undoing ||
+      cur.undoing || cur.redoing || cur.rewinding || cur.rewindTarget !== null ||
       workerParentId(cur.board) !== null ||
       cur.resyncing ||
       cur.board.activeSessionId === null
@@ -15314,6 +15500,7 @@ export function App() {
     update((s) => ({ ...s, undoing: true }));
     try {
       const result = await undoSnapshot(cur.board.activeSessionId);
+      retireAfterSnapshot(cur.turnRedo, result.session_id);
       const count = result.restored_files.length;
       pushToast(
         'success',
@@ -15349,7 +15536,7 @@ export function App() {
     if (
       cur.phase !== 'ready' ||
       cur.board.busy ||
-      cur.redoing ||
+      cur.redoing || cur.undoing || cur.rewinding || cur.rewindTarget !== null ||
       workerParentId(cur.board) !== null ||
       cur.resyncing ||
       cur.board.activeSessionId === null
@@ -15359,6 +15546,7 @@ export function App() {
     update((s) => ({ ...s, redoing: true }));
     try {
       const result = await redoSnapshot(cur.board.activeSessionId);
+      retireAfterSnapshot(cur.turnRedo, result.session_id);
       const count = result.restored_files.length;
       pushToast(
         'success',
@@ -15695,11 +15883,12 @@ export function App() {
   const historyOwner = state.composerOwner;
   const historyTab = state.preferences.activeTabId;
   const historyCreatedAt = state.board.activeSession?.created_at;
-  const handleRewindHere = useCallback((messageId: string) => {
+  const handleRewindHere = useCallback((messageId: string, mode?: 'undo') => {
     const cur = ref.current;
     if (cur.composerOwner === historyOwner && cur.preferences.activeTabId === historyTab &&
-        cur.board.activeSession?.created_at === historyCreatedAt) actionsRef.current.handleRewindToMessage(messageId);
+        cur.board.activeSession?.created_at === historyCreatedAt) actionsRef.current.handleRewindToMessage(messageId, mode);
   }, [historyOwner, historyTab, historyCreatedAt]);
+  const handleUndoHere = useCallback((messageId: string) => handleRewindHere(messageId, 'undo'), [handleRewindHere]);
   function workingPlanBlocked(s: AppState): string | undefined {
     if (s.view !== 'workbench' || !s.board.workspacePath ||
         (s.board.activeSession?.id ?? null) !== s.board.activeSessionId) return 'Open a workspace chat';
@@ -16326,6 +16515,28 @@ export function App() {
     if (!workbenchInputAvailable(cur) || cur.shellMode || cur.attachmentRead ||
         editingQuoteComment(cur.quotes) || workerParentId(cur.board) !== null ||
         sendInFlightRef.current || mcpPromptBusyRef.current || cur.renameBusy) return;
+    if (command.builtin && (command.name === 'undo turn' || command.name === 'redo turn')) {
+      // Complete the explicit argument, leaving submission to a separate
+      // confirmation gesture. Never run the bare file snapshot command.
+      const query = slashQuery(cur.draft);
+      const id = cur.board.activeSessionId;
+      const field = composeInput.target.current?.field;
+      if (!query || !cur.composerMenu || !field?.isConnected || field.value !== cur.draft ||
+          field.disabled || field.readOnly || field.dataset.composing || field.closest('[inert]') ||
+          !filterCommandPopup(buildDesktopCommands(cur.composerMenu, true), query)
+            .some(row => row.builtin && row.name === command.name)) return;
+      if (!id || cur.historyCursor !== null || cur.historyDraft || cur.pendingAttachments.length || cur.quotes.length) {
+        pushToast('info', 'Use the command palette in a saved chat to keep this draft and context.');
+        return;
+      }
+      const draft = '/' + command.name;
+      if (!saveMatchingDraft(cur.board.workspacePath, id, cur.draft, draft)) {
+        pushToast('info', 'Your saved draft changed. Check it before completing the command.');
+        return;
+      }
+      update(s => ({ ...s, draft, focusSignal: s.focusSignal + 1 }));
+      return;
+    }
     if (command.builtin && command.name === 'goal') {
       showGoal(null, goalCommand(cur.draft) ?? '');
       return;
@@ -16739,7 +16950,11 @@ export function App() {
     report: (message) => pushToast('error', message),
     accept: (action) => {
       if (settingsWindowLocked(ref.current)) return false;
-      if (action.type === 'change') return updatePreferences(action.patch, true);
+      if (action.type === 'change') {
+        if (!updatePreferences(action.patch, true)) return false;
+        update(s => s.turnRedo ? { ...s, turnRedo: null } : s);
+        return true;
+      }
       openSettingsView(action.tab);
       return true;
     },
@@ -17983,9 +18198,15 @@ export function App() {
   const onWorkspaceAccess = useCallback(() => {
     if (ownsAction()) openWorkspaceAccess();
   }, [ownsAction, state.workspaceAccess]);
+  const reviewedTurn = useMemo(() => turnCommand(state.draft), [state.draft]);
+  const commandTurns = reviewedTurn && state.board.turns;
+  const commandRedo = reviewedTurn && state.turnRedo;
+  const commandTab = reviewedTurn && state.preferences.activeTabId;
   const onSendStable = useCallback((source?: DirectSubmit) => {
-    if (ownsAction()) void handleSend(source);
-  }, [ownsAction]);
+    const current = ref.current;
+    if (ownsAction() && (!commandTurns || (commandTurns === current.board.turns &&
+        commandRedo === current.turnRedo && commandTab === current.preferences.activeTabId))) void handleSend(source);
+  }, [ownsAction, commandTurns, commandRedo, commandTab]);
   const onQueueStable = useCallback((intent?: QueueIntent) => {
     if (ownsAction()) void handleQueueDraft(intent);
   }, [ownsAction]);
@@ -17998,8 +18219,10 @@ export function App() {
     void handleCancel();
   }, []);
   const onComposerCommandStable = useCallback((command: ComposerCommand) => {
-    if (ownsAction()) handleComposerCommand(command);
-  }, [ownsAction]);
+    if (ownsAction() && state.preferences.activeTabId === ref.current.preferences.activeTabId) {
+      handleComposerCommand(command);
+    }
+  }, [ownsAction, state.preferences.activeTabId]);
 
   // T72: leaving the workbench (Home / Search / Settings) closes the dock when
   // Review is the showing tab, so returning to a session never resurrects a
@@ -18586,6 +18809,7 @@ export function App() {
     hidden: hiddenRunningRef.current,
   }) : NO_SESSION_IDS;
   const rewind = state.rewindTarget;
+  const turnRedo = state.turnRedo;
   const rewindBlockedMessage = rewind && !state.rewinding ? rewindBlock(state, false, sameWorkspaceRunningIds) : undefined;
   // T31: the target tree stays optimistically hidden from every list while its
   // 8 s Undo window is open (never persisted: a reload shows the thread again).
@@ -19333,6 +19557,10 @@ export function App() {
   const sectionUndo = paletteScope && sectionOffer(paletteScope, sectionProject, 'undo');
   const sectionRedo = paletteScope && sectionOffer(paletteScope, sectionProject, 'redo');
   const paletteCommandList = state.paletteOpen ? paletteCommands({
+    turnHistory: paletteScope && state.paletteTurns ? {
+      undoBlocked: turnCommandBlocked(paletteScope, 'undo', false, sameWorkspaceRunningIds),
+      redoBlocked: turnCommandBlocked(paletteScope, 'redo', false, sameWorkspaceRunningIds),
+    } : { undoBlocked: 'Reopen the palette for this chat', redoBlocked: 'Reopen the palette for this chat' },
     draftWorktree: state.view === 'workbench' && !board.activeSessionId ? {
       workspace: draftShortcut('selectDraftWorkspace'),
       branch: draftShortcut('chooseDraftBranch'),
@@ -20958,6 +21186,14 @@ export function App() {
           />
         ) : (
           <>
+            {turnRedo && (
+              <TurnUndoBar key={turnRedo.preview.ticket}
+                disabled={!rewindAvailable(state) || !!rewind || state.rewinding}
+                reusable={!!turnRedo.request} canReuse={canReuseTurn(state, turnRedo)}
+                onReview={() => handleTurnRedo(turnRedo, 'review')}
+                onReuse={() => handleTurnRedo(turnRedo, 'reuse')}
+                onDiscard={() => handleTurnRedo(turnRedo, 'forget')} />
+            )}
             {checkoutOffer && !recovery && (
               <div className="composer-recovery checkout-offer" data-checkout-offer="">
                 <div role="status">
@@ -21287,6 +21523,7 @@ export function App() {
                           selectedCallId={turnSelectedCallId(turn, board.selectedToolCallId)}
                           onSelectTool={handleSelectTool}
                           onForkHere={handleForkHere}
+                          onUndoHere={handleUndoHere}
                           onRewindHere={handleRewindHere}
                           onReviewDraft={handleReviewDraft}
                           sessionLinks={sessionLinkIndex}
@@ -22006,6 +22243,8 @@ export function App() {
       {rewind && state.phase === 'ready' && (
         <RewindConfirmModal
           key={`${rewind.sessionId}:${rewind.messageId}`}
+          mode={rewind.mode}
+          replacesRedo={!!turnRedo}
           busy={state.rewinding}
           preparing={!!rewind.preparing}
           preview={rewind.preview ?? null}

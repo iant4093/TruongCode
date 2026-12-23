@@ -91,13 +91,22 @@ impl Directory {
         Ok(file)
     }
 
-    pub(super) fn identity(file: &File) -> io::Result<(u32, u32, u32)> {
+    fn info(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         // SAFETY: file owns the handle throughout the call, and info has the
         // exact platform layout required to hold the synchronous result.
         if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
             return Err(io::Error::last_os_error());
         }
+        Ok(info)
+    }
+
+    pub(super) fn single_link(file: &File) -> io::Result<bool> {
+        Ok(Self::info(file)?.nNumberOfLinks == 1)
+    }
+
+    pub(super) fn identity(file: &File) -> io::Result<(u32, u32, u32)> {
+        let info = Self::info(file)?;
         Ok((
             info.dwVolumeSerialNumber,
             info.nFileIndexHigh,
@@ -116,7 +125,8 @@ impl Directory {
         let to = self.entry(target)?;
         if replace {
             // A sharing violation must preserve the previous file. Never
-            // unlink the destination or attempt a destructive second rename.
+            // unlink the destination. The caller can verify both names
+            // again before retrying the same atomic operation.
             return fs::rename(from, to);
         }
         let from = wide(&from)?;

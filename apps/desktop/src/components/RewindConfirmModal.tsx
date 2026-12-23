@@ -1,7 +1,7 @@
-// Rewind stays unavailable until the native host has produced a review.
-// Only the explicit Rewind button consumes it. Cancel owns initial focus.
+// Each action needs its own native review and explicit confirmation.
+// Cancel owns initial focus.
 import { useLayoutEffect, useRef } from 'react';
-import { AlertTriangle, RotateCcw } from 'lucide-react';
+import { AlertTriangle, Redo2, RotateCcw, Undo2 } from 'lucide-react';
 import type { RewindAction, SessionRewindPreview } from '../contract';
 import { REWIND_BUSY_MESSAGE, REWIND_CONFIRM, REWIND_RECOVERY } from '../lib/messageHistory';
 import { Spinner } from './ui';
@@ -10,10 +10,31 @@ const fileAction: Record<RewindAction, string> = {
   restore: 'Overwrite', recreate: 'Recreate', remove: 'Delete', absent: 'Keep absent',
 };
 
+const modalCopy = {
+  rewind: {
+    ...REWIND_CONFIRM, count: 'Permanently removes', working: 'Rewinding…', icon: RotateCcw,
+    title: 'Remove this turn and later messages and apply the reviewed file changes',
+  },
+  undo: {
+    heading: 'Undo from this message?',
+    body: 'This turn and all later messages will be removed. You can redo once, until you send a message, leave this chat, change settings or reload.',
+    count: 'Removes', confirm: 'Undo', working: 'Undoing…', icon: Undo2,
+    title: 'Undo this turn and later messages and apply the reviewed file changes',
+  },
+  redo: {
+    heading: 'Redo these changes?',
+    body: 'Restore the saved messages and file changes from the last Undo. Your draft will stay in the composer.',
+    count: 'Restores', confirm: 'Redo', working: 'Redoing…', icon: Redo2,
+    title: 'Restore the reviewed messages and file changes',
+  },
+} as const;
+
 export function RewindConfirmModal({
-  busy, blocked, blockedMessage = REWIND_BUSY_MESSAGE, error, preview, preparing,
+  mode = 'rewind', replacesRedo = false, busy, blocked, blockedMessage = REWIND_BUSY_MESSAGE, error, preview, preparing,
   onCancel, onConfirm, onReview,
 }: {
+  mode?: keyof typeof modalCopy;
+  replacesRedo?: boolean;
   busy: boolean;
   blocked: boolean;
   blockedMessage?: string;
@@ -28,7 +49,9 @@ export function RewindConfirmModal({
   const cancelRef = useRef<HTMLButtonElement>(null);
   const reviewed = !preparing && !blocked && !error && preview;
   const changesFiles = reviewed && reviewed.files.some(file => file.action !== 'absent');
-  const canReview = !reviewed && !preparing && !blocked && !busy && error !== REWIND_RECOVERY;
+  const copy = modalCopy[mode];
+  const Icon = copy.icon;
+  const canReview = mode !== 'redo' && !reviewed && !preparing && !blocked && !busy && error !== REWIND_RECOVERY;
   const disabled = busy || !reviewed;
 
   useLayoutEffect(() => {
@@ -47,18 +70,15 @@ export function RewindConfirmModal({
         if (!busy && !event.repeat) onCancel();
         return;
       }
-      if (event.key !== 'Tab') return;
-      const items = panel.querySelectorAll<HTMLElement>('button:not([disabled]), [tabindex="0"]');
-      const first = items[0];
-      const last = items[items.length - 1];
-      const active = document.activeElement;
-      if (!first || !last) {
-        event.preventDefault();
-        panel.focus();
-      } else if (!panel.contains(active) || (event.shiftKey ? active === first : active === last)) {
-        event.preventDefault();
-        (event.shiftKey ? last : first).focus();
-      }
+      if (event.key !== 'Tab' || event.ctrlKey || event.metaKey || event.altKey) return;
+      // WebKit may skip buttons after the focusable file list. Traverse
+      // every enabled item so both review and cancellation remain reachable.
+      const items = Array.from(panel.querySelectorAll<HTMLElement>('button:not([disabled]), [tabindex="0"]'));
+      const index = items.findIndex(item => item === document.activeElement);
+      const next = event.shiftKey ? (index <= 0 ? items.length - 1 : index - 1)
+        : index + 1 >= items.length ? 0 : index + 1;
+      event.preventDefault();
+      (items[next] ?? panel).focus();
     };
     window.addEventListener('keydown', handleWindowKeydown, true);
     return () => window.removeEventListener('keydown', handleWindowKeydown, true);
@@ -74,13 +94,13 @@ export function RewindConfirmModal({
         tabIndex={-1}>
         <div className="delete-dialog-heading">
           <span className="delete-dialog-icon" aria-hidden="true"><AlertTriangle size={16} /></span>
-          <h3 id="rewind-message-title">{REWIND_CONFIRM.heading}</h3>
+          <h3 id="rewind-message-title">{copy.heading}</h3>
         </div>
-        <p id="rewind-message-desc">{REWIND_CONFIRM.body}</p>
+        <p id="rewind-message-desc">{copy.body}</p>
         {reviewed && (
           <>
             <p className="rewind-count" role="status" id="rewind-message-count">
-              Permanently removes {reviewed.removed_messages} saved {reviewed.removed_messages === 1 ? 'message' : 'messages'}.
+              {copy.count} {reviewed.removed_messages} saved {reviewed.removed_messages === 1 ? 'message' : 'messages'}.
               {!changesFiles && ' No files will change.'}
             </p>
             {!!reviewed.files.length && (
@@ -96,12 +116,17 @@ export function RewindConfirmModal({
           </>
         )}
         <p id="rewind-message-footnote" className="delete-dialog-footnote">
-          {changesFiles ? REWIND_CONFIRM.footnote : 'This cannot be undone.'}
+          {mode === 'rewind'
+            ? changesFiles ? REWIND_CONFIRM.footnote : 'This cannot be undone.'
+            : changesFiles
+              ? 'Only the files listed here will change. Any current edits in those files may be lost.'
+              : 'No message will be sent.'}
+          {replacesRedo && mode !== 'redo' && ' This will discard the previous Redo.'}
         </p>
         {blocked && !busy && <p className="muted workspace-busy rewind-busy" role="status">{blockedMessage}</p>}
         {error && <div className="error-banner workspace-inline-error delete-inline-error" role="alert">{error}</div>}
         {(busy || preparing) && <p className="muted workspace-busy" role="status">
-          <Spinner size={13} /> {busy ? 'Rewinding…' : 'Checking saved messages and files…'}
+          <Spinner size={13} /> {busy ? copy.working : 'Checking saved messages and files…'}
         </p>}
         <div className="confirm-actions workspace-actions">
           <button ref={cancelRef} type="button" className="button" onClick={onCancel} disabled={busy}>
@@ -114,9 +139,9 @@ export function RewindConfirmModal({
               if ((event.repeat || event.nativeEvent.isComposing || event.keyCode === 229) &&
                   (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
             }}
-            title={blocked && !busy ? blockedMessage : 'Remove this turn and later messages and apply the reviewed file changes'}>
-            {busy ? <Spinner size={14} /> : <RotateCcw size={14} aria-hidden="true" />}
-            {busy ? 'Rewinding…' : REWIND_CONFIRM.confirm}
+            title={blocked && !busy ? blockedMessage : copy.title}>
+            {busy ? <Spinner size={14} /> : <Icon size={14} aria-hidden="true" />}
+            {busy ? copy.working : copy.confirm}
           </button>
         </div>
       </div>

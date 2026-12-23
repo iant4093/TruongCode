@@ -542,3 +542,34 @@ async fn turn_undo_redo_keeps_a_busy_job_safe_and_revokes_the_receipt_when_leavi
     assert_eq!(f.fixture.read_workspace_file("edited.txt"), "before\n");
     f.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turn_undo_oversized_file_has_actionable_failure_and_no_ticket() {
+    let f = ReviewHost::start(SPAN).await;
+    let path = f.fixture.workspace.join("edited.txt");
+    let earlier = f.turn_preview().await;
+    let saved = f.fixture.workspace.join("saved.txt");
+    std::fs::rename(&path, &saved).unwrap();
+    std::fs::File::create_new(&path).unwrap();
+    let len = 64 * 1024 * 1024 + 1;
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(len)
+        .unwrap();
+    let result = f
+        .app
+        .prepare_session_turn_undo(&f.session.to_string(), &f.prompt.to_string(), &f.workspace)
+        .await;
+    assert_eq!(
+        result.err().as_deref(),
+        Some("This selection is too large for Undo. Choose fewer turns and try again.")
+    );
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), len);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::rename(&saved, &path).unwrap();
+    assert!(f.undo_turn(earlier).await.is_err());
+    f.unchanged("after\n", 2);
+    f.stop().await;
+}

@@ -42,7 +42,7 @@ const xterm = vi.hoisted(() => {
 
   class MockTerminal {
     textarea?: HTMLTextAreaElement;
-    modes = { bracketedPasteMode: false };
+    modes = { bracketedPasteMode: false, mouseTrackingMode: 'none' };
     options: Record<string, unknown>;
     cols = 80;
     rows = 24;
@@ -2033,6 +2033,119 @@ describe('protected terminal paste', () => {
   });
 });
 
+function mouse(target: HTMLElement, type: string, init: MouseEventInit = {}) {
+  const event = new MouseEvent(type, { button: 2, bubbles: true, cancelable: true, ...init });
+  act(() => { target.dispatchEvent(event); });
+  return event;
+}
+
+describe('terminal context menu ownership', () => {
+  async function setup(props: Partial<TerminalPanelProps> = {}) {
+    render(props);
+    await flush();
+    const host = byTestId('terminal-xterm')!;
+    const field = host.appendChild(document.createElement('textarea'));
+    terminal().textarea = field;
+    act(() => field.focus());
+    const report = vi.fn();
+    field.addEventListener('mousedown', report);
+    field.addEventListener('keydown', report);
+    return { field, report };
+  }
+
+  it.each(['x10', 'vt200', 'drag', 'any'])('reports one %s press and lets Shift override before xterm', async (mode) => {
+    const { field, report } = await setup();
+    terminal().modes.mouseTrackingMode = mode;
+    const release = vi.fn();
+    field.addEventListener('mouseup', release);
+    expect(mouse(field, 'mousedown').defaultPrevented).toBe(false);
+    expect(mouse(field, 'contextmenu').defaultPrevented).toBe(true);
+    mouse(field, 'mouseup');
+    expect(report).toHaveBeenCalledOnce();
+    expect(release).toHaveBeenCalledOnce();
+    expect(byTestId('terminal-context-menu')).toBeNull();
+    visibleSelection('keep this');
+    expect(mouse(field, 'mousedown', { shiftKey: true }).defaultPrevented).toBe(true);
+    mouse(field, 'mouseup');
+    mouse(field, 'contextmenu'); // Shift released before the platform event.
+    expect(report).toHaveBeenCalledOnce();
+    expect(document.activeElement).toBe(byTestId('terminal-menu-copy'));
+    expect(terminal().selection).toBe('keep this');
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+  });
+
+  it.each([['vt200', 'none'], ['none', 'drag']])('checks tracking at press and menu (%s to %s)', async (before, after) => {
+    const { field } = await setup();
+    terminal().modes.mouseTrackingMode = before;
+    mouse(field, 'mousedown');
+    terminal().modes.mouseTrackingMode = after;
+    mouse(field, 'contextmenu', { shiftKey: true }); // Cannot steal an earlier plain press.
+    expect(byTestId('terminal-context-menu')).toBeNull();
+    terminal().modes.mouseTrackingMode = 'none';
+    mouse(field, 'mousedown');
+    mouse(field, 'contextmenu');
+    expect(byTestId('terminal-context-menu')).not.toBeNull();
+  });
+
+  it('treats macOS Control+primary as a secondary press under reporting', async () => {
+    Object.defineProperty(window.navigator, 'platform', { value: 'MacIntel', configurable: true });
+    const { field, report } = await setup();
+    terminal().modes.mouseTrackingMode = 'vt200';
+    const ctrl = { button: 0, ctrlKey: true };
+    mouse(field, 'mousedown', ctrl);
+    mouse(field, 'contextmenu', ctrl);
+    expect(byTestId('terminal-context-menu')).toBeNull();
+    mouse(field, 'mousedown', ctrl);
+    terminal().modes.mouseTrackingMode = 'none';
+    mouse(field, 'contextmenu', { button: 0 }); // Control released before the menu.
+    expect(byTestId('terminal-context-menu')).toBeNull();
+    terminal().modes.mouseTrackingMode = 'vt200';
+    mouse(field, 'mousedown', { ...ctrl, shiftKey: true });
+    mouse(field, 'contextmenu', ctrl);
+    expect(byTestId('terminal-context-menu')).not.toBeNull();
+    expect(report).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([{ key: 'F10', shiftKey: true }, { key: 'ContextMenu' }])('opens via focused $key without typing or pasting', async (keys) => {
+    const { field, report } = await setup();
+    terminal().modes.mouseTrackingMode = 'any';
+    expect(dispatchKey(field, { ...keys, isComposing: true }).defaultPrevented).toBe(false);
+    expect(byTestId('terminal-context-menu')).toBeNull();
+    report.mockClear();
+    expect(dispatchKey(field, { ...keys, repeat: true }).defaultPrevented).toBe(true);
+    expect(byTestId('terminal-context-menu')).toBeNull();
+    expect(dispatchKey(field, keys).defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(byTestId('terminal-menu-paste'));
+    expect(report).not.toHaveBeenCalled();
+    dispatchKey(document.activeElement!, { key: 'Escape' });
+    expect(byTestId('terminal-context-menu')).toBeNull();
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+  });
+
+  it('leaves an explicitly bound Shift+F10 to the panel shortcut', async () => {
+    const { field, report } = await setup({ toggleChords: ['Shift+F10'] });
+    const event = dispatchKey(field, { key: 'F10', code: 'F10', shiftKey: true });
+    expect(event.defaultPrevented).toBe(false);
+    expect(report).toHaveBeenCalledOnce();
+    expect(terminal().keyHandler?.(event)).toBe(false);
+    expect(byTestId('terminal-context-menu')).toBeNull();
+  });
+
+  it('refuses an old press after a changed owner or restarted shell', async () => {
+    const { field } = await setup();
+    mouse(field, 'mousedown', { shiftKey: true });
+    render({ chat: { sessionId: 'other', createdAt: 42, parentId: null } });
+    mouse(field, 'contextmenu');
+    expect(byTestId('terminal-context-menu')).toBeNull();
+    mouse(field, 'mousedown', { shiftKey: true });
+    act(() => listeners.exit?.({ id: 'term-1', code: 0, signal: null }));
+    clickTestId('terminal-restart-button');
+    await flush();
+    mouse(byTestId('terminal-xterm')!, 'contextmenu');
+    expect(byTestId('terminal-context-menu')).toBeNull();
+  });
+});
+
 describe('side-by-side terminal ownership', () => {
   function pane(key: number) {
     const element = container.querySelector<HTMLElement>('#terminal-pane-' + key);
@@ -2064,6 +2177,24 @@ describe('side-by-side terminal ownership', () => {
     splitAction('New terminal on the right');
     await flush();
   }
+
+  it('does not redirect a delayed secondary press across split panes', async () => {
+    await splitNew();
+    const left = pane(1).querySelector<HTMLElement>('.terminal-xterm')!;
+    const right = pane(2).querySelector<HTMLElement>('.terminal-xterm')!;
+    terminal(1).modes.mouseTrackingMode = 'drag';
+    mouse(right, 'mousedown', { shiftKey: true });
+    splitAction('Focus other terminal');
+    mouse(right, 'contextmenu', { shiftKey: true });
+    expect(byTestId('terminal-context-menu')).toBeNull();
+    expect(pane(1).classList.contains('is-active')).toBe(true);
+    mouse(right, 'mousedown');
+    mouse(left, 'contextmenu');
+    expect(byTestId('terminal-context-menu')).toBeNull();
+    mouse(left, 'mousedown');
+    mouse(left, 'contextmenu');
+    expect(byTestId('terminal-context-menu')).not.toBeNull();
+  });
 
   it('seeds the clicked side only and releases its literal when the peer gains focus', async () => {
     await splitNew();

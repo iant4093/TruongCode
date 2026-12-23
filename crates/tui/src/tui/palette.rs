@@ -31,6 +31,8 @@ enum Action {
     Locate(Uuid),
     OpenChats,
     McpPrompts,
+    UndoTurn,
+    RedoTurn(Option<Uuid>),
     Stash,
     StashPrompt,
     RestorePrompt,
@@ -83,8 +85,8 @@ impl Row {
             Move => ("Move current chat", "Workspace", ""),
             Cd => ("Change working directory", "Workspace", ""),
             Reload => ("Reload workspace", "Workspace", "Ctrl+X R"),
-            Undo => ("Undo changes", "Workspace", "Ctrl+U"),
-            Redo => ("Redo changes", "Workspace", ""),
+            Undo => ("Undo file changes", "Workspace", "Ctrl+U"),
+            Redo => ("Redo file changes", "Workspace", ""),
             Diagnostics => ("Inspect diagnostics", "Workspace", "Ctrl+X L"),
             Model => ("Choose a model", "Assistant", "Ctrl+X M"),
             Agent => ("Choose an agent", "Assistant", ""),
@@ -299,6 +301,18 @@ impl Row {
             return Some("Available in a primary chat.");
         }
         match self.action {
+            Action::UndoTurn if state.turn_redo.is_some() => {
+                return Some("Restore your last undo first or start a new turn.");
+            }
+            Action::UndoTurn
+                if state.session_id.is_some_and(|id| state.tab_has_draft(id))
+                    || state.composer.has_recall_draft() =>
+            {
+                return Some("Keep the current draft with F9 before undoing a turn.");
+            }
+            Action::RedoTurn(id) if id.is_none() || id != state.turn_redo => {
+                return Some("No undone turn available in this chat.");
+            }
             Action::StashPrompt => return state.stash_size().err().map(|(_, reason)| reason),
             Action::RestorePrompt if state.stash_len() == 0 => {
                 return Some("No stashed drafts. F10 also opens saved copies.");
@@ -344,6 +358,8 @@ impl Row {
             Action::Editor(super::editor_context::Action::Review, _) => {
                 "Preview saved file lines before including them in this draft."
             }
+            Action::UndoTurn => "Tab previews a saved prompt. U reviews undo of the prompt and all later changes.",
+            Action::RedoTurn(_) => "Review the last undone turn before restoring its chat and file changes.",
             Action::StashPrompt => "Keep this prompt and staged files in memory for this workspace.",
             Action::RestorePrompt => "Move the latest stash to the empty composer for editing.",
             Action::Setting(_) => "Open the setting without changing it.",
@@ -563,6 +579,18 @@ impl AppState {
                 "Ctrl+X H",
             ));
         }
+        add(Row::new(
+            Action::UndoTurn,
+            "Undo turn from a saved prompt",
+            "Session",
+            "/undo turn",
+        ));
+        add(Row::new(
+            Action::RedoTurn(self.turn_redo),
+            "Redo turn",
+            "Session",
+            "/redo turn",
+        ));
         for (action, title, key) in [
             (Action::StashPrompt, "Stash prompt", "F9"),
             (
@@ -863,6 +891,9 @@ impl AppState {
                 )
             }
             Action::Editor(action, id) => return self.editor_action(action, Some(id)),
+            Action::UndoTurn => self.open_navigation(true, ""),
+            Action::RedoTurn(Some(id)) => return vec![Effect::ReviewTurnRedo(id)],
+            Action::RedoTurn(None) => return Vec::new(),
             Action::StashPrompt => self.stash_draft(),
             Action::RestorePrompt => self.restore_stash(0),
             Action::Stash => self.open_stash(),

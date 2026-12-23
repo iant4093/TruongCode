@@ -236,6 +236,8 @@ pub enum Effect {
     Steer { session: Uuid },
     /// A receipt or single-use withdrawal ticket from a physical key.
     PendingSteer(Uuid),
+    /// The original physical keystroke can open a preview, never perform a redo.
+    ReviewTurnRedo(Uuid),
     /// Bring one unconfirmed direct steer back to its own idle chat.
     RestoreSteer { session: Uuid, receipt: Uuid },
     /// Transfer only the foreground shells visible when the key was pressed.
@@ -1562,6 +1564,8 @@ pub enum Overlay {
     Queue(super::queue::QueueMenu),
     /// Private, local options for an accepted mid-turn instruction.
     PendingSteers(Box<super::queue::withdraw::Menu>),
+    /// Inverse file operations for the last reversible chat undo.
+    TurnRedo(Box<super::find::timeline::Redo>),
     /// Local background shells for the displayed primary chat.
     Jobs(Box<jobs::Menu>),
     /// Worker metadata only. The host keeps any live cancellation handles.
@@ -1730,6 +1734,7 @@ impl Overlay {
                 | Overlay::Tabs { .. }
                 | Overlay::Queue(_)
                 | Overlay::PendingSteers(_)
+                | Overlay::TurnRedo(_)
                 | Overlay::Media(_)
                 | Overlay::Jobs(_)
                 | Overlay::Workers(_)
@@ -2053,6 +2058,9 @@ pub struct AppState {
     /// Exact, ordered rows loaded by replay. Display-only deltas can never
     /// authorize deleting unseen saved messages.
     pub(super) rewind_window: opencode_storage::history::RewindWindow,
+    // A public view can request a review but cannot hold the private receipt.
+    pub(super) turn_redo: Option<Uuid>,
+    pub(super) history_barrier: bool,
     rewind_through: usize,
     /// Whether the transcript sticks to the latest line.
     pub follow_latest: bool,
@@ -2259,6 +2267,8 @@ impl AppState {
             transcript: Vec::new(),
             restored_rows: HashSet::new(),
             rewind_window: Default::default(),
+            turn_redo: None,
+            history_barrier: false,
             rewind_through: 0,
             follow_latest: true,
             find_focus: None,
@@ -2426,6 +2436,12 @@ impl AppState {
     }
 
     pub(super) fn direct_prompt_warning(&self, text: &str) -> Option<&'static str> {
+        if ["/undo turn", "/redo turn"]
+            .iter()
+            .any(|command| text.trim().eq_ignore_ascii_case(command))
+        {
+            return Some("Type /undo turn or /redo turn directly to review chat history.");
+        }
         if super::app::approvals::command(text) {
             return Some(super::app::approvals::DIRECT);
         }
@@ -2627,6 +2643,8 @@ impl AppState {
         self.transcript.clear();
         self.restored_rows.clear();
         self.rewind_window = Default::default();
+        self.turn_redo = None;
+        self.history_barrier = false;
         self.mini_turn = None;
         self.media_history = Default::default();
         self.partial_prompts.clear();
@@ -4876,7 +4894,8 @@ impl AppState {
             | Overlay::Aside(_)
             | Overlay::Goal(_)
             | Overlay::DirectoryCopy(_)
-            | Overlay::PendingSteers(_) => {}
+            | Overlay::PendingSteers(_)
+            | Overlay::TurnRedo(_) => {}
             Overlay::Media(menu) => {
                 menu.select(wrap_index(menu.selected, menu.rows.len(), delta));
             }
@@ -5076,6 +5095,7 @@ impl AppState {
             | Overlay::Workspaces(_)
             | Overlay::Queue(_)
             | Overlay::PendingSteers(_)
+            | Overlay::TurnRedo(_)
             | Overlay::Media(_)
             | Overlay::Jobs(_)
             | Overlay::Workers(_)

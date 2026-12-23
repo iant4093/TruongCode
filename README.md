@@ -10,7 +10,7 @@ Plan, edit, and review code with AI agents on macOS and Windows, from the deskto
 [![Download for Windows](https://img.shields.io/badge/Download_for_Windows-0A84FF?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/iant4093/TruongCode/releases/latest/download/TruongCode-Windows-Setup.exe)
 
 [![CI](https://github.com/iant4093/TruongCode/actions/workflows/ci.yml/badge.svg)](https://github.com/iant4093/TruongCode/actions/workflows/ci.yml)
-![Platforms](https://img.shields.io/badge/macOS_(Apple_Silicon)_%7C_Windows_x64-555555)
+![Platforms](https://img.shields.io/badge/macOS_(Apple_Silicon)_%7C_Windows_x64_%2B_ARM64-555555)
 
 </div>
 
@@ -46,8 +46,8 @@ TruongCode brings the [OpenCode](https://github.com/anomalyco/opencode) workflow
 ## Install
 
 - **macOS** (Apple Silicon) — Open the [disk image](https://github.com/iant4093/TruongCode/releases/latest/download/TruongCode-macOS.dmg) and drag TruongCode to Applications. The app is ad hoc signed and lacks Apple notarization.
-- **Windows** (x64) — Run the [installer](https://github.com/iant4093/TruongCode/releases/latest/download/TruongCode-Windows-Setup.exe). It installs WebView2 if needed. SmartScreen may prompt because the installer lacks an Authenticode signature.
-- **Terminal** — Extract the [macOS](https://github.com/iant4093/TruongCode/releases/latest/download/TruongCode-CLI-macOS-arm64.tar.gz) or [Windows](https://github.com/iant4093/TruongCode/releases/latest/download/TruongCode-CLI-Windows-x64.zip) archive onto your `PATH`. Run `opencode-rs` in your project and `opencode-rs upgrade` for signed updates.
+- **Windows** — Run the [x64](https://github.com/iant4093/TruongCode/releases/latest/download/TruongCode-Windows-Setup.exe) or [ARM64](https://github.com/iant4093/TruongCode/releases/latest/download/TruongCode-Windows-arm64-Setup.exe) installer. It installs WebView2 if needed. SmartScreen may prompt because the installer lacks an Authenticode signature.
+- **Terminal** — Extract the [macOS](https://github.com/iant4093/TruongCode/releases/latest/download/TruongCode-CLI-macOS-arm64.tar.gz), [Windows x64](https://github.com/iant4093/TruongCode/releases/latest/download/TruongCode-CLI-Windows-x64.zip), or [Windows ARM64](https://github.com/iant4093/TruongCode/releases/latest/download/TruongCode-CLI-Windows-arm64.zip) archive onto your `PATH`. Run `opencode-rs` in your project and `opencode-rs upgrade` for signed updates.
 
 ## Tech
 
@@ -73,6 +73,6 @@ npm run check && npm test
 npm run app:dev
 ```
 
-[CI](https://github.com/iant4093/TruongCode/actions/workflows/ci.yml) tests both platforms and checks a Windows installation. Each successful push to `main` publishes the installers, CLI archives, `latest.json`, and `SHA256SUMS` on [GitHub Releases](https://github.com/iant4093/TruongCode/releases).
+[CI](https://github.com/iant4093/TruongCode/actions/workflows/ci.yml) tests macOS and Windows, then installs and launches both Windows builds. Each successful push to `main` publishes the installers, CLI archives, `latest.json`, and `SHA256SUMS` on [GitHub Releases](https://github.com/iant4093/TruongCode/releases).
 
 TruongCode is licensed under the [MIT License](LICENSE).

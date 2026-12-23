@@ -255,6 +255,31 @@ mod tests {
     }
 
     #[test]
+    fn windows_feed_selects_only_the_archive_for_the_running_architecture() {
+        let mut data = json!({"version":"0.1.11","cli":{}});
+        let x64 = Platform::Windows;
+        let arm = Platform::WindowsArm;
+        let parse = |data: &serde_json::Value, p: Platform| {
+            release_for(&serde_json::to_vec(data).unwrap(), None, p)
+        };
+        for platform in [x64, arm] {
+            data["cli"][platform.key()] =
+                json!({"url":download_url("0.1.11",platform.archive()),"signature":platform.key()});
+        }
+        for platform in [x64, arm] {
+            assert_eq!(
+                parse(&data, platform).unwrap().archive.signature,
+                platform.key()
+            );
+        }
+        data["cli"][arm.key()] = data["cli"][x64.key()].clone();
+        assert!(parse(&data, arm).is_err());
+        data["cli"].as_object_mut().unwrap().remove(arm.key());
+        assert!(parse(&data, arm).is_err());
+        assert_eq!(parse(&data, x64).unwrap().archive.signature, x64.key());
+    }
+
+    #[test]
     fn manifests_are_bound_to_a_canonical_tag_and_platform_specific_archive() {
         let platform = Platform::Mac;
         let url = download_url("0.1.9", platform.archive());

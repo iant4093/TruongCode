@@ -91,7 +91,9 @@ const MAX_COMPACTION_LINES: usize = 16;
 
 /// Render one complete frame of the TUI.
 pub fn draw(frame: &mut Frame, state: &AppState) {
-    if matches!(state.overlay, Overlay::PendingSteers(_)) && state.prompt_available() {
+    if let Some(menu) = state.visible_turn_redo() {
+        timeline::draw_redo(frame, menu);
+    } else if matches!(state.overlay, Overlay::PendingSteers(_)) && state.prompt_available() {
         steers::draw(frame, state);
     } else if let Some((review, prompt)) = state.displayed_queue_steer() {
         draw_queue_steer(frame, review, prompt);
@@ -122,6 +124,9 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
 pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     let start = Instant::now();
     // Early returns for other screens revoke the old question viewport.
+    if state.overlay.is_none() && state.prompt_available() {
+        state.history_barrier = false;
+    }
     state.enable_question_tabs();
     let prior_question = state.question_page.take();
     let prior_pointer = std::mem::take(&mut state.question_pointer);
@@ -138,6 +143,23 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     }
     if !state.accepts_scrollbar() {
         state.scrollbar_input = None;
+    }
+    if let Some(menu) = state.visible_turn_redo() {
+        let page = timeline::draw_redo(frame, menu);
+        if let Overlay::TurnRedo(menu) = &mut state.overlay {
+            if let Some(page) = page {
+                menu.page = page;
+                menu.screen = Some(frame.area().as_size());
+            } else {
+                menu.reset();
+            }
+        }
+        super::theme::colors::finish(frame, state.monochrome());
+        state.debug.painted(start.elapsed());
+        return;
+    }
+    if let Overlay::TurnRedo(menu) = &mut state.overlay {
+        menu.reset();
     }
     if matches!(state.overlay, Overlay::PendingSteers(_)) && state.prompt_available() {
         let page = steers::draw(frame, state);
@@ -178,6 +200,7 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
             match timeline.as_ref() {
                 Some(Some(page)) => {
                     review.page = page.clone();
+                    review.screen = Some(frame.area().as_size());
                     review.visible = true;
                 }
                 Some(None) => review.reset(),
@@ -2477,6 +2500,7 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
         | Overlay::Aside(_)
         | Overlay::Goal(_)
         | Overlay::DirectoryCopy(_)
+        | Overlay::TurnRedo(_)
         | Overlay::PendingSteers(_)
         | Overlay::Credentials(_) => {}
         Overlay::Lineage(_) => {
@@ -3442,6 +3466,7 @@ fn render_modal_overlays(
         | Overlay::Aside(_)
         | Overlay::Goal(_)
         | Overlay::DirectoryCopy(_)
+        | Overlay::TurnRedo(_)
         | Overlay::PendingSteers(_) => {}
         Overlay::Lineage(menu) => render_lineage(frame, area, menu, theme),
         Overlay::Queue(menu) => render_queue(frame, area, state, menu, theme),

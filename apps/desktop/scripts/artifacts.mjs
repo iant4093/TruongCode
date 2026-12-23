@@ -1,18 +1,21 @@
-// Shared by the local signed build and both native CI packaging jobs.
+// Shared by the local signed build and native CI packaging jobs.
 import { createHash, createPublicKey, verify } from 'node:crypto';
 import { copyFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 export const mac = 'darwin-aarch64';
 export const windows = 'windows-x86_64';
+export const windowsArm = 'windows-aarch64';
 const desktop = {
   [mac]: 'TruongCode-macOS.app.tar.gz',
   [windows]: 'TruongCode-Windows-Setup.exe',
+  [windowsArm]: 'TruongCode-Windows-arm64-Setup.exe',
 };
 const dmg = 'TruongCode-macOS.dmg';
 const cli = {
   [mac]: 'TruongCode-CLI-macOS-arm64.tar.gz',
   [windows]: 'TruongCode-CLI-Windows-x64.zip',
+  [windowsArm]: 'TruongCode-CLI-Windows-arm64.zip',
 };
 
 // The run number is the patch version. Compare numerically across rollovers
@@ -95,7 +98,7 @@ export function manifest(dir, repo, version, notes) {
   return { version, notes, pub_date: new Date().toISOString(), platforms: packages(desktop), cli: packages(cli) };
 }
 
-// Only the two native targets can be published. Check the exact values going
+// Only the declared native targets can be published. Check the exact values going
 // into the public feed before discarding the temporary signature sidecars.
 export function verifyRelease(dir, repo, data, key) {
   if (!/^\d+\.\d+\.\d+$/.test(data.version)) throw new Error('Invalid release version');
@@ -111,9 +114,11 @@ export function verifyRelease(dir, repo, data, key) {
       if (entry?.url !== assetUrl(repo, data.version, name) || typeof entry.signature !== 'string') {
         throw new Error(`Unexpected ${kind} release package for ${platform}`);
       }
-      // Desktop bundles are renamed during staging. The CLI archives are
-      // signed under their final public names, which also bind the platform.
-      verifyUpdater(join(dir, name), entry.signature, key, data.version, kind === 'cli' ? name : undefined);
+      // Bind the signed original name as well as the public URL. Two
+      // Windows builds of the same version must never trade installers.
+      const original = kind === 'cli' ? name : platform === mac ? 'TruongCode.app.tar.gz'
+        : `TruongCode_${data.version}_${platform === windowsArm ? 'arm64' : 'x64'}-setup.exe`;
+      verifyUpdater(join(dir, name), entry.signature, key, data.version, original);
       allowed.add(name);
       allowed.add(`${name}.sig`);
     }
@@ -166,6 +171,19 @@ export function verifyUpdater(file, signature, publicKey, version, expectedName)
   if (!verify(null, digest, verifier, proof) ||
       !verify(null, Buffer.concat([proof, Buffer.from(trusted)]), verifier, global)) {
     throw invalid();
+  }
+}
+
+// Check the actual CLI and installed app, not the architecture of the
+// NSIS bootstrapper. Windows on ARM can also run an x64 executable.
+export function verifyWindowsArchitecture(file, arch) {
+  const machine = arch === 'arm64' ? 0xaa64 : arch === 'x64' ? 0x8664 : null;
+  const bytes = readFileSync(required(file));
+  const pe = bytes.length >= 64 ? bytes.readUInt32LE(60) : 0;
+  if (!machine || bytes.length < 64 || bytes.readUInt16LE(0) !== 0x5a4d || pe < 64 || pe + 26 > bytes.length ||
+      bytes.readUInt32LE(pe) !== 0x4550 || bytes.readUInt16LE(pe + 4) !== machine ||
+      bytes.readUInt16LE(pe + 20) < 2 || bytes.readUInt16LE(pe + 24) !== 0x20b) {
+    throw new Error('Unexpected Windows executable architecture');
   }
 }
 

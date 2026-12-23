@@ -947,3 +947,18 @@ it('finds the working plan during a running turn and carries the current blockin
   const blocked = paletteCommands(commandInput({ workingPlan: { blocked: 'Finish editing' } }));
   expect(blocked.find((item) => item.id === 'show-working-plan')?.disabledReason).toBe('Finish editing');
 });
+
+it('distinguishes reviewed turn commands from file snapshots and exposes the exact disabled reason', () => {
+  const entries = paletteCommands(commandInput({ turnHistory: { redoBlocked: 'No turn to redo' } }));
+  expect(entries.find(row => row.id === 'undo')?.label).toBe('Undo latest snapshot');
+  expect(entries.find(row => row.id === 'redo')?.description).toBe('Redo the last undone snapshot');
+  expect(filterPaletteCommands(entries, 'undo turn')[0]?.id).toBe('undo-turn');
+  expect(filterPaletteCommands(entries, '/redo turn')[0]).toMatchObject({
+    id: 'redo-turn', disabled: true, disabledReason: 'No turn to redo',
+  });
+  for (const condition of [{ busy: true }, { worker: true }, { hasSession: false }]) {
+    const list = paletteCommands(commandInput({ ...condition, turnHistory: {} }));
+    expect(list.find(row => row.id === 'undo-turn')?.disabled).toBe(true);
+    expect(list.find(row => row.id === 'redo-turn')?.disabled).toBe(true);
+  }
+});

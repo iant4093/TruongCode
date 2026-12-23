@@ -4,10 +4,12 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { mac, windows, manifest, platformKey, shouldPromote, stage, verifyRelease, verifyUpdater, verifyWindowsInstall } from './artifacts.mjs';
+import { mac, windows, windowsArm, verifyWindowsArchitecture, manifest, platformKey, shouldPromote, stage, verifyRelease, verifyUpdater, verifyWindowsInstall } from './artifacts.mjs';
 
 const macCli = 'TruongCode-CLI-macOS-arm64.tar.gz';
 const windowsCli = 'TruongCode-CLI-Windows-x64.zip';
+const armCli = 'TruongCode-CLI-Windows-arm64.zip';
+const armInstaller = 'TruongCode-Windows-arm64-Setup.exe';
 
 function fixture(t) {
   const bundle = mkdtempSync(join(tmpdir(), 'TruongCode release '));
@@ -25,12 +27,14 @@ function fixture(t) {
   put('nsis/TruongCode_0.1.2_x64-setup.exe.sig', 'windows-signature\n');
   put('nsis/TruongCode_0.1.1_x64-setup.exe');
   put('nsis/TruongCode_0.1.2_arm64-setup.exe');
+  put('nsis/TruongCode_0.1.2_arm64-setup.exe.sig', 'arm-signature');
   return { bundle, out, put };
 }
 
 test('explicit target determines updater platform even on a cross build', () => {
   assert.equal(platformKey('x86_64-pc-windows-gnu', 'darwin', 'arm64'), windows);
   assert.equal(platformKey('x86_64-pc-windows-msvc'), windows);
+  assert.equal(platformKey('aarch64-pc-windows-msvc', 'win32', 'x64'), windowsArm);
   assert.equal(platformKey('aarch64-apple-darwin', 'win32', 'x64'), mac);
   assert.equal(platformKey(null, 'win32', 'arm64'), 'windows-aarch64');
   assert.throws(() => platformKey(null, 'linux', 'x64'), /Unsupported/);
@@ -41,6 +45,9 @@ test('unsigned builds stage only the current installers', (t) => {
   const { bundle, out } = fixture(t);
   stage(bundle, out, mac, '0.1.2', false);
   stage(bundle, out, windows, '0.1.2', false);
+  stage(bundle, out, windowsArm, '0.1.2', false);
+  assert.equal(readFileSync(join(out, armInstaller), 'utf8'), 'nsis/TruongCode_0.1.2_arm64-setup.exe');
+  assert.ok(!existsSync(join(out, armInstaller + '.sig')));
   const exe = join(out, 'TruongCode-Windows-Setup.exe');
   assert.equal(readFileSync(exe, 'utf8'), 'nsis/TruongCode_0.1.2_x64-setup.exe');
   assert.ok(existsSync(join(out, 'TruongCode-macOS.dmg')));
@@ -57,11 +64,13 @@ test('wrong version, ambiguous payload and empty signature stop staging', (t) =>
   assert.throws(() => stage(bundle, out, windows, '0.1.2', true), /got 2/);
 });
 
-test('manifest requires both signed packages, DMG and CLI archives', (t) => {
+test('manifest requires all three signed packages, DMG and CLI archives', (t) => {
   const { bundle, out, put } = fixture(t);
   const release = () => manifest(out, 'iant4093/TruongCode', '0.1.2', 'notes');
   stage(bundle, out, mac, '0.1.2', true);
   stage(bundle, out, windows, '0.1.2', true);
+  assert.throws(release, /Windows-arm64-Setup/);
+  stage(bundle, out, windowsArm, '0.1.2', true);
   assert.throws(release, /TruongCode-CLI/);
   put('release-assets/TruongCode-CLI-macOS-arm64.tar.gz');
   put('release-assets/TruongCode-CLI-Windows-x64.zip');
@@ -69,7 +78,15 @@ test('manifest requires both signed packages, DMG and CLI archives', (t) => {
   put('release-assets/' + macCli + '.sig', 'mac-cli-signature\n');
   assert.throws(release, /Windows-x64\.zip\.sig/);
   put('release-assets/' + windowsCli + '.sig', 'windows-cli-signature\n');
+  assert.throws(release, /Windows-arm64\.zip/);
+  put('release-assets/' + armCli);
+  assert.throws(release, /Windows-arm64\.zip\.sig/);
+  put('release-assets/' + armCli + '.sig', 'arm-cli-signature\n');
   const data = release();
+  assert.deepEqual(data.platforms[windowsArm], {
+    url: 'https://github.com/iant4093/TruongCode/releases/download/v0.1.2/' + armInstaller,
+    signature: 'arm-signature',
+  });
   assert.deepEqual(data.platforms[windows], {
     url: 'https://github.com/iant4093/TruongCode/releases/download/v0.1.2/TruongCode-Windows-Setup.exe',
     signature: 'windows-signature',
@@ -84,6 +101,10 @@ test('manifest requires both signed packages, DMG and CLI archives', (t) => {
       url: 'https://github.com/iant4093/TruongCode/releases/download/v0.1.2/' + windowsCli,
       signature: 'windows-cli-signature',
     },
+    [windowsArm]: {
+      url: 'https://github.com/iant4093/TruongCode/releases/download/v0.1.2/' + armCli,
+      signature: 'arm-cli-signature',
+    },
   });
   assert.equal(data.notes, 'notes');
   put('release-assets/TruongCode-macOS.dmg', '');
@@ -93,7 +114,7 @@ test('manifest requires both signed packages, DMG and CLI archives', (t) => {
   assert.throws(release, /Setup.exe.sig/);
 });
 
-test('release verification binds both CLI targets even when their payloads are identical', (t) => {
+test('release verification binds all three CLI targets even when their payloads are identical', (t) => {
   const { bundle, out, put } = fixture(t);
   const repo = 'iant4093/TruongCode';
   const version = '0.1.2';
@@ -109,9 +130,11 @@ test('release verification binds both CLI targets even when their payloads are i
   }
   stage(bundle, out, mac, version, true);
   stage(bundle, out, windows, version, true);
-  for (const name of [macCli, windowsCli]) put('release-assets/' + name, 'same bytes');
+  stage(bundle, out, windowsArm, version, true);
+  for (const name of [macCli, windowsCli, armCli]) put('release-assets/' + name, 'same bytes');
   for (const [name, original] of [
-    [macCli, macCli], [windowsCli, windowsCli],
+    [macCli, macCli], [windowsCli, windowsCli], [armCli, armCli],
+    [armInstaller, 'TruongCode_0.1.2_arm64-setup.exe'],
     ['TruongCode-macOS.app.tar.gz', 'TruongCode.app.tar.gz'],
     ['TruongCode-Windows-Setup.exe', 'TruongCode_0.1.2_x64-setup.exe'],
   ]) {
@@ -120,8 +143,10 @@ test('release verification binds both CLI targets even when their payloads are i
   const data = manifest(out, repo, version, 'notes');
   const check = (feed = data) => verifyRelease(out, repo, feed, key);
   check();
-  for (const [target, name] of [[mac, macCli], [windows, windowsCli]]) {
-    const other = target === mac ? windows : mac;
+  for (const [target, name, other] of [
+    [mac, macCli, windows], [windows, windowsCli, mac],
+    [windowsArm, armCli, windows], [windows, windowsCli, windowsArm],
+  ]) {
     const change = (fields) => ({
       ...data, cli: { ...data.cli, [target]: { ...data.cli[target], ...fields } },
     });
@@ -142,7 +167,13 @@ test('release verification binds both CLI targets even when their payloads are i
   }
   assert.throws(() => check({ ...data, cli: undefined }), /Unexpected cli release targets/);
   assert.throws(() => check({ ...data, cli: { [mac]: data.cli[mac], 'windows-aarch64': data.cli[windows] } }),
+    /Unexpected cli release targets/);
+  assert.throws(() => check({ ...data, cli: { ...data.cli, [windowsArm]: data.cli[windows] } }),
     /Unexpected cli release package/);
+  const wrong = signature(armInstaller, 'timestamp:123\tfile:TruongCode_0.1.2_x64-setup.exe\tversion:' + version);
+  assert.throws(() => check({ ...data, platforms: {
+    ...data.platforms, [windowsArm]: { ...data.platforms[windowsArm], signature: wrong },
+  } }), /Invalid updater/);
   assert.throws(() => check({ ...data, cli: { ...data.cli, linux: data.cli[mac] } }), /Unexpected cli release targets/);
   put('release-assets/stray.zip');
   assert.throws(check, /Unexpected release asset/);
@@ -258,4 +289,33 @@ test('packaging preserves the last failure and never retries other failures or o
     run: () => ({ signal: 'SIGTERM', status: null, stderr: busy }),
     wait: () => assert.fail('cannot retry cancellation'),
   }), /interrupted/);
+});
+
+test('Windows CLI and installed executable must match the actual runner architecture', (t) => {
+  const { bundle, put } = fixture(t);
+  const file = join(bundle, 'app.exe');
+  const check = (arch) => verifyWindowsArchitecture(file, arch);
+  for (const [machine, expected, wrong] of [[0xaa64, 'arm64', 'x64'], [0x8664, 'x64', 'arm64']]) {
+    const bytes = Buffer.alloc(224);
+    bytes.write('MZ');
+    bytes.writeUInt32LE(96, 60);
+    bytes.write('PE\0\0', 96);
+    bytes.writeUInt16LE(machine, 100);
+    bytes.writeUInt16LE(32, 116);
+    bytes.writeUInt16LE(0x20b, 120);
+    put('app.exe', bytes);
+    check(expected);
+    assert.throws(() => check(wrong), /architecture/);
+    assert.throws(() => check('ia32'), /architecture/);
+    for (const offset of [0, 60, 96, 100, 116, 120]) {
+      const altered = Buffer.from(bytes);
+      altered.writeUInt16LE(0, offset);
+      put('app.exe', altered);
+      assert.throws(() => check(expected), /architecture/);
+    }
+    for (const length of [1, 63, 121]) {
+      put('app.exe', bytes.subarray(0, length));
+      assert.throws(() => check(expected), /architecture/);
+    }
+  }
 });

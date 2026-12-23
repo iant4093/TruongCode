@@ -72,9 +72,18 @@ jobs:
             # Keep releases on the preflight image. Exercise the newest SDK on PRs.
             os: ${{ (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.macos_compat)) && 'macos-15' || 'macos-latest' }}
             bundles: app,dmg
+            host: aarch64-apple-darwin
+            arch: arm64
           - name: Windows
             os: windows-latest
             bundles: nsis
+            host: x86_64-pc-windows-msvc
+            arch: x64
+          - name: Windows ARM64
+            os: windows-11-arm
+            bundles: nsis
+            host: aarch64-pc-windows-msvc
+            arch: arm64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
@@ -87,12 +96,24 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
+          architecture: ${{ matrix.arch }}
           cache: npm
           cache-dependency-path: apps/desktop/package-lock.json
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with:
-          toolchain: 1.94.0
+          toolchain: 1.94.0-${{ matrix.host }}
           components: clippy, rustfmt
+      - name: Check native build tools
+        shell: bash
+        env:
+          EXPECTED_HOST: ${{ matrix.host }}
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          host=$(rustc -vV | tr -d '\r' | sed -n 's/^host: //p')
+          if [[ "$host" != "$EXPECTED_HOST" || "$(node -p process.arch)" != "$EXPECTED_ARCH" ]]; then
+            echo "::error::Expected $EXPECTED_HOST and $EXPECTED_ARCH Node.js"
+            exit 1
+          fi
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ". -> target"
@@ -149,7 +170,9 @@ jobs:
         shell: pwsh
         run: |
           $source = 'target/release/opencode-rs.exe'
-          $archive = 'release-assets/TruongCode-CLI-Windows-x64.zip'
+          node --input-type=module -e "import {verifyWindowsArchitecture} from './apps/desktop/scripts/artifacts.mjs'; verifyWindowsArchitecture(process.argv[1], process.arch);" "$source"
+          if ($LASTEXITCODE -ne 0) { throw 'CLI architecture mismatch' }
+          $archive = 'release-assets/TruongCode-CLI-Windows-${{ matrix.arch }}.zip'
           Compress-Archive -LiteralPath $source -DestinationPath $archive
           $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $archive).Path)
           try {
@@ -209,6 +232,7 @@ jobs:
             case "$RUNNER_OS-$RUNNER_ARCH" in
               macOS-ARM64) archive=TruongCode-CLI-macOS-arm64.tar.gz ;;
               Windows-X64) archive=TruongCode-CLI-Windows-x64.zip ;;
+              Windows-ARM64) archive=TruongCode-CLI-Windows-arm64.zip ;;
               *) echo "::error::Unsupported native CLI target"; exit 1 ;;
             esac
             if ! node node_modules/@tauri-apps/cli/tauri.js signer sign \
@@ -257,10 +281,11 @@ jobs:
         timeout-minutes: 5
         run: |
           $dir = Join-Path $env:RUNNER_TEMP 'TruongCode smoke'
-          $setup = Start-Process -FilePath ".\release-assets\TruongCode-Windows-Setup.exe" -ArgumentList "/S /D=$dir" -Wait -PassThru
+          $package = if ($env:RUNNER_ARCH -eq 'ARM64') { 'TruongCode-Windows-arm64-Setup.exe' } else { 'TruongCode-Windows-Setup.exe' }
+          $setup = Start-Process -FilePath (Join-Path 'release-assets' $package) -ArgumentList "/S /D=$dir" -Wait -PassThru
           if ($setup.ExitCode -ne 0) { throw "NSIS exited with $($setup.ExitCode)" }
           $installed = Join-Path $dir 'truongcode-desktop.exe'
-          node --input-type=module -e "import {verifyWindowsInstall} from './apps/desktop/scripts/artifacts.mjs'; verifyWindowsInstall('target/release/truongcode-desktop.exe', process.argv[1]);" "$installed"
+          node --input-type=module -e "import {verifyWindowsInstall,verifyWindowsArchitecture} from './apps/desktop/scripts/artifacts.mjs'; verifyWindowsInstall('target/release/truongcode-desktop.exe', process.argv[1]); verifyWindowsArchitecture(process.argv[1], process.arch);" "$installed"
           if ($LASTEXITCODE -ne 0) { throw 'Installer verification failed' }
           $loader = 'target/release/WebView2Loader.dll'
           if (Test-Path -LiteralPath $loader) {

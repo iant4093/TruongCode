@@ -195,6 +195,33 @@ impl AppState {
             return Some(self.select_slash_command(index));
         }
         match name.to_ascii_lowercase().as_str() {
+            "undo" | "redo" if args.trim().eq_ignore_ascii_case("turn") => {
+                let undo = name.eq_ignore_ascii_case("undo");
+                if self.direct_command_id().is_none()
+                    || draft.contains(['\n', '\r', '\t'])
+                    || self.has_files()
+                    || self.composer.has_recall_draft()
+                    || !self.tab_idle()
+                    || self.worker_parent.is_some()
+                    || !self.tabs.running.is_empty()
+                {
+                    self.push_notice(NoticeKind::Warning, "Type /undo turn or /redo turn directly in an idle chat. Ctrl+P keeps your draft.");
+                } else if !undo && self.turn_redo.is_none() {
+                    self.push_notice(
+                        NoticeKind::Warning,
+                        "No undone turn to restore in this chat.",
+                    );
+                } else {
+                    self.composer.clear();
+                    self.overlay = Overlay::None;
+                    self.suppress_repeat = true;
+                    if undo {
+                        self.open_navigation(true, "");
+                    } else if let Some(id) = self.turn_redo {
+                        return Some(vec![Effect::ReviewTurnRedo(id)]);
+                    }
+                }
+            }
             "fast" => return Some(self.review_fast(true)),
             "tabs" => return Some(self.tab_command(args)),
             "sessions"

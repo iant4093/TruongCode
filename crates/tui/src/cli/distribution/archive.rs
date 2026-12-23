@@ -13,6 +13,7 @@ const MAX_BINARY: u64 = 192 * 1024 * 1024;
 pub(super) enum Platform {
     Mac,
     Windows,
+    WindowsArm,
 }
 
 impl Platform {
@@ -20,8 +21,9 @@ impl Platform {
         match (std::env::consts::OS, std::env::consts::ARCH) {
             ("macos", "aarch64") => Ok(Self::Mac),
             ("windows", "x86_64") => Ok(Self::Windows),
+            ("windows", "aarch64") => Ok(Self::WindowsArm),
             _ => Err(CliError::Message(
-                "Standalone CLI updates are available for Apple silicon and Windows x64.".into(),
+                "Standalone CLI updates are available for Apple silicon, Windows x64 and Windows ARM64.".into(),
             )),
         }
     }
@@ -30,6 +32,7 @@ impl Platform {
         match self {
             Self::Mac => "darwin-aarch64",
             Self::Windows => "windows-x86_64",
+            Self::WindowsArm => "windows-aarch64",
         }
     }
 
@@ -37,6 +40,7 @@ impl Platform {
         match self {
             Self::Mac => "TruongCode-CLI-macOS-arm64.tar.gz",
             Self::Windows => "TruongCode-CLI-Windows-x64.zip",
+            Self::WindowsArm => "TruongCode-CLI-Windows-arm64.zip",
         }
     }
 
@@ -47,7 +51,12 @@ impl Platform {
                 bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe, 12, 0, 0, 1])
                     && bytes.get(12..16) == Some(&2u32.to_le_bytes()[..])
             }
-            Self::Windows => {
+            Self::Windows | Self::WindowsArm => {
+                let signature = if self == Self::WindowsArm {
+                    b"PE\0\0\x64\xaa"
+                } else {
+                    b"PE\0\0\x64\x86"
+                };
                 let Some(offset) = bytes.get(60..64).and_then(|b| <[u8; 4]>::try_from(b).ok())
                 else {
                     return false;
@@ -57,7 +66,7 @@ impl Platform {
                     && at >= 64
                     && bytes
                         .get(at..)
-                        .is_some_and(|header| header.starts_with(b"PE\0\0\x64\x86"))
+                        .is_some_and(|header| header.starts_with(signature))
             }
         }
     }
@@ -136,7 +145,7 @@ fn windows_archive(bytes: &[u8]) -> Result<Vec<u8>, CliError> {
 pub(super) fn extract(platform: Platform, bytes: &[u8]) -> Result<Vec<u8>, CliError> {
     let binary = match platform {
         Platform::Mac => mac_archive(bytes),
-        Platform::Windows => windows_archive(bytes),
+        Platform::Windows | Platform::WindowsArm => windows_archive(bytes),
     }?;
     if !platform.matches_binary(&binary) {
         return Err(malformed());
@@ -223,6 +232,24 @@ mod tests {
             .unwrap();
         assert!(extract(win, &archive.finish().unwrap().into_inner()).is_err());
         assert!(extract(win, &valid[..10]).is_err());
+    }
+
+    #[test]
+    fn windows_cli_updates_cannot_exchange_arm64_and_x64_executables() {
+        let win = Platform::Windows;
+        let arm = Platform::WindowsArm;
+        let name = "opencode-rs.exe";
+        let mut native = pe();
+        native[100..102].copy_from_slice(&0xaa64u16.to_le_bytes());
+        let archive = zipped(name, &native, false);
+        assert_eq!(extract(arm, &archive).unwrap(), native);
+        assert!(extract(win, &archive).is_err());
+        assert!(extract(arm, &zipped(name, &pe(), false)).is_err());
+        assert!(extract(arm, &zipped(name, &native, true)).is_err());
+        assert!(extract(arm, &zipped("other.exe", &native, false)).is_err());
+        assert!(extract(arm, &zipped(name, &native[..101], false)).is_err());
+        assert_eq!(arm.archive(), "TruongCode-CLI-Windows-arm64.zip");
+        assert_eq!(arm.key(), "windows-aarch64");
     }
 
     #[test]

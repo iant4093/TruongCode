@@ -6,7 +6,10 @@ use super::{
     Directory, GitSnapshotManager, Identity, Inner, RestoreTarget, RewindAction, RewindOutcome,
     RewindPreview, SnapshotError, SqliteRepository, Stamp, Swap,
 };
-use crate::{history::redo::Recovery, repository::SessionRecord};
+use crate::{
+    history::{redo::Recovery, HistoryError},
+    repository::SessionRecord,
+};
 use rusqlite::{Connection, TransactionBehavior};
 use std::{
     fs,
@@ -17,6 +20,82 @@ use zeroize::Zeroizing;
 
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_FILES: usize = 512;
+
+fn too_large() -> SnapshotError {
+    SnapshotError::Other("the selection exceeds the reversible undo limit".into())
+}
+
+/// Whether selecting a smaller span could allow a reversible turn undo.
+/// This must never be interpreted as authorization for a permanent rewind.
+pub fn turn_undo_too_large(error: &SnapshotError) -> bool {
+    error == &too_large() || error == &super::review_limit()
+}
+
+fn history_error(error: HistoryError) -> SnapshotError {
+    match error {
+        HistoryError::UndoTooLarge => too_large(),
+        other => storage(other),
+    }
+}
+
+// The preview has private object IDs from the hidden Git repository. Query
+// their uncompressed sizes together before writing a single staging blob.
+// One entry per path: repeated blobs also have to be written multiple times.
+fn check_blob_budget(inner: &Inner, preview: &RewindPreview) -> Result<(), SnapshotError> {
+    use std::io::Seek;
+    let ids: Vec<_> = preview
+        .files
+        .iter()
+        .filter_map(|file| file.blob.as_deref())
+        .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mut input = tempfile::tempfile().map_err(io_error)?;
+    for id in &ids {
+        if !matches!(id.len(), 40 | 64) || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err(io_error(stale()));
+        }
+        writeln!(input, "{id}").map_err(io_error)?;
+    }
+    input.rewind().map_err(io_error)?;
+    let output = inner.git_output(
+        &["cat-file", "--batch-check"],
+        Some(&[]),
+        None,
+        Some(&input),
+    )?;
+    check_sizes(&ids, &output)
+}
+
+fn check_sizes(ids: &[&str], output: &[u8]) -> Result<(), SnapshotError> {
+    let mut lines = std::str::from_utf8(output)
+        .map_err(|_| io_error(stale()))?
+        .lines();
+    let mut remaining = MAX_BYTES;
+    for &id in ids {
+        let mut record = lines
+            .next()
+            .ok_or_else(|| io_error(stale()))?
+            .split_ascii_whitespace();
+        if record.next() != Some(id) || record.next() != Some("blob") {
+            return Err(io_error(stale()));
+        }
+        let size = record
+            .next()
+            .filter(|raw| raw.bytes().all(|c| c.is_ascii_digit()))
+            .and_then(|raw| raw.parse::<u64>().ok())
+            .ok_or_else(|| io_error(stale()))?;
+        if record.next().is_some() {
+            return Err(io_error(stale()));
+        }
+        remaining = remaining.checked_sub(size).ok_or_else(too_large)?;
+    }
+    if lines.next().is_some() {
+        return Err(io_error(stale()));
+    }
+    Ok(())
+}
 
 struct Original {
     permissions: fs::Permissions,
@@ -83,15 +162,19 @@ impl GitSnapshotManager {
             let _guard = inner.acquire_lock()?;
             inner.verify_root().map_err(io_error)?;
             if preview.files.len() > MAX_FILES {
-                return Err(storage("too many paths for a reversible undo"));
+                return Err(too_large());
             }
-            let files = inner.prepare_rewind(&repo, &preview.review, Some(&preview.files))?;
+            let files =
+                inner.prepare_rewind(&repo, &preview.review, Some(&preview.files), |inner| {
+                    check_blob_budget(inner, &preview)
+                })?;
             let digests = proposed_digests(files.as_ref())?;
             let mut db = repo.lock().map_err(storage)?;
             let tx = db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(storage)?;
-            let (mut outcome, history) = Recovery::stage(&tx, &preview.review).map_err(storage)?;
+            let (mut outcome, history) =
+                Recovery::stage(&tx, &preview.review).map_err(history_error)?;
             let points = inner.commit_files(tx, files, still_allowed, |installed| {
                 let Some(batch) = installed else {
                     return Ok(Vec::new());
@@ -199,9 +282,7 @@ fn proposed_digests(files: Option<&Batch>) -> Result<Vec<Option<blake3::Hash>>, 
             let Some(after) = &swap.after else {
                 return Ok(None);
             };
-            remaining = remaining
-                .checked_sub(after.len)
-                .ok_or_else(|| storage("the restored files exceed the reversible undo limit"))?;
+            remaining = remaining.checked_sub(after.len).ok_or_else(too_large)?;
             content(stash, &swap.proposed, after.len)
                 .map(Some)
                 .map_err(io_error)
@@ -270,3 +351,6 @@ impl Point {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

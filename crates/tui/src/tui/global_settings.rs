@@ -7,7 +7,9 @@ use crate::{
     },
     worktrees::WorkspaceDirectory,
 };
-use opencode_integrations::config::{load_config, Config, ConfigPaths, APP_DIR};
+use opencode_integrations::config::{
+    load_config, wait_for_busy_rename, Config, ConfigPaths, StagedConfigFile, APP_DIR,
+};
 use std::{
     fs,
     io::{self, Write},
@@ -161,9 +163,22 @@ fn settings_lock(directory: &Path) -> Result<StoreLock, WriteError> {
 /// Terminal writers additionally validate the merged configuration
 /// before atomically installing the proposed bytes.
 pub(crate) struct GlobalWrite {
-    temp: NamedTempFile,
+    temp: Option<NamedTempFile>,
+    proof: StagedConfigFile,
     _lock: StoreLock,
     directory: WorkspaceDirectory,
+}
+
+impl Drop for GlobalWrite {
+    fn drop(&mut self) {
+        // A failed publish gives the file back to us. Never let its
+        // destructor remove another entry substituted under the same name.
+        if let Some(temp) = &mut self.temp {
+            if !self.directory.is_current() || !self.proof.owns(temp.path()) {
+                temp.disable_cleanup(true);
+            }
+        }
+    }
 }
 
 pub(crate) enum WriteError {
@@ -181,7 +196,12 @@ impl GlobalWrite {
     ) -> Result<Self, WriteError> {
         let stage = Self::prepare(path, parts, &current)?;
         let mut proposed = paths.clone();
-        proposed.global_config = stage.temp.path().to_owned();
+        proposed.global_config = stage
+            .temp
+            .as_ref()
+            .ok_or(WriteError::Save)?
+            .path()
+            .to_owned();
         if !current() || !load_config(&proposed).is_ok_and(|value| &value == expected) {
             return Err(WriteError::Changed);
         }
@@ -211,7 +231,15 @@ impl GlobalWrite {
         let pin = WorkspaceDirectory::open(&strip_verbatim_prefix(directory.to_owned()))
             .map_err(|_| WriteError::Save)?;
         let lock = settings_lock(directory)?;
-        let mut temp = NamedTempFile::new_in(directory).map_err(|_| WriteError::Save)?;
+        let temp = NamedTempFile::new_in(directory).map_err(|_| WriteError::Save)?;
+        let proof = StagedConfigFile::new(temp.as_file(), parts).map_err(|_| WriteError::Save)?;
+        let mut stage = Self {
+            temp: Some(temp),
+            proof,
+            _lock: lock,
+            directory: pin,
+        };
+        let temp = stage.temp.as_mut().ok_or(WriteError::Save)?;
         if !current() {
             return Err(WriteError::Changed);
         }
@@ -219,30 +247,40 @@ impl GlobalWrite {
             temp.write_all(part).map_err(|_| WriteError::Save)?;
         }
         temp.as_file().sync_all().map_err(|_| WriteError::Save)?;
-        Ok(Self {
-            temp,
-            _lock: lock,
-            directory: pin,
-        })
+        stage
+            .proof
+            .verify(temp.path())
+            .map_err(|_| WriteError::Changed)?;
+        Ok(stage)
     }
 
     pub(crate) fn install(
-        self,
+        mut self,
         path: &Path,
         absent: bool,
-        current: impl FnOnce() -> bool,
+        current: impl Fn() -> bool,
     ) -> Result<(), WriteError> {
-        if !current() || !self.directory.is_current() {
-            return Err(WriteError::Changed);
+        let start = std::time::Instant::now();
+        loop {
+            if !current() || !self.directory.is_current() {
+                return Err(WriteError::Changed);
+            }
+            let temp = self.temp.as_ref().ok_or(WriteError::Save)?;
+            if path.parent() != temp.path().parent() || self.proof.verify(temp.path()).is_err() {
+                return Err(WriteError::Changed);
+            }
+            let temp = self.temp.take().ok_or(WriteError::Save)?;
+            let result = if absent {
+                temp.persist_noclobber(path)
+            } else {
+                temp.persist(path)
+            };
+            let Err(error) = result else { return Ok(()) };
+            self.temp = Some(error.file);
+            if !wait_for_busy_rename(start, &error.error) {
+                return Err(WriteError::Save);
+            }
         }
-        if absent {
-            self.temp
-                .persist_noclobber(path)
-                .map_err(|_| WriteError::Save)?;
-        } else {
-            self.temp.persist(path).map_err(|_| WriteError::Save)?;
-        }
-        Ok(())
     }
 }
 
@@ -277,7 +315,7 @@ impl GlobalFile {
         paths: &ConfigPaths,
         next: &str,
         expected: &Config,
-        confirm: impl FnOnce() -> bool,
+        confirm: impl Fn() -> bool,
     ) -> Result<(), WriteError> {
         if next.len() as u64 > LIMIT {
             return Err(WriteError::Save);
@@ -294,3 +332,6 @@ impl GlobalFile {
         )
     }
 }
+
+#[cfg(test)]
+mod tests;

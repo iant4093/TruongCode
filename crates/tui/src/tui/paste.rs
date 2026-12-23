@@ -21,6 +21,11 @@ impl AppState {
             review.paste_blocked = true;
             return;
         }
+        if let super::state::Overlay::TurnRedo(menu) = &mut self.overlay {
+            menu.reset();
+            menu.paste_blocked = true;
+            return;
+        }
         if let super::state::Overlay::PendingSteers(menu) = &mut self.overlay {
             menu.invalidate();
             return;

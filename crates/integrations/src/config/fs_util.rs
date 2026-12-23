@@ -6,6 +6,7 @@ use super::error::ConfigError;
 use super::instructions::ConfigScope;
 
 pub(super) mod definition;
+pub(super) mod replacement;
 
 /// Junctions and other Windows reparse points need the same boundary checks
 /// as symlinks, even when the file type is reported as a directory.
@@ -123,14 +124,15 @@ pub(super) fn read_definition(
     }
 }
 
-fn read_regular(path: &Path, limit: u64) -> std::io::Result<String> {
-    use std::io::{Error, ErrorKind, Read};
-    let oversized = || {
-        Error::new(
-            ErrorKind::InvalidData,
-            format!("project file exceeds the {limit}-byte limit"),
-        )
-    };
+fn oversized(limit: u64) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("project file exceeds the {limit}-byte limit"),
+    )
+}
+
+fn open_regular(path: &Path, limit: u64) -> std::io::Result<std::fs::File> {
+    use std::io::{Error, ErrorKind};
     let metadata = std::fs::symlink_metadata(path)?;
     if !metadata.is_file() || linked(&metadata) {
         return Err(Error::new(
@@ -139,7 +141,7 @@ fn read_regular(path: &Path, limit: u64) -> std::io::Result<String> {
         ));
     }
     if metadata.len() > limit {
-        return Err(oversized());
+        return Err(oversized(limit));
     }
     let mut options = std::fs::File::options();
     options.read(true);
@@ -169,10 +171,16 @@ fn read_regular(path: &Path, limit: u64) -> std::io::Result<String> {
             return Err(Error::other("project file changed while opening it"));
         }
     }
+    Ok(file)
+}
+
+fn read_regular(path: &Path, limit: u64) -> std::io::Result<String> {
+    use std::io::Read;
+    let file = open_regular(path, limit)?;
     let mut text = String::new();
     file.take(limit + 1).read_to_string(&mut text)?;
     if text.len() as u64 > limit {
-        return Err(oversized());
+        return Err(oversized(limit));
     }
     Ok(text)
 }

@@ -31,6 +31,7 @@ import {
   Minimize2,
   Quote as QuoteIcon,
   RotateCcw,
+  Undo2,
   SquareCheckBig,
   SquarePen,
   TextSelect,
@@ -87,6 +88,7 @@ const MESSAGE_MENU_ICONS: Record<string, ContextMenuIcon> = {
   'select-all': SquareCheckBig,
   'use-as-draft': SquarePen,
   'fork-message': GitFork,
+  'undo-message': Undo2,
   'rewind-message': RotateCcw,
 };
 
@@ -314,6 +316,7 @@ function TurnCardImpl({
   selectedCallId,
   onSelectTool,
   onForkHere,
+  onUndoHere,
   onRewindHere,
   onReviewDraft,
   sessionLinks,
@@ -336,6 +339,7 @@ function TurnCardImpl({
   onSelectTool: (callId: string) => void;
   /** T36: fork the conversation through the end of this turn into a new session. */
   onForkHere: (messageId: string) => void;
+  onUndoHere?: (messageId: string) => void;
   /** T36: ask to rewind to the start of this turn (opens the confirm modal). */
   onRewindHere: (messageId: string) => void;
   onReviewDraft?: (request: TurnRequest) => DraftAction | undefined;
@@ -522,7 +526,7 @@ function TurnCardImpl({
       selectionText,
       codeText,
       hasContent,
-      history: { messageId: anchorMessageId },
+      history: { messageId: anchorMessageId, undo: !!onUndoHere },
       quote: {
         messageText: messageQuote?.text ?? '',
         selectionText: selectionQuote?.text ?? '',
@@ -576,6 +580,11 @@ function TurnCardImpl({
       'fork-message': {
         onSelect: () => {
           if (anchorMessageId !== null) onForkHere(anchorMessageId);
+        },
+      },
+      'undo-message': {
+        onSelect: () => {
+          if (anchorMessageId !== null) onUndoHere?.(anchorMessageId);
         },
       },
       'rewind-message': {

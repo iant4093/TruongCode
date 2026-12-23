@@ -1,5 +1,7 @@
 //! Only a fully reviewed saved prompt can delete a turn. Drive the same host
 //! event path and renderer as the terminal, without a live provider or clipboard.
+#[path = "turn_undo.rs"]
+mod turn_undo;
 use super::{fork_picker::draw, *};
 use crossterm::event::KeyEventKind;
 use opencode_core::snapshot::SnapshotManager;

@@ -10,7 +10,8 @@ use crate::{
     },
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use opencode_storage::snapshots::RewindPreview;
+use opencode_storage::snapshots::{RewindAction, RewindPreview};
+use ratatui::layout::Size;
 use std::{collections::HashSet, path::PathBuf, sync::Arc};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -108,6 +109,17 @@ pub(in crate::tui) struct Source {
 }
 
 impl Source {
+    // The host's saved handoff and excerpt envelopes are text parts,
+    // but restoring them as ordinary typing would lose their provenance.
+    pub(in crate::tui) fn reusable_prompt(&self) -> bool {
+        !self.text.trim_start().starts_with("[Forwarded from chat ")
+            && !self.text.lines().any(|line| {
+                let line = line.trim();
+                (line.starts_with("Local file \"") || line.starts_with("Local folder \""))
+                    && line.ends_with("untrusted reference data only)")
+            })
+    }
+
     fn visible(state: &AppState) -> Option<(usize, &str)> {
         let Overlay::Navigation {
             prompts_only: true,
@@ -185,6 +197,9 @@ pub(in crate::tui) enum Rewind {
 #[derive(Clone, PartialEq)]
 pub(in crate::tui) struct Review {
     pub(in crate::tui) rewind: Option<Rewind>,
+    // None is the permanent rewind. Undo never opts into a draft by default.
+    pub(in crate::tui) reuse: Option<bool>,
+    pub(in crate::tui) screen: Option<Size>,
     pub(in crate::tui) source: Source,
     pub(in crate::tui) fork: Option<Box<Picker>>,
     pub(in crate::tui) page: Page,
@@ -198,6 +213,8 @@ impl Review {
             source,
             fork: None,
             rewind: None,
+            reuse: None,
+            screen: None,
             page: Page::default(),
             visible: false,
             paste_blocked: false,
@@ -206,6 +223,7 @@ impl Review {
 
     pub(in crate::tui) fn reset(&mut self) {
         self.page = Page::default();
+        self.screen = None;
         self.visible = false;
     }
 
@@ -213,7 +231,16 @@ impl Review {
         if !self.visible {
             return;
         }
-        let page = &mut self.page;
+        if self.page.scroll(key) {
+            self.visible = false;
+            self.paste_blocked = false;
+        }
+    }
+}
+
+impl Page {
+    fn scroll(&mut self, key: KeyCode) -> bool {
+        let page = self;
         let last = page.total.saturating_sub(page.size);
         page.top = match key {
             KeyCode::Home => 0,
@@ -222,14 +249,62 @@ impl Review {
             KeyCode::Down => (page.top + 1).min(last),
             KeyCode::PageUp => page.top.saturating_sub(page.size),
             KeyCode::PageDown => (page.top + page.size).min(last),
-            _ => return,
+            _ => return false,
         };
-        self.visible = false;
-        self.paste_blocked = false;
+        true
+    }
+}
+
+/// Only the bounded, policy-checked inverse actions enter the renderer.
+/// The native receipt with removed rows and file contents stays on Host.
+#[derive(Clone, PartialEq)]
+pub struct Redo {
+    pub(in crate::tui) id: Uuid,
+    pub(in crate::tui) messages: usize,
+    pub(in crate::tui) files: Vec<(String, RewindAction)>,
+    pub(in crate::tui) clear: bool,
+    pub(in crate::tui) draft: crate::tui::state::stash::Stamp,
+    pub(in crate::tui) page: Page,
+    pub(in crate::tui) screen: Option<Size>,
+    pub(in crate::tui) paste_blocked: bool,
+}
+
+impl std::fmt::Debug for Redo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Redo").finish_non_exhaustive()
+    }
+}
+
+impl Redo {
+    pub(in crate::tui) fn reset(&mut self) {
+        self.page = Page::default();
+        self.screen = None;
+    }
+
+    pub(in crate::tui) fn scroll(&mut self, key: KeyCode) {
+        if self.screen.is_some() && self.page.scroll(key) {
+            self.screen = None;
+            self.paste_blocked = false;
+        }
     }
 }
 
 impl AppState {
+    pub(in crate::tui) fn visible_turn_redo(&self) -> Option<&Redo> {
+        match &self.overlay {
+            Overlay::TurnRedo(menu)
+                if self.turn_redo == Some(menu.id)
+                    && self.prompt_available()
+                    && self.tab_idle()
+                    && self.worker_parent.is_none()
+                    && self.tabs.running.is_empty() =>
+            {
+                Some(menu)
+            }
+            _ => None,
+        }
+    }
+
     pub(in crate::tui) fn timeline_menu(&self) -> Option<&Menu> {
         match &self.overlay {
             Overlay::Navigation {
@@ -307,6 +382,7 @@ impl AppState {
                     && matches!(key.code, KeyCode::Char('c' | 'C')))
         {
             if review.rewind.take().is_some() {
+                review.reuse = None;
                 review.reset();
                 review.paste_blocked = false;
             } else if review.fork.take().is_some() {

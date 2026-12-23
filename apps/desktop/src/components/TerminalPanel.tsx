@@ -78,7 +78,9 @@ import {
 } from '../lib/terminalSplit';
 import { Terminal } from '@xterm/xterm';
 import { terminalDirectories, type TerminalDirectories } from '../lib/terminalDirectories';
-import { terminalFileProvider, terminalLinkClick, terminalWebCells, type TerminalLocation } from '../lib/terminalLinks';
+import {
+  terminalFileProvider, terminalLinkGestures, terminalMouseTracking, terminalWebCells, type TerminalLocation,
+} from '../lib/terminalLinks';
 import { publicTerminalAddress, type TerminalWebLink } from '../lib/browserTerminalLink';
 import { FitAddon } from '@xterm/addon-fit';
 import { SearchAddon } from '@xterm/addon-search';
@@ -255,6 +257,7 @@ interface TerminalRuntime {
   /** `SearchAddon.onDidChangeResults` subscription (disposed with the terminal). */
   searchResults: { dispose(): void };
   fileLinks?: { dispose(): void };
+  linkGestures: ReturnType<typeof terminalLinkGestures>;
   prompts?: TerminalPrompts;
   bell?: ReturnType<typeof terminalBell>;
   directories?: TerminalDirectories;
@@ -266,11 +269,15 @@ interface TerminalRuntime {
   launch: number;
 }
 
-function focusedPasteInput(runtime: TerminalRuntime, target: EventTarget | null) {
+function focusedTerminalInput(runtime: TerminalRuntime, target: EventTarget | null) {
   const area = runtime.term.textarea;
   return area && area === target && area.isConnected && runtime.container.contains(area) &&
     !area.disabled && !area.readOnly && !area.closest('[inert], [hidden]') &&
     !document.hidden && document.activeElement === area && document.hasFocus() ? area : null;
+}
+
+function reportsMouse(tab: TerminalTab, runtime: TerminalRuntime | undefined) {
+  return tab.status === 'running' && terminalMouseTracking(runtime?.term);
 }
 
 function stopTerminalOutput(runtime: TerminalRuntime) {
@@ -516,6 +523,10 @@ function TerminalPanelImpl({
   const owner = useMemo(() => ({ workspace: workspacePath, chat }),
     [workspacePath, chat?.sessionId, chat?.createdAt, chat?.parentId]);
   const ownerRef = useRef(owner);
+  const secondaryPress = useRef<{
+    key: number; id: string | null; launch: number; owner: typeof owner;
+    tracking: boolean; shift: boolean;
+  } | null>(null);
   // Selected output is a separate, short-lived literal search. A typed
   // query and its flags can continue to follow deliberate tab switches.
   const [temporary, setTemporary] = useState<{
@@ -618,6 +629,7 @@ function TerminalPanelImpl({
   const setActiveKey = useCallback((key: number | null, inPane = false) => {
     const previous = activeKeyRef.current;
     if (previous === key) return;
+    if (previous !== null) runtimesRef.current.get(previous)?.linkGestures.revoke();
     actionRevision.current++;
     setTemporary(null);
     paneInteraction.current = inPane;
@@ -932,7 +944,8 @@ function TerminalPanelImpl({
       term.loadAddon(
         new WebLinksAddon((event: MouseEvent, uri: string) => {
           event.preventDefault();
-          if (!event.isTrusted || !terminalLinkClick(event, isMacPlatform()) || !document.hasFocus() ||
+          const gesture = runtime.linkGestures.claim(event);
+          if (!event.isTrusted || !gesture || !document.hasFocus() ||
               document.hidden || !term.textarea || document.activeElement !== term.textarea ||
               activeKeyRef.current !== key || pendingPaste.current || pasteBlockedRef.current ||
               menuValueRef.current || term.hasSelection() || !running()) return;
@@ -943,7 +956,7 @@ function TerminalPanelImpl({
           }
           const revision = ++actionRevision.current;
           const current = (buttonFocused: boolean) =>
-            actionRevision.current === revision + Number(buttonFocused) && hit.current() &&
+            actionRevision.current === revision + Number(buttonFocused) && gesture() && hit.current() &&
             activeKeyRef.current === key && !menuValueRef.current && !pendingPaste.current &&
             !pasteBlockedRef.current && !document.hidden && document.hasFocus();
           const open = openWebLinkRef.current;
@@ -979,6 +992,15 @@ function TerminalPanelImpl({
         pendingInput: '',
         launch: 0,
         nativePasteFallback: false,
+        linkGestures: terminalLinkGestures(term, container, isMacPlatform(), () => {
+          const id = running();
+          const owner = ownerRef.current;
+          const launch = runtime.launch;
+          if (!id || activeKeyRef.current !== key || menuValueRef.current ||
+              pendingPaste.current || pasteBlockedRef.current) return null;
+          return () => running() === id && runtime.launch === launch && owner === ownerRef.current &&
+            activeKeyRef.current === key && !menuValueRef.current && !pendingPaste.current && !pasteBlockedRef.current;
+        }),
         prompts: terminalPrompts(term, container),
       };
       runtime.searchResults = search.onDidChangeResults((event) => {
@@ -1006,7 +1028,7 @@ function TerminalPanelImpl({
             const link: TerminalFileLink = { id, workspace: owner.workspace };
             if (directory?.directoryHint) link.directoryHint = directory.directoryHint;
             openFileRef.current?.(location, link, current);
-          }, runtime.directories,
+          }, runtime.directories, runtime.linkGestures,
         ));
       }
 
@@ -1069,7 +1091,7 @@ function TerminalPanelImpl({
           // Decline xterm's key translation, but leave the WebView's paste
           // default intact. The paste capture below owns the only read.
           if (term.textarea || event.target || insert) {
-            const field = focusedPasteInput(runtime, event.target);
+            const field = focusedTerminalInput(runtime, event.target);
             const id = running();
             if (!field || !id || event.defaultPrevented || event.repeat || menuValueRef.current ||
                 pendingPaste.current || pasteBlockedRef.current) {
@@ -1226,6 +1248,7 @@ function TerminalPanelImpl({
   // terminal (explicitly, even though xterm also disposes loaded addons).
   const disposeRuntime = useCallback((runtime: TerminalRuntime) => {
     try {
+      runtime.linkGestures.dispose();
       runtime.textInput?.dispose();
       runtime.bell?.dispose();
       runtime.prompts?.dispose();
@@ -1419,13 +1442,44 @@ function TerminalPanelImpl({
     [focusRuntime, setMenu],
   );
 
-  const openContextMenu = useCallback(
-    (event: ReactMouseEvent, key: number) => {
+  // xterm installs a document-level release handler on mousedown. Intercept
+  // the override before that happens, never the end of an application's drag.
+  const beginContextPress = (event: ReactMouseEvent, tab: TerminalTab) => {
+    secondaryPress.current = null;
+    if (event.button !== 2 && !(mac && event.button === 0 && event.ctrlKey)) return;
+    const runtime = runtimesRef.current.get(tab.key);
+    if (!runtime || !(event.target instanceof Node) || !runtime.container.contains(event.target)) return;
+    const tracking = reportsMouse(tab, runtime);
+    secondaryPress.current = {
+      key: tab.key, id: tab.id, launch: runtime.launch, owner: ownerRef.current, tracking, shift: event.shiftKey,
+    };
+    if (tracking && event.shiftKey) {
       event.preventDefault();
       event.stopPropagation();
+      enterPane(tab.key);
+      focusRuntime(tab.key);
+    }
+  };
+
+  const openContextMenu = useCallback(
+    (event: ReactMouseEvent | ReactKeyboardEvent, tab: TerminalTab) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if ('repeat' in event && event.repeat) return;
+      const { key } = tab;
+      const runtime = runtimesRef.current.get(key);
+      const press = secondaryPress.current;
+      secondaryPress.current = null;
+      if (!openRef.current || !visibleRef.current || pendingPaste.current || pasteBlockedRef.current) return;
+      if ('button' in event && (event.button === 2 || (event.button === 0 && (press || event.ctrlKey)))) {
+        // Some WebViews dispatch this on release. Neither a mode change nor
+        // a new shell may turn an already reported press into a menu command.
+        if (press && (press.key !== key || press.id !== tab.id || press.launch !== runtime?.launch ||
+            press.owner !== ownerRef.current || activeKeyRef.current !== key)) return;
+        if (!(press?.shift ?? event.shiftKey) && (press?.tracking || reportsMouse(tab, runtime))) return;
+      }
       enterPane(key);
       if (activeKeyRef.current !== key) return;
-      const runtime = runtimesRef.current.get(key);
       const hasSelection = runtime?.term.hasSelection() ?? false;
       const previousPrompt = runtime?.prompts?.canJump(-1) ?? false;
       const nextPrompt = runtime?.prompts?.canJump(1) ?? false;
@@ -1436,8 +1490,8 @@ function TerminalPanelImpl({
       const viewportHeight = window.innerHeight / zoom;
       // Keyboard-invoked contextmenu (Shift+F10) reports 0,0: anchor near the
       // focused pane instead so the menu opens on screen.
-      let anchorX = event.clientX;
-      let anchorY = event.clientY;
+      let anchorX = 'clientX' in event ? event.clientX : 0;
+      let anchorY = 'clientY' in event ? event.clientY : 0;
       if (anchorX === 0 && anchorY === 0 && event.currentTarget instanceof HTMLElement) {
         const rect = event.currentTarget.getBoundingClientRect();
         anchorX = Math.round(rect.left + 16);
@@ -1684,6 +1738,8 @@ function TerminalPanelImpl({
   // next time the bar is opened).
   useEffect(() => {
     if (panelShown) return;
+    const active = activeKeyRef.current;
+    if (active !== null) runtimesRef.current.get(active)?.linkGestures.revoke();
     actionRevision.current++;
     setMenu(null);
     if (searchRef.current.open) closeSearch(false);
@@ -2361,7 +2417,8 @@ function TerminalPanelImpl({
               aria-keyshortcuts={selected && terminalId && leader
                 ? ariaKeyshortcuts(leader.keymap.bindings.terminalLeader, leader.keymap.isMac)
                 : undefined}
-              onContextMenu={(event) => openContextMenu(event, tab.key)}
+              onMouseDownCapture={(event) => beginContextPress(event, tab)}
+              onContextMenuCapture={(event) => openContextMenu(event, tab)}
               onMouseDown={(event) => {
                 if (event.button === 0 && (event.target as HTMLElement).closest('.terminal-overlay') === null) {
                   // Clicking anywhere in the terminal (padding, scrollbar,
@@ -2374,12 +2431,21 @@ function TerminalPanelImpl({
               <div
                 className="terminal-xterm"
                 data-testid="terminal-xterm"
-                onKeyDownCapture={leader && selected ? (event) => {
+                onKeyDownCapture={selected ? (event) => {
                   if (activeKeyRef.current !== tab.key || workspaceRef.current !== workspacePath) {
                     prefix.cancel();
                     return;
                   }
-                  prefix.keyDown(event, runtimesRef.current.get(tab.key)?.term.textarea);
+                  const runtime = runtimesRef.current.get(tab.key);
+                  if (leader) prefix.keyDown(event, runtime?.term.textarea);
+                  // WebKit may omit the native keyboard contextmenu. Handle
+                  // both keys before xterm encodes Shift+F10 as shell input.
+                  if (event.key !== (event.shiftKey ? 'F10' : 'ContextMenu') || event.defaultPrevented ||
+                      event.isPropagationStopped() || event.altKey || event.ctrlKey || event.metaKey ||
+                      event.nativeEvent.isComposing || event.keyCode === 229 ||
+                      eventMatchesChords(event.nativeEvent, toggleChordsRef.current, mac) ||
+                      !runtime || !focusedTerminalInput(runtime, event.target)) return;
+                  openContextMenu(event, tab);
                 } : undefined}
                 onKeyUpCapture={prefix.keyUp}
                 onFocusCapture={() => {
@@ -2408,7 +2474,7 @@ function TerminalPanelImpl({
                   // A keyboard paste also requires the exact launch and chat
                   // that received the chord, even after a focus round trip.
                   if (runtime.term.textarea || runtime.term.element || gesture) {
-                    const field = focusedPasteInput(runtime, event.target);
+                    const field = focusedTerminalInput(runtime, event.target);
                     if (!field || !tab.id || tab.status !== 'running' ||
                         (gesture && (gesture.field.deref() !== field || gesture.owner !== ownerRef.current ||
                           gesture.launch !== runtime.launch || gesture.id !== tab.id ||

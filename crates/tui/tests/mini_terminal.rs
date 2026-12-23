@@ -1743,6 +1743,136 @@ fn timeline_previews_keep_chat_privacy_and_filter_on_both_terminals() {
 }
 
 #[test]
+fn timeline_turn_undo_and_redo_separate_fresh_scopes_and_keep_removed_content_private() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--quiet", "--replay-limit", "2"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let row = db.list_sessions().unwrap().pop().unwrap();
+        let before = db.load_messages(row.id).unwrap();
+        term.send(b"/undo turn\r");
+        term.wait("Timeline");
+        term.wait("Tab Preview");
+        term.wait("\x1b[?25l");
+        term.send(b"\t");
+        term.wait("private_followup");
+        term.wait("U Undo");
+        term.wait("R Rewind");
+        term.wait("Ctrl+Y Copy");
+        term.wait("\x1b[?25l");
+        term.send(b"u\x15");
+        term.wait("Ctrl+U Undo");
+        term.wait("\x1b[?25l");
+        // Incremental paint may leave the space between draft and [off]
+        // untouched. Force a whole frame to verify the complete label.
+        term.resize(27, 116);
+        term.wait("Undo from this prompt?");
+        term.wait("D Reuse prompt as unsent draft [off]");
+        term.wait("Ctrl+U Undo");
+        term.wait("\x1b[?25l");
+        assert_eq!(db.load_messages(row.id).unwrap(), before);
+        // The queued Ctrl+U predates the user's choice to reuse the prompt.
+        term.send(b"d\x15");
+        term.wait("n]");
+        term.wait("\x1b[?25l");
+        term.resize(6, 38);
+        term.wait("Enlarge for preview");
+        term.wait("\x1b[?25l");
+        term.send(b"\x15");
+        let start = term.mark;
+        term.resize(20, 103);
+        term.wait("Undo from this prompt?");
+        term.wait("Undo 2 messages");
+        term.wait("0 file paths");
+        term.wait("draft [on]");
+        term.wait("Ctrl+U Undo");
+        term.wait("\x1b[?25l");
+        let scope = String::from_utf8_lossy(&term.bytes[start..term.mark]);
+        for hidden in [
+            "private_followup",
+            "RECENT_REPLY",
+            "Ctrl+R Rewind",
+            "Ctrl+Y Copy",
+        ] {
+            assert!(!scope.contains(hidden), "{scope}");
+        }
+        assert_eq!(db.load_messages(row.id).unwrap(), before);
+        term.send(b"\x15\x15\r");
+        term.wait_for_draft_frame("Restored prompt");
+        term.resize(23, 108);
+        term.wait("private_followup");
+        term.wait_for_draft_frame("Restored prompt");
+        assert_eq!(db.load_messages(row.id).unwrap(), before[..2]);
+
+        // The palette keeps the opt-in draft intact while opening Redo.
+        term.send(b"\x10");
+        term.wait("Commands");
+        term.send(b"\x1b[200~redo turn\x1b[201~");
+        term.wait("Review the last undone turn");
+        term.send(b"\r\x19");
+        term.wait("Ctrl+Y Redo");
+        term.wait("\x1b[?25l");
+        assert_eq!(db.load_messages(row.id).unwrap(), before[..2]);
+        term.resize(6, 38);
+        term.wait("Enlarge for preview");
+        term.wait("\x1b[?25l");
+        term.send(b"\x19");
+        let start = term.mark;
+        term.resize(21, 104);
+        term.wait("Redo the undone turn?");
+        term.wait("Restore 2 messages");
+        term.wait("0 file paths");
+        term.wait("Clear the unchanged draft from Undo.");
+        term.wait("Ctrl+Y Redo");
+        term.wait("\x1b[?25l");
+        let scope = String::from_utf8_lossy(&term.bytes[start..term.mark]);
+        for hidden in ["private_followup", "RECENT_REPLY", "Ctrl+U Undo"] {
+            assert!(!scope.contains(hidden), "{scope}");
+        }
+        assert_eq!(db.load_messages(row.id).unwrap(), before[..2]);
+        term.send(b"\x19\r");
+        term.wait(if mini {
+            "Scrollback on"
+        } else {
+            "Turn restored"
+        });
+        assert_eq!(db.load_messages(row.id).unwrap(), before);
+        term.shutdown();
+        assert_eq!(db.load_messages(row.id).unwrap(), before);
+        let all = String::from_utf8_lossy(&term.bytes);
+        assert!(!all.contains("\x1b]52;"));
+        let public = Pty::primary(&term.bytes);
+        for hidden in [
+            "/undo turn",
+            "private_followup",
+            "older_reply",
+            "private_question",
+            "Ctrl+U Undo",
+            "Ctrl+Y Redo",
+            "Restored prompt",
+            "Redo the undone turn?",
+        ] {
+            assert!(!public.contains(hidden), "released {hidden}");
+        }
+        assert_eq!(public.matches("RECENT_REPLY").count(), usize::from(mini));
+    }
+}
+
+#[test]
 fn timeline_rewind_requires_fresh_confirmation_and_never_resends_the_restored_draft() {
     for mini in [true, false] {
         let root = tempfile::tempdir().unwrap();

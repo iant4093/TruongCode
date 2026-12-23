@@ -228,6 +228,7 @@ pub use commands::{
 };
 pub use error::{ConfigError, MissingApiKey};
 pub use formatter::{apply_format_on_edit, format_on_edit_setting, FormatterSetting};
+pub use fs_util::replacement::{wait_for_busy_rename, StagedConfigFile};
 pub use instructions::{
     load_instructions, load_instructions_for, ConfigScope, InstructionFile, Instructions,
     AGENTS_FILENAME,

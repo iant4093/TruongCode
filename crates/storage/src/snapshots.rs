@@ -58,7 +58,7 @@ use opencode_core::snapshot::{SnapshotError, SnapshotManager, SnapshotRecord};
 use crate::migrations::{LATEST_SCHEMA_VERSION, MIGRATIONS};
 
 mod rewind;
-pub use rewind::{RewindAction, RewindPreview, TurnRedo};
+pub use rewind::{turn_undo_too_large, RewindAction, RewindPreview, TurnRedo};
 mod rewind_io;
 pub(crate) mod staging;
 
@@ -880,7 +880,7 @@ impl Inner {
         args: &[&str],
         files: Option<&[String]>,
     ) -> Result<Vec<u8>, SnapshotError> {
-        self.git_output(args, files, None)
+        self.git_output(args, files, None, None)
     }
 
     fn git_output(
@@ -888,6 +888,7 @@ impl Inner {
         args: &[&str],
         files: Option<&[String]>,
         target: Option<&std::fs::File>,
+        input: Option<&std::fs::File>,
     ) -> Result<Vec<u8>, SnapshotError> {
         let staging = staging::prepare(&self.git_work_tree, &self.git_dir, files)?;
         let work_tree = staging
@@ -896,6 +897,11 @@ impl Inner {
         let run = |dry_run: bool| -> Result<Vec<u8>, SnapshotError> {
             let mut command = git_command(&self.git_dir, Some(work_tree));
             command.args(args);
+            if let Some(source) = input {
+                command.stdin(source.try_clone().map_err(|error| {
+                    SnapshotError::Io(format!("prepare snapshot input: {error}"))
+                })?);
+            }
             if let Some(target) = target {
                 // A checked rewind can contain many large blobs. Stream each
                 // one straight to its private, unopened-by-name staging file.

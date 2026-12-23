@@ -4,7 +4,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import type { AgentEvent, SessionRewindPreview, WorkspaceSnapshot } from '../contract';
-import { PROMPT_HISTORY_STORAGE_KEY } from '../lib/drafts';
+import { PROMPT_HISTORY_STORAGE_KEY, draftStorageKey, loadDrafts, saveDrafts } from '../lib/drafts';
+import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import { FOLLOWUPS_STORAGE_KEY, loadQueueStore, queueStorageKey, saveQueueStore } from '../lib/followups';
 import { REWIND_CHANGED, REWIND_QUEUE, REWIND_RECOVERY } from '../lib/messageHistory';
 import { SESSION_ID, SESSION_ID_2, assistantMessage, session, snapshot, textPart, userMessage } from './fixtures';
@@ -34,6 +35,14 @@ const queue = (id = SESSION_ID) => ({
 const original = Element.prototype.scrollIntoView;
 const prepare = vi.fn();
 const commit = vi.fn();
+const checkUndo = vi.fn();
+const undo = vi.fn();
+const redo = vi.fn();
+const redoRelease = vi.fn();
+const changeFileSnapshot = vi.fn();
+const inverse = (n = 2) => ({
+  ticket: review(n).ticket, restored_messages: 2, files: [{ action: 'recreate', path: 'src/old.ts' }],
+});
 let root: Root;
 let host: HTMLDivElement;
 let board: WorkspaceSnapshot;
@@ -46,11 +55,11 @@ const click = async (selector: string) => {
   expect(get(selector), selector).not.toBeNull();
   await act(async () => get(selector)!.click());
 };
-const open = async () => {
+const open = async (action = 'rewind') => {
   await act(async () => {
     get('.turn-bubble-text')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 14, clientY: 14 }));
   });
-  await click('[data-menu-item="rewind-message"]');
+  await click('[data-menu-item="' + action + '-message"]');
 };
 const retry = async () => {
   const action = Array.from(document.querySelectorAll('button')).find(button => button.textContent === 'Review again');
@@ -79,13 +88,25 @@ beforeEach(() => {
   ] });
   prepare.mockReset().mockResolvedValue(review());
   commit.mockReset().mockResolvedValue(snapshot());
+  checkUndo.mockReset().mockResolvedValue(review());
+  undo.mockReset().mockResolvedValue({ snapshot: snapshot(), redo: inverse() });
+  redo.mockReset().mockResolvedValue(board);
+  redoRelease.mockReset();
+  changeFileSnapshot.mockReset().mockRejectedValue('Nothing to redo.');
   bridge.agent = null;
   bridge.invoke.mockReset().mockImplementation(async (cmd: string, args: unknown) => {
     switch (cmd) {
-      case 'bootstrap': return board;
+      case 'bootstrap':
+      case 'load_session': return board;
       case 'prepare_session_rewind': return prepare(args);
       case 'rewind_session_to_message': return commit(args);
       case 'discard_session_rewind': return;
+      case 'prepare_session_turn_undo': return checkUndo(args);
+      case 'undo_session_turn': return undo(args);
+      case 'redo_session_turn': return redo(args);
+      case 'discard_turn_redo': return redoRelease(args);
+      case 'undo_snapshot':
+      case 'redo_snapshot': return changeFileSnapshot(cmd, args);
       case 'get_home_overview': return { workspace_path: board.workspace_path, projects: [], sessions: [] };
       case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
       case 'list_empty_sessions':
@@ -279,4 +300,450 @@ it.each([
   expect(get(modal)?.textContent).toContain(REWIND_CHANGED);
   expect(get('.turn-bubble-text')).not.toBeNull();
   expect(composer().value).toBe('Unsent composer');
+});
+
+const bar = '.turn-undo-bar';
+const redoAction = bar + ' .button:not(.button-quiet)';
+const reuse = bar + ' .button-quiet';
+const undoHere = async () => {
+  await open('undo');
+  expect(get(confirm)?.textContent).toBe('Undo');
+  await click(confirm);
+};
+const external = () => act(async () => bridge.agent?.({ payload: {
+  type: 'external_prompt', session_id: SESSION_ID, workspace_path: board.workspace_path,
+  message_id: 'aaaa1111-aaaa-4aaa-9aaa-aaaaaaaaaaaa', text: 'A newer turn',
+} }));
+
+it('reviews Undo and the exact inverse separately, keeps unsent text and never dispatches a permanent rewind', async () => {
+  saveQueueStore(queue(SESSION_ID_2));
+  await mount();
+  await draft('Unsent composer');
+  await open('undo');
+  expect(checkUndo).toHaveBeenCalledExactlyOnceWith({ sessionId: SESSION_ID, messageId, expectedWorkspace: board.workspace_path });
+  expect(undo).not.toHaveBeenCalled();
+  expect(document.activeElement?.textContent).toBe('Cancel');
+  expect(get(modal)?.textContent).toContain('redo once');
+  expect(get(modal)?.textContent).not.toContain('cannot be undone');
+  expect(get('.rewind-files')?.textContent).toBe('Deletesrc/old.ts');
+  await key('Tab');
+  expect(document.activeElement).toBe(get(confirm));
+  await key('Tab');
+  expect(document.activeElement).toBe(get('.rewind-files'));
+  await key('Tab');
+  expect(document.activeElement?.textContent).toBe('Cancel');
+  const button = get(confirm)!;
+  await act(async () => { button.click(); button.click(); });
+  expect(undo).toHaveBeenCalledExactlyOnceWith({ sessionId: SESSION_ID, messageId, ticket: review().ticket });
+  expect(get('.turn-bubble-text')).toBeNull();
+  expect(composer().value).toBe('Unsent composer');
+  expect((get(reuse) as HTMLButtonElement).disabled).toBe(true);
+  await click(reuse);
+  expect(composer().value).toBe('Unsent composer');
+  await click(redoAction);
+  expect(get(confirm)?.textContent).toBe('Redo');
+  expect(get(modal)?.textContent).toContain('Restores 2 saved messages');
+  expect(get('.rewind-files')?.textContent).toBe('Recreatesrc/old.ts');
+  expect(document.activeElement?.textContent).toBe('Cancel');
+  await key('Escape');
+  expect(redo).not.toHaveBeenCalled();
+  expect(redoRelease).not.toHaveBeenCalled();
+  await draft('Edited draft');
+  await click(redoAction);
+  const again = get(confirm)!;
+  await act(async () => { again.click(); again.click(); });
+  expect(redo).toHaveBeenCalledExactlyOnceWith({ sessionId: SESSION_ID, ticket: inverse().ticket });
+  expect(get(bar)).toBeNull();
+  expect(get('.turn-bubble-text')?.textContent).toBe('What should I change?');
+  expect(composer().value).toBe('Edited draft');
+  expect(loadQueueStore()).toEqual(queue(SESSION_ID_2));
+  expect(discarded()).toEqual([]);
+  expect(prepare).not.toHaveBeenCalled();
+  expect(commit).not.toHaveBeenCalled();
+});
+
+it('stages a visible user request only on an explicit click, in memory, and confirms before discarding Redo', async () => {
+  await mount();
+  await undoHere();
+  expect(composer().value).toBe('');
+  expect(get(bar)?.textContent).not.toContain('What should I change?');
+  await click(reuse);
+  expect(composer().value).toBe('What should I change?');
+  expect(JSON.stringify(localStorage)).not.toContain(composer().value);
+  expect(JSON.stringify(localStorage)).not.toContain(inverse().ticket);
+  await click(bar + ' .icon-button');
+  expect(document.activeElement?.textContent).toBe('Keep');
+  await key('Escape', document.activeElement!);
+  expect(document.activeElement).toBe(get(bar + ' .icon-button'));
+  expect(redoRelease).not.toHaveBeenCalled();
+  await click(bar + ' .icon-button');
+  await click(bar + ' .button-danger');
+  expect(get(bar)).toBeNull();
+  expect(redoRelease).toHaveBeenCalledExactlyOnceWith({ ticket: inverse().ticket });
+  expect(composer().value).toBe('What should I change?');
+  expect(redo).not.toHaveBeenCalled();
+});
+
+it('does not adopt the original request over a parked composer history draft', async () => {
+  localStorage.setItem(PROMPT_HISTORY_STORAGE_KEY, JSON.stringify({ version: 1, prompts: ['Past message'] }));
+  await mount();
+  await draft('Unsent composer');
+  composer().setSelectionRange(0, 0);
+  await key('ArrowUp', composer());
+  await undoHere();
+  await click(reuse);
+  expect(composer().value).toBe('Past message');
+  await click(redoAction);
+  await click(confirm);
+  composer().setSelectionRange(composer().value.length, composer().value.length);
+  await key('ArrowDown', composer());
+  expect(composer().value).toBe('Unsent composer');
+});
+
+it('does not fall back to permanent actions on an older host or a size refusal', async () => {
+  checkUndo.mockRejectedValueOnce('unknown /PRIVATE/key');
+  undo.mockRejectedValueOnce('This selection is too large for Undo. Choose fewer turns and try again.');
+  await mount();
+  await open('undo');
+  expect(get(modal)?.textContent).not.toContain('PRIVATE');
+  await click(confirm);
+  expect(undo).not.toHaveBeenCalled();
+  await retry();
+  await click(confirm);
+  await click(confirm);
+  expect(get(modal)?.textContent).toContain('too large for Undo');
+  expect(undo).toHaveBeenCalledOnce();
+  expect(get(bar)).toBeNull();
+  expect(prepare).not.toHaveBeenCalled();
+  expect(commit).not.toHaveBeenCalled();
+});
+
+it('releases an abandoned Undo preview and a late native Redo receipt after unmount', async () => {
+  await mount();
+  await open('undo');
+  await key('Escape');
+  expect(discarded()).toEqual([{ ticket: review().ticket }]);
+  let complete!: () => void;
+  checkUndo.mockResolvedValueOnce(review(3));
+  undo.mockReturnValueOnce(new Promise(resolve => {
+    complete = () => resolve({ snapshot: snapshot(), redo: inverse() });
+  }));
+  await undoHere();
+  await act(async () => root.render(null));
+  await act(async () => complete());
+  expect(redoRelease).toHaveBeenCalledExactlyOnceWith({ ticket: inverse().ticket });
+  expect(discarded()).toEqual([{ ticket: review().ticket }]);
+});
+
+it.each(['before Undo resolves', 'with Redo available', 'during Redo review', 'during Redo commit'])(
+  'revokes exact ownership on a new external turn %s', async when => {
+    await mount();
+    await draft('Unsent composer');
+    let finish: (() => void) | undefined;
+    if (when === 'before Undo resolves') undo.mockReturnValueOnce(new Promise(resolve => {
+      finish = () => resolve({ snapshot: snapshot(), redo: inverse() });
+    }));
+    await undoHere();
+    if (when.startsWith('during')) {
+      await click(redoAction);
+      if (when === 'during Redo commit') {
+        redo.mockReturnValueOnce(new Promise(resolve => { finish = () => resolve(board); }));
+        await click(confirm);
+      }
+    }
+    await external();
+    await act(async () => finish?.());
+    expect(get(modal)).toBeNull();
+    expect(get(bar)).toBeNull();
+    expect(redoRelease).toHaveBeenCalledExactlyOnceWith({ ticket: inverse().ticket });
+    expect(redo).toHaveBeenCalledTimes(when === 'during Redo commit' ? 1 : 0);
+    expect(host.textContent).toContain('A newer turn');
+    expect(composer().value).toBe('Unsent composer');
+  },
+);
+
+it('blocks an intervening queued follow-up even after Redo review has opened', async () => {
+  await mount();
+  await undoHere();
+  await click(redoAction);
+  saveQueueStore(queue());
+  await click(confirm);
+  expect(get(modal)?.textContent).toContain(REWIND_QUEUE);
+  expect(redo).not.toHaveBeenCalled();
+  expect(loadQueueStore()).toEqual(queue());
+  saveQueueStore({});
+  await click(confirm);
+  expect(redo).not.toHaveBeenCalled();
+  await key('Escape');
+  await click(redoAction);
+  await click(confirm);
+  expect(redo).toHaveBeenCalledExactlyOnceWith({ sessionId: SESSION_ID, ticket: inverse().ticket });
+});
+
+it('allows a new review after a transient job conflict but releases on a stale refusal', async () => {
+  redo.mockRejectedValueOnce('Close running terminals and jobs in this workspace before rewinding files.')
+    .mockRejectedValueOnce('/PRIVATE/old');
+  await mount();
+  await undoHere();
+  await click(redoAction);
+  await click(confirm);
+  expect(get(modal)?.textContent).toContain('Close running terminals');
+  await click(confirm);
+  expect(redo).toHaveBeenCalledOnce();
+  expect(redoRelease).not.toHaveBeenCalled();
+  await key('Escape');
+  await click(redoAction);
+  await click(confirm);
+  expect(redo).toHaveBeenCalledTimes(2);
+  expect(get(modal)?.textContent).not.toContain('PRIVATE');
+  expect(get(bar)).toBeNull();
+  expect(redoRelease).toHaveBeenCalledExactlyOnceWith({ ticket: inverse().ticket });
+  expect(get('.turn-bubble-text')).toBeNull();
+  expect(commit).not.toHaveBeenCalled();
+});
+
+it('retains the first receipt on cancellation, then replaces only that receipt after a second Undo', async () => {
+  const older = userMessage('older', 'Earlier question');
+  board = { ...board, messages: [older, ...board.messages] };
+  redo.mockResolvedValueOnce(snapshot({ messages: [older] }));
+  undo.mockResolvedValueOnce({ snapshot: snapshot({ messages: [older] }), redo: inverse() })
+    .mockResolvedValueOnce({ snapshot: snapshot(), redo: inverse(4) });
+  checkUndo.mockResolvedValueOnce(review()).mockResolvedValueOnce(review(3)).mockResolvedValueOnce(review(5));
+  await mount();
+  const last = Array.from(document.querySelectorAll('.turn-bubble-text')).at(-1)!;
+  await act(async () => last.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })));
+  await click('[data-menu-item="undo-message"]');
+  await click(confirm);
+  await open('undo');
+  expect(get(modal)?.textContent).toContain('discard the previous Redo');
+  await key('Escape');
+  expect(discarded()).toEqual([{ ticket: review(3).ticket }]);
+  expect(redoRelease).not.toHaveBeenCalled();
+  await undoHere();
+  expect(undo.mock.calls[1][0]).toEqual({ sessionId: SESSION_ID, messageId: 'older', ticket: review(5).ticket });
+  expect(redoRelease).toHaveBeenCalledExactlyOnceWith({ ticket: inverse().ticket });
+  await click(redoAction);
+  await click(confirm);
+  expect(redo).toHaveBeenCalledExactlyOnceWith({ sessionId: SESSION_ID, ticket: inverse(4).ticket });
+  expect(get('.turn-bubble-text')?.textContent).toBe('Earlier question');
+});
+
+it.each(['tab', 'settings', 'unmount'])('discards the receipt once on %s navigation', async where => {
+  const other = session({ id: SESSION_ID_2, title: 'Next chat' });
+  const sessions = [session(), other];
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+    openTabs: [{ id: 'First', sessionId: SESSION_ID }, { id: 'Second', sessionId: SESSION_ID_2 }],
+    activeTabId: 'First',
+  }));
+  board = { ...board, sessions };
+  undo.mockResolvedValueOnce({ snapshot: snapshot({ sessions }), redo: inverse() });
+  await mount();
+  await undoHere();
+  const stale = get(redoAction)!;
+  if (where === 'tab') {
+    board = snapshot({ sessions, session: other });
+    await click('[role=tab][data-tab-id="Second"]');
+    expect(get('[role=tab][aria-selected=true]')?.dataset.tabId).toBe('Second');
+    expect(get(bar)).toBeNull();
+    board = snapshot({ sessions });
+    await click('[role=tab][data-tab-id="First"]');
+    expect(get('[role=tab][aria-selected=true]')?.dataset.tabId).toBe('First');
+  } else if (where === 'settings') {
+    await click('button[aria-label="Settings"]');
+    await act(async () => { await vi.dynamicImportSettled(); });
+  } else {
+    await act(async () => root.render(null));
+  }
+  await act(async () => stale.click());
+  expect(get(bar)).toBeNull();
+  expect(redo).not.toHaveBeenCalled();
+  expect(redoRelease).toHaveBeenCalledExactlyOnceWith({ ticket: inverse().ticket });
+});
+
+it.each([
+  { snapshot: snapshot({ session: session({ created_at: 0 }) }), redo: inverse() },
+  { snapshot: snapshot({ busy: true, running_session_ids: [SESSION_ID] }), redo: inverse() },
+  { snapshot: snapshot(), redo: { ...inverse(), files: [{ path: '.env', action: 'restore' }] } },
+  { snapshot: snapshot(), redo: { ...inverse(), restored_messages: 1 } },
+])('refuses malformed or stale results and releases only the returned ticket %#', async result => {
+  undo.mockResolvedValueOnce(result);
+  await mount();
+  await draft('Important local draft');
+  await undoHere();
+  expect(get(bar)).toBeNull();
+  expect(redoRelease).toHaveBeenCalledExactlyOnceWith({ ticket: inverse().ticket });
+  expect(get(modal)?.textContent).not.toContain('.env');
+  expect(get(confirm)?.hasAttribute('disabled')).toBe(true);
+  expect(composer().value).toBe('Important local draft');
+  expect(redo).not.toHaveBeenCalled();
+  expect(commit).not.toHaveBeenCalled();
+});
+
+const palette = async (label: string) => {
+  await act(async () => {
+    window.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'k', code: 'KeyK', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true,
+    }));
+  });
+  await click('.palette-command-row[aria-label="' + label + '"]');
+};
+
+it.each([
+  ['Undo latest snapshot', 'undo_snapshot'], ['Redo', 'redo_snapshot'],
+])('retains Redo after an unsuccessful %s and releases it after a real file restore', async (label, cmd) => {
+  await mount();
+  await undoHere();
+  await palette(label);
+  expect(changeFileSnapshot).toHaveBeenCalledExactlyOnceWith(cmd, { sessionId: SESSION_ID });
+  expect(get(bar)).not.toBeNull();
+  expect(redoRelease).not.toHaveBeenCalled();
+  changeFileSnapshot.mockResolvedValueOnce({ session_id: SESSION_ID, restored_files: ['file.ts'] });
+  await palette(label);
+  expect(get(bar)).toBeNull();
+  expect(redoRelease).toHaveBeenCalledExactlyOnceWith({ ticket: inverse().ticket });
+  expect(redo).not.toHaveBeenCalled();
+});
+
+it('reviews only the latest saved user turn from the palette, preserving unrelated draft text on both commits', async () => {
+  const old = userMessage('first', 'First question');
+  board = { ...board, messages: [old, ...board.messages] };
+  undo.mockResolvedValueOnce({ snapshot: snapshot({ messages: [old] }), redo: inverse() });
+  redo.mockResolvedValueOnce(board);
+  await mount();
+  await draft('Unrelated draft');
+  await palette('Undo last turn…');
+  expect(checkUndo).toHaveBeenCalledExactlyOnceWith({ sessionId: SESSION_ID, messageId, expectedWorkspace: board.workspace_path });
+  expect(undo).not.toHaveBeenCalled();
+  expect(document.activeElement?.textContent).toBe('Cancel');
+  await click(confirm);
+  expect(composer().value).toBe('Unrelated draft');
+  expect(get('.turn-bubble-text')?.textContent).toBe('First question');
+  await palette('Redo turn…');
+  expect(redo).not.toHaveBeenCalled();
+  await click(confirm);
+  expect(redo).toHaveBeenCalledExactlyOnceWith({ sessionId: SESSION_ID, ticket: inverse().ticket });
+  expect(composer().value).toBe('Unrelated draft');
+  expect(changeFileSnapshot).not.toHaveBeenCalled();
+});
+
+it('keeps an explicit slash command on cancel and consumes just that command on success', async () => {
+  await mount();
+  await draft('/undo turn');
+  expect(get('button[aria-label="Review last turn"]')).not.toBeNull();
+  await key('Enter', composer());
+  expect(checkUndo).toHaveBeenCalledOnce();
+  expect(undo).not.toHaveBeenCalled();
+  expect(composer().value).toBe('/undo turn');
+  await key('Escape');
+  expect(composer().value).toBe('/undo turn');
+  checkUndo.mockResolvedValueOnce(review(4));
+  await click('button[aria-label="Review last turn"]');
+  await click(confirm);
+  expect(composer().value).toBe('');
+  expect(undo).toHaveBeenCalledExactlyOnceWith({ sessionId: SESSION_ID, messageId, ticket: review(4).ticket });
+  await draft('/REDO  TURN');
+  await key('Enter', composer());
+  expect(get(confirm)?.textContent).toBe('Redo');
+  expect(redo).not.toHaveBeenCalled();
+  await click(confirm);
+  expect(redo).toHaveBeenCalledExactlyOnceWith({ sessionId: SESSION_ID, ticket: inverse().ticket });
+  expect(composer().value).toBe('');
+  expect(changeFileSnapshot).not.toHaveBeenCalled();
+  expect(JSON.stringify(localStorage)).not.toContain('/REDO');
+});
+
+it('retains unrelated late typed and stored drafts when an Undo command completes', async () => {
+  let finish!: () => void;
+  undo.mockReturnValueOnce(new Promise(resolve => {
+    finish = () => resolve({ snapshot: snapshot(), redo: inverse() });
+  }));
+  await mount();
+  await draft('/undo turn');
+  await key('Enter', composer());
+  await click(confirm);
+  await draft('Inserted after confirmation');
+  await act(async () => finish());
+  expect(composer().value).toBe('Inserted after confirmation');
+  expect(JSON.stringify(localStorage)).toContain('Inserted after confirmation');
+  expect(get(bar)).not.toBeNull();
+});
+
+it.each(['/redo turn', '/undo turn extra', '/undo=turn'])('never routes %s to a model or file snapshot', async text => {
+  await mount();
+  await draft(text);
+  await key('Enter', composer());
+  expect(composer().value).toBe(text);
+  expect(get(modal)).toBeNull();
+  expect(changeFileSnapshot).not.toHaveBeenCalled();
+  expect(checkUndo).not.toHaveBeenCalled();
+  expect(redo).not.toHaveBeenCalled();
+});
+
+it('disables commands for pending queues and revokes a displayed palette action on remote admission', async () => {
+  await mount();
+  await draft('/undo turn');
+  saveQueueStore(queue());
+  await key('Enter', composer());
+  expect(get(modal)).toBeNull();
+  expect(composer().value).toBe('/undo turn');
+  expect(loadQueueStore()).toEqual(queue());
+  saveQueueStore({});
+  await act(async () => {
+    window.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'k', code: 'KeyK', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true,
+    }));
+  });
+  const row = get('.palette-command-row[aria-label="Undo last turn…"]')!;
+  expect(row.hasAttribute('aria-disabled')).toBe(false);
+  await external();
+  await act(async () => row.click());
+  expect(get(modal)).toBeNull();
+  expect(checkUndo).not.toHaveBeenCalled();
+  expect(changeFileSnapshot).not.toHaveBeenCalled();
+});
+
+it.each(['undo', 'redo'])('completes /%s turn without a file operation or immediate submission', async name => {
+  await mount();
+  await draft('/' + name);
+  const choice = '.composer-popup-row[aria-label="/' + name + ' turn"]';
+  await click(choice);
+  expect(composer().value).toBe('/' + name + ' turn');
+  expect(changeFileSnapshot).not.toHaveBeenCalled();
+  expect(get(modal)).toBeNull();
+  expect(checkUndo).not.toHaveBeenCalled();
+  expect(redo).not.toHaveBeenCalled();
+});
+
+it('rejects a stale completion and preserves newer storage during a pending reviewed command', async () => {
+  await mount();
+  await draft('/undo');
+  const owner = draftStorageKey(SESSION_ID);
+  const other = draftStorageKey(SESSION_ID_2);
+  const changed = { [owner]: 'From another window', [other]: 'Another draft' };
+  saveDrafts(changed);
+  await click('.composer-popup-row[aria-label="/undo turn"]');
+  expect(composer().value).toBe('/undo');
+  expect(loadDrafts()).toEqual(changed);
+  expect(changeFileSnapshot).not.toHaveBeenCalled();
+  await draft('/undo turn');
+  await key('Enter', composer());
+  expect(get(confirm)?.textContent).toBe('Undo');
+  saveDrafts(changed);
+  await click(confirm);
+  expect(undo).toHaveBeenCalledOnce();
+  expect(get(bar)).not.toBeNull();
+  expect(loadDrafts()).toEqual(changed);
+  expect(composer().value).toBe('/undo turn');
+});
+
+it.each([
+  ['undo', 'undo_snapshot'], ['redo', 'redo_snapshot'],
+])('preserves bare /%s dispatch to the file stack', async (name, cmd) => {
+  await mount();
+  await draft('/' + name);
+  await click('.composer-popup-row[aria-label="/' + name + '"]');
+  expect(changeFileSnapshot).toHaveBeenCalledExactlyOnceWith(cmd, { sessionId: SESSION_ID });
+  expect(checkUndo).not.toHaveBeenCalled();
+  expect(redo).not.toHaveBeenCalled();
+  expect(get(modal)).toBeNull();
 });

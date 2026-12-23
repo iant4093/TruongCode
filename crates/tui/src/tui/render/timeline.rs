@@ -1,8 +1,8 @@
 //! Review the exact loaded prompt, not its clipped Timeline snippet.
 //! A page counts only when all its rows and the action footer fit.
 use super::{markdown, modal_block, workspace_paths, Theme, WrapMode};
-use crate::tui::find::timeline::{Page, Review, Rewind};
-use opencode_storage::snapshots::{RewindAction, RewindPreview};
+use crate::tui::find::timeline::{Page, Redo, Review, Rewind};
+use opencode_storage::snapshots::RewindAction;
 use ratatui::{
     style::Style,
     text::{Line, Span},
@@ -32,14 +32,24 @@ pub(super) fn draw(frame: &mut Frame, review: &Review) -> Option<Page> {
         return match rewind {
             Rewind::Checking(_) => {
                 frame.render_widget(
-                    Paragraph::new("Checking rewind… · Esc Back").style(theme.muted_style()),
+                    Paragraph::new(if review.reuse.is_some() {
+                        "Checking turn undo… · Esc Back"
+                    } else {
+                        "Checking rewind… · Esc Back"
+                    })
+                    .style(theme.muted_style()),
                     area,
                 );
                 Some(Page::default())
             }
-            Rewind::Ready(preview) => {
-                draw_rewind(frame, review, preview, &theme).or_else(|| small(frame))
-            }
+            Rewind::Ready(preview) => draw_scope(
+                frame,
+                &theme,
+                Scope::Undo(review),
+                preview.review().removed_messages(),
+                preview.files(),
+            )
+            .or_else(|| small(frame)),
         };
     }
     let width = usize::from(area.width - 2);
@@ -69,7 +79,11 @@ pub(super) fn draw(frame: &mut Frame, review: &Review) -> Option<Page> {
         if review.paste_blocked {
             "Paste ignored"
         } else if review.fork.is_none() && review.source.message.is_some() && page.complete() {
-            "⇥ Tab · ↵ Line break · R Rewind · J Jump"
+            if width >= 50 {
+                "⇥ Tab · ↵ Line break · U Undo · R Rewind · J Jump"
+            } else {
+                "⇥ Tab ↵ Line break  U Undo R Rewind J Jump"
+            }
         } else {
             "⇥ Tab · ↵ Line break"
         },
@@ -101,11 +115,38 @@ pub(super) fn draw(frame: &mut Frame, review: &Review) -> Option<Page> {
     Some(page)
 }
 
-fn draw_rewind(
+pub(super) fn draw_redo(frame: &mut Frame, review: &Redo) -> Option<Page> {
+    let theme = Theme::default();
+    let area = frame.area();
+    frame.render_widget(Clear, area);
+    frame.render_widget(Block::new().style(theme.base()), area);
+    let files = review
+        .files
+        .iter()
+        .map(|(path, action)| (path.as_str(), *action));
+    draw_scope(frame, &theme, Scope::Redo(review), review.messages, files).or_else(|| {
+        frame.render_widget(
+            Paragraph::new("Enlarge for preview · Esc Back")
+                .wrap(Wrap { trim: true })
+                .style(theme.muted_style()),
+            area,
+        );
+        None
+    })
+}
+
+#[derive(Clone, Copy)]
+enum Scope<'a> {
+    Undo(&'a Review),
+    Redo(&'a Redo),
+}
+
+fn draw_scope<'a>(
     frame: &mut Frame,
-    review: &Review,
-    preview: &RewindPreview,
     theme: &Theme,
+    scope: Scope<'_>,
+    messages: usize,
+    files: impl ExactSizeIterator<Item = (&'a str, RewindAction)>,
 ) -> Option<Page> {
     use std::fmt::Write;
     let area = frame.area();
@@ -115,7 +156,8 @@ fn draw_rewind(
     let width = usize::from(area.width - 2);
     let size = usize::from(area.height - 7);
     let mut changes = String::new();
-    for (name, action) in preview.files() {
+    let paths = files.len();
+    for (name, action) in files {
         let verb = match action {
             RewindAction::Restore => "Replace",
             RewindAction::Recreate => "Recreate",
@@ -130,16 +172,53 @@ fn draw_rewind(
     if changes.is_empty() {
         changes.push_str("No workspace files will change.")
     }
-    let (rows, page) = prompt_page(&changes, width, size, &review.page, theme)?;
+    let (previous, blocked, title, verb, option, warning, confirm) = match scope {
+        Scope::Undo(review) if review.reuse.is_some() => (
+            &review.page,
+            review.paste_blocked,
+            "Undo from this prompt?",
+            "Undo",
+            if !review.source.reusable_prompt() {
+                "Attached or forwarded data stays out of drafts."
+            } else if review.reuse == Some(true) {
+                "D Reuse prompt as unsent draft [on]"
+            } else {
+                "D Reuse prompt as unsent draft [off]"
+            },
+            "Redo until new work, scope change or exit",
+            "Ctrl+U Undo · PgUp/Dn Review · Esc Back",
+        ),
+        Scope::Undo(review) => (
+            &review.page,
+            review.paste_blocked,
+            "Rewind from this prompt?",
+            "Remove",
+            "Keep this prompt as an unsent draft.",
+            "Permanent · /redo cannot restore this history",
+            "Ctrl+R Rewind · PgUp/Dn Review · Esc Back",
+        ),
+        Scope::Redo(review) => (
+            &review.page,
+            review.paste_blocked,
+            "Redo the undone turn?",
+            "Restore",
+            if review.clear {
+                "Clear the unchanged draft from Undo."
+            } else {
+                "Keep the current draft."
+            },
+            "Restore saved changes without rerunning tools",
+            "Ctrl+Y Redo · PgUp/Dn Review · Esc Back",
+        ),
+    };
+    let (rows, page) = prompt_page(&changes, width, size, previous, theme)?;
     let end = (page.top + size).min(page.total);
-    let block = modal_block("Rewind from this prompt?".into(), theme.warning, theme);
+    let block = modal_block(title.into(), theme.warning, theme);
     let inner = block.inner(area);
-    let removed = preview.review().removed_messages();
-    let paths = preview.files().len();
     let plural = |n| if n == 1 { "" } else { "s" };
     let summary = format!(
-        "Remove {removed} message{} · {paths} file path{}",
-        plural(removed),
+        "{verb} {messages} message{} · {paths} file path{}",
+        plural(messages),
         plural(paths)
     );
     if summary.len() > width {
@@ -153,18 +232,12 @@ fn draw_rewind(
     ));
     body.extend(rows.into_iter().skip(page.top).take(size));
     body.resize(size + 2, Line::default());
-    body.push(Line::styled(
-        "Keep this prompt as an unsent draft.",
-        theme.muted_style(),
-    ));
-    body.push(Line::styled(
-        "Permanent · /redo cannot restore this history",
-        Style::new().fg(theme.warning),
-    ));
-    let hint = if review.paste_blocked {
+    body.push(Line::styled(option, theme.muted_style()));
+    body.push(Line::styled(warning, Style::new().fg(theme.warning)));
+    let hint = if blocked {
         "Paste ignored · Home Review · Esc Back"
     } else if page.complete() {
-        "Ctrl+R Rewind · PgUp/Dn Review · Esc Back"
+        confirm
     } else if end == page.total && page.seen < end {
         "Home to review skipped pages · Esc Back"
     } else {

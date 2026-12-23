@@ -100,6 +100,8 @@ export const REWIND_RECOVERY =
 
 const rewindErrors = new Set([
   REWIND_CHANGED, REWIND_BUSY_MESSAGE, REWIND_WORKSPACE_BUSY_MESSAGE, REWIND_RECOVERY,
+  'This selection is too large for Undo. Choose fewer turns and try again.',
+  'Could not restore the workspace snapshot; the transcript was not changed.',
   'Close running terminals and jobs in this workspace before rewinding files.',
   'Rewind is unavailable for one or more protected files.',
 ]);

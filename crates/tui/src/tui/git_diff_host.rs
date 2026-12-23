@@ -72,6 +72,10 @@ impl Access {
     // to the same path and secret protections as Git review, honor edit
     // denials from both the active profile and the workspace.
     pub(super) fn rewind_allowed(&self, review: &opencode_storage::history::RewindReview) -> bool {
+        self.rewind_paths(review.recorded_paths())
+    }
+
+    pub(super) fn rewind_paths<'a>(&self, paths: impl Iterator<Item = &'a str>) -> bool {
         let (Ok(agent), Ok(base)) = (
             DenyFilter::new(&self.ctx, PermissionAction::Edit),
             DenyFilter::new(&self.base, PermissionAction::Edit),
@@ -90,7 +94,7 @@ impl Access {
             return false;
         }
         let mut bytes = 0usize;
-        for (index, path) in review.recorded_paths().enumerate() {
+        for (index, path) in paths.enumerate() {
             bytes = bytes.saturating_add(path.len());
             if index >= 512
                 || bytes > 64 * 1024

@@ -192,12 +192,20 @@ impl AppState {
         let text = self.composer.text();
         // Prompt commands share the edit chain, never the consent
         // to read an excerpt or a reference.
-        let prefix = [VERB, "/init", "/review", "/attach", "/approvals"]
-            .iter()
-            .any(|verb| {
-                verb.get(..text.len())
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&text))
-            });
+        let prefix = [
+            VERB,
+            "/init",
+            "/review",
+            "/attach",
+            "/approvals",
+            "/undo turn",
+            "/redo turn",
+        ]
+        .iter()
+        .any(|verb| {
+            verb.get(..text.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&text))
+        });
         if prefix
             || reference(&text)
             || self.native_prompt_command(&text).is_some()

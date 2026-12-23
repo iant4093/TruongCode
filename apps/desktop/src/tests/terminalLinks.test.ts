@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { ILink, Terminal } from '@xterm/xterm';
 import type { DirectoryReview, TerminalDirectories } from '../lib/terminalDirectories';
-import { terminalFileProvider, terminalLinkClick, terminalLocations } from '../lib/terminalLinks';
+import { terminalFileProvider, terminalLinkClick, terminalLinkGestures, terminalLocations } from '../lib/terminalLinks';
 
 const parsed = (text: string) => terminalLocations(text).map((item) => item.location);
 
@@ -137,4 +137,109 @@ it('passes the exact directory and rechecks its lifetime before and after naviga
   valid = true;
   fake.rewrite();
   expect(guard.current()).toBe(false);
+});
+
+function surface(mac: boolean) {
+  const { term } = fakeTerminal();
+  const modes = { mouseTrackingMode: 'none' };
+  let enable!: (params: number[]) => boolean;
+  const dispose = vi.fn();
+  const parser = {
+    registerCsiHandler(id: unknown, handler: typeof enable) {
+      expect(id).toEqual({ prefix: '?', final: 'h' });
+      enable = handler;
+      return { dispose };
+    },
+  };
+  Object.assign(term, { modes, parser });
+  const host = document.body.appendChild(document.createElement('div'));
+  const screen = host.appendChild(document.createElement('div'));
+  let owner = 1;
+  const gestures = terminalLinkGestures(term, host, mac, () => {
+    const here = owner;
+    return here ? () => owner === here : null;
+  });
+  onTestFinished(() => {
+    if (!dispose.mock.calls.length) gestures.dispose();
+    host.remove();
+  });
+  const send = (type: string, init: MouseEventInit = {}, target: HTMLElement = screen) => {
+    const event = new MouseEvent(type, {
+      button: 0, metaKey: mac, ctrlKey: !mac, bubbles: true, cancelable: true, ...init,
+    });
+    target.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(false);
+    return event;
+  };
+  return { term, modes, gestures, send, dispose, enable, change: (id: number) => { owner = id; } };
+}
+
+describe.each([true, false])('terminal modifier links (Mac %s)', (mac) => {
+  it.each(['x10', 'vt200', 'drag', 'any'])('lets the program claim %s at either end of the press', (mode) => {
+    const { send, modes, gestures } = surface(mac);
+    for (const [before, after] of [[mode, mode], ['none', mode], [mode, 'none']]) {
+      modes.mouseTrackingMode = before!;
+      send('mousedown');
+      modes.mouseTrackingMode = after!;
+      expect(gestures.claim(send('mouseup'))).toBeNull();
+    }
+    modes.mouseTrackingMode = 'none';
+    send('mousedown');
+    const release = send('mouseup');
+    const current = gestures.claim(release);
+    expect(current?.()).toBe(true);
+    expect(gestures.claim(release)).toBeNull();
+    modes.mouseTrackingMode = mode;
+    expect(current?.()).toBe(false);
+  });
+
+  it('rejects stale owners, lost focus, wrong modifiers and releases over the other pane', () => {
+    const { send, gestures, change, dispose } = surface(mac);
+    change(0);
+    send('mousedown');
+    change(1);
+    expect(gestures.claim(send('mouseup'))).toBeNull();
+    send('mousedown');
+    change(2);
+    expect(gestures.claim(send('mouseup'))).toBeNull();
+    send('mousedown');
+    expect(gestures.claim(send('mouseup', {}, document.body))).toBeNull();
+    expect(gestures.claim(send('mouseup'))).toBeNull();
+    send('mousedown');
+    window.dispatchEvent(new Event('blur'));
+    expect(gestures.claim(send('mouseup'))).toBeNull();
+    send('mousedown', { shiftKey: true });
+    expect(gestures.claim(send('mouseup'))).toBeNull();
+    send('mousedown');
+    expect(gestures.claim(send('mouseup', { altKey: true }))).toBeNull();
+    send('mousedown');
+    gestures.revoke(); // Left this pane and returned.
+    expect(gestures.claim(send('mouseup'))).toBeNull();
+    send('mousedown');
+    gestures.dispose();
+    expect(dispose).toHaveBeenCalledOnce();
+    expect(gestures.claim(send('mouseup'))).toBeNull();
+  });
+
+  it.each([9, 1000, 1002, 1003])('revokes links when DECSET %i is reset within one write', (mode) => {
+    const { term, send, gestures, enable } = surface(mac);
+    const open = vi.fn();
+    const provider = terminalFileProvider(term, mac, () => 'pty', open, undefined, gestures);
+    let link!: ILink;
+    provider.provideLinks(1, (links) => { link = links![0]!; });
+    send('mousedown');
+    expect(enable([25, mode, 1006])).toBe(false);
+    link.activate(send('mouseup'), link.text);
+    expect(open).not.toHaveBeenCalled();
+    send('mousedown');
+    expect(enable([25, 1006, 2004])).toBe(false);
+    const event = send('mouseup');
+    link.activate(event, link.text);
+    link.activate(event, link.text);
+    expect(open).toHaveBeenCalledOnce();
+    const guard = open.mock.calls[0]![2] as DirectoryReview;
+    expect(guard.current()).toBe(true);
+    expect(enable([mode])).toBe(false);
+    expect(guard.current()).toBe(false);
+  });
 });

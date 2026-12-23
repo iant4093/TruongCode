@@ -42,6 +42,7 @@ use zeroize::Zeroizing;
 
 use super::error::{ConfigError, MissingApiKey};
 use super::fs_util::read_optional_text;
+use super::{wait_for_busy_rename, StagedConfigFile};
 
 fn bindings(provider_id: &str) -> Option<(&'static str, &'static [&'static str])> {
     match provider_id {
@@ -702,7 +703,7 @@ fn write_auth_text(writer: &Writer<'_>, serialized: &str) -> Result<(), ConfigEr
     let path = &writer.path;
     let temporary_path = temporary_path_for(path);
     let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
+    options.read(true).write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -714,6 +715,12 @@ fn write_auth_text(writer: &Writer<'_>, serialized: &str) -> Result<(), ConfigEr
             path: temporary_path.to_path_buf(),
             source,
         })?;
+    let stage = StagedConfigFile::new(&file, &[serialized.as_bytes()]).map_err(|source| {
+        ConfigError::Write {
+            path: temporary_path.clone(),
+            source,
+        }
+    })?;
     let result = (|| {
         file.write_all(serialized.as_bytes())
             .map_err(|source| ConfigError::Write {
@@ -734,13 +741,27 @@ fn write_auth_text(writer: &Writer<'_>, serialized: &str) -> Result<(), ConfigEr
             source,
         })?;
         drop(file);
-        writer.verify()?;
-        fs::rename(&temporary_path, path).map_err(|source| ConfigError::Write {
-            path: path.to_path_buf(),
-            source,
-        })
+        let start = std::time::Instant::now();
+        loop {
+            writer.verify()?;
+            stage
+                .verify(&temporary_path)
+                .map_err(|source| ConfigError::Write {
+                    path: temporary_path.clone(),
+                    source,
+                })?;
+            match fs::rename(&temporary_path, path) {
+                Err(error) if wait_for_busy_rename(start, &error) => continue,
+                result => {
+                    return result.map_err(|source| ConfigError::Write {
+                        path: path.to_path_buf(),
+                        source,
+                    })
+                }
+            }
+        }
     })();
-    if result.is_err() {
+    if result.is_err() && stage.owns(&temporary_path) {
         let _ = fs::remove_file(&temporary_path);
     }
     result
