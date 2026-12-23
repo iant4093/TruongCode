@@ -11,7 +11,6 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use similar::TextDiff;
 
 use opencode_core::path_util::{normalize_lexical, normalize_path};
 use opencode_core::permission::PermissionAction;
@@ -27,6 +26,9 @@ struct WriteArgs {
     path: String,
     content: String,
 }
+
+mod diff;
+pub(crate) use diff::LiveDiff;
 
 /// Which kind of change a unified diff describes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,33 +76,6 @@ pub(crate) fn resolve_without_context(path: &str) -> PathBuf {
                 |cwd| normalize_lexical(&cwd.join(raw)),
             )
     }
-}
-
-/// Render a unified diff for one file with `/`-normalized `a/` / `b/` labels.
-///
-/// New files diff against `/dev/null`; deleted files diff to `/dev/null`.
-/// Creation/deletion of an empty file still emits a header-only section so the
-/// diff is parseable by `apply_patch`.
-pub(crate) fn render_unified_diff(
-    display: &str,
-    before: &str,
-    after: &str,
-    kind: DiffKind,
-) -> String {
-    let (old_label, new_label) = match kind {
-        DiffKind::Created => ("/dev/null".to_owned(), format!("b/{display}")),
-        DiffKind::Deleted => (format!("a/{display}"), "/dev/null".to_owned()),
-        DiffKind::Modified => (format!("a/{display}"), format!("b/{display}")),
-    };
-    let diff = TextDiff::from_lines(before, after)
-        .unified_diff()
-        .context_radius(3)
-        .header(&old_label, &new_label)
-        .to_string();
-    if diff.is_empty() && kind != DiffKind::Modified {
-        return format!("--- {old_label}\n+++ {new_label}\n");
-    }
-    diff
 }
 
 /// A permission prompt or snapshot may have taken arbitrarily long. Check
@@ -171,7 +146,7 @@ pub(crate) async fn commit_text(
 /// record proceeds after the snapshot.
 ///
 /// On success the unified diff (new files diff against `/dev/null`) is
-/// returned in [`ToolOutput::diff`], the new BLAKE3 hash is recorded, and LSP
+/// returned in [`ToolOutput::diff`] when it fits, the new BLAKE3 hash is recorded, and LSP
 /// diagnostics are fetched and published when a client is configured.
 #[derive(Debug, Clone, Default)]
 pub struct WriteTool {
@@ -296,7 +271,8 @@ impl Tool for WriteTool {
         } else {
             DiffKind::Created
         };
-        let diff = render_unified_diff(&display, &before, &content, kind);
+        let mut diff = LiveDiff::new();
+        diff.file(&display, &before, &content, kind);
 
         let hash = blake3_hex(content.as_bytes());
         ctx.file_tracker.record(&resolved, &hash);
@@ -308,16 +284,13 @@ impl Tool for WriteTool {
         } else {
             format!("Created {display} ({bytes_written} bytes)")
         };
-        Ok(ToolOutput {
-            content: report.describe(content),
-            diff: Some(diff),
-            metadata: json!({
+        Ok(diff.finish(
+            report.describe(content),
+            json!({
                 "path": target,
                 "bytes": bytes_written,
                 "created": !existed,
             }),
-            truncated: false,
-            images: Vec::new(),
-        })
+        ))
     }
 }

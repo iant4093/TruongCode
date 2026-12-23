@@ -1,6 +1,10 @@
 //! Review the current chat's waiting prompts in memory. Opening the editor
-//! permanently pauses the waiting items. No editor action sends a prompt.
-use std::{collections::VecDeque, fmt};
+//! pauses the waiting items. Only a separate, fully reviewed steer can
+//! deliver an item to the already running primary turn.
+use super::find::timeline::Page;
+use opencode_core::model::ModelSpec;
+use opencode_storage::repository::SessionRecord;
+use std::{collections::VecDeque, fmt, sync::Arc};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use uuid::Uuid;
@@ -54,6 +58,9 @@ pub struct QueueMenu {
     pub(super) warning: Option<&'static str>,
     pub(super) offset: usize,
     pub(super) preview_size: (usize, usize),
+    pub(super) painted: Option<Source>,
+    ticket: Option<(Uuid, Source)>,
+    pub(super) review: Option<Box<Review>>,
 }
 
 impl fmt::Debug for QueueMenu {
@@ -70,6 +77,7 @@ impl QueueMenu {
     }
 
     pub(super) fn reset_selection(&mut self) {
+        self.disarm_steer();
         self.selection_id = Uuid::new_v4();
         self.deleting = false;
         self.confirmation_visible = false;
@@ -112,6 +120,13 @@ impl AppState {
         let Some(session) = self.session_id else {
             return Vec::new();
         };
+        if self.followups.delivery_pending(session) {
+            self.push_notice(
+                NoticeKind::Info,
+                "Waiting for steer delivery. The queue is paused.",
+            );
+            return Vec::new();
+        }
         if self.worker_parent.is_some() {
             self.worker_notice();
             return Vec::new();
@@ -154,6 +169,7 @@ impl AppState {
             draft,
         } = request;
         if self.session_id != Some(session)
+            || self.followups.delivery_pending(session)
             || self.followups.revision() != revision
             || draft
                 .as_ref()
@@ -165,7 +181,9 @@ impl AppState {
             let Overlay::Queue(menu) = &self.overlay else {
                 return;
             };
-            if menu.session != session
+            if menu.review.is_some()
+                || menu.ticket.is_some()
+                || menu.session != session
                 || menu.revision != revision
                 || menu.selection_id != selection_id
                 || menu.selection() != Some(index)
@@ -231,6 +249,9 @@ impl AppState {
                     warning: None,
                     offset: 0,
                     preview_size: (0, 0),
+                    painted: None,
+                    ticket: None,
+                    review: None,
                 };
                 if let Some(queue) = self.queued() {
                     menu.filter(queue);
@@ -319,6 +340,12 @@ impl AppState {
         let press = key.kind == KeyEventKind::Press;
         let plain = key.modifiers.is_empty();
         let ctrl = key.modifiers == KeyModifiers::CONTROL;
+        if menu.review.is_some()
+            || menu.ticket.is_some()
+            || (!menu.deleting && ctrl && matches!(key.code, KeyCode::Char('s' | 'S')))
+        {
+            return self.queue_steer_key(key);
+        }
         let delete = (plain && key.code == KeyCode::Delete)
             || (ctrl && matches!(key.code, KeyCode::Char('d' | 'D')));
         if ctrl && matches!(key.code, KeyCode::Char('c' | 'C')) {
@@ -328,6 +355,7 @@ impl AppState {
                 if menu.deleting && menu.confirmation_visible {
                     return self.queue_request(QueueAction::Remove);
                 }
+                menu.disarm_steer();
                 menu.deleting = true;
                 menu.warning = None;
             }
@@ -377,5 +405,228 @@ impl AppState {
             }
         }
         Vec::new()
+    }
+}
+
+const UNAVAILABLE: &str = "Steer needs a running text turn in this chat. Your queue stayed paused.";
+pub(super) const STALE: &str = "The turn or selection changed. Your queue stayed paused.";
+
+/// Identifies one rendered row of the same paused queue and foreground job.
+/// No extra copy of queued text is kept in a modal or submitted effect.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Source {
+    pub session: Uuid,
+    pub job: u64,
+    pub index: usize,
+    revision: Uuid,
+    selection: Uuid,
+    epoch: u64,
+}
+
+#[derive(PartialEq)]
+pub(super) struct Target {
+    pub owner: SessionRecord,
+    pub agent: Option<String>,
+    pub model: ModelSpec,
+    pub route: super::aside::Route,
+}
+
+impl Target {
+    pub(super) fn same(&self, other: &Self) -> bool {
+        let (a, b) = (&self.owner, &other.owner);
+        // A live turn can persist a step or a new title during review.
+        a.id == b.id
+            && a.created_at == b.created_at
+            && a.workspace_path == b.workspace_path
+            && a.mode == b.mode
+            && a.model_id == b.model_id
+            && self.agent == other.agent
+            && self.model == other.model
+            && self.route == other.route
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct Review {
+    pub target: Arc<Target>,
+    pub source: Source,
+    pub page: Page,
+    pub visible: bool,
+}
+
+impl QueueMenu {
+    pub(super) fn disarm_steer(&mut self) {
+        self.painted = None;
+        self.ticket = None;
+        self.review = None;
+    }
+}
+
+impl AppState {
+    pub(super) fn queue_source(&self) -> Option<Source> {
+        let Overlay::Queue(menu) = &self.overlay else {
+            return None;
+        };
+        let session = self.session_id?;
+        let job = self.followups.steer_job(session)?;
+        let index = menu.selection()?;
+        self.queued()?.get(index)?;
+        (self.busy
+            && !self.turn_finished_seen
+            && self.prompt_available()
+            && self.worker_parent.is_none()
+            && !self.has_files()
+            && !menu.deleting
+            && menu.session == session
+            && menu.revision == self.followups.revision()
+            && self
+                .aside_turn
+                .is_some_and(|turn| turn.job == job && turn.session == session))
+        .then_some(Source {
+            session,
+            job,
+            index,
+            revision: menu.revision,
+            selection: menu.selection_id,
+            epoch: self.transcript_epoch,
+        })
+    }
+
+    pub(super) fn awaiting_queue_frame(&self) -> bool {
+        matches!(&self.overlay,Overlay::Queue(menu)
+            if menu.deleting && !menu.confirmation_visible
+                || menu.review.as_ref().is_some_and(|review| !review.visible)
+                || menu.review.is_none() && menu.painted.is_none() && self.queue_source().is_some())
+    }
+
+    pub(super) fn displayed_queue_steer(&self) -> Option<(&Review, &str)> {
+        let source = self.queue_source()?;
+        let Overlay::Queue(menu) = &self.overlay else {
+            return None;
+        };
+        let review = menu.review.as_deref()?;
+        let target = &review.target;
+        (review.source == source
+            && self.active_agent == target.agent
+            && self.mode == target.owner.mode
+            && self.model_id == target.owner.model_id
+            && self.displayed_model() == target.model.id
+            && self
+                .tabs
+                .find(source.session)
+                .is_some_and(|tab| tab.owns(&target.owner)))
+        .then_some((review, self.queued()?.get(source.index)?.as_str()))
+    }
+
+    pub(super) fn reject_queue_steer(&mut self, message: &'static str) {
+        if let Overlay::Queue(menu) = &mut self.overlay {
+            menu.disarm_steer();
+            menu.warning = Some(message);
+        }
+    }
+
+    pub(super) fn queue_ticket(&mut self, id: Uuid) -> Option<(Source, Option<Arc<Target>>)> {
+        let Overlay::Queue(menu) = &mut self.overlay else {
+            return None;
+        };
+        let (ticket, source) = menu.ticket?;
+        if ticket != id {
+            return None;
+        }
+        menu.ticket = None;
+        let review = menu
+            .review
+            .as_ref()
+            .map(|review| Arc::clone(&review.target));
+        let valid = if review.is_some() {
+            self.displayed_queue_steer()
+                .is_some_and(|(r, _)| r.visible && r.page.complete())
+        } else {
+            menu.painted == Some(source)
+        };
+        if !valid || Some(source) != self.queue_source() {
+            self.reject_queue_steer(STALE);
+            return None;
+        }
+        Some((source, review))
+    }
+
+    pub(super) fn start_queue_review(&mut self, source: Source, target: Target) {
+        if let Overlay::Queue(menu) = &mut self.overlay {
+            menu.disarm_steer();
+            menu.warning = None;
+            menu.review = Some(Box::new(Review {
+                source,
+                target: Arc::new(target),
+                page: Page::default(),
+                visible: false,
+            }));
+        }
+    }
+
+    pub(super) fn begin_queue_delivery(
+        &mut self,
+        source: Source,
+        owner: SessionRecord,
+        receipt: Uuid,
+    ) {
+        self.followups
+            .wait_for_delivery(owner, source.job, source.index, receipt);
+        self.close_queue();
+        self.push_notice(
+            NoticeKind::Info,
+            "Steer accepted. The prompt stays paused until delivery.",
+        );
+    }
+
+    fn queue_steer_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        if key.kind != KeyEventKind::Press {
+            return Vec::new();
+        }
+        self.suppress_repeat = true;
+        let source = self.queue_source();
+        let Overlay::Queue(menu) = &mut self.overlay else {
+            return Vec::new();
+        };
+        let ctrl = key.modifiers == KeyModifiers::CONTROL;
+        if ctrl && matches!(key.code, KeyCode::Char('c' | 'C')) {
+            self.close_queue();
+            return Vec::new();
+        }
+        if key.modifiers.is_empty() && key.code == KeyCode::Esc {
+            menu.disarm_steer();
+            return Vec::new();
+        }
+        if menu.ticket.is_some() {
+            return Vec::new();
+        }
+        let Some(source) = source else {
+            self.reject_queue_steer(UNAVAILABLE);
+            return Vec::new();
+        };
+        if let Some(review) = &mut menu.review {
+            if review.source != source || !review.visible {
+                return Vec::new();
+            }
+            if key.modifiers.is_empty() && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+                let page = &mut review.page;
+                page.top = if key.code == KeyCode::PageUp {
+                    page.top.saturating_sub(page.size)
+                } else {
+                    (page.top + page.size).min(page.total.saturating_sub(page.size))
+                };
+                review.visible = false;
+                return Vec::new();
+            }
+            if !ctrl || !matches!(key.code, KeyCode::Char('y' | 'Y')) || !review.page.complete() {
+                return Vec::new();
+            }
+        } else if menu.painted != Some(source) {
+            menu.warning = Some("Show the selected row before steering.");
+            return Vec::new();
+        }
+        let id = Uuid::new_v4();
+        menu.ticket = Some((id, source));
+        vec![Effect::QueueSteer(id)]
     }
 }

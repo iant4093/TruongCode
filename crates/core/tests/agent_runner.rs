@@ -5677,3 +5677,133 @@ async fn reviewed_turn_compare_and_append_precedes_billing_and_saves_only_the_in
     assert_eq!(h.messages().len(), 2);
     assert_eq!(h.requests().len(), 1);
 }
+
+/// Model a native file transaction already handed off to the blocking
+/// worker. The worker waits for an explicit signal, never for a time delay.
+struct CommitTool {
+    file: PathBuf,
+    rollback_error: bool,
+    entered: Arc<Notify>,
+    gate: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+}
+
+#[async_trait]
+impl Tool for CommitTool {
+    fn name(&self) -> &str {
+        "commit_tool"
+    }
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::new(
+            self.name(),
+            "commit under path locks",
+            json!({"type":"object"}),
+        )
+    }
+    fn permission_action(&self) -> Option<PermissionAction> {
+        None
+    }
+    fn affected_paths(&self, _: &Value) -> Vec<PathBuf> {
+        vec![self.file.clone()]
+    }
+    async fn execute(&self, _: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        let gate = self.gate.lock().unwrap().take().unwrap();
+        let entered = Arc::clone(&self.entered);
+        let rollback_error = self.rollback_error;
+        opencode_core::agent::spawn_file_commit(move || {
+            entered.notify_one();
+            let _ = gate.blocking_recv();
+            if rollback_error {
+                Err(ToolError::Io("rollback failures: target changed".into()))
+            } else {
+                let mut result = ToolOutput::text("committed");
+                result.diff = Some("+saved".into());
+                Ok(result)
+            }
+        })
+        .await
+        .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn cancellation_settles_file_commit_without_starting_waiters_or_losing_sibling_results() {
+    for rollback_error in [false, true] {
+        let path = PathBuf::from(format!("/work/{}.txt", Uuid::new_v4()));
+        let entered = Arc::new(Notify::new());
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let committing = Arc::new(CommitTool {
+            file: path.clone(),
+            rollback_error,
+            entered: entered.clone(),
+            gate: Mutex::new(Some(gate)),
+        });
+        let (waiting, waiting_calls) = mock_tool_with_output(
+            "later_edit",
+            false,
+            vec![path],
+            ToolOutput::text("must not start"),
+        );
+        let (quick, _) = mock_read_tool("already_done", "read completed");
+        let started = Arc::new(Notify::new());
+        let slow = Arc::new(AwaitCancelTool {
+            name: "cancel_me",
+            paths: vec![PathBuf::from(format!("/work/{}.txt", Uuid::new_v4()))],
+            started: started.clone(),
+            calls: Arc::default(),
+        });
+        let mut h = harness(
+            Options::new(vec![Script::ok(vec![
+                call_start("a", "commit_tool"),
+                call_args("a", "{}"),
+                call_start("b", "later_edit"),
+                call_args("b", "{}"),
+                call_start("c", "already_done"),
+                call_args("c", "{}"),
+                call_start("d", "cancel_me"),
+                call_args("d", "{}"),
+                done(),
+            ])])
+            .with_tools(vec![committing, waiting, quick, slow]),
+        );
+        let runner = h.runner.clone();
+        let handle = tokio::spawn(async move { runner.run_turn("start").await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            entered.notified().await;
+            started.notified().await;
+        })
+        .await
+        .unwrap();
+        h.cancel.cancel();
+        release.send(()).unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.reason, TurnStopReason::Cancelled);
+        assert!(waiting_calls.lock().unwrap().is_empty());
+        assert_eq!(h.requests().len(), 1);
+        assert_tool_calls_paired(&h.messages());
+        h.drain_events();
+        let results = tool_completed(h.events());
+        assert_eq!(
+            results
+                .iter()
+                .map(|e| e.call_id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b", "c", "d"]
+        );
+        assert_eq!(results[0].is_error, rollback_error);
+        if rollback_error {
+            assert!(results[0]
+                .output
+                .contains("rollback failures: target changed"));
+        } else {
+            assert_eq!(results[0].output, "committed");
+            assert_eq!(results[0].diff.as_deref(), Some("+saved"));
+        }
+        assert_eq!(results[1].output, "Cancelled by user");
+        assert_eq!(results[2].output, "read completed");
+        assert_eq!(results[3].output, "Cancelled by user");
+    }
+}

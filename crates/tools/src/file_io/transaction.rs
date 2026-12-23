@@ -229,9 +229,13 @@ pub(crate) async fn commit(
     ctx: &ToolContext,
     changes: Vec<Change>,
 ) -> Result<Vec<Change>, ToolError> {
-    let ctx = ctx.clone();
-    tokio::task::spawn_blocking(move || {
-        apply(&ctx, &changes)?;
+    let mut worker = ctx.clone();
+    // A forced drop before the worker starts must leave it unable to write.
+    // Only cancel this transaction, never the parent turn on normal return.
+    worker.cancel = ctx.cancel.child_token();
+    let _stop = worker.cancel.clone().drop_guard();
+    opencode_core::agent::spawn_file_commit(move || {
+        apply(&worker, &changes)?;
         Ok(changes)
     })
     .await

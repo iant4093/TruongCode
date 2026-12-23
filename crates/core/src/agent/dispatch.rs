@@ -15,10 +15,9 @@
 //! same path are serialized. The global lock serializes no-path mutating calls
 //! with each other; per-path calls deliberately do not take it, which is what
 //! lets edits to different paths overlap. Path lock ownership spans all
-//! runners, including workers of [`super::AgentRunner`]. Cancellation races the whole batch:
-//! when the turn
-//! token fires, unfinished calls are dropped and receive synthetic
-//! `"Cancelled by user"` results so history stays coherent.
+//! runners, including workers of [`super::AgentRunner`]. Cancellation races
+//! each call independently. A started file commit settles under its locks.
+//! Interrupting a sibling never erases the committed call's diff or error.
 //!
 //! Spillover is applied after execution (and also to error text) before any
 //! result is stored or emitted.
@@ -40,6 +39,7 @@ use crate::path_util::{normalize_lexical, resolve_path};
 use crate::tool::{Tool, ToolContext, ToolError};
 
 use super::call::ParsedCall;
+use super::file_commit;
 use super::runner::AgentRunner;
 use super::truncate::{default_tool_output_dir, truncate_tool_output_to, TruncatedOutput};
 use super::CANCELLED_BY_USER_OUTPUT;
@@ -201,40 +201,18 @@ impl AgentRunner {
             });
         }
 
-        // Each call future writes its outcome into its own slot as soon as it
-        // finishes, so real results completed before cancellation survive even
-        // if the batch is dropped mid-flight.
-        let slots: Arc<Mutex<Vec<Option<CallOutcome>>>> =
-            Arc::new(Mutex::new((0..calls.len()).map(|_| None).collect()));
-
-        let futures = calls.iter().enumerate().map(|(index, call)| {
-            let slots = Arc::clone(&slots);
-            async move {
-                let outcome = if repeated_failure(history,call) {
+        // join_all keeps the original call order and completed results. Stop
+        // drops pending calls independently, without also dropping the join
+        // for a write or rollback that has already reached a blocking worker.
+        future::join_all(calls.iter().map(|call| async move {
+            file_commit::interruptible(&self.config.cancel, async {
+                if repeated_failure(history,call) {
                     self.error_outcome(call, "Skipped a call that failed three consecutive times with the same arguments. Inspect the previous errors, change the approach or report the blocker.".into())
                 } else {
                     self.execute_one_call(assistant_id, call, active_tools, mode, directory).await
-                };
-                slots.lock().await[index] = Some(outcome);
-            }
-        });
-
-        tokio::select! {
-            biased;
-            _ = self.config.cancel.cancelled() => {}
-            _ = future::join_all(futures) => {}
-        }
-
-        let mut slots = slots.lock().await;
-        calls
-            .iter()
-            .enumerate()
-            .map(|(index, call)| {
-                slots[index]
-                    .take()
-                    .unwrap_or_else(|| CallOutcome::cancelled(call))
-            })
-            .collect()
+                }
+            }).await.unwrap_or_else(|| CallOutcome::cancelled(call))
+        })).await
     }
 
     async fn execute_one_call(
@@ -317,11 +295,7 @@ impl AgentRunner {
                     for lock in MutationLocks::locks_for(&keys).await {
                         guards.push(lock.lock_owned().await);
                     }
-                    let result = run(args).await;
-                    // Explicit drop keeps the lock ordering obvious: every path
-                    // lock is held until the tool future has completed.
-                    drop(guards);
-                    result
+                    file_commit::with_paths(guards, run(args)).await
                 }
             }
         };

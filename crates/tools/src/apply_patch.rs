@@ -46,7 +46,7 @@ use opencode_core::tool::{Tool, ToolContext, ToolDefinition, ToolError, ToolOutp
 use crate::file_tracker::blake3_hex;
 use crate::path_guard::{guard_workspace_path, GuardedPath};
 use crate::read::publish_diagnostics;
-use crate::write::{display_path, render_unified_diff, resolve_without_context, DiffKind};
+use crate::write::{display_path, resolve_without_context, DiffKind, LiveDiff};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -214,7 +214,7 @@ impl Tool for ApplyPatchTool {
              file headers and `@@ -l,s +l,s @@` hunks; create a file with `--- /dev/null` and \
              delete one with `+++ /dev/null`. Optional `a/` and `b/` prefixes are stripped. Git renames need matching diff --git, rename from and rename to lines. Every \
              hunk is validated in memory first and either the whole patch is applied or nothing \
-             changes. Alternatively use *** Begin Patch / *** End Patch with *** Add File: path, *** Delete File: path or *** Update File: path, optional *** Move to: new_path immediately after Update, @@ context anchors and lines prefixed by space, - or +. Use *** End of File to anchor a final change. Include enough context for a unique match. Returns a unified diff of the applied changes.",
+             changes. Alternatively use *** Begin Patch / *** End Patch with *** Add File: path, *** Delete File: path or *** Update File: path, optional *** Move to: new_path immediately after Update, @@ context anchors and lines prefixed by space, - or +. Use *** End of File to anchor a final change. Include enough context for a unique match. Returns a unified diff when it fits the preview limit.",
             json!({
                 "type": "object",
                 "properties": {
@@ -465,16 +465,14 @@ impl Tool for ApplyPatchTool {
         }
 
         // Build the returned diff and categorize files while everything is still in memory.
-        let mut diff = String::new();
+        let mut diff = LiveDiff::new();
         let mut created: Vec<String> = Vec::new();
         let mut modified: Vec<String> = Vec::new();
         let mut deleted: Vec<String> = Vec::new();
         for (index, (path, next)) in final_states.iter().enumerate() {
             let display = display_path(ctx, path);
             let original = originals.get(index).and_then(|(_, bytes)| bytes.as_deref());
-            let before: String = original
-                .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
-                .unwrap_or_default();
+            let before = original.map(String::from_utf8_lossy).unwrap_or_default();
             let after = next.as_deref().unwrap_or("");
             let kind = match (original, next) {
                 (None, Some(_)) => DiffKind::Created,
@@ -484,13 +482,7 @@ impl Tool for ApplyPatchTool {
             if kind == DiffKind::Modified && before == after {
                 continue;
             }
-            let file_diff = render_unified_diff(&display, &before, after, kind);
-            if !file_diff.is_empty() {
-                if !diff.is_empty() && !diff.ends_with('\n') {
-                    diff.push('\n');
-                }
-                diff.push_str(&file_diff);
-            }
+            diff.file(&display, &before, after, kind);
             let logical = &paths[index];
             match kind {
                 DiffKind::Created => created.push(normalize_path(logical)),
@@ -538,18 +530,15 @@ impl Tool for ApplyPatchTool {
 
         let file_count = paths.len();
         let plural = if file_count == 1 { "" } else { "s" };
-        Ok(ToolOutput {
-            content: report.describe(format!("Applied patch to {file_count} file{plural}")),
-            diff: Some(diff),
-            metadata: json!({
+        Ok(diff.finish(
+            report.describe(format!("Applied patch to {file_count} file{plural}")),
+            json!({
                 "files": paths.iter().map(|path| normalize_path(path)).collect::<Vec<_>>(),
                 "created": created,
                 "modified": modified,
                 "deleted": deleted,
             }),
-            truncated: false,
-            images: Vec::new(),
-        })
+        ))
     }
 }
 

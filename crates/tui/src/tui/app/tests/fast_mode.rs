@@ -111,10 +111,13 @@ async fn only_rendered_confirmation_can_send_once_and_followups_are_standard() {
     assert!(!format!("{review:?}").contains("explain this"));
     assert_eq!(host.state.composer.text(), "explain this");
     assert!(host.state.composer.history().is_empty() && host.state.has_files());
+    assert!(host.awaiting_confirmation_frame());
     approve(&mut host).await;
     assert!(display(&mut host, 42, 10).contains("Enlarge"));
+    assert!(host.awaiting_confirmation_frame());
     approve(&mut host).await;
     let screen = display(&mut host, 98, 24);
+    assert!(!host.awaiting_confirmation_frame());
     for label in [
         "Fast mode",
         "Estimated 2× token cost",

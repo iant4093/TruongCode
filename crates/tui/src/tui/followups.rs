@@ -1,5 +1,6 @@
 //! Terminal follow-ups stay in memory. A job id authorizes draining once,
 //! so an unrelated turn (including a shell wakeup) cannot replay old drafts.
+use opencode_storage::repository::{SessionRecord, SqliteRepository};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use uuid::Uuid;
@@ -10,8 +11,19 @@ const PER_SESSION: usize = 5;
 const TOTAL: usize = 20;
 const MAX_BYTES: usize = 16 * 1024;
 
+/// Acceptance can precede cancellation. Keep the paused queue authoritative
+/// until the runner persists this exact message or the turn ends.
+struct PendingDelivery {
+    owner: SessionRecord,
+    job: u64,
+    row: usize,
+    receipt: Uuid,
+}
+
 #[derive(Default)]
 pub(super) struct Followups {
+    steerable: Option<(Uuid, u64)>,
+    delivery: Option<PendingDelivery>,
     drafts: HashMap<Uuid, VecDeque<String>>,
     active: Option<(Uuid, u64)>,
     /// Invalidates position-based editor actions across mutations and turns.
@@ -29,8 +41,90 @@ impl fmt::Debug for Followups {
 impl Followups {
     pub(super) fn begin(&mut self, session: Uuid, job: u64, from_queue: bool) {
         self.revision = Uuid::new_v4();
+        self.steerable = None;
         // A normal Enter never re-arms a paused queue.
         self.active = (from_queue || !self.drafts.contains_key(&session)).then_some((session, job));
+    }
+
+    /// Called only for an eligible direct, regular-price text turn.
+    pub(super) fn enable_steering(&mut self) {
+        self.steerable = self.active;
+    }
+
+    pub(super) fn delivery_pending(&self, session: Uuid) -> bool {
+        self.delivery
+            .as_ref()
+            .is_some_and(|pending| pending.owner.id == session)
+    }
+
+    pub(super) fn steer_job(&self, session: Uuid) -> Option<u64> {
+        let (owner, job) = self.steerable?;
+        (owner == session && !self.delivery_pending(session) && !self.running(session))
+            .then_some(job)
+    }
+
+    pub(super) fn wait_for_delivery(
+        &mut self,
+        owner: SessionRecord,
+        job: u64,
+        row: usize,
+        receipt: Uuid,
+    ) {
+        self.pause();
+        self.delivery = Some(PendingDelivery {
+            owner,
+            job,
+            row,
+            receipt,
+        });
+    }
+
+    pub(super) fn acknowledge_steer(&mut self, session: Uuid, receipt: Uuid, text: &str) {
+        let Some(pending) = &self.delivery else {
+            return;
+        };
+        if pending.owner.id == session
+            && pending.receipt == receipt
+            && self
+                .list(session)
+                .and_then(|queue| queue.get(pending.row))
+                .is_some_and(|item| item == text)
+        {
+            let index = pending.row;
+            self.delivery = None;
+            self.remove(session, index);
+        }
+    }
+
+    /// A lagged broadcast cannot justify silently deleting a prompt or
+    /// resending it. Check only its own receipt at the final turn boundary.
+    pub(super) fn settle_steer(
+        &mut self,
+        repo: &SqliteRepository,
+        session: Uuid,
+        job: u64,
+    ) -> Option<&'static str> {
+        if self.steerable == Some((session, job)) {
+            self.steerable = None;
+        }
+        let pending = self.delivery.as_ref()?;
+        if pending.owner.id != session || pending.job != job {
+            return None;
+        }
+        let pending = self.delivery.take()?;
+        let delivered = self
+            .list(session)
+            .and_then(|queue| queue.get(pending.row))
+            .and_then(|text| {
+                repo.steer_delivered(&pending.owner, pending.receipt, text)
+                    .ok()
+                    .flatten()
+            });
+        match delivered {
+            Some(true)=>{ self.remove(session,pending.row);None },
+            Some(false)=>Some("The turn stopped before delivery. Your prompt is still paused in /queue."),
+            None=>Some("Could not verify delivery. Check the chat before restoring the paused prompt from /queue."),
+        }
     }
 
     pub(super) fn pause(&mut self) {
@@ -53,6 +147,9 @@ impl Followups {
 
     pub(super) fn forget(&mut self, session: Uuid) {
         self.drafts.remove(&session);
+        if self.delivery_pending(session) {
+            self.delivery = None;
+        }
         if self.running(session) {
             self.pause();
         }

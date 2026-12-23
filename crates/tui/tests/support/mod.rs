@@ -86,10 +86,21 @@ pub struct MockCassetteServer {
     accept_task: JoinHandle<()>,
 }
 
+type ResponseGate = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
 impl MockCassetteServer {
     /// Load the cassette at `cassette_path`, bind an ephemeral `127.0.0.1` port
     /// and start accepting requests.
     pub async fn start(cassette_path: impl AsRef<Path>) -> Self {
+        Self::start_with_gate(cassette_path, None).await
+    }
+
+    /// Record the first request, signal its arrival and wait for a test
+    /// action before writing its response. Ordinary replays are unchanged.
+    pub async fn start_with_gate(
+        cassette_path: impl AsRef<Path>,
+        gate: Option<ResponseGate>,
+    ) -> Self {
         let turns = load_cassette(cassette_path.as_ref());
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -105,6 +116,7 @@ impl MockCassetteServer {
             Arc::clone(&remaining),
             Arc::clone(&requests),
             ready_sender,
+            gate,
         ));
         ready_receiver
             .await
@@ -167,6 +179,7 @@ async fn run_server(
     turns: Arc<Mutex<VecDeque<CassetteTurn>>>,
     requests: Arc<Mutex<Vec<RecordedRequest>>>,
     ready: oneshot::Sender<()>,
+    mut gate: Option<ResponseGate>,
 ) {
     // The listener is already bound; signal readiness right before accepting.
     let _ = ready.send(());
@@ -176,8 +189,9 @@ async fn run_server(
         };
         let turns = Arc::clone(&turns);
         let requests = Arc::clone(&requests);
+        let gate = gate.take();
         tokio::spawn(async move {
-            if let Err(error) = handle_connection(stream, turns, requests).await {
+            if let Err(error) = handle_connection(stream, turns, requests, gate).await {
                 eprintln!("cassette mock connection failed: {error}");
             }
         });
@@ -188,6 +202,7 @@ async fn handle_connection(
     mut stream: TcpStream,
     turns: Arc<Mutex<VecDeque<CassetteTurn>>>,
     requests: Arc<Mutex<Vec<RecordedRequest>>>,
+    gate: Option<ResponseGate>,
 ) -> std::io::Result<()> {
     let Some(request) = read_request(&mut stream).await? else {
         return Ok(());
@@ -208,6 +223,10 @@ async fn handle_connection(
                 .to_owned(),
         ],
     });
+    if let Some((arrived, release)) = gate {
+        let _ = arrived.send(());
+        let _ = release.await;
+    }
     write_turn(&mut stream, &turn).await?;
     stream.shutdown().await?;
     Ok(())

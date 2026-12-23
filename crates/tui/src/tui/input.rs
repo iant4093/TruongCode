@@ -127,7 +127,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+X Enter", "Queue plain text during a turn · same as Ctrl+Q"),
     ("Ctrl+X ↓ / ↑", "First worker / parent chat"),
     ("Ctrl+X ← / →", "Previous / next sibling worker"),
-    ("Ctrl+X Q or /queue", "Pause and review prompts · type to filter"),
+    ("Ctrl+X Q or /queue", "Pause and filter · Ctrl+S review · Ctrl+Y steer the active turn"),
     ("Shift+↑ / ↓ in /queue", "Move prompt · PgUp / PgDn to read"),
     ("Enter or Ctrl+U in /queue", "Restore draft · Del twice removes"),
     ("Ctrl+S", "Steer this turn · running shells continue in background"),

@@ -90,7 +90,9 @@ const MAX_COMPACTION_LINES: usize = 16;
 
 /// Render one complete frame of the TUI.
 pub fn draw(frame: &mut Frame, state: &AppState) {
-    if let Some(review) = state.visible_timeline_review() {
+    if let Some((review, prompt)) = state.displayed_queue_steer() {
+        draw_queue_steer(frame, review, prompt);
+    } else if let Some(review) = state.visible_timeline_review() {
         timeline::draw(frame, review);
     } else if let Some(menu) = state.displayed_directory_copy() {
         directory_copy(frame, menu);
@@ -127,6 +129,21 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     }
     if !state.accepts_scrollbar() {
         state.scrollbar_input = None;
+    }
+    if let Some((review, prompt)) = state.displayed_queue_steer() {
+        let page = draw_queue_steer(frame, review, prompt);
+        if let Overlay::Queue(menu) = &mut state.overlay {
+            if let Some(review) = &mut menu.review {
+                review.visible = page.is_some();
+                review.page = page.unwrap_or_default();
+            }
+        }
+        super::theme::colors::finish(frame, state.monochrome());
+        state.debug.painted(start.elapsed());
+        return;
+    }
+    if matches!(&state.overlay,Overlay::Queue(menu) if menu.review.is_some()) {
+        state.reject_queue_steer(super::queue::STALE);
     }
     let timeline = state
         .visible_timeline_review()
@@ -448,8 +465,10 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
             && state.pending_question.is_none()
             && state.pending_secret.is_none();
     }
+    let steer = state.queue_source();
     if let Overlay::Queue(menu) = &mut state.overlay {
         let (rect, _, preview) = queue_geometry(frame.area(), menu.matches.len());
+        menu.painted = steer.filter(|_| rect.width >= 38 && rect.height >= 7 && preview != 0);
         menu.preview_size = (usize::from(rect.width.saturating_sub(2)), preview);
         menu.confirmation_visible = menu.deleting
             && rect.width >= 38
@@ -2432,6 +2451,9 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             } else {
                 add_key_hint(&mut spans, "Enter", "restore", theme);
                 add_key_hint(&mut spans, "Shift+↑↓", "move", theme);
+                if state.queue_source().is_some() {
+                    add_key_hint(&mut spans, "Ctrl+S", "review steer", theme);
+                }
                 add_key_hint(&mut spans, "Del", "remove", theme);
                 add_key_hint(&mut spans, "PgUp/Dn", "read", theme);
                 add_key_hint(&mut spans, "Esc", "close", theme);
@@ -4444,6 +4466,80 @@ fn queue_geometry(area: Rect, matches: usize) -> (Rect, usize, usize) {
     (rect, rows, height.saturating_sub(rows + 3))
 }
 
+fn draw_queue_steer(
+    frame: &mut Frame,
+    review: &super::queue::Review,
+    prompt: &str,
+) -> Option<super::find::timeline::Page> {
+    let theme = Theme::default();
+    let area = frame.area();
+    frame.render_widget(Clear, area);
+    let small = |frame: &mut Frame| {
+        frame.render_widget(
+            Paragraph::new("Enlarge to review steering · Esc Back")
+                .wrap(ratatui::widgets::Wrap { trim: true })
+                .style(theme.muted_style()),
+            area,
+        );
+        None
+    };
+    if area.width < 44 || area.height < 11 {
+        return small(frame);
+    }
+    let width = usize::from(area.width - 2);
+    let target = &review.target;
+    let actor = target
+        .agent
+        .as_deref()
+        .unwrap_or(target.owner.mode.as_str());
+    let mut body = Vec::new();
+    for line in [
+        format!("Chat {}", target.owner.id),
+        format!(
+            "Turn {} · {} · {}/{}",
+            review.source.job, actor, target.model.provider, target.model.id
+        ),
+    ] {
+        body.extend(render_text_block(&line, width, theme.muted_style(), &[]));
+    }
+    body.extend(render_text_block(
+        "Steering may add model costs and move running shell commands to the background. Other prompts stay paused.",
+        width,Style::new().fg(theme.warning),&[]));
+    let size = usize::from(area.height).saturating_sub(body.len() + 5);
+    if size == 0 || body.iter().any(|line| line.width() > width) {
+        return small(frame);
+    }
+    let Some((rows, page)) = timeline::prompt_page(prompt, width, size, &review.page, &theme)
+    else {
+        return small(frame);
+    };
+    let end = (page.top + size).min(page.total);
+    let range = format!("Rows {}–{} of {}", page.top + 1, end, page.total);
+    let hint = if page.complete() {
+        "Ctrl+Y Steer · PgUp/Dn Read · Esc Back"
+    } else {
+        "PgDn to review more · Esc Back"
+    };
+    if range.len() > width || hint.chars().count() > width {
+        return small(frame);
+    }
+    let block = modal_block(
+        format!("Steer with queued prompt {}?", review.source.index + 1),
+        theme.accent,
+        &theme,
+    );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    body.push(Line::styled(range, theme.muted_style()));
+    let bottom = body.len() + size;
+    body.extend(rows.into_iter().skip(page.top).take(size));
+    body.resize(bottom, Line::default());
+    body.push(Line::styled("⇥ Tab · ↵ Line break", theme.muted_style()));
+    body.push(Line::styled(hint, Style::new().fg(theme.accent)));
+    frame.render_widget(Paragraph::new(body), inner);
+    Some(page)
+}
+
 fn render_queue(
     frame: &mut Frame,
     area: Rect,
@@ -4502,6 +4598,11 @@ fn render_queue(
         ("Del again to remove · Esc to keep", theme.warning)
     } else if let Some(warning) = menu.warning {
         (warning, theme.warning)
+    } else if state.queue_source().is_some() {
+        (
+            "Ctrl+S Review steer · Enter Restore · Closing keeps the queue paused",
+            theme.secondary,
+        )
     } else {
         (
             "Enter or Ctrl+U restores a draft · Closing keeps the queue paused",

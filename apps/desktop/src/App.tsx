@@ -186,6 +186,7 @@ import {
   startMcpOAuth,
   backgroundSessionShells,
   currentSteerTurn,
+  queuedSteerDelivered,
   steerActiveTurn,
   steerPrompt,
   stopSessionTurn,
@@ -272,6 +273,7 @@ import { RecordingIndicator } from './components/RecordingIndicator';
 import { DiagnosticHistory } from './lib/diagnosticHistory';
 import { PendingStop } from './lib/pendingStop';
 import { acceptedSteer, activeSteer, resolveSteer, steerOwner } from './lib/steering';
+import { SteerDelivery, type DeliveryAction, type QueueSteer } from './lib/queueSteer';
 import { GoalDialog, GoalIndicator, useGoalStatus } from './components/GoalDialog';
 import { goalIntent, goalTarget, sameGoalTarget, type GoalSession } from './lib/goal';
 import { SideQuestionDialog } from './components/SideQuestionDialog';
@@ -744,6 +746,8 @@ import {
   hiddenQueueTarget,
   queueTarget,
   sameQueueTarget,
+  canSteerQueued,
+  matchesSavedQueues,
   loadQueueStore,
   migrateNewThreadQueue,
   moveQueuedPrompt,
@@ -2895,19 +2899,22 @@ export function App() {
   // The active project's pending queue is projected into 'new' only in memory.
   const [queues, setQueues] = useState<QueueStore>(() => withoutPending(loadQueueStore()));
   const queuesRef = useRef<QueueStore>(queues);
-  const commitQueues = useCallback((next: QueueStore) => {
-    if (next === queuesRef.current) return;
+  const commitQueues = useCallback((next: QueueStore, persist = true) => {
+    if (next === queuesRef.current) return true;
     const previous = queuesRef.current;
     queuesRef.current = next;
     setQueues(next);
     if (next.new !== previous.new) {
       rememberDraft({ queue: next.new, held: heldQueuesRef.current.has(NEW_THREAD_QUEUE_KEY) || undefined });
     }
-    saveQueueStore(withoutPending(next));
+    return persist && saveQueueStore(withoutPending(next));
   }, []);
   // Buckets whose auto-drain was suspended by an explicit Stop/cancel. A
   // manual Send next / Alt+Enter (or a new direct send) resumes them.
   const heldQueuesRef = useRef<Set<string>>(new Set());
+  const [queueSteers, setQueueSteers] = useState<ReadonlyMap<string, QueueSteer>>(() => new Map());
+  const queueSteersRef = useRef(queueSteers);
+  useLayoutEffect(() => () => { queueSteersRef.current = new Map(); }, []);
   // Set by an eligible `turn_finished`; consumed only once the follow-up
   // resync has settled the workspace (busy false, active session confirmed).
   const pendingDrainRef = useRef<{
@@ -4051,6 +4058,10 @@ export function App() {
     }
     const sessionId = cur.board.activeSessionId;
     const noSpace = () => {
+      if (sessionId && queueSteersRef.current.has(sessionId)) {
+        pushToast('info', 'Finish steering the queued message first. Your draft is unchanged.');
+        return true;
+      }
       const outstanding = drainingRef.current === queueStorageKey(sessionId) ? 1 : 0;
       if (queueForSession(queuesRef.current, sessionId).length + outstanding < MAX_QUEUE_ITEMS) return false;
       pushToast('info', `Queue is full (${MAX_QUEUE_ITEMS}). Send or remove a queued prompt first.`);
@@ -4088,6 +4099,7 @@ export function App() {
     }
     const result = enqueuePrompt(queuesRef.current, sessionId, expanded?.text ?? cur.draft, {
       target,
+      typed: expanded === null && !cur.quotes.length ? true : undefined,
       quotes: cur.quotes,
       now: Date.now(),
       overrides,
@@ -4160,6 +4172,10 @@ export function App() {
     // T57: steer carries the expanded MCP prompt text; a validation/transport
     // error leaves the raw command draft in place and toasts.
     const target = activeSteer(cur.board);
+    if (target && queueSteersRef.current.has(target.turn.session_id)) {
+      pushToast('info', 'Finish steering the queued message first. Your draft is unchanged.');
+      return;
+    }
     if (cur.board.steering !== undefined && !target) {
       pushToast('warning', 'This turn cannot accept a steer. Your draft is unchanged.');
       return;
@@ -4168,7 +4184,8 @@ export function App() {
     const expanded = await expandCommandDraft(cur.draft);
     if (!validSubmission(cur)) return;
     if (cur.preferences.activeTabId !== ref.current.preferences.activeTabId ||
-        (target ? target !== activeSteer(ref.current.board) || !workbenchInputAvailable(ref.current)
+        (target ? target !== activeSteer(ref.current.board) || !workbenchInputAvailable(ref.current) ||
+          queueSteersRef.current.has(target.turn.session_id)
           : ref.current.board.steering !== undefined)) return;
     if (expanded !== null && 'busy' in expanded) return;
     if (expanded !== null && 'error' in expanded) {
@@ -4268,9 +4285,126 @@ export function App() {
     }
   }
 
+  // A review pauses only its own queue. A rejected or uncertain steer must
+  // never fall through to a new turn, even when the user switches projects.
+  function setQueueSteer(id: string, entry?: QueueSteer) {
+    const map = new Map(queueSteersRef.current);
+    if (entry) map.set(id, entry);
+    else map.delete(id);
+    queueSteersRef.current = map;
+    setQueueSteers(map);
+  }
+
+  function queueSteerCurrent(entry: QueueSteer) {
+    const cur = ref.current;
+    const { target, item, items } = entry;
+    const id = target.turn.session_id;
+    return cur.composerOwner === entry.owner && cur.preferences.activeTabId === entry.tab &&
+      !!cur.board.activeSession && sessionTitle(cur.board.activeSession) === entry.title &&
+      activeSteer(cur.board) === target && workbenchInputAvailable(cur) && !cur.shellMode &&
+      !getContextMenuRequest() && !cur.sendingTurnId && !cur.attachmentRead &&
+      !steeringInFlight.current.has(target.turn.turn_id) &&
+      !hiddenDrainInFlightRef.current.has(id) && drainingRef.current !== queueStorageKey(id) &&
+      queueForSession(queuesRef.current, id) === items && items.includes(item) &&
+      canSteerQueued(item, target.turn);
+  }
+
+  function reviewQueueSteer(entry: QueueSteer) {
+    const id = entry.target.turn.session_id;
+    if (queueSteersRef.current.has(id) || !queueSteerCurrent(entry)) return;
+    heldQueuesRef.current.add(queueStorageKey(id));
+    if (pendingDrainRef.current?.sessionId === id) {
+      pendingDrainRef.current = null;
+      clearDrainTimer();
+    }
+    if (!matchesSavedQueues(withoutPending(queuesRef.current))) {
+      pushToast('warning', 'The saved queue could not be verified. This queue is paused.');
+      return;
+    }
+    setQueueSteer(id, entry);
+  }
+
+  function finishQueueSteer(entry: QueueSteer, result: 'cancel' | 'stale' | 'absent' | 'unknown' | 'delivered') {
+    const id = entry.target.turn.session_id;
+    if (queueSteersRef.current.get(id) !== entry) return;
+    setQueueSteer(id);
+    if (result !== 'delivered') {
+      if (result !== 'cancel') pushToast('warning', result === 'unknown'
+        ? 'Delivery is unconfirmed. Check this chat before resuming the paused queue.'
+        : result === 'absent' ? 'The turn did not apply this message. It remains queued and paused.'
+        : 'The chat, turn or queue changed. Nothing was sent. The queue is paused.');
+      return;
+    }
+    const store = queuesRef.current;
+    const item = entry.item;
+    if (!queueForSession(store, id).includes(item) || !canSteerQueued(item, entry.target.turn)) {
+      pushToast('warning', 'The message was delivered. Review the changed queue before resuming.');
+      return;
+    }
+    const saved = matchesSavedQueues(withoutPending(store));
+    const written = commitQueues(removeQueuedPrompt(store, id, item.id), saved);
+    if (!written) {
+      pushToast('warning', 'Message delivered. Check the saved queue before resuming because it could not be updated.');
+    } else if (!entry.held && !entry.delivery?.ended && activeSteer(ref.current.board) === entry.target) {
+      heldQueuesRef.current.delete(queueStorageKey(id));
+    }
+    promptHistoryRef.current = recordPrompt(promptHistoryRef.current, item.text);
+    savePromptHistory(promptHistoryRef.current);
+  }
+
+  function observeQueueSteer(entry: QueueSteer, action: DeliveryAction) {
+    if (!action || queueSteersRef.current.get(entry.target.turn.session_id) !== entry) return;
+    if (action === 'delivered') {
+      finishQueueSteer(entry, 'delivered');
+      return;
+    }
+    void queuedSteerDelivered(entry.target.turn, action.check, entry.item.text).then(
+      (result) => finishQueueSteer(entry, result === true ? 'delivered' : result === false ? 'absent' : 'unknown'),
+      () => finishQueueSteer(entry, 'unknown'),
+    );
+  }
+
+  async function confirmQueueSteer(entry: QueueSteer) {
+    const turn = entry.target.turn;
+    if (entry.delivery || queueSteersRef.current.get(turn.session_id) !== entry) return;
+    if (!queueSteerCurrent(entry) || !matchesSavedQueues(withoutPending(queuesRef.current))) {
+      finishQueueSteer(entry, 'stale');
+      return;
+    }
+    const delivery = new SteerDelivery(entry.item.text);
+    const pending = { ...entry, delivery };
+    setQueueSteer(turn.session_id, pending);
+    steeringInFlight.current.add(turn.turn_id);
+    try {
+      const receipt = await steerActiveTurn(turn, delivery.prompt);
+      if (!acceptedSteer(receipt, entry.target)) finishQueueSteer(pending, 'unknown');
+      else observeQueueSteer(pending, delivery.admitted(receipt.message_id));
+    } catch {
+      finishQueueSteer(pending, 'unknown');
+    } finally {
+      steeringInFlight.current.delete(turn.turn_id);
+    }
+  }
+
+  useLayoutEffect(() => {
+    for (const [id, entry] of queueSteersRef.current) {
+      if (!entry.delivery) {
+        if (!queueSteerCurrent(entry)) finishQueueSteer(entry, 'stale');
+      } else if (!queueForSession(queuesRef.current, id).includes(entry.item)) {
+        setQueueSteer(id);
+      } else if (state.phase === 'ready' && !state.workspaceBusy && !state.resyncing && !state.navigating &&
+          (!runningSessionIdsOf(state.board).includes(id) ||
+            (state.board.activeSessionId === id && state.board.steering?.kind === 'active' &&
+              state.board.steering.turn.turn_id !== entry.target.turn.turn_id))) {
+        observeQueueSteer(entry, entry.delivery.finished());
+      }
+    }
+  }, [state, queues, queueSteers]);
+
   /** "Send next" on the strip: resume a held queue (or retry a failed prompt). */
   function handleSendNext() {
     const cur = ref.current;
+    if (cur.board.activeSessionId && queueSteersRef.current.has(cur.board.activeSessionId)) return;
     if (workerParentId(cur.board) !== null) return;
     if (
       cur.phase !== 'ready' ||
@@ -7261,6 +7395,15 @@ export function App() {
 
   function handleAgentEvent(event: AgentEvent) {
     if (ref.current.phase !== 'ready') return;
+    // Observe an exact receipt even after the user has switched away. The
+    // ordinary transcript reducer below still owns cards and notifications.
+    if (event.type === 'steer_injected' || event.type === 'turn_finished') {
+      const pending = queueSteersRef.current.get(event.session_id);
+      if (pending?.delivery) {
+        observeQueueSteer(pending, event.type === 'steer_injected'
+          ? pending.delivery.injected(event.message_id, event.text) : pending.delivery.finished());
+      }
+    }
     if (event.type === 'session_handoff' || event.type === 'external_prompt') {
       flushPendingDeltas();
       const current = ref.current.board;
@@ -17639,6 +17782,11 @@ export function App() {
   const queueOwner = state.composerOwner;
   const queueTab = state.preferences.activeTabId;
   const queueSession = board.activeSessionId;
+  const queueTargetTurn = activeQueue.length && !state.shellMode ? activeSteer(board) : null;
+  const queueEntry = queueSession ? queueSteers.get(queueSession) : undefined;
+  const queueReview = queueEntry && sameQueueTarget(queueEntry.item.target, displayedQueueTarget(board))
+    ? queueEntry : undefined;
+  const queueTitle = queueTargetTurn && board.activeSession ? sessionTitle(board.activeSession) : '';
   const queueActions = useMemo(() => {
     if (!activeQueue.length) return null;
     // An item ID is only unique in its own immutable bucket. Check that
@@ -17648,9 +17796,22 @@ export function App() {
       const cur = ref.current;
       return cur.composerOwner === queueOwner && cur.preferences.activeTabId === queueTab &&
         cur.board.activeSessionId === queueSession && !queueControlsLocked(cur) &&
+        (!queueSession || !queueSteersRef.current.has(queueSession)) &&
         workerParentId(cur.board) === null && queueForSession(queuesRef.current, queueSession) === activeQueue;
     };
     return {
+      steer: queueTargetTurn || queueReview ? {
+        target: queueTargetTurn,
+        review: queueReview,
+        open(item: QueuedPrompt) {
+          if (current() && queueTargetTurn) reviewQueueSteer({
+            item, items: activeQueue, target: queueTargetTurn, title: queueTitle, owner: queueOwner,
+            tab: queueTab, held: heldQueuesRef.current.has(queueStorageKey(queueSession)),
+          });
+        },
+        confirm() { if (queueReview) void confirmQueueSteer(queueReview); },
+        cancel() { if (queueReview && !queueReview.delivery) finishQueueSteer(queueReview, 'cancel'); },
+      } : undefined,
       onRemove(id: string) { if (current()) handleRemoveQueued(id); },
       onMove(id: string, direction: QueueDirection) { if (current()) handleMoveQueued(id, direction); },
       onEdit(id: string, text: string) {
@@ -17659,7 +17820,7 @@ export function App() {
       onClear() { if (current()) handleClearQueued(); },
       onSendNext() { if (current()) handleSendNext(); },
     };
-  }, [activeQueue, queueOwner, queueTab, queueSession]);
+  }, [activeQueue, queueOwner, queueTab, queueSession, queueTargetTurn, queueReview, queueTitle]);
   // T36: a rewind is refused while a turn is running or cancelling, while a
   // permission prompt is pending, during a resync/session switch or fork.
   // T78: rewind restores files in the DISPLAYED workspace, so it is also
@@ -20053,7 +20214,8 @@ export function App() {
                 items={activeQueue}
                 busy={board.busy}
                 cancelling={board.cancelling}
-                locked={queueLocked}
+                locked={queueLocked || !!queueEntry?.delivery}
+                paused={heldQueuesRef.current.has(queueStorageKey(queueSession))}
                 {...queueActions}
               />
             )}

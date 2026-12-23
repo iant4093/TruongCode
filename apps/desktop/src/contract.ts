@@ -1564,6 +1564,16 @@ export function steerActiveTurn(target: SteerTurn, prompt: string): Promise<Stee
   return invoke<SteerPromptResult>('steer_active_turn', { request: { ...target, prompt } });
 }
 
+/** One exact delivery check when a finished run's injection event was missed. */
+export function queuedSteerDelivered(owner: SteerOwner, messageId: string, prompt: string): Promise<boolean | null> {
+  return invoke<boolean | null>('queued_steer_delivered', {
+    request: {
+      workspace_path: owner.workspace_path, session_id: owner.session_id, created_at: owner.created_at,
+      message_id: messageId, prompt,
+    },
+  });
+}
+
 /**
  * T78: steer the running turn of `sessionId` (background or displayed) using
  * the dedicated command. Same T55 validation/caps/next-step injection as

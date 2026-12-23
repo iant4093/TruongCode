@@ -172,6 +172,10 @@ impl AppState {
             return;
         }
         if matches!(self.overlay, super::state::Overlay::Queue(_)) {
+            if matches!(&self.overlay,super::state::Overlay::Queue(menu) if menu.review.is_some()) {
+                self.reject_queue_steer("Paste cancelled steering. Your queue stayed paused.");
+                return;
+            }
             if self.pending_permission.is_none() {
                 self.edit_queue_query(Some(text));
             }

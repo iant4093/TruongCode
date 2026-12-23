@@ -5331,3 +5331,157 @@ async fn edit_bounds_large_replace_all_expansion_before_snapshot_or_output() {
     assert_eq!(h.tracker.get(&file), original);
     assert!(h.snapshots.calls().is_empty());
 }
+
+#[tokio::test]
+async fn completed_write_keeps_its_diff_if_cancel_interrupts_diagnostics() {
+    struct SlowLsp(CancellationToken);
+    #[async_trait]
+    impl LspClient for SlowLsp {
+        async fn diagnostics(&self, _path: &Path) -> Vec<LspDiagnostic> {
+            // The tracked bytes have already been committed. The language
+            // server never replies and must not hide them from the caller.
+            self.0.cancel();
+            std::future::pending().await
+        }
+    }
+    let mut h = Harness::new(AgentMode::Build);
+    h.ctx.lsp_client = Some(Arc::new(SlowLsp(h.ctx.cancel.clone())));
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        WriteTool::new().execute(json!({"path": "committed", "content": "saved\n"}), &h.ctx),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(h.ctx.cancel.is_cancelled());
+    assert_eq!(h.read_fixture("committed"), "saved\n");
+    assert!(result.diff.unwrap().contains("+saved"));
+    assert!(h.tracker.get(&h.resolve("committed")).is_some());
+    assert_eq!(h.snapshots.calls().len(), 1);
+    assert!(diagnostics_events(&h.drain_events()).is_empty());
+}
+
+#[tokio::test]
+async fn large_preview_never_changes_write_or_sends_partial_patch_text() {
+    let h = Harness::new(AgentMode::Build);
+    let many = "a\n".repeat(20_001);
+    let created = WriteTool::new()
+        .execute(json!({"path":"many","content":many}), &h.ctx)
+        .await
+        .unwrap();
+    assert_eq!(h.read_fixture("many"), many);
+    assert!(created.diff.is_none() && created.truncated);
+    assert_eq!(created.metadata["diff_omitted"], true);
+    assert!(created.content.contains("Inline diff omitted"));
+    let first = "a".repeat(550_000);
+    let second = "b".repeat(550_000);
+    let patch=format!("*** Begin Patch\n*** Add File: a.txt\n+{first}\n*** Add File: b.txt\n+{second}\n*** End Patch");
+    let changed = ApplyPatchTool::new()
+        .execute(json!({"patch":patch}), &h.ctx)
+        .await
+        .unwrap();
+    assert_eq!(h.read_fixture("a.txt"), format!("{first}\n"));
+    assert_eq!(h.read_fixture("b.txt"), format!("{second}\n"));
+    assert!(changed.diff.is_none() && changed.truncated);
+    assert!(changed.content.contains("Inline diff omitted"));
+    assert_eq!(changed.metadata["created"].as_array().unwrap().len(), 2);
+    assert_eq!(h.snapshots.calls().len(), 2);
+    assert!(h.tracker.get(&h.resolve("b.txt")).is_some());
+}
+
+#[tokio::test]
+async fn large_generated_file_has_small_reviewable_diff_that_round_trips() {
+    let h = Harness::new(AgentMode::Build);
+    let old = format!(
+        "{}old\n{}",
+        "same\n".repeat(60_000),
+        "rest\n".repeat(60_000)
+    );
+    let new = old.replace("old\n", "now\n");
+    h.write_fixture("generated", &old);
+    read_file(&h, "generated").await;
+    let result = EditTool::new()
+        .execute(
+            json!({"path":"generated","old_string":"old\n","new_string":"now\n"}),
+            &h.ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!result.truncated);
+    let diff = result.diff.unwrap();
+    assert!(diff.len() < 200 && diff.contains("@@ -59998,7 +59998,7 @@"));
+    assert_eq!(h.read_fixture("generated"), new);
+    let replay = Harness::new(AgentMode::Build);
+    replay.write_fixture("generated", &old);
+    ApplyPatchTool::new()
+        .execute(json!({"patch":diff}), &replay.ctx)
+        .await
+        .unwrap();
+    assert_eq!(replay.read_fixture("generated"), new);
+}
+
+#[tokio::test]
+async fn edit_typographic_substrings_preserve_surrounding_unicode_and_endings() {
+    let h = Harness::new(AgentMode::Build);
+    let source="🚀 “Heading”\r\nπ called ‘Ada’\u{00a0}— Zürich today.\r\n🙂 said ‘Ada’\u{2002}– Zürich yesterday.\n";
+    let path = h.write_fixture("notes", source);
+    read_file(&h, "notes").await;
+    let mut args = json!({"path":"notes","oldString":"'Ada' - Zürich","newString":"“李” → Oslo"});
+    let error = EditTool::new()
+        .execute(args.clone(), &h.ctx)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("2 matches"));
+    assert!(h.snapshots.calls().is_empty());
+    assert_eq!(h.read_fixture("notes"), source);
+    args["replaceAll"] = json!(true);
+    let out = EditTool::new().execute(args, &h.ctx).await.unwrap();
+    assert_eq!(out.metadata["replacements"], 2);
+    let expected =
+        "🚀 “Heading”\r\nπ called “李” → Oslo today.\r\n🙂 said “李” → Oslo yesterday.\n";
+    assert_eq!(h.read_fixture("notes"), expected);
+    assert_eq!(
+        h.tracker.get(&path).unwrap().hash,
+        hash_of(expected.as_bytes())
+    );
+    assert_eq!(h.snapshots.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn edit_exact_substring_beats_an_earlier_equivalent_dash() {
+    let h = Harness::new(AgentMode::Build);
+    h.write_fixture("notes", "count: π−1\ncount: π-1\n");
+    read_file(&h, "notes").await;
+    let out = EditTool::new()
+        .execute(
+            json!({"path":"notes","old_string":"π-1","new_string":"π+2","replace_all":true}),
+            &h.ctx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.metadata["replacements"], 1);
+    assert_eq!(h.read_fixture("notes"), "count: π−1\ncount: π+2\n");
+}
+
+#[tokio::test]
+async fn edit_refuses_partial_fuzzy_search_before_even_the_first_change() {
+    let h = Harness::new(AgentMode::Build);
+    let before = format!(
+        "top\nthe original words\nend\ntop\n{}\nend\n",
+        "x".repeat(135_000)
+    );
+    let path = h.write_fixture("notes", &before);
+    read_file(&h, "notes").await;
+    let error=EditTool::new().execute(json!({
+        "path":"notes","old_string":"top\nthe original word\nend","new_string":"replaced","replace_all":true
+    }),&h.ctx).await.unwrap_err();
+    assert!(
+        matches!(error, ToolError::InvalidInput(_)) && error.to_string().contains("shorter exact")
+    );
+    assert_eq!(h.read_fixture("notes"), before);
+    assert_eq!(
+        h.tracker.get(&path).unwrap().hash,
+        hash_of(before.as_bytes())
+    );
+    assert!(h.snapshots.calls().is_empty());
+}

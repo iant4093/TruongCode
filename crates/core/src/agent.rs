@@ -96,6 +96,8 @@
 //!   tool calls), emits exactly one `TurnFinished { reason: Cancelled }` and
 //!   returns `Ok(TurnOutcome)` with [`crate::TurnStopReason::Cancelled`]; a
 //!   pre-cancelled token never calls the provider and persists nothing.
+//!   A file transaction already sent to a blocking worker retains its path
+//!   locks and settles with its real outcome, including any rollback error.
 //! * **Provider errors** — emit `Error { fatal: true }`, persist any partial
 //!   assistant content plus synthetic tool results for emitted tool calls, emit
 //!   `TurnFinished { reason: Error }` and return [`AgentError::Provider`].
@@ -148,6 +150,7 @@ mod delegation;
 pub use delegation::{contains_background_result, starts_with_background_result};
 mod dispatch;
 mod error;
+mod file_commit;
 mod goal;
 mod input_limit;
 mod local_context;
@@ -175,6 +178,7 @@ mod title;
 pub mod truncate;
 mod view;
 mod worker_snapshots;
+pub use file_commit::spawn_file_commit;
 pub use worker_snapshots::{snapshot_worker, WorkerSnapshots};
 
 pub use auxiliary::{AuxiliaryKind, AuxiliaryUsage, Meter as AuxiliaryMeter};

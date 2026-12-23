@@ -12,16 +12,20 @@ import {
   ListOrdered,
   Pencil,
   Play,
+  SendHorizontal,
   Trash2,
   X,
 } from 'lucide-react';
 import {
   MAX_QUEUE_PROMPT_LENGTH,
+  canSteerQueued,
   queuePreview,
   type QueuedPrompt,
   type QueueDirection,
 } from '../lib/followups';
 import { commandOverrideSummary } from '../lib/commands';
+import type { ActiveSteer } from '../lib/steering';
+import type { QueueSteer } from '../lib/queueSteer';
 
 const COMPACT_QUEUE = '(max-height: 560px)';
 const EDIT_TOO_LONG = 'Prompt is too long to queue.';
@@ -35,6 +39,14 @@ export interface QueuedFollowUpsProps {
   cancelling: boolean;
   /** Composer is locked (workspace resync / update in flight). */
   locked: boolean;
+  paused?: boolean;
+  steer?: {
+    target: ActiveSteer | null;
+    review?: QueueSteer;
+    open: (item: QueuedPrompt) => void;
+    cancel: () => void;
+    confirm: () => void;
+  };
   onRemove: (id: string) => void;
   /** Validate + save an edited prompt; returns an error message or null. */
   onEdit: (id: string, text: string) => string | null;
@@ -78,6 +90,8 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
   busy,
   cancelling,
   locked,
+  paused,
+  steer,
   onRemove,
   onEdit,
   onMove,
@@ -87,6 +101,10 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
   const rootRef = useRef<HTMLElement>(null);
   const toggleRef = useRef<HTMLButtonElement>(null);
   const listId = useId();
+  const review = steer?.review;
+  const reviewing = !!review && !review.delivery;
+  const preview = useRef<HTMLPreElement>(null);
+  const restoreSteer = useRef<QueuedPrompt | null>(null);
   const restoreEdit = useRef<string | null>(null);
   const [compact, setCompact] = useState(() =>
     typeof window !== 'undefined' && !!window.matchMedia?.(COMPACT_QUEUE).matches);
@@ -98,6 +116,23 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
   const editingId = editingItem && items.includes(editingItem) ? editingItem.id : null;
   const [editText, setEditText] = useState('');
   const [editError, setEditError] = useState<string | null>(null);
+
+  useLayoutEffect(() => {
+    const original = restoreSteer.current;
+    if (!original) return;
+    if (review?.item === original) {
+      if (reviewing || document.activeElement === document.body) {
+        // Focus the actual text. Repeated Enter must never confirm a steer.
+        preview.current?.focus({ preventScroll: true });
+        preview.current?.closest('li')?.scrollIntoView?.({ block: 'nearest' });
+      }
+      return;
+    }
+    restoreSteer.current = null;
+    if (document.activeElement !== document.body || !items.includes(original)) return;
+    const buttons = rootRef.current?.querySelectorAll<HTMLButtonElement>('[data-queue-steer]');
+    Array.from(buttons ?? []).find(button => button.dataset.queueSteer === original.id)?.focus();
+  }, [review, reviewing, items]);
 
   // Keep an active editor and its selection mounted when the window
   // changes size. Short windows disclose the list above the toolbar.
@@ -113,13 +148,13 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
   }, []);
 
   useEffect(() => {
-    if (!compact || !expanded || editingId !== null) return;
+    if (!compact || !expanded || editingId !== null || reviewing) return;
     const outside = (event: PointerEvent) => {
       if (event.target instanceof Node && !rootRef.current?.contains(event.target)) setExpanded(false);
     };
     document.addEventListener('pointerdown', outside, true);
     return () => document.removeEventListener('pointerdown', outside, true);
-  }, [compact, expanded, editingId]);
+  }, [compact, expanded, editingId, reviewing]);
 
   // A queued prompt can leave the strip while it is being edited (auto-drain
   // after a turn finishes, or a clear): drop the stale editor.
@@ -203,7 +238,7 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
     }
   }
 
-  const editing = editingId !== null;
+  const editing = editingId !== null || reviewing;
   const visible = !compact || expanded || editing;
   const canSendNext = !busy && !cancelling && !locked && !editing;
   const sendNextTitle = busy
@@ -226,7 +261,9 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
         if (event.key !== 'Escape' || !visible || (!compact && !editing)) return;
         event.preventDefault();
         event.stopPropagation();
-        if (editingId !== null) closeEdit(editingId);
+        if (event.nativeEvent.isComposing || event.keyCode === 229 || event.repeat) return;
+        if (reviewing) steer?.cancel();
+        else if (editingId !== null) closeEdit(editingId);
         else {
           setExpanded(false);
           toggleRef.current?.focus();
@@ -252,9 +289,13 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
         )}
         <span className="followup-queue-title" role="status" aria-live="polite">
           <ListOrdered size={13} strokeWidth={1.8} aria-hidden="true" />
-          <span className="followup-queue-count">Queued ({items.length})</span>
+          <span className="followup-queue-count">{paused ? 'Paused' : 'Queued'} ({items.length})</span>
         </span>
-        {busy && !cancelling && (
+        {review?.delivery ? (
+          <span className="followup-queue-note" role="status">Waiting for delivery…</span>
+        ) : paused ? (
+          <span className="followup-queue-note" role="status">Queue paused</span>
+        ) : busy && !cancelling && (
           <span className="followup-queue-note">Sends after this turn</span>
         )}
         <div className="followup-queue-head-actions">
@@ -284,10 +325,42 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
           </button>
         </div>
       </div>
-      <ol id={listId} className="followup-queue-list" hidden={!visible}>
+      <ol id={listId} className={reviewing ? 'followup-queue-list has-steer-review' : 'followup-queue-list'} hidden={!visible}>
         {visible && items.map((item, index) => {
+          if (reviewing && review.item !== item) return null;
           const isEditing = editingId === item.id;
           const position = index + 1;
+          if (steer && review?.item === item) {
+            const { turn, agent, model } = review.target;
+            return (
+              <li key={item.id} className="followup-queue-row is-reviewing" data-queue-item={item.id}
+                onKeyDown={(event) => {
+                  if ((event.key === 'Enter' || event.key === ' ') &&
+                      (event.repeat || event.nativeEvent.isComposing || event.keyCode === 229 ||
+                        event.ctrlKey || event.metaKey || event.altKey || event.shiftKey)) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                  }
+                }}>
+                <div id={listId + '-destination'} className="followup-steer-destination">
+                  <strong title={review.title}>{review.title}</strong>
+                  <span title={model + ' · ' + agent}>{model} · {agent}</span>
+                  <span title={turn.turn_id}>Turn {turn.turn_id.slice(0, 8)}</span>
+                </div>
+                <pre ref={preview} tabIndex={0} className="followup-steer-preview" role="region"
+                  aria-label={'Full queued prompt ' + position} aria-describedby={listId + '-destination'}>{item.text}</pre>
+                {reviewing ? (
+                  <div className="followup-queue-edit-actions">
+                    <button type="button" className="button button-quiet" onClick={steer.cancel}>Cancel</button>
+                    <button type="button" className="button button-primary" disabled={locked || !busy || cancelling}
+                      aria-describedby={listId + '-destination'} onClick={(event) => {
+                        if (event.detail <= 1) steer.confirm();
+                      }}>Steer this turn</button>
+                  </div>
+                ) : <span role="status">Waiting for this turn to apply the message…</span>}
+              </li>
+            );
+          }
           if (isEditing) {
             return (
               <li
@@ -346,6 +419,19 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
               </span>
               <QueueLabel item={item} />
               <div className="followup-queue-row-actions">
+                {steer?.target && busy && !cancelling && canSteerQueued(item, steer.target.turn) && (
+                  <button type="button" className="followup-queue-icon followup-queue-steer"
+                    data-queue-steer={item.id} title="Review and steer this turn"
+                    aria-label={`Review queued prompt ${position} to steer this turn`} disabled={locked || editing}
+                    onClick={(event) => {
+                      if (event.detail > 1) return;
+                      restoreSteer.current = item;
+                      steer.open(item);
+                    }}>
+                    <SendHorizontal size={13} aria-hidden="true" />
+                    <span>Steer</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   className="followup-queue-icon followup-queue-move-up"

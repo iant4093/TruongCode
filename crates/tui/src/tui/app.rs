@@ -821,6 +821,31 @@ impl Host {
         result
     }
 
+    /// Delay the first *armed* frame while terminal input predates it.
+    /// The normal key handlers still own that input, including immediate
+    /// cancellation. The next stage (or page) must earn its own fresh key.
+    fn awaiting_confirmation_frame(&self) -> bool {
+        match &self.state.overlay {
+            Overlay::Fast(review) => !review.visible,
+            Overlay::Credentials(form) => !form.visible,
+            Overlay::Export(menu) => {
+                !menu.visible && matches!(menu.phase, super::export::Phase::Review(_))
+            }
+            Overlay::Handoffs(menu) => !menu.visible,
+            Overlay::Goal(menu) => {
+                !menu.paint.visible && !matches!(menu.phase, super::goal::Phase::Edit)
+            }
+            Overlay::Aside(menu) => {
+                !menu.paint.visible
+                    && matches!(
+                        menu.phase,
+                        super::aside::Phase::Review(_) | super::aside::Phase::Answer(..)
+                    )
+            }
+            _ => self.state.awaiting_approval_frame() || self.state.awaiting_queue_frame(),
+        }
+    }
+
     async fn event_loop(&mut self, terminal: &mut TuiTerminal) -> Result<i32, TuiError> {
         use super::editor_context::connection::{launch_port, Client};
         let port = launch_port();
@@ -865,7 +890,7 @@ impl Host {
             }
             // A key already waiting before a new prompt was drawn cannot
             // confirm it. Leave the prompt unarmed until typeahead drains.
-            let buffered = if dirty && self.state.awaiting_approval_frame() {
+            let buffered = if dirty && self.awaiting_confirmation_frame() {
                 std::future::poll_fn(|cx| {
                     std::task::Poll::Ready(std::pin::Pin::new(&mut input).poll_peek(cx).is_ready())
                 })
@@ -1164,6 +1189,9 @@ impl Host {
             self.state.status_folder = None;
         }
         if matches!(event, Event::Resize(_, _) | Event::FocusLost) {
+            if let Overlay::Queue(menu) = &mut self.state.overlay {
+                menu.disarm_steer();
+            }
             if matches!(self.state.overlay, Overlay::Files { .. }) {
                 self.state.file_menu.invalidate_view();
             }
@@ -1627,7 +1655,10 @@ impl Host {
             return;
         }
         if matches!(self.state.overlay, Overlay::Queue(_))
-            && !matches!(effect, Effect::Queue(_) | Effect::Quit | Effect::CancelTurn)
+            && !matches!(
+                effect,
+                Effect::Queue(_) | Effect::QueueSteer(_) | Effect::Quit | Effect::CancelTurn
+            )
         {
             // A stale send, palette selection or Fast approval must not slip
             // through after the queue has taken ownership of the keyboard.
@@ -1818,6 +1849,7 @@ impl Host {
             Effect::SaveHandoffs(ticket) => self.save_handoffs(ticket),
             Effect::Aside(ticket) => self.aside_action(ticket),
             Effect::Goal(ticket) => self.goal_action(ticket),
+            Effect::QueueSteer(ticket) => self.queued_steer(ticket),
             Effect::Queue(request) => {
                 if self.prompt_owner(request.session).is_some() {
                     self.state.apply_queue_request(request, self.active_job);
@@ -2226,6 +2258,107 @@ impl Host {
             })
     }
 
+    fn queued_steer_target(&self, source: super::queue::Source) -> Option<super::queue::Target> {
+        if self.active_job != Some(source.job)
+            || self.handoff_wait.is_some()
+            || self.proposed_move.is_some()
+            || self.active_clipboard.is_some()
+            || self.active_excerpt.is_some()
+            || self.job_review.is_some()
+            || self.worker_review.is_some()
+            || !self.primary_route_current()
+            || !self.runtime.handoff_settings_current()
+        {
+            return None;
+        }
+        let owner = self.prompt_owner(source.session)?;
+        let runner = self.active_parent(source.session)?;
+        let config = runner.config();
+        if runner.is_cancelled()
+            || !self.same_tab_route(runner)
+            || runner.mode() != owner.mode
+            || !self.live_owner_matches(&owner)
+            || !self
+                .state
+                .tabs
+                .find(source.session)
+                .is_some_and(|tab| tab.owns(&owner))
+            || self
+                .runtime
+                .repository
+                .unarchived_session_owners(&[source.session], false)
+                .ok()?
+                != [(owner.id, owner.workspace_path.clone(), owner.created_at)]
+        {
+            return None;
+        }
+        let text = self.state.queued()?.get(source.index)?;
+        let guard = crate::runtime::aside::Guard::new(&self.runtime, &self.secret_store).ok()?;
+        if text.is_empty()
+            || text.trim() != text
+            || text.starts_with(['/', '!'])
+            || text.starts_with("[Forwarded from chat ")
+            || opencode_core::agent::contains_background_result(text)
+            || super::credentials::reserved(text)
+            || !guard.automatic(text)
+            || [&config.model.id, &config.model.provider]
+                .into_iter()
+                .map(String::as_str)
+                .chain(self.active_agent.as_deref())
+                .any(|name| {
+                    name.is_empty()
+                        || name.chars().any(super::palette::unsafe_character)
+                        || !guard.safe(name)
+                })
+        {
+            return None;
+        }
+        Some(super::queue::Target {
+            owner,
+            agent: self.active_agent.clone(),
+            model: config.model.clone(),
+            route: super::aside::Route(Arc::clone(&config.provider)),
+        })
+    }
+
+    fn queued_steer(&mut self, ticket: Uuid) {
+        let Some((source, reviewed)) = self.state.queue_ticket(ticket) else {
+            return;
+        };
+        let Some(target) = self.queued_steer_target(source) else {
+            self.state
+                .reject_queue_steer("Can't safely steer this prompt. The queue stayed paused.");
+            return;
+        };
+        let Some(reviewed) = reviewed else {
+            self.state.start_queue_review(source, target);
+            return;
+        };
+        if !reviewed.same(&target) {
+            self.state.reject_queue_steer(super::queue::STALE);
+            return;
+        }
+        let result = self
+            .active_parent(source.session)
+            .zip(self.state.queued().and_then(|list| list.get(source.index)))
+            .and_then(|(runner, text)| {
+                self.runtime
+                    .foreground_shells
+                    .steer_parent(runner, text)
+                    .ok()
+            });
+        if let Some(receipt) = result {
+            // This is admission only. Keep the item paused until the
+            // exact receipt is persisted, including across cancellation.
+            self.state
+                .begin_queue_delivery(source, target.owner, receipt.message_id);
+        } else {
+            self.state.reject_queue_steer(
+                "This turn couldn't accept the steer. Your prompt stayed paused.",
+            );
+        }
+    }
+
     fn steer_turn(&mut self, session: Uuid) {
         if let Some(warning) = self
             .state
@@ -2410,6 +2543,9 @@ impl Host {
         self.state
             .followups
             .begin(self.session_id, job_id, matches!(source, TurnSource::Queue));
+        if matches!(source, TurnSource::Prompt | TurnSource::Queue) && !self.state.has_files() {
+            self.state.followups.enable_steering();
+        }
         self.denied_at_turn_start = self.runtime.permission_tracker.is_denied();
         let runner = self.runner.clone();
         self.begin_shell_turn(job_id);
@@ -4064,6 +4200,16 @@ impl Host {
                 // `TurnFinished` is published before `run_turn` returns; pull
                 // any events still queued so the reducer sees them first.
                 self.drain_events();
+                if let Some(warning) = self.state.followups.settle_steer(
+                    &self.runtime.repository,
+                    self.session_id,
+                    job_id,
+                ) {
+                    self.state.push_notice(NoticeKind::Warning, warning);
+                }
+                if matches!(&self.state.overlay,Overlay::Queue(menu) if menu.review.is_some()) {
+                    self.state.reject_queue_steer(super::queue::STALE);
+                }
                 // The mailbox can deliver the finished turn before the last
                 // accepted PermissionResolved event. Use the drained state,
                 // while retaining the pre-finish cancellation checks above.
@@ -4311,6 +4457,7 @@ mod tests {
     mod approvals;
     mod aside;
     mod attention;
+    mod buffered;
     mod clipboard_image;
     mod clipboard_text;
     mod credentials;

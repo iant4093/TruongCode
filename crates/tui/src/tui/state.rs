@@ -242,6 +242,8 @@ pub enum Effect {
     },
     /// Revalidate the displayed session and pending prompts before editing.
     Queue(super::queue::QueueRequest),
+    /// Open or redeem a one-time review of a queued mid-turn steer.
+    QueueSteer(Uuid),
     /// Authorize one current background-shell review or stop request.
     Jobs(Uuid),
     /// Act on a single pending worker picker request.
@@ -2748,8 +2750,12 @@ impl AppState {
             }
             AgentEvent::ExternalPrompt { .. } => {}
             AgentEvent::SteerInjected {
-                text, message_id, ..
+                text,
+                message_id,
+                session_id,
             } => {
+                self.followups
+                    .acknowledge_steer(*session_id, *message_id, text);
                 self.restored_rows.insert(*message_id);
                 self.prompt_times.remove(message_id);
                 if self.session_id.is_some() {

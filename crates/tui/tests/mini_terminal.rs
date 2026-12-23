@@ -3676,6 +3676,334 @@ fn mini_pty_folder_selection_requires_the_complete_path_before_enter() {
     assert_eq!(db.list_sessions().unwrap().len(), 2);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_queue_steer_keeps_review_private_and_dispatches_once_on_the_current_turn() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let cassette = root.path().join("queued-steer.jsonl");
+        let answer = include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+            .lines()
+            .nth(3)
+            .unwrap();
+        fs::write(&cassette, format!("{answer}\n{answer}\n")).unwrap();
+        let (arrived, ready) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        let server = MockCassetteServer::start_with_gate(cassette, Some((arrived, held))).await;
+        let mut term = if mini {
+            Pty::launch(root.path(), server.base_url(), &["--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), server.base_url(), &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        term.send(b"hold this response\r");
+        // A whole series of composer frames can fill the slave before the
+        // submit key is decoded. Drain them while waiting for actual I/O.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while server.request_count() == 0 {
+            term.pump();
+            assert!(
+                Instant::now() < deadline && term.child.try_wait().unwrap().is_none(),
+                "No request in Mini={mini}"
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(10), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        term.send(b"Q_STEER_PRIVATE\x11\x18q");
+        term.wait("Queued prompts");
+        term.wait("Q_STEER_PRIVATE");
+        term.wait("Ctrl+S Review steer");
+        term.wait("\x1b[?25l");
+        // Two Delete presses already in the terminal cannot discard
+        // the selected item. A fresh Escape can cancel that review.
+        term.send(b"\x1b[3~\x1b[3~");
+        term.wait("Del again to remove");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b");
+        term.wait("Ctrl+S Review steer");
+        term.wait("\x1b[?25l");
+        // The queued Ctrl+Y arrived before the review. A later resize
+        // must return to the same still-restorable queue item.
+        term.send(b"\x13\x19");
+        term.wait("Ctrl+Y Steer");
+        term.wait("\x1b[?25l");
+        term.resize(26, 104);
+        term.wait("Queued prompts");
+        term.wait("Q_STEER_PRIVATE");
+        term.wait("Ctrl+S Review steer");
+        term.wait("\x1b[?25l");
+        assert_eq!(server.request_count(), 1);
+        term.send(b"\x13");
+        term.wait("Steer with queued prompt 1?");
+        term.wait("model costs");
+        term.wait("Q_STEER_PRIVATE");
+        term.wait("Ctrl+Y Steer");
+        term.wait("\x1b[?25l");
+        term.send(b"\x19");
+        if mini {
+            term.wait("Working");
+        } else {
+            term.wait("Steer accepted");
+        }
+        release.send(()).unwrap();
+        term.wait(if mini { "Ready" } else { "ready" });
+        term.shutdown();
+        let requests = server.recorded_requests();
+        assert_eq!(requests.len(), 2);
+        assert!(!requests[0].body.contains("Q_STEER_PRIVATE"));
+        assert_eq!(requests[1].body.matches("Q_STEER_PRIVATE").count(), 1);
+        let public = Pty::primary(&term.bytes);
+        for hidden in [
+            "Q_STEER_PRIVATE",
+            "Queued prompts",
+            "Ctrl+S Review steer",
+            "Ctrl+Y Steer",
+            "model costs",
+        ] {
+            assert!(!public.contains(hidden), "{public}");
+        }
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_typeahead_cannot_authorize_a_side_question_or_goal() {
+    for mini in [true, false] {
+        for goal in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let cassette = root.path().join("fixture.jsonl");
+            let answer = include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+                .lines()
+                .nth(3)
+                .unwrap();
+            fs::write(&cassette, format!("{answer}\n")).unwrap();
+            let server = MockCassetteServer::start(cassette).await;
+            let mut term = if mini {
+                Pty::launch(root.path(), server.base_url(), &["--replay-limit", "1"])
+            } else {
+                Pty::launch_mode(root.path(), server.base_url(), &["tui"], None, None)
+            };
+            term.wait("RECENT_REPLY");
+            if mini {
+                term.wait("Scrollback on");
+            }
+            // Include a physical slash command and a bracketed paste. The
+            // final Ctrl+Y already exists before the first review frame.
+            let (title, control) = if goal {
+                term.send(b"/goal PRIVATE_PAID_REVIEW\r\x19");
+                ("Start goal", "Ctrl+Y Start once")
+            } else {
+                term.send(b"\x1b[200~/btw PRIVATE_PAID_REVIEW\x1b[201~\r\x19");
+                ("Review side question", "Ctrl+Y Send once")
+            };
+            term.wait(title);
+            term.wait(control);
+            term.wait("\x1b[?25l");
+            // Force a second frame. A prematurely accepted request would
+            // have left this review even before the mock observed its POST.
+            term.resize(29, 111);
+            term.wait(title);
+            term.wait("PRIVATE_PAID_REVIEW");
+            term.wait(control);
+            term.wait("\x1b[?25l");
+            assert_eq!(server.request_count(), 0);
+            if goal {
+                term.send(b"\x1b");
+                term.wait("PRIVATE_PAID_REVIEW");
+            } else {
+                term.send(b"\x19");
+                term.wait("All done");
+                term.send(b"\x1b");
+                term.wait(if mini {
+                    "Scrollback on"
+                } else {
+                    "RECENT_REPLY"
+                });
+            }
+            term.shutdown();
+            let requests = server.recorded_requests();
+            assert_eq!(requests.len(), usize::from(!goal));
+            if !goal {
+                assert_eq!(requests[0].body.matches("PRIVATE_PAID_REVIEW").count(), 1);
+            }
+            let public = Pty::primary(&term.bytes);
+            for private in [title, control, "PRIVATE_PAID_REVIEW", "All done"] {
+                assert!(!public.contains(private), "{public}");
+            }
+            server.shutdown().await;
+        }
+    }
+}
+
+#[test]
+fn terminal_typeahead_cannot_enable_global_handoffs() {
+    let root = tempfile::tempdir().unwrap();
+    let mut term = Pty::launch_mode(root.path(), "http://127.0.0.1:1", &["tui"], None, None);
+    let paths = ConfigPaths::from_roots(
+        root.path().join("config"),
+        root.path().join("data"),
+        root.path().join("project"),
+    );
+    term.wait("RECENT_REPLY");
+    term.send(b"/handoffs\r");
+    term.wait("Enter Review turning on");
+    term.wait("\x1b[?25l");
+    term.send(b"\r\x19");
+    term.wait("Ctrl+Y Turn on globally");
+    term.wait("\x1b[?25l");
+    term.resize(28, 112);
+    // Resizing disarms the change and returns to the previous stage.
+    term.wait("Terminal handoffs");
+    term.wait("Global setting · Off");
+    term.wait("Enter Review turning on");
+    term.wait("\x1b[?25l");
+    assert!(!paths.global_config.exists());
+    term.send(b"\r");
+    term.wait("Ctrl+Y Turn on globally");
+    term.wait("\x1b[?25l");
+    assert!(!paths.global_config.exists());
+    term.send(b"\x19");
+    term.wait("Saved terminal handoffs as on");
+    term.shutdown();
+    assert_eq!(
+        fs::read_to_string(paths.global_config).unwrap(),
+        "terminal_session_control = true\n"
+    );
+    assert!(!Pty::primary(&term.bytes).contains("terminal handoffs"));
+}
+
+#[test]
+fn terminal_typeahead_cannot_change_the_scope_of_a_saved_secret() {
+    use opencode_integrations::env_secrets::EnvSecretStore;
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        let project = canonicalize_workspace(&root.path().join("project")).unwrap();
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            project.clone(),
+        );
+        let store = EnvSecretStore::for_data_dir(&paths.data_dir);
+        term.send(b"/secret SYNTHETIC_MARKER\r");
+        term.wait("Scope · This project");
+        term.wait("Enter Save locally");
+        term.send(b"\x1b[200~synthetic-pty-placeholder\x1b[201~");
+        term.wait("••");
+        term.send(b"\t\r");
+        term.wait("All projects");
+        term.resize(29, 112);
+        term.wait("Scope · All projects");
+        term.wait("Enter Save locally");
+        assert!(store.list_global().unwrap().is_empty());
+        assert!(store.resolve(&project).unwrap().is_empty());
+        term.send(b"\t");
+        term.wait("This project");
+        term.send(b"\r");
+        term.wait(if mini {
+            "Scrollback on"
+        } else {
+            "Project secret saved"
+        });
+        term.shutdown();
+        assert!(store.list_global().unwrap().is_empty());
+        assert_eq!(
+            store.resolve(&project).unwrap()["SYNTHETIC_MARKER"],
+            "synthetic-pty-placeholder"
+        );
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("synthetic-pty-placeholder"));
+        let public = Pty::primary(&term.bytes);
+        for marker in [
+            "SYNTHETIC_MARKER",
+            "Scope · All projects",
+            "Save a shell secret",
+        ] {
+            assert!(!public.contains(marker), "{public}");
+        }
+    }
+}
+
+#[test]
+fn terminal_typeahead_cannot_save_a_private_transcript() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let folder = paths.data_dir.join("exports");
+        term.send(b"/export\r");
+        term.wait("Enter review");
+        term.send(b"\r\x19");
+        // Ratatui skips the 'a' shared with "format" and can move over
+        // unchanged spaces. Verify the delta and the entire forced frame.
+        term.wait("Ctrl+Y s");
+        term.wait("ve");
+        term.wait(" Backspace edit");
+        term.wait("\x1b[?25l");
+        term.resize(29, 112);
+        term.wait("Save this transcript?");
+        term.wait("Ctrl+Y save");
+        assert!(!folder.exists());
+        term.send(b"\x19");
+        term.wait("Saved to");
+        term.wait("Enter or Esc to close");
+        term.wait("\x1b[?25l");
+        term.resize(28, 108);
+        term.wait("Transcript saved");
+        term.wait("Enter or Esc to close");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b");
+        if mini {
+            term.wait("Scrollback on");
+        } else {
+            term.wait("\x1b[?25h");
+            term.resize(30, 120);
+            term.wait("RECENT_REPLY");
+        }
+        term.shutdown();
+        let mut files = fs::read_dir(folder).unwrap();
+        let saved = files.next().unwrap().unwrap();
+        assert!(files.next().is_none());
+        assert!(fs::read_to_string(saved.path())
+            .unwrap()
+            .contains("RECENT_REPLY"));
+        let public = Pty::primary(&term.bytes);
+        for marker in [
+            "Save this transcript?",
+            "Ctrl+Y save",
+            "Transcript saved",
+            "/exports/",
+        ] {
+            assert!(!public.contains(marker), "{public}");
+        }
+    }
+}
+
 #[test]
 fn terminal_project_approvals_require_visible_confirmation_and_stay_out_of_scrollback() {
     use opencode_core::{PermissionAction, PermissionEffect};

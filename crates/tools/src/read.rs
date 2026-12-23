@@ -992,7 +992,13 @@ pub(crate) async fn publish_diagnostics(ctx: &ToolContext, path: &Path) {
     if filter.blocked(&target) || ctx.cancel.is_cancelled() {
         return;
     }
-    let diagnostics = client.diagnostics(path).await;
+    // Diagnostics are optional even after a successful file transaction.
+    // Stop should preserve the completed diff without waiting for the server.
+    let diagnostics = tokio::select! {
+        biased;
+        _ = ctx.cancel.cancelled() => return,
+        result = client.diagnostics(path) => result,
+    };
     ctx.events.publish(AgentEvent::DiagnosticsUpdated {
         session_id: ctx.session_id,
         path: normalize_path(path),
