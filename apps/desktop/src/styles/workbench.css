@@ -32854,6 +32854,40 @@ button.turn-document:focus-visible { outline: 2px solid var(--text-secondary); }
   margin-left: auto;
 }
 
+.fork-picker-guide {
+  margin: 0;
+  padding: 8px 12px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.confirm-dialog.fork-review {
+  min-width: 0;
+  max-width: min(460px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+}
+.fork-review .confirm-actions { flex-wrap: wrap; }
+.fork-contents {
+  max-height: min(200px, 28dvh);
+  overflow: auto;
+  margin-bottom: 12px;
+  padding: 8px 10px;
+  background: var(--surface-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  font-size: 13px;
+  white-space: pre-wrap;
+  user-select: text;
+}
+.fork-contents p { margin: 4px 0 0; font-size: 12px; }
+@media (max-height: 500px), (max-width: 380px) {
+  .confirm-dialog.fork-review { padding: 12px; }
+  .confirm-dialog.fork-review p { margin-bottom: 8px; font-size: 12px; }
+}
+
 .palette-panel.message-nav {
   width: 520px;
   max-height: min(460px, 72vh);

@@ -25,7 +25,7 @@ fn clip() -> AttachmentInput {
     }
 }
 
-fn part() -> MessagePart {
+pub(super) fn part() -> MessagePart {
     MessagePart::recording("audio/wav", encode_base64(WAVE), clip().name)
 }
 

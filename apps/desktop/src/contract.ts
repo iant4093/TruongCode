@@ -3348,6 +3348,34 @@ export function forkSessionFromMessage(
   return invoke<WorkspaceSnapshot>('fork_session_from_message', { sessionId, messageId });
 }
 
+/** Both message fields are null for a full copy. Otherwise the named
+ * request is excluded from the fork and reviewed for an unsent draft. */
+export interface SessionForkRequest {
+  workspace: string;
+  session_id: string;
+  session_created_at: number;
+  message_id: string | null;
+  message_created_at: number | null;
+}
+
+export interface SessionForkPreview {
+  ticket: string;
+  copied_messages: number;
+  prompt: MessageDto | null;
+}
+
+export function prepareSessionFork(request: SessionForkRequest): Promise<SessionForkPreview> {
+  return invoke('prepare_session_fork', { request });
+}
+
+export function confirmSessionFork(ticket: string): Promise<WorkspaceSnapshot> {
+  return invoke('confirm_session_fork', { ticket });
+}
+
+export function discardSessionFork(ticket: string): Promise<void> {
+  return invoke('discard_session_fork', { ticket });
+}
+
 export type RewindAction = 'restore' | 'recreate' | 'remove' | 'absent';
 
 export interface SessionRewindPreview {

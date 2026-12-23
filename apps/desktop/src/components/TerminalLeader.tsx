@@ -16,6 +16,7 @@ export function useTerminalLeader(
   terminalId: string | null,
   navigate: (action: TerminalNavigation) => void,
   unavailable: () => void,
+  moveRegion?: (event: globalThis.KeyboardEvent) => boolean,
 ) {
   const [prefix, setPrefix] = useState<Prefix | null>(null);
   const current = useRef<Prefix | null>(null);
@@ -71,6 +72,13 @@ export function useTerminalLeader(
       cancel();
       return;
     }
+    if (decision.kind === 'region') {
+      cancel();
+      if (!moveRegion?.(event.nativeEvent)) unavailable();
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
     event.preventDefault();
     event.stopPropagation();
     if (decision.kind === 'ignoreRepeat') return;
@@ -92,7 +100,7 @@ export function useTerminalLeader(
   const hint = prefix && config && terminalId ? (
     <div className="terminal-leader" role="status" aria-live="polite">
       <strong>Terminal leader</strong>
-      {terminalLeaderHints(config.keymap).map(({ key, label }) => (
+      {terminalLeaderHints(config.keymap, !!moveRegion).map(({ key, label }) => (
         <span key={label}><kbd>{key}</kbd> {label}</span>
       ))}
     </div>

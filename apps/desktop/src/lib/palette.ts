@@ -70,6 +70,7 @@ export type PaletteCommandId =
   | 'import-opencode'
   | 'import-opencode-files'
   | 'fork-session'
+  | 'fork-prompt'
   | 'delete-session'
   | 'undo-turn'
   | 'redo-turn'
@@ -181,6 +182,8 @@ export interface PaletteCommandInput {
   hasActiveTab?: boolean;
   closeSessionBlocked?: string;
   importBlocked?: string;
+  forkBlocked?: string;
+  forkPrompt?: { blocked?: string };
   hasOtherTabs?: boolean;
   canReopenTab?: boolean;
   snoozedCount?: number;
@@ -449,8 +452,8 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
       label: 'Fork session',
       description: 'Duplicate thread',
       keywords: ['copy', 'duplicate', 'branch', 'clone', 'fork'],
-      disabled: !hasSession,
-      disabledReason: noSession,
+      disabled: !hasSession || !!input.forkBlocked,
+      disabledReason: noSession ?? input.forkBlocked,
     },
     {
       id: 'delete-session',
@@ -757,6 +760,10 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
   if (input.sessionJobs && hasSession && !input.worker && !input.shellMode) {
     add('session-jobs', 'Background jobs', 'Review output or stop a background shell in this chat',
       ['session.jobs', 'bash_output', 'bash_kill', 'processes', 'tasks'], undefined, input.sessionJobs.blocked ?? locked);
+  }
+  if (input.forkPrompt) {
+    add('fork-prompt', 'Fork before prompt…', 'Start a new chat with a previous prompt ready to edit',
+      ['fork', 'branch', 'message', 'copy', 'edit'], undefined, input.forkPrompt.blocked ?? locked);
   }
   if (input.canBackgroundShells && busy && !input.cancelling && !input.worker) {
     add('background-shells', 'Move commands to background', 'Keep running shell commands while the agent continues',

@@ -71,6 +71,17 @@ function fixture() {
         emit(data);
       };
     },
+    shellF6() {
+      const domEvent = new KeyboardEvent('keydown', {
+        key: 'F6', keyCode: 117, ctrlKey: true, bubbles: true, cancelable: true,
+      });
+      area.dispatchEvent(domEvent);
+      if (!guard?.armShellF6(domEvent)) return;
+      return (sequence: string, data = sequence) => {
+        key({ key: sequence, domEvent });
+        emit(data);
+      };
+    },
     press(keyCode: number, data?: string) {
       const domEvent = new KeyboardEvent('keydown', { keyCode, bubbles: true, cancelable: true });
       area.dispatchEvent(domEvent);
@@ -101,6 +112,19 @@ describe('terminal text insertion', () => {
     expect(t.sent).toEqual([
       '\r', '\x1b\r', '\x1b[13;2u', '\r', '\x1b[27;2;13~', '\x1b\r', '\x1b[200~paste\r\x1b[201~', '\r',
     ]);
+    expect(t.reviewed).toEqual([]);
+  });
+
+  it('delivers only the exact legacy Ctrl+F6 sequence as F6 to the same owner', () => {
+    const t = fixture();
+    t.shellF6()?.('\x1b[17;5~');
+    t.shellF6()?.('\x1b[17;5:2~');
+    t.shellF6()?.('\x1b[17;5~', '\x1b[17;6~');
+    t.emit('\x1b[17;5~');
+    const delayed = t.shellF6();
+    t.changeOwner();
+    delayed?.('\x1b[17;5~');
+    expect(t.sent).toEqual(['\x1b[17~', '\x1b[17;5:2~', '\x1b[17;6~', '\x1b[17;5~']);
     expect(t.reviewed).toEqual([]);
   });
 

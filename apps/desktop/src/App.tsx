@@ -78,6 +78,8 @@ import {
   exportSanitizedSessionJson,
   forkSession,
   forkSessionFromMessage,
+  confirmSessionFork,
+  discardSessionFork,
   getAppVersion,
   getComposerMenu,
   listMcpPrompts,
@@ -354,6 +356,8 @@ import { Composer } from './components/Composer';
 import type { FileMentionTarget, PrepareFileMention } from './lib/fileMention';
 import { ShellComposer } from './components/ShellComposer';
 import { ForkOrigin } from './components/ForkOrigin';
+import { ForkPicker } from './components/ForkPicker';
+import { forkMenu, forkReviewError, matchesFork, type ForkMenu, type ReviewedFork } from './lib/forkPrompt';
 import { canOpenFork, FORK_DISCONNECTED, forgetFork, forkLinks, type ForkScope } from './lib/forkOrigin';
 import { displayedWorkerOwner, sameWorkerOwner, workerOwner, type WorkerOwner } from './lib/workerActivity';
 import { useWorkerLaunches } from './lib/workerLaunches';
@@ -1349,8 +1353,8 @@ interface AppState {
   importing: SessionImport | null;
   resyncing: boolean;
   keepPromptFocus?: boolean;
-  /** T36: message fork in flight (the selected message id), null when idle. */
-  forkingMessageId: string | null;
+  /** An active display-changing fork. One reply can adopt one exact owner. */
+  forkRequest: symbol | null;
   /** T78: sessions with a targeted background Stop in flight ("Stopping…"). */
   stoppingSessionIds: string[];
   /** Current window's verified failed unread turns, bounded by open tabs. */
@@ -1386,7 +1390,7 @@ interface AppState {
   navigation: NavigationHistory;
   navigating: boolean;
   mcpPickerOpen: boolean;
-  messageNavSession: { id: string; rows: PromptRow[]; anchor: HTMLElement | null } | null;
+  messageNavSession: { id: string; rows: PromptRow[]; anchor: HTMLElement | null; fork?: ForkMenu } | null;
   artifactLibrary: ArtifactOwner | null;
   workerActivity: { owner: WorkerOwner; anchor: HTMLElement; revision: number } | null;
   sessionJobs: SessionJobsReview | null;
@@ -1681,7 +1685,7 @@ function sessionImportBlocked(s: AppState): string | undefined {
   // Exclude only the lock for the picker or review currently being checked.
   if (sectionActionBlocked(s.importing ? { ...s, importing: null } : s) || s.tabSectionDialog ||
       s.setupFromComposer || s.secretReview || s.openCodeImport || s.selection || s.switchingEffort ||
-      s.forkingMessageId || s.compacting || s.rewinding || s.undoing || s.redoing ||
+      s.forkRequest || s.compacting || s.rewinding || s.undoing || s.redoing ||
       (board.activeSessionId && s.pendingDelete?.hiddenIds.includes(board.activeSessionId))) {
     return 'Finish the current action first';
   }
@@ -1782,7 +1786,7 @@ function questionObscured(cur: AppState): boolean {
 function selectionTransition(cur: AppState, restoring = false): boolean {
   return displayTransitionLocked(cur, restoring) || cur.view !== 'workbench' || cur.shellMode ||
     cur.sendingTurnId !== null || cur.compacting || cur.rewinding || cur.undoing || cur.redoing ||
-    cur.worktreeBusy !== null || cur.forkingMessageId !== null ||
+    cur.worktreeBusy !== null || cur.forkRequest !== null ||
     (cur.board.activeSessionId !== null && !!cur.pendingDelete?.hiddenIds.includes(cur.board.activeSessionId));
 }
 
@@ -1877,7 +1881,7 @@ function statsBlocked(s: AppState) {
       s.tabSectionDialog || s.workspaceAccessDialog || s.snoozeDialog || s.permissionPending ||
       s.secretEditor || s.secretReview || s.setupFromComposer || s.sendingTurnId || s.findOpen || s.selection ||
       s.switchingEffort || s.worktreeBusy || s.undoing || s.redoing || s.rewinding || s.compacting || s.enablingEditing ||
-      s.forkingMessageId || (board.activeSessionId && s.pendingDelete?.hiddenIds.includes(board.activeSessionId))) {
+      s.forkRequest || (board.activeSessionId && s.pendingDelete?.hiddenIds.includes(board.activeSessionId))) {
     return 'Another action is in progress';
   }
 }
@@ -1933,7 +1937,7 @@ function workerReviewBlocked(s: AppState, reviewing = false) {
     s.pinFolderDialog || s.tabSectionDialog || s.workspaceAccessDialog || s.snoozeDialog || s.permissionPending ||
     s.secretEditor || s.secretReview || s.setupFromComposer || s.sendingTurnId || s.findOpen || s.selection ||
     s.switchingEffort || s.worktreeBusy || s.undoing || s.redoing || s.rewinding || s.compacting || s.enablingEditing ||
-    s.forkingMessageId || (s.board.activeSessionId && s.pendingDelete?.hiddenIds.includes(s.board.activeSessionId)));
+    s.forkRequest || (s.board.activeSessionId && s.pendingDelete?.hiddenIds.includes(s.board.activeSessionId)));
 }
 
 function messageNavAvailable(s: AppState) {
@@ -1955,7 +1959,7 @@ function jobsBlocked(s: AppState, reviewing = false): string | undefined {
   if (s.phase !== 'ready' || s.setupReconfigure || s.setupFromComposer || s.workspaceBusy || s.workspaceOpen ||
       s.pendingSessionId || s.navigating || s.selection || s.switchingEffort || s.board.cancelling ||
       s.deleting || s.moving || s.importing || s.worktreeBusy || s.compacting || s.undoing || s.redoing ||
-      s.rewinding || s.enablingEditing || s.sendingTurnId || s.forkingMessageId || s.secretEditor ||
+      s.rewinding || s.enablingEditing || s.sendingTurnId || s.forkRequest || s.secretEditor ||
       s.pinFolderDialog || s.tabSectionDialog || s.workspaceAccessDialog || s.snoozeDialog || s.permissionPending ||
       s.fast?.status === 'confirming' || s.usageSession || s.diagnostics || s.artifactLibrary ||
       s.fileViewerOpen || s.findOpen || s.quickOpenOpen || s.modelPickerOpen || s.mcpPickerOpen ||
@@ -2183,7 +2187,7 @@ function initialAppState(): AppState {
     redoing: false,
     importing: null,
     resyncing: false,
-    forkingMessageId: null,
+    forkRequest: null,
     stoppingSessionIds: [],
     tabFailures: [],
     backgroundTabs: [],
@@ -2650,7 +2654,12 @@ export function App() {
       if (next.messageNavAnnouncement) next = { ...next, messageNavAnnouncement: null };
     }
     if (next.messageNavSession || pendingPromptJump.current) {
-      if (promptOwnerChanged || !messageNavAvailable(next)) {
+      const fork = next.messageNavSession?.fork;
+      if (promptOwnerChanged || !messageNavAvailable(next) || (fork && (
+          next.board.activeSession !== fork.session || next.board.turns !== previous.board.turns ||
+          changedInputs(previous, next) || next.board.busy || next.board.cancelling || next.shellMode ||
+          next.board.mode !== previous.board.mode || next.board.modelId !== previous.board.modelId ||
+          next.board.agent !== previous.board.agent || next.board.reasoningEffort !== previous.board.reasoningEffort))) {
         pendingPromptJump.current = null;
         next = { ...next, messageNavSession: null };
       } else if (next.messageNavSession && next.messageNavSession === previous.messageNavSession &&
@@ -3067,6 +3076,7 @@ export function App() {
 
   // xterm yields only the configured terminal panel shortcuts to the app.
   const createTerminalRef = useRef<((workspace: string) => void) | null>(null);
+  const terminalInputRef = useRef<((workspace: string) => HTMLTextAreaElement | null) | null>(null);
   const terminalPanelChords = useMemo(
     () => {
       const { bindings } = currentKeymap;
@@ -10488,6 +10498,51 @@ export function App() {
     handleOpenRename();
   }
 
+  function forkInputBlocked(cur: AppState) {
+    return historySwitchBlocked(cur) ?? (cur.historyCursor !== null || cur.historyDraft || cur.fast ||
+      cur.pendingDelete || cur.forkRequest || cur.rejected || cur.attachmentRead ||
+      document.querySelector('[data-source-editor], [data-review-comment-input], .followup-queue-edit-input, .dictation-status')
+      ? 'Finish the current draft or action before forking.' : undefined);
+  }
+
+  function forkPromptBlocked(s: AppState, checkStored = false) {
+    const cur = s.messageNavSession?.fork ? { ...s, messageNavSession: null } : s;
+    const id = cur.board.activeSessionId;
+    if (!id || !cur.board.activeSession || workerParentId(cur.board)) {
+      return 'Open a primary chat first.';
+    }
+    if (cur.board.busy || cur.board.cancelling) return FORK_BUSY_MESSAGE;
+    const blocked = forkInputBlocked(cur);
+    if (blocked) return blocked;
+    if (!primaryComposerAvailable(cur) || cur.setupFromComposer || cur.secretReview || cur.rewinding ||
+        cur.compacting || cur.undoing || cur.redoing || cur.sendingTurnId || firstSendRef.current ||
+        sendInFlightRef.current || mcpPromptBusyRef.current || cur.stoppingSessionIds.includes(id)) {
+      return 'Finish the current action before forking.';
+    }
+    if (queueForSession(queuesRef.current, id).length || queueSteersRef.current.has(id) ||
+        drainingRef.current === queueStorageKey(id) || hiddenDrainInFlightRef.current.has(id) ||
+        pendingDrainRef.current?.sessionId === id || (checkStored && queueForSession(loadQueueStore(), id).length)) {
+      return 'Finish or clear the queued prompts before forking.';
+    }
+  }
+
+  function openForkPicker(anchor: HTMLElement | null) {
+    const cur = ref.current;
+    const blocked = forkPromptBlocked(cur, true);
+    if (blocked) return pushToast('info', blocked);
+    const chat = cur.board.activeSession;
+    const fork = chat && forkMenu(chat, cur.board.workspacePath, cur.board.turns);
+    if (!fork) return pushToast('info', 'Refresh this chat before forking.');
+    pendingPromptJump.current = null;
+    update(s => ({ ...s, messageNavSession: { id: fork.session.id, anchor, rows: fork.rows, fork } }));
+  }
+
+  function ownsForkMenu(menu: ForkMenu) {
+    const cur = ref.current;
+    return cur.messageNavSession?.fork === menu && cur.board.activeSession === menu.session &&
+      cur.board.workspacePath === menu.full.request.workspace && !forkPromptBlocked(cur, true);
+  }
+
   async function handleForkSession(sessionId?: string) {
     let cur = ref.current;
     const target = sessionId ?? cur.board.activeSessionId;
@@ -10499,6 +10554,8 @@ export function App() {
       pushToast('info', 'Session deleted.');
       return;
     }
+    const blocked = forkInputBlocked(cur);
+    if (blocked) return pushToast('info', blocked);
     const inBoard =
       cur.board.sessions.some((entry) => entry.id === target) ||
       cur.board.activeSessionId === target;
@@ -10539,39 +10596,7 @@ export function App() {
       return;
     }
     flushPendingDeltas();
-    update((s) => ({
-      ...s,
-      pendingSessionId: target,
-      sessionMenu: null,
-      projectMenuAnchor: null,
-    }));
-    try {
-      const snapshot = await forkSession(target);
-      lastResyncAtRef.current = Date.now();
-      lastTurnCountRef.current = 0;
-      lastSessionKeyRef.current = null;
-      const nextDraft = draftForSession(snapshot.session?.id ?? null);
-      update((s) => ({
-        ...s,
-        board: stateFromSnapshot(snapshot, undefined, { fresh: true }),
-        draft: nextDraft,
-        historyCursor: null,
-        historyDraft: '',
-        pendingSessionId: null,
-        view: 'workbench',
-        workspaceDock: closeWorkspaceDockTab(s.workspaceDock, 'inspector'),
-        followLatest: true,
-        showJump: false,
-        focusSignal: s.focusSignal + 1,
-      }));
-      void refreshProjects(true);
-      void refreshHomeOverview(true);
-      void refreshComposerMenu(true);
-      pushToast('success', 'Session forked.');
-    } catch (reason) {
-      update((s) => ({ ...s, pendingSessionId: null }));
-      pushToast('error', `Could not fork the session: ${describeError(reason)}`);
-    }
+    await createFork(target);
   }
 
   // T36: fork the conversation through the end of the selected message's turn
@@ -10580,7 +10605,7 @@ export function App() {
   // is refused up front with the same wording the host uses.
   async function handleForkFromMessage(messageId: string) {
     flushPendingDeltas();
-    let cur = ref.current;
+    const cur = ref.current;
     const sessionId = cur.board.activeSessionId;
     if (sessionId === null) {
       pushToast('info', 'Start a conversation before forking.');
@@ -10592,7 +10617,7 @@ export function App() {
     }
     if (
       cur.phase !== 'ready' ||
-      cur.forkingMessageId !== null ||
+      cur.forkRequest !== null ||
       cur.rewinding ||
       cur.pendingSessionId !== null ||
       cur.resyncing ||
@@ -10606,38 +10631,86 @@ export function App() {
     ) {
       return;
     }
-    update((s) => ({
-      ...s,
-      pendingSessionId: sessionId,
-      forkingMessageId: messageId,
+    await createFork(sessionId, messageId);
+  }
+
+  /** A reviewed fork, an existing through-turn copy and a whole-session
+   * copy all switch the active chat. Lock the editor until the host replies. */
+  async function createFork(
+    sessionId: string, messageId?: string, reviewed?: { menu: ForkMenu; review: ReviewedFork },
+  ) {
+    const blocked = forkInputBlocked(ref.current);
+    if (blocked || (reviewed && !ownsForkMenu(reviewed.menu))) {
+      if (reviewed) {
+        void discardSessionFork(reviewed.review.ticket).catch(() => {});
+        closeMessageNav();
+      }
+      pushToast('info', blocked ?? 'The chat changed. Review the fork again.');
+      return;
+    }
+    const token = Symbol();
+    const mount = replyMount.current;
+    update(s => ({
+      ...s, pendingSessionId: sessionId, forkRequest: token, messageNavSession: null,
+      sessionMenu: null, projectMenuAnchor: null,
     }));
+    const origin = ref.current;
+    function current() {
+      const now = ref.current;
+      return mount === replyMount.current && now.forkRequest === token && now.pendingSessionId === sessionId &&
+        now.composerOwner === origin.composerOwner && now.composerRevision === origin.composerRevision &&
+        now.preferences.activeTabId === origin.preferences.activeTabId && sameComposerOrigin(origin.board, now.board) &&
+        now.board.activeSession?.created_at === origin.board.activeSession?.created_at &&
+        (!reviewed || (now.board.turns === origin.board.turns &&
+          !forkPromptBlocked({ ...now, pendingSessionId: null, forkRequest: null }, true)));
+    }
     try {
-      const snapshot = await forkSessionFromMessage(sessionId, messageId);
+      const snapshot = reviewed ? await confirmSessionFork(reviewed.review.ticket)
+        : messageId !== undefined ? await forkSessionFromMessage(sessionId, messageId) : await forkSession(sessionId);
+      if (!current()) return;
+      const id = snapshot.session?.id;
+      if (reviewed && (!id || !matchesFork(reviewed.menu, reviewed.review, snapshot, origin.board.mode) ||
+          snapshot.model_id !== origin.board.modelId || snapshot.agent !== origin.board.agent ||
+          origin.board.sessions.some(row => row.id === id) || draftForSession(id) || draftForSessionId(loadDrafts(), id) ||
+          queueForSession(queuesRef.current, id).length || queueForSession(loadQueueStore(), id).length)) {
+        pushToast('error', 'Could not verify the new chat. The draft was not restored.');
+        return;
+      }
+      const board = stateFromSnapshot(snapshot, undefined, { fresh: true });
+      if (board.activeSessionId) {
+        transcriptPlaces.forget(board.workspacePath, [board.activeSessionId]);
+        promptFolds.forget(board.workspacePath, [board.activeSessionId]);
+      }
+      const draft = reviewed?.review.draft ?? draftForSession(id ?? null);
       lastResyncAtRef.current = Date.now();
       lastTurnCountRef.current = 0;
       lastSessionKeyRef.current = null;
-      const nextDraft = draftForSession(snapshot.session?.id ?? null);
-      update((s) => ({
-        ...s,
-        board: stateFromSnapshot(snapshot, undefined, { fresh: true }),
-        draft: nextDraft,
-        historyCursor: null,
-        historyDraft: '',
-        forkingMessageId: null,
-        pendingSessionId: null,
-        view: 'workbench',
+      update(s => ({
+        ...s, board, draft, historyCursor: null, historyDraft: '', forkRequest: null,
+        pendingSessionId: null, view: 'workbench',
         workspaceDock: closeWorkspaceDockTab(s.workspaceDock, 'inspector'),
-        followLatest: true,
-        showJump: false,
-        focusSignal: s.focusSignal + 1,
+        followLatest: true, showJump: false, focusSignal: s.focusSignal + 1,
       }));
+      // A chat change always clears the original tray. Install only this
+      // receipt's verified files, synchronously after that owner change.
+      const files = reviewed?.review.pendingAttachments;
+      if (files?.length) {
+        update(s => s.board.activeSessionId === id && s.draft === draft && !s.pendingAttachments.length
+          ? { ...s, pendingAttachments: files } : s);
+      }
       void refreshProjects(true);
       void refreshHomeOverview(true);
       void refreshComposerMenu(true);
-      pushToast('success', FORKED_TOAST);
+      pushToast('success', reviewed?.review.choice.prompt ? 'Fork opened. Edit your draft before sending.'
+        : messageId !== undefined ? FORKED_TOAST : 'Session forked.');
     } catch (reason) {
-      update((s) => ({ ...s, forkingMessageId: null, pendingSessionId: null }));
-      pushToast('error', forkFailureMessage(describeError(reason)));
+      if (current()) pushToast('error', reviewed ? forkReviewError(reason, true)
+        : messageId !== undefined ? forkFailureMessage(describeError(reason))
+        : `Could not fork the session: ${describeError(reason)}`);
+    } finally {
+      if (mount === replyMount.current && ref.current.forkRequest === token) {
+        update(s => ({ ...s, forkRequest: null, pendingSessionId: s.pendingSessionId === sessionId ? null : s.pendingSessionId }));
+      }
     }
   }
 
@@ -10646,7 +10719,7 @@ export function App() {
     const idle = s.rewindTarget ? { ...s, rewindTarget: null } : s;
     return workbenchInputAvailable(idle) && !idle.shellMode && !idle.secretReview && !idle.attachmentRead &&
       !idle.setupFromComposer && !idle.pendingDelete && !idle.compacting && !idle.undoing && !idle.redoing &&
-      !idle.forkingMessageId && !idle.sendingTurnId;
+      !idle.forkRequest && !idle.sendingTurnId;
   }
 
   function rewindBlock(s: AppState, checkStored = false, displayedRuns?: readonly string[]): string | undefined {
@@ -15046,6 +15119,14 @@ export function App() {
       case 'redo-turn':
         openTurnCommand(id === 'undo-turn' ? 'undo' : 'redo', 'palette');
         return;
+      case 'fork-prompt': {
+        if (!cur.paletteOpen || !cur.paletteTurns || cur.paletteTurns !== state.paletteTurns ||
+            !sameComposerOrigin(state.board, cur.board)) return;
+        const anchor = paletteReturnFocusRef.current;
+        closePalette(false);
+        openForkPicker(anchor);
+        return;
+      }
       case 'background-shells': {
         if (!cur.paletteOpen || !cur.paletteShells || cur.paletteShells !== state.paletteShells) return;
         closePalette(false);
@@ -16135,13 +16216,15 @@ export function App() {
   // closures are read through actionsRef (updated on every render).
   const handleReviewDraft = useCallback((request: TurnRequest) =>
     actionsRef.current.reviewRequestDraft(request), []);
-  const handleForkHere = useCallback((messageId: string) => {
-    actionsRef.current.handleForkFromMessage(messageId);
-  }, []);
   // A stale menu cannot reuse an anchor in a different chat or tab.
   const historyOwner = state.composerOwner;
   const historyTab = state.preferences.activeTabId;
   const historyCreatedAt = state.board.activeSession?.created_at;
+  const handleForkHere = useCallback((messageId: string) => {
+    const cur = ref.current;
+    if (cur.composerOwner === historyOwner && cur.preferences.activeTabId === historyTab &&
+        cur.board.activeSession?.created_at === historyCreatedAt) actionsRef.current.handleForkFromMessage(messageId);
+  }, [historyOwner, historyTab, historyCreatedAt]);
   const handleRewindHere = useCallback((messageId: string, mode?: 'undo') => {
     const cur = ref.current;
     if (cur.composerOwner === historyOwner && cur.preferences.activeTabId === historyTab &&
@@ -16418,6 +16501,7 @@ export function App() {
   // overwritten until the user edits, sends, or switches sessions.
   const handleDraftChange = useCallback((input: string, media?: MediaChange, edit?: DirectoryEdit) => {
     const current = ref.current;
+    if (current.forkRequest) return;
     if (edit && (edit.before !== current.draft || state.composerOwner !== current.composerOwner ||
         state.preferences.activeTabId !== current.preferences.activeTabId ||
         (edit.files && edit.files !== current.composerMenu?.files))) return;
@@ -16843,6 +16927,12 @@ export function App() {
         pushToast('info', 'Send or remove staged context before switching chats.');
         return;
       }
+      if (command.name === 'fork') {
+        // The slash menu can be opened by a bare '/' while an earlier
+        // draft is parked. Leave that draft alone if the switch is blocked.
+        const blocked = forkInputBlocked({ ...cur, draft: '', fast: null });
+        if (blocked) return pushToast('info', blocked);
+      }
       if (command.name === 'fast' || command.name === 'speed') {
         if (fastTarget(cur.board)) toggleFast(true);
         else pushToast('info', 'Fast mode is unavailable for this model.');
@@ -16925,7 +17015,13 @@ export function App() {
       openPalette();
       return;
     }
-    resetDraft();
+    if (name === 'fork' && isPrivatePrefix(cur.draft)) {
+      const parked = draftForSession(cur.board.activeSessionId);
+      update(s => ({ ...s, draft: isPrivatePrefix(parked) || isPrivateCommand(parked) ? '' : parked,
+        focusSignal: s.focusSignal + 1 }));
+    } else {
+      resetDraft();
+    }
     switch (name) {
       case 'compact':
         void handleCompact();
@@ -18007,8 +18103,7 @@ export function App() {
     const zoomStep = fixedZoomStep(event, IS_MAC_PLATFORM);
     const swallowReload = matchesFixedReloadSwallow(event, IS_MAC_PLATFORM);
     if (action === null && fixedTab === null && zoomStep === null && !swallowReload) {
-      if (event.key === 'F6' && !cur.findOpen && canUseWorkbenchOverlay() &&
-          moveTranscriptFocus(event, scrollerRef.current, keymap)) return;
+      if (event.key === 'F6' && moveWorkbenchFocus(event)) return;
       // No screen shortcut matched. Swallow the old default chords of editable
       // actions so an unbound/rebound key never falls through to the WebView
       // (native find/print/close/reload) — the old binding simply does nothing.
@@ -19769,6 +19864,15 @@ export function App() {
   const canGoForward = historyTarget(state, 'forward') !== null;
   const leaderEnabled = !!currentKeymap.bindings.terminalLeader.length && terminalLeaderAvailable(state);
   const terminalOwner = useMemo(() => terminalChat(board.activeSession), [board.activeSession]);
+  const moveWorkbenchFocus = useCallback((event: KeyboardEvent) => {
+    const cur = ref.current;
+    if (cur.findOpen || !canUseWorkbenchOverlay()) return false;
+    const terminal = terminalLeaderAvailable(cur) && !cur.workspaceBusy &&
+      cur.board.workspacePath === board.workspacePath && cur.board.activeSessionId === board.activeSessionId &&
+      cur.preferences.keymapOverrides === state.preferences.keymapOverrides
+      ? terminalInputRef.current?.(cur.board.workspacePath) : null;
+    return moveTranscriptFocus(event, scrollerRef.current, keymapFor(cur), terminal);
+  }, [currentKeymap, state.preferences.keymapOverrides, board.workspacePath, board.activeSessionId]);
   const terminalLeader = useMemo<TerminalLeaderConfig | undefined>(() => {
     if (!leaderEnabled) return undefined;
     const origin = { workspacePath: board.workspacePath, activeSessionId: board.activeSessionId };
@@ -19872,6 +19976,9 @@ export function App() {
     } : undefined,
     titleGenerationBlocked: titleGenerationBlocked(state),
     importBlocked: importBlockReason({ ...state, paletteOpen: false }),
+    forkBlocked: forkInputBlocked(state),
+    forkPrompt: paletteScope && state.view === 'workbench' && board.activeSession && !workerParent
+      ? { blocked: state.paletteTurns ? forkPromptBlocked(paletteScope) : 'Reopen the palette for this chat' } : undefined,
     shellMode: state.shellMode,
     promptModeBlocked: state.shellMode ? undefined : shellModeBlocked(state),
     hints: shortcuts,
@@ -21670,7 +21777,8 @@ export function App() {
               cancelling={board.cancelling}
               statusText={statusText}
               canSend={canSend}
-              locked={state.resyncing}
+              locked={state.resyncing || !!state.forkRequest}
+              lockedStatus={state.forkRequest ? 'Creating the fork…' : undefined}
               keepFocusWhileLocked={state.resyncing && state.keepPromptFocus}
               focusSignal={editorFocusSignal}
               mode={board.mode}
@@ -22298,6 +22406,8 @@ export function App() {
               toggleChords={terminalPanelChords}
               keymap={currentKeymap}
               newTabRef={createTerminalRef}
+              inputRef={coveredWorkbench ? undefined : terminalInputRef}
+              onMoveRegion={moveWorkbenchFocus}
               newTabShortcut={shortcuts.newTerminal}
               newTabAria={shortcutAriaMap?.newTerminal}
               leader={terminalLeader}
@@ -22815,7 +22925,19 @@ export function App() {
           }}
         />
       )}
-      {state.messageNavSession && (
+      {state.messageNavSession?.fork ? (
+        <ForkPicker
+          key={state.messageNavSession.id}
+          menu={state.messageNavSession.fork}
+          pickerKeymap={currentKeymap}
+          current={() => !!state.messageNavSession?.fork && ownsForkMenu(state.messageNavSession.fork)}
+          onDismiss={() => closeMessageNav()}
+          onCreate={review => {
+            const menu = state.messageNavSession?.fork;
+            if (menu) void createFork(menu.session.id, undefined, { menu, review });
+          }}
+        />
+      ) : state.messageNavSession && (
         <MessageNav
           key={state.messageNavSession.id}
           pickerKeymap={currentKeymap}

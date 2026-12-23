@@ -63,6 +63,7 @@ mod system_tray;
 pub mod terminal;
 pub mod updater;
 mod window_placement;
+mod window_trace;
 pub mod workspace_files;
 pub mod workspace_watch;
 pub mod worktrees;
@@ -190,15 +191,7 @@ use std::sync::Arc;
 
 use tauri::Manager;
 
-/// Opt-in native window diagnostics. Only fixed stage names are written
-/// to the caller's redirected stderr, never titles, paths or IPC payloads.
-#[cfg(windows)]
-fn trace_window(stage: &'static str) {
-    if std::env::var_os("TRUONGCODE_WINDOW_TRACE").as_deref() == Some(std::ffi::OsStr::new("1")) {
-        use std::io::Write;
-        let _ = writeln!(std::io::stderr().lock(), "tc-window {stage}");
-    }
-}
+use window_trace::stage as trace_window;
 
 /// Build and run the Tauri desktop application.
 ///
@@ -269,10 +262,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             app.manage(remote);
             app.manage(terminals);
             app.manage(browser);
-            #[cfg(windows)]
             trace_window("creating-main");
             create_main_window(app)?;
-            #[cfg(windows)]
             trace_window("setup-complete");
             Ok(())
         })
@@ -289,16 +280,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         ) {
             let _ = window_placement::reveal(handle);
         }
-        #[cfg(windows)]
         if matches!(event, tauri::RunEvent::ExitRequested { .. }) {
             trace_window("exit-requested");
         }
         if let tauri::RunEvent::Exit = event {
-            #[cfg(windows)]
             trace_window("shutdown-started");
             if let Some(runtime) = handle.try_state::<Arc<AppRuntime>>() {
                 tauri::async_runtime::block_on(shutdown_desktop(handle, runtime.inner()));
-                #[cfg(windows)]
                 trace_window("shutdown-finished");
             }
         }
@@ -382,15 +370,14 @@ fn create_main_window<R: tauri::Runtime>(
             }
         })
         .build()?;
-    #[cfg(windows)]
     trace_window("native-ready");
     window_placement::open(&window)?;
+    window_trace::observe_setup(&window);
     let handle = app.handle().clone();
     window.on_window_event(move |event| {
         window_placement::on_event(&handle, event);
         dictation::window_event(&handle, event);
         if matches!(event, tauri::WindowEvent::Destroyed) {
-            #[cfg(windows)]
             trace_window("destroyed");
             chat_window::disconnect(&handle);
             settings_window::disconnect(&handle);
@@ -609,6 +596,9 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             commands::add_global_reference,
             commands::remove_global_reference,
             commands::read_user_draft,
+            commands::prepare_session_fork,
+            commands::confirm_session_fork,
+            commands::discard_session_fork,
             commands::screen_reader_active,
             commands::list_mcp_app_views,
             commands::open_mcp_app_view,

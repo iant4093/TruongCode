@@ -2442,6 +2442,44 @@ pub async fn read_clipboard_text() -> Result<String, String> {
         .map_err(|error| format!("Could not read the clipboard: {error}"))?
 }
 
+/// Select a full copy or a new draft before a specific user message.
+#[tauri::command]
+pub(crate) async fn prepare_session_fork<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    request: crate::app::fork::Request,
+) -> Result<crate::app::fork::Preview, String> {
+    if webview.label() != "main" {
+        return Err("Use the main window to fork a chat.".into());
+    }
+    state.prepare_session_fork(request).await
+}
+
+#[tauri::command]
+pub(crate) async fn confirm_session_fork<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    ticket: uuid::Uuid,
+) -> Result<WorkspaceSnapshot, String> {
+    if webview.label() != "main" {
+        return Err("Use the main window to fork a chat.".into());
+    }
+    state.confirm_session_fork(ticket).await
+}
+
+#[tauri::command]
+pub(crate) async fn discard_session_fork<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    ticket: uuid::Uuid,
+) -> Result<(), String> {
+    if webview.label() != "main" {
+        return Err("Use the main window to fork a chat.".into());
+    }
+    state.discard_session_fork(ticket).await;
+    Ok(())
+}
+
 /// Recheck a single displayed request before the user edits it.
 #[tauri::command]
 pub(crate) async fn read_user_draft<R: tauri::Runtime>(

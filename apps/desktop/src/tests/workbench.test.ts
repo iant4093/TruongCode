@@ -299,6 +299,31 @@ describe('session_created / session_updated events', () => {
     expect(state.turns).toEqual([]);
   });
 
+  it('retains reviewed fork ownership through a late creation event without adopting a stale row', () => {
+    const fork = session({ id: SESSION_ID_2, title: 'Renamed', fork_origin: {
+      session_id: SESSION_ID, boundary: { type: 'before', message_id: MESSAGE_ID }, copied_messages: 0,
+    } });
+    const late = {
+      type: 'session_created', session_id: fork.id, parent_id: null, title: 'Original',
+      workspace_path: '/work/demo', mode: 'build', model_id: fork.model_id, created_at: fork.created_at,
+    } as const;
+    const sessions = [session(), fork];
+    for (const row of [fork, session(), null]) {
+      const opened = stateFromSnapshot(snapshot({ session: row, sessions }));
+      const after = apply(opened, late);
+      expect(after.sessions.find(item => item.id === fork.id)).toEqual(fork);
+      expect(after.activeSession).toEqual(opened.activeSession);
+    }
+    const other = stateFromSnapshot(snapshot({ sessions }));
+    for (const event of [{ ...late, created_at: NOW }, { ...late, parent_id: SESSION_ID }]) {
+      const replaced = apply(other, event);
+      expect(replaced.sessions.find(item => item.id === fork.id)?.fork_origin).toBeFalsy();
+      const visible = apply(stateFromSnapshot(snapshot({ session: fork, sessions })), event);
+      expect(visible.activeSession?.fork_origin).toBeFalsy();
+    }
+    expect(apply(other, { ...late, workspace_path: '/other' })).toBe(other);
+  });
+
   it('updates titles live from session_updated and moves the thread to the top', () => {
     let state = stateFromSnapshot(
       snapshot({

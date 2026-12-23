@@ -32,8 +32,8 @@ const overlays = '[aria-modal="true"], [role="dialog"], [role="alertdialog"], di
 const inactive = '[hidden], [inert], [aria-hidden="true"], [aria-disabled="true"], :disabled';
 const controls = 'button, a[href], [tabindex="0"]';
 
-function focusIn(group: HTMLElement, transcript: HTMLElement): boolean {
-  const candidates = group === transcript ? [transcript] : [
+function focusIn(group: HTMLElement, transcript: HTMLElement | null): boolean {
+  const candidates = group === transcript || group instanceof HTMLTextAreaElement ? [group] : [
     ...group.querySelectorAll<HTMLElement>('[data-session-heading]'),
     ...group.querySelectorAll<HTMLElement>('textarea.composer-input, .chat-window-prompt textarea'),
     ...group.querySelectorAll<HTMLElement>(controls),
@@ -49,25 +49,42 @@ function focusIn(group: HTMLElement, transcript: HTMLElement): boolean {
 
 /** F6 crosses the current chat's regions without changing native Tab order
  * or making every message a tab stop. Never wrap inside the transcript. */
-export function moveTranscriptFocus(event: KeyboardEvent, transcript: HTMLElement | null, bindings?: Bindings): boolean {
+export function moveTranscriptFocus(
+  event: KeyboardEvent, transcript: HTMLElement | null, bindings?: Bindings,
+  terminalInput?: HTMLTextAreaElement | null,
+): boolean {
   if (event.key !== 'F6' || event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229 ||
       event.altKey || event.ctrlKey || event.metaKey || event.getModifierState('AltGraph') ||
-      bindings?.byChord[event.shiftKey ? 'Shift+F6' : 'F6'] || !transcript?.isConnected) return false;
+      bindings?.byChord[event.shiftKey ? 'Shift+F6' : 'F6']) return false;
+  // A new thread has a composer but no transcript yet. It can still share
+  // the cycle with a terminal in the same main workspace.
+  const source = transcript ?? terminalInput?.closest('main.workspace')?.querySelector('.workbench-shell.is-empty');
+  if (!source?.isConnected) return false;
   const target = event.target;
-  const doc = transcript.ownerDocument;
-  const root = transcript.closest('.workbench-shell, .chat-window');
-  if (!(target instanceof HTMLElement) || doc.activeElement !== target || !root?.contains(target) ||
-      transcript.closest(inactive) || target.closest(inactive) || doc.querySelector(overlays) ||
-      target.closest('input, select, [contenteditable], .xterm, .cm-editor, .monaco-editor') ||
+  const doc = source.ownerDocument;
+  const root = source.closest('.workbench-shell, .chat-window');
+  if (!root) return false;
+  // The PTY lives beside the workbench, outside normal transcript groups.
+  // Accept only the current panel's actual input, never a matching textarea
+  // in a message, an inactive split, or another workspace.
+  const workspace = root.closest('main.workspace');
+  const terminal = workspace && terminalInput?.isConnected && !terminalInput.readOnly &&
+    !terminalInput.closest(inactive) && terminalInput.closest('.terminal-panel')?.parentElement === workspace &&
+    terminalInput.closest('.terminal-pane.is-active[data-status="running"]') ? terminalInput : null;
+  const fromTerminal = target === terminal && terminal !== null;
+  if (!(target instanceof HTMLElement) || doc.activeElement !== target || (!fromTerminal && !root.contains(target)) ||
+      source.closest(inactive) || target.closest(inactive) || doc.querySelector(overlays) ||
+      (!fromTerminal && target.closest('input, select, [contenteditable], .xterm, .cm-editor, .monaco-editor')) ||
       doc.getSelection()?.isCollapsed === false) return false;
   if (target instanceof HTMLTextAreaElement &&
-      (!target.matches('.composer-input, .chat-window-prompt textarea') ||
+      ((!fromTerminal && !target.matches('.composer-input, .chat-window-prompt textarea')) ||
         target.selectionStart !== target.selectionEnd)) return false;
 
   const groups = [
     root.querySelector<HTMLElement>('.session-panel-header, .chat-window-tools'),
     transcript,
     root.querySelector<HTMLElement>('.composer-dock, .chat-window-prompt'),
+    terminal,
   ];
   const from = groups.findIndex((group) => group?.contains(target));
   if (from < 0) return false;

@@ -73,6 +73,6 @@ npm run check && npm test
 npm run app:dev
 ```
 
-[CI](https://github.com/iant4093/TruongCode/actions/workflows/ci.yml) tests macOS and Windows, then installs and launches both Windows builds. Each successful push to `main` publishes the installers, CLI archives, `latest.json`, and `SHA256SUMS` on [GitHub Releases](https://github.com/iant4093/TruongCode/releases).
+[CI](https://github.com/iant4093/TruongCode/actions/workflows/ci.yml) tests macOS and Windows, then verifies that each installer opens the provider chooser. Each successful push to `main` publishes the installers, CLI archives, `latest.json`, and `SHA256SUMS` on [GitHub Releases](https://github.com/iant4093/TruongCode/releases).
 
 TruongCode is licensed under the [MIT License](LICENSE).

@@ -23,7 +23,7 @@ export interface TerminalLeaderConfig {
 }
 
 type Decision =
-  | { kind: 'pass' | 'arm' | 'cancel' | 'ignoreRepeat' | 'sendKey' | 'unmatched' | 'abort' }
+  | { kind: 'pass' | 'arm' | 'cancel' | 'ignoreRepeat' | 'sendKey' | 'unmatched' | 'abort' | 'region' }
   | { kind: 'navigate'; action: TerminalNavigation };
 
 /** Interpret only a key from the active, focused terminal's input surface. */
@@ -63,19 +63,54 @@ export function terminalLeaderDecision(
     const action = NAVIGATION.find((name) => name === id);
     return action ? { kind: 'navigate', action } : { kind: 'unmatched' };
   }
+  if (chord === 'F6' || chord === 'Shift+F6') return { kind: 'region' };
   return { kind: 'unmatched' };
 }
 
-export function terminalLeaderHints(map: EffectiveKeymap) {
+/** Keep unmodified F6 reachable. If the user assigned either it or its
+ * Ctrl+F6 alternative, leave forward navigation off in the PTY. */
+export function terminalFocusBindings(map: EffectiveKeymap) {
+  const leader = map.bindings.terminalLeader[0];
+  const ctrl = map.isMac ? 'Ctrl+F6' : 'Mod+F6';
+  const free = (shiftKey: boolean) => leader
+    ? terminalLeaderDecision({ key: 'F6', shiftKey }, map, true).kind === 'region'
+    : !map.byChord[shiftKey ? 'Shift+F6' : 'F6'];
+  const forward = free(false) && (!!leader || !map.byChord[ctrl]);
+  const reverse = free(true);
+  // A user may have given plain F6 to a terminal-local action. In leader
+  // mode Windows assigns Find to the prefix, while macOS keeps direct Find.
+  const bound = map.byChord.F6;
+  const direct = bound === 'toggleTerminal' || bound === 'newTerminal' ||
+    (bound === 'findInSession' && (!leader || map.isMac));
+  const shell = !map.byChord[ctrl] && ((!leader && forward) || direct);
+  if (!forward && !reverse && !shell) return;
+  const directions = [forward && 'F6', reverse && 'Shift+F6'].filter((key): key is string => !!key);
+  const prefix = leader ? formatChord(leader, map.isMac) + ' then ' : '';
+  const focus = directions.map(key => prefix + formatChord(key, map.isMac) +
+    (key === 'F6' ? ' moves to the next region.' : ' moves to the previous region.')).join(' ');
+  const shellHint = shell ? 'Ctrl+F6 sends F6 to the terminal.'
+    : direct ? '' : 'F6 goes directly to the terminal.';
+  return {
+    leader, forward, reverse, shell,
+    chords: [...(leader ? [leader] : directions), ...(shell ? [ctrl] : [])],
+    hint: [focus, shellHint].filter(Boolean).join(' '), shellHint,
+  };
+}
+
+export function terminalLeaderHints(map: EffectiveKeymap, regions = false) {
   const commands: [KeymapActionId, string][] = [
     ['terminalLeader', 'Send key'], ['commandPalette', 'Palette'], ['quickOpen', 'Quick Open'],
     ['findInSession', 'Find'], ['toggleTerminal', 'Hide terminal'],
   ];
-  return commands.flatMap(([id, label]) => {
+  const commandsAndKeys = commands.flatMap(([id, label]) => {
     const chord = map.bindings[id][0];
     if (!chord) return [];
     const key = id !== 'terminalLeader' && /^Mod\+(?:Shift\+)?[A-Z]$/.test(chord)
       ? chord.slice(4) : chord;
     return [{ key: formatChord(key, map.isMac), label }];
-  }).concat({ key: 'Esc', label: 'Cancel' });
+  });
+  const focus = regions && terminalFocusBindings(map);
+  if (focus && focus.forward) commandsAndKeys.push({ key: 'F6', label: 'Next region' });
+  if (focus && focus.reverse) commandsAndKeys.push({ key: formatChord('Shift+F6', map.isMac), label: 'Previous region' });
+  return commandsAndKeys.concat({ key: 'Esc', label: 'Cancel' });
 }

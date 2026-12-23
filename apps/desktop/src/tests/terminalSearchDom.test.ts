@@ -516,7 +516,7 @@ describe('keyboard selection inside xterm', () => {
   });
 });
 
-describe('modified Enter in the terminal', () => {
+describe('xterm key encoding and workbench focus', () => {
   const enter = { key: 'Enter', code: 'Enter', keyCode: 13 };
   const shifted = { ...enter, shiftKey: true };
   let flushPreedit: (() => void) | undefined;
@@ -538,11 +538,13 @@ describe('modified Enter in the terminal', () => {
         },
       });
       area.addEventListener('keydown', event => {
-        if (this.keyHandler?.(event) === false || event.key !== 'Enter' ||
+        if (this.keyHandler?.(event) === false || !['Enter', 'F6'].includes(event.key) ||
             event.isComposing || event.keyCode === 229) return;
         flushPreedit?.();
         event.preventDefault();
-        const key = event.altKey ? '\x1b\r' : '\r';
+        const key = event.key === 'F6'
+          ? event.ctrlKey ? '\x1b[17;5~' : event.shiftKey ? '\x1b[17;2~' : '\x1b[17~'
+          : event.altKey ? '\x1b\r' : '\r';
         notify?.({ key, domEvent: event });
         this.dataCb?.(key);
       });
@@ -556,6 +558,104 @@ describe('modified Enter in the terminal', () => {
     act(() => field.focus());
     return field;
   }
+
+  const f6 = { key: 'F6', code: 'F6', keyCode: 117 };
+  function regions() {
+    return {
+      inputRef: { current: null as null | ((workspace: string) => HTMLTextAreaElement | null) },
+      onMoveRegion: vi.fn(() => true),
+      keymap: effectiveKeymap({}, false),
+    };
+  }
+
+  it('offers only the active input and never sends a consumed F6 gesture to either shell', async () => {
+    const props = regions();
+    const workspace = '/work/project';
+    render(props);
+    await flush();
+    const field = input();
+    const source = props.inputRef.current!;
+    expect(source(workspace)).toBe(field);
+    expect(source('/work/other')).toBeNull();
+    expect(byTestId('terminal-pane')?.getAttribute('aria-keyshortcuts')).toBe('F6 Shift+F6 Control+F6');
+    expect(byTestId('terminal-hide-button')?.title).toContain('Ctrl+F6');
+    dispatchKey(field, f6);
+    dispatchKey(field, { ...f6, repeat: true });
+    dispatchKey(field, { ...f6, shiftKey: true });
+    dispatchKey(field, { ...f6, isComposing: true });
+    dispatchKey(field, { ...f6, keyCode: 229 });
+    expect(props.onMoveRegion).toHaveBeenCalledTimes(2);
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+    dispatchKey(field, { ...f6, ctrlKey: true });
+    dispatchKey(field, { ...f6, repeat: true });
+    expect(contractMock.writeTerminal).toHaveBeenCalledExactlyOnceWith('term-1', '\x1b[17~');
+    clickTestId('terminal-new-tab');
+    await flush();
+    const second = input(1);
+    expect(source(workspace)).toBeNull();
+    expect(props.inputRef.current?.(workspace)).toBe(second);
+    dispatchKey(field, f6);
+    dispatchKey(second, { ...f6, repeat: true });
+    expect(props.onMoveRegion).toHaveBeenCalledTimes(2);
+    expect(contractMock.writeTerminal).toHaveBeenCalledOnce();
+    await openSearchViaButton();
+    expect(props.inputRef.current?.(workspace)).toBeNull();
+    expect(document.activeElement).toBe(searchInput());
+    dispatchKey(second, f6);
+    expect(document.activeElement).toBe(searchInput());
+    expect(props.onMoveRegion).toHaveBeenCalledTimes(2);
+    expect(contractMock.writeTerminal).toHaveBeenCalledOnce();
+  });
+
+  it('leaves direct F6 in leader mode with the program and offers both prefixed directions', async () => {
+    const props = regions();
+    const leader = { keymap: effectiveKeymap({ terminalLeader: ['F2'] }, false), available: () => true, run: vi.fn() };
+    render({ ...props, keymap: leader.keymap, leader });
+    await flush();
+    const field = input();
+    expect(byTestId('terminal-pane')?.getAttribute('aria-keyshortcuts')).toBe('F2');
+    expect(byTestId('terminal-pane')?.getAttribute('aria-description')).toContain('F2 then F6');
+    dispatchKey(field, f6);
+    dispatchKey(field, { ...f6, ctrlKey: true });
+    for (const shiftKey of [false, true]) {
+      dispatchKey(field, { key: 'F2', code: 'F2' });
+      expect(container.querySelector('.terminal-leader')?.textContent).toContain('Previous region');
+      dispatchKey(field, { ...f6, shiftKey });
+      expect(container.querySelector('.terminal-leader')).toBeNull();
+    }
+    expect(props.onMoveRegion).toHaveBeenCalledTimes(2);
+    expect(leader.run).not.toHaveBeenCalled();
+    expect(contractMock.writeTerminal.mock.calls).toEqual([['term-1', '\x1b[17~'], ['term-1', '\x1b[17;5~']]);
+  });
+
+  it('keeps a user-assigned Find on F6 and refuses focus and shell F6 while blocked', async () => {
+    const props = regions();
+    render({ ...props, pasteBlocked: true });
+    await flush();
+    const field = input();
+    expect(props.inputRef.current?.('/work/project')).toBeNull();
+    dispatchKey(field, f6);
+    dispatchKey(field, { ...f6, ctrlKey: true });
+    render({ ...props, keymap: effectiveKeymap({ findInSession: ['F6'] }, false) });
+    dispatchKey(field, f6);
+    await flush();
+    expect(document.activeElement).toBe(searchInput());
+    expect(props.onMoveRegion).not.toHaveBeenCalled();
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+  });
+
+  it('keeps shell F6 discoverable without offering to enter a covered workbench', async () => {
+    const props = regions();
+    render({ ...props, inputRef: undefined });
+    await flush();
+    const field = input();
+    expect(byTestId('terminal-pane')?.getAttribute('aria-keyshortcuts')).toBe('Control+F6');
+    expect(byTestId('terminal-hide-button')?.title).not.toContain('region');
+    expect(byTestId('terminal-hide-button')?.title).toContain('Ctrl+F6');
+    dispatchKey(field, { ...f6, ctrlKey: true });
+    expect(contractMock.writeTerminal).toHaveBeenCalledExactlyOnceWith('term-1', '\x1b[17~');
+    expect(props.onMoveRegion).not.toHaveBeenCalled();
+  });
 
   it.each(['normal', 'alternate'] as const)('keeps other Return chords intact in %s', async mode => {
     render();

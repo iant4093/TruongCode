@@ -4,9 +4,36 @@ import {
   sanitizeKeymapOverrides, validateChordForBinding,
 } from '../lib/keymap';
 import { parsePreferences } from '../lib/preferences';
-import { terminalLeaderDecision, terminalLeaderHints } from '../lib/terminalLeader';
+import { terminalFocusBindings, terminalLeaderDecision, terminalLeaderHints } from '../lib/terminalLeader';
 
 const ctrlY = { key: 'y', code: 'KeyY', ctrlKey: true };
+
+it('uses regions only on unclaimed F6 chords and keeps shell F6 reachable', () => {
+  for (const mac of [false, true]) {
+    const plain = terminalFocusBindings(effectiveKeymap({}, mac));
+    expect(plain).toMatchObject({ forward: true, reverse: true, shell: true });
+    expect(plain?.chords).toEqual(['F6', 'Shift+F6', mac ? 'Ctrl+F6' : 'Mod+F6']);
+    expect(plain?.hint).toContain('Ctrl+F6');
+    const reserved = terminalFocusBindings(effectiveKeymap({ findInSession: ['Ctrl+F6'] }, mac));
+    expect(reserved).toMatchObject({ forward: false, reverse: true, shell: false });
+    expect(reserved?.chords).toEqual(['Shift+F6']);
+    const map = effectiveKeymap({ terminalLeader: ['F2'] }, mac);
+    expect(terminalFocusBindings(map)).toMatchObject({ forward: true, reverse: true, shell: false, chords: ['F2'] });
+    for (const shiftKey of [true, false]) {
+      const event = { key: 'F6', shiftKey };
+      expect(terminalLeaderDecision(event, map, false).kind).toBe('pass');
+      expect(terminalLeaderDecision(event, map, true).kind).toBe('region');
+      expect(terminalLeaderDecision({ ...event, repeat: true }, map, true).kind).toBe('ignoreRepeat');
+    }
+    const custom = effectiveKeymap({ terminalLeader: ['F2'], quickOpen: ['F6'] }, mac);
+    expect(terminalLeaderDecision({ key: 'F6' }, custom, true)).toEqual({ kind: 'navigate', action: 'quickOpen' });
+    expect(terminalLeaderHints(custom, true).map(row => row.label)).not.toContain('Next region');
+    expect(terminalLeaderHints(custom, true).map(row => row.label)).toContain('Previous region');
+    const direct = effectiveKeymap({ terminalLeader: ['F2'], findInSession: ['F6'] }, mac);
+    expect(terminalFocusBindings(direct)?.shell).toBe(mac);
+    expect(terminalFocusBindings(direct)?.shellHint).toContain(mac ? 'Ctrl+F6' : 'directly');
+  }
+});
 
 it('keeps terminal leader off and outside global key handling, and saves one canonical key', () => {
   for (const mac of [false, true]) {

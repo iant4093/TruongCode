@@ -126,11 +126,11 @@ import {
   selectionIntersectsTerminal, terminalSelection, windowsSelectionCopy, type TerminalSelection,
 } from '../lib/terminalSelection';
 import { TerminalSelectionKeys } from '../lib/terminalSelectionKeys';
-import { ariaKeyshortcuts, eventMatchesChords, type EffectiveKeymap } from '../lib/keymap';
+import { ariaKeyshortcuts, chordFromEvent, eventMatchesChords, type EffectiveKeymap } from '../lib/keymap';
 import {
   promptBindingFree, promptShortcut, terminalPrompts, type TerminalPrompts,
 } from '../lib/terminalPrompts';
-import type { TerminalLeaderConfig } from '../lib/terminalLeader';
+import { terminalFocusBindings, type TerminalLeaderConfig } from '../lib/terminalLeader';
 import { useTerminalLeader } from './TerminalLeader';
 import { QUOTE_COPY, terminalQuoteDraft, type QuoteDraft } from '../lib/messageQuotes';
 import { openExternalUrl } from '../lib/tauri';
@@ -225,6 +225,9 @@ export interface TerminalPanelProps {
   keymap?: EffectiveKeymap;
   /** Only mounted panels with existing tabs handle extra tab requests. */
   newTabRef?: Ref<(workspace: string) => void>;
+  /** Only the current, visible input participates in workbench region focus. */
+  inputRef?: Ref<(workspace: string) => HTMLTextAreaElement | null>;
+  onMoveRegion?: (event: KeyboardEvent) => boolean;
   newTabShortcut?: string;
   newTabAria?: string;
   /** Only provided for a configured, available workbench shortcut. */
@@ -428,6 +431,8 @@ function TerminalPanelImpl({
   toggleChords = DEFAULT_TOGGLE_CHORDS,
   keymap,
   newTabRef,
+  inputRef,
+  onMoveRegion,
   newTabShortcut,
   newTabAria,
   leader,
@@ -520,6 +525,9 @@ function TerminalPanelImpl({
   // selection, even if the next keydown arrives on the other split pane.
   const copyHeld = useRef<string | null>(null);
   const shiftEnterHeld = useRef<string | null>(null);
+  const rawF6 = useRef<{
+    field: WeakRef<HTMLTextAreaElement>; owner: WeakRef<object>; launch: number; chord: string | null;
+  } | null>(null);
   const [selectionKeys] = useState(() => new TerminalSelectionKeys());
   const pasteBlockedRef = useRef(pasteBlocked);
   const pendingPaste = useRef<PendingTerminalPaste | null>(null);
@@ -578,6 +586,10 @@ function TerminalPanelImpl({
   toggleChordsRef.current = toggleChords;
   const keymapRef = useRef(keymap);
   keymapRef.current = keymap;
+  const map = keymap ?? leader?.keymap;
+  const regionKeys = useMemo(() => map && terminalFocusBindings(map), [map]);
+  const regionRef = useRef({ keys: regionKeys, move: onMoveRegion });
+  regionRef.current = { keys: regionKeys, move: onMoveRegion };
   const mac = isMacPlatform();
   const findKeys = useMemo(() => terminalFindBindings(mac, keymap ?? leader?.keymap), [mac, keymap, leader?.keymap]);
   const findKeysRef = useRef(findKeys);
@@ -1185,6 +1197,7 @@ function TerminalPanelImpl({
         if (event.type === 'keyup' || (event.type === 'keydown' && !event.repeat)) {
           if (code === copyHeld.current) copyHeld.current = null;
           if (code === shiftEnterHeld.current) shiftEnterHeld.current = null;
+          if (event.key === 'F6') rawF6.current = null;
         }
         if (event.type !== 'keydown') return true;
         if (runtimesRef.current.get(key) !== runtime || activeKeyRef.current !== key ||
@@ -1222,6 +1235,35 @@ function TerminalPanelImpl({
           event.preventDefault();
           if (!blocked) openSearchRef.current();
           return false;
+        }
+        if (event.key === 'F6' && regionRef.current.move) {
+          const { keys, move } = regionRef.current;
+          const field = focusedTerminalInput(runtime, event.target);
+          const plain = !event.altKey && !event.metaKey;
+          const cycle = plain && !event.ctrlKey && !keys?.leader && (event.shiftKey ? keys?.reverse : keys?.forward);
+          const shell = plain && event.ctrlKey && !event.shiftKey && keys?.shell;
+          // Holding F6 through a focus change must never type into the next
+          // pane, including when a leader leaves ordinary F6 with the PTY.
+          const held = rawF6.current;
+          const chord = chordFromEvent(event, mac);
+          if (!field || pendingPaste.current || pasteBlockedRef.current || menuValueRef.current ||
+              (event.repeat && (cycle || shell || held?.field.deref() !== field || held.launch !== runtime.launch ||
+                held.owner.deref() !== ownerRef.current || held.chord !== chord))) {
+            rawF6.current = null;
+            event.preventDefault();
+            return false;
+          }
+          if (cycle || shell) {
+            if (running()) {
+              if (shell && runtime.textInput?.armShellF6(event)) return true;
+              if (cycle && !event.defaultPrevented) move(event);
+            }
+            event.preventDefault();
+            return false;
+          }
+          if (!event.repeat) rawF6.current = {
+            field: new WeakRef(field), owner: new WeakRef(ownerRef.current), launch: runtime.launch, chord,
+          };
         }
         if (event.key === 'Enter' && event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
           // A held Shift+Enter must never turn into plain Enter after a
@@ -2441,6 +2483,25 @@ function TerminalPanelImpl({
   const active = tabs.find((tab) => tab.key === activeKey);
   const terminalId = shown && !menu && !search.open && workspacePath === workspaceRef.current &&
     active?.status === 'running' ? active.id : null;
+  const focusKeys = terminalId && onMoveRegion && !pasteBlocked ? regionKeys : undefined;
+  const regions = inputRef && (!focusKeys?.leader || leader) ? focusKeys : undefined;
+  const regionHint = regions?.hint ?? focusKeys?.shellHint;
+  const paneChords = regions?.chords ?? [
+    ...(leader?.keymap.bindings.terminalLeader ?? []),
+    ...(focusKeys?.shell ? [mac ? 'Ctrl+F6' : 'Mod+F6'] : []),
+  ];
+  useImperativeHandle(inputRef, () => (workspace: string) => {
+    if ((!regions?.forward && !regions?.reverse) || !active ||
+        workspace !== workspacePath || workspace !== workspaceRef.current ||
+        owner !== ownerRef.current || !openRef.current || !visibleRef.current ||
+        active.key !== activeKeyRef.current || pendingPaste.current || pasteBlockedRef.current ||
+        menuValueRef.current || searchRef.current.open) return null;
+    const tab = tabsRef.current.find(candidate => candidate.key === active.key);
+    const runtime = runtimesRef.current.get(active.key);
+    const field = runtime?.term.textarea;
+    return tab?.status === 'running' && tab.id === terminalId && field?.isConnected &&
+      runtime?.container.contains(field) ? field : null;
+  }, [active, owner, regions, terminalId, workspacePath]);
   const prefix = useTerminalLeader(leader, terminalId, (action) => {
     if (action === 'findInSession') {
       openSearch();
@@ -2452,7 +2513,8 @@ function TerminalPanelImpl({
     } else {
       leader?.run(action);
     }
-  }, () => setNotice('No navigation shortcut matched. Terminal leader cancelled.'));
+  }, () => setNotice('No navigation shortcut matched. Terminal leader cancelled.'), regions ? onMoveRegion : undefined);
+  const hideHint = shortcut.length > 0 ? `Hide terminal · ${shortcut}` : 'Hide terminal';
 
   if (connecting) return shown ? <TerminalStatus
     failed={listeners === 'failed'}
@@ -2538,7 +2600,7 @@ function TerminalPanelImpl({
             type="button"
             className="terminal-panel-action"
             aria-label="Hide terminal"
-            title={shortcut.length > 0 ? `Hide terminal · ${shortcut}` : 'Hide terminal'}
+            title={regionHint ? hideHint + ' · ' + regionHint : hideHint}
             data-testid="terminal-hide-button"
             onClick={onClosePanel}
           >
@@ -2578,9 +2640,8 @@ function TerminalPanelImpl({
               aria-hidden={!selected && !side}
               onPointerDownCapture={() => side && enterPane(tab.key)}
               onFocusCapture={() => side && enterPane(tab.key)}
-              aria-keyshortcuts={selected && terminalId && leader
-                ? ariaKeyshortcuts(leader.keymap.bindings.terminalLeader, leader.keymap.isMac)
-                : undefined}
+              aria-description={selected ? regionHint || undefined : undefined}
+              aria-keyshortcuts={selected && terminalId ? ariaKeyshortcuts(paneChords, mac) : undefined}
               onMouseDownCapture={(event) => {
                 const runtime = runtimesRef.current.get(tab.key);
                 if (runtime && event.button === 0 && !(mac && event.ctrlKey)) {
@@ -2624,6 +2685,7 @@ function TerminalPanelImpl({
                   if (pasteGesture.current) actionRevision.current++;
                 }}
                 onBlurCapture={() => {
+                  rawF6.current = null;
                   prefix.cancel();
                   if (!pendingPaste.current) actionRevision.current++;
                 }}

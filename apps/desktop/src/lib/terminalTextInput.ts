@@ -38,13 +38,13 @@ export function terminalTextInput(
   let forwarding = false;
   let blockedKey: KeyboardEvent | undefined;
   let directKey: KeyboardEvent | undefined;
-  const modifiedReturns = new WeakMap<KeyboardEvent, () => boolean>();
-  let bareReturn = false;
+  const modifiedKeys = new WeakMap<KeyboardEvent, { current: () => boolean; legacy: string; send: string }>();
+  let legacyKey = false;
   let typed = false;
   let insertion: { current: () => boolean; text: string; timer: number } | undefined;
   const keys = term.onKey(({ domEvent, key }) => {
     directKey = domEvent;
-    bareReturn = key === '\r';
+    legacyKey = modifiedKeys.get(domEvent)?.legacy === key;
     typed = true;
   });
   area.addEventListener('keyup', () => { typed = false; }, { signal });
@@ -160,34 +160,37 @@ export function terminalTextInput(
     guard(text);
   }, { capture: true, signal });
 
+  // Let xterm finalize any preedit and choose its keyboard encoding first.
+  // A prevented key used to flush a guarded commit must still settle that
+  // composition, but cannot supply input of its own.
+  function arm(event: KeyboardEvent, legacy: string, send: string): boolean {
+    if (event === blockedKey) return true;
+    if (event.defaultPrevented) return false;
+    // xterm may synchronously emit one clean preedit between keydown and
+    // onKey. Only that exact commit can account for a change of revision.
+    const preedit = commit?.emitted ? undefined : commit;
+    const valid = !preedit || preedit.current();
+    const current = capture();
+    modifiedKeys.set(event, { current: () => valid && !preedit?.handled && current(preedit?.emitted), legacy, send });
+    return true;
+  }
+
   return {
-    // Let xterm finalize any preedit and choose its keyboard encoding first.
-    // A prevented key used to flush a guarded commit must still settle that
-    // composition, but cannot supply input of its own.
-    armShiftEnter(event: KeyboardEvent): boolean {
-      if (event === blockedKey) return true;
-      if (event.defaultPrevented) return false;
-      // xterm may synchronously emit one clean preedit between keydown and
-      // onKey. Only that exact commit can account for a change of revision.
-      const preedit = commit?.emitted ? undefined : commit;
-      const valid = !preedit || preedit.current();
-      const current = capture();
-      modifiedReturns.set(event, () => valid && !preedit?.handled && current(preedit?.emitted));
-      return true;
-    },
+    armShiftEnter: (event: KeyboardEvent) => arm(event, '\r', '\x1b\r'),
+    armShellF6: (event: KeyboardEvent) => arm(event, '\x1b[17;5~', '\x1b[17~'),
     toShell(data: string): string | undefined {
       if (forwarding) return data;
       if (directKey) {
         const event = directKey;
         directKey = undefined;
         if (event === blockedKey) return;
-        const current = modifiedReturns.get(event);
-        if (!current) return data;
-        modifiedReturns.delete(event);
-        if (!current()) return;
-        // Only legacy Return needs the Alt+Enter spelling. Leave a native
-        // modified-key sequence (e.g. CSI u) or an ordinary paste intact.
-        return bareReturn && data === '\r' ? '\x1b\r' : data;
+        const mapped = modifiedKeys.get(event);
+        if (!mapped) return data;
+        modifiedKeys.delete(event);
+        if (!mapped.current()) return;
+        // Leave a native modified-key sequence (e.g. CSI u) or ordinary
+        // paste intact unless the exact legacy key and data pair matched.
+        return legacyKey && data === mapped.legacy ? mapped.send : data;
       }
       if (!data) return;
       if (!commit || !inserted(area.value, commit.start, data)) return data;

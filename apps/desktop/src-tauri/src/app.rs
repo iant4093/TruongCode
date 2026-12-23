@@ -99,6 +99,7 @@ mod compaction;
 mod draft_picks;
 pub(crate) mod file_outline;
 mod file_search;
+pub(crate) mod fork;
 pub(crate) mod goal;
 pub(crate) mod jobs;
 mod language_servers;
@@ -752,6 +753,7 @@ struct Inner {
     tree_owner: Option<FilesScope>,
     outlines: file_outline::Tickets,
     rewind: Option<rewind::Slot>,
+    fork_review: Option<fork::Slot>,
     turn_redo: Option<rewind::TurnSlot>,
     tree_inventory: Option<Arc<crate::workspace_files::Inventory>>,
     tree_inventory_request: Uuid,
@@ -884,6 +886,7 @@ impl Inner {
             tree_owner: None,
             outlines: Default::default(),
             rewind: None,
+            fork_review: None,
             turn_redo: None,
             tree_inventory: None,
             tree_inventory_request: Uuid::nil(),
@@ -975,6 +978,13 @@ impl Inner {
     /// change to `running`, `pending_turns`, `pending_new_session` or `session`.
     fn sync_running_summary(&mut self) {
         self.revoke_stale_turn_redo();
+        if self
+            .fork_review
+            .as_ref()
+            .is_some_and(|slot| !slot.current(self))
+        {
+            self.fork_review = None;
+        }
         if self.rewind.as_ref().is_some_and(|slot| !slot.current(self)) {
             self.rewind = None;
         }
@@ -4292,6 +4302,7 @@ impl AppRuntime {
         }
         if mode != state.mode {
             state.goal_review = None;
+            state.fork_review = None;
         }
         state.mode = mode;
         if let Some(session) = state.session.as_mut() {
@@ -5816,7 +5827,7 @@ impl AppRuntime {
             Some(raw) => Some(parse_session_id(raw)?),
             None => None,
         };
-        let owner = self
+        let (owner, live_mode) = self
             .begin_checked_transition(|state| {
                 let runtime = state
                     .runtime
@@ -5825,7 +5836,12 @@ impl AppRuntime {
                 let id = explicit
                     .or_else(|| state.session.as_ref().map(|row| row.id))
                     .ok_or("There is no active session to fork.")?;
-                Ok((state.local_owner(runtime, id)?, true))
+                let live = state
+                    .session
+                    .as_ref()
+                    .filter(|s| s.id == id)
+                    .map(|_| state.mode);
+                Ok(((state.local_owner(runtime, id)?, live), true))
             })
             .await?;
         let result: Result<(), String> = async {
@@ -5850,11 +5866,13 @@ impl AppRuntime {
                 .filter(|name| runtime.custom_primary_agent(name).is_some());
             let fork = runtime
                 .repository
-                .fork_session_copy(
+                .fork_session_copy_in_mode(
                     &source,
+                    None,
                     fork_title(&source.title),
                     stored.as_deref(),
                     selected.is_some(),
+                    live_mode.unwrap_or(source.mode),
                 )
                 .map_err(|error| format!("failed to fork the session: {error}"))?
                 .session;
@@ -5916,7 +5934,7 @@ impl AppRuntime {
     ) -> Result<WorkspaceSnapshot, String> {
         let source_id = parse_session_id(session_id)?;
         let target_message_id = parse_message_id(message_id)?;
-        let owner = {
+        let (owner, live_mode) = {
             let mut state = self.inner.lock().await;
             let runtime = state
                 .runtime
@@ -5928,7 +5946,12 @@ impl AppRuntime {
                 &[source_id],
                 "Turn is running. Stop it first, then fork.",
             )?;
-            owner
+            let live = state
+                .session
+                .as_ref()
+                .filter(|s| s.id == source_id)
+                .map(|_| state.mode);
+            (owner, live)
         };
         let result: Result<(), String> = async {
             let runtime = self.require_runtime().await?;
@@ -5942,12 +5965,13 @@ impl AppRuntime {
                 .filter(|name| runtime.custom_primary_agent(name).is_some());
             let fork = runtime
                 .repository
-                .fork_session_copy_through(
+                .fork_session_copy_in_mode(
                     &source,
-                    target_message_id,
+                    Some(target_message_id),
                     fork_title(&source.title),
                     stored.as_deref(),
                     selected.is_some(),
+                    live_mode.unwrap_or(source.mode),
                 )
                 .map_err(|error| match error {
                     HistoryError::MessageNotInSession { .. } => format!(
@@ -9802,8 +9826,8 @@ impl AppRuntime {
         let (session, messages, stale) = match session {
             Some(expected) => match task_replay::visible(&runtime, &expected)? {
                 Some(mut prepared) => {
-                    // Mode changes reach the live runner before the next
-                    // persisted turn. Keep that selection on refresh.
+                    // Keep this runner's mode on refresh even if another
+                    // client has changed the saved mode in the meantime.
                     prepared.session.mode = expected.mode;
                     (Some(prepared.session), prepared.messages, false)
                 }

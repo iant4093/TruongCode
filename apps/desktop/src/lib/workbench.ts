@@ -1100,6 +1100,12 @@ function applySessionCreated(
   state: WorkbenchState,
   event: Extract<AgentEvent, { type: 'session_created' }>,
 ): WorkbenchState {
+  if (state.workspacePath && event.workspace_path !== state.workspacePath) return state;
+  // The host announces the new row separately from its full snapshot.
+  // A late announcement has no origin, and may predate a later rename.
+  const listed = state.sessions.find(row => row.id === event.session_id);
+  if (event.parent_id === null && listed?.parent_id === null && listed.fork_origin &&
+      listed.created_at === event.created_at) return state;
   const session: SessionDto = {
     id: event.session_id,
     parent_id: event.parent_id,
@@ -1116,6 +1122,9 @@ function applySessionCreated(
   const shouldAdopt =
     isTopLevel && (state.activeSessionId === null || state.activeSessionId === event.session_id);
   if (!shouldAdopt) {
+    if (state.activeSession?.fork_origin && state.activeSession.id === session.id) {
+      return { ...state, sessions, activeSession: session };
+    }
     return { ...state, sessions };
   }
   return {

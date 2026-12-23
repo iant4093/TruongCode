@@ -1,7 +1,7 @@
 //! The main window can explicitly stage a stored user request for editing.
 //! Read one exact row. This operation never runs a command, changes a session,
 //! opens a path or asks a provider to do anything.
-use super::{AppRuntime, Inner, Runtime};
+use super::{AppRuntime, Inner, Runtime, SessionOwner};
 use crate::attachments::{validate_attachments_owned, AttachmentInput};
 use crate::dto::MessageDto;
 use opencode_core::agent::AgentRunner;
@@ -26,15 +26,38 @@ pub(crate) struct Target {
 }
 
 pub(super) struct Owner {
-    target: Target,
+    pub(super) session: SessionOwner,
     runtime: Weak<Runtime>,
     runner: Weak<AgentRunner>,
-    document: u64,
+    pub(super) document: u64,
 }
 
 impl Owner {
+    pub(super) fn capture(
+        state: &Inner,
+        app: &AppRuntime,
+        workspace: &str,
+        id: Uuid,
+        created_at: i64,
+    ) -> Option<Self> {
+        let row = state.session.as_ref()?;
+        if row.parent_id.is_some()
+            || row.id != id
+            || row.created_at != created_at
+            || row.workspace_path != workspace
+        {
+            return None;
+        }
+        Some(Self {
+            session: SessionOwner::capture(row),
+            runtime: Arc::downgrade(state.runtime.as_ref()?),
+            runner: Arc::downgrade(state.runner.as_ref()?),
+            document: app.review_window.load(Ordering::Acquire),
+        })
+    }
+
     pub(super) fn owns(&self, state: &Inner) -> bool {
-        let id = self.target.session_id;
+        let id = self.session.id;
         !state.retired
             && !state.transitioning
             && !state.display_switching
@@ -55,14 +78,12 @@ impl Owner {
                 .pending_handoffs
                 .iter()
                 .any(|(session, token)| *session == id && token.strong_count() > 0)
-            && state.session.as_ref().is_some_and(|row| {
-                row.id == id
-                    && row.parent_id.is_none()
-                    && row.created_at == self.target.session_created_at
-                    && row.workspace_path == self.target.workspace
-            })
+            && state
+                .session
+                .as_ref()
+                .is_some_and(|row| self.session.matches(row))
             && state.runtime.as_ref().is_some_and(|active| {
-                active.workspace_key == self.target.workspace
+                active.workspace_key == self.session.workspace
                     && self.runtime.ptr_eq(&Arc::downgrade(active))
             })
             && state
@@ -71,7 +92,7 @@ impl Owner {
                 .is_some_and(|runner| self.runner.ptr_eq(&Arc::downgrade(runner)))
     }
 
-    fn current(&self, state: &Inner, app: &AppRuntime) -> bool {
+    pub(super) fn current(&self, state: &Inner, app: &AppRuntime) -> bool {
         self.owns(state)
             && !state.busy
             && self.document == app.review_window.load(Ordering::Acquire)
@@ -81,6 +102,36 @@ impl Owner {
                 .is_ok_and(|pending| pending.is_empty())
             && app.questions.pending().is_empty()
             && app.secrets.pending().is_empty()
+    }
+
+    /// Return the complete original row only for a canonical, safe draft.
+    /// For a fork it must match the exact row in the reviewed prefix.
+    pub(super) fn read(
+        &self,
+        runtime: &Runtime,
+        message_id: Uuid,
+        message_created_at: i64,
+        expected: Option<&Message>,
+    ) -> Result<MessageDto, &'static str> {
+        let db = &runtime.repository;
+        let reviewed = db
+            .read_user_request(
+                &self.session.workspace,
+                self.session.id,
+                self.session.created_at,
+                message_id,
+                message_created_at,
+            )
+            .map_err(|_| INVALID)?
+            .ok_or(INVALID)?;
+        if expected.is_some_and(|item| item != reviewed.message()) {
+            return Err(CHANGED);
+        }
+        validate(runtime, reviewed.message())?;
+        if !reviewed.is_current(db).map_err(|_| CHANGED)? {
+            return Err(CHANGED);
+        }
+        Ok(MessageDto::from(reviewed.message()))
     }
 }
 
@@ -161,13 +212,16 @@ impl AppRuntime {
         let (owner, runtime) = {
             let mut state = self.inner.lock().await;
             let runtime = state.runtime.clone().ok_or(CHANGED)?;
-            let runner = state.runner.as_ref().ok_or(CHANGED)?;
-            let owner = Arc::new(Owner {
-                target,
-                document: self.review_window.load(Ordering::Acquire),
-                runtime: Arc::downgrade(&runtime),
-                runner: Arc::downgrade(runner),
-            });
+            let owner = Arc::new(
+                Owner::capture(
+                    &state,
+                    self,
+                    &target.workspace,
+                    target.session_id,
+                    target.session_created_at,
+                )
+                .ok_or(CHANGED)?,
+            );
             if state.request_draft.strong_count() > 0 || !owner.current(&state, self) {
                 return Err(CHANGED.into());
             }
@@ -176,23 +230,7 @@ impl AppRuntime {
         };
         let read = owner.clone();
         let message = tokio::task::spawn_blocking(move || {
-            let target = &read.target;
-            let db = &runtime.repository;
-            let reviewed = db
-                .read_user_request(
-                    &target.workspace,
-                    target.session_id,
-                    target.session_created_at,
-                    target.message_id,
-                    target.message_created_at,
-                )
-                .map_err(|_| INVALID)?
-                .ok_or(INVALID)?;
-            validate(&runtime, reviewed.message())?;
-            if !reviewed.is_current(db).map_err(|_| CHANGED)? {
-                return Err(CHANGED);
-            }
-            Ok(MessageDto::from(reviewed.message()))
+            read.read(&runtime, target.message_id, target.message_created_at, None)
         })
         .await
         .map_err(|_| INVALID)??;

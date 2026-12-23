@@ -192,6 +192,7 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
   'import-opencode': FileUp,
   'import-opencode-files': FileUp,
   'fork-session': GitFork,
+  'fork-prompt': GitFork,
   'delete-session': Trash2,
   'undo-turn': Undo2,
   'redo-turn': Redo2,

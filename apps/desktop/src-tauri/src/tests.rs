@@ -37322,6 +37322,7 @@ mod empty_sessions;
 mod file_search;
 mod file_viewer;
 mod fork_origin;
+mod fork_prompt;
 mod goal;
 mod jobs;
 mod language_servers;

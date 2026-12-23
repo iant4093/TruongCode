@@ -380,6 +380,13 @@ impl AppRuntime {
         let clear = move |state: &mut Inner| {
             state.outlines.disconnect(previous);
             if state
+                .fork_review
+                .as_ref()
+                .is_some_and(|slot| slot.document() == previous)
+            {
+                state.fork_review = None;
+            }
+            if state
                 .rewind
                 .as_ref()
                 .is_some_and(|slot| slot.document() == previous)

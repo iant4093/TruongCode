@@ -103,6 +103,92 @@ describe('transcript focus', () => {
   });
 });
 
+describe('workbench terminal region', () => {
+  function panel() {
+    const { region, input, get } = fixture();
+    const workspace = document.body.appendChild(document.createElement('main'));
+    workspace.className = 'workspace';
+    const workbench = get('.workbench-shell');
+    workspace.append(workbench);
+    const terminal = workspace.appendChild(document.createElement('section'));
+    terminal.className = 'terminal-panel';
+    terminal.innerHTML = '<div class="terminal-pane is-active" data-status="running">' +
+      '<div class="xterm"><textarea id="area"></textarea></div></div>' +
+      '<div class="terminal-pane" data-status="running"><textarea id="other"></textarea></div>';
+    const area = get('#area') as HTMLTextAreaElement;
+    const other = get('#other') as HTMLTextAreaElement;
+    function press(shiftKey = false, active: HTMLTextAreaElement | null = area, blank = false) {
+      const event = new KeyboardEvent('keydown', { key: 'F6', shiftKey, bubbles: true, cancelable: true });
+      let moved = false;
+      const target = document.activeElement!;
+      target.addEventListener('keydown', () => {
+        moved = moveTranscriptFocus(event, blank ? null : region, undefined, active);
+      }, { once: true });
+      target.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(moved);
+      return moved;
+    }
+    return { region, input, area, other, terminal, workbench, get, press };
+  }
+
+  it('cycles into and out of only the registered shell in both directions', () => {
+    const { region, input, area, get, press } = panel();
+    region.scrollTop = 730;
+    input.focus();
+    for (const expected of [area, get('#history'), region, input]) {
+      expect(press()).toBe(true);
+      expect(document.activeElement).toBe(expected);
+    }
+    for (const expected of [region, get('#history'), area, input]) {
+      expect(press(true)).toBe(true);
+      expect(document.activeElement).toBe(expected);
+    }
+    expect(input.value).toBe('Draft');
+    expect(region.scrollTop).toBe(730);
+  });
+
+  it('keeps new threads reachable before there is a transcript', () => {
+    const { workbench, input, area, get, region, press } = panel();
+    get('.session-panel-header').remove();
+    region.remove();
+    workbench.classList.add('is-empty');
+    area.focus();
+    expect(press(false, area, true)).toBe(true);
+    expect(document.activeElement).toBe(input);
+    expect(press(true, area, true)).toBe(true);
+    expect(document.activeElement).toBe(area);
+    expect(press(false)).toBe(false); // A stale non-null transcript cannot fall back.
+  });
+
+  it('refuses a stale pane, covered workbench, selected text, overlay and unrelated workspace', () => {
+    const { workbench, input, area, other, terminal, get, press } = panel();
+    other.focus();
+    expect(press()).toBe(false);
+    expect(press(false, other)).toBe(false);
+    area.focus();
+    expect(press(false, null)).toBe(false);
+    workbench.setAttribute('inert', '');
+    expect(press()).toBe(false);
+    workbench.removeAttribute('inert');
+    const overlay = document.body.appendChild(document.createElement('div'));
+    overlay.setAttribute('role', 'dialog');
+    expect(press()).toBe(false);
+    overlay.remove();
+    input.focus();
+    input.setSelectionRange(1, 4);
+    expect(press()).toBe(false);
+    expect(input.value.slice(input.selectionStart, input.selectionEnd)).toBe('raf');
+    input.setSelectionRange(2, 2);
+    terminal.setAttribute('aria-hidden', 'true');
+    expect(press()).toBe(true);
+    expect(document.activeElement).toBe(get('#history'));
+    terminal.removeAttribute('aria-hidden');
+    document.body.append(terminal);
+    area.focus();
+    expect(press()).toBe(false);
+  });
+});
+
 it('reports the loaded subset and never reads prompts, uploads or output for a live jump', () => {
   const request = { id: 'user', createdAt: 42, get text(): string { throw Error('private'); } };
   const rows = [

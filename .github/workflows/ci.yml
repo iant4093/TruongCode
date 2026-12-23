@@ -274,6 +274,7 @@ jobs:
           if [[ "$SIGNED" == true ]]; then
             tar -xOzf release-assets/TruongCode-macOS.app.tar.gz "TruongCode.app/$executable" | cmp - "$app/$executable"
           fi
+          xcrun swift apps/desktop/scripts/launch-macos.swift "$app"
 
       - name: Smoke test Windows installation
         if: runner.os == 'Windows'
@@ -310,7 +311,7 @@ jobs:
           # Each launch must create its own WebView2 host and exit cleanly.
           foreach ($phase in @('startup', 'reopen')) {
             $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $profileRoot "webview-$phase"
-            $env:TRUONGCODE_WINDOW_TRACE = '1'
+            $env:TRUONGCODE_WINDOW_TRACE = if ($phase -eq 'reopen') { 'setup' } else { '1' }
             $trace = Join-Path $profileRoot "desktop-$phase.stderr"
             $desktop = Start-Process -FilePath $installed -WorkingDirectory $env:TRUONGCODE_WORKSPACE -RedirectStandardError $trace -PassThru
             try {
@@ -329,6 +330,18 @@ jobs:
               } while ([DateTime]::UtcNow -lt $deadline)
               if (-not $browser) { throw 'The installed workbench did not open a WebView2 window' }
               if ($phase -eq 'reopen') {
+                # A responsive window can still contain a failed frontend.
+                # Require the local React search field and a clickable provider.
+                $ready = $false
+                do {
+                  Start-Sleep -Milliseconds 500
+                  $desktop.Refresh()
+                  if ($desktop.HasExited) { throw 'Desktop exited before reaching onboarding' }
+                  if (Test-Path -LiteralPath $trace) {
+                    # Redirected stderr can remain buffered until exit.
+                    $ready = @(Get-Content -LiteralPath $trace -ErrorAction SilentlyContinue) -ccontains 'tc-window onboarding-ready'
+                  }
+                } while (-not $ready -and [DateTime]::UtcNow -lt $deadline)
                 Start-Sleep -Seconds 3
                 $desktop.Refresh()
                 if ($desktop.HasExited -or -not $desktop.Responding) { throw 'Reopened desktop became unavailable' }
@@ -345,13 +358,20 @@ jobs:
               }
               Write-Host "Windows $phase closed after $($stopwatch.ElapsedMilliseconds) ms"
               if ($desktop.ExitCode -ne 0) { throw "Desktop exited with $($desktop.ExitCode)" }
+              if ($phase -eq 'reopen') {
+                $finished = @(Get-Content -LiteralPath $trace)
+                if ($finished -cnotcontains 'tc-window onboarding-ready') {
+                  throw 'The installed workbench did not reach provider selection'
+                }
+                Write-Host 'Windows installer opened the provider chooser'
+              }
             } finally {
               if (-not $desktop.HasExited) { $desktop.Kill($true) }
               $desktop.Dispose()
               if (Test-Path -LiteralPath $trace) {
                 # Emit only fixed lifecycle names, never arbitrary native output.
                 $stages = @(Get-Content -LiteralPath $trace | Where-Object {
-                  $_ -cmatch '^tc-window (creating-main|native-ready|setup-complete|close-requested|request-exit|destroyed|exit-requested|shutdown-started|shutdown-finished)$'
+                  $_ -cmatch '^tc-window (creating-main|native-ready|setup-complete|onboarding-ready|close-requested|request-exit|destroyed|exit-requested|shutdown-started|shutdown-finished)$'
                 })
                 Write-Host "Windows $phase window stages $($stages -join ', ')"
               }

@@ -108,7 +108,24 @@ fn review_messages(
     if parts > 100_000 || bytes > 128 * 1024 * 1024 {
         return Err(HistoryError::ForkTooLarge);
     }
-    history_revision(db, session)
+    if replay::archived(db, session)? {
+        return Err(HistoryError::StaleFork);
+    }
+    let (revision, messages) = history_revision(db, session)?;
+    // A fork inherits every explicit model/agent variant. Those choices
+    // can change without touching the session or its message timestamps.
+    let mut digest = blake3::Hasher::new();
+    digest.update(revision.as_bytes());
+    let mut statement = db.prepare(
+        "SELECT agent_id,effective_model,effort FROM session_efforts
+         WHERE session_id=?1 ORDER BY agent_id",
+    )?;
+    let mut rows = statement.query([session.to_string()])?;
+    while let Some(row) = rows.next()? {
+        let choice: (String, String, Option<String>) = (row.get(0)?, row.get(1)?, row.get(2)?);
+        serde_json::to_writer(&mut digest, &choice).map_err(StorageError::from)?;
+    }
+    Ok((digest.finalize(), messages))
 }
 
 fn history_revision(
@@ -304,6 +321,7 @@ impl SqliteRepository {
             expected_agent,
             agent,
             ForkRequest::Through(None),
+            || true,
         )
         .map(|(fork, _)| fork)
     }
@@ -332,17 +350,43 @@ impl SqliteRepository {
         expected_agent: Option<&str>,
         keep_agent: bool,
     ) -> Result<ForkedSession, HistoryError> {
+        self.fork_session_copy_in_mode(
+            expected,
+            message_id.into(),
+            title,
+            expected_agent,
+            keep_agent,
+            expected.mode,
+        )
+    }
+
+    /// Preserve a display's read-only selection across concurrent mode changes.
+    /// Never promote stored Plan/Explore to Build.
+    pub fn fork_session_copy_in_mode(
+        &self,
+        expected: &SessionRecord,
+        message_id: Option<Uuid>,
+        title: impl Into<String>,
+        expected_agent: Option<&str>,
+        keep_agent: bool,
+        mode: opencode_core::AgentMode,
+    ) -> Result<ForkedSession, HistoryError> {
         let target =
             crate::repository::NewSession::new(&expected.workspace_path, &expected.model_id)
                 .with_title(title)
-                .with_mode(expected.mode);
+                .with_mode(if mode.is_read_only() {
+                    mode
+                } else {
+                    expected.mode
+                });
         let agent = expected_agent.filter(|_| keep_agent);
         self.fork_session_checked(
             expected,
             target,
             expected_agent,
             agent,
-            ForkRequest::Through(message_id.into()),
+            ForkRequest::Through(message_id),
+            || true,
         )
         .map(|(fork, _)| fork)
     }
@@ -385,10 +429,28 @@ impl SqliteRepository {
         before: Option<Uuid>,
         title: impl Into<String>,
     ) -> Result<(ForkedSession, Vec<Message>), HistoryError> {
+        self.fork_session_copy_before_guarded(review, before, title, review.source.mode, || true)
+    }
+
+    /// As for [Self::fork_session_copy_before], with the display's live
+    /// read-only mode and a final admission check. The callback must not
+    /// re-enter storage. False rolls back the entire copy before commit.
+    pub fn fork_session_copy_before_guarded(
+        &self,
+        review: &ForkReview,
+        before: Option<Uuid>,
+        title: impl Into<String>,
+        mode: opencode_core::AgentMode,
+        allowed: impl FnOnce() -> bool,
+    ) -> Result<(ForkedSession, Vec<Message>), HistoryError> {
         let source = &review.source;
         let target = crate::repository::NewSession::new(&source.workspace_path, &source.model_id)
             .with_title(title)
-            .with_mode(source.mode);
+            .with_mode(if mode.is_read_only() {
+                mode
+            } else {
+                source.mode
+            });
         let agent = review.agent.as_deref();
         self.fork_session_checked(
             source,
@@ -396,6 +458,7 @@ impl SqliteRepository {
             agent,
             agent,
             ForkRequest::Reviewed { review, before },
+            allowed,
         )
     }
 
@@ -406,6 +469,7 @@ impl SqliteRepository {
         expected_agent: Option<&str>,
         agent: Option<&str>,
         boundary: ForkRequest<'_>,
+        allowed: impl FnOnce() -> bool,
     ) -> Result<(ForkedSession, Vec<Message>), HistoryError> {
         let mut connection = self.lock()?;
         let transaction =
@@ -426,6 +490,9 @@ impl SqliteRepository {
                 "INSERT INTO session_agents (session_id, agent_id, updated_at) VALUES (?1, ?2, ?3)",
                 params![fork.session.id.to_string(), agent, fork.session.created_at],
             )?;
+        }
+        if !allowed() {
+            return Err(HistoryError::StaleFork);
         }
         transaction.commit()?;
         Ok((fork, messages))
@@ -1165,6 +1232,67 @@ mod tests {
         assert_eq!(prefix.message_ids.len(), 2);
         let plan = repo.plan_rewind_to_message(source.id, third.id).unwrap();
         assert_eq!(plan.removed_message_ids, vec![third.id]);
+    }
+
+    #[test]
+    fn reviewed_fork_admission_rechecks_archive_effort_and_read_only_mode() {
+        let repo = SqliteRepository::open_in_memory().unwrap();
+        let id = new_session(&repo, "source").id;
+        let first = Message::text(id, Role::User, "first", 10);
+        repo.save_message(&first).unwrap();
+        let row = repo.get_session(id).unwrap().unwrap();
+        let (review, _) = repo.review_fork(&row, None).unwrap();
+        let count = || repo.list_sessions().unwrap().len();
+        let initial = count();
+        let called = std::cell::Cell::new(false);
+        assert!(matches!(
+            repo.fork_session_copy_before_guarded(
+                &review,
+                None,
+                "blocked",
+                AgentMode::Build,
+                || {
+                    called.set(true);
+                    false
+                }
+            ),
+            Err(HistoryError::StaleFork)
+        ));
+        assert!(called.get());
+        assert_eq!(count(), initial);
+        repo.set_session_archived(id, true).unwrap();
+        assert!(matches!(
+            repo.review_fork(&row, None),
+            Err(HistoryError::StaleFork)
+        ));
+        assert!(matches!(
+            repo.fork_session_copy_before(&review, None, "archived"),
+            Err(HistoryError::StaleFork)
+        ));
+        repo.set_session_archived(id, false).unwrap();
+        repo.set_session_effort(&row, "build", &row.model_id, None)
+            .unwrap();
+        assert!(matches!(
+            repo.fork_session_copy_before(&review, None, "stale"),
+            Err(HistoryError::StaleFork)
+        ));
+        assert_eq!(count(), initial);
+        let (fresh, _) = repo.review_fork(&row, None).unwrap();
+        let (copy, _) = repo
+            .fork_session_copy_before_guarded(&fresh, None, "saved plan", AgentMode::Build, || true)
+            .unwrap();
+        assert_eq!(copy.session.mode, AgentMode::Plan);
+        let (copy, _) = repo
+            .fork_session_copy_before_guarded(
+                &fresh,
+                Some(first.id),
+                "explore",
+                AgentMode::Explore,
+                || true,
+            )
+            .unwrap();
+        assert_eq!(copy.session.mode, AgentMode::Explore);
+        assert_eq!(repo.get_session(id).unwrap(), Some(row));
     }
 
     #[test]
