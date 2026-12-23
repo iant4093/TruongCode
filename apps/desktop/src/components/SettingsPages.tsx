@@ -2892,7 +2892,7 @@ export function AboutPanel({
   onInspectDiagnostics: (anchor: HTMLElement) => void;
   onRequestInstall: () => void;
   onCancelInstall: () => void;
-  onConfirmInstall: () => void;
+  onConfirmInstall: (acknowledged: boolean) => void;
 }) {
   const version = versionLabel(appVersion);
   const links = [

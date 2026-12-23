@@ -450,6 +450,7 @@ fn image_output(
         metadata,
         truncated: false,
         documents: Vec::new(),
+        recordings: Vec::new(),
         images: vec![image],
     })
 }
@@ -1001,6 +1002,7 @@ async fn read_pdf(
         metadata,
         truncated,
         documents: Vec::new(),
+        recordings: Vec::new(),
         images: Vec::new(),
     })
 }

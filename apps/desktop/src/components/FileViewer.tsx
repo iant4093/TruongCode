@@ -592,6 +592,8 @@ export function FileViewer({
     tabs, markdownFind ? currentMarkdown : readerFind ? currentReader : diagram ? currentDiagram :
       officeIndex ? currentOffice : tableFind ? currentTable : undefined,
     officeIndex, tableFind, diagram,
+    () => !suspended && !refreshInFlightRef.current && !getContextMenuRequest() &&
+      activePathRef.current === path && file?.path === path && (!tabs || sourceReady) && (currentFile?.() ?? true),
   );
   const cellMenu = useTableCellMenu({
     viewport: tableViewport, view: tableFind, match: find.tableMatch, file,

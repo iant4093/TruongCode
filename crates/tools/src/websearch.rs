@@ -1865,6 +1865,7 @@ fn render_outcome(
             }),
             truncated: false,
             documents: Vec::new(),
+            recordings: Vec::new(),
             images: Vec::new(),
         };
     }
@@ -1948,6 +1949,7 @@ fn render_outcome(
         }),
         truncated,
         documents: Vec::new(),
+        recordings: Vec::new(),
         images: Vec::new(),
     }
 }

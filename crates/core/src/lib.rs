@@ -63,7 +63,7 @@ pub use provider::{
 };
 pub use snapshot::{SnapshotError, SnapshotManager, SnapshotRecord};
 pub use todo::{TodoItem, TodoStatus};
-pub use tool::{Tool, ToolContext, ToolDefinition, ToolError, ToolOutput};
+pub use tool::{Tool, ToolContext, ToolDefinition, ToolError, ToolMediaSupport, ToolOutput};
 
 /// Version of the frozen Phase 0 contract surface.
 pub const CONTRACT_VERSION: u32 = 1;

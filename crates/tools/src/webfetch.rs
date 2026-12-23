@@ -288,6 +288,7 @@ impl WebfetchTool {
             }),
             truncated: false,
             documents: Vec::new(),
+            recordings: Vec::new(),
             images: Vec::new(),
         })
     }

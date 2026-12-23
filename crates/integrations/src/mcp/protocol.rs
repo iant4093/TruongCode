@@ -522,10 +522,16 @@ pub(super) fn summarize_content_item(item: &Value) -> String {
                 .get("mimeType")
                 .and_then(Value::as_str)
                 .unwrap_or("application/octet-stream");
+            let audio = (kind == "audio")
+                .then(|| super::recordings::mime(mime))
+                .flatten();
             let mime = if kind == "image" {
                 super::images::image_mime(mime).unwrap_or("application/octet-stream")
             } else {
-                summary_mime(mime)
+                audio
+                    .as_deref()
+                    .filter(|value| value.starts_with("audio/"))
+                    .unwrap_or("application/octet-stream")
             };
             let chars = object
                 .get("data")
@@ -570,6 +576,9 @@ fn summarize_resource(resource: &Value) -> String {
     let blob = object.get("blob").and_then(Value::as_str);
     if super::resources::pdf_like(raw, blob) {
         return "[PDF resource]".into();
+    }
+    if super::recordings::looks_like(raw, blob) {
+        return "[Recording resource]".into();
     }
     let Some(uri) = object
         .get("uri")

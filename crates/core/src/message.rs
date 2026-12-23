@@ -135,6 +135,10 @@ pub enum MessagePart {
         /// Old history and session imports cannot create or revive one.
         #[serde(skip)]
         documents: Vec<crate::agent::DocumentAttachment>,
+        /// Authorized recordings on this turn only. History, import,
+        /// tool events and IPC never contain these bytes.
+        #[serde(skip)]
+        recordings: Vec<crate::agent::RecordingAttachment>,
     },
     /// User-supplied image attachment (base64-encoded bytes + MIME type).
     /// Only valid on user messages; adapters map it to their native image
@@ -244,6 +248,7 @@ impl MessagePart {
             truncated,
             images: Vec::new(),
             documents: Vec::new(),
+            recordings: Vec::new(),
         }
     }
 
@@ -264,6 +269,7 @@ impl MessagePart {
             truncated,
             images,
             documents: Vec::new(),
+            recordings: Vec::new(),
         }
     }
 

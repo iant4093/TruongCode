@@ -11,6 +11,22 @@ pub const MAX_RECORDING_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_ENCODED_RECORDING_LEN: usize = MAX_RECORDING_BYTES.div_ceil(3) * 4;
 pub const MAX_MESSAGE_RECORDINGS: usize = 4;
 
+/// Keep optional tool results below the limit for explicit user prompts.
+pub const MAX_TOOL_RECORDING_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_TURN_TOOL_RECORDINGS: usize = 2;
+pub const MAX_TURN_TOOL_RECORDING_BYTES: usize = 6 * 1024 * 1024;
+
+/// Validate the route's accepted MIME and reject a large encoded file
+/// before decoding. Only canonical media declarations reach the wire.
+pub fn tool_recording_size(input: RecordingInput, mime: &str, data: &str) -> Option<usize> {
+    if !input.permits(mime) || data.len() > MAX_TOOL_RECORDING_BYTES.div_ceil(3) * 4 {
+        return None;
+    }
+    validate_recording_payload(mime, data)
+        .ok()
+        .filter(|&bytes| bytes <= MAX_TOOL_RECORDING_BYTES)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum RecordingError {
     #[error("Unsupported audio or video format.")]

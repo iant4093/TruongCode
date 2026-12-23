@@ -820,6 +820,7 @@ fn tool_output(raw: &[u8], exit_code: u32, redactor: &Redactor) -> ToolOutput {
         metadata: json!({ "exit_code": exit_code }),
         truncated: output_was_truncated(raw),
         documents: Vec::new(),
+        recordings: Vec::new(),
         images: Vec::new(),
     }
 }

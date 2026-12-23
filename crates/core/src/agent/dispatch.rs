@@ -120,6 +120,7 @@ pub(crate) struct CallOutcome {
     pub(crate) images: Vec<ToolResultImage>,
     /// Consumed by the active turn before creating a durable result.
     pub(crate) documents: Vec<super::DocumentAttachment>,
+    pub(crate) recordings: Vec<super::RecordingAttachment>,
     /// `true` when this outcome is a synthetic `"Cancelled by user"` result.
     pub(crate) cancelled: bool,
 }
@@ -137,6 +138,7 @@ impl CallOutcome {
             diff: None,
             images: Vec::new(),
             documents: Vec::new(),
+            recordings: Vec::new(),
             cancelled: true,
         }
     }
@@ -257,9 +259,13 @@ impl AgentRunner {
 
         let args = call.argument_value();
         let resource_read = args.is_object() && super::tool_documents::resource_call(tool.as_ref());
-        let mcp_documents = args.is_object()
-            && (resource_read || super::tool_documents::mcp_call(tool.as_ref()))
-            && super::tool_documents::supported(&self.config);
+        let mcp_media = if resource_read
+            || (args.is_object() && super::tool_documents::mcp_call(tool.as_ref()))
+        {
+            super::tool_documents::support(&self.config)
+        } else {
+            crate::ToolMediaSupport::default()
+        };
         let native_pdf = call.name == "read"
             && args.get("native_pdf").and_then(serde_json::Value::as_bool) == Some(true);
         if native_pdf
@@ -297,8 +303,9 @@ impl AgentRunner {
             // A tool waiting on another call's mutation lock is not yet working.
             let run = |args| async {
                 let _resource = self.active_children.executing(context.session_id);
-                if mcp_documents {
-                    tool.execute_with_native_documents(args, &context).await
+                if mcp_media != crate::ToolMediaSupport::default() {
+                    tool.execute_with_native_media(args, &context, mcp_media)
+                        .await
                 } else {
                     tool.execute(args, &context).await
                 }
@@ -355,7 +362,12 @@ impl AgentRunner {
                         truncated: truncated.truncated || output.truncated,
                         diff: output.diff,
                         images: sanitized_images.images,
-                        documents: if resource_read || native_pdf || mcp_documents {
+                        recordings: if mcp_media.recordings.is_some() {
+                            output.recordings
+                        } else {
+                            Vec::new()
+                        },
+                        documents: if resource_read || native_pdf || mcp_media.documents {
                             output.documents
                         } else {
                             Vec::new()
@@ -386,6 +398,7 @@ impl AgentRunner {
                 diff: None,
                 images: Vec::new(),
                 documents: Vec::new(),
+                recordings: Vec::new(),
                 cancelled: false,
             },
             Err(error) => CallOutcome {
@@ -397,6 +410,7 @@ impl AgentRunner {
                 diff: None,
                 images: Vec::new(),
                 documents: Vec::new(),
+                recordings: Vec::new(),
                 cancelled: false,
             },
         }

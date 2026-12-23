@@ -208,7 +208,7 @@ impl Tool for RedactingTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        self.run_redacted(args, ctx, false).await
+        self.run_redacted(args, ctx, Default::default()).await
     }
 
     async fn execute_with_native_documents(
@@ -216,7 +216,24 @@ impl Tool for RedactingTool {
         args: Value,
         ctx: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
-        self.run_redacted(args, ctx, true).await
+        self.run_redacted(
+            args,
+            ctx,
+            opencode_core::ToolMediaSupport {
+                documents: true,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    async fn execute_with_native_media(
+        &self,
+        args: Value,
+        ctx: &ToolContext,
+        support: opencode_core::ToolMediaSupport,
+    ) -> Result<ToolOutput, ToolError> {
+        self.run_redacted(args, ctx, support).await
     }
 }
 
@@ -225,15 +242,17 @@ impl RedactingTool {
         &self,
         args: Value,
         ctx: &ToolContext,
-        native_documents: bool,
+        support: opencode_core::ToolMediaSupport,
     ) -> Result<ToolOutput, ToolError> {
         let plain_file = self.name() == "read"
             && args
                 .get("path")
                 .and_then(Value::as_str)
                 .is_some_and(|path| !path.contains("://"));
-        let result = if native_documents {
-            self.inner.execute_with_native_documents(args, ctx).await
+        let result = if support != opencode_core::ToolMediaSupport::default() {
+            self.inner
+                .execute_with_native_media(args, ctx, support)
+                .await
         } else {
             self.inner.execute(args, ctx).await
         };
@@ -406,6 +425,7 @@ mod tests {
             metadata: json!({"out": "super-secret-value"}),
             truncated: false,
             documents: Vec::new(),
+            recordings: Vec::new(),
             images: Vec::new(),
         };
         let scrubbed = redact_tool_output(output, &redactor);

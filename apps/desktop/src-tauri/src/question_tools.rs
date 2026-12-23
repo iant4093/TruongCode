@@ -212,6 +212,7 @@ fn answered_output(questions: &[QuestionPrompt], answers: &[AnswerValue]) -> Too
         metadata,
         truncated: false,
         documents: Vec::new(),
+        recordings: Vec::new(),
         images: Vec::new(),
     }
 }
@@ -223,6 +224,7 @@ fn skipped_output(questions: &[QuestionPrompt]) -> ToolOutput {
         metadata: json!({ "status": "skipped" }),
         truncated: false,
         documents: Vec::new(),
+        recordings: Vec::new(),
         images: Vec::new(),
     }
 }

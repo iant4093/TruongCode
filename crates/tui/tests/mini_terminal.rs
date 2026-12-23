@@ -8448,6 +8448,7 @@ fn tool_output_fixture(
                 is_error: true,
                 truncated: true,
                 documents: Vec::new(),
+                recordings: Vec::new(),
                 images: Vec::new(),
             },
         ),

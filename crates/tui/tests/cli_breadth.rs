@@ -1264,6 +1264,7 @@ fn rich_session(env: &CliEnv) -> (SessionRecord, Vec<Message>) {
             is_error: false,
             truncated: false,
             documents: Vec::new(),
+            recordings: Vec::new(),
             images: vec![ToolResultImage::new(
                 "image/png",
                 image_data.clone(),
@@ -1528,6 +1529,7 @@ async fn export_import_roundtrip_preserves_parts_and_creates_fresh_session() {
             is_error: false,
             truncated: false,
             documents: Vec::new(),
+            recordings: Vec::new(),
             images: vec![ToolResultImage::new(
                 "image/png",
                 encode_base64(&png_bytes()),
@@ -2467,6 +2469,7 @@ async fn sessions_search_ranks_titles_filters_transcripts_and_limits() {
             is_error: false,
             truncated: false,
             documents: Vec::new(),
+            recordings: Vec::new(),
             images: Vec::new(),
         }],
         1_700_000_000_003,

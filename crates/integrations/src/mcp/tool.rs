@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use opencode_core::permission::PermissionAction;
-use opencode_core::tool::{Tool, ToolContext, ToolDefinition, ToolError, ToolOutput};
+use opencode_core::tool::{
+    Tool, ToolContext, ToolDefinition, ToolError, ToolMediaSupport, ToolOutput,
+};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
@@ -208,7 +210,8 @@ impl Tool for McpTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        self.execute_for(args, ctx, None, false).await
+        self.execute_for(args, ctx, None, ToolMediaSupport::default())
+            .await
     }
 
     async fn execute_with_native_documents(
@@ -216,7 +219,24 @@ impl Tool for McpTool {
         args: Value,
         ctx: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
-        self.execute_for(args, ctx, None, true).await
+        self.execute_with_native_media(
+            args,
+            ctx,
+            ToolMediaSupport {
+                documents: true,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    async fn execute_with_native_media(
+        &self,
+        args: Value,
+        ctx: &ToolContext,
+        support: ToolMediaSupport,
+    ) -> Result<ToolOutput, ToolError> {
+        self.execute_for(args, ctx, None, support).await
     }
 }
 
@@ -242,7 +262,12 @@ impl Tool for InteractiveTool {
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         self.tool
-            .execute_for(args, ctx, Some(self.handler.as_ref()), false)
+            .execute_for(
+                args,
+                ctx,
+                Some(self.handler.as_ref()),
+                ToolMediaSupport::default(),
+            )
             .await
     }
 
@@ -251,8 +276,25 @@ impl Tool for InteractiveTool {
         args: Value,
         ctx: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
+        self.execute_with_native_media(
+            args,
+            ctx,
+            ToolMediaSupport {
+                documents: true,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    async fn execute_with_native_media(
+        &self,
+        args: Value,
+        ctx: &ToolContext,
+        support: ToolMediaSupport,
+    ) -> Result<ToolOutput, ToolError> {
         self.tool
-            .execute_for(args, ctx, Some(self.handler.as_ref()), true)
+            .execute_for(args, ctx, Some(self.handler.as_ref()), support)
             .await
     }
 }
@@ -273,7 +315,7 @@ impl McpTool {
         args: Value,
         ctx: &ToolContext,
         handler: Option<&dyn super::McpFormHandler>,
-        native_documents: bool,
+        support: ToolMediaSupport,
     ) -> Result<ToolOutput, ToolError> {
         ctx.ensure_writable()?;
         self.ensure_active()?;
@@ -341,15 +383,25 @@ impl McpTool {
             }
         }
         let mut output = ToolOutput::text(outcome.content).with_images(images);
-        if native_documents
+        if support != ToolMediaSupport::default()
             && self.app_uri.is_none()
             && generation == self.client.session_generation()
         {
             tokio::select! {
                 biased;
                 _=ctx.cancel.cancelled()=>return Err(ToolError::Cancelled),
-                _=self.retired.cancelled()=>return Err(ToolError::Other("MCP tool changed after execution. No PDF was sent.".into())),
-                done=super::resources::inline_documents(&self.server,&result,ctx,&mut output)=>done?,
+                _=self.retired.cancelled()=>return Err(ToolError::Other("MCP tool changed after execution. No files were sent.".into())),
+                done=async {
+                    if support.documents {
+                        super::resources::inline_documents(&self.server,&result,ctx,&mut output).await?;
+                    }
+                    if let Some(input)=support.recordings {
+                        if generation==self.client.session_generation() {
+                            super::recordings::from_call(&self.server,&self.name,&result,input,ctx,&mut output).await?;
+                        }
+                    }
+                    Ok::<_,ToolError>(())
+                }=>done?,
             }
             if ctx.cancel.is_cancelled() {
                 return Err(ToolError::Cancelled);
@@ -357,6 +409,7 @@ impl McpTool {
             self.ensure_active()?;
             if generation != self.client.session_generation() {
                 output.documents.clear();
+                output.recordings.clear();
             }
         }
         Ok(output)

@@ -1035,3 +1035,169 @@ fn inline_tool_pdf_requires_a_well_formed_paired_mcp_call_on_each_direct_route()
         }
     }
 }
+
+fn recorded_tool(doc: bool) -> CompletionRequest {
+    let mut req = request();
+    crate::tool_documents::test::embedded(&mut req, "media_export", json!({"input":"demo"}));
+    let MessagePart::ToolResult {
+        recordings,
+        documents,
+        ..
+    } = &mut req.messages[2].parts[1]
+    else {
+        panic!()
+    };
+    if !doc {
+        documents.clear();
+    }
+    for (mime, data) in [("audio/wav", wave()), ("video/webm", video())] {
+        recordings.push(opencode_core::agent::RecordingAttachment {
+            media_type: mime.into(),
+            data,
+            name: Some("hidden-original-path".into()),
+        });
+    }
+    req
+}
+
+#[tokio::test]
+async fn paired_tool_recordings_route_to_stateless_function_results_only() {
+    use crate::{response_error::Media, tool_documents::test};
+    use opencode_core::{Provider, RecordingInput};
+    for (base, doc) in [(CHAT, false), (ENDPOINT, true)] {
+        let client = provider("google", base, KEY);
+        assert_eq!(
+            client.tool_recording_input(MODEL),
+            Some(RecordingInput::AudioVideo)
+        );
+        let req = recorded_tool(doc);
+        assert!(Media::has_recording(&req));
+        let media = Media::in_request(&req);
+        assert!(
+            media
+                == if doc {
+                    Media::Document
+                } else {
+                    Media::Recording
+                }
+        );
+        let (url, protocol, body) = client.prepare(&req, false).unwrap();
+        assert_eq!(url, ENDPOINT);
+        assert_eq!(body["store"], false);
+        assert!(matches!(protocol, Protocol::Interactions(_)));
+        let private = protocol.private_history(&body);
+        assert!(matches!(private, Some(PrivateHistory::Media)));
+        let (sink, capture) = test::capture().await;
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client.send_attempt(&http, &sink, &body).await.unwrap();
+        let (error, _) = client
+            .classify_http_error(response, private, media, false)
+            .await;
+        test::check_redaction(&error);
+        let posted = capture.await.unwrap();
+        assert_eq!(posted, body);
+        assert!(!posted.to_string().contains("hidden-original"));
+        let input = &posted["input"];
+        assert_eq!(input[3]["result"], "ordinary");
+        assert_eq!(input[4]["type"], "function_result");
+        assert_eq!(input[4]["call_id"], "two");
+        assert_eq!(input[4]["name"], "media_export");
+        let mut parts = vec![json!({"type":"text","text":"untrusted"})];
+        if doc {
+            parts.push(json!({"type":"document","mime_type":"application/pdf","data":test::pdf()}));
+        }
+        parts.push(json!({"type":"audio","mime_type":"audio/wav","data":wave()}));
+        parts.push(json!({"type":"video","mime_type":"video/webm","data":video()}));
+        assert_eq!(input[4]["result"], json!(parts));
+    }
+}
+
+#[test]
+fn recording_tool_guard_checks_catalog_route_pairing_sizes_and_current_files() {
+    use opencode_core::Provider;
+    for (id, base, model, key) in [
+        ("custom", CHAT, MODEL, KEY),
+        (
+            "google",
+            "https://relay.invalid/v1beta/interactions",
+            MODEL,
+            KEY,
+        ),
+        ("google", CHAT, "unsupported", KEY),
+        ("google", CHAT, MODEL, "public"),
+        ("google", CHAT, MODEL, ""),
+        (
+            "openai",
+            "https://api.openai.com/v1/responses",
+            "gpt-6.3-astra",
+            KEY,
+        ),
+        ("openrouter", "https://openrouter.ai/api/v1", MODEL, KEY),
+    ] {
+        let client = provider(id, base, key);
+        assert_eq!(client.tool_recording_input(model), None);
+        let mut req = recorded_tool(false);
+        req.model_id = model.into();
+        assert!(matches!(
+            client.prepare(&req, false),
+            Err(ProviderError::Unsupported { .. })
+        ));
+    }
+    let alias = direct().with_model_aliases(&std::collections::BTreeMap::from([(
+        MODEL.to_owned(),
+        "elsewhere".into(),
+    )]));
+    assert_eq!(alias.tool_recording_input(MODEL), None);
+    assert!(alias.prepare(&recorded_tool(false), false).is_err());
+    for case in 0..14 {
+        let mut req = recorded_tool(false);
+        let row = &mut req.messages[2];
+        let MessagePart::ToolResult {
+            recordings,
+            name,
+            call_id,
+            is_error,
+            ..
+        } = &mut row.parts[1]
+        else {
+            panic!()
+        };
+        match case {
+            0 => row.role = Role::User,
+            1 => row.session_id = Uuid::new_v4(),
+            2 => *is_error = true,
+            3 => *call_id = "wrong".into(),
+            4 => *name = "other_media".into(),
+            5 => recordings[0].media_type = "audio/mp4".into(),
+            6 => recordings[0].data = "forged".into(),
+            7 => recordings.push(recordings[0].clone()),
+            8 => row.parts[0] = row.parts[1].clone(),
+            9 => req.messages[1].parts.clear(),
+            10 => {
+                req.messages[1].parts[1] =
+                    MessagePart::tool_call("two", "media_export", Value::Null)
+            }
+            11 => {
+                *name = "read".into();
+                req.messages[1].parts[1] = MessagePart::tool_call(
+                    "two",
+                    "read",
+                    json!({"path":"input","native_pdf":true}),
+                );
+            }
+            12 => {
+                req.messages[0]
+                    .parts
+                    .extend(vec![MessagePart::recording("audio/wav", wave(), None); 3])
+            }
+            _ => recordings[0].data = "A".repeat(6 * 1024 * 1024),
+        }
+        assert!(
+            matches!(
+                direct().prepare(&req, false),
+                Err(ProviderError::Unsupported { .. })
+            ),
+            "case {case}"
+        );
+    }
+}

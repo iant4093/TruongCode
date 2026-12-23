@@ -169,6 +169,7 @@ impl LiveDiff {
             metadata,
             truncated: self.omitted,
             documents: Vec::new(),
+            recordings: Vec::new(),
             images: Vec::new(),
         }
     }

@@ -322,6 +322,7 @@ pub(super) fn pdf_like(mime: Option<&str>, blob: Option<&str>) -> bool {
 #[derive(Default)]
 struct ToolMedia<'a> {
     images: Vec<(usize, &'a Value)>,
+    recordings: Vec<&'a Value>,
     documents: Vec<DocumentAttachment>,
     bytes: usize,
 }
@@ -348,7 +349,7 @@ impl ToolMedia<'_> {
 // An inline result has no user-supplied URI to bind to. Only review a
 // short, exact resource identity. Never put inline data, web credentials,
 // a query or a fragment in the permission event. No URI is fetched here.
-fn inline_file(part: &Value) -> Option<(&str, &str)> {
+pub(super) fn inline_resource(part: &Value) -> Option<(&str, &Value)> {
     if part["type"] != "resource" || !assistant_content(part) || app_part(part.as_object()?) {
         return None;
     }
@@ -357,12 +358,18 @@ fn inline_file(part: &Value) -> Option<(&str, &str)> {
     if !assistant_content(file)
         || app_part(object)
         || object.contains_key("text")
-        || !super::images::bare_mime(file["mimeType"].as_str()?)?
-            .eq_ignore_ascii_case(PDF_MEDIA_TYPE)
+        || object.contains_key("data")
+        || part.get("text").is_some()
+        || part.get("blob").is_some()
+        || part.get("data").is_some()
     {
         return None;
     }
-    let uri = file["uri"].as_str()?;
+    let uri = reviewable_uri(file["uri"].as_str()?)?;
+    Some((uri, file))
+}
+
+pub(super) fn reviewable_uri(uri: &str) -> Option<&str> {
     if uri.len() > 512
         || !uri.bytes().all(|b| b.is_ascii_graphic())
         || uri.contains(['?', '#', '@', '\\'])
@@ -378,6 +385,14 @@ fn inline_file(part: &Value) -> Option<(&str, &str)> {
             "data" | "blob" | "ui" | "javascript" | "about"
         )
     {
+        return None;
+    }
+    Some(uri)
+}
+
+fn inline_file(part: &Value) -> Option<(&str, &str)> {
+    let (uri, file) = inline_resource(part)?;
+    if !super::images::bare_mime(file["mimeType"].as_str()?)?.eq_ignore_ascii_case(PDF_MEDIA_TYPE) {
         return None;
     }
     Some((uri, file["blob"].as_str()?))
@@ -454,6 +469,18 @@ pub(super) async fn read_for_tool(
     uri: &str,
     result: &Value,
 ) -> Result<opencode_core::ToolOutput, McpError> {
+    project_for_tool(server, uri, result)
+        .await
+        .map(|(out, _)| out)
+}
+
+/// Return only candidates included in the public, bounded projection.
+/// A later approval can never resurrect a clipped or private part.
+pub(super) async fn project_for_tool<'a>(
+    server: &str,
+    uri: &str,
+    result: &'a Value,
+) -> Result<(opencode_core::ToolOutput, Vec<&'a Value>), McpError> {
     let mut slots = ToolMedia::default();
     let mut read = parse_parts(server, uri, result, Some(&mut slots))?;
     let mut images = Vec::new();
@@ -467,7 +494,7 @@ pub(super) async fn read_for_tool(
         opencode_core::ToolOutput::text(render_read_for_tool(&read)).with_images(images);
     output.documents = slots.documents;
     output.truncated = read.truncated;
-    Ok(output)
+    Ok((output, slots.recordings))
 }
 
 fn inline_uri(uri: &str) -> bool {
@@ -538,6 +565,7 @@ fn parse_parts<'a>(
         // Also withhold a PDF header without a trustworthy MIME declaration.
         let blob = item.get("blob").and_then(Value::as_str);
         let pdf = media.is_some() && pdf_like(raw_mime, blob);
+        let recording = media.is_some() && super::recordings::looks_like(raw_mime, blob);
         let native_pdf = pdf
             && raw_mime
                 .and_then(super::images::bare_mime)
@@ -546,7 +574,7 @@ fn parse_parts<'a>(
         // or credentials. The requested identity already appears in the header.
         let uri = if media.is_some() && inline {
             "[inline resource]"
-        } else if media.is_some() && (pdf || item.contains_key("blob")) {
+        } else if media.is_some() && (pdf || recording || item.contains_key("blob")) {
             "[binary resource]"
         } else {
             part_uri.unwrap_or(requested_uri)
@@ -554,6 +582,8 @@ fn parse_parts<'a>(
         .to_owned();
         let mime_type = if pdf {
             native_pdf.then(|| PDF_MEDIA_TYPE.to_owned())
+        } else if recording {
+            raw_mime.and_then(super::recordings::mime)
         } else if image_blob && media.is_some() {
             raw_mime
                 .and_then(super::images::image_mime)
@@ -579,6 +609,13 @@ fn parse_parts<'a>(
                 Some(number) => format!("[PDF {number} received as untrusted resource data]"),
                 None => "[PDF unavailable or over limit]".into(),
             });
+        } else if recording {
+            if let Some(slots) = media.as_mut().filter(|_| {
+                eligible && !item.contains_key("data") && !item.contains_key("resource")
+            }) {
+                slots.recordings.push(raw);
+            }
+            text = Some("[Recording resource]".into());
         } else if let Some(slots) = media.as_mut().filter(|_| image_blob) {
             if eligible {
                 slots.images.push((contents.len(), raw));
@@ -802,6 +839,40 @@ mod tests {
 mod visibility_tests {
     use super::*;
     use serde_json::json;
+    #[tokio::test]
+    async fn recording_resources_keep_preview_bytes_out_of_model_receipts_and_prompt_metadata() {
+        let secret = "private-origin";
+        // Header-only dummy from the recording validator tests.
+        let wave=opencode_core::encode_base64(b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x02\0\0\0\0\0");
+        let cases = [
+            json!({"uri":"file:///private-origin.wav","mimeType":"AUDIO/WAV; name=private-origin","blob":wave}),
+            json!({"uri":"file:///private-origin.mov","mimeType":"video/quicktime","blob":secret}),
+            json!({"uri":"file:///private-origin","mimeType":" audio/invalid;name=private-origin","blob":secret}),
+            json!({"uri":"file:///private-origin","mimeType":"audio/unknown","text":secret}),
+            json!({"uri":"file:///private-origin","mimeType":"audio/flac","text":secret,"blob":wave}),
+            json!({"uri":"file:///private-origin","blob":wave}),
+            json!({"uri":"file:///private-origin","mimeType":"application/octet-stream","blob":wave}),
+            json!({"uri":"file:///private-origin","mimeType":"video/private-origin","blob":"hidden"}),
+        ];
+        for part in cases {
+            let result = json!({"contents":[part,{"uri":"docs:caption","text":"visible caption"}]});
+            let preview = parse_read_result("test", "docs:recording", &result).unwrap();
+            assert!(preview.contents[0].uri.contains(secret));
+            let output = read_for_tool("test", "docs:recording", &result)
+                .await
+                .unwrap();
+            assert!(output.content.contains("visible caption"));
+            let summary = super::super::protocol::summarize_content_item(
+                &json!({"type":"resource","resource":part}),
+            );
+            for text in [output.content, summary] {
+                assert!(!text.contains(secret) && !text.contains(&wave), "{text}");
+                assert!(text.contains("Recording"), "{text}");
+            }
+            assert!(output.recordings.is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn resource_media_receipts_do_not_include_secondary_locations_or_mime_parameters() {
         let secret = "omit-this-location";

@@ -18,6 +18,14 @@ const SUMMARY_ALLOWANCE: u64 = 32_000;
 const IMAGE_TOKENS: u64 = 1_500;
 const PDF_TOKENS: u64 = 2_000;
 
+fn recording_tokens(media_type: &str) -> u64 {
+    if media_type.starts_with("video/") {
+        16_384
+    } else {
+        4_096
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Header {
     assistant: Uuid,
@@ -305,8 +313,14 @@ impl ContextEstimate {
                         output,
                         images,
                         documents,
+                        recordings,
                         ..
                     } => {
+                        for clip in recordings {
+                            self.media = self
+                                .media
+                                .saturating_add(recording_tokens(&clip.media_type));
+                        }
                         self.media = self
                             .media
                             .saturating_add(PDF_TOKENS.saturating_mul(documents.len() as u64))
@@ -323,14 +337,9 @@ impl ContextEstimate {
                     MessagePart::Document { .. } => (&mut self.media, PDF_TOKENS),
                     // Encoded bytes are not text. Reserve a rough allowance
                     // for each clip without decoding its potentially large body.
-                    MessagePart::Recording { media_type, .. } => (
-                        &mut self.media,
-                        if media_type.starts_with("video/") {
-                            16_384
-                        } else {
-                            4_096
-                        },
-                    ),
+                    MessagePart::Recording { media_type, .. } => {
+                        (&mut self.media, recording_tokens(media_type))
+                    }
                     // Only a native checkpoint replaces ordinary visible text.
                     MessagePart::ProviderReplay(state) if super::view::native_row(row) => {
                         (&mut self.summaries, tokens(json_units(&state.data)))

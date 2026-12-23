@@ -131,6 +131,10 @@ impl Provider for ScriptedProvider {
         model == "native-tool-pdf-test"
     }
 
+    fn tool_recording_input(&self, model: &str) -> Option<opencode_core::RecordingInput> {
+        (model == "native-tool-pdf-test").then_some(opencode_core::RecordingInput::AudioVideo)
+    }
+
     async fn stream_observed(
         &self,
         request: CompletionRequest,
@@ -2841,6 +2845,7 @@ async fn tool_output_truncated_flag_is_preserved_without_spillover() {
         metadata: json!({ "exit_code": 0 }),
         truncated: true,
         documents: Vec::new(),
+        recordings: Vec::new(),
         images: Vec::new(),
     };
     let (tool, _calls) = mock_tool_with_output("flagging", true, Vec::new(), output);
@@ -6531,5 +6536,203 @@ async fn mcp_document_dispatch_checks_effective_route_tool_and_arguments_indepen
         );
         assert!(live_pdfs(&h.messages()).is_empty());
         assert!(!format!("{:?}", h.events()).contains("JVBERi0"));
+    }
+}
+
+mod tool_recordings {
+    use super::*;
+    use opencode_core::{
+        agent::{RecordingAttachment, UserAttachment},
+        RecordingInput, ToolMediaSupport,
+    };
+
+    fn sample() -> RecordingAttachment {
+        let UserAttachment::Recording(file) = wav_attachment("private.wav") else {
+            unreachable!()
+        };
+        file
+    }
+    fn model() -> ModelSpec {
+        let mut model = live_pdf_model();
+        model.input_media.as_mut().unwrap().recordings = Some(RecordingInput::AudioVideo);
+        model
+    }
+    fn attached(messages: &[Message]) -> Vec<(&str, &RecordingAttachment)> {
+        let mut answer = Vec::new();
+        for part in messages.iter().flat_map(|m| &m.parts) {
+            if let MessagePart::ToolResult {
+                call_id,
+                recordings,
+                ..
+            } = part
+            {
+                answer.extend(recordings.iter().map(|file| (call_id.as_str(), file)));
+            }
+        }
+        answer
+    }
+    struct Report;
+    #[async_trait]
+    impl Tool for Report {
+        fn name(&self) -> &str {
+            "media_report"
+        }
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition::new(self.name(), "recorded report", json!({"type":"object"}))
+        }
+        fn permission_action(&self) -> Option<PermissionAction> {
+            Some(PermissionAction::Mcp)
+        }
+        async fn execute(&self, _: Value, _: &ToolContext) -> Result<ToolOutput, ToolError> {
+            let mut output = ToolOutput::text("plain");
+            output.recordings.push(sample());
+            Ok(output)
+        }
+        async fn execute_with_native_media(
+            &self,
+            _: Value,
+            _: &ToolContext,
+            support: ToolMediaSupport,
+        ) -> Result<ToolOutput, ToolError> {
+            let mut output =
+                ToolOutput::text(if support.recordings == Some(RecordingInput::AudioVideo) {
+                    "approved"
+                } else {
+                    "disabled"
+                });
+            output.recordings.push(sample());
+            if support.documents {
+                output.documents.push(tool_pdf(b"%PDF-2.0\npage\n%%EOF"));
+            }
+            Ok(output)
+        }
+    }
+
+    #[tokio::test]
+    async fn recording_dispatch_requires_the_effective_route_and_expires_in_history() {
+        for (route, advertised) in [(true, true), (true, false), (false, true)] {
+            let mut spec = model();
+            if !route {
+                spec.id = "route-alias".into();
+            }
+            if !advertised {
+                spec.input_media.as_mut().unwrap().recordings = None;
+            }
+            let mut h = harness(
+                Options::new(vec![
+                    Script::ok(vec![
+                        call_start("u", "media_report"),
+                        call_args("u", r#"{"recordings":true}"#),
+                        done(),
+                    ]),
+                    Script::ok(vec![text("reviewed"), done()]),
+                    Script::ok(vec![text("again"), done()]),
+                ])
+                .with_model(spec)
+                .with_tools(vec![Arc::new(Report)]),
+            );
+            h.run("report").await.unwrap();
+            h.run("continue").await.unwrap();
+            let req = h.requests();
+            let clips = attached(&req[1].messages);
+            assert_eq!(clips.len(), usize::from(route && advertised));
+            assert_eq!(live_pdfs(&req[1].messages).len(), usize::from(route));
+            let output = tool_result_of(req[1].messages.last().unwrap()).2;
+            assert_eq!(output.starts_with("approved"), route && advertised);
+            if let Some((id, file)) = clips.first() {
+                assert_eq!(*id, "u");
+                assert_eq!(file.data, sample().data);
+                assert!(file.name.is_none());
+                assert!(output.contains("this turn only"));
+            }
+            assert!(attached(&req[2].messages).is_empty());
+            assert!(attached(&h.messages()).is_empty());
+            let logged = format!("{:?} {:?}", h.messages(), h.events());
+            assert!(!logged.contains("private.wav") && !logged.contains(&sample().data));
+        }
+    }
+
+    #[tokio::test]
+    async fn recording_limit_retry_reduces_only_tool_audio_and_keeps_paired_pdf() {
+        let mut h = harness(
+            Options::new(vec![
+                Script::ok(vec![
+                    call_start("u", "media_report"),
+                    call_args("u", "{}"),
+                    done(),
+                ]),
+                Script::launch_error(ProviderError::Http {
+                    status: 400,
+                    message: "too many audio files".into(),
+                    retry_after: None,
+                }),
+                Script::ok(vec![text("ok"), done()]),
+            ])
+            .with_model(model())
+            .with_tools(vec![Arc::new(Report)]),
+        );
+        h.run("report").await.unwrap();
+        let req = h.requests();
+        assert_eq!(attached(&req[1].messages).len(), 1);
+        assert!(attached(&req[2].messages).is_empty());
+        assert_eq!(live_pdfs(&req[2].messages).len(), 1);
+        let (id, _, output, ..) = tool_result_of(req[2].messages.last().unwrap());
+        assert_eq!(id, "u");
+        assert!(
+            output.contains("approved") && output.contains("Tool recording omitted"),
+            "{output}"
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_current_clips_keep_priority_over_live_results_and_invalid_or_aliased_outputs()
+    {
+        let mut data = ToolOutput::text("summary");
+        let mut bad = sample();
+        bad.media_type = "audio/mpeg".into();
+        data.recordings = vec![bad, sample()];
+        let (resource, _) = mock_tool_with_output("read_mcp_resource", true, vec![], data.clone());
+        let (unrelated, _) = mock_tool_with_output("task_report", true, vec![], data);
+        for count in [0, 3, 4] {
+            let h = harness(
+                Options::new(vec![
+                    Script::ok(vec![
+                        call_start("wrong", "task_report"),
+                        call_args("wrong", "{}"),
+                        call_start("first", "read_mcp_resource"),
+                        call_args("first", "{}"),
+                        call_start("second", "read_mcp_resource"),
+                        call_args("second", "{}"),
+                        call_start("third", "read_mcp_resource"),
+                        call_args("third", "{}"),
+                        done(),
+                    ]),
+                    Script::ok(vec![text("done"), done()]),
+                ])
+                .with_model(model())
+                .with_tools(vec![resource.clone(), unrelated.clone()]),
+            );
+            h.runner
+                .run_turn_with_attachments("report", vec![wav_attachment("prompt.wav"); count])
+                .await
+                .unwrap();
+            let req = h.requests();
+            let clips = attached(&req[1].messages);
+            assert_eq!(clips.len(), 2.min(4 - count));
+            assert!(clips
+                .iter()
+                .all(|(id, file)| matches!(*id, "first" | "second")
+                    && file.media_type == "audio/wav"));
+            assert_eq!(
+                req[1]
+                    .messages
+                    .iter()
+                    .flat_map(|m| &m.parts)
+                    .filter(|p| matches!(p, MessagePart::Recording { .. }))
+                    .count(),
+                count
+            );
+            assert!(attached(&h.messages()).is_empty());
+        }
     }
 }

@@ -149,6 +149,7 @@ impl Page {
             diff: None,
             truncated: more,
             documents: Vec::new(),
+            recordings: Vec::new(),
             images: Vec::new(),
         })
     }

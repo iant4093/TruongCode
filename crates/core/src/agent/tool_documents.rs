@@ -1,34 +1,51 @@
-//! Associated PDF bytes exist only for the duration of this turn. The saved
+//! Associated PDF and recording bytes exist only for the duration of this turn. The saved
 //! tool row contains a receipt, including when no provider can use the file.
-use super::{dispatch::CallOutcome, AgentRunnerConfig, DocumentAttachment};
+use super::{dispatch::CallOutcome, AgentRunnerConfig, DocumentAttachment, RecordingAttachment};
 use crate::document::{tool_pdf_size, MAX_TURN_TOOL_DOCUMENTS, MAX_TURN_TOOL_DOCUMENT_BYTES};
+use crate::recording::{
+    tool_recording_size, MAX_TURN_TOOL_RECORDINGS, MAX_TURN_TOOL_RECORDING_BYTES,
+};
 use crate::{CompletionRequest, Message, MessagePart, ModelSpec, PdfInput, Role};
+use crate::{RecordingInput, ToolMediaSupport};
 use uuid::Uuid;
 
 const RESOURCE: &str = "read_mcp_resource";
 
-struct LivePdf {
+enum Payload {
+    Pdf(DocumentAttachment),
+    Recording(RecordingAttachment),
+}
+
+struct LiveFile {
     session: Uuid,
     message: Uuid,
     index: usize,
     call: String,
     tool: String,
-    file: DocumentAttachment,
+    file: Payload,
 }
 
 #[derive(Default)]
 pub(super) struct ToolDocuments {
-    live: Vec<LivePdf>,
+    live: Vec<LiveFile>,
     // Compaction or a provider limit cannot replenish a turn's allowance.
     count: usize,
     bytes: usize,
+    clip_count: usize,
+    clip_bytes: usize,
 }
 
 pub(super) fn strip_saved(history: &mut [Message]) {
     for row in history {
         for part in &mut row.parts {
-            if let MessagePart::ToolResult { documents, .. } = part {
+            if let MessagePart::ToolResult {
+                documents,
+                recordings,
+                ..
+            } = part
+            {
                 documents.clear();
+                recordings.clear();
             }
         }
     }
@@ -54,6 +71,26 @@ pub(super) fn mcp_call(tool: &dyn crate::Tool) -> bool {
 
 pub(super) fn supported(config: &AgentRunnerConfig) -> bool {
     native(&config.model) && config.provider.supports_tool_documents(&config.model.id)
+}
+
+pub(super) fn support(config: &AgentRunnerConfig) -> ToolMediaSupport {
+    let model = &config.model;
+    if model.supports_tools == Some(false) {
+        return ToolMediaSupport::default();
+    }
+    let recordings = model
+        .input_media
+        .as_ref()
+        .and_then(|media| media.recordings)
+        .zip(config.provider.tool_recording_input(&model.id))
+        .map(|pair| match pair {
+            (RecordingInput::AudioVideo, RecordingInput::AudioVideo) => RecordingInput::AudioVideo,
+            _ => RecordingInput::Audio,
+        });
+    ToolMediaSupport {
+        documents: supported(config),
+        recordings,
+    }
 }
 
 /// Dynamic schemas also apply when a command or child overrides the model.
@@ -89,10 +126,11 @@ impl ToolDocuments {
         config: &AgentRunnerConfig,
     ) {
         for (index, result) in outcomes.iter_mut().enumerate() {
-            if result.documents.is_empty() {
+            if result.documents.is_empty() && result.recordings.is_empty() {
                 continue;
             }
             let documents = std::mem::take(&mut result.documents);
+            let recordings = std::mem::take(&mut result.recordings);
             if (result.name != "read"
                 && !config.tools.iter().any(|tool| {
                     tool.name() == result.name
@@ -100,8 +138,16 @@ impl ToolDocuments {
                 }))
                 || result.is_error
                 || result.cancelled
-                || result.call_id.is_empty()
+                || result.call_id.trim().is_empty()
             {
+                continue;
+            }
+            if !recordings.is_empty() && result.name != "read" {
+                if let Some(input) = support(config).recordings {
+                    self.capture_recordings(row, index, result, recordings, input);
+                }
+            }
+            if documents.is_empty() {
                 continue;
             }
             if !supported(config) {
@@ -129,13 +175,13 @@ impl ToolDocuments {
                     continue;
                 }
                 file.name = Some("resource.pdf".into());
-                self.live.push(LivePdf {
+                self.live.push(LiveFile {
                     session: row.session_id,
                     message: row.id,
                     index,
                     call: result.call_id.clone(),
                     tool: result.name.clone(),
-                    file,
+                    file: Payload::Pdf(file),
                 });
                 self.count += 1;
                 self.bytes += size;
@@ -153,19 +199,67 @@ impl ToolDocuments {
         }
     }
 
+    fn capture_recordings(
+        &mut self,
+        row: &Message,
+        index: usize,
+        result: &mut CallOutcome,
+        recordings: Vec<RecordingAttachment>,
+        input: RecordingInput,
+    ) {
+        let before = self.clip_count;
+        let offered = recordings.len();
+        for mut clip in recordings.into_iter().take(MAX_TURN_TOOL_RECORDINGS) {
+            if self.clip_count == MAX_TURN_TOOL_RECORDINGS {
+                break;
+            }
+            let Some(size) = tool_recording_size(input, &clip.media_type, &clip.data) else {
+                continue;
+            };
+            if size > MAX_TURN_TOOL_RECORDING_BYTES - self.clip_bytes {
+                continue;
+            }
+            clip.name = None;
+            self.live.push(LiveFile {
+                session: row.session_id,
+                message: row.id,
+                index,
+                call: result.call_id.clone(),
+                tool: result.name.clone(),
+                file: Payload::Recording(clip),
+            });
+            self.clip_count += 1;
+            self.clip_bytes += size;
+        }
+        if self.clip_count > before {
+            result.output.push_str(
+                "\n[Live recording available for this turn only. The file is not saved in chat.]",
+            );
+        }
+        if self.clip_count - before < offered {
+            result.output.push_str(
+                "\n[One or more recordings omitted for invalid content or the turn's file limits.]",
+            );
+        }
+    }
+
     /// Project onto the exact tool row that survived context selection.
     /// Never reattach a file by call ID alone, including after compaction.
     pub(super) fn project(&mut self, request: &mut CompletionRequest, config: &AgentRunnerConfig) {
         if self.live.is_empty() {
             return;
         }
-        if request.model_id != config.model.id
-            || !native(&config.model)
-            || !config.provider.supports_tool_documents(&request.model_id)
-        {
+        if request.model_id != config.model.id {
             self.live.clear();
             return;
         }
+        let media = support(config);
+        self.live.retain(|entry| match &entry.file {
+            Payload::Pdf(_) => media.documents,
+            Payload::Recording(clip) => media
+                .recordings
+                .is_some_and(|input| input.permits(&clip.media_type)),
+        });
         self.attach_visible(&mut request.messages);
     }
 
@@ -181,6 +275,7 @@ impl ToolDocuments {
                 call_id,
                 is_error: false,
                 documents,
+                recordings,
                 ..
             }) = row.parts.get_mut(entry.index)
             else {
@@ -189,7 +284,10 @@ impl ToolDocuments {
             if *name != entry.tool || *call_id != entry.call {
                 return false;
             }
-            documents.push(entry.file.clone());
+            match &entry.file {
+                Payload::Pdf(file) => documents.push(file.clone()),
+                Payload::Recording(clip) => recordings.push(clip.clone()),
+            }
             true
         });
     }
@@ -211,17 +309,17 @@ mod tests {
         );
         for case in 0..6 {
             let mut window = ToolDocuments::default();
-            window.live.push(LivePdf {
+            window.live.push(LiveFile {
                 session: row.session_id,
                 message: row.id,
                 index: 0,
                 call: "shared".into(),
                 tool: RESOURCE.into(),
-                file: DocumentAttachment {
+                file: Payload::Pdf(DocumentAttachment {
                     media_type: "application/pdf".into(),
                     data: crate::encode_base64(b"%PDF-1.6\n%%EOF"),
                     name: None,
-                },
+                }),
             });
             let mut changed = row.clone();
             match case {

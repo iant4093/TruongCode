@@ -25,7 +25,8 @@ pub(super) fn decoded_len(data: &str) -> usize {
 }
 
 // The agent has already projected older recordings out of its outbound copy.
-// Bound direct Provider callers too and reject recordings outside user turns.
+// Bound direct Provider callers too. The shared tool guard has already
+// checked the tool-result pairing, format and lower per-turn limits.
 pub(super) fn check(
     provider: &OpenAiCompatProvider,
     request: &CompletionRequest,
@@ -49,6 +50,16 @@ pub(super) fn check(
         let mut has_clip = false;
         for part in &row.parts {
             let bytes = match part {
+                MessagePart::ToolResult { recordings, .. } => {
+                    clips += recordings.len();
+                    for clip in recordings {
+                        encoded = encoded.saturating_add(clip.data.len());
+                    }
+                    if clips > MAX_MESSAGE_RECORDINGS || encoded > 60 * 1024 * 1024 {
+                        return Err(unsupported());
+                    }
+                    continue;
+                }
                 MessagePart::Recording {
                     media_type, data, ..
                 } => {

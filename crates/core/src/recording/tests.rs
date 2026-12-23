@@ -158,3 +158,37 @@ fn truncated_headers_and_non_audio_ogg_are_not_recordings() {
         validate_recording_bytes("audio/mpeg", b"ID3\x04\0\0\0\0\0\0\xff\xfb\x90\x64data").is_ok()
     );
 }
+
+#[test]
+fn tool_recording_limit_applies_before_and_after_decoding() {
+    let input = RecordingInput::AudioVideo;
+    let mut bytes = wave();
+    let data = encode_base64(&bytes);
+    assert_eq!(
+        tool_recording_size(input, "audio/wav", &data),
+        Some(bytes.len())
+    );
+    assert_eq!(tool_recording_size(input, "video/webm", &data), None);
+    assert_eq!(
+        tool_recording_size(input, "audio/wav; name=private", &data),
+        None
+    );
+    assert_eq!(
+        tool_recording_size(input, "audio/wav", &format!("data:audio/wav;base64,{data}")),
+        None
+    );
+    bytes.resize(MAX_TOOL_RECORDING_BYTES, 0);
+    let exact = encode_base64(&bytes);
+    assert_eq!(
+        tool_recording_size(input, "audio/wav", &exact),
+        Some(MAX_TOOL_RECORDING_BYTES)
+    );
+    bytes.push(0);
+    let over = encode_base64(&bytes);
+    assert_eq!(over.len(), exact.len());
+    assert_eq!(tool_recording_size(input, "audio/wav", &over), None);
+    assert_eq!(
+        tool_recording_size(input, "audio/wav", &format!("{over}AAAA")),
+        None
+    );
+}

@@ -6072,6 +6072,7 @@ async fn fork_session_copies_history_with_fresh_message_ids_and_leaves_the_sourc
                     is_error: false,
                     truncated: false,
                     documents: Vec::new(),
+                    recordings: Vec::new(),
                     images: Vec::new(),
                 },
                 MessagePart::Compaction {
@@ -20568,6 +20569,7 @@ async fn fork_session_from_message_copies_the_turn_prefix_with_fresh_ids_and_lea
                 is_error: false,
                 truncated: false,
                 documents: Vec::new(),
+                recordings: Vec::new(),
                 images: Vec::new(),
             },
             MessagePart::Compaction {

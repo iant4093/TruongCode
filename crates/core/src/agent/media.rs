@@ -213,8 +213,16 @@ impl MediaWindow {
         let mut bytes = 0_usize;
         let mut reserved = 0_usize;
         let mut reserved_bytes = 0_usize;
+        let mut tool_count = 0_usize;
+        let mut tool_bytes = 0_usize;
         for row in messages.iter() {
             for part in &row.parts {
+                if let MessagePart::ToolResult { recordings, .. } = part {
+                    tool_count += recordings.len();
+                    for clip in recordings {
+                        tool_bytes = tool_bytes.saturating_add(clip.data.len());
+                    }
+                }
                 if let MessagePart::Recording {
                     media_type, data, ..
                 } = part
@@ -231,9 +239,15 @@ impl MediaWindow {
                 }
             }
         }
-        let reduce = count > 4 || bytes > 60 * 1024 * 1024;
-        let mut slots = 2_usize.saturating_sub(reserved);
-        let mut remaining = (30_usize * 1024 * 1024).saturating_sub(reserved_bytes);
+        // After explicit current files, favor reviewed tool recordings
+        // over older history. Retain the existing small-history policy.
+        let encoded_limit = 60_usize * 1024 * 1024;
+        let reduce = count.saturating_add(tool_count) > MAX_MESSAGE_RECORDINGS
+            || bytes.saturating_add(tool_bytes) > encoded_limit;
+        let mut slots = 2_usize.saturating_sub(reserved).saturating_sub(tool_count);
+        let mut remaining = (30_usize * 1024 * 1024)
+            .saturating_sub(reserved_bytes)
+            .saturating_sub(tool_bytes);
         let mut changed = false;
         for row in messages
             .iter_mut()
@@ -263,6 +277,35 @@ impl MediaWindow {
                 };
                 *part = MessagePart::text(format!("[Earlier {kind} omitted because {reason}. Ask the user to attach it again if needed.]"));
                 changed = true;
+            }
+        }
+        if reduce && tool_count > 0 {
+            let mut room = MAX_MESSAGE_RECORDINGS.saturating_sub(reserved);
+            let mut room_bytes = encoded_limit.saturating_sub(reserved_bytes);
+            // History kept above can consume at most the smaller rolling
+            // allowance. It is empty whenever the current files fill it.
+            for row in messages.iter_mut().rev() {
+                for part in row.parts.iter_mut().rev() {
+                    if let MessagePart::ToolResult {
+                        recordings, output, ..
+                    } = part
+                    {
+                        let before = recordings.len();
+                        recordings.retain(|clip| {
+                            if room == 0 || clip.data.len() > room_bytes {
+                                return false;
+                            }
+                            room -= 1;
+                            room_bytes -= clip.data.len();
+                            true
+                        });
+                        if recordings.len() < before {
+                            changed = true;
+                            output
+                                .push_str("\n[Tool recording omitted to fit the current prompt.]");
+                        }
+                    }
+                }
             }
         }
         changed
@@ -347,9 +390,26 @@ impl MediaWindow {
                 // A live resource can be dropped independently from an explicit
                 // file in the current user prompt. Keep its paired tool text.
                 if let MessagePart::ToolResult {
-                    documents, output, ..
+                    documents,
+                    recordings,
+                    output,
+                    ..
                 } = part
                 {
+                    let before = recordings.len();
+                    recordings.retain(|clip| {
+                        let video = clip.media_type.starts_with("video/");
+                        if video {
+                            visible.video |= !remove.video;
+                            !remove.video
+                        } else {
+                            visible.audio |= !remove.audio;
+                            !remove.audio
+                        }
+                    });
+                    if recordings.len() < before {
+                        output.push_str("\n[Tool recording omitted after provider media limit]");
+                    }
                     if remove.documents && !documents.is_empty() {
                         documents.clear();
                         output.push_str("\n[Tool PDF omitted after provider media limit]");

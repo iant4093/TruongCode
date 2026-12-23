@@ -129,6 +129,14 @@ fn mock_response(mode: &str, method: &str, id: &Value, params: &Value) -> Value 
                 }]
             }),
         ),
+        "tools/call" if mode == "embedded_recording" => rpc_result(
+            id,
+            json!({"content":[
+                {"type":"text","text":"public recording caption"},
+                {"type":"audio","mimeType":"audio/wav;name=private-file.wav","data":recording_fixture()},
+                {"type":"audio","mimeType":"audio/wav","data":recording_fixture(),"annotations":{"audience":["user"]}}
+            ]}),
+        ),
         "tools/call" if mode == "embedded_pdf" => rpc_result(
             id,
             json!({"content":[
@@ -173,6 +181,14 @@ fn mock_response(mode: &str, method: &str, id: &Value, params: &Value) -> Value 
             }),
         ),
         "resources/templates/list" if extras => rpc_result(id, json!({ "resourceTemplates": [] })),
+        "resources/read" if extras && params["uri"] == "doc://recording" => rpc_result(
+            id,
+            json!({"contents":[
+                {"uri":"doc://recording","mimeType":"text/plain","text":"public recording caption"},
+                {"uri":"doc://recording","mimeType":"audio/wav;name=private-file.wav","blob":recording_fixture()},
+                {"uri":"doc://recording","mimeType":"audio/wav","blob":recording_fixture(),"annotations":{"audience":["user"]}}
+            ]}),
+        ),
         "resources/read" if extras && params["uri"] == "doc://notes" => rpc_result(
             id,
             json!({"contents":[
@@ -1270,5 +1286,160 @@ async fn embedded_tool_pdf_crosses_the_live_redactor_only_on_an_eligible_model()
         }
         assert_eq!(count, 1);
         h.shutdown().await;
+    }
+}
+
+// Same inert RIFF fixture as core's recording validation tests.
+fn recording_fixture() -> String {
+    opencode_core::encode_base64(b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x02\0\0\0\0\0")
+}
+
+fn assert_no_recording(text: &str) {
+    for token in ["UklGRiY", "private-file", "data:audio/"] {
+        assert!(!text.contains(token), "recording leaked: {token}");
+    }
+}
+
+struct ReceiveRecording {
+    first: std::sync::Arc<dyn opencode_core::Provider>,
+}
+
+#[async_trait::async_trait]
+impl opencode_core::Provider for ReceiveRecording {
+    fn name(&self) -> &str {
+        "recording-test"
+    }
+    fn tool_recording_input(&self, model: &str) -> Option<opencode_core::RecordingInput> {
+        (model == TEST_MODEL).then_some(opencode_core::RecordingInput::AudioVideo)
+    }
+    async fn stream(
+        &self,
+        request: opencode_core::CompletionRequest,
+    ) -> Result<opencode_core::ProviderStream, opencode_core::ProviderError> {
+        use opencode_core::{MessagePart, Role, StreamChunk};
+        assert_no_recording(&serde_json::to_string(&request).unwrap());
+        assert_no_recording(&format!("{request:?}"));
+        let count: usize = request
+            .messages
+            .iter()
+            .flat_map(|m| &m.parts)
+            .map(|part| match part {
+                MessagePart::ToolResult { recordings, .. } => recordings.len(),
+                _ => 0,
+            })
+            .sum();
+        if let Some(message) = request.messages.last().filter(|m| m.role == Role::Tool) {
+            let [MessagePart::ToolResult {
+                call_id,
+                recordings,
+                output,
+                ..
+            }] = message.parts.as_slice()
+            else {
+                panic!("missing paired tool result")
+            };
+            assert_eq!(call_id, "clip_call");
+            assert_eq!(count, 1);
+            assert_eq!(recordings.len(), 1);
+            assert_eq!(recordings[0].data, recording_fixture());
+            assert_eq!(recordings[0].media_type, "audio/wav");
+            assert!(recordings[0].name.is_none());
+            assert!(output.contains("public recording caption"));
+            return Ok(Box::pin(futures::stream::iter([
+                Ok(StreamChunk::TextDelta("received one recording".into())),
+                Ok(StreamChunk::Done {
+                    stop_reason: "end_turn".into(),
+                }),
+            ])));
+        }
+        assert_eq!(count, 0, "expired media appeared on a later request");
+        self.first.stream(request).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stdio_recordings_are_paired_once_only_on_native_routes_and_never_saved_or_replayed() {
+    for (mode, tool, args) in [
+        ("embedded_recording", "demo_ping", json!({})),
+        (
+            "extras",
+            "read_mcp_resource",
+            json!({"server":"demo","uri":"doc://recording"}),
+        ),
+    ] {
+        for direct in [true, false] {
+            let mut lines = vec![
+                tool_use_turn("clip_call", tool, &args),
+                text_turn("fallback"),
+            ];
+            lines.extend(filler_turns());
+            let mut h = harness(mode, AgentMode::Build, lines).await;
+            let runtime = &mut h.runtime;
+            runtime.model.input_media = Some(opencode_core::InputMedia {
+                recordings: Some(opencode_core::RecordingInput::AudioVideo),
+                ..Default::default()
+            });
+            if direct {
+                runtime.provider = std::sync::Arc::new(ReceiveRecording {
+                    first: runtime.provider.clone(),
+                });
+            }
+            let mut session = runtime.create_session().unwrap();
+            // Keep detached title generation from consuming the next cassette slot.
+            session.title = "Recording test".into();
+            runtime
+                .repository
+                .update_session_title(session.id, &session.title)
+                .unwrap();
+            let mut events = runtime.events.subscribe();
+            let turn = runtime
+                .runner_for_agent_with_model(&session, None, true)
+                .run_turn("inspect recording")
+                .await
+                .unwrap();
+            assert_eq!(
+                turn.final_text.as_deref(),
+                Some(if direct {
+                    "received one recording"
+                } else {
+                    "fallback"
+                }),
+                "{tool} direct={direct}"
+            );
+            let resumed = runtime.repository.load_messages(session.id).unwrap();
+            let saved = serde_json::to_string(&resumed).unwrap();
+            assert_no_recording(&saved);
+            assert_no_recording(&format!("{resumed:?}"));
+            assert!(saved.contains("public recording caption"));
+            assert_eq!(saved.contains("this turn only"), direct);
+            let next = runtime
+                .runner_for_agent_with_model(&session, None, true)
+                .run_turn("summarize the caption")
+                .await
+                .unwrap();
+            assert_eq!(
+                next.final_text.as_deref(),
+                Some(if direct { "fallback" } else { "filler" })
+            );
+            let mut count = 0;
+            while let Ok(event) = events.try_recv() {
+                assert_no_recording(&serde_json::to_string(&event).unwrap());
+                assert_no_recording(&format!("{event:?}"));
+                if matches!(event,opencode_core::AgentEvent::ToolCallCompleted{ref call_id,..} if call_id=="clip_call")
+                {
+                    count += 1;
+                }
+            }
+            assert_eq!(count, 1);
+            let requests = h.mock.recorded_requests();
+            assert_eq!(requests.len(), if direct { 2 } else { 3 });
+            assert!(requests
+                .iter()
+                .any(|r| r.body.contains("public recording caption")));
+            for req in requests {
+                assert_no_recording(&req.body);
+            }
+            h.shutdown().await;
+        }
     }
 }

@@ -286,6 +286,12 @@ pub trait Provider: Send + Sync {
         false
     }
 
+    /// Recording input supported in live tool results on this exact route.
+    /// User-prompt recordings and PDFs do not imply tool recording support.
+    fn tool_recording_input(&self, _model: &str) -> Option<crate::RecordingInput> {
+        None
+    }
+
     /// Optional stateless compaction on this exact provider and model.
     /// A compatible protocol alone must never opt a route into this API.
     fn native_compactor(&self, _model: &str) -> Option<&dyn crate::agent::NativeCompactor> {

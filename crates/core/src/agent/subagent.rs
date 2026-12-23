@@ -843,6 +843,7 @@ impl SubagentTool {
                         }),
                         truncated: false,
                         documents: Vec::new(),
+                        recordings: Vec::new(),
                         images: Vec::new(),
                     },
                 ))

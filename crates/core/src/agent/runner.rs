@@ -238,12 +238,20 @@ impl fmt::Debug for DocumentAttachment {
     }
 }
 
-/// A validated inline recording from the local composer or CLI.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A validated recording from a user prompt or a live tool result.
+#[derive(Clone, PartialEq, Eq)]
 pub struct RecordingAttachment {
     pub media_type: String,
     pub data: String,
     pub name: Option<String>,
+}
+
+impl fmt::Debug for RecordingAttachment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecordingAttachment")
+            .field("encoded_len", &self.data.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// One ordered user attachment for
@@ -2114,7 +2122,7 @@ impl AgentRunner {
             if omitted {
                 self.emit(AgentEvent::Error {
                     session_id: Some(session_id),
-                    message: "Some history or tool attachments were left out for this model’s input limits. They remain in the saved chat.".into(),
+                    message: "Some history or tool attachments were left out for this model’s input limits. Original messages remain in the saved chat.".into(),
                     fatal: false,
                 });
             }

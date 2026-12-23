@@ -1956,6 +1956,7 @@ export function ReviewPanel({
           ref={textareaRef}
           className="review-comment-input"
           data-review-comment-input
+          data-review-comment-dirty={discarded.dirty || savingComment || undefined}
           value={active.body}
           aria-label={inputLabel}
           aria-invalid={error.length > 0}

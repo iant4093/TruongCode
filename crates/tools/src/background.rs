@@ -783,6 +783,7 @@ You will be notified automatically when this shell exits; the notice includes it
         }),
         truncated: false,
         documents: Vec::new(),
+        recordings: Vec::new(),
         images: Vec::new(),
     }
 }
@@ -899,6 +900,7 @@ fn render_shell(
         }),
         truncated: output.truncated,
         documents: Vec::new(),
+        recordings: Vec::new(),
         images: Vec::new(),
     }
 }

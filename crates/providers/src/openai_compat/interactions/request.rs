@@ -48,6 +48,7 @@ impl Scope {
                             is_error,
                             images,
                             documents,
+                            recordings,
                             ..
                         } = part
                         else {
@@ -58,7 +59,7 @@ impl Scope {
                         }
                         let mut step = json!({
                             "type":"function_result","call_id":call_id,"name":name,
-                            "result":result(output,images,documents)?,
+                            "result":result(output,images,documents,recordings)?,
                         });
                         if *is_error {
                             step["is_error"] = Value::Bool(true);
@@ -131,14 +132,7 @@ fn user(message: &Message, steps: &mut Vec<Value>) -> Result<(), ProviderError> 
                 // The direct route guard already validated and bounded the
                 // canonical bytes. Count them with the image and PDF budget.
                 total += super::super::recording::decoded_len(data);
-                let kind =
-                    opencode_core::recording::recording_kind(media_type).ok_or_else(invalid)?;
-                let mime = match media_type.as_str() {
-                    "audio/mp4" => "audio/m4a",
-                    "video/quicktime" => "video/mov",
-                    _ => media_type.as_str(),
-                };
-                json!({"type":kind,"mime_type":mime,"data":data})
+                recording_part(media_type, data)?
             }
             MessagePart::Document {
                 media_type, data, ..
@@ -225,12 +219,23 @@ fn plain_assistant(message: &Message) -> Result<Vec<Value>, ProviderError> {
     Ok(steps)
 }
 
+fn recording_part(media_type: &str, data: &str) -> Result<Value, ProviderError> {
+    let kind = opencode_core::recording::recording_kind(media_type).ok_or_else(invalid)?;
+    let mime = match media_type {
+        "audio/mp4" => "audio/m4a",
+        "video/quicktime" => "video/mov",
+        _ => media_type,
+    };
+    Ok(json!({"type":kind,"mime_type":mime,"data":data}))
+}
+
 fn result(
     text: &str,
     images: &[ToolResultImage],
     documents: &[opencode_core::agent::DocumentAttachment],
+    recordings: &[opencode_core::agent::RecordingAttachment],
 ) -> Result<Value, ProviderError> {
-    if images.is_empty() && documents.is_empty() {
+    if images.is_empty() && documents.is_empty() && recordings.is_empty() {
         return Ok(Value::String(text.to_owned()));
     }
     validate_tool_result_images(images).map_err(|_| invalid())?;
@@ -243,6 +248,9 @@ fn result(
     }
     for file in documents {
         content.push(json!({"type":"document","mime_type":"application/pdf","data":file.data}));
+    }
+    for clip in recordings {
+        content.push(recording_part(&clip.media_type, &clip.data)?);
     }
     Ok(Value::Array(content))
 }

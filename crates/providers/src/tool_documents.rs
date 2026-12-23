@@ -1,15 +1,16 @@
-//! Guard native PDF tool results at the provider boundary. Request callers
+//! Guard native PDF and recording tool results at the provider boundary. Request callers
 //! outside the agent must meet the same route, framing and batch limits.
 use opencode_core::document::{
     tool_pdf_size, MAX_TURN_TOOL_DOCUMENTS, MAX_TURN_TOOL_DOCUMENT_BYTES,
+};
+use opencode_core::recording::{
+    tool_recording_size, MAX_TURN_TOOL_RECORDINGS, MAX_TURN_TOOL_RECORDING_BYTES,
 };
 use opencode_core::{CompletionRequest, MessagePart, Provider, ProviderError, Role};
 
 fn unsupported() -> ProviderError {
     ProviderError::Unsupported {
-        message:
-            "Cannot attach a PDF to this tool result. Check the model route and resource limits."
-                .into(),
+        message: "Cannot attach this tool file. Check the model route and resource limits.".into(),
     }
 }
 
@@ -19,27 +20,31 @@ pub(crate) fn check(
 ) -> Result<(), ProviderError> {
     let mut count = 0;
     let mut bytes = 0;
+    let mut clip_count = 0;
+    let mut clip_bytes = 0;
     for (index, row) in request.messages.iter().enumerate() {
         for part in &row.parts {
             let MessagePart::ToolResult {
                 call_id,
                 name,
                 documents,
+                recordings,
                 is_error,
                 ..
             } = part
             else {
                 continue;
             };
-            if documents.is_empty() {
+            if documents.is_empty() && recordings.is_empty() {
                 continue;
             }
             if row.role != Role::Tool
                 || *is_error
                 || !(opencode_core::document::mcp_document_tool_name(name)
-                    || (name == "read" && documents.len() == 1))
+                    || (name == "read" && documents.len() == 1 && recordings.is_empty()))
                 || call_id.trim().is_empty()
-                || !provider.supports_tool_documents(&request.model_id)
+                || (!documents.is_empty() && !provider.supports_tool_documents(&request.model_id))
+                || recordings.len() > MAX_TURN_TOOL_RECORDINGS - clip_count
                 || documents.len() > MAX_TURN_TOOL_DOCUMENTS - count
             {
                 return Err(unsupported());
@@ -76,6 +81,19 @@ pub(crate) fn check(
                     != 1
             {
                 return Err(unsupported());
+            }
+            if !recordings.is_empty() {
+                let input = provider
+                    .tool_recording_input(&request.model_id)
+                    .ok_or_else(unsupported)?;
+                clip_count += recordings.len();
+                for clip in recordings {
+                    clip_bytes += tool_recording_size(input, &clip.media_type, &clip.data)
+                        .ok_or_else(unsupported)?;
+                    if clip_bytes > MAX_TURN_TOOL_RECORDING_BYTES {
+                        return Err(unsupported());
+                    }
+                }
             }
             count += documents.len();
             for file in documents {

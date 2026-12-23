@@ -94,6 +94,7 @@ impl Tool for TodoWriteTool {
             metadata: json!({ "todos": todos }),
             truncated: false,
             documents: Vec::new(),
+            recordings: Vec::new(),
             images: Vec::new(),
         })
     }

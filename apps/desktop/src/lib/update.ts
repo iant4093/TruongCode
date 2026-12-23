@@ -7,6 +7,7 @@
 // stays in `contract.ts`.
 
 import type { UpdateFeedStatus, UpdateProgress } from '../contract';
+import type { UpdateReview } from './updateReview';
 import { describeError } from './format';
 
 /** Phases the update dialog can be in, in approximate reading order. */
@@ -27,6 +28,9 @@ export interface UpdateState {
   feed: UpdateFeedStatus | null;
   /** Latest progress event; cleared when a new check or install starts. */
   progress: UpdateProgress | null;
+  /** Ephemeral, tied to a single visit to About. */
+  review?: UpdateReview;
+  reviewChanged?: true;
   /** Readable failure copy for `phase === 'error'`. */
   error: string | null;
 }
@@ -35,8 +39,8 @@ export type UpdateAction =
   | { type: 'check-started' }
   | { type: 'check-succeeded'; feed: UpdateFeedStatus }
   | { type: 'check-failed'; message: string }
-  | { type: 'install-requested' }
-  | { type: 'install-cancelled' }
+  | { type: 'install-requested'; review?: UpdateReview }
+  | { type: 'install-cancelled'; changed?: boolean }
   | { type: 'install-started' }
   | { type: 'progress'; progress: UpdateProgress }
   | { type: 'install-restarting' }
@@ -213,19 +217,21 @@ export function updateReducer(state: UpdateState, action: UpdateAction): UpdateS
       if (!canInstallUpdate(state)) {
         return state;
       }
-      return { ...state, phase: 'confirming', progress: null, error: null };
+      return { phase: 'confirming', feed: state.feed, progress: null, error: null,
+        ...(action.review ? { review: action.review } : {}) };
     }
     case 'install-cancelled': {
       if (state.phase !== 'confirming' || state.feed?.available !== true) {
         return state;
       }
-      return { ...state, phase: 'available', progress: null, error: null };
+      return { phase: 'available', feed: state.feed, progress: null, error: null,
+        ...(action.changed ? { reviewChanged: true } : {}) };
     }
     case 'install-started': {
       if (state.phase !== 'confirming') {
         return state;
       }
-      return { ...state, phase: 'downloading', progress: null, error: null };
+      return { phase: 'downloading', feed: state.feed, progress: null, error: null };
     }
     case 'progress': {
       if (state.phase !== 'downloading' && state.phase !== 'installing') {

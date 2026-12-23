@@ -1058,6 +1058,7 @@ mod tests {
                     is_error: false,
                     truncated: false,
                     documents: Vec::new(),
+                    recordings: Vec::new(),
                     images: Vec::new(),
                 },
                 MessagePart::Compaction {

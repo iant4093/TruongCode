@@ -13,6 +13,7 @@ import {
   matchesFixedFindNext, matchesFixedFindPrevious, resolveKeymapAction,
 } from '../lib/keymap';
 import type { FileTabControls } from './FileTabsBar';
+import { FindPositionInput } from './FindPositionInput';
 
 type Preview = () => HTMLElement | null;
 
@@ -21,6 +22,7 @@ type Preview = () => HTMLElement | null;
 export function useFileFind(
   file: WorkspaceFileContent | null, tabs?: FileTabControls, preview?: Preview, office?: OfficeIndex | null,
   table?: TableFindScope | null, diagram?: MermaidSurface | null,
+  canJump?: () => boolean,
 ) {
   const isMac = tabs?.isMac ?? detectMacPlatform();
   const bindings = useMemo(() => effectiveKeymap(tabs?.overrides ?? {}, isMac), [tabs?.overrides, isMac]);
@@ -40,6 +42,7 @@ export function useFileFind(
   const latest = useRef(preview);
   latest.current = preview;
   const [snapshot, setSnapshot] = useState<{ owner: typeof owner; index: MarkdownIndex } | null>(null);
+  const checkIndex = useRef<((candidate: MarkdownIndex) => boolean) | null>(null);
   const tableSource = query ? table : null;
   const tableIndex = useMemo(() => tableSource ? indexTable(tableSource) : null, [tableSource]);
   const indexing = owner && !office && !table && query ? owner : null;
@@ -70,7 +73,15 @@ export function useFileFind(
     const observer = new MutationObserver(rebuild);
     observer.observe(body, { childList: true, subtree: true, characterData: true,
       attributes: true, attributeFilter: ['hidden', 'aria-hidden', 'inert', 'class', 'style', 'open'] });
-    return () => observer.disconnect();
+    // A pointer can land between a DOM replacement and the next React commit.
+    checkIndex.current = candidate => {
+      if (observer.takeRecords().length) rebuild();
+      return body.isConnected && body.parentElement === latest.current?.() && index === candidate;
+    };
+    return () => {
+      observer.disconnect();
+      checkIndex.current = null;
+    };
   }, [indexing]);
   const index = owner && snapshot?.owner === owner ? snapshot.index : null;
   const lines = tableIndex?.lines ?? office?.lines ?? index?.lines;
@@ -82,7 +93,10 @@ export function useFileFind(
   }, [content, lines, query, rendered]);
   const [cursor, setCursor] = useState<FileFindPosition | null>(null);
   const current = cursor?.hits === hits ? cursor.current : 0;
-  const position = useMemo(() => hits?.count ? { hits, current } : null, [hits, current]);
+  const position = useMemo(() => hits?.count ? { hits, current } : null, [hits, current, cursor]);
+  // A same-path refresh can legitimately keep the query and its packed hits.
+  // It must never re-target an unfinished jump, even with identical text.
+  const jumpOwner = useMemo(() => Symbol(), [file, workspace, root, active, position, index, office, tableIndex]);
   const markdown = useMemo(() => index && position ? { index, ...position } : null, [index, position]);
 
   const officeMatch = useMemo(() => office && position ? officePosition(office, position) : null, [office, position]);
@@ -177,10 +191,17 @@ export function useFileFind(
   }
   function step(delta: -1 | 1) {
     if (!hits?.count || (preview && !preview())) return;
+    if (document.activeElement?.closest('.file-find-bar .find-jump-control')) input.current?.focus({ preventScroll: true });
     setCursor((prev) => ({
       hits,
       current: stepFindIndex(prev?.hits === hits ? prev.current : 0, hits.count, delta),
     }));
+  }
+  function jump(target: number) {
+    if (!hits?.at(target) || (canJump && !canJump()) || (preview && !preview()) ||
+        (index && checkIndex.current && !checkIndex.current(index))) return false;
+    setCursor({ hits, current: target });
+    return true;
   }
   // Called by the viewer's existing capture handler after IME, overlays and
   // editable tab shortcuts. A second Escape may close the viewer normally.
@@ -189,7 +210,11 @@ export function useFileFind(
     const start = resolveKeymapAction(event, bindings) === 'findInSession';
     if ((!start && !open) || (preview && !preview())) return false;
     if (start) focus();
-    else if (event.key === 'Escape') close();
+    else if (event.key === 'Escape') {
+      // Let the focused number field cancel its edit before closing Find.
+      if (event.target instanceof Element && event.target.closest('.file-find-bar .find-jump-control')) return true;
+      if (!event.repeat) close();
+    }
     else if (matchesFixedFindNext(event, isMac)) step(1);
     else if (matchesFixedFindPrevious(event, isMac)) step(-1);
     else return false;
@@ -199,7 +224,7 @@ export function useFileFind(
   }
   return {
     available: !!file, rendered, trigger, open, input, isMac, query, current, position, handleKey, close, step,
-    total: hits?.count ?? 0, markdown, officeMatch, tableMatch, keepSelection, dismiss,
+    total: hits?.count ?? 0, markdown, officeMatch, tableMatch, keepSelection, dismiss, jump, jumpOwner,
     partial: !!index?.partial || !!office?.preview.truncated || !!table?.partial,
     shortcut: shortcut[0] ? formatChord(shortcut[0], isMac) : '',
     ariaShortcut: ariaKeyshortcuts(shortcut, isMac),
@@ -244,17 +269,18 @@ export function FileFindBar({ find }: { find: FileFind }) {
           event.stopPropagation();
           find.step(event.shiftKey ? -1 : 1);
         }} />
-      <span className={'find-status' + (query && !total ? ' is-empty' : '')}
-        role="status" aria-live="polite" aria-atomic="true" title={location}>
-        {!query ? 'Type to search' : total ? (current + 1) + ' of ' + total : 'No matches'}
+      <FindPositionInput input={input} current={current} total={total} query={query} prompt="Type to search"
+        owner={find.jumpOwner} jump={find.jump} title={location}>
         {location && <span className="sr-only">, {location}</span>}
         {query && find.partial && <span title="Search covers only the first part of this preview"
           aria-label="Search covers only the first part of this preview"> · partial</span>}
-      </span>
+      </FindPositionInput>
       <span className="find-actions" onMouseDown={(event) => {
         // WebKit blurs to the document body on pointer activation. Keep
         // the field focused so closing can restore the document selection.
-        if (find.keepSelection() && event.button === 0 && input.current === document.activeElement) event.preventDefault();
+        if (find.keepSelection() && event.button === 0 && document.activeElement?.closest('.file-find-bar')) {
+          event.preventDefault();
+        }
       }}>
         <button type="button" className="find-button" aria-label="Previous match"
           title={'Previous match (' + fixedShortcutLabel('findPrevious', isMac) + ' / Shift+Enter)'}

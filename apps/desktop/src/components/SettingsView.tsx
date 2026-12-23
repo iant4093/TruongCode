@@ -351,7 +351,7 @@ export function SettingsView({
   onInspectDiagnostics: (anchor: HTMLElement) => void;
   onRequestInstall: () => void;
   onCancelInstall: () => void;
-  onConfirmInstall: () => void;
+  onConfirmInstall: (acknowledged: boolean) => void;
   onOpenWorkspace: () => void;
   onOpenSetup: (action?: ProviderAction) => void;
   onBack: () => void;
@@ -878,7 +878,7 @@ export function SettingsView({
             <AboutPanel
               appVersion={appVersion}
               update={update}
-              busy={board.busy}
+              busy={board.busy || !!board.runningSessionIds?.length || !!board.runningSessionId}
               locked={inFlight}
               onCheckUpdates={onCheckUpdates}
               onInspectDiagnostics={onInspectDiagnostics}

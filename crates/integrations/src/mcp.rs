@@ -63,8 +63,10 @@
 //! request reaches the server. Invalid arguments become `ToolError::InvalidArguments`; an MCP
 //! `isError: true` result becomes `ToolError::Other(<concatenated text>)`; JSON-RPC, HTTP and
 //! transport failures also map to typed `ToolError`s. Tool results concatenate text content;
-//! eligible image blocks become bounded still images for the runner. Other media and
-//! resource links remain summaries. Binary payloads never become text.
+//! eligible image blocks become bounded still images for the runner. Supported
+//! direct model routes can review embedded documents and recordings for live
+//! delivery. The MCP recording permission is separate from calling the tool.
+//! Resource links remain summaries. Binary payloads never become tool-call text.
 //!
 //! # Transports
 //!
@@ -104,6 +106,8 @@
 //!   blob previews share a 64 KiB budget with explicit truncation notices.
 //!   For the agent tool, eligible resource images use the same separate
 //!   attachment budget and metadata-stripping decoder as MCP tool results.
+//!   Recordings require a separate MCP transfer decision, with a Read check
+//!   for each distinct additional URI. Audio and video stay out of saved text.
 //! * [`ListMcpResourcesTool`] (`list_mcp_resources`) and [`ReadMcpResourceTool`]
 //!   (`read_mcp_resource`) expose the catalog/reads as read-only agent tools gated by the
 //!   `Read` permission action (`mcp resources`, `mcp resources: <server>`,
@@ -157,6 +161,7 @@ pub mod oauth;
 mod progress;
 mod prompts;
 mod protocol;
+mod recordings;
 mod resource_tool;
 mod resources;
 mod roots;

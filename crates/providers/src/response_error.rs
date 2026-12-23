@@ -18,7 +18,8 @@ impl Media {
             .messages
             .iter()
             .flat_map(|row| &row.parts)
-            .any(|part| matches!(part, MessagePart::Recording { .. }))
+            .any(|part| matches!(part, MessagePart::Recording { .. }) ||
+                    matches!(part, MessagePart::ToolResult{recordings,..} if !recordings.is_empty()))
     }
 
     pub(crate) fn in_request(request: &CompletionRequest) -> Self {
@@ -30,6 +31,9 @@ impl Media {
                     return Self::Document
                 }
                 MessagePart::Recording { .. } => media = Self::Recording,
+                MessagePart::ToolResult { recordings, .. } if !recordings.is_empty() => {
+                    media = Self::Recording
+                }
                 MessagePart::Image { .. } if media == Self::None => media = Self::Image,
                 MessagePart::ToolResult { images, .. }
                     if media == Self::None && !images.is_empty() =>

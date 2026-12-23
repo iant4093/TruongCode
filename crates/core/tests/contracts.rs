@@ -718,3 +718,47 @@ fn provider_replay_is_persistable_but_excluded_from_public_parts_and_debug() {
     );
     assert!(!format!("{message:?} {chunk:?}").contains("encrypted test item"));
 }
+
+#[test]
+fn live_tool_recordings_never_import_serialize_or_print_attachments() {
+    use opencode_core::{agent::RecordingAttachment, ToolMediaSupport};
+    let support = ToolMediaSupport::default();
+    assert!(support.recordings.is_none());
+    assert!(!support.documents);
+    let clip = RecordingAttachment {
+        media_type: "audio/wav".into(),
+        data: "private-recording".into(),
+        name: Some("private-filename".into()),
+    };
+    let mut output = ToolOutput::text("caption");
+    output.recordings.push(clip.clone());
+    let mut row = MessagePart::tool_result("c", "media_export", "caption", false, false);
+    if let MessagePart::ToolResult { recordings, .. } = &mut row {
+        recordings.push(clip);
+    }
+    assert!(!format!("{row:?} {output:?}").contains("private"));
+    let mut wire = json!(row);
+    let mut log = json!(output);
+    assert_eq!(
+        wire,
+        json!(MessagePart::tool_result(
+            "c",
+            "media_export",
+            "caption",
+            false,
+            false
+        ))
+    );
+    assert_eq!(log, json!(ToolOutput::text("caption")));
+    for candidate in [&mut wire, &mut log] {
+        assert!(candidate.get("recordings").is_none());
+        candidate["recordings"] = json!([{"media_type":"audio/wav","data":"forged","name":null}]);
+    }
+    assert!(
+        matches!(serde_json::from_value::<MessagePart>(wire).unwrap(),MessagePart::ToolResult{recordings,..} if recordings.is_empty())
+    );
+    assert!(serde_json::from_value::<ToolOutput>(log)
+        .unwrap()
+        .recordings
+        .is_empty());
+}

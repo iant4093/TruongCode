@@ -988,6 +988,7 @@ import {
   updateReducer,
   type UpdateState,
 } from './lib/update';
+import { currentUpdateWork, liveTerminalPanes, reviewUpdateWork } from './lib/updateReview';
 import {
   adoptSentSession,
   matchesFirstSend,
@@ -1047,6 +1048,25 @@ import {
   isDeltaEvent,
   type DeltaEvent,
 } from './lib/streamCoalescer';
+
+function reviewingUpdates(s: AppState) {
+  return s.view === 'settings' && s.settingsTab === 'about' && !s.setupReconfigure;
+}
+
+/** Invalidate synchronously, even if React batches a trip away and back
+ * into one render. Streaming text in the same turn is safe to ignore. */
+function restartChanged(prior: AppState, next: AppState): boolean {
+  const before = runningSessionIdsOf(prior.board);
+  const after = runningSessionIdsOf(next.board);
+  return prior.phase !== next.phase || prior.composerRevision !== next.composerRevision ||
+    prior.composerOwner !== next.composerOwner || prior.preferences.activeTabId !== next.preferences.activeTabId ||
+    prior.board.activeSession?.created_at !== next.board.activeSession?.created_at ||
+    prior.historyDraft !== next.historyDraft || prior.sendingTurnId !== next.sendingTurnId ||
+    prior.rejected !== next.rejected || prior.sourceComments !== next.sourceComments ||
+    prior.board.busy !== next.board.busy ||
+    prior.board.streamingTurnId !== next.board.streamingTurnId ||
+    before.length !== after.length || before.some((id, i) => after[i] !== id);
+}
 
 function streamDocumentHidden(): boolean {
   return typeof document !== 'undefined' && !windowVisible();
@@ -2908,6 +2928,11 @@ export function App() {
         previous.view !== next.view || previous.shellMode !== next.shellMode ||
         previous.workspaceBusy !== next.workspaceBusy || previous.pendingSessionId !== next.pendingSessionId) {
       next = { ...next, composerRevision: previous.composerRevision + 1 };
+    }
+    if (next.update.phase === 'confirming' && (!reviewingUpdates(next) || restartChanged(previous, next))) {
+      next = { ...next, update: updateReducer(next.update, {
+        type: 'install-cancelled', changed: reviewingUpdates(next),
+      }) };
     }
     // Invalidate even an A → B → A transition within a single React commit.
     // Never restore a stale review after a draft edit, resync or another modal.
@@ -16099,19 +16124,57 @@ export function App() {
     }
   }
 
+  function updateInputs() {
+    return {
+      queues: queuesRef.current, edits: queueEdits, drafts: draftsRef.current, book: draftBookRef.current,
+      projects: draftQueues, storageFailed: draftStorageFailed, recoveries: directSteers.recovery,
+      terminals: liveTerminalPanes(),
+    };
+  }
+
   function handleRequestInstall() {
-    if (!canInstallUpdate(ref.current.update)) return;
-    update((s) => ({ ...s, update: updateReducer(s.update, { type: 'install-requested' }) }));
+    const cur = ref.current;
+    if (state.update !== cur.update || !reviewingUpdates(cur) || !canInstallUpdate(cur.update)) return;
+    const review = reviewUpdateWork(cur, updateInputs());
+    update((s) => ({ ...s, update: updateReducer(s.update, { type: 'install-requested', review }) }));
   }
 
-  function handleCancelInstall() {
-    if (ref.current.update.phase !== 'confirming') return;
-    update((s) => ({ ...s, update: updateReducer(s.update, { type: 'install-cancelled' }) }));
+  function handleCancelInstall(changed = false) {
+    if (state.update !== ref.current.update || state.update.phase !== 'confirming') return;
+    update((s) => ({ ...s, update: updateReducer(s.update, { type: 'install-cancelled', changed }) }));
   }
 
-  async function handleConfirmInstall(displayed: string | null) {
-    const version = confirmedVersion(ref.current.update, displayed);
-    if (!version) return;
+  // The queue, parked drafts and terminal tabs also change independently of
+  // AppState. Terminal panes stay mounted when Settings hides the panel.
+  useLayoutEffect(() => {
+    const { review } = state.update;
+    if (!review) return;
+    const check = () => {
+      if (state.update === ref.current.update && !currentUpdateWork(review, ref.current, updateInputs())) {
+        handleCancelInstall(true);
+      }
+    };
+    check();
+    const panes = document.querySelector('.terminal-panel .terminal-panes');
+    if (!panes) return;
+    const observer = new MutationObserver(check);
+    observer.observe(panes, { childList: true });
+    for (const pane of panes.querySelectorAll('[data-terminal-key]')) {
+      observer.observe(pane, { attributeFilter: ['data-status'] });
+    }
+    return () => observer.disconnect();
+  }, [state.update, draftsRevision, draftBook, draftStorageFailed, queues, steerRecoveries]);
+
+  async function handleConfirmInstall(acknowledged: boolean) {
+    const cur = ref.current;
+    const { review } = state.update;
+    const version = confirmedVersion(cur.update, state.update.feed?.version ?? null);
+    if (!version || !review || state.update !== cur.update || !reviewingUpdates(cur) ||
+        (review.items.length && !acknowledged) || streamDocumentHidden()) return;
+    if (!currentUpdateWork(review, cur, updateInputs())) {
+      handleCancelInstall(true);
+      return;
+    }
     update((s) => ({ ...s, update: updateReducer(s.update, { type: 'install-started' }) }));
     try {
       // Resolves only once the host has begun installing/restarting the app.
@@ -17671,6 +17734,19 @@ export function App() {
   // Preferences (the pre-T18 behaviour).
   function openSettingsView(tab: SettingsTabId, reveal?: SettingHit) {
     if (isUpdateInFlight(ref.current.update.phase)) return;
+    // Settings unmounts the workbench. These editors intentionally keep
+    // their drafts local, so switching away would silently discard them.
+    const review = document.querySelector<HTMLTextAreaElement>('[data-review-comment-input]');
+    const comment = document.querySelector<HTMLTextAreaElement>('[data-source-editor] textarea') ??
+      (review && (review.hasAttribute('data-review-comment-dirty') || review.value !== review.defaultValue)
+        ? review : null);
+    const shell = document.querySelector<HTMLTextAreaElement>('.shell-composer textarea');
+    if (comment || (shell && (shell.value || shell.readOnly))) {
+      (comment ?? shell)?.focus();
+      pushToast('info', comment ? 'Save or cancel the comment before opening Settings.'
+        : 'Finish or cancel the shell command before opening Settings.');
+      return;
+    }
     update((s) => ({
       ...s,
       view: 'settings',
@@ -22085,8 +22161,8 @@ export function App() {
         onCheckUpdates={() => void handleCheckUpdates()}
         onInspectDiagnostics={(anchor) => openDiagnostics('inspect', anchor)}
         onRequestInstall={handleRequestInstall}
-        onCancelInstall={handleCancelInstall}
-        onConfirmInstall={() => void handleConfirmInstall(state.update.feed?.version ?? null)}
+        onCancelInstall={() => handleCancelInstall()}
+        onConfirmInstall={(acknowledged) => void handleConfirmInstall(acknowledged)}
         onOpenWorkspace={openWorkspaceDialog}
         onOpenSetup={(action) => openProviderSetup(false, action)}
         onBack={handleOpenWorkbench}

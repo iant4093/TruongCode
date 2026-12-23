@@ -58,6 +58,10 @@ pub struct ToolOutput {
     /// before the next model request. Never serialized to a tool log.
     #[serde(skip)]
     pub documents: Vec<crate::agent::DocumentAttachment>,
+    /// Explicitly authorized recordings for this turn. The runner and
+    /// provider both enforce the route, type and bounded transfer size.
+    #[serde(skip)]
+    pub recordings: Vec<crate::agent::RecordingAttachment>,
 }
 
 impl ToolOutput {
@@ -70,6 +74,7 @@ impl ToolOutput {
             truncated: false,
             images: Vec::new(),
             documents: Vec::new(),
+            recordings: Vec::new(),
         }
     }
 
@@ -232,6 +237,15 @@ impl ToolContext {
     }
 }
 
+/// Effective, per-call support for native files in a tool result.
+/// This is supplied by the runner and cannot be set in model arguments.
+/// Approval, byte validation and ownership checks still apply.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ToolMediaSupport {
+    pub documents: bool,
+    pub recordings: Option<crate::RecordingInput>,
+}
+
 /// One built-in tool.
 ///
 /// `definition().name` must equal [`Tool::name`]. Tools are responsible for
@@ -275,5 +289,20 @@ pub trait Tool: Send + Sync {
         ctx: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
         self.execute(args, ctx).await
+    }
+
+    /// Allow a tool to review live recordings when the model can accept
+    /// them. Tools with only document support retain their existing path.
+    async fn execute_with_native_media(
+        &self,
+        args: Value,
+        ctx: &ToolContext,
+        support: ToolMediaSupport,
+    ) -> Result<ToolOutput, ToolError> {
+        if support.documents {
+            self.execute_with_native_documents(args, ctx).await
+        } else {
+            self.execute(args, ctx).await
+        }
     }
 }

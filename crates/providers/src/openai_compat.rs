@@ -562,6 +562,29 @@ impl Provider for OpenAiCompatProvider {
         }
     }
 
+    fn tool_recording_input(&self, model: &str) -> Option<opencode_core::RecordingInput> {
+        // Multimodal function_result is distinct from the user's audio
+        // prompt. Only a direct, supported Gemini Interactions route opts in.
+        if self.provider_id != "google"
+            || self.model_aliases.contains_key(model)
+            || matches!(self.config.api_key.trim(), "" | "public")
+            || !usage::direct(&self.provider_id, &self.config.base_url)
+        {
+            return None;
+        }
+        google::Scope::new(
+            &self.provider_id,
+            google::ENDPOINT,
+            model,
+            &self.config.api_key,
+        )?;
+        opencode_core::recording::direct_recording_input(
+            &self.provider_id,
+            &self.config.base_url,
+            model,
+        )
+    }
+
     fn uses_direct_pricing(&self, provider: &str) -> bool {
         self.provider_id == provider && usage::direct(provider, &self.config.base_url)
     }

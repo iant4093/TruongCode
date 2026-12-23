@@ -9,11 +9,13 @@ import {
 import {
   indexReview, MAX_REVIEW_FIND_QUERY, reviewFindResults, type ReviewFindLocation,
 } from '../lib/reviewFind';
+import { FindPositionInput } from './FindPositionInput';
 
 interface Search {
   files: readonly ReviewFile[];
   query: string;
   location: ReviewFindLocation | null;
+  cursor?: { owner: symbol; index: number };
 }
 
 /** The ordered file list belongs to one successful review load. Changing
@@ -36,7 +38,12 @@ export function useReviewFind(
   const index = useMemo(() => open ? indexReview(files, split, context) : null, [files, open, split, context]);
   const results = useMemo(() => index && query ? reviewFindResults(index, query) : null, [index, query]);
   const count = results?.count ?? 0;
-  const current = useMemo(() => results?.current(search?.location ?? null) ?? 0, [results, search]);
+  // A direct jump already has its packed offset. Resolve by source line
+  // only when a layout or context change produces a different index.
+  const resultOwner = useMemo(() => Symbol(), [results]);
+  const current = useMemo(() => search?.cursor?.owner === resultOwner ? search.cursor.index
+    : results?.current(search?.location ?? null) ?? 0, [results, search, resultOwner]);
+  const jumpOwner = useMemo(() => Symbol(), [results, search]);
   // A repeated step must reveal a lone match again after scrolling or folding.
   const position = useMemo(() => {
     if (!results || !count) return null;
@@ -74,9 +81,17 @@ export function useReviewFind(
     const target = node?.isConnected && !node.matches(':disabled') ? node : trigger.current;
     target?.focus({ preventScroll: true });
   }
+  function jump(index: number) {
+    if (!results || !search || search.files !== files) return false;
+    const location = results.at(index);
+    if (!location) return false;
+    setSearch({ ...search, location, cursor: { owner: resultOwner, index } });
+    return true;
+  }
   function step(delta: -1 | 1) {
-    if (!search || !count || !results) return;
-    setSearch({ ...search, location: results.at(stepFindIndex(current, count, delta)) });
+    if (!count) return;
+    if (document.activeElement?.closest('.review-find-bar .find-jump-control')) input.current?.focus({ preventScroll: true });
+    jump(stepFindIndex(current, count, delta));
   }
   function handleKey(event: KeyboardEvent<HTMLElement>) {
     const target = event.target instanceof Element ? event.target : null;
@@ -95,7 +110,9 @@ export function useReviewFind(
     }
     if (find) focus();
     else if (!open) return false;
-    else if (event.key === 'Escape' && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) close();
+    else if (event.key === 'Escape' && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
+      if (!event.repeat) close();
+    }
     else if (matchesFixedFindNext(event, isMac)) step(1);
     else if (matchesFixedFindPrevious(event, isMac)) step(-1);
     else if ((event.key === 'F3' || (event.key === 'Enter' && target === input.current)) &&
@@ -107,7 +124,7 @@ export function useReviewFind(
   }
   return {
     available: !!files, trigger, input, open, query, count, current, position, isMac,
-    handleKey, step, close, dismiss, toggle: open ? close : focus, partial: !!index?.partial,
+    handleKey, step, jump, jumpOwner, close, dismiss, toggle: open ? close : focus, partial: !!index?.partial,
     rememberPosition() {
       // The initial match has no explicit location until the first step.
       // Anchor it before a context toggle can add hits earlier in this file.
@@ -147,12 +164,11 @@ export function ReviewFindBar({ find }: { find: ReviewFind }) {
         placeholder="Find in changes" maxLength={MAX_REVIEW_FIND_QUERY}
         spellCheck={false} autoComplete="off" autoCapitalize="none" autoCorrect="off"
         value={query} onChange={(event) => find.change(event.target.value)} />
-      <span className={'find-status' + (query && !count ? ' is-empty' : '')}
-        role="status" aria-live="polite" aria-atomic="true" title={label || 'Searches loaded diff lines'}>
-        {!query ? '' : count ? (current + 1) + ' of ' + count : 'No matches'}
+      <FindPositionInput input={input} current={current} total={count} query={query}
+        owner={find.jumpOwner} jump={find.jump} title={label || 'Searches loaded diff lines'}>
         {row && <span className="sr-only">, {label}</span>}
         {query && find.partial && <span title="Some changes could not be searched"> · partial</span>}
-      </span>
+      </FindPositionInput>
       <span className="find-actions" onMouseDown={(event) => {
         if (document.activeElement === input.current) event.preventDefault();
       }}>

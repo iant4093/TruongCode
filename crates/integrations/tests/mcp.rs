@@ -214,6 +214,9 @@ fn run_mock_stdio_server(mode: &str) {
                 "initialize" => rpc_result(&id, mock_initialize_response(mode)),
                 "tools/list" => mock_tools_list_response(&id, mode, &params),
                 "tools/call" if mode == "pdf_result" => rpc_result(&id, documents::inline(&params)),
+                "tools/call" if mode == "recording_result" => {
+                    rpc_result(&id, recordings::inline(&params))
+                }
                 "tools/call" if mode == "image_result" => rpc_result(&id, images::result(&params)),
                 "tools/call" if mode == "legacy_form" => rpc_result(&id, forms::reply(&params)),
                 "tools/call" => mock_tools_call_response(&id, &params, &label),
@@ -900,6 +903,7 @@ fn mock_resources_read_response(id: &Value, mode: &str, params: &Value) -> Value
     match uri {
         "fixture:///diagram" => rpc_result(id, images::resource_diagram()),
         "fixture:///manual" => rpc_result(id, documents::manual(uri)),
+        "fixture:///recording" | "fixture:///clipped" => rpc_result(id, recordings::read(uri)),
         "file:///notes.md" => rpc_result(
             id,
             json!({ "contents": [{ "uri": uri, "mimeType": "text/markdown", "text": "# Notes\nhello from demo" }] }),
@@ -5328,6 +5332,8 @@ async fn http_error_diagnostic_is_bounded_even_when_the_body_never_finishes() {
 mod documents;
 #[path = "mcp/images.rs"]
 mod images;
+#[path = "mcp/recordings.rs"]
+mod recordings;
 
 #[path = "mcp/forms.rs"]
 mod forms;
