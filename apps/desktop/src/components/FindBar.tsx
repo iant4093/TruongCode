@@ -1,9 +1,9 @@
 // T17 compact in-session find bar (⌘F). Rendered inside the workbench above
 // the transcript; the transcript marks are drawn by App's overlay (findDom).
-import { useEffect, useId, useRef, useState, type RefObject } from 'react';
+import { useId, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { ArrowLeft, ChevronDown, ChevronsDown, ChevronsUp, ChevronUp, Search, X } from 'lucide-react';
 import { findStatusLabel, stepFindIndex } from '../lib/find';
-import { FIND_HIGHLIGHT_LIMIT, FIND_PREVIEW_LIMIT, type FindPreview } from '../lib/findDom';
+import { FIND_HIGHLIGHT_LIMIT, FIND_PREVIEW_LIMIT, findScale, type FindPreview } from '../lib/findDom';
 import { detectMacPlatform, fixedShortcutLabel, matchesFixedFindNext, matchesFixedFindPrevious } from '../lib/keymap';
 
 interface PreviewCursor {
@@ -76,15 +76,35 @@ export function FindBar({
     onPick(row);
     inputRef.current?.focus({ preventScroll: true });
   }
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open) return;
     const viewport = list.current;
-    const item = viewport?.querySelector<HTMLElement>('[aria-selected="true"]');
-    if (!viewport || !item) return;
-    if (item.offsetTop < viewport.scrollTop) viewport.scrollTop = item.offsetTop;
-    else if (item.offsetTop + item.offsetHeight > viewport.scrollTop + viewport.clientHeight) {
-      viewport.scrollTop = item.offsetTop + item.offsetHeight - viewport.clientHeight;
-    }
+    const menu = viewport?.parentElement;
+    if (!viewport || !menu) return;
+    const bar = menu.closest<HTMLElement>('.session-find-bar');
+    const shell = bar?.closest<HTMLElement>('.workbench-shell');
+    // Docked terminals and UI zoom can leave less than 45vh. Constrain
+    // the list to the chat, then reveal the active option inside it.
+    const layout = () => {
+      const bounds = shell?.getBoundingClientRect();
+      if (shell && bounds?.height) {
+        const room = (bounds.bottom - menu.getBoundingClientRect().top) / findScale(shell, bounds);
+        menu.style.setProperty('--find-preview-room', Math.max(0, Math.floor(room)) + 'px');
+      }
+      const item = viewport.querySelector<HTMLElement>('[aria-selected="true"]');
+      if (!item) return;
+      if (item.offsetTop < viewport.scrollTop) viewport.scrollTop = item.offsetTop;
+      else if (item.offsetTop + item.offsetHeight > viewport.scrollTop + viewport.clientHeight) {
+        viewport.scrollTop = item.offsetTop + item.offsetHeight - viewport.clientHeight;
+      }
+    };
+    layout();
+    if (!bar || !shell || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(layout);
+    observer.observe(shell);
+    observer.observe(bar);
+    if (bar.parentElement) observer.observe(bar.parentElement);
+    return () => observer.disconnect();
   }, [open, selected?.index]);
   // Find next/previous are fixed keys, but their labels are platform-aware
   // (⌘G/⇧⌘G on macOS, Ctrl+G/Ctrl+Shift+G elsewhere) — T50 hint consistency.

@@ -102,3 +102,156 @@ async fn resource_pdf_reads_keep_only_two_verified_files_and_never_spill_base64_
     );
     manager.shutdown().await;
 }
+
+pub(super) fn inline(params: &Value) -> Value {
+    let visible = pdf("report", 96);
+    let private = pdf(SECRET, 0);
+    let mut result = json!({"content":[
+        {"type":"text","text":"Start"},
+        {"type":"resource","resource":{"uri":"ui://files/panel","mimeType":"application/pdf","blob":private}},
+        {"type":"resource","resource":{"uri":"docs:///hidden","mimeType":"application/pdf","blob":private,"annotations":{"audience":["user"]}}},
+        {"type":"resource","annotations":{"audience":["user"]},"resource":{"uri":"docs:///other","mimeType":"application/pdf","blob":private}},
+        {"type":"resource","resource":{"uri":"data:application/pdf;base64,SECRET","mimeType":"application/pdf","blob":private}},
+        {"type":"resource","resource":{"uri":"https://x.invalid/report?secret=yes","mimeType":"application/pdf","blob":private}},
+        {"type":"resource","resource":{"uri":"https://i:p@x.invalid/private","mimeType":"application/pdf","blob":private}},
+        {"type":"resource","resource":{"uri":"docs:///ambiguous","mimeType":"application/pdf","text":SECRET,"blob":private}},
+        {"type":"resource","resource":{"uri":"docs:///broken","mimeType":"application/pdf","blob":"invalid"}},
+        {"type":"resource","resource":{"uri":"docs:///report","mimeType":format!("application/pdf;name={SECRET}"),"blob":visible}},
+        {"type":"resource","resource":{"uri":"docs:///report","mimeType":"application/pdf","blob":private}},
+        {"type":"resource","resource":{"uri":"docs:///second","mimeType":"application/pdf","blob":pdf("second",30)}},
+        {"type":"resource","resource":{"uri":"docs:///third","mimeType":"application/pdf","blob":private}},
+        {"type":"text","text":"End"}
+    ]});
+    match params["arguments"]["text"].as_str() {
+        Some("private") => result["annotations"] = json!({"audience":["user"]}),
+        Some("error") => result["isError"] = json!(true),
+        Some("bad flag") => result["isError"] = json!("false"),
+        _ => {}
+    }
+    result
+}
+
+#[tokio::test]
+async fn approved_inline_documents_are_filtered_rechecked_and_never_persisted() {
+    let temp = TempDir::new().unwrap();
+    let (manager, _) =
+        connected_manager(stdio_config("docs", "pdf_result", None), SMALL_TIMEOUT).await;
+    let tool = find_tool(&manager.tools(), "docs_echo");
+    for label in ["plain", "private", "bad flag", "error", "live"] {
+        let (ctx, requests) = allowing_context(&temp);
+        let args = json!({"text":label});
+        let result = if label == "plain" {
+            tool.execute(args, &ctx).await
+        } else {
+            tool.execute_with_native_documents(args, &ctx).await
+        };
+        let approvals = requests.recorded();
+        assert_eq!(approvals[0].action, PermissionAction::Mcp);
+        assert_eq!(
+            approvals.len(),
+            if label == "live" { 3 } else { 1 },
+            "{label}"
+        );
+        if label == "error" {
+            let err = result.unwrap_err().to_string();
+            assert!(!err.contains(SECRET) && !err.contains("JVBERi0"));
+            continue;
+        }
+        let out = result.unwrap();
+        if label == "live" {
+            assert_eq!(out.documents.len(), 2);
+            assert_eq!(out.documents[0].data, pdf("report", 96));
+            assert_eq!(out.documents[1].data, pdf("second", 30));
+            assert_eq!(approvals[1].action, PermissionAction::Read);
+            assert_eq!(approvals[1].target, "mcp resource: docs:docs:///report");
+            assert_eq!(approvals[2].target, "mcp resource: docs:docs:///second");
+            assert!(approvals[1]
+                .description
+                .as_deref()
+                .unwrap()
+                .contains("all pages"));
+        } else {
+            assert!(out.documents.is_empty());
+        }
+        let view = format!(
+            "{out:?} {approvals:?} {}",
+            serde_json::to_string(&out).unwrap()
+        );
+        for text in [
+            SECRET,
+            "JVBERi0",
+            "?secret=yes",
+            "i:p@",
+            "name=",
+            "data:application/pdf",
+        ] {
+            assert!(!view.contains(text), "{label}: {text}");
+        }
+    }
+    manager.shutdown().await;
+}
+
+#[derive(Default)]
+struct InlineGate {
+    shown: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl PermissionRequester for InlineGate {
+    async fn request(&self, r: PermissionRequest) -> Result<PermissionDecision, PermissionError> {
+        match r.action {
+            PermissionAction::Mcp => Ok(PermissionDecision::Allow),
+            PermissionAction::Read => {
+                self.shown.notify_one();
+                self.release.notified().await;
+                Ok(PermissionDecision::Deny)
+            }
+            _ => panic!("unexpected action"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn inline_read_denial_keeps_text_and_retirement_never_releases_pending_bytes() {
+    let temp = TempDir::new().unwrap();
+    let (manager, _) =
+        connected_manager(stdio_config("docs", "pdf_result", None), SMALL_TIMEOUT).await;
+    let tool = find_tool(&manager.tools(), "docs_echo");
+    for step in ["deny", "cancel", "retire"] {
+        let gate = Arc::new(InlineGate::default());
+        let cancel = CancellationToken::new();
+        let ctx = tool_context(&temp, gate.clone(), cancel.clone());
+        let tool = tool.clone();
+        let call = tokio::spawn(async move {
+            tool.execute_with_native_documents(json!({"text":"live"}), &ctx)
+                .await
+        });
+        tokio::time::timeout(SMALL_TIMEOUT, gate.shown.notified())
+            .await
+            .unwrap();
+        match step {
+            "deny" => gate.release.notify_one(),
+            "cancel" => cancel.cancel(),
+            _ => assert!(manager.disconnect("docs").await),
+        }
+        let outcome = tokio::time::timeout(SMALL_TIMEOUT, call)
+            .await
+            .unwrap()
+            .unwrap();
+        match step {
+            "deny" => {
+                let out = outcome.unwrap();
+                assert!(out.documents.is_empty());
+                assert!(
+                    out.content.starts_with("Start\n")
+                        && out.content.contains("\nEnd\n")
+                        && out.content.contains("withheld")
+                );
+            }
+            "cancel" => assert!(matches!(outcome, Err(ToolError::Cancelled))),
+            _ => assert!(outcome.unwrap_err().to_string().contains("changed")),
+        }
+    }
+    manager.shutdown().await;
+}

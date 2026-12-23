@@ -648,7 +648,7 @@ import {
 import { AttachmentFindKeymap } from './components/AttachmentFind';
 import { stepFindIndex } from './lib/find';
 import { createTranscriptScanner, type FindOverlayRect, type FindPoint, type FindPreview } from './lib/findDom';
-import { captureFindPosition, findDestination, restoreFindPosition, type FindPosition } from './lib/findPosition';
+import { captureFindPosition, centerFindHit, findDestination, restoreFindPosition, type FindPosition } from './lib/findPosition';
 import { TranscriptPlaces } from './lib/transcriptPlace';
 import { PromptFolds } from './lib/promptFold';
 import {
@@ -20778,13 +20778,21 @@ export function App() {
   const centeredFind = useRef<{
     query: string; index: number; visit: number; center: number; height: number;
   } | null>(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!state.findOpen || state.findTotal === 0 || state.findQuery.trim().length === 0) {
       centeredFind.current = null;
       return;
     }
     const scroller = scrollerRef.current;
     if (!scroller) return;
+    const currentVisit = () => {
+      const now = ref.current;
+      return scrollerRef.current === scroller && now.view === 'workbench' && now.findOpen &&
+        now.composerOwner === state.composerOwner && now.preferences.activeTabId === state.preferences.activeTabId &&
+        now.findQuery === state.findQuery && now.findIndex === state.findIndex &&
+        now.findVisit === state.findVisit && now.findRects === state.findRects;
+    };
+    if (!currentVisit()) return;
     const current = state.findRects.find((rect) => rect.index === state.findIndex);
     if (!current) return;
     const arriving = searchArrival.current?.rects === state.findRects ? searchArrival.current : null;
@@ -20798,14 +20806,8 @@ export function App() {
         prior.visit === state.findVisit && prior.height === height && Math.abs(prior.center - center) < 1.5) return;
     centeredFind.current = { query: state.findQuery, index: state.findIndex, visit: state.findVisit, center, height };
     if (arriving?.visible) return;
-    const max = Math.max(0, scroller.scrollHeight - height);
-    const target = Math.min(max, Math.max(0, center - height / 2));
     const reduce = reduceTranscriptMotion(state.preferences.reduceMotion);
-    try {
-      scroller.scrollTo({ top: target, behavior: arriving || reduce ? 'auto' : 'smooth' });
-    } catch {
-      scroller.scrollTop = target;
-    }
+    centerFindHit(scroller, current, height, !!arriving || reduce, currentVisit);
   }, [
     state.findOpen,
     state.findIndex,
@@ -20813,6 +20815,8 @@ export function App() {
     state.findTotal,
     state.findRects,
     state.findQuery,
+    state.preferences.activeTabId,
+    state.composerOwner,
     state.preferences.reduceMotion,
   ]);
 
@@ -22584,6 +22588,7 @@ export function App() {
                     className="button jump-latest"
                     onClick={jumpToLatest}
                     aria-label="Jump to the latest message"
+                    title={state.findOpen ? 'Jump to the latest message' : undefined}
                   >
                     <ArrowDown size={14} aria-hidden="true" />
                     Jump to latest

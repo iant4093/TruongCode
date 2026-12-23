@@ -256,6 +256,9 @@ impl AgentRunner {
         };
 
         let args = call.argument_value();
+        let mcp_documents = args.is_object()
+            && super::tool_documents::mcp_call(tool.as_ref())
+            && super::tool_documents::supported(&self.config);
         let native_pdf = call.name == "read"
             && args.get("native_pdf").and_then(serde_json::Value::as_bool) == Some(true);
         if native_pdf
@@ -293,7 +296,11 @@ impl AgentRunner {
             // A tool waiting on another call's mutation lock is not yet working.
             let run = |args| async {
                 let _resource = self.active_children.executing(context.session_id);
-                tool.execute(args, &context).await
+                if mcp_documents {
+                    tool.execute_with_native_documents(args, &context).await
+                } else {
+                    tool.execute(args, &context).await
+                }
             };
             if tool.is_read_only() {
                 run(args).await
@@ -347,7 +354,10 @@ impl AgentRunner {
                         truncated: truncated.truncated || output.truncated,
                         diff: output.diff,
                         images: sanitized_images.images,
-                        documents: if call.name == "read_mcp_resource" || native_pdf {
+                        documents: if call.name == "read_mcp_resource"
+                            || native_pdf
+                            || mcp_documents
+                        {
                             output.documents
                         } else {
                             Vec::new()

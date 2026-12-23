@@ -205,6 +205,7 @@ fn run_mock_stdio_server(mode: &str) {
             match method {
                 "initialize" => rpc_result(&id, mock_initialize_response(mode)),
                 "tools/list" => mock_tools_list_response(&id, mode, &params),
+                "tools/call" if mode == "pdf_result" => rpc_result(&id, documents::inline(&params)),
                 "tools/call" if mode == "image_result" => rpc_result(&id, images::result(&params)),
                 "tools/call" if mode == "legacy_form" => rpc_result(&id, forms::reply(&params)),
                 "tools/call" => mock_tools_call_response(&id, &params, &label),

@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react';
-import { clampTerminalHeight, loadTerminalHeight } from '../lib/terminal';
+import { preferredTerminalHeight } from '../lib/terminal';
+import { useTerminalBounds } from '../lib/terminalHeight';
 
 export function PanelStatus({ name, failed, retry, back }: {
   name: string;
@@ -24,7 +25,9 @@ export function TerminalStatus({ onClose, ...loading }: {
   onClose: () => void;
 }) {
   const panel = useRef<HTMLElement>(null);
-  const [height] = useState(() => clampTerminalHeight(loadTerminalHeight(), window.innerHeight));
+  const [preferred] = useState(() => preferredTerminalHeight());
+  const { max } = useTerminalBounds(panel, true);
+  const height = Math.min(max, preferred);
   // While xterm is loading, keep keystrokes out of the last chat input.
   useLayoutEffect(() => { panel.current?.focus({ preventScroll: true }); }, [loading.failed]);
   return <section className="terminal-panel terminal-placeholder" aria-label="Terminal"

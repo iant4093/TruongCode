@@ -33,6 +33,9 @@ impl Setting {
             Self::Animations => "motion spinner progress",
             Self::Hints => "keyboard keybindings footer",
             Self::Tabs => "tab bar visibility",
+            Self::RememberTabs => {
+                "restore open tabs between launches project startup reopen sessions"
+            }
             Self::FoldPrompts => {
                 "collapse hide long sent prompts text messages compact expand ctrl+x j"
             }
@@ -117,6 +120,7 @@ impl TranscriptDisplay {
             Setting::Animations => self.animations = initial.animations,
             Setting::Hints => self.prompt_hints = initial.prompt_hints,
             Setting::Tabs => self.tab_strip = initial.tab_strip,
+            Setting::RememberTabs => self.remember_tabs = initial.remember_tabs,
             Setting::NewChatLocation => self.new_chat_launch = initial.new_chat_launch,
             Setting::FoldPrompts => self.fold_prompts = initial.fold_prompts,
             Setting::OutputRate => self.output_rate = initial.output_rate,

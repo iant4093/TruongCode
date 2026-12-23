@@ -156,6 +156,18 @@ pub const MAX_TOOL_DOCUMENT_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_TURN_TOOL_DOCUMENTS: usize = 2;
 pub const MAX_TURN_TOOL_DOCUMENT_BYTES: usize = 6 * 1024 * 1024;
 
+/// Syntactic bound on the server_tool identifiers used by dynamic MCP
+/// calls. This is not a permission check. The dispatcher separately checks
+/// the actual active tool's permission action before invoking it.
+pub fn mcp_document_tool_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() >= 3
+        && bytes[1..bytes.len() - 1].contains(&b'_')
+        && bytes
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+}
+
 /// Only a dedicated whole-file read can opt into native PDF delivery.
 /// A page or history request must never be widened to the original file.
 pub fn native_pdf_read(arguments: &serde_json::Value) -> bool {

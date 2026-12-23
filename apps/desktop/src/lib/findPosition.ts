@@ -1,6 +1,29 @@
 import { findHitPosition } from './findAnchor';
 import { findScale, type FindOverlayRect, type FindPoint } from './findDom';
 
+/** WebKit can drop a smooth scroll as a preview closes or the panel resizes.
+ * Reveal clipped hits immediately. Only animate centering a visible hit.
+ * Do not schedule a retry that could outlive the query or move a reader. */
+export function centerFindHit(
+  scroller: HTMLElement, hit: Pick<FindOverlayRect, 'top' | 'height'>, height: number,
+  immediate: boolean, current: () => boolean,
+) {
+  if (!scroller.isConnected || !current() || height <= 0 || scroller.clientHeight !== height) return;
+  const from = scroller.scrollTop;
+  const size = scroller.scrollHeight;
+  const target = Math.min(Math.max(0, size - height), Math.max(0, hit.top + hit.height / 2 - height / 2));
+  const visible = hit.top >= from && hit.top + hit.height <= from + height;
+  const animate = !immediate && visible;
+  try {
+    scroller.scrollTo({ top: target, behavior: animate ? 'smooth' : 'instant' });
+    if (animate || Math.abs(target - from) < 1) return;
+  } catch {
+    // A missing or unsupported scrollTo can still use the property.
+  }
+  if (scroller.isConnected && current() && scroller.clientHeight === height &&
+      scroller.scrollHeight === size && scroller.scrollTop === from) scroller.scrollTop = target;
+}
+
 /** A short-lived layout measurement. Hold the exact displayed nodes across
  * one Find transition, never a message index or a path to look up later. */
 export interface FindPosition {

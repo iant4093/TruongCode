@@ -208,12 +208,35 @@ impl Tool for RedactingTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        self.run_redacted(args, ctx, false).await
+    }
+
+    async fn execute_with_native_documents(
+        &self,
+        args: Value,
+        ctx: &ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        self.run_redacted(args, ctx, true).await
+    }
+}
+
+impl RedactingTool {
+    async fn run_redacted(
+        &self,
+        args: Value,
+        ctx: &ToolContext,
+        native_documents: bool,
+    ) -> Result<ToolOutput, ToolError> {
         let plain_file = self.name() == "read"
             && args
                 .get("path")
                 .and_then(Value::as_str)
                 .is_some_and(|path| !path.contains("://"));
-        let result = self.inner.execute(args, ctx).await;
+        let result = if native_documents {
+            self.inner.execute_with_native_documents(args, ctx).await
+        } else {
+            self.inner.execute(args, ctx).await
+        };
         let Ok(redactor) = self.provider.output_redactor(&[]) else {
             if self.output_handler.is_none() {
                 return result;

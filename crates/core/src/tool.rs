@@ -264,4 +264,16 @@ pub trait Tool: Send + Sync {
     /// Validate `args`, execute, and return the output. Invalid JSON argument
     /// shapes must return [`ToolError::InvalidArguments`].
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError>;
+
+    /// Execute a call whose effective provider accepts live tool PDFs. The
+    /// runner, never a JSON argument, selects this path. This is a capability
+    /// hint only. Tools must still authorize the call and any embedded files.
+    /// Wrappers should forward the hint with their usual checks and redaction.
+    async fn execute_with_native_documents(
+        &self,
+        args: Value,
+        ctx: &ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        self.execute(args, ctx).await
+    }
 }

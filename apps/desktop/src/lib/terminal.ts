@@ -49,23 +49,27 @@ function defaultStorage(): TerminalHeightStorage | null {
   }
 }
 
-/**
- * Clamp a desired terminal panel height: at least 140 px and at most 60% of
- * the current viewport height (never below the minimum, even in tiny windows).
- */
-export function clampTerminalHeight(height: number, viewportHeight: number): number {
+/** All dimensions here are logical CSS pixels, including under app zoom. */
+export function terminalHeightLimit(viewportHeight: number, chatAndTerminal?: number, finding = false): number {
   const viewport =
     Number.isFinite(viewportHeight) && viewportHeight > 0 ? viewportHeight : 800;
-  const upper = Math.max(
-    TERMINAL_MIN_HEIGHT,
-    Math.floor(viewport * TERMINAL_MAX_VIEWPORT_RATIO),
-  );
+  const limit = Math.floor(viewport * TERMINAL_MAX_VIEWPORT_RATIO);
+  // Leave room for the compact header, composer and readable transcript.
+  // Find can add a second control row on narrow docked layouts.
+  const room = chatAndTerminal && Number.isFinite(chatAndTerminal) && chatAndTerminal > 0
+    ? Math.floor(chatAndTerminal) - (finding ? 272 : 172)
+    : limit;
+  return Math.max(TERMINAL_MIN_HEIGHT, Math.min(limit, room));
+}
+
+export function clampTerminalHeight(height: number, viewportHeight: number): number {
+  const upper = terminalHeightLimit(viewportHeight);
   const requested = Number.isFinite(height) ? height : TERMINAL_DEFAULT_HEIGHT;
   return Math.round(Math.min(Math.max(requested, TERMINAL_MIN_HEIGHT), upper));
 }
 
-/** Load the persisted terminal panel height, clamped to the default viewport. */
-export function loadTerminalHeight(
+/** Keep the preferred height across small windows, zoom and temporary panels. */
+export function preferredTerminalHeight(
   storage: TerminalHeightStorage | null = defaultStorage(),
 ): number {
   if (storage === null) return TERMINAL_DEFAULT_HEIGHT;
@@ -73,11 +77,16 @@ export function loadTerminalHeight(
     const raw = storage.getItem(TERMINAL_HEIGHT_STORAGE_KEY);
     if (raw === null) return TERMINAL_DEFAULT_HEIGHT;
     const parsed = Number(raw);
-    if (!Number.isFinite(parsed) || parsed <= 0) return TERMINAL_DEFAULT_HEIGHT;
-    return clampTerminalHeight(parsed, typeof window !== 'undefined' ? window.innerHeight : 900);
+    if (!Number.isSafeInteger(Math.round(parsed)) || parsed <= 0) return TERMINAL_DEFAULT_HEIGHT;
+    return Math.max(TERMINAL_MIN_HEIGHT, Math.round(parsed));
   } catch {
     return TERMINAL_DEFAULT_HEIGHT;
   }
+}
+
+/** Legacy callers without a mounted workspace only know the viewport. */
+export function loadTerminalHeight(storage: TerminalHeightStorage | null = defaultStorage()): number {
+  return clampTerminalHeight(preferredTerminalHeight(storage), typeof window !== 'undefined' ? window.innerHeight : 900);
 }
 
 /** Persist the terminal panel height (best effort; storage failures are ignored). */

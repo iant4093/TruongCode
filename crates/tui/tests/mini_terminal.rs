@@ -7644,6 +7644,85 @@ fn tool_control(term: &mut Pty, rows: u16, cols: u16, label: &str) -> (u16, u16)
 }
 
 #[test]
+fn terminal_tab_memory_reopens_only_the_layout_and_respects_opt_out() {
+    for mini in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let args: &[&str] = if mini {
+            &["mini", "--scrollback", "--replay-limit", "1"]
+        } else {
+            &["tui"]
+        };
+        let template =
+            Pty::fixture_command(root, "http://127.0.0.1:1", args, None, None, None, None);
+        let launch = || {
+            let mut cmd = Command::new(template.get_program());
+            cmd.current_dir(template.get_current_dir().unwrap())
+                .env_clear()
+                .envs(template.get_envs().map(|(k, v)| (k, v.unwrap())))
+                .args(template.get_args());
+            let mut term = Pty::attach(cmd, false);
+            term.wait("RECENT_REPLY");
+            term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+            term
+        };
+        let shutdown = |mut term: Pty| {
+            term.shutdown();
+            let public = Pty::primary(&term.bytes);
+            for private in [
+                "private_title",
+                "TAB_MEMORY_",
+                "Remember open tabs",
+                "Open tabs ·",
+            ] {
+                assert!(!public.contains(private), "{private}");
+            }
+        };
+        let toggle = |term: &mut Pty| {
+            term.send(b"/settings remember open tabs\r");
+            term.wait("Remember open tabs");
+            term.wait("Reopen tabs for this project");
+            term.wait("\x1b[?25l");
+            term.send(b"\x1b[C\x1bOR");
+            term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+        };
+        let mut first = launch();
+        toggle(&mut first);
+        for draft in ["TAB_MEMORY_FIRST", "TAB_MEMORY_SECOND"] {
+            first.send(format!("\x0e\x1b[200~{draft}\x1b[201~").as_bytes());
+            first.wait_for_draft_frame(draft);
+        }
+        first.send(b"\x18t");
+        first.wait("Open tabs · 3");
+        first.wait("\x1b[?25l");
+        first.send(b"\x1b");
+        first.wait("\x1b[?25h");
+        shutdown(first);
+
+        let mut restored = launch();
+        restored.send(b"\x18t");
+        restored.wait("Open tabs · 3");
+        restored.wait("\x1b[?25l");
+        restored.resize(34, 114);
+        restored.wait("Open tabs · 3");
+        restored.wait("private_title");
+        restored.wait("\x1b[?25l");
+        restored.send(b"\x1b");
+        restored.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+        assert!(!String::from_utf8_lossy(&restored.bytes).contains("TAB_MEMORY_"));
+        toggle(&mut restored);
+        shutdown(restored);
+        let mut disabled = launch();
+        disabled.send(b"\x18t");
+        disabled.wait("Open tabs · 1");
+        disabled.wait("\x1b[?25l");
+        disabled.send(b"\x1b");
+        disabled.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+        shutdown(disabled);
+    }
+}
+
+#[test]
 fn terminal_session_literal_paste_needs_the_full_identity_and_fresh_enter_in_both_layouts() {
     for mini in [false, true] {
         let temp = tempfile::tempdir().unwrap();

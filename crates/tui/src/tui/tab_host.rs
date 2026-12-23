@@ -4,7 +4,10 @@ use super::{load_replay, Host, NoticeKind, Overlay, SessionRecord, SqliteReposit
 use crate::tui::{
     lineage::{Picker, Row},
     state::TabAction,
-    tabs::{Destination, Mention},
+    tabs::{
+        persistence::{Entry, Store, LIMIT},
+        Destination, Mention,
+    },
 };
 use std::collections::{HashMap, HashSet};
 
@@ -59,6 +62,155 @@ pub(super) fn load_checked_tab<T>(
 }
 
 impl Host {
+    fn remembered_owners(&self, candidates: &[Entry]) -> Option<Vec<Entry>> {
+        use crate::tui::saved_search::scan::Access;
+        if self.state.session_id != Some(self.session_id)
+            || self.state.worker_parent.is_some()
+            || self.runner.config().session_id != self.session_id
+            || self.active_agent != self.state.active_agent
+            || !self.workspace_identity_matches()
+            || !self.directory_policy_current()
+        {
+            return None;
+        }
+        let active = self.state.tabs.find(self.session_id)?.remembered()?;
+        let access = Access {
+            base: self.runtime.permission_requester.clone(),
+            agent: self.runner.config().permission_requester.clone(),
+        };
+        let ids: Vec<_> = candidates
+            .iter()
+            .chain([&active])
+            .filter(|entry| access.permits(entry.id))
+            .map(|entry| entry.id)
+            .collect();
+        let owners: HashSet<_> = self
+            .runtime
+            .repository
+            .unarchived_session_owners(&ids, false)
+            .ok()?
+            .into_iter()
+            .filter(|(_, key, _)| *key == self.runtime.workspace_key)
+            .map(|(id, _, created)| Entry { id, created })
+            .collect();
+        owners.contains(&active).then(|| {
+            candidates
+                .iter()
+                .copied()
+                .filter(|entry| owners.contains(entry))
+                .collect()
+        })
+    }
+
+    fn remembered_rows(&self, store: &Store) -> Option<Vec<SessionRecord>> {
+        let repo = &self.runtime.repository;
+        let revision = repo.saved_search_revision().ok()?;
+        let mut rows = Vec::new();
+        for entry in self.remembered_owners(store.entries())? {
+            let mut row = repo.get_session(entry.id).ok()??;
+            if row.created_at != entry.created
+                || row.parent_id.is_some()
+                || row.workspace_path != self.runtime.workspace_key
+            {
+                return None;
+            }
+            if row.title.len() > 4096 {
+                row.title = String::from("Private chat");
+            }
+            rows.push(row);
+        }
+        (store.is_current(&self.runtime)
+            && self.directory_policy_current()
+            && repo.saved_search_revision().ok() == Some(revision))
+        .then_some(rows)
+    }
+
+    /// Only an actual project launch or first entry earns a restore. Creating
+    /// a temporary runner to switch tabs or to reload must not touch this file.
+    pub(super) fn restore_open_tabs(&mut self) {
+        if !self.workspace_identity_matches() || self.state.worker_parent.is_some() {
+            return;
+        }
+        let Some(store) = Store::open(&self.runtime) else {
+            return;
+        };
+        self.state.view.remember_tabs = store.enabled();
+        self.state.tabs.memory_ready = !store.enabled();
+        if store.enabled() {
+            if let Some(rows) = self.remembered_rows(&store) {
+                self.state.tabs.restore_order(self.session_id, rows);
+                self.protect_tab_titles();
+                self.state.tabs.memory_ready = true;
+            } else {
+                self.state.push_notice(
+                    NoticeKind::Warning,
+                    "Saved tabs could not be verified. Kept the selected chat.",
+                );
+            }
+        }
+        self.state.tabs.memory = Some(store);
+    }
+
+    fn update_open_tabs(&mut self, enabled: bool) -> Option<()> {
+        if !self.workspace_identity_matches() {
+            return None;
+        }
+        let repo = &self.runtime.repository;
+        let mut entries = Vec::new();
+        let mut revision = None;
+        if enabled {
+            if !self.state.tabs.memory_ready {
+                return None;
+            }
+            revision = Some(repo.saved_search_revision().ok()?);
+            let active = self.state.tabs.find(self.session_id)?.remembered()?;
+            let mut candidates: Vec<_> = self
+                .state
+                .tabs
+                .open
+                .iter()
+                .filter_map(|tab| tab.remembered())
+                .take(LIMIT)
+                .collect();
+            if !candidates.contains(&active) {
+                candidates.truncate(LIMIT - 1);
+                candidates.push(active);
+            }
+            entries = self.remembered_owners(&candidates)?;
+        }
+        self.state
+            .tabs
+            .memory
+            .as_mut()?
+            .save(&self.runtime, enabled, entries, || {
+                revision.is_none_or(|before| repo.saved_search_revision().ok() == Some(before))
+            })?;
+        self.state.tabs.memory_ready = true;
+        Some(())
+    }
+
+    pub(super) fn checkpoint_open_tabs(&mut self) {
+        if self.state.view.remember_tabs
+            && self.state.tabs.memory.as_ref().is_some_and(Store::enabled)
+        {
+            // A stale writer leaves the other window's selection alone.
+            let _ = self.update_open_tabs(true);
+        }
+    }
+
+    pub(super) fn change_remembered_tabs(&mut self, enable: bool, confirmed: bool) {
+        if !confirmed
+            || (enable && !self.owns_tool_output())
+            || self.update_open_tabs(enable).is_none()
+        {
+            self.state.view.remember_tabs = !enable;
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "Could not change remembered tabs. Check the project, settings and window size.",
+            );
+        }
+    }
+
     pub(super) fn destination_current(&self, receipt: Destination) -> bool {
         use crate::tui::saved_search::scan::Access;
         let target = receipt.target.id;

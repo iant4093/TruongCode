@@ -989,3 +989,49 @@ fn google_delivers_whole_pdf_reads_but_rejects_attaching_a_file_to_a_page_reques
         }
     }
 }
+
+#[test]
+fn inline_tool_pdf_requires_a_well_formed_paired_mcp_call_on_each_direct_route() {
+    use crate::tool_documents::test;
+    for (id, base, model) in [
+        (
+            "openai",
+            "https://api.openai.com/v1/responses",
+            "gpt-6.2-sol",
+        ),
+        ("google", ENDPOINT, MODEL),
+    ] {
+        let client = provider(id, base, KEY);
+        for (tool, args, ok) in [
+            ("books_print", json!({"id":1}), true),
+            ("books_print", json!(null), false),
+            ("books_print", json!([]), false),
+            ("not/valid_name", json!({}), false),
+            ("print", json!({}), false),
+        ] {
+            let mut req = request();
+            req.model_id = model.into();
+            test::embedded(&mut req, tool, args);
+            let prepared = client.prepare(&req, false);
+            if !ok {
+                assert!(
+                    matches!(prepared, Err(ProviderError::Unsupported { .. })),
+                    "{tool}"
+                );
+                continue;
+            }
+            let (_, _, body) = prepared.unwrap();
+            let result = &body["input"][4];
+            assert_eq!(result["call_id"], "two");
+            if id == "openai" {
+                assert_eq!(
+                    result["output"][1]["file_data"],
+                    format!("data:application/pdf;base64,{}", test::pdf())
+                );
+            } else {
+                assert_eq!(result["result"][1]["data"], test::pdf());
+            }
+            assert!(!body.to_string().contains("hidden-original"));
+        }
+    }
+}

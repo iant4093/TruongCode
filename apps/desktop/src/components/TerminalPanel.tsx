@@ -65,7 +65,6 @@ import {
   type ChangeEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
-  type PointerEvent as ReactPointerEvent,
 } from 'react';
 import { TerminalStatus } from './PanelStatus';
 import { TerminalPasteDialog, type PendingTerminalPaste } from './TerminalPasteDialog';
@@ -165,23 +164,20 @@ import {
   type TerminalCursorStyle,
   type TerminalFontFamilyId,
 } from '../lib/terminalAppearance';
+import { useTerminalResize } from '../lib/terminalResize';
 import { useTerminalShells } from '../lib/useTerminalShells';
 import {
-  TERMINAL_DEFAULT_HEIGHT,
   TERMINAL_MAX_TABS,
   TERMINAL_SCROLLBACK,
   applyTerminalExit,
   applyTerminalFailure,
   applyTerminalInfo,
-  clampTerminalHeight,
   createTerminalTab,
   decodeTerminalBase64,
   isTerminalCopyShortcut,
   isTerminalPasteShortcut,
-  loadTerminalHeight,
   nextActiveKeyAfterClose,
   nextTerminalTabKey,
-  saveTerminalHeight,
   terminalErrorMessage,
   terminalExitMessage,
   type TerminalTab,
@@ -460,13 +456,8 @@ function TerminalPanelImpl({
   const [width, setWidth] = useState(0);
   const [ratio, setRatio] = useState(0.5);
   const layout = split && open && visible ? terminalSplitLayout(width, ratio) : null;
-  const [height, setHeight] = useState<number>(() => loadTerminalHeight());
-  const [windowHeight, setWindowHeight] = useState<number>(() =>
-    typeof window !== 'undefined' ? window.innerHeight : 900,
-  );
   const [menu, setMenuState] = useState<TerminalMenuState | null>(null);
   const [notice, setNoticeState] = useState<string | null>(null);
-  const [dragging, setDragging] = useState(false);
   // T103: in-panel search UI (per panel; the query/toggles are remembered while
   // the app is open, never persisted to disk).
   const [typedSearch, setSearchState] = useState<TerminalSearchUiState>(DEFAULT_SEARCH_UI_STATE);
@@ -612,7 +603,6 @@ function TerminalPanelImpl({
   const suppressCreateRef = useRef(false);
   const menuValueRef = useRef<TerminalMenuState | null>(null);
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const latestHeightRef = useRef(height);
   const searchRef = useRef<TerminalSearchUiState>(DEFAULT_SEARCH_UI_STATE);
   searchRef.current = search;
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -1933,6 +1923,8 @@ function TerminalPanelImpl({
   // Default for new tabs. The initial fetch from `useTerminalShells` covers
   // the first mount; only false → true visibility transitions retry here.
   const panelShown = open && visible;
+  const panel = useRef<HTMLElement>(null);
+  const resize = useTerminalResize(panel, panelShown && !connecting, owner);
   const wasPanelShownRef = useRef(panelShown);
   useEffect(() => {
     if (panelShown && !wasPanelShownRef.current) retryShellList();
@@ -2060,17 +2052,7 @@ function TerminalPanelImpl({
     if (!panelShown) return;
     const frame = requestAnimationFrame(fitActive);
     return () => cancelAnimationFrame(frame);
-  }, [activeKey, panelShown, split, width, layout?.left, fitActive]);
-
-  // Track viewport height so the persisted panel height is clamped on resize.
-  useEffect(() => {
-    const onResize = () => {
-      setWindowHeight(window.innerHeight);
-      requestAnimationFrame(() => fitActive());
-    };
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
-  }, [fitActive]);
+  }, [activeKey, panelShown, split, width, layout?.left, resize.height, resize.zoom, fitActive]);
 
   // Sync xterm theme + code font with the app's live appearance settings
   // (`data-resolved-scheme` covers System→Light OS switches, `data-theme-preset`
@@ -2304,66 +2286,6 @@ function TerminalPanelImpl({
     [],
   );
 
-  // --- height drag ---------------------------------------------------------
-
-  const effectiveHeight = clampTerminalHeight(height, windowHeight);
-  latestHeightRef.current = effectiveHeight;
-
-  const beginResize = useCallback(
-    (event: ReactPointerEvent<HTMLDivElement>) => {
-      if (event.button !== 0) return;
-      event.preventDefault();
-      const startY = event.clientY;
-      const startHeight = latestHeightRef.current;
-      const previousUserSelect = document.body.style.userSelect;
-      document.body.style.userSelect = 'none';
-      setDragging(true);
-      const onMove = (move: PointerEvent) => {
-        const next = clampTerminalHeight(
-          startHeight + (startY - move.clientY),
-          window.innerHeight,
-        );
-        latestHeightRef.current = next;
-        setHeight(next);
-      };
-      const onEnd = () => {
-        window.removeEventListener('pointermove', onMove);
-        window.removeEventListener('pointerup', onEnd);
-        window.removeEventListener('pointercancel', onEnd);
-        document.body.style.userSelect = previousUserSelect;
-        setDragging(false);
-        saveTerminalHeight(latestHeightRef.current);
-        requestAnimationFrame(() => fitActive());
-      };
-      window.addEventListener('pointermove', onMove);
-      window.addEventListener('pointerup', onEnd);
-      window.addEventListener('pointercancel', onEnd);
-    },
-    [fitActive],
-  );
-
-  const handleResizeKeyDown = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
-    event.preventDefault();
-    event.stopPropagation();
-    const next = clampTerminalHeight(
-      latestHeightRef.current + (event.key === 'ArrowUp' ? 24 : -24),
-      window.innerHeight,
-    );
-    latestHeightRef.current = next;
-    setHeight(next);
-    saveTerminalHeight(next);
-    requestAnimationFrame(() => fitActive());
-  }, [fitActive]);
-
-  const resetHeight = useCallback(() => {
-    const next = clampTerminalHeight(TERMINAL_DEFAULT_HEIGHT, window.innerHeight);
-    latestHeightRef.current = next;
-    setHeight(next);
-    saveTerminalHeight(next);
-    requestAnimationFrame(() => fitActive());
-  }, [fitActive]);
-
   const renameTab = (key: number, label: string) => {
     updateTabs((current) => current.map((tab) => tab.key === key ? { ...tab, label: label || undefined } : tab));
   };
@@ -2527,14 +2449,12 @@ function TerminalPanelImpl({
 
   return (
     <section
-      ref={(element) => {
-        // Used only for styling hooks; keeps the section queryable in tests.
-        if (element !== null) element.dataset.terminalOpen = open ? 'true' : 'false';
-      }}
-      className={`terminal-panel${shown ? '' : ' is-hidden'}${dragging ? ' is-resizing' : ''}`}
+      ref={panel}
+      data-terminal-open={open}
+      className={`terminal-panel${shown ? '' : ' is-hidden'}${resize.dragging ? ' is-resizing' : ''}`}
       style={
         {
-          ...(shown ? { height: `${effectiveHeight}px` } : {}),
+          ...(shown ? { height: `${resize.height}px` } : {}),
           '--terminal-font-size': `${fontSize}px`,
           '--terminal-font-family': terminalFontStack(fontFamily, readTerminalSystemMono()),
         } as CSSProperties
@@ -2555,15 +2475,16 @@ function TerminalPanelImpl({
         role="separator"
         aria-orientation="horizontal"
         aria-label="Resize terminal panel"
-        aria-valuemin={140}
-        aria-valuemax={Math.max(140, Math.floor(windowHeight * 0.6))}
-        aria-valuenow={effectiveHeight}
+        aria-valuemin={resize.min}
+        aria-valuemax={resize.max}
+        aria-valuenow={resize.height}
+        aria-valuetext={resize.height + ' pixels'}
         tabIndex={0}
-        title="Drag to resize terminal · double-click to reset"
+        title="Drag to resize terminal · ↑/↓ resize, Home/End min/max · double-click to reset"
         data-testid="terminal-resize-handle"
-        onPointerDown={beginResize}
-        onDoubleClick={resetHeight}
-        onKeyDown={handleResizeKeyDown}
+        onPointerDown={resize.begin}
+        onDoubleClick={resize.reset}
+        onKeyDown={resize.keyDown}
       />
       <div className="terminal-tabstrip">
         <TerminalTabs key={workspacePath} tabs={tabs} ringing={ringing} active={activeKey} shown={shown} width={width}

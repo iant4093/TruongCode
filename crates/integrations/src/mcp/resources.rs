@@ -308,6 +308,17 @@ pub(crate) fn parse_read_result(
     parse_parts(server, requested_uri, result, None)
 }
 
+/// Detect PDF-like content even when a bad declaration or an absent MIME
+/// makes delivery impossible. Never downgrade that case to display text.
+pub(super) fn pdf_like(mime: Option<&str>, blob: Option<&str>) -> bool {
+    mime.is_some_and(|value| {
+        value
+            .trim_start()
+            .get(..PDF_MEDIA_TYPE.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PDF_MEDIA_TYPE))
+    }) || blob.is_some_and(|b| b.trim_start().starts_with("JVBERi0"))
+}
+
 #[derive(Default)]
 struct ToolMedia<'a> {
     images: Vec<(usize, &'a Value)>,
@@ -332,6 +343,107 @@ impl ToolMedia<'_> {
         });
         Some(self.documents.len())
     }
+}
+
+// An inline result has no user-supplied URI to bind to. Only review a
+// short, exact resource identity. Never put inline data, web credentials,
+// a query or a fragment in the permission event. No URI is fetched here.
+fn inline_file(part: &Value) -> Option<(&str, &str)> {
+    if part["type"] != "resource" || !assistant_content(part) || app_part(part.as_object()?) {
+        return None;
+    }
+    let file = part.get("resource")?;
+    let object = file.as_object()?;
+    if !assistant_content(file)
+        || app_part(object)
+        || object.contains_key("text")
+        || !super::images::bare_mime(file["mimeType"].as_str()?)?
+            .eq_ignore_ascii_case(PDF_MEDIA_TYPE)
+    {
+        return None;
+    }
+    let uri = file["uri"].as_str()?;
+    if uri.len() > 512
+        || !uri.bytes().all(|b| b.is_ascii_graphic())
+        || uri.contains(['?', '#', '@', '\\'])
+    {
+        return None;
+    }
+    let url = reqwest::Url::parse(uri).ok()?;
+    if url.as_str() != uri
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || matches!(
+            url.scheme(),
+            "data" | "blob" | "ui" | "javascript" | "about"
+        )
+    {
+        return None;
+    }
+    Some((uri, file["blob"].as_str()?))
+}
+
+/// The approved tool call may return arbitrary resources. Apply the same
+/// resource-specific read check as read_mcp_resource before transferring
+/// any PDF. A denied read must not turn the completed action into a request
+/// to run the tool again.
+pub(super) async fn inline_documents(
+    server: &str,
+    result: &Value,
+    ctx: &opencode_core::ToolContext,
+    output: &mut opencode_core::ToolOutput,
+) -> Result<(), opencode_core::ToolError> {
+    use opencode_core::{PermissionAction, ToolError};
+    let Some(parts) = result["content"].as_array() else {
+        return Ok(());
+    };
+    if !assistant_content(result)
+        || result.as_object().is_some_and(app_part)
+        || result.get("isError").is_some_and(|flag| flag != false)
+    {
+        return Ok(());
+    }
+    let mut media = ToolMedia::default();
+    let mut seen = BTreeSet::new();
+    let mut omitted = false;
+    for (uri, data) in parts
+        .iter()
+        .take(MAX_RESOURCE_CONTENTS)
+        .filter_map(inline_file)
+        .take(MAX_TURN_TOOL_DOCUMENTS * 2)
+    {
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        if media.documents.len() >= MAX_TURN_TOOL_DOCUMENTS {
+            break;
+        }
+        if !seen.insert(uri) || media.pdf(data).is_none() {
+            omitted = true;
+            continue;
+        }
+        let target = format!("mcp resource: {server}:{uri}");
+        match ctx.check_permission_with_description(
+            PermissionAction::Read,
+            target,
+            Some("Send this embedded PDF to the model for this turn, including all pages, graphics and metadata. The tool has already run. No additional fetch is needed.".into()),
+        ).await {
+            Ok(())=>{},
+            Err(ToolError::Cancelled)=>return Err(ToolError::Cancelled),
+            Err(_)=>{
+                media.documents.pop();
+                omitted=true;
+                break;
+            }
+        }
+    }
+    if omitted {
+        output
+            .content
+            .push_str("\n[One or more PDF resources withheld. The tool has already run.]");
+    }
+    output.documents = media.documents;
+    Ok(())
 }
 
 /// Keep the exact part ordering for the authorized tool projection. The
@@ -421,13 +533,7 @@ fn parse_parts<'a>(
         // A declared PDF is never useful as clipped base64 in a prompt.
         // Also withhold a PDF header without a trustworthy MIME declaration.
         let blob = item.get("blob").and_then(Value::as_str);
-        let pdf = media.is_some()
-            && (raw_mime.is_some_and(|value| {
-                value
-                    .trim_start()
-                    .get(..PDF_MEDIA_TYPE.len())
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PDF_MEDIA_TYPE))
-            }) || blob.is_some_and(|b| b.trim_start().starts_with("JVBERi0")));
+        let pdf = media.is_some() && pdf_like(raw_mime, blob);
         let native_pdf = pdf
             && raw_mime
                 .and_then(super::images::bare_mime)

@@ -36,7 +36,8 @@ pub(crate) fn check(
             }
             if row.role != Role::Tool
                 || *is_error
-                || !(name == "read_mcp_resource" || (name == "read" && documents.len() == 1))
+                || !(opencode_core::document::mcp_document_tool_name(name)
+                    || (name == "read" && documents.len() == 1))
                 || call_id.trim().is_empty()
                 || !provider.supports_tool_documents(&request.model_id)
                 || documents.len() > MAX_TURN_TOOL_DOCUMENTS - count
@@ -52,7 +53,7 @@ pub(crate) fn check(
                 || previous.session_id != row.session_id
                 || !previous.parts.iter().any(|p| {
                     matches!(p,
-                    MessagePart::ToolCall {call_id:id,name:tool,arguments} if id==call_id && tool==name
+                    MessagePart::ToolCall {call_id:id,name:tool,arguments} if id==call_id && tool==name && arguments.is_object()
                         && (name!="read" || opencode_core::document::native_pdf_read(arguments)))
                 })
                 || previous
@@ -129,6 +130,15 @@ pub(crate) mod test {
             ],
             2,
         ));
+    }
+
+    pub(crate) fn embedded(request: &mut CompletionRequest, name: &str, args: Value) {
+        attach(request);
+        request.messages[1].parts[1] = MessagePart::tool_call("two", name, args);
+        let MessagePart::ToolResult { name: result, .. } = &mut request.messages[2].parts[1] else {
+            panic!("tool result missing");
+        };
+        *result = name.into();
     }
 
     // Capture the final production serializer's output. Only the test

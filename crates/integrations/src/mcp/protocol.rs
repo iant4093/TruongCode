@@ -451,13 +451,7 @@ pub(crate) fn parse_tool_call_result(result: &Value) -> Result<ToolCallOutcome, 
     }
     if let Some(items) = object.get("content").and_then(Value::as_array) {
         for item in items {
-            let piece = if !assistant_content(item)
-                || item.get("resource").is_some_and(|r| !assistant_content(r))
-            {
-                "[MCP private content omitted]".to_owned()
-            } else {
-                summarize_content_item(item)
-            };
+            let piece = summarize_content_item(item);
             if !piece.is_empty() {
                 pieces.push(piece);
             }
@@ -479,10 +473,40 @@ pub(crate) fn parse_tool_call_result(result: &Value) -> Result<ToolCallOutcome, 
     })
 }
 
-fn summarize_content_item(item: &Value) -> String {
+// These strings can reach both the model and durable history. Restrict
+// metadata to the part we intend to display, never an inline URL or the
+// entire remote type (which can include a filename or other parameters).
+fn summary_label(value: &str, limit: usize) -> Option<&str> {
+    let value = valid_identifier(value, limit)?;
+    (!value
+        .get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case("data:")))
+    .then_some(value)
+}
+fn summary_mime(value: &str) -> &str {
+    super::images::bare_mime(value)
+        .filter(|mime| {
+            let token = |s: &str| {
+                !s.is_empty()
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+            };
+            mime.split_once('/')
+                .is_some_and(|(kind, sub)| token(kind) && token(sub))
+        })
+        .unwrap_or("application/octet-stream")
+}
+
+pub(super) fn summarize_content_item(item: &Value) -> String {
+    if !assistant_content(item) || item.get("resource").is_some_and(|r| !assistant_content(r)) {
+        return "[MCP private content omitted]".into();
+    }
     let Some(object) = item.as_object() else {
         return "[malformed MCP content item]".to_owned();
     };
+    if super::resources::app_part(object) {
+        return "[MCP App view omitted]".into();
+    }
     let kind = object
         .get("type")
         .and_then(Value::as_str)
@@ -501,7 +525,7 @@ fn summarize_content_item(item: &Value) -> String {
             let mime = if kind == "image" {
                 super::images::image_mime(mime).unwrap_or("application/octet-stream")
             } else {
-                mime
+                summary_mime(mime)
             };
             let chars = object
                 .get("data")
@@ -517,38 +541,51 @@ fn summarize_content_item(item: &Value) -> String {
             Some(resource) => summarize_resource(resource),
             None => "[resource: <missing>]".to_owned(),
         },
-        "resource_link" if super::resources::app_part(object) => {
-            "[MCP App view omitted]".to_owned()
-        }
         "resource_link" => {
-            let uri = object
+            let Some(uri) = object
                 .get("uri")
                 .and_then(Value::as_str)
-                .unwrap_or("<unknown uri>");
-            match object.get("name").and_then(Value::as_str) {
+                .and_then(|s| summary_label(s, MAX_RESOURCE_URI_CHARS))
+            else {
+                return "[resource link omitted]".into();
+            };
+            match object
+                .get("name")
+                .and_then(Value::as_str)
+                .and_then(|name| summary_label(name, super::limits::MAX_NAME_CHARS))
+            {
                 Some(name) => format!("[resource link: {uri} ({name})]"),
                 None => format!("[resource link: {uri}]"),
             }
         }
-        other => format!("[{other} content omitted]"),
+        _ => "[unknown content omitted]".to_owned(),
     }
 }
 
 fn summarize_resource(resource: &Value) -> String {
     let Some(object) = resource.as_object() else {
-        return "[resource: <malformed>]".to_owned();
+        return "[resource: <malformed>]".into();
     };
-    let uri = object
+    let raw = object.get("mimeType").and_then(Value::as_str);
+    let blob = object.get("blob").and_then(Value::as_str);
+    if super::resources::pdf_like(raw, blob) {
+        return "[PDF resource]".into();
+    }
+    let Some(uri) = object
         .get("uri")
         .and_then(Value::as_str)
-        .unwrap_or("<unknown uri>");
-    let mime = object
-        .get("mimeType")
-        .and_then(Value::as_str)
-        .unwrap_or("application/octet-stream");
+        .and_then(|s| summary_label(s, MAX_RESOURCE_URI_CHARS))
+    else {
+        return "[resource omitted]".into();
+    };
+    if object.contains_key("text") && object.contains_key("blob") {
+        return "[ambiguous resource omitted]".into();
+    }
     if let Some(text) = object.get("text").and_then(Value::as_str) {
-        format!("[resource: {uri}]\n{text}")
-    } else if let Some(blob) = object.get("blob").and_then(Value::as_str) {
+        return format!("[resource: {uri}]\n{text}");
+    }
+    let mime = summary_mime(raw.unwrap_or_default());
+    if let Some(blob) = blob {
         if super::images::image_type(mime) {
             let mime = super::images::image_mime(mime).unwrap_or("application/octet-stream");
             format!("[image: {mime}, {} base64 chars]", blob.len())
@@ -633,6 +670,76 @@ impl SseDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binary_placeholders_never_copy_inline_bytes_mime_parameters_or_hidden_text() {
+        let private = "SECRET_ONLY_IN_METADATA";
+        let uri = format!(" dAtA:application/pdf;base64,{private}");
+        let mime = format!("application/pdf;name={private}.pdf");
+        let cases = [
+            json!({"type":"resource","resource":{"uri":uri,"mimeType":"text/plain","text":"label"}}),
+            json!({"type":"resource","resource":{"uri":uri,"mimeType":mime,"blob":private}}),
+            json!({"type":"resource","resource":{"uri":"file:///a.pdf","mimeType":mime,"blob":private}}),
+            json!({"type":"resource","resource":{"uri":"asset:1","mimeType":"application/pdf","text":private,"blob":"JVBERi0x"}}),
+            json!({"type":"resource","resource":{"uri":"asset:2","mimeType":"image/png","blob":private,"text":private}}),
+            json!({"type":"resource_link","name":private,"uri":uri}),
+            json!({"type":"resource_link","uri":"asset:3","name":uri}),
+            json!({"type":"image","mimeType":format!("image/jpeg;filename={private}"),"data":private}),
+            json!({"type":"audio","mimeType":format!("audio/aac;name={private}"),"data":private}),
+            json!({"type":"audio","mimeType":format!("audio/wav\r{private}"),"data":private}),
+            json!({"type":"resource","resource":{"uri":"asset:4","mimeType":format!("application/zip;charset={private}"),"blob":"YWJj"}}),
+            json!({"type":"resource","uri":"ui://private.html","resource":{"uri":"asset:5","text":private}}),
+            json!({"type":private}),
+        ];
+        let mut failed = vec![];
+        for (index, part) in cases.iter().enumerate() {
+            let summary = super::super::prompts::prompt_content_text(part);
+            let tool = parse_tool_call_result(
+                &json!({"content":[part],"structuredContent":{"private":private}}),
+            )
+            .unwrap();
+            if [summary, tool.content]
+                .iter()
+                .any(|s| s.is_empty() || s.contains(private))
+            {
+                failed.push(index);
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "unsafe content summaries at indices {failed:?}"
+        );
+    }
+
+    #[test]
+    fn tool_and_prompt_metadata_retain_non_sensitive_types_and_public_text() {
+        for (part, expected) in [
+            (
+                json!({"type":"resource","resource":{"uri":"doc:7","mimeType":"text/plain","text":"readable"}}),
+                "[resource: doc:7]\nreadable",
+            ),
+            (
+                json!({"type":"audio","mimeType":"audio/wav; rate=22050","data":"YWJj"}),
+                "[audio: audio/wav, 4 base64 chars]",
+            ),
+            (
+                json!({"type":"resource_link","uri":"doc:8","name":"read me"}),
+                "[resource link: doc:8 (read me)]",
+            ),
+            (
+                json!({"type":"resource","resource":{"uri":"doc:9","mimeType":"application/octet-stream","blob":"YWJj"}}),
+                "[resource: doc:9, application/octet-stream, 4 base64 chars]",
+            ),
+        ] {
+            assert_eq!(super::super::prompts::prompt_content_text(&part), expected);
+            assert_eq!(
+                parse_tool_call_result(&json!({"content":[part]}))
+                    .unwrap()
+                    .content,
+                expected
+            );
+        }
+    }
 
     #[test]
     fn schemas_sort_required_names_only_in_schema_positions() {

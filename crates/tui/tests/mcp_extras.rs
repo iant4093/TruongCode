@@ -129,6 +129,14 @@ fn mock_response(mode: &str, method: &str, id: &Value, params: &Value) -> Value 
                 }]
             }),
         ),
+        "tools/call" if mode == "embedded_pdf" => rpc_result(
+            id,
+            json!({"content":[
+                {"type":"text","text":"public resource caption"},
+                {"type":"resource","resource":{"uri":"doc:///report","mimeType":"application/pdf;name=private-name.pdf","blob":resource_pdf()}},
+                {"type":"resource","resource":{"uri":"doc:///private","annotations":{"audience":["user"]},"mimeType":"application/pdf","blob":"never-expose"}}
+            ]}),
+        ),
         "tools/call" => rpc_result(
             id,
             json!({ "content": [{ "type": "text", "text": "pong" }], "isError": false }),
@@ -1209,6 +1217,58 @@ async fn native_pdf_read_schema_follows_the_runtime_model_and_sends_the_verified
         let saved = serde_json::to_string(&messages).unwrap();
         assert_no_pdf(&saved);
         assert_eq!(saved.contains("this turn only"), accepts);
+        h.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn embedded_tool_pdf_crosses_the_live_redactor_only_on_an_eligible_model() {
+    for direct in [true, false] {
+        let mut lines = vec![
+            tool_use_turn("pdf_call", "demo_ping", &json!({})),
+            text_turn("no document"),
+        ];
+        lines.extend(filler_turns());
+        let mut h = harness("embedded_pdf", AgentMode::Build, lines).await;
+        let runtime = &mut h.runtime;
+        runtime.model.input_media = Some(opencode_core::InputMedia {
+            pdf: Some(opencode_core::PdfInput::Native),
+            ..Default::default()
+        });
+        if direct {
+            runtime.provider = std::sync::Arc::new(ReceiveResource {
+                first: runtime.provider.clone(),
+            });
+        }
+        let session = runtime.create_session().unwrap();
+        let mut events = runtime.events.subscribe();
+        let turn = runtime
+            .runner_for_agent_with_model(&session, None, true)
+            .run_turn("read review")
+            .await
+            .unwrap();
+        assert_eq!(
+            turn.final_text.as_deref(),
+            Some(if direct {
+                "received one PDF"
+            } else {
+                "no document"
+            })
+        );
+        let saved = runtime.repository.load_messages(session.id).unwrap();
+        let text = serde_json::to_string(&saved).unwrap();
+        assert_no_pdf(&text);
+        assert!(text.contains("public resource caption"));
+        assert_eq!(text.contains("this turn only"), direct);
+        let mut count = 0;
+        while let Ok(event) = events.try_recv() {
+            assert_no_pdf(&serde_json::to_string(&event).unwrap());
+            if matches!(event,opencode_core::AgentEvent::ToolCallCompleted{ref call_id,..} if call_id=="pdf_call")
+            {
+                count += 1;
+            }
+        }
+        assert_eq!(count, 1);
         h.shutdown().await;
     }
 }

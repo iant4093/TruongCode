@@ -208,7 +208,15 @@ impl Tool for McpTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        self.execute_for(args, ctx, None).await
+        self.execute_for(args, ctx, None, false).await
+    }
+
+    async fn execute_with_native_documents(
+        &self,
+        args: Value,
+        ctx: &ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        self.execute_for(args, ctx, None, true).await
     }
 }
 
@@ -234,7 +242,17 @@ impl Tool for InteractiveTool {
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         self.tool
-            .execute_for(args, ctx, Some(self.handler.as_ref()))
+            .execute_for(args, ctx, Some(self.handler.as_ref()), false)
+            .await
+    }
+
+    async fn execute_with_native_documents(
+        &self,
+        args: Value,
+        ctx: &ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        self.tool
+            .execute_for(args, ctx, Some(self.handler.as_ref()), true)
             .await
     }
 }
@@ -255,6 +273,7 @@ impl McpTool {
         args: Value,
         ctx: &ToolContext,
         handler: Option<&dyn super::McpFormHandler>,
+        native_documents: bool,
     ) -> Result<ToolOutput, ToolError> {
         ctx.ensure_writable()?;
         self.ensure_active()?;
@@ -321,7 +340,26 @@ impl McpTool {
                 }
             }
         }
-        Ok(ToolOutput::text(outcome.content).with_images(images))
+        let mut output = ToolOutput::text(outcome.content).with_images(images);
+        if native_documents
+            && self.app_uri.is_none()
+            && generation == self.client.session_generation()
+        {
+            tokio::select! {
+                biased;
+                _=ctx.cancel.cancelled()=>return Err(ToolError::Cancelled),
+                _=self.retired.cancelled()=>return Err(ToolError::Other("MCP tool changed after execution. No PDF was sent.".into())),
+                done=super::resources::inline_documents(&self.server,&result,ctx,&mut output)=>done?,
+            }
+            if ctx.cancel.is_cancelled() {
+                return Err(ToolError::Cancelled);
+            }
+            self.ensure_active()?;
+            if generation != self.client.session_generation() {
+                output.documents.clear();
+            }
+        }
+        Ok(output)
     }
 }
 

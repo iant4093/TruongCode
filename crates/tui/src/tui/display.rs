@@ -129,6 +129,10 @@ pub(super) struct TranscriptDisplay {
     pub copy_on_select: bool,
     pub output_rate: bool,
     pub new_chat_launch: bool,
+    // Per-project permission. It is never inherited from shared display
+    // preferences, environment variables or the project configuration.
+    #[serde(skip)]
+    pub remember_tabs: bool,
     pub fold_prompts: bool,
     separate_exploration: bool,
     summaries: Summaries,
@@ -179,6 +183,7 @@ impl Default for TranscriptDisplay {
             copy_on_select: false,
             output_rate: false,
             new_chat_launch: false,
+            remember_tabs: false,
             fold_prompts: false,
             separate_exploration: false,
             summaries: Summaries::default(),
@@ -236,6 +241,7 @@ pub(super) enum Setting {
     CopySelection,
     OutputRate,
     NewChatLocation,
+    RememberTabs,
     FoldPrompts,
     Speed,
     Acceleration,
@@ -266,7 +272,7 @@ pub(super) enum Setting {
 }
 
 impl Setting {
-    pub const ALL: [Self; 43] = [
+    pub const ALL: [Self; 44] = [
         Self::Verbosity,
         Self::Scrollbar,
         Self::Exploration,
@@ -305,6 +311,7 @@ impl Setting {
         Self::OutputRate,
         Self::NewChatLocation,
         Self::FoldPrompts,
+        Self::RememberTabs,
         Self::MiniReplay,
         Self::MiniReplies,
         Self::MiniFooter,
@@ -331,6 +338,7 @@ impl Setting {
             Self::Animations => "Animations",
             Self::Hints => "Shortcut hints",
             Self::Tabs => "Tab strip",
+            Self::RememberTabs => "Remember open tabs",
             Self::Mouse => "Mouse capture",
             Self::CopySelection => "Copy selection",
             Self::OutputRate => "Output rate",
@@ -386,6 +394,7 @@ impl Setting {
             Self::OnSend => "Keep your place while reading older replies, or jump to the latest. Ctrl+End resumes following.",
             Self::Animations => "Turn off moving spinners. Progress and elapsed time still update.",
             Self::Hints => "Hide idle prompt shortcuts. F1 opens help. Prompts for approval and busy controls stay visible.",
+            Self::RememberTabs => "Reopen tabs for this project. Saves up to 64 chat IDs and dates.",
             Self::Tabs => "Auto shows two or more open tabs. Ctrl+X T still works with the strip hidden.",
             Self::Mouse => "Drag within a message and press Ctrl+Y to copy. Turn capture off for terminal selection. PgUp and PgDn still scroll.",
             Self::NewChatLocation => "Ctrl+N, /new and /clear start in the current project or the launch directory. Finish active work before changing projects.",
@@ -665,6 +674,7 @@ impl TranscriptDisplay {
                 }
             }
             Setting::Hints => toggle(self.prompt_hints),
+            Setting::RememberTabs => toggle(self.remember_tabs),
             Setting::Tabs => match self.tab_strip {
                 TabStrip::Auto => "Auto",
                 TabStrip::Always => "Always",
@@ -813,6 +823,7 @@ impl TranscriptDisplay {
             ),
             Setting::Mouse => self.mouse_capture = !self.mouse_capture,
             Setting::NewChatLocation => self.new_chat_launch = !self.new_chat_launch,
+            Setting::RememberTabs => self.remember_tabs = !self.remember_tabs,
             Setting::OutputRate => self.output_rate = !self.output_rate,
             Setting::FoldPrompts => self.fold_prompts = !self.fold_prompts,
             Setting::CopySelection => self.copy_on_select = !self.copy_on_select,

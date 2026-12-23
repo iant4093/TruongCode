@@ -895,6 +895,7 @@ impl Host {
             next.state.enter_tab(row);
             next.state.view = self.state.view;
         } else {
+            self.checkpoint_open_tabs();
             if let Some(mut parked) = next.workspaces.parked.remove(&target.path) {
                 next.state.swap_workspace_input(&mut parked.input);
                 if parked.session.is_some() && parked.session != target.session {
@@ -945,6 +946,19 @@ impl Host {
     }
 
     async fn install_workspace(&mut self, mut next: Box<Self>) {
+        // Both /open and moving a chat use this boundary. Global visual
+        // settings follow the terminal but opt-in belongs to one project.
+        if self.runtime.workspace_root != next.runtime.workspace_root {
+            next.state.view.remember_tabs = next
+                .state
+                .tabs
+                .memory
+                .as_ref()
+                .is_some_and(|memory| memory.enabled());
+            if next.state.tabs.memory.is_none() && next.state.tabs.open.len() == 1 {
+                next.restore_open_tabs();
+            }
+        }
         // Keep the retired host in the staging allocation across shutdown.
         std::mem::swap(self, next.as_mut());
         let retired = next;

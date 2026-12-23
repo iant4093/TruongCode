@@ -54,8 +54,8 @@ export function findAnchor(
   if (index >= 0) return { index, visible: false };
 }
 
-/** A split match is visible when any painted fragment intersects the
- * scroller outside the floating Find bar and inside any nested pan area. */
+/** Keep the reader in place when at least one fragment has a readable
+ * line. A sliver at the edge of the scroller still needs revealing. */
 export function findHitPosition(
   boxes: DOMRectList | undefined, view: DOMRect, clip?: DOMRect, bar?: DOMRect,
 ): Position {
@@ -70,9 +70,10 @@ export function findHitPosition(
     }
     const left = Math.max(view.left, rect.left, clip?.left ?? -Infinity);
     const right = Math.min(view.right, rect.right, clip?.right ?? Infinity);
-    const obscured = bar && left >= bar.left && right <= bar.right &&
-      rect.top >= bar.top && rect.bottom <= bar.bottom;
-    if (right - left > 0.5 && !obscured) return 'visible';
+    const obscured = bar && left < bar.right - 0.5 && right > bar.left + 0.5 &&
+      rect.top < bar.bottom - 0.5 && rect.bottom > bar.top + 0.5;
+    const height = Math.min(view.bottom, rect.bottom) - Math.max(view.top, rect.top);
+    if (height >= Math.min(view.height, rect.height) - 0.5 && right - left > 0.5 && !obscured) return 'visible';
     position = 'clipped';
   }
   return position;

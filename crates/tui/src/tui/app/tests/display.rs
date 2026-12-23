@@ -69,19 +69,20 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
     press(&mut host, KeyCode::End).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 42 }
+        Overlay::Transcript { selected: 43 }
     ));
-    assert_eq!(Setting::ALL[42], Setting::Colors);
+    assert_eq!(Setting::ALL[43], Setting::Colors);
     press(&mut host, KeyCode::Up).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 41 }
+        Overlay::Transcript { selected: 42 }
     ));
-    assert_eq!(Setting::ALL[41], Setting::TurnSummary);
+    assert_eq!(Setting::ALL[42], Setting::TurnSummary);
     for (index, expected) in [
-        (40, Setting::MiniFooter),
-        (39, Setting::MiniReplies),
-        (38, Setting::MiniReplay),
+        (41, Setting::MiniFooter),
+        (40, Setting::MiniReplies),
+        (39, Setting::MiniReplay),
+        (38, Setting::RememberTabs),
         (37, Setting::FoldPrompts),
         (36, Setting::NewChatLocation),
         (35, Setting::OutputRate),
@@ -145,9 +146,15 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
             "New chat location",
         ),
         (KeyCode::Down, 37, Setting::FoldPrompts, "Fold prompts"),
-        (KeyCode::Down, 38, Setting::MiniReplay, "Mini replay"),
-        (KeyCode::Down, 39, Setting::MiniReplies, "Mini replies"),
-        (KeyCode::Down, 40, Setting::MiniFooter, "Mini footer"),
+        (
+            KeyCode::Down,
+            38,
+            Setting::RememberTabs,
+            "Remember open tabs",
+        ),
+        (KeyCode::Down, 39, Setting::MiniReplay, "Mini replay"),
+        (KeyCode::Down, 40, Setting::MiniReplies, "Mini replies"),
+        (KeyCode::Down, 41, Setting::MiniFooter, "Mini footer"),
     ] {
         press(&mut host, key).await;
         let Overlay::Transcript { selected } = host.state.overlay else {
@@ -161,14 +168,14 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
     press(&mut host, KeyCode::Down).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 41 }
+        Overlay::Transcript { selected: 42 }
     ));
     press(&mut host, KeyCode::End).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 42 }
+        Overlay::Transcript { selected: 43 }
     ));
-    assert_eq!(Setting::ALL[42], Setting::Colors);
+    assert_eq!(Setting::ALL[43], Setting::Colors);
     press(&mut host, KeyCode::Esc).await;
     assert_eq!(host.state.composer.cursor(), cursor);
     assert_eq!(host.state.composer.text(), "private unsent text");

@@ -15756,8 +15756,41 @@ html[data-resolved-scheme='light'] .composer-toolbar .composer-model-trigger[ari
   color: var(--danger-text, #f08a82);
 }
 
+/* A first-row match cannot scroll out from under an absolute search bar.
+   Reserve its actual height and keep Jump to latest in the same row. */
+.workbench-scroll-wrap:has(> .session-find-bar) {
+  flex-direction: column;
+  min-height: 94px;
+}
+
+.workbench-scroll-wrap > .session-find-bar {
+  position: relative;
+  inset: auto;
+  flex: none;
+  align-self: flex-end;
+  margin: 8px 12px 0 0;
+  width: min(392px, calc(100% - 60px));
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.22);
+}
+
+.session-find-bar:focus-within { border-color: var(--accent-blue); }
+.session-find-bar .find-input:focus-visible { outline: none; box-shadow: none; }
+.session-find-bar ~ .jump-latest { inset: 12px auto auto 10px; }
+
+@container workbench-shell (max-width: 580px) {
+  .session-find-bar ~ .jump-latest {
+    gap: 0;
+    width: 30px;
+    padding-inline: 0;
+    font-size: 0;
+  }
+}
+
 /* Keep the query editable beside a long counter in a narrow chat column. */
-@container workbench-shell (max-width: 352px) {
+@container workbench-shell (max-width: 400px) {
+  .workbench-scroll-wrap:has(> .session-find-bar) { min-height: 120px; }
+  .workbench-scroll-wrap > .session-find-bar { margin-right: 6px; }
+
   .session-find-bar {
     right: 6px;
     width: calc(100% - 12px);
@@ -15818,7 +15851,7 @@ html[data-resolved-scheme='light'] .composer-toolbar .composer-model-trigger[ari
   top: 100%;
   right: 0;
   width: 100%;
-  max-height: min(380px, 45vh);
+  max-height: min(380px, 45vh, var(--find-preview-room, 380px));
   display: flex;
   flex-direction: column;
   border: 1px solid var(--border-strong);

@@ -104,73 +104,10 @@ pub(crate) fn prompt_content_text(content: &Value) -> String {
     if let Some(text) = content.as_str() {
         return text.to_owned();
     }
-    let Some(object) = content.as_object() else {
+    if !content.is_object() {
         return "[malformed MCP prompt content]".to_owned();
-    };
-    let kind = object
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    match kind {
-        "text" => object
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
-        "image" | "audio" => summarize_media(kind, object),
-        "resource" => match object.get("resource").and_then(Value::as_object) {
-            Some(resource) if super::resources::app_part(resource) => {
-                "[MCP App view omitted]".to_owned()
-            }
-            Some(resource) => summarize_embedded_resource(resource),
-            None => "[resource: <missing>]".to_owned(),
-        },
-        "resource_link" if super::resources::app_part(object) => {
-            "[MCP App view omitted]".to_owned()
-        }
-        "resource_link" => {
-            let uri = object
-                .get("uri")
-                .and_then(Value::as_str)
-                .unwrap_or("<unknown uri>");
-            match object.get("name").and_then(Value::as_str) {
-                Some(name) => format!("[resource link: {uri} ({name})]"),
-                None => format!("[resource link: {uri}]"),
-            }
-        }
-        other => format!("[{other} content omitted]"),
     }
-}
-
-fn summarize_media(kind: &str, object: &serde_json::Map<String, Value>) -> String {
-    let mime = object
-        .get("mimeType")
-        .and_then(Value::as_str)
-        .unwrap_or("application/octet-stream");
-    let chars = object
-        .get("data")
-        .and_then(Value::as_str)
-        .map(str::len)
-        .unwrap_or(0);
-    format!("[{kind}: {mime}, {chars} base64 chars]")
-}
-
-fn summarize_embedded_resource(resource: &serde_json::Map<String, Value>) -> String {
-    let uri = resource
-        .get("uri")
-        .and_then(Value::as_str)
-        .unwrap_or("<unknown uri>");
-    let mime = resource
-        .get("mimeType")
-        .and_then(Value::as_str)
-        .unwrap_or("application/octet-stream");
-    if let Some(text) = resource.get("text").and_then(Value::as_str) {
-        format!("[resource: {uri}]\n{text}")
-    } else if let Some(blob) = resource.get("blob").and_then(Value::as_str) {
-        format!("[resource: {uri}, {mime}, {} base64 chars]", blob.len())
-    } else {
-        format!("[resource: {uri}, {mime}]")
-    }
+    super::protocol::summarize_content_item(content)
 }
 
 /// Role of one `prompts/get` message.

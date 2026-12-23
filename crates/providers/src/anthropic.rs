@@ -2204,6 +2204,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn embedded_tool_pdf_is_bound_to_the_reviewed_mcp_call() {
+        use crate::tool_documents::test;
+        let provider =
+            AnthropicProvider::new(AnthropicConfig::new("https://api.anthropic.com/", "test"))
+                .with_provider_id("anthropic");
+        let mut req = request();
+        test::embedded(&mut req, "books_print", json!({}));
+        let (prepared, _) = provider.prepare(&req, false).unwrap();
+        assert!(prepared.private);
+        let wire = serde_json::to_value(prepared.body).unwrap();
+        let result = &wire["messages"][2]["content"][1];
+        assert_eq!(result["tool_use_id"], "two");
+        assert_eq!(result["content"][1]["source"]["data"], test::pdf());
+        req.messages[1].parts[1] = MessagePart::tool_call("two", "books_other", json!({}));
+        assert!(provider.prepare(&req, false).is_err());
+    }
+
     #[tokio::test]
     async fn native_tool_pdf_stays_inside_the_correct_result_and_errors_are_private() {
         use crate::tool_documents::test;

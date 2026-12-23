@@ -268,6 +268,58 @@ it('starts Find on screen and refines the chosen offset without undoing manual n
   }
 });
 
+it('reveals a distant preview immediately in a short transcript without a delayed jump on takeover', async () => {
+  await mount({ findPreviews: true, reduceMotion: 'off' }, { text: 'match then match', reply: 'other words' });
+  const scroller = get('.workbench-scroll');
+  const move = vi.fn(({ top, behavior }: ScrollToOptions) => {
+    // A new viewport can ignore an animated scroll while the popup closes.
+    if (behavior !== 'smooth') scroller.scrollTop = top!;
+  });
+  let height = 100;
+  Object.defineProperties(scroller, {
+    clientHeight: { get: () => height }, scrollHeight: { value: 5539 }, scrollTo: { value: move },
+  });
+  scroller.getBoundingClientRect = () => new DOMRect(0, 0, 640, height);
+  const original = Object.getOwnPropertyDescriptor(Range.prototype, 'getClientRects');
+  Object.defineProperty(Range.prototype, 'getClientRects', {
+    configurable: true, value(this: Range) {
+      return [new DOMRect(25, (this.startOffset ? 5300 : 155) - scroller.scrollTop, 50, 20)];
+    },
+  });
+  try {
+    await key('f', { code: 'KeyF', ctrlKey: true });
+    scroller.scrollTop = 5278;
+    await type('.find-input', 'match');
+    const input = get('.find-input');
+    expect(get('[data-find-status]').textContent).toBe('2 of 2');
+    await key('ArrowUp', {}, input);
+    expect(scroller.scrollTop).toBe(5278);
+    expect(move).not.toHaveBeenCalled();
+    await key('Enter', {}, input);
+    expect(get('[data-find-status]').textContent).toBe('1 of 2');
+    expect(move).toHaveBeenCalledExactlyOnceWith({ top: 115, behavior: 'instant' });
+    expect(scroller.scrollTop).toBe(115);
+    const flush = holdFocusFrames();
+    height = 140;
+    act(() => { window.dispatchEvent(new Event('resize')); });
+    flush();
+    expect(move).toHaveBeenLastCalledWith({ top: 95, behavior: 'smooth' });
+    scroller.scrollTop = 440;
+    act(() => { scroller.dispatchEvent(new Event('scroll')); });
+    flush();
+    expect(scroller.scrollTop).toBe(440);
+    await type('.find-input', 'no matches');
+    await key('Escape', {}, input);
+    scroller.scrollTop = 900;
+    flush();
+    expect(scroller.scrollTop).toBe(900);
+    expect(move).toHaveBeenCalledTimes(2);
+  } finally {
+    if (original) Object.defineProperty(Range.prototype, 'getClientRects', original);
+    else Reflect.deleteProperty(Range.prototype, 'getClientRects');
+  }
+});
+
 it('respects a manual scroll past a lone hit until Enter or a preview explicitly selects it again', async () => {
   await mount({ findPreviews: true, reduceMotion: 'on' }, { text: 'one needle', reply: 'other words' });
   const scroller = get('.workbench-scroll');

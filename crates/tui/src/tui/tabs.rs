@@ -3,6 +3,7 @@
 //! cannot reconstruct: the local editor, staged bytes and a bounded, text-free
 //! reading position. Never apply an old editor or position to a recycled tab.
 mod bookmark;
+pub(super) mod persistence;
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -309,6 +310,9 @@ struct TabInput {
 
 #[derive(Default)]
 pub(super) struct Tabs {
+    pub(super) memory: Option<persistence::Store>,
+    pub(super) memory_ready: bool,
+    pub(super) memory_frame: Option<SettingFrame>,
     pub(super) open: Vec<Tab>,
     // Most recently focused first. Never include a foreign session.
     recent: Vec<Uuid>,
@@ -337,7 +341,71 @@ impl fmt::Debug for Tabs {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct SettingFrame {
+    pub screen: ratatui::layout::Size,
+    owner: Identity,
+    enabled: bool,
+    search: bool,
+}
+
+impl AppState {
+    pub(super) fn remembering_setting(&self) -> bool {
+        use super::display::Setting;
+        match &self.overlay {
+            Overlay::Transcript { selected } => {
+                Setting::ALL.get(*selected) == Some(&Setting::RememberTabs)
+            }
+            Overlay::Settings(menu) => menu.choice() == Some(Setting::RememberTabs),
+            _ => false,
+        }
+    }
+
+    pub(super) fn tab_setting_frame(&self, screen: ratatui::layout::Size) -> Option<SettingFrame> {
+        let search = matches!(&self.overlay,Overlay::Settings(menu) if menu.visible);
+        if !self.remembering_setting()
+            || !self.tab_idle()
+            || self.worker_parent.is_some()
+            || (!search && !matches!(&self.overlay, Overlay::Transcript { .. }))
+        {
+            return None;
+        }
+        Some(SettingFrame {
+            screen,
+            owner: self.tabs.find(self.session_id?)?.identity(),
+            enabled: self.view.remember_tabs,
+            search,
+        })
+    }
+}
+
+impl Tab {
+    pub(super) fn remembered(&self) -> Option<persistence::Entry> {
+        self.parent.is_none().then_some(persistence::Entry {
+            id: self.id,
+            created: self.created,
+        })
+    }
+}
+
 impl Tabs {
+    // The launch selection is authoritative. Restore the strip order only,
+    // without treating a background tab as visited or reloading any input.
+    pub(super) fn restore_order(&mut self, active: Uuid, rows: Vec<SessionRecord>) {
+        if self.open.len() != 1 || self.open[0].id != active {
+            return;
+        }
+        let mut current = self.open.pop();
+        for row in rows {
+            if row.id == active {
+                self.open.extend(current.take());
+            } else {
+                self.open.push(Tab::from_record(&row));
+            }
+        }
+        self.open.extend(current);
+    }
+
     fn take_place(&mut self, id: Uuid) -> Option<(Identity, bookmark::Place)> {
         let index = self.places.iter().position(|(owner, _)| owner.id == id)?;
         self.places.remove(index)

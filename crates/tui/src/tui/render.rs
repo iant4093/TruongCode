@@ -143,6 +143,7 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     let prior_pointer = std::mem::take(&mut state.question_pointer);
     let prior_tools = state.tool_pointer.take();
     state.tab_mention = None;
+    state.tabs.memory_frame = None;
     if let Some(link) = &mut state.tab_link {
         link.screen = None;
     }
@@ -406,6 +407,11 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState, prior_question: Option<Que
             && state.pending_question.is_none()
             && state.pending_secret.is_none()
             && settings::fits(frame.area(), menu, state.view);
+    }
+    // Require the actual setting, value and project-specific explanation.
+    // A cramped F3 shows fewer rows and can clip the hint completely.
+    if area.width >= 48 && area.height >= 10 {
+        state.tabs.memory_frame = state.tab_setting_frame(area.as_size());
     }
     state.model_menu.visible =
         matches!(state.overlay, Overlay::Model { .. }) && state.tab_idle() && models::fits(area);

@@ -925,7 +925,11 @@ impl Host {
     /// Run the event loop until the user quits, then shut down MCP/LSP children
     /// and return the exit code derived from the last turn.
     pub(crate) async fn run(mut self, mut terminal: TuiTerminal) -> Result<i32, TuiError> {
+        self.restore_open_tabs();
         let result = self.event_loop(&mut terminal).await;
+        if result.is_ok() {
+            self.checkpoint_open_tabs();
+        }
         self.finish_update_on_exit().await;
         self.cancel_live_tabs();
         self.file_index.cancel();
@@ -957,6 +961,7 @@ impl Host {
             })
             || self.state.awaiting_question_frame()
             || self.state.awaiting_tool_frame()
+            || (self.state.remembering_setting() && self.state.tabs.memory_frame.is_none())
             || self.state.restored_review().is_some_and(|r| !r.painted)
             || self.state.visible_timeline_review().is_some_and(|review| {
                 !review.visible
@@ -1229,6 +1234,11 @@ impl Host {
                             if let Overlay::ToolOutput(menu)=&mut self.state.overlay{
                                 menu.check_screen(terminal.size()?);
                             }
+                            if let Some(frame)=self.state.tabs.memory_frame{
+                                if frame.screen!=terminal.size()? {
+                                    self.state.tabs.memory_frame=None;
+                                }
+                            }
                             if self.state.lookup_screen.is_some(){
                                 self.state.check_lookup_screen(terminal.size()?);
                             }
@@ -1398,7 +1408,19 @@ impl Host {
         Ok(self.state.last_exit_code)
     }
 
-    fn persist_view(&mut self, prior_view: super::display::TranscriptDisplay, reset: bool) {
+    fn persist_view(
+        &mut self,
+        mut prior_view: super::display::TranscriptDisplay,
+        reset: bool,
+        confirm_tabs: bool,
+    ) {
+        if prior_view.remember_tabs != self.state.view.remember_tabs {
+            self.change_remembered_tabs(
+                self.state.view.remember_tabs,
+                confirm_tabs || (reset && prior_view.remember_tabs),
+            );
+            prior_view.remember_tabs = self.state.view.remember_tabs;
+        }
         if prior_view != self.state.view
             && self
                 .state
@@ -1693,6 +1715,12 @@ impl Host {
         // selection) breaks a background gesture, even between frames.
         let background = self.background_pointer.take();
         let tools = self.state.tool_pointer.take();
+        let confirm_tabs=self.state.tabs.memory_frame.take().is_some_and(|frame|{
+            use crossterm::event::{KeyCode,KeyEventKind};
+            matches!(&event,Event::Key(key) if key.kind==KeyEventKind::Press
+                && key.modifiers.is_empty() && matches!(key.code,KeyCode::Left | KeyCode::Right | KeyCode::Enter | KeyCode::Char(' ')))
+                && self.state.tab_setting_frame(frame.screen)==Some(frame)
+        });
         if matches!(
             event,
             Event::Resize(_, _) | Event::FocusLost | Event::FocusGained | Event::Paste(_)
@@ -2002,7 +2030,7 @@ impl Host {
                         .flatten();
                     self.state.recheck_todos(guard.as_ref());
                 }
-                self.persist_view(prior_view, reset);
+                self.persist_view(prior_view, reset, confirm_tabs && local && !clipboard);
                 for effect in effects {
                     match effect {
                         Effect::ShowStatus if show_folder => Box::pin(self.status_from_key()).await,
@@ -2103,7 +2131,7 @@ impl Host {
                     workspace_host::directory_id(&directory).ok()
                 }) {
                     self.state.scrollbar_input = None;
-                    self.persist_view(prior_view, false);
+                    self.persist_view(prior_view, false, false);
                     for effect in effects {
                         self.execute_effect(effect).await;
                     }
@@ -5632,6 +5660,7 @@ mod tests {
     mod tab_history;
     mod tab_pointer;
     mod tabs;
+    mod tabs_persistence;
     mod timeline_rewind;
     mod todos;
     mod tool_output;

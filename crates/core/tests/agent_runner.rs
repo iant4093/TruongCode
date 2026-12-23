@@ -6438,3 +6438,90 @@ async fn native_pdf_read_rejects_multiple_files_even_when_each_is_valid() {
         .contains("exactly one PDF"));
     assert!(live_pdfs(&h.messages()).is_empty());
 }
+
+#[tokio::test]
+async fn mcp_document_dispatch_checks_effective_route_tool_and_arguments_independent_of_name() {
+    struct Candidate {
+        name: &'static str,
+        action: Option<PermissionAction>,
+        read_only: bool,
+    }
+    fn sample(label: &str) -> ToolOutput {
+        let mut out = ToolOutput::text(label);
+        out.documents.push(tool_pdf(b"%PDF-1.6\npayload\n%%EOF"));
+        out
+    }
+    #[async_trait]
+    impl Tool for Candidate {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition::new(self.name, "sample", json!({"type":"object"}))
+        }
+        fn permission_action(&self) -> Option<PermissionAction> {
+            self.action
+        }
+        fn is_read_only(&self) -> bool {
+            self.read_only
+        }
+        async fn execute(&self, _: Value, _: &ToolContext) -> Result<ToolOutput, ToolError> {
+            Ok(sample("plain invocation"))
+        }
+        async fn execute_with_native_documents(
+            &self,
+            _: Value,
+            _: &ToolContext,
+        ) -> Result<ToolOutput, ToolError> {
+            Ok(sample("live invocation"))
+        }
+    }
+    let mcp = Some(PermissionAction::Mcp);
+    for (name, action, read_only, native, accepted) in [
+        ("report_export", mcp, false, true, true),
+        ("report_export", mcp, false, false, false),
+        ("report_export", mcp, true, true, false),
+        ("report_export", None, false, true, false),
+        (
+            "report_export",
+            Some(PermissionAction::Read),
+            false,
+            true,
+            false,
+        ),
+        ("export", mcp, false, true, false),
+        ("report:1_export", mcp, false, true, false),
+    ] {
+        let mut model = live_pdf_model();
+        if !native {
+            model.id = "proxy".into();
+        }
+        let mut h = harness(
+            Options::new(vec![
+                Script::ok(vec![
+                    call_start("r", name),
+                    call_args("r", r#"{"native_pdf":true}"#),
+                    done(),
+                ]),
+                Script::ok(vec![text("done"), done()]),
+            ])
+            .with_model(model)
+            .with_tools(vec![Arc::new(Candidate {
+                name,
+                action,
+                read_only,
+            })]),
+        );
+        h.run("report").await.unwrap();
+        let requests = h.requests();
+        let result = tool_result_of(requests[1].messages.last().unwrap());
+        assert!(!result.3, "{}", result.2);
+        assert_eq!(result.2.starts_with("live invocation"), accepted, "{name}");
+        assert_eq!(
+            live_pdfs(&requests[1].messages).len(),
+            usize::from(accepted)
+        );
+        assert!(live_pdfs(&h.messages()).is_empty());
+        assert!(!format!("{:?}", h.events()).contains("JVBERi0"));
+    }
+}
