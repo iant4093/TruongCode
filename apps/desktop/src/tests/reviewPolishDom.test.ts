@@ -18,6 +18,7 @@ import { ReviewPanel, type ReviewPanelProps } from '../components/ReviewPanel';
 import type { ReviewFile, ReviewPatchExport, SessionReview } from '../contract';
 import { effectiveKeymap } from '../lib/keymap';
 import { APPEARANCE_CHANGE_EVENT } from '../lib/preferences';
+import { REVIEW_LAYOUT_KEY, REVIEW_WRAP_KEY } from '../lib/reviewLayout';
 import { subscribeToasts, type ToastKind } from '../lib/toastBus';
 
 vi.mock('../contract', async (importOriginal) => {
@@ -1001,5 +1002,188 @@ describe('Find in changes', () => {
     expect(field()).toBeNull();
     expect(current()).toBe('');
     expect(onClose).not.toHaveBeenCalled();
+  });
+});
+
+describe('Wrap diff lines', () => {
+  const wrap = () => container.querySelector<HTMLButtonElement>('button[aria-label="Wrap diff lines"]')!;
+  const body = () => container.querySelector<HTMLElement>('#review-diff-body')!;
+  const toggle = () => act(() => wrap().click());
+  function mouseDown() {
+    const event = new MouseEvent('mousedown', { button: 0, bubbles: true, cancelable: true });
+    act(() => { wrap().dispatchEvent(event); });
+    return event.defaultPrevented;
+  }
+
+  it('changes presentation only, retaining tokens, the exact selection, quote and patch bytes', async () => {
+    await renderPanel();
+    expect(wrap().getAttribute('aria-pressed')).toBe('false');
+    expect(body().dataset.reviewWrap).toBe('false');
+    const line = container.querySelector('[data-review-anchor="new:2"] .diff-text')!;
+    const firstToken = line.querySelector('.diff-token')!;
+    selectDiffLine(line);
+    expect(mouseDown()).toBe(true);
+    toggle();
+    expect(wrap().getAttribute('aria-pressed')).toBe('true');
+    expect(body().dataset.reviewWrap).toBe('true');
+    expect(localStorage.getItem(REVIEW_WRAP_KEY)).toBe('wrap');
+    expect(localStorage.getItem(REVIEW_LAYOUT_KEY)).toBeNull();
+    expect(line.querySelector('.diff-token')).toBe(firstToken);
+    expect(container.querySelector('[data-review-anchor="new:2"] .diff-text')).toBe(line);
+    expect(diffTexts()).toEqual(APP_LINES);
+    expect(document.getSelection()?.toString()).toBe(APP_LINES[2]);
+    act(() => byTestId('review-quote-action').click());
+    expect(onQuote).toHaveBeenCalledExactlyOnceWith({
+      role: 'review', text: APP_LINES[2], detail: 'src/app.ts:2 (new)', turnId: '', messageId: null,
+    });
+    act(() => byTestId('review-copy-file-patch').click());
+    await flush();
+    expect(copyToClipboard).toHaveBeenCalledExactlyOnceWith(APP_DIFF);
+    expect(reviewChanges).toHaveBeenCalledTimes(1);
+    expect(exportReviewPatch).not.toHaveBeenCalled();
+  });
+
+  it('reveals a selected span when unwrapping without scrolling the surrounding pane or changing focus', async () => {
+    await renderPanel();
+    toggle();
+    const pane = container.querySelector<HTMLElement>('.review-diff-pane')!;
+    const lines = container.querySelector<HTMLElement>('.diff-lines')!;
+    const line = lines.querySelector('[data-review-anchor="new:2"] .diff-text')!;
+    Object.defineProperties(pane, { offsetHeight: { value: 200 }, clientHeight: { value: 200 } });
+    Object.defineProperties(lines, { scrollWidth: { value: 1024 }, clientWidth: { value: 200 } });
+    pane.getBoundingClientRect = () => new DOMRect(0, 0, 200, 200);
+    lines.getBoundingClientRect = () => new DOMRect(0, 32, 200, 160);
+    pane.focus();
+    selectDiffLine(line);
+    document.getSelection()!.getRangeAt(0).getBoundingClientRect = () => new DOMRect(512, 60, 60, 18);
+    toggle();
+    expect(document.activeElement).toBe(pane);
+    expect(document.getSelection()?.toString()).toBe(APP_LINES[2]);
+    expect(lines.scrollLeft).toBe(442);
+    expect(pane.scrollTop).toBe(0);
+    expect(pane.scrollLeft).toBe(0);
+  });
+
+  it('preserves a focused comment draft, caret and anchor on each reflow', async () => {
+    await renderPanel();
+    act(() => lineButton('new:3').click());
+    await flush();
+    const editor = container.querySelector<HTMLTextAreaElement>('[data-review-comment-input]')!;
+    typeInto(editor, 'Review this line');
+    editor.setSelectionRange(3, 10, 'backward');
+    expect(mouseDown()).toBe(true);
+    toggle();
+    expect(document.activeElement).toBe(editor);
+    expect(editor.value).toBe('Review this line');
+    expect([editor.selectionStart, editor.selectionEnd, editor.selectionDirection]).toEqual([3, 10, 'backward']);
+    act(() => container.querySelector<HTMLButtonElement>('[data-review-comment-action="save-comment"]')!.click());
+    await flush();
+    toggle();
+    expect(container.querySelector('[data-review-comment-thread="new:3"]')?.textContent).toContain('Review this line');
+    expect(localStorage.getItem(REVIEW_WRAP_KEY)).toBe('scroll');
+    expect(reviewChanges).toHaveBeenCalledTimes(1);
+  });
+
+  it('retains the active Find match and query, including through a second layout change', async () => {
+    await renderPanel();
+    act(() => container.querySelector<HTMLButtonElement>('[aria-label="Find in changes"]')!.click());
+    const field = container.querySelector<HTMLInputElement>('.review-find-bar input')!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, 'return');
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    act(() => { field.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'Enter' })); });
+    const hit = container.querySelector<HTMLElement>('[data-review-current]')!;
+    expect(hit.closest('[data-review-anchor]')?.getAttribute('data-review-anchor')).toBe('new:3');
+    const rect = vi.spyOn(hit, 'getClientRects');
+    for (const wrapped of ['true', 'false']) {
+      expect(mouseDown()).toBe(true);
+      toggle();
+      expect(body().dataset.reviewWrap).toBe(wrapped);
+      expect(document.activeElement).toBe(field);
+      expect(field.value).toBe('return');
+      expect(container.querySelector('[data-review-current]')).toBe(hit);
+      expect(container.querySelector('.review-find-bar [role=status]')?.textContent).toContain('2 of 2');
+      expect(rect).toHaveBeenCalledOnce();
+      rect.mockClear();
+    }
+    expect(reviewChanges).toHaveBeenCalledTimes(1);
+  });
+
+  it('wraps split columns without changing the compact fallback preference or dropping toolbar focus', async () => {
+    localStorage.setItem(REVIEW_LAYOUT_KEY, 'split');
+    localStorage.setItem(REVIEW_WRAP_KEY, '{bad setting}');
+    await renderPanel();
+    const pane = container.querySelector<HTMLElement>('.review-diff-pane')!;
+    const resize = (width: number) => {
+      Object.defineProperty(pane, 'clientWidth', { configurable: true, value: width });
+      act(() => { window.dispatchEvent(new Event('resize')); });
+    };
+    resize(440);
+    expect(body().dataset.reviewWrap).toBe('false');
+    wrap().focus();
+    resize(820);
+    expect(container.querySelector('[data-review-layout="split"]')).not.toBeNull();
+    expect(wrap().getAttribute('aria-disabled')).toBe('true');
+    expect(wrap().getAttribute('aria-description')).toContain('always wrap');
+    expect(wrap().getAttribute('aria-pressed')).toBe('true');
+    expect(body().dataset.reviewWrap).toBe('true');
+    toggle();
+    expect(localStorage.getItem(REVIEW_WRAP_KEY)).toBe('{bad setting}');
+    resize(480);
+    expect(wrap().hasAttribute('aria-disabled')).toBe(false);
+    expect(wrap().getAttribute('aria-pressed')).toBe('false');
+    expect(document.activeElement).toBe(wrap());
+    toggle();
+    resize(800);
+    resize(440);
+    expect(wrap().getAttribute('aria-pressed')).toBe('true');
+    expect(body().dataset.reviewWrap).toBe('true');
+    expect(localStorage.getItem(REVIEW_LAYOUT_KEY)).toBe('split');
+  });
+
+  it('remembers only the layout setting, defers remote changes while selecting and keeps newer explicit intent', async () => {
+    localStorage.setItem(REVIEW_WRAP_KEY, 'wrap');
+    await renderPanel();
+    expect(wrap().getAttribute('aria-pressed')).toBe('true');
+    const line = container.querySelector('[data-review-anchor="new:2"] .diff-text')!;
+    const remote = (value: string) => {
+      localStorage.setItem(REVIEW_WRAP_KEY, value);
+      act(() => { window.dispatchEvent(new StorageEvent('storage', { key: REVIEW_WRAP_KEY })); });
+    };
+    const release = () => act(() => {
+      document.getSelection()?.removeAllRanges();
+      document.dispatchEvent(new Event('selectionchange'));
+    });
+    selectDiffLine(line);
+    remote('scroll');
+    expect(body().dataset.reviewWrap).toBe('true');
+    release();
+    expect(body().dataset.reviewWrap).toBe('false');
+    selectDiffLine(line);
+    remote('scroll');
+    toggle();
+    release();
+    expect(body().dataset.reviewWrap).toBe('true');
+    act(() => row(UTIL_PATH).click());
+    expect(body().dataset.reviewWrap).toBe('true');
+    localStorage.clear();
+    act(() => { window.dispatchEvent(new StorageEvent('storage', { key: null })); });
+    expect(body().dataset.reviewWrap).toBe('false');
+  });
+
+  it('leaves the current window usable on storage failure and omits controls for a binary-only file', async () => {
+    await renderPanel();
+    const write = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('full'); });
+    try {
+      toggle();
+      expect(body().dataset.reviewWrap).toBe('true');
+      expect(toasts).toContainEqual({ kind: 'info', text: 'Could not remember line wrapping. This view still changed.' });
+    } finally {
+      write.mockRestore();
+    }
+    vi.mocked(reviewChanges).mockResolvedValue(makeReview([BINARY_FILE]));
+    await rerender({ refreshKey: 1 });
+    expect(wrap()).toBeNull();
   });
 });

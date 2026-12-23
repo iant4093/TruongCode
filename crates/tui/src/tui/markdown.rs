@@ -7,7 +7,7 @@
 //! helpers deterministic to test with no terminal attached.
 //!
 //! Supported Markdown subset: ATX headings, unordered/ordered lists,
-//! blockquotes, horizontal rules, fenced code blocks (`syntect` highlighting
+//! blockquotes, horizontal rules, pipe tables, fenced code blocks (`syntect` highlighting
 //! with a language token), inline code, bold, italic, strikethrough and links.
 //! Fences tagged `diff` / `patch` are rendered as colored unified diffs.
 //!
@@ -15,6 +15,8 @@
 //! spaces, `\r` is dropped and control characters (including ANSI escapes that
 //! a tool may have printed) are removed before anything reaches the terminal
 //! buffer.
+
+pub(super) mod table;
 
 use std::sync::OnceLock;
 
@@ -782,6 +784,7 @@ pub(super) fn search_text(text: &str, source: bool) -> std::borrow::Cow<'_, str>
         || !clean.lines().any(|line| {
             let trimmed = line.trim_start();
             trimmed.starts_with(['#', '>', '-', '+', '_'])
+                || (trimmed.contains('|') && trimmed.contains('-'))
                 || inline(trimmed)
                 || trimmed.starts_with(|ch: char| ch.is_ascii_digit())
                     && list_item(trimmed).is_some()
@@ -792,7 +795,8 @@ pub(super) fn search_text(text: &str, source: bool) -> std::borrow::Cow<'_, str>
     let theme = Theme::default();
     let mut shown = String::new();
     let mut fence: Option<String> = None;
-    for raw in clean.split('\n') {
+    let mut lines = clean.split('\n');
+    while let Some(raw) = lines.next() {
         if !shown.is_empty() {
             shown.push('\n');
         }
@@ -810,6 +814,10 @@ pub(super) fn search_text(text: &str, source: bool) -> std::borrow::Cow<'_, str>
             if let Some(lang) = language.filter(|lang| !matches!(lang.as_str(), "diff" | "patch")) {
                 shown.push_str(&lang);
             }
+            continue;
+        }
+        if let Some(grid) = table::parse(raw, &mut lines, &theme) {
+            grid.append_text(&mut shown);
             continue;
         }
         if is_horizontal_rule(trimmed) {
@@ -861,7 +869,8 @@ pub(super) fn render_markdown_with(
     let mut previous_blank = true;
     let paragraph_style = Style::new().fg(theme.text);
 
-    for raw in clean.split('\n') {
+    let mut lines = clean.split('\n');
+    while let Some(raw) = lines.next() {
         let trimmed = raw.trim_start();
         if in_fence {
             if fence_closing(trimmed, &fence_marker) {
@@ -897,6 +906,10 @@ pub(super) fn render_markdown_with(
             continue;
         }
         previous_blank = false;
+        if let Some(grid) = table::parse(raw, &mut lines, theme) {
+            out.extend(grid.render(width, theme));
+            continue;
+        }
         if let Some((level, heading)) = heading_parts(trimmed) {
             let (style, prefix, continuation) = match level {
                 1 => (

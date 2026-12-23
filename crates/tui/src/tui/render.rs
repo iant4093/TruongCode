@@ -1061,7 +1061,8 @@ pub(super) fn search_body<'a>(
     } else {
         width
     };
-    let body = message_body(state, text, width, &Theme::default());
+    let theme = Theme::default();
+    let body = message_body(state, text, width, &theme);
     if !clipped_diff && body.len() <= MAX_COMPACTION_LINES {
         return markdown::search_text(text, state.view.markdown_source);
     }
@@ -1070,8 +1071,12 @@ pub(super) fn search_body<'a>(
     } else {
         body.len()
     };
+    let body = &body[..limit.min(body.len())];
+    if let Some(shown) = markdown::table::preview(body, &theme) {
+        return shown.into();
+    }
     let mut shown = String::new();
-    for line in body.iter().take(limit) {
+    for line in body {
         if !shown.is_empty() {
             shown.push(' ');
         }

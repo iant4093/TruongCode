@@ -1,6 +1,7 @@
 import { alignHunk, type DiffHunk } from './diff';
 
 export const REVIEW_LAYOUT_KEY = 'truongcode.ui.reviewLayout.v1';
+export const REVIEW_WRAP_KEY = 'truongcode.ui.reviewWrap.v1';
 export type ReviewLayout = 'unified' | 'split';
 export type ReviewWidth = 'unknown' | 'compact' | 'wide';
 
@@ -15,6 +16,25 @@ export function readReviewLayout(): ReviewLayout {
 export function saveReviewLayout(layout: ReviewLayout): boolean {
   try {
     window.localStorage.setItem(REVIEW_LAYOUT_KEY, layout);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Unified scrolling is the default. A wide split always wraps both sides,
+// without overwriting the reader's choice for the unified layout.
+export function readReviewWrap(): boolean {
+  try {
+    return window.localStorage.getItem(REVIEW_WRAP_KEY) === 'wrap';
+  } catch {
+    return false;
+  }
+}
+
+export function saveReviewWrap(wrap: boolean): boolean {
+  try {
+    window.localStorage.setItem(REVIEW_WRAP_KEY, wrap ? 'wrap' : 'scroll');
     return true;
   } catch {
     return false;

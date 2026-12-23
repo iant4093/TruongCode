@@ -1636,7 +1636,7 @@ async fn register_client(
             format!(
                 "dynamic client registration was rejected ({}): {}",
                 status.as_u16(),
-                oauth_error_summary(&body)
+                registration_error_summary(&body)
             ),
         ));
     }
@@ -1690,32 +1690,26 @@ async fn register_client(
     })
 }
 
-fn oauth_error_summary(body: &serde_json::Value) -> String {
-    let code = body.get("error").and_then(serde_json::Value::as_str);
-    let description = body
-        .get("error_description")
-        .or_else(|| body.get("error_uri"))
-        .and_then(serde_json::Value::as_str);
-    match (code, description) {
-        (Some(code), Some(description)) => format!(
-            "{}: {}",
-            bounded_clean(code, 80),
-            bounded_clean(description, 240)
-        ),
-        (Some(code), None) => bounded_clean(code, 80),
-        (None, Some(description)) => bounded_clean(description, 240),
-        (None, None) => "the authorization server returned an error".to_owned(),
+// Registration and callback errors are public diagnostics. The server can
+// echo credentials in either description, the URI or even an unknown code.
+// Expose only recognized codes and messages written by the client.
+fn registration_error_summary(body: &serde_json::Value) -> &str {
+    match body.get("error").and_then(serde_json::Value::as_str) {
+        Some(
+            value @ ("invalid_redirect_uri"
+            | "invalid_client_metadata"
+            | "invalid_software_statement"
+            | "unapproved_software_statement"
+            | "invalid_request"
+            | "invalid_client"
+            | "unauthorized_client"
+            | "invalid_scope"
+            | "access_denied"
+            | "temporarily_unavailable"
+            | "server_error"),
+        ) => value,
+        _ => "the authorization server returned an error",
     }
-}
-
-fn bounded_clean(value: &str, max_chars: usize) -> String {
-    value
-        .chars()
-        .filter(|character| !character.is_control())
-        .take(max_chars)
-        .collect::<String>()
-        .trim()
-        .to_owned()
 }
 
 // ---------------------------------------------------------------------------
@@ -1919,13 +1913,89 @@ async fn respond(
     body: &str,
 ) -> Result<(), std::io::Error> {
     let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(response.as_bytes()).await?;
     stream.flush().await?;
     let _ = stream.shutdown().await;
     Ok(())
+}
+
+fn denial_message(code: &str) -> &'static str {
+    match code {
+        "access_denied" => "The authorization server or user denied the request (access_denied).",
+        "invalid_request" => "The server could not process the sign-in request (invalid_request).",
+        "unauthorized_client" => {
+            "This client cannot request an authorization code (unauthorized_client)."
+        }
+        "unsupported_response_type" => {
+            "The server does not support authorization codes (unsupported_response_type)."
+        }
+        "invalid_scope" => "Check the requested permissions (invalid_scope).",
+        "invalid_target" => "Check the configured resource (invalid_target).",
+        "server_error" => "The authorization server had an error (server_error). Try again later.",
+        "temporarily_unavailable" => {
+            "The authorization server is busy (temporarily_unavailable). Try again later."
+        }
+        _ => "The authorization server declined the sign-in request.",
+    }
+}
+
+fn callback_code(response: &Url, expected_state: &str) -> Result<String, OAuthError> {
+    // RFC 6749 sections 3.1 and 4.1.2. The state binds both successful and
+    // failed responses to this sign-in. Never let the last parameter win.
+    let (mut code, mut state, mut error, mut description, mut uri) = (None, None, None, None, None);
+    let mut duplicate = false;
+    let mut ambiguous_state = false;
+    for (key, value) in response.query_pairs() {
+        let field = match key.as_ref() {
+            "code" => &mut code,
+            "state" => {
+                ambiguous_state |= state.is_some();
+                &mut state
+            }
+            "error" => &mut error,
+            "error_description" => &mut description,
+            "error_uri" => &mut uri,
+            _ => continue,
+        };
+        duplicate |= field.replace(value).is_some();
+    }
+    if ambiguous_state || expected_state.is_empty() || state.as_deref() != Some(expected_state) {
+        return Err(OAuthError::new(
+            OAuthErrorKind::StateMismatch,
+            "The OAuth callback state did not match this sign-in. Start sign-in again.",
+        ));
+    }
+    if duplicate
+        || (error.is_some() && code.is_some())
+        || (error.is_none() && (description.is_some() || uri.is_some()))
+        || error
+            .as_deref()
+            .is_some_and(|value| value.trim().is_empty() || value.chars().any(char::is_control))
+    {
+        return Err(OAuthError::new(
+            OAuthErrorKind::Authorization,
+            "The sign-in response was invalid. Start sign-in again.",
+        ));
+    }
+    if let Some(error) = error {
+        return Err(OAuthError::new(
+            OAuthErrorKind::Denied,
+            denial_message(&error),
+        ));
+    }
+    code.filter(|value| {
+        !value.trim().is_empty() && value.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+    })
+    .map(|value| value.into_owned())
+    .ok_or_else(|| {
+        OAuthError::new(
+            OAuthErrorKind::Authorization,
+            "The sign-in response did not include a valid authorization code. Start sign-in again.",
+        )
+    })
 }
 
 async fn handle_callback_connection(
@@ -1949,15 +2019,17 @@ async fn handle_callback_connection(
             .await;
             return Ok(Outcome::Ignored);
         }
-        match stream.read(&mut chunk).await {
-            Ok(0) => break,
+        let available = chunk.len().min(MAX_CALLBACK_REQUEST_BYTES - buffer.len());
+        match stream.read(&mut chunk[..available]).await {
+            Ok(0) => return Ok(Outcome::Ignored),
             Ok(read) => buffer.extend_from_slice(&chunk[..read]),
             Err(_) => return Ok(Outcome::Ignored),
         }
     }
-    let head = String::from_utf8_lossy(&buffer);
-    let request_line = head.lines().next().unwrap_or("");
-    let mut parts = request_line.split_whitespace();
+    let request_line = buffer.split(|&b| b == b'\n').next().unwrap_or_default();
+    let mut parts = std::str::from_utf8(request_line)
+        .unwrap_or_default()
+        .split_ascii_whitespace();
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("");
     if method != "GET" {
@@ -1971,7 +2043,14 @@ async fn handle_callback_connection(
         return Ok(Outcome::Ignored);
     }
     let parsed = match Url::parse(&format!("http://127.0.0.1{target}")) {
-        Ok(url) if target.starts_with('/') => url,
+        Ok(url)
+            if target.starts_with('/')
+                && url.fragment().is_none()
+                && matches!(parts.next(), Some("HTTP/1.0" | "HTTP/1.1"))
+                && parts.next().is_none() =>
+        {
+            url
+        }
         _ => {
             let _ = respond(
                 &mut stream,
@@ -1993,68 +2072,17 @@ async fn handle_callback_connection(
         .await;
         return Ok(Outcome::Ignored);
     }
-    let mut code: Option<String> = None;
-    let mut state: Option<String> = None;
-    let mut error: Option<String> = None;
-    let mut error_description: Option<String> = None;
-    for (key, value) in parsed.query_pairs() {
-        match key.as_ref() {
-            "code" => code = Some(value.into_owned()),
-            "state" => state = Some(value.into_owned()),
-            "error" => error = Some(value.into_owned()),
-            "error_description" => error_description = Some(value.into_owned()),
-            _ => {}
+    let code = match callback_code(&parsed, expected_state) {
+        Ok(code) => code,
+        Err(error) => {
+            let status = match error.kind() {
+                OAuthErrorKind::Denied => "200 OK",
+                _ => "400 Bad Request",
+            };
+            let body = CALLBACK_ERROR_HTML.replace("{detail}", &escape_html(error.message()));
+            let _ = respond(&mut stream, status, "text/html; charset=utf-8", &body).await;
+            return Err(error);
         }
-    }
-    if let Some(error) = error {
-        let detail = match error_description {
-            Some(description) => format!(
-                "The authorization server denied the request ({}: {}).",
-                bounded_clean(&error, 80),
-                bounded_clean(&description, 200)
-            ),
-            None => format!(
-                "The authorization server denied the request ({}).",
-                bounded_clean(&error, 80)
-            ),
-        };
-        let body = CALLBACK_ERROR_HTML.replace("{detail}", &escape_html(&detail));
-        let _ = respond(&mut stream, "200 OK", "text/html; charset=utf-8", &body).await;
-        return Err(OAuthError::new(OAuthErrorKind::Denied, detail));
-    }
-    if state.as_deref() != Some(expected_state) {
-        let body = CALLBACK_ERROR_HTML.replace(
-            "{detail}",
-            "The sign-in response did not match this request. Start Sign in again.",
-        );
-        let _ = respond(
-            &mut stream,
-            "400 Bad Request",
-            "text/html; charset=utf-8",
-            &body,
-        )
-        .await;
-        return Err(OAuthError::new(
-            OAuthErrorKind::StateMismatch,
-            "The OAuth callback state did not match this sign-in; the request was rejected. Start Sign in again.",
-        ));
-    }
-    let Some(code) = code.filter(|value| !value.trim().is_empty()) else {
-        let body = CALLBACK_ERROR_HTML.replace(
-            "{detail}",
-            "The sign-in response did not include an authorization code.",
-        );
-        let _ = respond(
-            &mut stream,
-            "400 Bad Request",
-            "text/html; charset=utf-8",
-            &body,
-        )
-        .await;
-        return Err(OAuthError::new(
-            OAuthErrorKind::Authorization,
-            "The OAuth callback did not include an authorization code. Start Sign in again.",
-        ));
     };
     let _ = respond(
         &mut stream,

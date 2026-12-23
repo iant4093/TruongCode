@@ -5,12 +5,28 @@ pub(in crate::tui) mod saved;
 use super::{AppState, NoticeKind, Overlay, UserShell};
 use crate::cli::attachments::PendingFiles;
 use opencode_core::agent::UserAttachment;
-use std::{collections::VecDeque, fmt};
+use std::{
+    collections::VecDeque,
+    fmt,
+    hash::{DefaultHasher, Hash, Hasher},
+    path::PathBuf,
+};
 
 const MAX_DRAFTS: usize = 50;
 const MAX_TEXT_BYTES: usize = 64 * 1024;
 // Includes encoded attachments. One full validated file batch always fits.
 const MAX_STASH_BYTES: usize = 32 * 1024 * 1024;
+
+/// Capture the local targets once, before the palette can interrupt a draft.
+/// Keep prompt text, attachment bytes and labels out of the menu and Debug.
+#[derive(Clone, PartialEq)]
+pub(in crate::tui) struct Stamp {
+    workspace: PathBuf,
+    epoch: u64,
+    files: uuid::Uuid,
+    latest: Option<uuid::Uuid>,
+    draft: u64,
+}
 
 struct Draft {
     id: uuid::Uuid,
@@ -74,23 +90,42 @@ impl AppState {
         Some(format!("{age}{files}  {preview}"))
     }
 
-    pub(in crate::tui) fn stash_draft(&mut self) {
-        if !self.stash_available() {
-            return;
+    pub(in crate::tui) fn stash_stamp(&self) -> Stamp {
+        let mut draft = DefaultHasher::new();
+        let chars = self.composer.chars();
+        // Over-limit prompts cannot be stashed. Do not scan a giant paste.
+        chars.len().hash(&mut draft);
+        if chars.len() <= MAX_TEXT_BYTES {
+            chars.hash(&mut draft);
         }
-        if self.composer.history_pos.is_some() && !self.composer.draft.is_empty() {
-            self.push_notice(
+        self.composer.cursor().hash(&mut draft);
+        self.composer.edit.selection.anchor.hash(&mut draft);
+        self.composer.history_pos.hash(&mut draft);
+        Stamp {
+            workspace: self.workspace_root.clone(),
+            epoch: self.transcript_epoch,
+            files: self.pending_files.batch_id(),
+            latest: self.stash.entries.front().map(|draft| draft.id),
+            draft: draft.finish(),
+        }
+    }
+
+    pub(in crate::tui) fn stash_size(&self) -> Result<usize, (NoticeKind, &'static str)> {
+        const TOO_LONG: &str = "Stash text is limited to 64 KiB. Your draft was kept.";
+        if self.composer.has_recall_draft() {
+            return Err((
                 NoticeKind::Warning,
                 "Return to your draft with ↓ before stashing.",
-            );
-            return;
+            ));
         }
-        if self.composer.chars().iter().all(|c| c.is_whitespace()) && !self.has_files() {
-            self.push_notice(
+        if self.composer.chars().len() > MAX_TEXT_BYTES {
+            return Err((NoticeKind::Warning, TOO_LONG));
+        }
+        if !self.has_files() && self.composer.chars().iter().all(|c| c.is_whitespace()) {
+            return Err((
                 NoticeKind::Info,
                 "Type a draft or stage a file before pressing F9.",
-            );
-            return;
+            ));
         }
         let text_bytes: usize = self.composer.chars().iter().map(|ch| ch.len_utf8()).sum();
         let file_bytes: usize = self
@@ -109,19 +144,28 @@ impl AppState {
             .map(|draft| draft.bytes)
             .sum::<usize>();
         if text_bytes > MAX_TEXT_BYTES {
-            self.push_notice(
-                NoticeKind::Warning,
-                "Stash text is limited to 64 KiB. Your draft was kept.",
-            );
-            return;
+            return Err((NoticeKind::Warning, TOO_LONG));
         }
         if self.stash_len() >= MAX_DRAFTS || bytes > MAX_STASH_BYTES.saturating_sub(used) {
-            self.push_notice(
+            return Err((
                 NoticeKind::Warning,
                 "Stash full (50 drafts or 32 MiB). Use F10 to remove a draft.",
-            );
+            ));
+        }
+        Ok(bytes)
+    }
+
+    pub(in crate::tui) fn stash_draft(&mut self) {
+        if !self.stash_available() {
             return;
         }
+        let bytes = match self.stash_size() {
+            Ok(bytes) => bytes,
+            Err((kind, message)) => {
+                self.push_notice(kind, message);
+                return;
+            }
+        };
         self.composer.marks.memory_only |=
             self.composer.edit.private || self.composer.rejected_setup;
         self.stash.entries.push_front(Draft {
@@ -149,18 +193,25 @@ impl AppState {
         };
     }
 
+    pub(in crate::tui) fn restore_blocked(&self) -> Option<&'static str> {
+        if self.composer.has_recall_draft() {
+            return Some("Return to your draft with ↓ before restoring.");
+        }
+        if !self.composer.is_empty() || self.has_files() {
+            return Some("Stash your current draft and files with F9 before restoring.");
+        }
+        None
+    }
+
     pub(in crate::tui) fn restore_stash(&mut self, index: usize) {
         if !self.stash_available() {
             return;
         }
-        if !self.composer.is_empty() || self.has_files() {
+        if let Some(reason) = self.restore_blocked() {
             if matches!(self.overlay, Overlay::Stash { .. }) {
                 self.close_overlay();
             }
-            self.push_notice(
-                NoticeKind::Warning,
-                "Stash your current draft and files with F9 before restoring.",
-            );
+            self.push_notice(NoticeKind::Warning, reason);
             return;
         }
         let Some(draft) = self.stash.entries.remove(index) else {

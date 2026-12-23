@@ -12,6 +12,28 @@ import { mediaSearchTerms } from './inputMedia';
 /** The onboarding flow: provider browser → connect/model → workspace (or custom provider). */
 export type OnboardingStep = 'provider' | 'connect' | 'workspace' | 'custom';
 
+/** A short-lived launch from Settings. The provider is the displayed row
+ * (only detection metadata), never credentials or a replacement endpoint. */
+export type ProviderAction = SetupProvider | 'custom';
+export interface SetupDestination {
+  workspace: string;
+  action: ProviderAction;
+}
+
+/** Resolve on the new host lookup. Avoid switching to a preferred provider
+ * or another provider with the same label after a catalog refresh. */
+export function resolveSetupDestination(info: SetupInfo, target: SetupDestination): ProviderAction | null {
+  if (info.workspace_path !== target.workspace) return null;
+  const { action } = target;
+  if (action === 'custom') return action;
+  const matches = info.providers.filter((item) => item.id === action.id);
+  const provider = matches[0];
+  if (matches.length !== 1 || provider.custom !== action.custom ||
+      provider.label !== action.label || provider.key_required !== action.key_required ||
+      provider.key_source !== action.key_source || provider.env_var !== action.env_var) return null;
+  return provider;
+}
+
 /** One provider row: the catalog choice plus the quiet badges it shows. */
 export interface ProviderChoice {
   provider: SetupProvider;

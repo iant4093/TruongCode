@@ -399,3 +399,71 @@ fn source_and_rendered_links_search_only_their_own_displayed_text() {
     state.open_navigation(false, "](");
     assert_eq!(entries(&state), [0]);
 }
+
+#[test]
+fn markdown_tables_find_cells_in_reading_order_after_reflow_in_both_layouts() {
+    for mini in [false, true] {
+        let mut state = state();
+        state.mini_replay = mini.then_some(20);
+        state.transcript.push(TranscriptEntry::Assistant {
+            message_id:Uuid::new_v4(),
+            text: "| First | Second | Third | Fourth |\n|---:|:---|:---:|---|\n| many words wrap before a **κΣ** | κς followed by more words | `a|b` | other |\nend".into()
+        });
+        state.open_navigation(false, "κσ");
+        let preview = draw(&mut state, 43, 24);
+        assert!(screen(&preview).contains("1/2"));
+        assert_eq!(marked(&preview, 3), "κΣ");
+        press(&mut state, KeyCode::Down, KeyModifiers::NONE);
+        let preview = draw(&mut state, 43, 24);
+        assert!(screen(&preview).contains("2/2"));
+        assert_eq!(marked(&preview, 3), "κς");
+        press(&mut state, KeyCode::Enter, KeyModifiers::NONE);
+        for width in [24, 80, 41, 24] {
+            let buffer = draw(&mut state, width, 30);
+            assert_eq!(marked(&buffer, 0), "κς", "{mini} {width}");
+            if width == 24 {
+                assert!(screen(&buffer).contains("2 · κς"));
+            }
+        }
+        state.open_navigation(false, "a|b");
+        assert_eq!(marked(&draw(&mut state, 46, 24), 3), "a|b");
+        for hidden in ["┬", ":---:", "2 ·"] {
+            state.open_navigation(false, hidden);
+            draw(&mut state, 24, 30);
+            assert!(entries(&state).is_empty(), "{hidden}");
+        }
+        state.view.markdown_source = true;
+        state.open_navigation(false, ":---:");
+        assert_eq!(marked(&draw(&mut state, 80, 24), 3), ":---:");
+    }
+}
+
+#[test]
+fn markdown_tables_find_cannot_expose_a_clipped_cell_or_mark_a_generated_border() {
+    let mut state = state();
+    state.transcript.push(TranscriptEntry::Compaction {
+        summary: format!(
+            "{}Left | Right\n:--- | ---:\nshown | real\nhidden | PRIVATE_CELL",
+            "top\n".repeat(12)
+        ),
+    });
+    draw(&mut state, 80, 25);
+    assert!(state.summary_preview(0));
+    state.open_navigation(false, "real");
+    let frame = draw(&mut state, 80, 25);
+    assert_eq!(marked(&frame, 3), "real");
+    for hidden in ["PRIVATE_CELL", "hidden", "─", "---"] {
+        state.open_navigation(false, hidden);
+        let frame = draw(&mut state, 80, 25);
+        assert!(entries(&state).is_empty(), "{hidden}");
+        assert!(marked(&frame, 3).is_empty());
+    }
+    // Unstyled user content that resembles a grid must retain ordinary indexing.
+    state.transcript.push(TranscriptEntry::User {
+        text: "│ literal ── │".into(),
+    });
+    state.open_navigation(false, "──");
+    let frame = draw(&mut state, 80, 25);
+    assert_eq!(entries(&state), [1]);
+    assert_eq!(marked(&frame, 3), "──");
+}

@@ -9,7 +9,7 @@
 // Custom providers open their own short form and then continue to the
 // workspace step; `complete_setup` saves the user catalog + key + global config
 // and opens the workspace in one call, without a restart.
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { GatewayModels } from './GatewayModels';
 import { mediaLabel } from '../lib/inputMedia';
@@ -79,6 +79,8 @@ import {
   modelCountLabel,
   providerBrowser,
   providerById,
+  resolveSetupDestination,
+  type SetupDestination,
   providerAccessHint,
   providerBlurb,
   validateApiKey,
@@ -291,6 +293,7 @@ export function SetupView({
   onOpenSettings,
   onPickDirectory = pickWorkspaceDirectory,
   reconfigure = false,
+  destination,
   fromProject,
   onCancel,
 }: {
@@ -302,6 +305,7 @@ export function SetupView({
   onPickDirectory?: () => Promise<string | null>;
   /** Re-opened from Settings while the workbench is already running. */
   reconfigure?: boolean;
+  destination?: SetupDestination;
   /** The active project when opened from the composer. */
   fromProject?: string;
   /** Return to the view that opened setup. */
@@ -355,10 +359,18 @@ export function SetupView({
     getSetupInfo()
       .then((next) => {
         if (cancelled) return;
+        const action = destination && resolveSetupDestination(next, destination);
+        if (action === null) {
+          setInfo(null);
+          setLoadError('The workspace or provider details changed. Cancel setup and choose again in Settings.');
+          setLoading(false);
+          return;
+        }
+        const selected = action === 'custom' ? undefined : action;
         setInfo(next);
         setWorkspace(fromProject ?? next.workspace_path);
-        setProviderId(initialProviderId(next));
-        setModelId('');
+        setProviderId(selected?.id ?? initialProviderId(next));
+        setModelId(selected ? initialModelFor(selected, next.configured_model) : '');
         setApiKey('');
         setChanging(false);
         setShowKey(false);
@@ -366,7 +378,7 @@ export function SetupView({
         setModelError(null);
         setWorkspaceError(null);
         setSubmitError(null);
-        setStep('provider');
+        setStep(action === 'custom' ? 'custom' : selected ? 'connect' : 'provider');
         setProviderQuery('');
         setShowAllProviders(false);
         setModelQuery('');
@@ -380,13 +392,13 @@ export function SetupView({
       .catch((reason: unknown) => {
         if (cancelled) return;
         setInfo(null);
-        setLoadError(describeError(reason));
+        setLoadError(destination ? 'Could not verify this provider. Retry or return to Settings.' : describeError(reason));
         setLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [attempt, fromProject, reconfigure]);
+  }, [attempt, fromProject, reconfigure, destination]);
 
   const provider = info === null ? null : providerById(info, providerId);
   const preferredProviderId = info === null ? null : initialProviderId(info);
@@ -396,29 +408,35 @@ export function SetupView({
   // Move focus to the step heading after navigating so keyboard and
   // screen-reader users land at the top of the new step.
   useEffect(() => {
-    if (step !== 'provider') {
-      headingRef.current?.focus();
-    }
-  }, [step]);
+    if (step !== 'provider' || loadError) headingRef.current?.focus();
+  }, [step, loadError]);
 
   // Best-effort refresh after a failed submit so key detection stays accurate
-  // (for example, the key was saved but the runtime build failed). Fields and
-  // the inline error are preserved; a failure here changes nothing.
-  const refreshInfo = useCallback(async () => {
+  // (for example, the key was saved but the runtime build failed). A removed
+  // provider must lead to recovery, never a workspace page with no selection.
+  async function refreshInfo() {
+    if (!info || !provider) return;
     try {
       const next = await getSetupInfo();
-      setInfo(next);
-      if (providerId === null) return;
-      const updated = next.providers.find((entry) => entry.id === providerId);
-      if (updated && updated.key_source !== 'missing') {
-        setChanging(false);
-        setApiKey('');
-        setShowKey(false);
+      const updated = providerById(next, provider.id);
+      if (updated?.models.some((model) => model.id === modelId) &&
+          (!destination || resolveSetupDestination(next, { action: provider, workspace: info.workspace_path }))) {
+        setInfo(next);
+        if (updated.key_source !== 'missing') {
+          setChanging(false);
+          setApiKey('');
+          setShowKey(false);
+        }
+        return;
       }
     } catch {
-      // Keep the already-loaded info and the inline submit error.
+      if (!destination) return;
     }
-  }, [providerId]);
+    setInfo(null);
+    setApiKey('');
+    setShowKey(false);
+    setLoadError('Could not verify the selected provider and model. Review the provider again before saving.');
+  }
 
   function clearTransientErrors() {
     setKeyError(null);
@@ -609,8 +627,8 @@ export function SetupView({
       setSubmitError(request.apiKey && message.includes(request.apiKey)
         ? 'Setup failed. Check the provider details and try again.'
         : message);
+      if (!customActive) await refreshInfo();
       setBusy(false);
-      if (!customActive) void refreshInfo();
     }
   }
 
@@ -624,7 +642,7 @@ export function SetupView({
             <div className="onboarding-loading-title">Preparing setup…</div>
           </div>
         </div>
-        {fromProject && onCancel && (
+        {onCancel && (
           <Footer startupError="" onOpenSettings={onOpenSettings} onCancel={onCancel} />
         )}
       </div>
@@ -642,8 +660,8 @@ export function SetupView({
     return (
       <div className="onboarding-view onboarding-fallback-view">
         <header className="onboarding-head">
-          <span className="onboarding-eyebrow">{fromProject ? 'Model & provider' : 'First-run setup'}</span>
-          <h2>Setup needs attention</h2>
+          <span className="onboarding-eyebrow">{reconfigure ? 'Model & provider' : 'First-run setup'}</span>
+          <h2 ref={headingRef} tabIndex={-1}>Setup needs attention</h2>
           <p className="onboarding-subtitle">
             Couldn&apos;t load setup. Fix the error below, then retry.
           </p>
@@ -661,7 +679,7 @@ export function SetupView({
               </details>
             )}
             <div className="onboarding-actions">
-              {fromProject && onCancel ? (
+              {onCancel ? (
                 <button type="button" className="button button-quiet onboarding-settings-link" onClick={onCancel}>
                   Cancel setup
                 </button>
@@ -1116,6 +1134,8 @@ export function SetupView({
             <ProviderMark providerId={selected.id} custom={selected.custom} small />
             <h2 id="onboarding-connect-heading" ref={headingRef} tabIndex={-1}>
               {connectHeading(selected)}
+              {info.providers.some((entry) => entry.id !== selected.id && entry.label === selected.label) &&
+                <> ({selected.id})</>}
             </h2>
           </div>
           <p className="onboarding-subtitle">{connectSubtitleFor(selected)}</p>
@@ -1382,7 +1402,10 @@ export function SetupView({
       </div>
     );
   }
-  const summaryProvider = customActive ? customInput?.id ?? 'Custom provider' : workspaceProvider!.label;
+  const summaryProvider = customActive ? customInput?.id ?? 'Custom provider'
+    : info.providers.some((entry) => entry.id !== workspaceProvider!.id && entry.label === workspaceProvider!.label)
+      ? `${workspaceProvider!.label} (${workspaceProvider!.id})`
+      : workspaceProvider!.label;
   const summaryModelMeta = customActive
     ? `${customInput?.modelIds[0] ?? ''} · ${formatContextWindow(customInput?.contextWindow ?? 128_000)} context · Custom`
     : (() => {

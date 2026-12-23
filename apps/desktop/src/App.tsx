@@ -404,6 +404,7 @@ import { firstModelChoices } from './lib/modelSearch';
 import { sameCompaction, validCompaction } from './lib/compactionSettings';
 import type { CompactionResult } from './components/CompactionCard';
 import type { SettingHit } from './lib/settingsSearch';
+import type { ProviderAction, SetupDestination } from './lib/onboarding';
 import { resolveTextRendering } from './lib/textRendering';
 import { TerminalToggleButton } from './components/TerminalToggleButton';
 import { Sidebar } from './components/Sidebar';
@@ -986,6 +987,8 @@ interface AppState {
   startupError: string;
   /** Re-opened onboarding from Settings while the runtime is already ready. */
   setupReconfigure: boolean;
+  setupDestination?: SetupDestination;
+  setupReturn?: { target: SetupDestination; interrupted: boolean };
   draft: string;
   shellMode: boolean;
   /** A price confirmation or a single direct send. Never written to drafts or preferences. */
@@ -1606,6 +1609,23 @@ function displayTransitionLocked(cur: AppState, restoring = false): boolean {
     currentPermission(cur.board.permissions) !== null || isUpdateInFlight(cur.update.phase);
 }
 
+function sameSetupDraft(previous: AppState, board: AppState['board']): boolean {
+  const prior = previous.board;
+  if (previous.phase !== 'ready' || !board.workspacePath || !sameComposerOrigin(prior, board)) return false;
+  if (board.activeSessionId === null) return prior.activeSession === null && board.activeSession === null;
+  return prior.activeSession?.id === board.activeSessionId && board.activeSession?.id === board.activeSessionId &&
+    Number.isSafeInteger(board.activeSession.created_at) &&
+    prior.activeSession.created_at === board.activeSession.created_at &&
+    prior.activeSession.parent_id === board.activeSession.parent_id;
+}
+
+function providerSetupBusy(s: AppState): boolean {
+  return s.phase !== 'ready' || s.workspaceBusy || s.pendingSessionId !== null || !!s.sendingTurnId ||
+    s.board.busy || s.board.cancelling || runningSessionIdsOf(s.board).length > 0 || !!s.permissionPending ||
+    !!currentPermission(s.board.permissions) || !!s.questions.pending.length || !!s.secretRequests.pending.length ||
+    isUpdateInFlight(s.update.phase);
+}
+
 function queueControlsLocked(s: AppState): boolean {
   return displayTransitionLocked(s) || s.view !== 'workbench' || !!s.selection || !!s.switchingEffort ||
     !!s.questions.pending.length || !!s.secretRequests.pending.length;
@@ -2068,6 +2088,7 @@ export function App() {
     return () => window.removeEventListener('storage', sync);
   }, []);
   const ref = useRef<AppState>(state);
+  const setupRefresh = useRef(0);
   const [mcpDrafts] = useState(() => new McpDrafts());
   const [permissionProgress, setPermissionProgress] = useState<ReplyProgress<PermissionRequest> | null>(null);
   const [questionProgress, setQuestionProgress] = useState<ReplyProgress<PendingQuestion> | null>(null);
@@ -2210,7 +2231,20 @@ export function App() {
     )) {
       next = { ...next, secretEditor: null };
     }
-    if (!next.setupReconfigure && next.setupFromComposer) next = { ...next, setupFromComposer: false };
+    if (next.setupDestination && next.setupDestination === prior.setupDestination && next.setupReconfigure &&
+        (providerSetupBusy(next) || next.preferences.activeTabId !== prior.preferences.activeTabId ||
+          prior.composerOwner !== next.composerOwner || !sameSetupDraft(prior, next.board))) {
+      next = {
+        ...next, setupReconfigure: false, view: next.phase === 'ready' ? 'settings' : next.view,
+        setupReturn: { target: next.setupDestination, interrupted: true },
+      };
+    }
+    if (!next.setupReconfigure && (next.setupFromComposer || next.setupDestination)) {
+      next = { ...next, setupFromComposer: false, setupDestination: undefined };
+    }
+    if (next.setupReturn && (next.view !== 'settings' || next.settingsTab !== 'providers')) {
+      next = { ...next, setupReturn: undefined };
+    }
     if (next.switchingEffort && (selectionTransition(next) || next.selection ||
         !ownsEffortSelection(next.board, next.switchingEffort))) {
       next = { ...next, switchingEffort: null };
@@ -2439,9 +2473,15 @@ export function App() {
       next = { ...next, focusSignal: previous.focusSignal };
     }
     if (changedOwner) {
+      // Opening or closing setup retires pending reads, but the same tab's
+      // draft can keep its staged content. Media limits and fees are reviewed
+      // against the fresh board on render and again before dispatch.
+      const keep = previous.setupReconfigure !== next.setupReconfigure && next.phase === 'ready' &&
+        previous.preferences.activeTabId === next.preferences.activeTabId && previous.draft === next.draft &&
+        sameSetupDraft(previous, next.board);
       next = {
         ...next, composerOwner: previous.composerOwner + 1, attachmentRead: null,
-        pendingAttachments: [], quotes: [], worktreeMenuAnchor: null,
+        pendingAttachments: keep ? next.pendingAttachments : [], quotes: keep ? next.quotes : [], worktreeMenuAnchor: null,
         renameOpen: false, renameTarget: null, renameSuggest: false, renameBusy: false,
       };
     }
@@ -4896,20 +4936,19 @@ export function App() {
   // detection the onboarding uses) to split connected vs available providers.
   async function refreshSettingsSetup(): Promise<void> {
     if (ref.current.phase !== 'ready') return;
+    const ticket = ++setupRefresh.current;
     update((s) => (s.phase === 'ready' ? { ...s, settingsSetupLoading: true } : s));
     try {
       const info = await getSetupInfo();
-      update((s) =>
-        s.phase === 'ready'
-          ? { ...s, settingsSetup: info, settingsSetupLoading: false, settingsSetupError: null }
-          : s,
-      );
-    } catch (reason) {
-      update((s) =>
-        s.phase === 'ready'
-          ? { ...s, settingsSetupLoading: false, settingsSetupError: describeError(reason) }
-          : s,
-      );
+      if (ticket !== setupRefresh.current) return;
+      update((s) => s.phase === 'ready' && s.view === 'settings'
+        ? { ...s, settingsSetup: info, settingsSetupLoading: false, settingsSetupError: null }
+        : s);
+    } catch {
+      if (ticket !== setupRefresh.current) return;
+      update((s) => s.phase === 'ready' && s.view === 'settings'
+        ? { ...s, settingsSetupLoading: false, settingsSetupError: 'Could not verify providers. Retry to refresh.' }
+        : s);
     }
   }
 
@@ -7504,23 +7543,31 @@ export function App() {
   // returned the ready snapshot, so switch straight to the workbench without a
   // restart (the agent-event listener registered at mount keeps running).
   function handleSetupReady(snapshot: WorkspaceSnapshot) {
+    if (state.setupDestination && ref.current.setupDestination !== state.setupDestination) {
+      void resync(true);
+      return;
+    }
     const reconfigured = ref.current.setupReconfigure;
     lastResyncAtRef.current = Date.now();
     lastTurnCountRef.current = 0;
     lastSessionKeyRef.current = null;
     // Reconfiguring setup keeps the composer draft when the same session stays
     // active; a first-run setup restores whatever draft is saved for its session.
-    const sameSession =
-      ref.current.board.activeSessionId === (snapshot.session?.id ?? null);
+    const board = stateFromSnapshot(snapshot, undefined, { fresh: true });
+    const sameSession = sameSetupDraft(ref.current, board);
     const nextDraft = sameSession
       ? ref.current.draft
-      : draftForSession(snapshot.session?.id ?? null);
+      : board.activeSessionId === null
+        ? draftAt(draftBookRef.current, board.workspacePath)?.text ?? ''
+        : reconfigured && board.activeSessionId === ref.current.board.activeSessionId
+          ? ''
+          : draftForSession(board.activeSessionId);
     update((s) => ({
       ...s,
-      board: stateFromSnapshot(snapshot, undefined, { fresh: true }),
+      board,
       draft: nextDraft,
-      pendingAttachments: [],
-      quotes: [],
+      pendingAttachments: sameSession ? s.pendingAttachments : [],
+      quotes: sameSession ? s.quotes : [],
       historyCursor: sameSession ? s.historyCursor : null,
       historyDraft: sameSession ? s.historyDraft : '',
       startupError: '',
@@ -15548,8 +15595,17 @@ export function App() {
 
   // Re-open guided setup from Settings while the runtime is already running:
   // switch provider, rotate an API key or choose another default model.
-  function openProviderSetup(fromComposer: boolean) {
+  function openProviderSetup(fromComposer: boolean, action?: ProviderAction) {
     const cur = ref.current;
+    if (!fromComposer && (cur.view !== 'settings' || settingsWindowLocked(cur) || providerSetupBusy(cur))) return;
+    if (action && (cur.settingsTab !== 'providers' || cur.preferences.activeTabId !== state.preferences.activeTabId ||
+        cur.composerOwner !== state.composerOwner || !sameSetupDraft(state, cur.board) ||
+        (action !== 'custom' && (cur.settingsSetupLoading || cur.settingsSetupError ||
+          cur.settingsSetup?.workspace_path !== cur.board.workspacePath || !cur.settingsSetup.providers.includes(action))))) {
+      pushToast('info', 'The provider list changed. Choose a provider again.');
+      void refreshSettingsSetup();
+      return;
+    }
     if (
       cur.phase !== 'ready' ||
       cur.setupReconfigure ||
@@ -15564,6 +15620,8 @@ export function App() {
       view: 'workbench',
       setupReconfigure: true,
       setupFromComposer: fromComposer,
+      setupDestination: action ? { action, workspace: cur.board.workspacePath } : undefined,
+      settingsReveal: undefined,
       workspaceDock: closeWorkspaceDockTab(s.workspaceDock, 'inspector'),
       followLatest: true,
       showJump: false,
@@ -15571,10 +15629,12 @@ export function App() {
   }
 
   function cancelSetupReconfigure() {
+    if (!ref.current.setupReconfigure || ref.current.setupDestination !== state.setupDestination) return;
     const fromComposer = ref.current.setupFromComposer;
     update((s) => ({
       ...s,
       setupReconfigure: false,
+      setupReturn: s.setupDestination ? { target: s.setupDestination, interrupted: false } : undefined,
       view: fromComposer ? 'workbench' : 'settings',
       focusSignal: s.focusSignal + 1,
     }));
@@ -19275,6 +19335,7 @@ export function App() {
         onOpenSettings={handleOpenSettings}
         onPickDirectory={pickWorkspaceDirectory}
         reconfigure={state.setupReconfigure}
+        destination={state.setupDestination}
         fromProject={state.setupFromComposer ? board.workspacePath : undefined}
         onCancel={state.setupReconfigure ? cancelSetupReconfigure : undefined}
       />
@@ -19366,6 +19427,8 @@ export function App() {
         onSaveCustomSkill={handleSaveCustomSkill}
         onDeleteCustomSkill={handleDeleteCustomSkill}
         setupInfo={state.settingsSetup}
+        setupReturn={state.setupReturn}
+        setupBlocked={state.view === 'settings' && (settingsWindowLocked(state) || providerSetupBusy(state))}
         setupLoading={state.settingsSetupLoading}
         setupError={state.settingsSetupError}
         onRefreshSetup={() => void refreshSettingsSetup()}
@@ -19395,7 +19458,7 @@ export function App() {
         onCancelInstall={handleCancelInstall}
         onConfirmInstall={() => void handleConfirmInstall(state.update.feed?.version ?? null)}
         onOpenWorkspace={openWorkspaceDialog}
-        onOpenSetup={() => openProviderSetup(false)}
+        onOpenSetup={(action) => openProviderSetup(false, action)}
         onBack={handleOpenWorkbench}
         onRefreshOverview={() => void refreshSettingsOverview()}
         onSetPermission={(action, effect) => void handleSetPermission(action, effect)}

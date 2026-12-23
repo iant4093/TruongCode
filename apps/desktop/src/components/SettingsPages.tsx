@@ -6,7 +6,7 @@
 // get_setup_info and opens the existing guided setup, About hosts the existing
 // Updates card and external links.
 import { memo, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { providerBlurb } from '../lib/onboarding';
+import { providerBlurb, type ProviderAction } from '../lib/onboarding';
 import type { ProjectNames } from '../lib/projectNames';
 import { Check, ExternalLink, Folder, KeyRound, MoreHorizontal, Play, Plus, RefreshCw, RotateCcw, Search, X } from 'lucide-react';
 import type {
@@ -2120,11 +2120,16 @@ export function ProvidersPanel({
   loading: boolean;
   error: string | null;
   onRetry: () => void;
-  onOpenSetup: () => void;
+  onOpenSetup: (action?: ProviderAction) => void;
   canChangeSetup: boolean;
 }) {
   const [query, setQuery] = useState('');
   const providers = info?.providers ?? [];
+  // Count before filtering so an ID stays visible even when its namesake
+  // is hidden by the search query or in the other connection section.
+  const labels = new Map<string, number>();
+  for (const { label } of providers) labels.set(label, (labels.get(label) ?? 0) + 1);
+  const name = (row: SetupProvider) => (labels.get(row.label) ?? 0) > 1 ? `${row.label} (${row.id})` : row.label;
   const filtered = filterSetupProviders(providers, query);
   const sections = splitProvidersByConnection(filtered);
   const allSections = splitProvidersByConnection(providers);
@@ -2137,11 +2142,23 @@ export function ProvidersPanel({
             Providers
           </h3>
         </div>
-        <div className="settings-page-actions">
+        <div className="settings-page-actions settings-provider-actions">
+          <button
+            type="button"
+            className="button"
+            data-setup-start="custom"
+            disabled={!canChangeSetup}
+            onClick={() => onOpenSetup('custom')}
+            title="Add an OpenAI-compatible server or LiteLLM gateway"
+          >
+            <Plus size={14} aria-hidden="true" />
+            Custom provider
+          </button>
           <button
             type="button"
             className="button button-primary"
-            onClick={onOpenSetup}
+            data-setup-start="browse"
+            onClick={() => onOpenSetup()}
             disabled={!canChangeSetup}
             title={
               phase !== 'ready'
@@ -2235,7 +2252,7 @@ export function ProvidersPanel({
                       <ProviderMark provider={provider} />
                       <div className="settings-provider-copy">
                         <div className="settings-provider-name-line">
-                          <span className="settings-provider-name">{provider.label}</span>
+                          <span className="settings-provider-name">{name(provider)}</span>
                           {provider.custom && <Badge>Custom</Badge>}
                           {!provider.key_required && (
                             <Badge>
@@ -2252,8 +2269,9 @@ export function ProvidersPanel({
                       <button
                         type="button"
                         className="button"
-                        onClick={onOpenSetup}
-                        disabled={!canChangeSetup}
+                        onClick={() => onOpenSetup(provider)}
+                        disabled={!canChangeSetup || loading || !!error}
+                        aria-label={`Manage ${provider.label} (${provider.id})`}
                         title={`Manage ${provider.label} in guided setup (rotate key / change model)`}
                       >
                         Manage
@@ -2279,7 +2297,7 @@ export function ProvidersPanel({
                       <ProviderMark provider={provider} />
                       <div className="settings-provider-copy">
                         <div className="settings-provider-name-line">
-                          <span className="settings-provider-name">{provider.label}</span>
+                          <span className="settings-provider-name">{name(provider)}</span>
                           {provider.custom && <Badge>Custom</Badge>}
                         </div>
                         <div className="muted settings-provider-desc">
@@ -2294,8 +2312,9 @@ export function ProvidersPanel({
                       <button
                         type="button"
                         className="button"
-                        onClick={onOpenSetup}
-                        disabled={!canChangeSetup}
+                        onClick={() => onOpenSetup(provider)}
+                        disabled={!canChangeSetup || loading || !!error}
+                        aria-label={`Connect ${provider.label} (${provider.id})`}
                         title={`Connect ${provider.label} in guided setup`}
                       >
                         <Plus size={13} aria-hidden="true" />

@@ -2326,6 +2326,171 @@ async fn state_mismatch_callback_is_rejected_and_no_tokens_are_stored() {
 }
 
 #[tokio::test]
+async fn denied_authorization_still_requires_the_original_state() {
+    let server = MockServer::start().await;
+    server.with(|state| state.deny_authorize = true);
+    let (_dir, store) = temp_store();
+    let error = run_flow_configured(&server, &store, None, None, true)
+        .await
+        .expect_err("a denial for a different sign-in");
+    assert_eq!(error.kind(), OAuthErrorKind::StateMismatch);
+    assert!(!error.message().contains("access_denied"));
+    assert!(store.read_server("remote").expect("read").is_none());
+    assert_eq!(server.with(|state| state.exchange_requests), 0);
+}
+
+#[test]
+fn registration_errors_disclose_only_recognized_codes() {
+    for description in ["", "  ", "\u{0002}", "client-secret-echo"] {
+        let response = json!({
+            "error":"invalid_redirect_uri", "error_description":description,
+            "error_uri":"https://example.test/?token=sensitive-echo"
+        });
+        assert_eq!(
+            registration_error_summary(&response),
+            "invalid_redirect_uri"
+        );
+    }
+    for response in [
+        json!({"error":"client-secret-echo","error_description":"sensitive-echo"}),
+        json!({"error_uri":"https://example.test/?token=sensitive-echo"}),
+        json!({"error_description":"sensitive-echo"}),
+        json!({"error":null}),
+    ] {
+        assert_eq!(
+            registration_error_summary(&response),
+            "the authorization server returned an error"
+        );
+    }
+}
+
+#[test]
+fn callback_validates_opaque_state_and_rejects_ambiguous_results() {
+    let parse = |query: &str| {
+        let url = Url::parse(&format!("http://127.0.0.1/callback?{query}")).expect("test url");
+        callback_code(&url, "a+b")
+    };
+    assert_eq!(
+        parse("x=1&state=a%2Bb&code=c%2Bde%26v%3D&x=2").expect("valid code"),
+        "c+de&v="
+    );
+    for query in [
+        "code=a",
+        "state=&error=access_denied",
+        "state=a+b&error=access_denied",
+        "state=stale&state=a%2Bb&code=key",
+        "state=a%2Bb&%73tate=a%2Bb&error=access_denied",
+        "error=access_denied&error=other&state=stale",
+    ] {
+        let error = parse(query).expect_err(query);
+        assert_eq!(error.kind(), OAuthErrorKind::StateMismatch, "{query}");
+        assert!(!error.message().contains("access_denied"));
+    }
+    for query in [
+        "code=a&code=b",
+        "code=a&%63ode=a",
+        "error=foo&error=bar",
+        "error=access_denied&error_description=x&error_description=x",
+        "error=access_denied&error_uri=x&error_uri=y",
+        "code=a&error=access_denied",
+        "error=foo&code=",
+        "code=a&error_description=x",
+        "code=a&error_uri=x",
+        "error=",
+        "error=%20",
+        "error=%0A",
+        "code=",
+        "code=%0A",
+        "code=%FF",
+        "",
+    ] {
+        let error = parse(&format!("state=a%2Bb&{query}")).expect_err(query);
+        assert_eq!(error.kind(), OAuthErrorKind::Authorization, "{query}");
+        assert!(!error.message().contains("access_denied"));
+    }
+}
+
+async fn raw_callback(request: String) -> (Result<Outcome, OAuthError>, String) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("loopback");
+    let addr = listener.local_addr().expect("socket");
+    let serve = async {
+        let (stream, _) = listener.accept().await.expect("accept");
+        handle_callback_connection(stream, DEFAULT_CALLBACK_PATH, "test-state").await
+    };
+    let browser = async {
+        let mut socket = TcpStream::connect(addr).await.expect("connect");
+        socket.write_all(request.as_bytes()).await.expect("request");
+        socket.shutdown().await.expect("send EOF");
+        let mut response = String::new();
+        socket
+            .read_to_string(&mut response)
+            .await
+            .expect("response");
+        response
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(serve, browser)
+    })
+    .await
+    .expect("loopback deadline")
+}
+
+#[tokio::test]
+async fn callback_pages_never_echo_private_server_text() {
+    for (code, description, shown) in [
+        ("access_denied", "", "access_denied"),
+        ("invalid_scope", "%00%0A", "invalid_scope"),
+        (
+            "temporarily_unavailable",
+            "sensitive-echo",
+            "temporarily_unavailable",
+        ),
+        ("sensitive-echo", "sensitive-echo", "declined"),
+    ] {
+        let (result, page) = raw_callback(format!(
+            "GET /callback?state=test-state&error={code}&error_description={description}&error_uri=sensitive-echo HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        )).await;
+        let Err(error) = result else {
+            panic!("expected denial")
+        };
+        assert_eq!(error.kind(), OAuthErrorKind::Denied);
+        assert!(page.starts_with("HTTP/1.1 200"));
+        assert!(page.contains("Cache-Control: no-store"));
+        assert!(page.contains("Referrer-Policy: no-referrer"));
+        assert!(page.contains("Content-Security-Policy: default-src 'none'"));
+        for content in [page.as_str(), error.message()] {
+            assert!(content.contains(shown));
+            assert!(!content.contains("sensitive-echo"));
+            assert!(!content.contains("test-state"));
+            assert!(!content.contains(": )"));
+        }
+    }
+    let (result, page) = raw_callback(
+        "GET /callback?state=test-state&error=access_denied&code=sensitive-echo HTTP/1.1\r\n\r\n"
+            .to_owned(),
+    )
+    .await;
+    assert!(matches!(result, Err(error) if error.kind() == OAuthErrorKind::Authorization));
+    assert!(page.starts_with("HTTP/1.1 400"));
+    assert!(!page.contains("sensitive-echo"));
+    assert!(!page.contains("access_denied"));
+}
+
+#[tokio::test]
+async fn callback_requires_a_complete_bounded_request_head() {
+    let request = "GET /callback?state=test-state&code=real HTTP/1.1\r\nX-Pad: ";
+    let (result, _) = raw_callback(request.to_owned()).await;
+    assert!(matches!(result, Ok(Outcome::Ignored)));
+    let padding = "x".repeat(MAX_CALLBACK_REQUEST_BYTES - request.len() - 4);
+    let (result, page) = raw_callback(format!("{request}{padding}\r\n\r\n")).await;
+    assert!(matches!(result, Ok(Outcome::Code(code)) if code == "real"));
+    assert!(page.starts_with("HTTP/1.1 200"));
+    let (result, page) = raw_callback(format!("{request}{padding}more")).await;
+    assert!(matches!(result, Ok(Outcome::Ignored)));
+    assert!(page.starts_with("HTTP/1.1 431"));
+}
+
+#[tokio::test]
 async fn denied_authorization_renders_an_error_page_and_returns_a_clean_error() {
     let server = MockServer::start().await;
     server.with(|state| state.deny_authorize = true);

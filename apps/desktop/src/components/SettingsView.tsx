@@ -7,6 +7,7 @@
 // preferences, model visibility, projects, providers, links and updates.
 // T18: the active tab is controlled by App so the model picker's Manage models
 // / Connect provider footer actions can deep-link to Models / Providers.
+import { resolveSetupDestination, type ProviderAction, type SetupDestination } from '../lib/onboarding';
 import type { ProjectNames } from '../lib/projectNames';
 import { useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react';
 import { SettingsSearch } from './SettingsSearch';
@@ -158,6 +159,8 @@ export function SettingsView({
   onSaveCustomSkill,
   onDeleteCustomSkill,
   setupInfo,
+  setupBlocked = false,
+  setupReturn,
   setupLoading,
   setupError,
   onRefreshSetup,
@@ -295,6 +298,8 @@ export function SettingsView({
   /** T86: delete one project/global custom skill; resolves with the host error or null. */
   onDeleteCustomSkill: (id: string, scope: CustomSkillScope) => Promise<string | null>;
   setupInfo: SetupInfo | null;
+  setupBlocked?: boolean;
+  setupReturn?: { target: SetupDestination; interrupted: boolean };
   setupLoading: boolean;
   setupError: string | null;
   onRefreshSetup: () => void;
@@ -319,7 +324,7 @@ export function SettingsView({
   onCancelInstall: () => void;
   onConfirmInstall: () => void;
   onOpenWorkspace: () => void;
-  onOpenSetup: () => void;
+  onOpenSetup: (action?: ProviderAction) => void;
   onBack: () => void;
   onPopOut?: () => void;
   popOutBlocked?: boolean;
@@ -419,7 +424,7 @@ export function SettingsView({
 
   const current = versionLabel(appVersion);
   const inFlight = isUpdateInFlight(update.phase);
-  const canChangeSetup = phase === 'ready' && !board.busy && !inFlight;
+  const canChangeSetup = phase === 'ready' && !board.busy && !inFlight && !setupBlocked;
 
   // Switching tabs starts the new panel at the top of the settings scroller;
   // focus stays on the tab (or moves to the newly activated tab for arrows).
@@ -427,6 +432,25 @@ export function SettingsView({
     const scroller = rootRef.current?.closest('.content-viewport');
     if (scroller instanceof HTMLElement) scroller.scrollTop = 0;
   }, [activeTab]);
+
+  // Wait for the refreshed rows after cancellation. Only focus the same
+  // provider or the general setup action, and never steal focus from a user.
+  const restoredSetup = useRef<typeof setupReturn>(undefined);
+  useEffect(() => {
+    if (!setupReturn || setupLoading || activeTab !== 'providers' || restoredSetup.current === setupReturn) return;
+    restoredSetup.current = setupReturn;
+    if (document.activeElement && document.activeElement !== document.body) return;
+    const root = rootRef.current;
+    if (!root) return;
+    const action = setupInfo && resolveSetupDestination(setupInfo, setupReturn.target);
+    const specific = action === 'custom'
+      ? root.querySelector<HTMLButtonElement>('[data-setup-start="custom"]')
+      : action && [...root.querySelectorAll<HTMLElement>('.settings-provider-row')]
+        .find((row) => row.dataset.provider === action.id)?.querySelector('button');
+    const fallback = root.querySelector<HTMLButtonElement>('[data-setup-start="browse"]:enabled') ??
+      root.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
+    (specific && !specific.disabled ? specific : fallback)?.focus();
+  }, [activeTab, setupInfo, setupLoading, setupReturn]);
 
   // A jump on the already-open page must reveal even a filtered-out row.
   const [shortcutVisit, resetShortcutsView] = useReducer((visit: number) => visit + 1, 0);
@@ -581,7 +605,7 @@ export function SettingsView({
               exaKeySet={overview?.exa_key_set ?? false}
               onSetWebsearchProvider={onSetWebsearchProvider}
               onOpenWorkspace={onOpenWorkspace}
-              onOpenSetup={onOpenSetup}
+              onOpenSetup={() => onOpenSetup()}
               canChangeSetup={canChangeSetup}
             />
           )}
@@ -617,6 +641,9 @@ export function SettingsView({
             />
           )}
 
+          {activeTab === 'providers' && setupReturn?.interrupted && (
+            <p className="muted" role="status">Setup closed. Choose a provider again when the workspace is idle.</p>
+          )}
           {activeTab === 'providers' && (
             <ProvidersPanel
               phase={phase}

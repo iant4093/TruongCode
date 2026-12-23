@@ -98,6 +98,7 @@ import {
   Reply as ReplyIcon,
   RotateCcw,
   SpellCheck,
+  WrapText,
 } from 'lucide-react';
 import { isTauri } from '../lib/tauri';
 import {
@@ -186,7 +187,7 @@ import { exactFileReview, matchesFilesRequest, unavailableFileReview, type Files
 import { ReviewDiff } from './ReviewDiff';
 import { ReviewFindBar, ReviewFindButton, useReviewFind } from './ReviewFindBar';
 import { resolveKeymapAction, type EffectiveKeymap } from '../lib/keymap';
-import { useReviewLayout } from '../lib/reviewLayoutView';
+import { hasCodeSelection, reviewSelectionAnchor, useReviewLayout } from '../lib/reviewLayoutView';
 import { firstFileIndices, type PrepareFileMention } from '../lib/fileMention';
 import { useFileMention } from './FileMention';
 import { getContextMenuRequest, showContextMenu } from './ContextMenu';
@@ -761,7 +762,7 @@ export function ReviewPanel({
     const header = pane.querySelector<HTMLElement>('.review-diff-head')?.offsetHeight ?? 0;
     frame.scrollTop += (row.getBoundingClientRect().top - bounds.top) / scale - header -
       Math.max(0, frame.clientHeight - header - row.offsetHeight) / 3;
-  }, [changeKey, destination, layout.split, selectedCollapsed]);
+  }, [changeKey, destination, layout.split, layout.wrapped, selectedCollapsed]);
 
   // Patch assembly is pure and bounded by the review payload (≤512 KiB), so a
   // memoized build per review/selection is cheap and keeps buttons' disabled
@@ -1278,10 +1279,18 @@ export function ReviewPanel({
     setFileCollapsed(path, false);
   }, [match]);
   const marks = match && match.row.file === selected ? match.marks : undefined;
+  const lastWrap = useRef(layout.wrapped);
   useLayoutEffect(() => {
     const pane = diffRef.current;
-    if (!marks || selectedCollapsed || !pane) return;
-    const hit = pane.querySelector<HTMLElement>('[data-review-anchor] [data-review-current]');
+    const reflow = layout.wrapped !== lastWrap.current;
+    lastWrap.current = layout.wrapped;
+    if (!open || selectedCollapsed || !pane || (!marks && !reflow)) return;
+    // A display-only change keeps both the live range and comment caret.
+    const selection = reflow ? reviewSelectionAnchor(pane, layout.wrapped) : undefined;
+    const editor = textareaRef.current;
+    let hit = selection?.hit ?? null;
+    if (!hit && marks) hit = pane.querySelector<HTMLElement>('[data-review-anchor] [data-review-current]');
+    if (!hit && editor === document.activeElement && pane.contains(editor)) hit = editor;
     if (!hit) return;
     const short = getComputedStyle(pane).overflowY === 'visible';
     const frame = short ? panelRef.current : pane;
@@ -1293,17 +1302,19 @@ export function ReviewPanel({
     const header = pane.querySelector<HTMLElement>('.review-diff-head')?.offsetHeight ?? 0;
     const bar = short ? frame.querySelector<HTMLElement>('.review-find-bar')?.offsetHeight ?? 0 : 0;
     const top = header + bar;
-    const bounds = hit.getClientRects()[0] ?? hit.getBoundingClientRect();
-    frame.scrollTop += (bounds.top - area.top) / scale - top -
-      Math.max(0, frame.clientHeight - top - bounds.height / scale) / 2;
-    const lines = hit.closest<HTMLElement>('.diff-lines');
+    const bounds = selection?.bounds ?? hit.getClientRects()[0] ?? hit.getBoundingClientRect();
+    if (marks || bounds.top < area.top + top * scale || bounds.bottom > area.bottom) {
+      frame.scrollTop += (bounds.top - area.top) / scale - top -
+        Math.max(0, frame.clientHeight - top - bounds.height / scale) / 2;
+    }
+    const lines = hit.closest<HTMLElement>('.diff-lines, .diff-hunk-head, .diff-raw');
     if (lines && lines.scrollWidth > lines.clientWidth) {
       const viewport = lines.getBoundingClientRect();
       if (bounds.left < viewport.left || bounds.right > viewport.right) {
         lines.scrollLeft += (bounds.left - viewport.left - Math.max(8, (viewport.width - bounds.width) / 2)) / scale;
       }
     }
-  }, [marks, selectedCollapsed]);
+  }, [open, marks, selectedCollapsed, layout.wrapped]);
   const chooseFile = (path: string) => {
     find.dismiss();
     setSelectedPath(path);
@@ -2547,6 +2558,23 @@ export function ReviewPanel({
                           </button>
                         )}
                         {selectedCollapsible && (
+                          <button type="button" className="icon-button review-diff-action review-wrap"
+                            aria-label="Wrap diff lines" aria-pressed={layout.wrapped}
+                            aria-disabled={layout.split || undefined}
+                            aria-description={layout.split ? 'Side-by-side diffs always wrap long lines.' : undefined}
+                            title={layout.split ? 'Side-by-side diffs always wrap long lines'
+                              : layout.wrapped ? 'Keep each diff line on one row' : 'Wrap long diff lines'}
+                            onMouseDown={(event) => {
+                              // A display change can keep a live selection, search or comment caret.
+                              if (event.button === 0 && (layout.split || hasCodeSelection(diffRef.current) ||
+                                  document.activeElement === textareaRef.current ||
+                                  document.activeElement === find.input.current)) event.preventDefault();
+                            }}
+                            onClick={layout.toggleWrap}>
+                            <WrapText size={14} strokeWidth={1.9} aria-hidden="true" />
+                          </button>
+                        )}
+                        {selectedCollapsible && (
                           <button
                             type="button"
                             className={`icon-button review-diff-action review-inline-changes${
@@ -2681,7 +2709,7 @@ export function ReviewPanel({
                           Widen Review for side-by-side diffs.
                         </div>
                       )}
-                      <div className="review-diff" id="review-diff-body">
+                      <div className="review-diff" id="review-diff-body" data-review-wrap={layout.wrapped}>
                         <ReviewDiff
                           path={selected.path}
                           oldPath={selected.old_path ?? null}

@@ -1964,6 +1964,124 @@ fn repeating_folded_paste_once_reveals_one_private_block_in_both_layouts() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn markdown_tables_stream_and_reflow_only_on_the_private_screen_in_both_layouts() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let cassette = root.path().join("grid.jsonl");
+        let mut answer: serde_json::Value = serde_json::from_str(
+            include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+                .lines()
+                .nth(3)
+                .unwrap(),
+        )
+        .unwrap();
+        let frames = answer["sse_frames"].as_array_mut().unwrap();
+        for (frame, chunk) in frames[2..=4].iter_mut().zip([
+            "| First | Second | Third | Fourth |\n",
+            "| --- | :--- | ---: | :---: |\n| **ALPHA_VAL",
+            "** | BETA_VAL | GAMMA_VAL | OMEGA_END |",
+        ]) {
+            let data = serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":chunk}});
+            *frame =
+                serde_json::Value::String(format!("event: content_block_delta\ndata: {data}\n\n"));
+        }
+        fs::write(&cassette, format!("{answer}\n")).unwrap();
+        let server = MockCassetteServer::start(cassette).await;
+        let args: &[&str] = if mini {
+            &["mini", "--quiet", "--replay-limit", "1"]
+        } else {
+            &["tui"]
+        };
+        let mut term = Pty::launch_mode(root.path(), server.base_url(), args, None, None);
+        term.wait(ENTER);
+        term.wait("RECENT_REPLY");
+        term.send(b"private_table_prompt\r");
+        term.wait_for_draft_frame("OMEGA_END");
+        let start = term.mark;
+        term.resize(34, 24);
+        term.wait_for_draft_frame("OMEGA_END");
+        let stacked = String::from_utf8_lossy(&term.bytes[start..term.mark]);
+        assert!(stacked.matches('·').count() >= 8, "{stacked:?}");
+        assert!(!stacked.contains("┌───────────┬"));
+        for marker in ["First", "Fourth", "ALPHA_VAL", "BETA_VAL", "GAMMA_VAL"] {
+            assert!(stacked.contains(marker), "{stacked:?}");
+        }
+        let start = term.mark;
+        term.resize(32, 100);
+        term.wait("┌───────────┬──────────┬───────────┬───────────┐");
+        term.wait("ALPHA_VAL");
+        term.wait("OMEGA_END");
+        term.wait_for_draft_frame("└───────────┴──────────┴───────────┴───────────┘");
+        // A finished token can paint before the runner has persisted the
+        // turn. Ctrl+C during that gap requests cancellation.
+        if !String::from_utf8_lossy(&term.bytes[start..term.mark]).contains("ready") {
+            term.wait("ready");
+        }
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        assert!(public.contains("\x1b[?25h"));
+        for hidden in [
+            "private_table_prompt",
+            "ALPHA_VAL",
+            "OMEGA_END",
+            "┌───────────┬",
+        ] {
+            assert!(!public.contains(hidden), "{hidden}");
+        }
+        assert_eq!(server.request_count(), 1);
+        server.shutdown().await;
+    }
+}
+
+#[test]
+fn palette_stash_round_trip_keeps_unsent_text_private_in_both_layouts() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--quiet", "--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        term.send(b"\x1b[200~UNSENT_DRAFT_ALPHA\x1b[201~");
+        term.wait_for_draft_frame("UNSENT_DRAFT_ALPHA");
+        term.send(b"\x10");
+        term.wait("Commands");
+        term.send(b"\x1b[200~stash prompt\x1b[201~");
+        term.wait("memory");
+        term.send(b"\r");
+        term.wait(if mini { "Scrollback on" } else { "stashed" });
+        term.send(b"\x10");
+        term.wait("Commands");
+        term.send(b"\x1b[200~stash pop\x1b[201~");
+        term.wait("editing");
+        term.send(b"\r");
+        term.wait_for_draft_frame("UNSENT_DRAFT_ALPHA");
+        let start = term.mark;
+        term.resize(24, 72);
+        term.wait_for_draft_frame("UNSENT_DRAFT_ALPHA");
+        let frame = String::from_utf8_lossy(&term.bytes[start..term.mark]);
+        assert_eq!(frame.matches("UNSENT_DRAFT_ALPHA").count(), 1, "{frame:?}");
+        assert!(!frame.contains("stashed"));
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        assert!(public.contains("\x1b[?25h"));
+        for private in [
+            "UNSENT_DRAFT_ALPHA",
+            "stash prompt",
+            "stash pop",
+            "Restore latest",
+        ] {
+            assert!(!public.contains(private), "{private}");
+        }
+    }
+}
+
 #[test]
 fn launch_location_creates_a_blank_chat_in_the_starting_project_without_public_history() {
     for mini in [false, true] {

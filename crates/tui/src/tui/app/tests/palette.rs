@@ -311,3 +311,218 @@ fn custom_choices_are_bounded_and_can_never_resolve_to_a_replaced_entry() {
     assert!(state.accept_overlay_selection().is_empty());
     assert!(matches!(&state.overlay, Overlay::Palette(_)) && state.composer.is_empty());
 }
+
+#[tokio::test]
+async fn palette_stashes_and_restores_an_exact_unsent_draft_in_both_layouts() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    fixture.write_workspace_file("draft.pdf", "%PDF-1.7\ninitial\n%%EOF");
+    for mini in [true, false] {
+        host.state.mini_replay = mini.then_some(20);
+        let body = "private café\nreview 東京 later";
+        host.state
+            .pending_files
+            .append(&fixture.workspace.join("draft.pdf"))
+            .unwrap();
+        let batch = host.state.pending_files.batch_id();
+        host.state.composer.set_text(body);
+        host.state.composer.select_all();
+        let selection = host.state.composer.selection();
+        assert!(selection.is_some());
+        let cursor = host.state.composer.cursor();
+        let repeat =
+            KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat);
+        search(&mut host, "stash prompt").await;
+        let row = &menu(&host).rows[0];
+        assert_eq!(
+            (row.title.as_str(), row.group, row.key),
+            ("Stash prompt", "Prompt", "F9")
+        );
+        assert!(!row.prepare() && row.command.is_empty() && row.blocked(&host.state).is_none());
+        assert!(rendered_screen(&host.state).contains("in memory"));
+        assert!(!format!("{:?}", menu(&host)).contains("private"));
+        assert!(host.state.handle_key(repeat, Instant::now()).is_empty());
+        assert_eq!(host.state.composer.text(), body);
+        assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+        assert!(host.state.composer.is_empty() && !host.state.has_files());
+        assert_eq!(host.state.stash_len(), 1);
+        assert!(host.state.overlay.is_none());
+        search(&mut host, "stash list").await;
+        assert_eq!(menu(&host).rows[0].key, "F10");
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert!(matches!(
+            host.state.overlay,
+            Overlay::Stash {
+                selected: 0,
+                deleting: false
+            }
+        ));
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        for query in ["prompt.stash.pop", "stash pop", "restore latest"] {
+            search(&mut host, query).await;
+            let row = &menu(&host).rows[0];
+            assert_eq!(
+                (row.title.as_str(), row.key),
+                ("Restore latest stashed prompt", "Shift+F9")
+            );
+            assert!(row.blocked(&host.state).is_none());
+            if query != "restore latest" {
+                host_key_plain(&mut host, KeyCode::Esc).await;
+                assert_eq!(host.state.stash_len(), 1);
+            }
+        }
+        assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+        assert!(host.state.handle_key(repeat, Instant::now()).is_empty());
+        assert_eq!(host.state.composer.text(), body);
+        assert_eq!(host.state.composer.cursor(), cursor);
+        assert_eq!(host.state.composer.selection(), selection);
+        assert_eq!(host.state.pending_files.batch_id(), batch);
+        assert_eq!(host.state.stash_len(), 0);
+        assert!(host.state.composer.history().is_empty());
+        assert!(host.state.pending_files.remove(0));
+        host.state.composer.clear();
+    }
+    let hash = opencode_storage::snapshots::workspace_hash(&host.runtime.workspace_root);
+    assert!(!host
+        .runtime
+        .loaded
+        .paths
+        .data_dir
+        .join(format!("tui-drafts-{hash}.json"))
+        .exists());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn palette_stash_blocks_empty_full_recalled_or_busy_actions_and_preserves_files() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    for (name, reason) in [
+        ("prompt.stash", "Type a draft"),
+        ("stash pop", "No stashed drafts"),
+    ] {
+        search(&mut host, name).await;
+        assert!(menu(&host).rows[0]
+            .blocked(&host.state)
+            .unwrap()
+            .contains(reason));
+        assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+        assert_eq!(menu(&host).query, name);
+        host_key_plain(&mut host, KeyCode::Esc).await;
+    }
+    fixture.write_workspace_file("stash.pdf", "%PDF-1.7\ntext\n%%EOF");
+    let path = fixture.workspace.join("stash.pdf");
+    host.state.pending_files.append(&path).unwrap();
+    let original = host.state.pending_files.batch_id();
+    search(&mut host, "stash save").await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.stash_len(), 1);
+    assert!(!host.state.has_files());
+    host.state.pending_files.append(&path).unwrap();
+    let next = host.state.pending_files.batch_id();
+    assert_ne!(original, next);
+    search(&mut host, "stash pop").await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.pending_files.batch_id(), next);
+    assert_eq!(host.state.stash_len(), 1);
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert!(host.state.pending_files.remove(0));
+    std::fs::remove_file(path).unwrap();
+
+    host.state.composer.set_text(&"界".repeat(22_000));
+    search(&mut host, "stash prompt").await;
+    assert!(menu(&host).rows[0]
+        .blocked(&host.state)
+        .unwrap()
+        .contains("64 KiB"));
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.composer.chars().len(), 22_000);
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    host.state.composer.set_text("parked");
+    host.state.composer.record_prompt("previous");
+    assert!(host.state.composer.history_prev());
+    for action in ["stash prompt", "stash pop"] {
+        search(&mut host, action).await;
+        assert!(menu(&host).rows[0]
+            .blocked(&host.state)
+            .unwrap()
+            .contains("Return to your draft"));
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.stash_len(), 1);
+        host_key_plain(&mut host, KeyCode::Esc).await;
+    }
+    assert!(host.state.composer.history_next());
+    assert_eq!(host.state.composer.text(), "parked");
+    search(&mut host, "stash prompt").await;
+    host.state.busy = true;
+    assert!(menu(&host).rows[0].blocked(&host.state).is_some());
+    assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+    host.state.busy = false;
+    host.state.worker_parent = Some(Uuid::new_v4());
+    assert!(menu(&host).rows[0].blocked(&host.state).is_some());
+    assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+    host.state.worker_parent = None;
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert_eq!(host.state.composer.text(), "parked");
+    host.state.composer.clear();
+    search(&mut host, "stash pop").await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.pending_files.batch_id(), original);
+    assert_eq!(host.state.stash_len(), 0);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn palette_stash_rechecks_draft_file_batch_latest_entry_workspace_and_owner() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    fixture.write_workspace_file("staged.pdf", "%PDF-1.7\nbody\n%%EOF");
+    let path = fixture.workspace.join("staged.pdf");
+    host.state.pending_files.append(&path).unwrap();
+    for change in ["text", "cursor", "epoch", "batch", "workspace", "owner"] {
+        host.state.composer.set_text("first");
+        let root = host.state.workspace_root.clone();
+        let owner = host.state.session_id;
+        search(&mut host, "stash prompt").await;
+        match change {
+            "text" => host.state.composer.set_text("other"),
+            "cursor" => host.state.composer.move_left(),
+            "epoch" => host.state.transcript_epoch += 1,
+            "batch" => {
+                assert!(host.state.pending_files.remove(0));
+                host.state.pending_files.append(&path).unwrap();
+            }
+            "workspace" => host.state.workspace_root = root.join("other"),
+            _ => host.state.session_id = Some(Uuid::new_v4()),
+        }
+        let batch = host.state.pending_files.batch_id();
+        let before = host.state.composer.text();
+        assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+        assert_eq!(host.state.stash_len(), 0, "{change}");
+        assert_eq!(host.state.composer.text(), before);
+        assert_eq!(host.state.pending_files.batch_id(), batch);
+        assert!(host.state.overlay.is_none());
+        host.state.session_id = owner;
+        host.state.workspace_root = root;
+    }
+    host.state.stash_draft();
+    search(&mut host, "stash pop").await;
+    let stale = host.state.overlay.clone();
+    host.state.restore_stash(0);
+    host.state.composer.set_text("replacement");
+    host.state.stash_draft();
+    host.state.overlay = stale;
+    assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+    assert!(host.state.composer.is_empty() && !host.state.has_files());
+    assert_eq!(host.state.stash_len(), 1);
+    host.state.restore_stash(0);
+    assert!(host.state.has_files());
+    assert_eq!(host.state.composer.text(), "replacement");
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

@@ -132,37 +132,33 @@ impl Hit<'_> {
             usize::from(matches!(entry, TranscriptEntry::User { .. }) || (compact && !summary));
         let mut cursor = 0;
         let mut target = None;
-        for (relative, line) in lines.get_mut(first..end)?.iter_mut().enumerate() {
-            let mut marks = Vec::new();
-            for (index, span) in line.spans.iter().enumerate().skip(prefix) {
-                let visible = span.content.trim();
-                if visible.is_empty() {
-                    continue;
-                }
-                let Some(offset) = locate(&self.text[cursor..], visible) else {
-                    continue;
-                };
-                let start = cursor + offset;
-                cursor = start + visible.len();
-                let left = start.max(self.range.start);
-                let right = cursor.min(self.range.end);
-                if left < right {
-                    let indent = span.content.len() - span.content.trim_start().len();
-                    let range = (indent + left - start)..(indent + right - start);
-                    marks.push((index, range));
-                    target.get_or_insert(first + relative);
-                }
-                if cursor >= self.range.end {
-                    break;
-                }
+        let body = lines.get_mut(first..end)?;
+        let mut marks = Vec::new();
+        crate::tui::markdown::table::visit(body, prefix, theme, |row, index, span| {
+            let visible = span.content.trim();
+            if visible.is_empty() {
+                return true;
             }
-            for (index, range) in marks.into_iter().rev() {
-                let pieces = mark(&line.spans[index], range, theme);
-                line.spans.splice(index..=index, pieces);
+            let Some(offset) = locate(&self.text[cursor..], visible) else {
+                return true;
+            };
+            let start = cursor + offset;
+            cursor = start + visible.len();
+            let left = start.max(self.range.start);
+            let right = cursor.min(self.range.end);
+            if left < right {
+                let indent = span.content.len() - span.content.trim_start().len();
+                let range = (indent + left - start)..(indent + right - start);
+                marks.push((row, index, range));
+                target.get_or_insert(first + row);
             }
-            if cursor >= self.range.end {
-                break;
-            }
+            cursor < self.range.end
+        });
+        // Each row's spans remain ordered left to right even in a grid.
+        for (row, index, range) in marks.into_iter().rev() {
+            let spans = &mut body[row].spans;
+            let pieces = mark(&spans[index], range, theme);
+            spans.splice(index..=index, pieces);
         }
         target
     }

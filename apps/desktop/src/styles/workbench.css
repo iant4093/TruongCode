@@ -11869,6 +11869,12 @@ html:is([data-text-rendering='legibility'], [data-text-rendering='precision'])
   font-weight: 500;
 }
 
+.settings-provider-actions {
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
 .settings-provider-card {
   overflow: hidden;
 }
@@ -11913,6 +11919,7 @@ html:is([data-text-rendering='legibility'], [data-text-rendering='precision'])
 }
 
 .settings-provider-name {
+  overflow-wrap: anywhere;
   color: var(--text-primary);
   font-size: 12.5px;
   font-weight: 500;
@@ -19675,15 +19682,22 @@ html[data-resolved-scheme='light'] .files-row.is-open .files-row-icon {
   padding: 6px 12px;
 }
 
+.review-diff[data-review-wrap="true"] .diff-line,
 .review-diff-view[data-review-layout="split"] .diff-line {
   min-width: 0;
   width: 100%;
 }
 
+.review-diff[data-review-wrap="true"] :is(.diff-hunk-head, .diff-raw, .diff-nonl, .diff-text),
 .review-diff-view[data-review-layout="split"] .diff-text {
   min-width: 0;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.review-diff[data-review-wrap="true"] .review-line-comment-button {
+  align-self: flex-start;
+  min-height: 20px;
 }
 
 .review-diff-view[data-review-layout="split"] .diff-ln {
@@ -29060,6 +29074,7 @@ html[data-resolved-scheme='light'] .browser-diag-error {
   font-size: 11px;
 }
 
+.review-diff-actions .review-wrap[aria-pressed="true"],
 .review-diff-actions .review-layout[aria-pressed="true"] {
   background: color-mix(in srgb, var(--text-primary) 12%, transparent);
   color: var(--text-primary);
@@ -29071,6 +29086,7 @@ html[data-resolved-scheme='light'] .browser-diag-error {
   color: var(--text-primary);
 }
 
+.review-diff-action[aria-disabled="true"],
 .review-diff-action:disabled,
 .review-action:disabled {
   opacity: 0.35;
@@ -29109,7 +29125,7 @@ html[data-resolved-scheme='light'] .browser-diag-error {
    token without a colour stays readable on the add/remove row tints. */
 .review-diff .diff-text .diff-token {
   font: inherit;
-  white-space: pre;
+  white-space: inherit;
 }
 
 /* Light scheme: keep the new header/action surfaces legible on the cream
@@ -29133,7 +29149,7 @@ html[data-resolved-scheme='light'] .review-collapsed {
    untouched, so T49 quoting, T77/T97 anchors and copy keep the raw line. */
 .review-diff .diff-text .diff-word {
   font: inherit;
-  white-space: pre;
+  white-space: inherit;
   border-radius: 2px;
   box-shadow: inset 0 0 0 1px transparent;
 }

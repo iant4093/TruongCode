@@ -412,3 +412,34 @@ async fn folded_prompt_excludes_the_marker_and_revokes_old_mouse_selection() {
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn markdown_tables_select_only_painted_cells_and_discard_stale_ranges() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.composer.set_text("private draft");
+    host.state.transcript=vec![reply(
+        "First | Second | Third | Fourth\n--- | :---: | --- | ---\nother | **café**\\|tea | value | cell"
+    )];
+    for mini in [false, true] {
+        host.state.mini_replay = mini.then_some(20);
+        for (width, resize) in [(82, true), (24, false), (82, false)] {
+            let frame = paint(&mut host, width);
+            let from = at(&frame, "café|tea");
+            let end = (from.0 + 7, from.1);
+            let frame = drag(&mut host, width, from, end).await;
+            assert!(frame[from].modifier.contains(Modifier::UNDERLINED));
+            assert!(event(&mut host, mouse(Up(Left), end)).await.is_none());
+            if resize {
+                paint(&mut host, 24);
+                assert!(copy(&mut host).await.is_none());
+            } else {
+                assert_eq!(copy(&mut host).await.as_deref(), Some("café|tea"));
+            }
+            assert_eq!(host.state.composer.text(), "private draft");
+        }
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

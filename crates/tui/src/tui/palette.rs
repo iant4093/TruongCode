@@ -32,6 +32,8 @@ enum Action {
     OpenChats,
     McpPrompts,
     Stash,
+    StashPrompt,
+    RestorePrompt,
     Latest,
     Previous,
     Next,
@@ -175,6 +177,16 @@ impl Row {
                 return Some(score);
             }
         }
+        // Match the action names people use in the prompt palette without
+        // implying these are executable slash commands.
+        if matches!(
+            (self.action, query),
+            (Action::StashPrompt, "prompt.stash" | "stash save")
+                | (Action::RestorePrompt, "prompt.stash.pop" | "stash pop")
+                | (Action::Stash, "prompt.stash.list" | "stash list")
+        ) {
+            return Some(9_000);
+        }
         let title = self.title.to_lowercase();
         if title == query {
             return Some(9_000);
@@ -279,6 +291,11 @@ impl Row {
             return Some("Available in a primary chat.");
         }
         match self.action {
+            Action::StashPrompt => return state.stash_size().err().map(|(_, reason)| reason),
+            Action::RestorePrompt if state.stash_len() == 0 => {
+                return Some("No stashed drafts. F10 also opens saved copies.");
+            }
+            Action::RestorePrompt => return state.restore_blocked(),
             Action::Native(Jobs) if !state.jobs_available() => {
                 return Some("Use Build mode when idle or during a regular parent turn.")
             }
@@ -319,6 +336,8 @@ impl Row {
             Action::Editor(super::editor_context::Action::Review, _) => {
                 "Preview saved file lines before including them in this draft."
             }
+            Action::StashPrompt => "Keep this prompt and staged files in memory for this workspace.",
+            Action::RestorePrompt => "Move the latest stash to the empty composer for editing.",
             Action::Setting(_) => "Open the setting without changing it.",
             Action::Locate(_) => "Find this exact session ID in the current workspace.",
             Action::OpenChats => "Search recent primary chats by title, ID or folder.",
@@ -355,6 +374,7 @@ impl Row {
 #[derive(Clone, PartialEq)]
 pub struct Palette {
     session: Uuid,
+    stash: super::state::stash::Stamp,
     pub(super) query: String,
     pub(super) rows: Vec<Row>,
     pub(super) selected: usize,
@@ -400,6 +420,7 @@ impl AppState {
         self.suppress_repeat = true;
         self.overlay = Overlay::Palette(Palette {
             session,
+            stash: self.stash_stamp(),
             query: String::new(),
             rows: Vec::new(),
             selected: 0,
@@ -533,11 +554,21 @@ impl AppState {
             ));
         }
         for (action, title, key) in [
+            (Action::StashPrompt, "Stash prompt", "F9"),
+            (
+                Action::RestorePrompt,
+                "Restore latest stashed prompt",
+                "Shift+F9",
+            ),
             (
                 Action::Stash,
                 "Browse stashed drafts and saved copies",
                 "F10",
             ),
+        ] {
+            add(Row::new(action, title, "Prompt", key));
+        }
+        for (action, title, key) in [
             (Action::Latest, "Follow latest message", "Ctrl+End"),
             (
                 Action::Previous,
@@ -695,6 +726,19 @@ impl AppState {
         if menu.invalid || row.blocked(self).is_some() {
             return Vec::new();
         }
+        if matches!(
+            row.action,
+            Action::Stash | Action::StashPrompt | Action::RestorePrompt
+        ) && menu.stash != self.stash_stamp()
+        {
+            self.close_overlay();
+            self.suppress_repeat = true;
+            self.push_notice(
+                super::state::NoticeKind::Warning,
+                "Draft or stash changed. Reopen the palette.",
+            );
+            return Vec::new();
+        }
         let row = row.clone();
         let session = menu.session;
         self.close_overlay();
@@ -795,6 +839,8 @@ impl AppState {
                 )
             }
             Action::Editor(action, id) => return self.editor_action(action, Some(id)),
+            Action::StashPrompt => self.stash_draft(),
+            Action::RestorePrompt => self.restore_stash(0),
             Action::Stash => self.open_stash(),
             Action::Latest => {
                 self.selected_tool = None;
