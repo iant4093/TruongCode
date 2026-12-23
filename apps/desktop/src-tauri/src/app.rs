@@ -10927,6 +10927,7 @@ async fn build_runtime(
         .with_mode(mode)
         .with_permission_mode(PermissionMode::Interactive);
     runtime_options.desktop_app_views = true;
+    runtime_options.desktop_mockups = true;
     if let Some(repository) = repository {
         runtime_options = runtime_options.with_repository(repository);
     }

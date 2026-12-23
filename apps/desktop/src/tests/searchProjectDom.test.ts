@@ -129,14 +129,14 @@ describe('project-scoped session search', () => {
     expect(titles()).toEqual(['Away', 'Here']);
     expect(document.querySelector('.session-result-row')?.textContent).toContain('A match');
     await click('.session-result-row');
-    expect(onPickReference).toHaveBeenCalledWith(b, historyOverview);
+    expect(onPickReference).toHaveBeenCalledWith(b, historyOverview, expect.any(Function));
     expect(onOpenSession).not.toHaveBeenCalled();
     await change(here);
     expect(titles()).toEqual([]);
     await settle();
     expect(titles()).toEqual(['Here']);
     await click('.session-result-row');
-    expect(onOpenSession).toHaveBeenCalledWith(a!.id);
+    expect(onOpenSession).toHaveBeenCalledWith(a, expect.any(Function));
   });
 
   it('retains a visible ID while text search fails and retries, then drops it on stale or hidden inventory', async () => {
@@ -174,6 +174,63 @@ describe('project-scoped session search', () => {
     await settle();
     expect(titles()).toEqual(['Here']);
     expect(options.onPickReference).not.toHaveBeenCalled();
+  });
+
+  it('removes a token-only namesake but retains notes and the verified reference in project searches', async () => {
+    const spoof = { ...a!, title: '(' + references.initialQuery + ')', title_matches: 1, message_matches: 0,
+      tool_matches: 0, snippets: [{ source: 'title', text: references.initialQuery, highlights: [] }] };
+    const note = { ...spoof, id: 'aaaaaaaa-1111-4111-8111-111111111111', title: 'See ' + references.initialQuery };
+    const onPickReference = vi.fn();
+    const onOpenSession = vi.fn();
+    find.mockResolvedValue([spoof, note]);
+    await show({ ...references, onPickReference, onOpenSession });
+    await settle();
+    expect(titles()).toEqual(['Away', note.title]);
+    const rows = document.querySelectorAll<HTMLButtonElement>('.session-result-row');
+    expect(rows[0]!.getAttribute('aria-label')).toContain('Exact ID');
+    expect(rows[1]!.getAttribute('aria-label')).toContain('Text match');
+    expect(rows[1]!.title).toContain('Text match');
+    scope().value = here;
+    await click('.session-result-row');
+    expect(onPickReference).not.toHaveBeenCalled();
+    await change(here);
+    await settle();
+    expect(titles()).toEqual([note.title]);
+    await click('.session-result-row');
+    expect(onOpenSession).toHaveBeenCalledExactlyOnceWith(note, expect.any(Function));
+    const current = onOpenSession.mock.calls[0]![1];
+    expect(current()).toBe(true);
+    await change(other);
+    await settle();
+    await change(here);
+    await settle();
+    expect(current()).toBe(false);
+  });
+
+  it('guards disclosed rows across foreground, context menu and secondary actions', async () => {
+    const canActivate = vi.fn(() => true);
+    const actions = {
+      onOpenSession: vi.fn(), onOpenSessionMenu: vi.fn(), onUnhide: vi.fn(), onUnarchive: vi.fn(),
+    };
+    await show({ canActivate, ...actions });
+    await click('.search-hidden-toggle');
+    await click('.search-archived-toggle:not(.search-hidden-toggle)');
+    await click('.session-result-row.is-hidden');
+    expect(actions.onOpenSession).toHaveBeenCalledExactlyOnceWith(hidden, expect.any(Function));
+    canActivate.mockReturnValue(false);
+    expect(actions.onOpenSession.mock.calls[0]![1]()).toBe(false);
+    await click('.session-result-row.is-archived');
+    await click('.session-result-unhide');
+    await click('.is-archived .session-result-unarchive');
+    const row = document.querySelector<HTMLElement>('.session-result-row')!;
+    await act(async () => {
+      row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    });
+    await key(row, 'F10', { shiftKey: true });
+    expect(actions.onOpenSession).toHaveBeenCalledTimes(1);
+    expect(actions.onOpenSessionMenu).not.toHaveBeenCalled();
+    expect(actions.onUnarchive).not.toHaveBeenCalled();
+    expect(actions.onUnhide).not.toHaveBeenCalled();
   });
 
   it('filters recents and their hidden and archived counts without a new search', async () => {
@@ -347,7 +404,7 @@ describe('a project outside the Home recents limit', () => {
     await settle();
     expect(titles()).toEqual(['Away']);
     await click('.session-result-row');
-    expect(options.onPickReference).toHaveBeenCalledWith(b, source);
+    expect(options.onPickReference).toHaveBeenCalledWith(b, source, expect.any(Function));
     await show({ ...typing, historyOverview: { ...source } });
     expect(titles()).toEqual([]);
     await change(here);

@@ -993,6 +993,7 @@ impl Host {
                 (!closed && *id != self.session_id)
                     || super::sessions::literal_id(query) == Some(*id)
             }),
+            Overlay::ToolOutput(menu) => menu.awaiting_copy_frame(),
             Overlay::Fast(review) => !review.visible,
             Overlay::PendingSteers(menu) => menu.screen.is_none(),
             Overlay::Media(menu) if menu.removing() => !menu.confirmation_visible,
@@ -1224,6 +1225,9 @@ impl Host {
                                 if link.screen!=Some(terminal.size()?) {
                                     link.screen=None;
                                 }
+                            }
+                            if let Overlay::ToolOutput(menu)=&mut self.state.overlay{
+                                menu.check_screen(terminal.size()?);
                             }
                             if self.state.lookup_screen.is_some(){
                                 self.state.check_lookup_screen(terminal.size()?);
@@ -1697,6 +1701,9 @@ impl Host {
             if let Some(link) = &mut self.state.tab_link {
                 link.screen = None;
             }
+            if let Overlay::ToolOutput(menu) = &mut self.state.overlay {
+                menu.invalidate_copy();
+            }
             self.state.tab_lookup_ticket = None;
             if let Overlay::Tabs { painted, .. } = &mut self.state.overlay {
                 *painted = None;
@@ -1903,6 +1910,13 @@ impl Host {
                             self.state.history_barrier = true;
                         }
                     }
+                    return true;
+                }
+                if !selected
+                    && !clipboard
+                    && matches!(self.state.overlay, Overlay::ToolOutput(_))
+                    && Box::pin(self.tool_page_from_key(key, super::clipboard::send_reviewed)).await
+                {
                     return true;
                 }
                 if self.state.timeline_menu().is_some()

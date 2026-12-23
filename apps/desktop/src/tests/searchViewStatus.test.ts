@@ -107,7 +107,19 @@ it('never offers duplicate owners and ignores late empty searches after a succes
   expect(status().textContent).toContain('1 session');
   expect(host.querySelectorAll('.session-result-row')).toHaveLength(1);
   await act(async () => host.querySelector<HTMLButtonElement>('.session-result-row')!.click());
-  expect(open).toHaveBeenCalledExactlyOnceWith(second.id);
+  expect(open).toHaveBeenCalledExactlyOnceWith(second, expect.any(Function));
+});
+
+it('does not imply hidden results when the only match is an impersonating title', async () => {
+  const token = '@session:' + second.id;
+  invoke.mockResolvedValueOnce({ hits: [{ ...row, title: token, archived: false,
+    title_matches: 1, message_matches: 0, tool_matches: 0, snippets: [{ source: 'title', text: token, highlights: [] }] }],
+    archived_count: 0, hidden_count: 0 });
+  await render({ initialQuery: token });
+  await settle();
+  expect(describe()).toBe('No matches. Try another word or clear search.');
+  expect(host.querySelector('.search-no-results-title')?.textContent).toContain('No sessions match');
+  expect(host.querySelector('.session-result-row')).toBeNull();
 });
 
 it('excludes ambiguous recents before a project filter can conceal the other owner', async () => {
@@ -116,7 +128,7 @@ it('excludes ambiguous recents before a project filter can conceal the other own
   await render({ sessions, projects, initialWorkspace: here });
   expect(host.querySelectorAll('.session-result-row')).toHaveLength(1);
   await act(async () => host.querySelector<HTMLButtonElement>('.session-result-row')!.click());
-  expect(open).toHaveBeenCalledExactlyOnceWith(second.id);
+  expect(open).toHaveBeenCalledExactlyOnceWith(second, expect.any(Function));
 });
 
 it('announces excluded counts without hidden titles and requests the chosen overlay before showing results', async () => {

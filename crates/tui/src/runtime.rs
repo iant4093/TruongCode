@@ -354,6 +354,8 @@ pub struct RuntimeOptions {
     pub snapshot_manager: Option<GitSnapshotManager>,
     /// Only desktop runtimes with an isolated renderer may offer MCP App views.
     pub desktop_app_views: bool,
+    /// Describe inert UI mockups only if the host renders them in chat.
+    pub desktop_mockups: bool,
 }
 
 impl RuntimeOptions {
@@ -371,6 +373,7 @@ impl RuntimeOptions {
             repository: None,
             snapshot_manager: None,
             desktop_app_views: false,
+            desktop_mockups: false,
         }
     }
 
@@ -619,6 +622,7 @@ pub struct Runtime {
     /// last. With no skills and no MCP instructions the prompt is unchanged
     /// from pre-T33 composition.
     pub system_prompt: String,
+    desktop_mockups: bool,
     /// Tool registry registered on every runner: all built-in tools (including
     /// the T81 `bash_output` / `bash_wait` / `bash_kill` background-shell tools)
     /// followed by the `skill` loader tool when skills are loaded (T33), then
@@ -754,6 +758,7 @@ impl Runtime {
             title_generation: self.title_generation.clone(),
             compaction_route: self.compaction_route.clone(),
             system_prompt: self.system_prompt.clone(),
+            desktop_mockups: self.desktop_mockups,
             tools: self.tools.clone(),
             foreground_shells: self.foreground_shells.clone(),
             file_tracker: self.file_tracker.clone(),
@@ -888,7 +893,11 @@ impl Runtime {
         // AGENTS.md). Connected MCP servers' `initialize` instructions (T57)
         // are appended after the MCP connect below, and the layered AGENTS.md
         // instructions always stay last.
-        let optimized_prompt = optimize_system_prompt(&loaded.system_prompt.content, &model.id);
+        let optimized_prompt = main_chat_base(
+            &loaded.system_prompt.content,
+            &model.id,
+            options.desktop_mockups,
+        );
         let skills = LiveSkillTool::new(loaded.paths.clone(), &loaded.skills);
         let section = if model.supports_tools == Some(false) {
             None
@@ -1061,6 +1070,7 @@ impl Runtime {
             title_generation,
             compaction_route,
             system_prompt,
+            desktop_mockups: options.desktop_mockups,
             tools,
             foreground_shells,
             file_tracker: Arc::new(InMemoryFileTracker::new()),
@@ -1978,7 +1988,11 @@ impl Runtime {
         model_id: &str,
         skills: Option<&str>,
     ) -> String {
-        let optimized = optimize_system_prompt(&self.loaded.system_prompt.content, model_id);
+        let optimized = main_chat_base(
+            &self.loaded.system_prompt.content,
+            model_id,
+            self.desktop_mockups,
+        );
         let with_skills = compose_system_prompt(&optimized, skills.unwrap_or_default());
         let with_background = compose_system_prompt(
             &with_skills,
@@ -2982,5 +2996,18 @@ fn windows_canonical_paths_keep_drive_unc_and_volume_roots() {
         let path = strip_verbatim_prefix(PathBuf::from(input));
         assert!(path.is_absolute(), "{}", path.display());
         assert_eq!(path, Path::new(expected));
+    }
+}
+
+// Keep the renderer hint outside model-specific overrides, custom agent
+// instructions and the CLI. It advertises no tools or extra permissions.
+pub(crate) const MOCKUP_HINT:&str="The user is in TruongCode desktop. For requested UI mockups, you can show a static illustration in a ui fence. Use plain text, two spaces per level, at most 120 parts, four nested frames and 32 words per line. Group parts with row, col, box, screen or phone. Other parts include title, text, item {done}, kv Label: value, button {primary}, field, chips, rule and arrow. Controls never perform actions.\n~~~ui\nscreen Settings\n  toggle {off} Alerts\n  button {primary} Save\n~~~";
+
+fn main_chat_base(prompt: &str, model_id: &str, mockups: bool) -> String {
+    let optimized = optimize_system_prompt(prompt, model_id);
+    if mockups {
+        compose_system_prompt(&optimized, MOCKUP_HINT)
+    } else {
+        optimized
     }
 }

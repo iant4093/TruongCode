@@ -199,3 +199,19 @@ describe('result navigation', () => {
     expect(document.activeElement).toBe(field());
   });
 });
+
+it('does not act on held, composing or modified result activation keys', async () => {
+  await search();
+  const first = rows()[0]!;
+  first.focus();
+  for (const init of [{ repeat: true }, { isComposing: true }, { keyCode: 229 },
+    { ctrlKey: true }, { metaKey: true }, { shiftKey: true }, { altKey: true }]) {
+    expect(key('Enter', init)).toBe(true);
+    expect(key(' ', init)).toBe(true);
+  }
+  expect(key('Enter')).toBe(false);
+  expect(key(' ')).toBe(false);
+  expect(key('Tab')).toBe(false);
+  expect(document.activeElement).toBe(first);
+  expect(onOpen).not.toHaveBeenCalled();
+});

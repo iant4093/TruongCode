@@ -8171,9 +8171,179 @@ fn terminal_tool_disclosure_and_clipped_inspection_follow_only_deliberate_clicks
     }
 }
 
+fn tool_output_fixture(
+    root: &Path,
+    term: &mut Pty,
+    mini: bool,
+) -> (
+    SqliteRepository,
+    opencode_storage::repository::SessionRecord,
+    Vec<Message>,
+) {
+    use opencode_core::MessagePart;
+    term.wait("RECENT_REPLY");
+    term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+    let paths =
+        ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+    let db = SqliteRepository::open(database_path(&paths)).unwrap();
+    let local = canonicalize_workspace(&paths.workspace_root).unwrap();
+    let session = db
+        .create_session(
+            &NewSession::new(normalize_path(&local), "fixture").with_title("BUILD_REPORT"),
+        )
+        .unwrap();
+    let output = format!(
+        "FIRST_WARNING\n{}LAST_COMPILER_ERROR",
+        "building step\n".repeat(92)
+    );
+    for (role, part) in [
+        (
+            Role::Assistant,
+            MessagePart::ToolCall {
+                call_id: "build".into(),
+                name: "bash".into(),
+                arguments: serde_json::json!({"command":"PRIVATE_ARGS"}),
+            },
+        ),
+        (
+            Role::Tool,
+            MessagePart::ToolResult {
+                call_id: "build".into(),
+                name: "bash".into(),
+                output,
+                is_error: true,
+                truncated: true,
+                documents: Vec::new(),
+                images: Vec::new(),
+            },
+        ),
+    ] {
+        let mut message = Message::text(session.id, role, "", session.created_at);
+        message.parts = vec![part];
+        db.append_message(&message).unwrap();
+    }
+    let original = db.load_messages(session.id).unwrap();
+    term.send(if mini { b"\x12" } else { b"\x0c" });
+    term.wait("sessions ·");
+    term.wait("\x1b[?25l");
+    term.send(b"\x1b[200~BUILD_REPORT\x1b[201~");
+    term.wait("BUILD_REPORT");
+    term.wait("\x1b[?25l");
+    term.send(b"\r");
+    term.wait("\x1b[?25h");
+    term.resize(28, 112);
+    term.wait_for_draft_frame("Ctrl+X O inspect");
+    assert!(!String::from_utf8_lossy(&term.bytes[..term.mark]).contains("LAST_COMPILER_ERROR"));
+    term.send(b"\x18");
+    term.wait_for_draft_frame("guide");
+
+    (db, session, original)
+}
+
+#[test]
+fn terminal_tool_page_copy_requires_a_visible_page_and_sends_only_its_bytes_in_both_layouts() {
+    // Don't include a raw escape sequence or its payload in failed-PTY logs.
+    #[track_caller]
+    fn read_frame(term: &mut Pty, needle: &str) {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            if let Some(i) = term.bytes[term.mark..]
+                .windows(needle.len())
+                .position(|s| s == needle.as_bytes())
+            {
+                term.mark += i + needle.len();
+                return;
+            }
+            assert!(
+                Instant::now() < deadline && term.child.try_wait().unwrap().is_none(),
+                "Missing private tool review frame."
+            );
+            term.pump();
+        }
+    }
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let flags: &[&str] = if mini {
+            &["mini", "--scrollback", "--replay-limit", "20"]
+        } else {
+            &["tui"]
+        };
+        let mut child = Pty::fixture_command(
+            root.path(),
+            "http://127.0.0.1:1",
+            flags,
+            None,
+            None,
+            None,
+            None,
+        );
+        // Force the review into the test-owned PTY. The child cannot touch
+        // the host pasteboard, and no bytes go to a real terminal.
+        child.env("SSH_CONNECTION", "test-only");
+        let mut term = Pty::attach(child, false);
+        let (db, session, original) = tool_output_fixture(root.path(), &mut term, mini);
+        let start = term.mark;
+        term.send(b"oo");
+        read_frame(&mut term, "Tool output");
+        read_frame(&mut term, "FIRST_WARNING");
+        read_frame(&mut term, "o Copy page");
+        read_frame(&mut term, "\x1b[?25l");
+        term.resize(16, 28);
+        read_frame(&mut term, "/ Find");
+        read_frame(&mut term, "\x1b[?25l");
+        term.send(b"o");
+        read_frame(&mut term, "\x1b[?25l");
+        term.resize(22, 92);
+        read_frame(&mut term, "o Copy page");
+        read_frame(&mut term, "\x1b[?25l");
+        term.send(b"\x1b[200~o\x1b[201~o");
+        read_frame(&mut term, "\x1b[?25l");
+        term.resize(20, 96);
+        read_frame(&mut term, "o Copy page");
+        read_frame(&mut term, "\x1b[?25l");
+        assert!(!String::from_utf8_lossy(&term.bytes[start..term.mark]).contains("\x1b]52;"));
+        term.send(b"o");
+        read_frame(&mut term, "Copy sent to terminal.");
+        read_frame(&mut term, "\x1b[?25l");
+        term.send(b"\x1b");
+        read_frame(&mut term, "Ctrl+X O inspect");
+        read_frame(&mut term, "\x1b[?25h");
+        term.shutdown();
+        let private = String::from_utf8_lossy(&term.bytes[start..]);
+        assert!(!private.contains("PRIVATE_ARGS"));
+        assert_eq!(private.matches("\x1b]52;").count(), 1);
+        let payload = private
+            .split_once("\x1b]52;c;")
+            .unwrap()
+            .1
+            .split_once('\x07')
+            .unwrap()
+            .0;
+        let decoded = opencode_core::decode_base64(payload).unwrap();
+        // Twenty terminal rows minus the title, count, and shortcut bar.
+        let expected = format!("FIRST_WARNING{}", "\nbuilding step".repeat(16));
+        assert!(
+            decoded == expected.as_bytes(),
+            "Only the displayed output may be copied."
+        );
+        let public = Pty::primary(&term.bytes);
+        for hidden in [
+            payload,
+            "\x1b]52;",
+            "o Copy page",
+            "Copy sent to terminal.",
+            "FIRST_WARNING",
+            "LAST_COMPILER_ERROR",
+            "PRIVATE_ARGS",
+        ] {
+            assert!(!public.contains(hidden));
+        }
+        assert_eq!(db.load_messages(session.id).unwrap(), original);
+    }
+}
+
 #[test]
 fn terminal_tool_output_shows_and_finds_the_private_failure_past_the_inline_cap() {
-    use opencode_core::MessagePart;
     for mini in [true, false] {
         let root = tempfile::tempdir().unwrap();
         let url = "http://127.0.0.1:1";
@@ -8182,64 +8352,7 @@ fn terminal_tool_output_shows_and_finds_the_private_failure_past_the_inline_cap(
         } else {
             Pty::launch_mode(root.path(), url, &["tui"], None, None)
         };
-        term.wait("RECENT_REPLY");
-        term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
-        let paths = ConfigPaths::from_roots(
-            root.path().join("config"),
-            root.path().join("data"),
-            root.path().join("project"),
-        );
-        let db = SqliteRepository::open(database_path(&paths)).unwrap();
-        let local = canonicalize_workspace(&paths.workspace_root).unwrap();
-        let session = db
-            .create_session(
-                &NewSession::new(normalize_path(&local), "fixture").with_title("BUILD_REPORT"),
-            )
-            .unwrap();
-        let output = format!(
-            "FIRST_WARNING\n{}LAST_COMPILER_ERROR",
-            "building step\n".repeat(92)
-        );
-        for (role, part) in [
-            (
-                Role::Assistant,
-                MessagePart::ToolCall {
-                    call_id: "build".into(),
-                    name: "bash".into(),
-                    arguments: serde_json::json!({"command":"PRIVATE_ARGS"}),
-                },
-            ),
-            (
-                Role::Tool,
-                MessagePart::ToolResult {
-                    call_id: "build".into(),
-                    name: "bash".into(),
-                    output,
-                    is_error: true,
-                    truncated: true,
-                    documents: Vec::new(),
-                    images: Vec::new(),
-                },
-            ),
-        ] {
-            let mut message = Message::text(session.id, role, "", session.created_at);
-            message.parts = vec![part];
-            db.append_message(&message).unwrap();
-        }
-        let original = db.load_messages(session.id).unwrap();
-        term.send(if mini { b"\x12" } else { b"\x0c" });
-        term.wait("sessions ·");
-        term.wait("\x1b[?25l");
-        term.send(b"\x1b[200~BUILD_REPORT\x1b[201~");
-        term.wait("BUILD_REPORT");
-        term.wait("\x1b[?25l");
-        term.send(b"\r");
-        term.wait("\x1b[?25h");
-        term.resize(28, 112);
-        term.wait_for_draft_frame("Ctrl+X O inspect");
-        assert!(!String::from_utf8_lossy(&term.bytes[..term.mark]).contains("LAST_COMPILER_ERROR"));
-        term.send(b"\x18");
-        term.wait_for_draft_frame("guide");
+        let (db, session, original) = tool_output_fixture(root.path(), &mut term, mini);
         let start = term.mark;
         term.send(b"o");
         term.wait("Tool output");

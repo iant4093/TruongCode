@@ -426,7 +426,9 @@ import { PinFolderDialog, type PinControls, type PinDialog } from './components/
 import { movePin, type PinDestination, type PinGesture, type PinTarget } from './lib/pinOrder';
 import { editPinFolders, samePin, type PinEdit, type PinFolder, type PinOwner } from './lib/pinFolders';
 import { SearchView } from './components/SearchView';
-import { matchesSearchMessage, searchPreferenceIds, type SearchTarget } from './lib/search';
+import {
+  matchesSearchMessage, searchOwnerMatches, searchPreferenceIds, type SearchOwner, type SearchTarget,
+} from './lib/search';
 import { SessionTabsStrip } from './components/SessionTabsStrip';
 import { TabSectionDialog, type TabSectionTarget } from './components/TabSectionDialog';
 import { TabSnoozeDialog, returnTime, type SnoozeChoice } from './components/TabMenu';
@@ -12113,8 +12115,8 @@ export function App() {
       restoredTab?: ClosedTab;
       backgroundTab?: BackgroundTab;
       homeResult?: HomeSession;
-      searchMatch?: { target: SearchTarget; current: () => boolean; fromSwitcher?: boolean };
-      projectResult?: { row: HomeSession; source: HomeOverview };
+      searchMatch?: { target: SearchOwner | SearchTarget; current: () => boolean; fromSwitcher?: boolean };
+      projectResult?: { row: HomeSession; source: HomeOverview; current?: () => boolean };
     } = {},
   ) {
     const fromMention = options.fromMention === true;
@@ -12147,6 +12149,7 @@ export function App() {
     const search = options.searchMatch;
     if (search && (search.target.sessionId !== sessionId || !search.current())) return;
     const project = options.projectResult;
+    if (project?.current && !project.current()) return;
     const candidate = project?.row ?? quick;
     const restoring = !!project && options.restoreArchived === true;
     // A navigation history entry also uses the clean "unavailable" error.
@@ -12216,7 +12219,8 @@ export function App() {
         expectedWorkspace: expected.workspace, expectedCreatedAt: expected.createdAt,
       });
       if (link && replyMount.current !== mount) return;
-      if ((link || background || candidate || search) && expected && !matchesRestoredSnapshot(snapshot, sessionId, expected)) {
+      if (((link || background || candidate || search) && expected && !matchesRestoredSnapshot(snapshot, sessionId, expected)) ||
+          ((search || project?.current) && snapshot.sessions.filter((row) => row.id === sessionId).length !== 1)) {
         throw new Error('This chat has moved or changed.');
       }
       if (restored && expected) {
@@ -12249,11 +12253,10 @@ export function App() {
         snapshot.busy,
         snapshot.running_session_id ?? null,
       );
-      if (search) transcriptPlaces.forget(snapshot.workspace_path, [sessionId]);
+      if (search && 'messageId' in search.target) transcriptPlaces.forget(snapshot.workspace_path, [sessionId]);
       // The native open has already switched workspaces. Keep its session
       // but discard the jump if the user changed the query while it loaded.
-      const jump = search && ref.current.pendingSessionId === sessionId && search.current() &&
-        snapshot.sessions.filter((row) => row.id === sessionId).length === 1 &&
+      const jump = search && 'messageId' in search.target && ref.current.pendingSessionId === sessionId && search.current() &&
         matchesSearchMessage(search.target, snapshot.messages) ? search.target : undefined;
       update((s) => ({
         ...s,
@@ -22764,24 +22767,33 @@ export function App() {
       projects={visibleOverview?.workspace_path === board.workspacePath ? visibleOverview.projects : undefined}
       historyOverview={state.overview?.workspace_path === board.workspacePath ? state.overview : undefined}
       historyBoard={board}
-      onOpenMatch={(target, validQuery) => {
-        const current = () => {
-          const cur = ref.current;
-          const stored = readSessionState();
-          return cur.view === 'search' && cur.searchFocusSignal === state.searchFocusSignal &&
-            cur.composerOwner === state.composerOwner && cur.preferences.activeTabId === state.preferences.activeTabId &&
-            !cur.questions.pending.length && !cur.secretRequests.pending.length && !currentPermission(cur.board.permissions) &&
-            !cur.sessionUi.hidden.includes(target.sessionId) && !cur.sessionUi.archived.includes(target.sessionId) &&
-            !cur.pendingDelete?.hiddenIds.includes(target.sessionId) && !previousHidden.current.includes(target.sessionId) &&
-            !!stored && !stored.hidden.includes(target.sessionId) && !stored.archived.includes(target.sessionId) && validQuery();
-        };
+      canActivate={(row) => {
+        const cur = ref.current;
+        const stored = readSessionState();
+        const { id } = row;
+        // Only a row explicitly displayed under the corresponding filter
+        // can be opened hidden or archived. Read through a storage-event race.
+        const agrees = (ids: readonly string[], expected: readonly string[]) =>
+          searchPreferenceIds(ids).includes(id) === expected.includes(id);
+        return cur.view === 'search' && cur.searchFocusSignal === state.searchFocusSignal &&
+          cur.composerOwner === state.composerOwner && cur.preferences.activeTabId === state.preferences.activeTabId &&
+          cur.board.workspacePath === state.board.workspacePath && cur.overview === state.overview && !cur.workspaceBusy &&
+          !cur.questions.pending.length && !cur.secretRequests.pending.length && !currentPermission(cur.board.permissions) &&
+          !cur.pendingDelete?.hiddenIds.includes(id) && !previousHidden.current.includes(id) &&
+          !!stored && agrees(cur.sessionUi.hidden, searchOverlay.hiddenIds) && agrees(stored.hidden, searchOverlay.hiddenIds) &&
+          agrees(cur.sessionUi.archived, searchOverlay.archivedIds) && agrees(stored.archived, searchOverlay.archivedIds) &&
+          searchOwnerMatches(row, cur.board, cur.overview);
+      }}
+      onOpenSession={(row, current) => {
+        const target = { sessionId: row.id, workspace: row.workspace_path, createdAt: row.created_at };
+        void handleOpenSession(row.id, { searchMatch: { target, current } });
+      }}
+      onOpenMatch={(target, current) => {
         void handleOpenSession(target.sessionId, { searchMatch: { target, current } });
       }}
-      onPickReference={(row, source) => {
-        const cur = ref.current;
-        if (cur.view !== 'search' || cur.searchFocusSignal !== state.searchFocusSignal ||
-            cur.composerOwner !== state.composerOwner || cur.overview !== source) return;
-        void handleOpenSession(row.id, { projectResult: { row, source } });
+      onPickReference={(row, source, current) => {
+        if (ref.current.overview !== source) return;
+        void handleOpenSession(row.id, { projectResult: { row, source, current } });
       }}
       hiddenEmptyIds={hiddenEmptyIds}
       initialWorkspace={state.searchInitialWorkspace}
@@ -22797,7 +22809,6 @@ export function App() {
       runningSessionId={runningSessionId}
       runningSessionIds={runningSessionIds}
       pendingDeletedIds={pendingDeletedIds}
-      onOpenSession={(sessionId) => void handleOpenSession(sessionId)}
       onBackground={openBackgroundTab}
       onUnarchive={handleUnarchiveSession}
       onUnhide={handleUnhideSession}

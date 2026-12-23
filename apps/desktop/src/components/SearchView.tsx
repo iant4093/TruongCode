@@ -26,7 +26,8 @@ import { useSearchRecents } from '../lib/searchRecents';
 import { useResultKeys } from '../lib/sessionResultKeys';
 import { searchHomeSessions } from '../lib/home';
 import type { HomeBoard } from '../lib/homeQuick';
-import { parseSessionReference, referenceMatch } from '../lib/sessionReference';
+import { normalizeSessionId, parseSessionMention } from '../lib/sessionMentions';
+import { mentionSearchHits, parseSessionReference, referenceMatch } from '../lib/sessionReference';
 import {
   SEARCH_DEBOUNCE_MS,
   SEARCH_QUERY_MAX_CHARS,
@@ -62,7 +63,10 @@ const NO_PROJECTS: ProjectDto[] = [];
 // even if changing the project filter would hide the conflicting owner.
 function uniqueSessions<T extends HomeSession>(rows: readonly T[], keep: (row: T) => boolean) {
   const counts = new Map<string, number>();
-  for (const row of rows) counts.set(row.id, (counts.get(row.id) ?? 0) + 1);
+  for (const row of rows) {
+    const id = normalizeSessionId(row.id) ?? row.id;
+    counts.set(id, (counts.get(id) ?? 0) + 1);
+  }
   return rows.filter((row) => row.parent_id === null && counts.get(row.id) === 1 && keep(row));
 }
 
@@ -89,6 +93,7 @@ export function SearchView({
   runningSessionIds = [],
   hiddenIds = NO_SESSION_IDS,
   pendingDeletedIds = NO_SESSION_IDS,
+  canActivate,
   onOpenSession,
   onOpenMatch,
   onBackground,
@@ -103,7 +108,7 @@ export function SearchView({
   /** Unfiltered Home snapshot for detecting when other projects filled the list. */
   historyOverview?: HomeOverview;
   historyBoard?: HomeBoard;
-  onPickReference?: (row: HomeSession, source: HomeOverview) => void;
+  onPickReference?: (row: HomeSession, source: HomeOverview, current: () => boolean) => void;
   hiddenEmptyIds?: readonly string[];
   initialWorkspace?: string;
   loading: boolean;
@@ -129,7 +134,8 @@ export function SearchView({
   hiddenIds?: readonly string[];
   /** T31: pending-delete ids — always omitted until the undo window settles. */
   pendingDeletedIds?: readonly string[];
-  onOpenSession: (sessionId: string) => void;
+  canActivate?: (row: HomeSession) => boolean;
+  onOpenSession: (row: HomeSession, current: () => boolean) => void;
   onOpenMatch?: (target: SearchTarget, current: () => boolean) => void;
   onBackground?: BackgroundOpen;
   /** Restore an archived session from a "Show archived" result row. */
@@ -160,6 +166,7 @@ export function SearchView({
   const [retryNonce, setRetryNonce] = useState(0);
   const [historyRetry, setHistoryRetry] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const scopeRef = useRef<HTMLSelectElement>(null);
   const statusId = useId();
   const resultKeys = useResultKeys();
   const appliedSignal = useRef<number | null>(null);
@@ -307,16 +314,17 @@ export function SearchView({
     () => searchHomeSessions(candidates, '', pinnedIds),
     [candidates, pinnedIds],
   );
+  const mention = searching ? parseSessionMention(trimmed) : null;
   const textHits = useMemo(
     () =>
-      visibleSearchHits(rawHits, {
+      mentionSearchHits(visibleSearchHits(rawHits, {
         archivedIds,
         hiddenIds,
         pinnedIds,
         showArchived,
         showHidden,
-      }),
-    [rawHits, archivedIds, hiddenIds, pinnedIds, showArchived, showHidden],
+      }), mention),
+    [rawHits, archivedIds, hiddenIds, pinnedIds, showArchived, showHidden, mention],
   );
   // An exact copied ID is available immediately from visible metadata.
   // Keep full-text matches (including snippets for that chat), with no
@@ -335,27 +343,33 @@ export function SearchView({
     });
   }, [id, sessions, history, workspace, historyOverview, historyBoard, onPickReference, loading, error,
     archivedIds, hiddenIds, pendingDeletedIds, pendingSet]);
-  const sameId = direct ? searchReady?.hits.filter((hit) => hit.id === direct.id) : undefined;
+  const sameId = direct ? searchReady?.hits.filter((hit) => normalizeSessionId(hit.id) === direct.id) : undefined;
   const hit = sameId?.[0];
-  const reference = !hit ? direct : sameId?.length === 1 && hit.parent_id === null &&
+  const reference = !hit ? direct : sameId?.length === 1 && hit.id === direct?.id && hit.parent_id === null &&
     hit.workspace_path === direct?.workspace_path && hit.created_at === direct.created_at ? hit : null;
   const visibleHits: (HomeSession | SessionSearchHit)[] = direct
     ? [...(reference ? [reference] : []), ...textHits.filter((row) => row.id !== direct.id)] : textHits;
+  // Read the actual controls too. Pointer and key events can arrive
+  // between a native edit and React replacing its previous result rows.
+  function currentRow(row: HomeSession) {
+    return !!inputRef.current?.isConnected && inputRef.current.value === query &&
+      (scopeRef.current?.value ?? '') === workspace && !unavailable &&
+      (!workspace || row.workspace_path === workspace) && (canActivate?.(row) ?? true);
+  }
   function choose(row: HomeSession | SessionSearchHit, snippet = 0) {
+    const sequence = searchSeq.current;
+    const current = () => searchSeq.current === sequence && currentRow(row);
     if (row === reference && historyOverview && onPickReference) {
-      onPickReference(row, historyOverview);
+      onPickReference(row, historyOverview, current);
       return;
     }
     const target = onOpenMatch && 'match_count' in row && !hiddenSet.has(row.id) && !archivedSet.has(row.id) &&
       searchTarget(row, trimmed, snippet);
     if (!target || !onOpenMatch) {
-      onOpenSession(row.id);
+      onOpenSession(row, current);
       return;
     }
-    const sequence = searchSeq.current;
-    const current = () => searchSeq.current === sequence && !!inputRef.current?.isConnected &&
-      inputRef.current.value.trim() === target.query;
-    if (current()) onOpenMatch(target, current);
+    onOpenMatch(target, current);
   }
 
   const hasResults = !unavailable && (filtering ? visibleHits : recents).some((row) => row.id !== pendingSessionId);
@@ -384,7 +398,7 @@ export function SearchView({
     (searchReady?.counts ? showArchived || hitsArchivedCount === 0 : rawHits.every((hit) => hiddenSet.has(hit.id)));
   const allSearchMatchesFiltered =
     visibleHits.length === 0 &&
-    (rawHits.length > 0 || hitsArchivedCount > 0 || hitsHiddenCount > 0) &&
+    ((!showArchived && hitsArchivedCount > 0) || (!showHidden && hitsHiddenCount > 0)) &&
     !allSearchMatchesArchived &&
     !allSearchMatchesHidden;
 
@@ -458,6 +472,7 @@ export function SearchView({
           <h1 className="search-title">Search sessions</h1>
           {(options.size > 0 || unavailable) && (
             <select
+              ref={scopeRef}
               className="settings-select search-project-select"
               aria-label="Search in project"
               title={unavailable ? 'Project unavailable' : workspace || 'All projects'}
@@ -603,7 +618,8 @@ export function SearchView({
                         muted={mutedIds.includes(session.id)}
                         running={runningIdSet.has(session.id)}
                         hidden={hiddenSet.has(session.id)}
-                        onOpen={onOpenSession}
+                        canActivate={() => pendingSessionId === null && currentRow(session)}
+                        onOpen={() => choose(session)}
                         onBackground={onBackground}
                         onUnarchive={onUnarchive}
                         onUnhide={onUnhide}
@@ -698,6 +714,8 @@ export function SearchView({
                       running={runningIdSet.has(hit.id)}
                       hidden={hiddenSet.has(hit.id)}
                       search={'match_count' in hit ? hit : undefined}
+                      matchKind={hit === reference ? 'Exact ID' : mention ? 'Text match' : undefined}
+                      canActivate={() => pendingSessionId === null && currentRow(hit)}
                       onOpen={() => choose(hit)}
                       onPickSnippet={onOpenMatch ? (index) => choose(hit, index) : undefined}
                       onBackground={onBackground}

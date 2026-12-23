@@ -16,6 +16,7 @@ import {
   highlightSegments,
   matchCountLabel,
   matchesSearchMessage,
+  searchOwnerMatches,
   searchTarget,
   normalizeSearchQuery,
   searchCharCount,
@@ -25,6 +26,7 @@ import {
   sourceLabel,
   visibleSearchHits,
 } from '../lib/search';
+import { mentionSearchHits } from '../lib/sessionReference';
 import { assistantMessage, MESSAGE_ID, MESSAGE_ID_2, SESSION_ID, SESSION_ID_2, textPart, userMessage } from './fixtures';
 
 const NOW = new Date(2026, 11, 15, 12, 0, 0).getTime();
@@ -480,5 +482,50 @@ describe('bounded session search filters', () => {
     expect(() => checkedSearchPage({ ...result, hits: [archived], archived_count: 0 }, all)).toThrow();
     expect(() => checkedSearchPage({ ...result, hits: [archived], hidden_count: 0 }, all)).toThrow();
     expect(checkedSearchPage({ ...result, hits: [archived] }, all).counts?.archivedRows).toEqual([SESSION_ID_2]);
+  });
+});
+
+describe('search hit identity', () => {
+  const row = hit({ id: 'abcd0001-1111-4111-8111-1234567890ab' });
+  const other = hit({ id: SESSION_ID, workspace_path: '/other' });
+  const board = { workspacePath: row.workspace_path, sessions: [row], activeSession: row };
+  const overview = {
+    workspace_path: board.workspacePath, sessions: [row, other],
+    projects: [row, other].map(({ workspace_path: path }) => ({ path, name: 'App', session_count: 1, updated_at: NOW })),
+  };
+
+  it('allows current and older remote rows, rejecting reused, duplicate and conflicting owners', () => {
+    expect(searchOwnerMatches(row, board, overview)).toBe(true);
+    expect(searchOwnerMatches(other, board, overview)).toBe(true);
+    expect(searchOwnerMatches({ ...other, id: SESSION_ID_2 }, board, overview)).toBe(true);
+    expect(searchOwnerMatches({ ...row, id: SESSION_ID_2 }, board, overview)).toBe(false);
+    expect(searchOwnerMatches(other, board, { ...overview, workspace_path: '/moved' })).toBe(false);
+    for (const value of [row, { ...row, id: row.id.toUpperCase() }]) {
+      expect(searchOwnerMatches(row, board, { ...overview, sessions: [...overview.sessions, value] })).toBe(false);
+      expect(searchOwnerMatches(row, { ...board, sessions: [row, value] }, overview)).toBe(false);
+    }
+    for (const patch of [
+      { parent_id: SESSION_ID }, { workspace_path: '/other' }, { workspace_path: '/../other' },
+      { created_at: NaN }, { created_at: NOW }, { id: 'malformed' }, { id: row.id.toUpperCase() },
+    ]) expect(searchOwnerMatches({ ...row, ...patch }, board, overview)).toBe(false);
+  });
+
+  it('keeps note titles and real text snippets without offering a lookalike as an ID match', () => {
+    const token = '@session:' + row.id;
+    const named = hit({ title: 'See ' + token });
+    const title = snippet({ source: 'title', text: token });
+    const message = snippet({ text: 'Mentioned ' + token, message_id: MESSAGE_ID });
+    const tool = snippet({ source: 'tool', text: 'Result of ' + token });
+    for (const name of [token, token.toUpperCase(), token.repeat(2), ' \u200b(' + token + ')\u200e']) {
+      const spoof = hit({ title: name, id: SESSION_ID, snippets: [title] });
+      expect(mentionSearchHits([spoof, named], row.id)).toEqual([named]);
+      expect(mentionSearchHits([spoof], null)).toEqual([spoof]);
+      expect(mentionSearchHits([{ ...spoof, snippets: [title, snippet()] }], row.id)).toEqual([]);
+      const found = mentionSearchHits([{ ...spoof, snippets: [title, message] }], row.id);
+      expect(found).toEqual([{ ...spoof, title_matches: 0, match_count: 1, snippets: [message] }]);
+      expect(searchTarget(found[0]!, token)?.messageId).toBe(MESSAGE_ID);
+      const result = { ...spoof, message_matches: 0, tool_matches: 2, snippets: [title, tool] };
+      expect(mentionSearchHits([result], row.id)).toEqual([{ ...result, title_matches: 0, snippets: [tool] }]);
+    }
   });
 });

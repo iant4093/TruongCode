@@ -684,6 +684,15 @@ impl Pointer {
     }
 }
 
+// Only the most recent complete paint can authorize copying. Retain
+// positions and a change detector here, never a second copy of the text.
+#[derive(Clone, PartialEq)]
+struct PaintedPage {
+    screen: Size,
+    range: Range<usize>,
+    stamp: u64,
+}
+
 #[derive(Clone, PartialEq)]
 pub struct Menu {
     source: Source,
@@ -700,6 +709,8 @@ pub struct Menu {
     pub(super) occurrence: usize,
     pub(super) count: usize,
     pub(super) invalid: bool,
+    copy: Option<PaintedPage>,
+    pub(super) copy_note: Option<&'static str>,
 }
 
 impl fmt::Debug for Menu {
@@ -754,7 +765,103 @@ impl Menu {
             occurrence: 0,
             count: 0,
             invalid: false,
+            copy: None,
+            copy_note: None,
         })
+    }
+
+    fn visible_page(&self, screen: Size) -> Option<PaintedPage> {
+        if self.finding
+            || self.invalid
+            || self.copy_note.is_some()
+            || self.width + 2 != usize::from(screen.width)
+            || self.page + 3 != usize::from(screen.height)
+        {
+            return None;
+        }
+        let end = self.top.checked_add(self.page)?.min(self.rows.len());
+        let rows = self.rows.get(self.top..end)?;
+        let range = rows.first()?.start..rows.last()?.end;
+        let text = self.body.get(range.clone())?;
+        if text.len() > super::clipboard::MAX_BYTES || text.trim().is_empty() {
+            return None;
+        }
+        // Soft wraps are contiguous. The only bytes between hard lines
+        // may be their actual newline. Never include a clipped row.
+        let mut last = range.start;
+        for row in rows {
+            let line = self.body.get(row.clone())?;
+            if !matches!(self.body.get(last..row.start)?, "" | "\n")
+                || line.contains('\n')
+                || ratatui::text::Span::raw(line).width() > self.width
+            {
+                return None;
+            }
+            last = row.end;
+        }
+        let mut stamp = DefaultHasher::new();
+        self.source.stamp.hash(&mut stamp);
+        rows.hash(&mut stamp);
+        text.hash(&mut stamp);
+        Some(PaintedPage {
+            screen,
+            range,
+            stamp: stamp.finish(),
+        })
+    }
+
+    pub(super) fn paint_copy(&mut self, screen: Size) -> bool {
+        self.copy = self.visible_page(screen);
+        self.copy.is_some()
+    }
+
+    pub(super) fn invalidate_copy(&mut self) {
+        self.copy = None;
+        self.copy_note = None;
+    }
+
+    pub(super) fn check_screen(&mut self, size: Size) {
+        if self
+            .copy
+            .as_ref()
+            .is_some_and(|receipt| receipt.screen != size)
+        {
+            self.invalidate_copy();
+        }
+    }
+
+    pub(super) fn awaiting_copy_frame(&self) -> bool {
+        self.copy.is_none() && !self.finding && !self.invalid && self.copy_note.is_none()
+    }
+
+    pub(super) fn copy_key(&self, key: KeyEvent) -> bool {
+        self.copy.is_some()
+            && !self.finding
+            && key.kind == KeyEventKind::Press
+            && key.code == KeyCode::Char('o')
+            && key.modifiers.is_empty()
+    }
+
+    pub(super) fn reviewed_page(
+        &self,
+        state: &AppState,
+        guard: &Guard,
+    ) -> Result<Zeroizing<String>, &'static str> {
+        let shown = self.copy.as_ref().ok_or(STALE)?;
+        if self.visible_page(shown.screen).as_ref() != Some(shown) {
+            return Err(STALE);
+        }
+        // Re-run the original, bounded disclosure against the same in-memory
+        // pair and current protection rules. No spill or history fetch.
+        let current = Self::prepare(state, self.source.clone(), guard)?;
+        if current.body != self.body {
+            return Err(STALE);
+        }
+        let text = self.body.get(shown.range.clone()).ok_or(STALE)?;
+        if !guard.safe(text) || !guard.safe(&Zeroizing::new(text.replace('\n', ""))) {
+            return Err(PRIVATE);
+        }
+        Ok(Zeroizing::new(text.to_owned()))
     }
 
     fn max(&self) -> usize {
@@ -802,6 +909,7 @@ impl Menu {
     }
 
     pub(super) fn scroll(&mut self, delta: isize) {
+        self.invalidate_copy();
         self.top = self.top.saturating_add_signed(delta).min(self.max());
     }
 
@@ -829,6 +937,7 @@ impl Menu {
     }
 
     pub(super) fn append(&mut self, text: &str) {
+        self.invalidate_copy();
         if !self.finding {
             return;
         }
@@ -879,6 +988,7 @@ impl AppState {
         let Overlay::ToolOutput(menu) = &mut self.overlay else {
             return;
         };
+        menu.invalidate_copy();
         let plain = (key.modifiers - KeyModifiers::SHIFT).is_empty();
         let ctrl = key.modifiers == KeyModifiers::CONTROL;
         let press = key.kind == KeyEventKind::Press;

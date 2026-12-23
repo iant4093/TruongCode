@@ -537,6 +537,7 @@ async fn runtime_injects_mcp_instructions_into_provider_request_and_keeps_agents
     assert!(section.contains("## MCP server: demo"));
     assert!(section.contains(MCP_INSTRUCTION));
     assert!(runtime.system_prompt.contains("## MCP server: demo"));
+    assert!(!runtime.system_prompt.contains("For requested UI mockups"));
     let mcp_position = runtime
         .system_prompt
         .find("## MCP server: demo")

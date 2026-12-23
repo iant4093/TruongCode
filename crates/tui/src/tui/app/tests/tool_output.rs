@@ -1743,3 +1743,292 @@ mod pointer {
         endpoint.shutdown();
     }
 }
+
+#[tokio::test]
+async fn tool_page_copy_is_discoverable_only_when_the_whole_action_is_visible() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    setup(&mut host).await;
+    let _ = draw(&mut host);
+    open(&mut host).await;
+    let frame = draw(&mut host);
+    assert!(frame.contains("o Copy page"), "{frame}");
+    let narrow = fork_picker::draw(&mut host, 25, 12);
+    assert!(narrow.contains("/ Find") && !narrow.contains("Copy"));
+    let _ = draw(&mut host);
+    key(&mut host, KeyCode::Char('/')).await;
+    let searching = draw(&mut host);
+    assert!(!searching.contains("o Copy page"));
+    key(&mut host, KeyCode::Char('o')).await;
+    assert_eq!(current(&host).query.as_str(), "o");
+    assert_eq!(host.state.composer.text(), "Unsent, stay here");
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+async fn tool_page_press(host: &mut Host, event: KeyEvent) -> Option<String> {
+    let mut text = None;
+    let accepted = host
+        .tool_page_from_key(event, async |value| {
+            assert!(text.replace(value.to_owned()).is_none());
+            Ok("Copied to clipboard.")
+        })
+        .await;
+    assert!(text.is_none() || accepted);
+    text
+}
+
+fn tool_page_key() -> KeyEvent {
+    KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE)
+}
+
+#[tokio::test]
+async fn tool_page_copy_sends_only_the_visible_lines_once_and_leaves_the_draft_intact() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        if mini {
+            host.state.mini_replay = Some(20);
+        }
+        setup(&mut host).await;
+        let sid = host.session_id;
+        let saved = host.runtime.repository.load_messages(sid).unwrap();
+        let _ = draw(&mut host);
+        open(&mut host).await;
+        assert!(host.awaiting_confirmation_frame());
+        assert!(tool_page_press(&mut host, tool_page_key()).await.is_none());
+        let top = fork_picker::draw(&mut host, 78, 8);
+        assert!(
+            top.contains("o Copy page") && top.contains("step 003") && !top.contains("step 004")
+        );
+        assert!(!host.awaiting_confirmation_frame());
+        let got = tool_page_press(&mut host, tool_page_key()).await.unwrap();
+        assert_eq!(got, lines().lines().take(5).collect::<Vec<_>>().join("\n"));
+        assert!(tool_page_press(&mut host, tool_page_key()).await.is_none());
+        let confirmed = fork_picker::draw(&mut host, 78, 8);
+        assert!(confirmed.contains("Copied to clipboard.") && !confirmed.contains("o Copy page"));
+        assert!(!format!("{:?}", current(&host)).contains("COMPILER"));
+        key(&mut host, KeyCode::End).await;
+        assert!(tool_page_press(&mut host, tool_page_key()).await.is_none());
+        let bottom = fork_picker::draw(&mut host, 78, 8);
+        assert!(bottom.contains("o Copy page") && bottom.contains("LAST_DIAGNOSTIC"));
+        let got = tool_page_press(&mut host, tool_page_key()).await.unwrap();
+        assert_eq!(got, lines().lines().skip(89).collect::<Vec<_>>().join("\n"));
+        assert!(!got.contains("SYNTHETIC_ARGUMENT_NOT_OUTPUT"));
+        key(&mut host, KeyCode::Esc).await;
+        assert!(host.state.overlay.is_none());
+        assert_eq!(host.state.composer.text(), "Unsent, stay here");
+        assert_eq!(host.runtime.repository.load_messages(sid).unwrap(), saved);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn tool_page_copy_preserves_hard_lines_wrapped_graphemes_and_redactions_without_hidden_bytes()
+{
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let lead = "x".repeat(38);
+    let two_rows = "界".repeat(38);
+    let start = format!("{lead}{two_rows}");
+    let private = "Authorization: PRIVATE_SENTINEL";
+    let last = "OK\tcafe\u{301} 😀";
+    append(
+        &host,
+        "mixed",
+        format!("{start}\n{private}\n\n{last}"),
+        false,
+    );
+    host.load_session(host.session_id).await;
+    let _ = draw(&mut host);
+    open(&mut host).await;
+    let first = fork_picker::draw(&mut host, 40, 6);
+    assert!(first.contains("o Copy page") && !first.contains("private"));
+    assert_eq!(
+        tool_page_press(&mut host, tool_page_key()).await.as_deref(),
+        Some(start.as_str())
+    );
+    key(&mut host, KeyCode::Down).await;
+    let mid = fork_picker::draw(&mut host, 40, 6);
+    assert!(mid.contains("[private line omitted]") && !mid.contains("PRIVATE_SENTINEL"));
+    assert_eq!(
+        tool_page_press(&mut host, tool_page_key()).await.unwrap(),
+        format!("{two_rows}\n[private line omitted]")
+    );
+    key(&mut host, KeyCode::End).await;
+    let end = fork_picker::draw(&mut host, 40, 6);
+    assert!(!end.contains("PRIVATE_SENTINEL") && end.contains("[private line omitted]"));
+    let got = tool_page_press(&mut host, tool_page_key()).await.unwrap();
+    assert_eq!(got, "[private line omitted]\n\nOK    cafe\u{301} 😀");
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn tool_page_copy_rechecks_pair_visibility_policy_geometry_and_fresh_physical_keys() {
+    use crossterm::event::KeyEventKind;
+    use opencode_core::permission::{PermissionAction, PermissionRequest};
+    let provider = MockAnthropic::start().await;
+    for case in [
+        "resize",
+        "geometry",
+        "focus",
+        "paste",
+        "scroll",
+        "search",
+        "repeat",
+        "release",
+        "ctrl",
+        "altgr",
+        "narrow",
+        "height",
+        "busy",
+        "owner",
+        "archive",
+        "hidden",
+        "changed_policy",
+        "agent",
+        "new_secret",
+        "mutation",
+        "unpaired",
+        "altered",
+        "permission",
+        "wrong_model",
+        "invalid_bounds",
+        "worker",
+    ] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        setup(&mut host).await;
+        let _ = draw(&mut host);
+        open(&mut host).await;
+        assert!(draw(&mut host).contains("o Copy page"));
+        let mut input = tool_page_key();
+        match case {
+            "resize" => {
+                host.handle_terminal_event(Event::Resize(33, 11)).await;
+            }
+            "geometry" => {
+                let Overlay::ToolOutput(menu) = &mut host.state.overlay else {
+                    unreachable!()
+                };
+                menu.check_screen(ratatui::layout::Size::new(40, 10));
+            }
+            "focus" => {
+                host.handle_terminal_event(Event::FocusLost).await;
+            }
+            "paste" => {
+                host.handle_terminal_event(Event::Paste("o".into())).await;
+            }
+            "scroll" => key(&mut host, KeyCode::Down).await,
+            "search" => key(&mut host, KeyCode::Char('/')).await,
+            "repeat" => input.kind = KeyEventKind::Repeat,
+            "release" => input.kind = KeyEventKind::Release,
+            "ctrl" => input.modifiers = KeyModifiers::CONTROL,
+            "altgr" => input.modifiers = KeyModifiers::CONTROL | KeyModifiers::ALT,
+            "narrow" => {
+                let _ = fork_picker::draw(&mut host, 30, 20);
+            }
+            "height" => {
+                let _ = fork_picker::draw(&mut host, 95, 5);
+            }
+            "busy" => host.state.busy = true,
+            "owner" => host.session_id = Uuid::new_v4(),
+            "archive" => host
+                .runtime
+                .repository
+                .set_session_archived(host.session_id, true)
+                .unwrap(),
+            "hidden" => host.state.view.hide_tool_details = true,
+            "changed_policy" => fixture.write_global_config("[permissions]\nread='deny'\n"),
+            "agent" => host.state.active_agent = Some("changed".into()),
+            "new_secret" => {
+                host.secret_store
+                    .set(
+                        &host.runtime.workspace_root,
+                        "NEW_API_KEY",
+                        "LAST_DIAGNOSTIC",
+                        EnvSecretScope::Project,
+                    )
+                    .unwrap();
+            }
+            "mutation" => {
+                let item = host
+                    .state
+                    .transcript
+                    .iter_mut()
+                    .find_map(|entry| match entry {
+                        TranscriptEntry::Tool(card) => Some(card),
+                        _ => None,
+                    })
+                    .unwrap();
+                item.output.push('x');
+            }
+            "unpaired" => host.state.paired_outputs.clear(),
+            "altered" => {
+                let Overlay::ToolOutput(menu) = &mut host.state.overlay else {
+                    unreachable!()
+                };
+                menu.body.replace_range(..2, "XX");
+            }
+            "invalid_bounds" => {
+                let Overlay::ToolOutput(menu) = &mut host.state.overlay else {
+                    unreachable!()
+                };
+                menu.rows[2].start += 1;
+            }
+            "permission" => host.state.present_permission(PermissionRequest {
+                id: Uuid::new_v4(),
+                session_id: host.session_id,
+                action: PermissionAction::Read,
+                target: "file".into(),
+                description: None,
+            }),
+            "wrong_model" => host.state.model_id = "another".into(),
+            "worker" => host.state.worker_parent = Some(Uuid::new_v4()),
+            _ => unreachable!(),
+        }
+        assert!(tool_page_press(&mut host, input).await.is_none(), "{case}");
+        assert_eq!(host.state.composer.text(), "Unsent, stay here", "{case}");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+#[tokio::test]
+async fn tool_page_copy_enforces_the_clipboard_budget_and_keeps_failures_out_of_chat() {
+    let provider = MockAnthropic::start().await;
+    let limit = crate::tui::clipboard::MAX_BYTES;
+    for n in [limit, limit + 1] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        append(&host, "bounded", "x".repeat(n), false);
+        host.load_session(host.session_id).await;
+        host.state.composer.set_text("keep me");
+        let _ = draw(&mut host);
+        open(&mut host).await;
+        let large = fork_picker::draw(&mut host, 1026, 78);
+        assert_eq!(large.contains("o Copy page"), n == limit);
+        let copied = tool_page_press(&mut host, tool_page_key()).await;
+        assert_eq!(copied.as_deref().map(str::len), (n == limit).then_some(n));
+        key(&mut host, KeyCode::Home).await;
+        let first = fork_picker::draw(&mut host, 52, 8);
+        assert!(first.contains("o Copy page"));
+        let before = host.state.transcript.len();
+        assert!(
+            host.tool_page_from_key(tool_page_key(), async |text| {
+                assert_eq!(text.len(), 250);
+                Err(std::io::Error::other("PRIVATE_IO_DETAIL"))
+            })
+            .await
+        );
+        let failed = draw(&mut host);
+        assert!(failed.contains("Clipboard unavailable.") && !failed.contains("PRIVATE_IO_DETAIL"));
+        assert_eq!(host.state.transcript.len(), before);
+        assert_eq!(host.state.composer.text(), "keep me");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

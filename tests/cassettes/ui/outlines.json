@@ -1,0 +1,152 @@
+[
+  {
+    "name": "Two alternatives",
+    "source": "row\n  col\n    box Current\n      title Usage\n      kv Cost: {done} $1.50 · October\n  arrow\n  screen New\n    toggle {off} Autosave\n    button {primary} Confirm",
+    "error": 0
+  },
+  {
+    "name": "Phone thread",
+    "source": "phone Inbox\r\n  from Ada\r\n  say You {voice}: Hello: Ada · 09:27\r\n    tools read, grep\r\n  field Your message\r\n",
+    "error": 0
+  },
+  {
+    "name": "Details",
+    "source": "box\n  text Cells\n  rule\n  item {working} Refresh · #32\n  chips cache, UI, a:b",
+    "error": 0
+  },
+  {
+    "name": "Heading with spaces",
+    "source": "  \n\nbox  Header   \n  title  Next  ",
+    "error": 0
+  },
+  {
+    "name": "Four frames and nested chat",
+    "source": "row\n  col\n    box\n      phone\n        say Kit:\n          tools read",
+    "error": 0
+  },
+  {
+    "name": "Plain code stays text",
+    "source": "text <img src=x> **hi**\nkv File: C:\\src\nchips {new}, old\ntext [go](https://example.com)",
+    "error": 0
+  },
+  {
+    "name": "Non-Latin labels",
+    "source": "kv 開始時刻: {予定} 9時 · 予定\nsay Павел: 👩‍💻\nbutton 送信",
+    "error": 0
+  },
+  {
+    "name": "Status",
+    "source": "toggle {on} Share\nitem {working on it} Done\nfield\nrule",
+    "error": 0
+  },
+  {
+    "name": "Blank",
+    "source": "\n  \n",
+    "error": 1
+  },
+  {
+    "name": "Odd indent",
+    "source": "screen My page\n title Hello",
+    "error": 2
+  },
+  {
+    "name": "Skipped parent",
+    "source": "row\n    box",
+    "error": 2
+  },
+  {
+    "name": "Tab",
+    "source": "row\n\tcol",
+    "error": 2
+  },
+  {
+    "name": "Nonbreaking indent",
+    "source": "row\n  col",
+    "error": 2
+  },
+  {
+    "name": "First line",
+    "source": "\n  box",
+    "error": 2
+  },
+  {
+    "name": "Under leaf",
+    "source": "text Hello\n  text More",
+    "error": 2
+  },
+  {
+    "name": "Conversation children",
+    "source": "phone\n  say You: Hi\n    item read",
+    "error": 3
+  },
+  {
+    "name": "Too deep",
+    "source": "row\n  col\n    box\n      screen\n        phone",
+    "error": 5
+  },
+  {
+    "name": "Wrong switch",
+    "source": "toggle {yes} Reopen",
+    "error": 1
+  },
+  {
+    "name": "Missing speaker",
+    "source": "say {voice}: ok",
+    "error": 1
+  },
+  {
+    "name": "Missing colon",
+    "source": "say Hello",
+    "error": 1
+  },
+  {
+    "name": "Missing key",
+    "source": "kv : 30",
+    "error": 1
+  },
+  {
+    "name": "Missing value",
+    "source": "kv N: {done}",
+    "error": 1
+  },
+  {
+    "name": "Missing text",
+    "source": "text {quiet}",
+    "error": 1
+  },
+  {
+    "name": "Invalid rule",
+    "source": "rule something",
+    "error": 1
+  },
+  {
+    "name": "Empty arrow required",
+    "source": "arrow {ok}",
+    "error": 1
+  },
+  {
+    "name": "Typo",
+    "source": "screen\n  togle {on} Lights",
+    "error": 2
+  },
+  {
+    "name": "Inherited key",
+    "source": "constructor constructor",
+    "error": 1
+  },
+  {
+    "name": "Terminal escape",
+    "source": "text \u001b[31m",
+    "error": 1
+  },
+  {
+    "name": "Spoofed direction",
+    "source": "text Example‮",
+    "error": 1
+  },
+  {
+    "name": "Blank separator then bad child",
+    "source": "col\n\n  chips One, two\n    text Under",
+    "error": 4
+  }
+]

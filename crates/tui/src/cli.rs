@@ -138,6 +138,7 @@ pub mod shell_completions;
 pub mod stats;
 mod stdin;
 pub mod transfer;
+mod ui_outline;
 pub mod wizard;
 pub mod worktree;
 
@@ -169,6 +170,12 @@ pub struct Cli {
     /// Print shell completions and exit without opening a project.
     #[arg(long, global = true, value_enum, value_name = "SHELL")]
     pub completions: Option<shell_completions::Shell>,
+    /// Validate UI mockups in a Markdown reply or a standalone outline. Use - for stdin.
+    #[arg(long, exclusive = true, value_name = "FILE|-")]
+    pub check_ui: Option<PathBuf>,
+    /// Print assistant UI mockup syntax and examples, optionally for one part.
+    #[arg(long, exclusive = true, value_name = "PART", num_args = 0..=1)]
+    pub ui_skill: Option<Option<String>>,
     /// Short alias for --version.
     #[arg(short = 'v', global = true, action = clap::ArgAction::Version, hide = true)]
     pub short_version: Option<bool>,
@@ -813,6 +820,12 @@ pub async fn run(cli: Cli) -> i32 {
     if cli.wizard {
         eprintln!("Use the interactive command wizard before running this command.");
         return EXIT_ERROR;
+    }
+    if let Some(path) = cli.check_ui {
+        return ui_outline::check(&path);
+    }
+    if let Some(name) = cli.ui_skill {
+        return ui_outline::guide(name.as_deref());
     }
     if let Some(shell) = cli.completions {
         return match shell_completions::generate(shell, &mut io::stdout().lock()) {

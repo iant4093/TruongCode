@@ -9,6 +9,7 @@ pub(super) fn draw(frame: &mut Frame, menu: &mut Menu) {
     let bar = theme.base().bg(theme.surface);
     let muted = bar.fg(theme.muted);
     if area.width < 22 || area.height < 6 {
+        menu.invalidate_copy();
         frame.render_widget(Paragraph::new("Resize · Esc back").style(muted), area);
         return;
     }
@@ -57,6 +58,11 @@ pub(super) fn draw(frame: &mut Frame, menu: &mut Menu) {
         ]);
         frame.render_widget(Paragraph::new(line), row(offset as u16 + 2));
     }
+    const COPY_HINT: &str = "/ Find · Esc back · o Copy page";
+    let fits = Span::raw(COPY_HINT).width() <= width;
+    if !fits {
+        menu.invalidate_copy();
+    }
     let hint = if menu.invalid {
         "One safe line up to 128 characters".to_owned()
     } else if menu.finding {
@@ -73,12 +79,21 @@ pub(super) fn draw(frame: &mut Frame, menu: &mut Menu) {
         let room = width.saturating_sub(5 + count.len() + Span::raw(keys).width());
         let query = super::file_paths::tail(&menu.query, room);
         format!("{count} / {query}▏{keys}")
+    } else if let Some(note) = menu.copy_note {
+        format!("{note} · Esc back")
+    } else if fits && menu.paint_copy(area.as_size()) {
+        COPY_HINT.to_owned()
     } else {
         "/ Find · Esc back".to_owned()
     };
     frame.render_widget(
-        Paragraph::new(format!(" {}", truncate_display(&hint, width)))
-            .style(bar.fg(theme.accent_soft)),
+        Paragraph::new(format!(" {}", truncate_display(&hint, width))).style(bar.fg(
+            if menu.copy_note.is_some() {
+                theme.text
+            } else {
+                theme.accent_soft
+            },
+        )),
         row(area.height - 1),
     );
 }

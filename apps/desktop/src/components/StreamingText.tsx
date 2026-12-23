@@ -29,7 +29,7 @@ type Props = ComponentProps<typeof MarkdownView> & { streaming: boolean; run?: s
 /** React text children rewrite the growing text node, collapsing the user's
  * selection. Keep a live preview until the final Markdown can replace it. */
 export const StreamingText = memo(function StreamingText({ streaming, run, ...markdown }: Props) {
-  const { text } = markdown;
+  const { text, uiPreviews = false } = markdown;
   const root = useRef<HTMLDivElement>(null);
   const preview = useRef<StreamingMarkdown | null>(null);
   const [retain, setRetain] = useState(streaming);
@@ -43,8 +43,8 @@ export const StreamingText = memo(function StreamingText({ streaming, run, ...ma
     // A correction or resync can replace a response wholesale. Never
     // transfer a selection to another passage based on offsets alone.
     let view = preview.current;
-    if (!view || view.root !== el || !view.append(text, run)) {
-      view = preview.current = new StreamingMarkdown(el);
+    if (!view || view.root !== el || view.uiPreviews !== uiPreviews || !view.append(text, run)) {
+      view = preview.current = new StreamingMarkdown(el, uiPreviews);
       view.append(text, run);
     }
     if (streaming && !retain) setRetain(true);
@@ -61,7 +61,7 @@ export const StreamingText = memo(function StreamingText({ streaming, run, ...ma
     };
     el.ownerDocument.addEventListener('selectionchange', release);
     return clear;
-  }, [streaming, retain, text, run]);
+  }, [streaming, retain, text, run, uiPreviews]);
 
   return streaming || retain
     ? <div ref={root} className="md-streaming" data-find-message-id={markdown.findMessageId} />

@@ -22,6 +22,12 @@ use zeroize::Zeroizing;
 
 const UNAVAILABLE: &str = "Folder unavailable or changed. Nothing copied.";
 
+enum CopySurface {
+    Composer,
+    Timeline,
+    ToolPage,
+}
+
 impl Host {
     // Another client can archive or move this chat while it is still
     // on screen. Check identity and the primary chat's archive state.
@@ -124,7 +130,7 @@ impl Host {
             && self.directory_owner()
             && self.directory_policy_current()
             && self
-                .copy_guard_for(true)
+                .copy_guard_for(CopySurface::Timeline)
                 .is_ok_and(|guard| guard.automatic(&source.text))
             && self.timeline_revision_current()
     }
@@ -239,16 +245,54 @@ impl Host {
         true
     }
 
-    fn copy_guard(&self) -> Result<Guard, &'static str> {
-        self.copy_guard_for(false)
+    // Called directly from the terminal, never through synthetic effects.
+    // Do not clear the user's draft or persist a clipboard notice in the chat.
+    pub(super) async fn tool_page_from_key(
+        &mut self,
+        key: KeyEvent,
+        send: impl AsyncFnOnce(&str) -> std::io::Result<&'static str>,
+    ) -> bool {
+        let Overlay::ToolOutput(menu) = &self.state.overlay else {
+            return false;
+        };
+        if !menu.copy_key(key) {
+            return false;
+        }
+        let page = self
+            .copy_guard_for(CopySurface::ToolPage)
+            .and_then(|guard| menu.reviewed_page(&self.state, &guard));
+        self.state.suppress_repeat = true;
+        let note = match page {
+            Ok(text) => send(&text).await.unwrap_or("Clipboard unavailable."),
+            Err(_) => "Page unavailable or changed.",
+        };
+        if let Overlay::ToolOutput(menu) = &mut self.state.overlay {
+            menu.invalidate_copy();
+            menu.copy_note = Some(note);
+        }
+        true
     }
 
-    fn copy_guard_for(&self, timeline: bool) -> Result<Guard, &'static str> {
+    fn copy_guard(&self) -> Result<Guard, &'static str> {
+        self.copy_guard_for(CopySurface::Composer)
+    }
+
+    fn copy_guard_for(&self, surface: CopySurface) -> Result<Guard, &'static str> {
         let state = &self.state;
-        let foreground = if timeline {
-            state.timeline_menu().is_some()
-        } else {
-            state.overlay.is_none()
+        let foreground = match surface {
+            CopySurface::Timeline => state.timeline_menu().is_some(),
+            CopySurface::Composer => state.overlay.is_none(),
+            CopySurface::ToolPage => {
+                !state.selection.active()
+                    && !state.clipboard_barrier
+                    && !state.history_barrier
+                    && state.active_agent == self.active_agent
+                    && state.mode == self.runner.mode()
+                    && state.model_id == self.runner.config().model.id
+                    && state.displayed_tool_output().is_some()
+                    && self.owns_tool_output()
+                    && self.directory_policy_current()
+            }
         };
         const STALE: &str = "Copy requires an idle, visible chat. Your draft was kept.";
         if self.quitting

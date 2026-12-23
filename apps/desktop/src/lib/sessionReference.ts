@@ -1,4 +1,4 @@
-import type { HomeOverview, HomeSession } from '../contract';
+import type { HomeOverview, HomeSession, SessionSearchHit } from '../contract';
 import { closedOwner } from './closedTabHistory';
 import { searchHomeSessions } from './home';
 import type { HomeBoard } from './homeQuick';
@@ -54,6 +54,26 @@ export function referenceFirst(matches: HomeSession[], row: HomeSession | null):
   return row ? [row, ...matches.filter((item) => item.id !== row.id)] : matches;
 }
 
+function descriptiveTitle(title: string, id: string) {
+  return /[\p{L}\p{N}]/u.test(title.toLowerCase().replaceAll(SESSION_MENTION_PREFIX + id, ''));
+}
+
+/** Full-text results may include an unrelated chat whose entire title
+ * copies the token. Keep real matches in its transcript, where the reader
+ * can see what they're choosing, never that title alone. */
+export function mentionSearchHits(rows: SessionSearchHit[], id: string | null) {
+  if (!id) return rows;
+  const token = SESSION_MENTION_PREFIX + id;
+  return rows.flatMap(row => {
+    if (!row.title.toLowerCase().includes(token) || descriptiveTitle(row.title, id)) return [row];
+    const snippets = row.snippets.filter(item =>
+      ((item.source === 'message' && row.message_matches > 0) || (item.source === 'tool' && row.tool_matches > 0)) &&
+      item.text.toLowerCase().includes(token));
+    if (!snippets.length) return [];
+    return [{ ...row, snippets, title_matches: 0, match_count: Math.min(999, row.message_matches + row.tool_matches) }];
+  });
+}
+
 export function matchSessionTitles(
   rows: readonly HomeSession[], query: string, pinned: readonly string[], inventory?: ReferenceInventory,
 ) {
@@ -63,9 +83,8 @@ export function matchSessionTitles(
   if (!id) return referenceFirst(titles, reference);
   // A chat named after a copied token must never stand in for its owner.
   // Keep real notes mentioning it available for a deliberate title search.
-  const token = SESSION_MENTION_PREFIX + id;
   const excluded = inventory ? new Set([...inventory.hidden, ...inventory.pending, ...inventory.archived]) : null;
   const notes = titles.filter(row => row.parent_id === null && normalizeSessionId(row.id) !== id && !excluded?.has(row.id) &&
-    /[\p{L}\p{N}]/u.test(row.title.toLowerCase().replaceAll(token, '')));
+    descriptiveTitle(row.title, id));
   return referenceFirst(notes, reference);
 }

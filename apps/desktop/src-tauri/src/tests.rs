@@ -26350,6 +26350,8 @@ async fn custom_primary_agent_runs_the_main_turn_with_override_prompt_tools_and_
         system.contains("COACH_CUSTOM_PROMPT_MARKER"),
         "custom body was sent"
     );
+    assert_eq!(system.matches("For requested UI mockups").count(), 1);
+    assert!(system.find("For requested UI mockups") < system.find("COACH_CUSTOM_PROMPT_MARKER"));
     assert!(
         system.contains("DESKTOP_AGENTS_MARKER_LAST"),
         "AGENTS stayed in the prompt"
@@ -26445,6 +26447,7 @@ async fn custom_primary_agent_runs_the_main_turn_with_override_prompt_tools_and_
     assert_eq!(main_non_title.len(), 1, "Build ran on the chat provider");
     assert_eq!(request_model(&main_non_title[0]), TEST_MODEL);
     let build_system = request_system_text(&main_non_title[0]);
+    assert_eq!(build_system.matches("For requested UI mockups").count(), 1);
     assert!(
         !build_system.contains("COACH_CUSTOM_PROMPT_MARKER"),
         "Build has no coach body"

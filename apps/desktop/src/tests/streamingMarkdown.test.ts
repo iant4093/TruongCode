@@ -78,3 +78,81 @@ describe('completed streaming paragraphs', () => {
     expect(many.view.tail.data).toBe(source.slice(paragraphs * 'word\n\n'.length));
   });
 });
+
+
+describe('live assistant UI sketches', () => {
+  function stream() {
+    const root = document.createElement('div');
+    const view = new StreamingMarkdown(root, true);
+    let text = '';
+    const add = (delta: string, selected?: Text) => {
+      text += delta;
+      expect(view.append(text)).toBe(true);
+      return view.promote(node => node === selected);
+    };
+    return { root, view, add };
+  }
+
+  it('only adds complete parts across split delimiters, CRLF, Unicode and partial lines', () => {
+    const { root, view, add } = stream();
+    const first = 'Here is **one**.\n\n\x60\x60\x60ui\r\nscreen Account\r\n';
+    for (const c of first) add(c);
+    const screen = root.querySelector('.ui-screen');
+    expect(root.querySelector('strong')?.textContent).toBe('one');
+    expect(screen?.textContent).toBe('Account');
+    add('  item {done} Signed ');
+    expect(root.querySelector('.ui-item')).toBeNull();
+    for (const c of 'in · 🏠\r\n  toggle {off} Email\n') add(c);
+    expect(root.querySelector('.ui-screen')).toBe(screen);
+    expect(screen?.querySelector('.ui-detail')?.textContent).toBe('🏠');
+    expect(screen?.querySelector('.ui-switch-off')?.textContent).toBe('Off');
+    expect(view.tail.data).toBe('');
+    add('\x60\x60\x60\nNow _two_.\n\nAfter');
+    expect(root.querySelector('em')?.textContent).toBe('two');
+    expect(view.tail.data).toBe('After');
+    expect(root.querySelector('em')?.compareDocumentPosition(screen!)! & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
+    expect(root.querySelectorAll('button, a, input, img, [style],[tabindex]')).toHaveLength(0);
+  });
+
+  it('retains an existing selection while later lines invalidate the sketch, then restores every byte', () => {
+    const { root, view, add } = stream();
+    const first = '~~~ui\nbox Status\n  title First\n';
+    expect(add(first, view.tail)).toBe(false);
+    expect(root.children).toHaveLength(0);
+    expect(add('')).toBe(true);
+    const title = root.querySelector('.ui-title span')!.firstChild as Text;
+    expect(add('  unsupported action\n', title)).toBe(false);
+    expect(add('  field Later\n~~~\n', title)).toBe(false);
+    expect(root.contains(title)).toBe(true);
+    expect(add('')).toBe(true);
+    expect(view.tail.data).toBe(first + '  unsupported action\n  field Later\n~~~\n');
+    expect(root.children).toHaveLength(0);
+  });
+
+  it('holds nested literal examples raw and rejects over-budget lines and depth', () => {
+    for (const source of [
+      '~~~~md\n~~~ui\nbox Literal\n~~~\n~~~~\n',
+      '> Quote\n\n~~~ui\nbox Example\n',
+      '~~~ui\nbox\n  text ' + 'x'.repeat(2200),
+      '~~~ui\nbox\n  box\n    box\n      box\n        box\n',
+      '~~~ui\n' + 'rule\n'.repeat(121),
+      '~~~ui\ntext safe\n  item hidden\n',
+      '~~~ui\nbox\n  title x\u202e\n',
+    ]) {
+      const { root, view, add } = stream();
+      expect(add(source)).toBe(true);
+      expect(root.querySelector('.ui-sketch')).toBeNull();
+      expect(view.tail.data).toBe(source);
+    }
+  });
+
+  it('preserves sibling order and never promotes a ninth fence in the same reply', () => {
+    const { root, view, add } = stream();
+    const fences = Array.from({ length: 9 }, (_, i) => '~~~ui\nbox ' + i + '\n~~~\n');
+    add(fences.join(''));
+    expect(Array.from(root.querySelectorAll('.ui-box'), n => n.textContent)).toEqual(
+      Array.from({ length: 8 }, (_, i) => String(i)),
+    );
+    expect(view.tail.data).toBe(fences[8]);
+  });
+});

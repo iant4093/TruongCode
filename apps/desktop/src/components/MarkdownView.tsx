@@ -19,6 +19,7 @@
 // stays an ordinary code block instead of rendering or erroring early.
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { FC, MouseEvent } from 'react';
+import { enableUiPreviews } from '../lib/uiPreview';
 import { observeCodeBlocks } from '../lib/codeBlocks';
 import { copyToClipboard } from '../lib/clipboard';
 import {
@@ -58,7 +59,8 @@ const MarkdownViewImpl: FC<{
    * becomes a diagram.
    */
   mermaid?: boolean | 'closed';
-}> = ({ text, findMessageId, sessionLinks, onOpenSessionLink, navigation, previewTab, mermaid = false }) => {
+  uiPreviews?: boolean;
+}> = ({ text, findMessageId, sessionLinks, onOpenSessionLink, navigation, previewTab, mermaid = false, uiPreviews = false }) => {
   const [appearanceTick, setAppearanceTick] = useState(0);
   const [pageTick, setPageTick] = useState(0);
   const timers = useRef<Set<number>>(new Set());
@@ -123,6 +125,7 @@ const MarkdownViewImpl: FC<{
     };
     const render = (source: string) => renderMarkdown(source, {
       ...renderOptions,
+      uiPreviews,
       sessionMention,
       highlight(code, lang) {
         const language = bundledLanguage(lang);
@@ -154,7 +157,7 @@ const MarkdownViewImpl: FC<{
         }
       : { kind: 'single' as const, html: render(text) };
     return { rendered, hasSyntax, paged, chips, pending: [...missing].sort().join(' ') };
-  }, [text, renderOptions, mermaid, appearanceTick]);
+  }, [text, renderOptions, mermaid, uiPreviews, appearanceTick]);
 
   // Default WebKit Tab can skip anchors and exit the dialog. Only assign
   // tab stops to sanitized links the file preview recognizes. Leave the
@@ -220,6 +223,11 @@ const MarkdownViewImpl: FC<{
 
   // A re-highlight of the same Markdown keeps local choices. Replacing the
   // text, Markdown mode or workspace starts with the applicable defaults.
+  const sourceViews = useMemo(() => new Set<number>(), [text, mermaid, uiPreviews, navigation?.workspace]);
+  useLayoutEffect(() => {
+    if (uiPreviews && root.current) return enableUiPreviews(root.current, sourceViews);
+  }, [uiPreviews, rendered, sourceViews]);
+
   const overrides = useMemo(() => new Map<number, boolean>(), [text, mermaid, navigation?.workspace]);
   useLayoutEffect(() => {
     if (root.current) return observeCodeBlocks(root.current, overrides);

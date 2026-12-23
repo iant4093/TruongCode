@@ -15,6 +15,7 @@
 import { Marked } from 'marked';
 import type { Token, TokenizerAndRendererExtension, Tokens, TokensList } from 'marked';
 import DOMPurify, { type Config } from 'dompurify';
+import { maxOutlineBytes } from './uiOutline';
 import { isPlainLanguage, normalizeLanguage } from './highlight';
 import { SESSION_MENTION_PREFIX, matchSessionMentionAtStart } from './sessionMentions';
 import { fileTargetLabel, replyTarget } from './fileNavigation';
@@ -25,6 +26,8 @@ export type HighlightFn = (code: string, lang: string) => string | null;
 export interface MarkdownOptions {
   /** Optional synchronous highlighter; absent/`null` result → plain code. */
   highlight?: HighlightFn;
+  /** Enable inert sketches only for complete assistant reply fences. */
+  uiPreviews?: boolean;
   /**
    * T44: render `@session:<uuid>` tokens outside code as clickable session
    * chips. Omit to keep the original plain-text behavior (tests, callers
@@ -269,6 +272,7 @@ export function renderCodeBlock(
   rawLang: string,
   highlight?: HighlightFn,
   complete = true,
+  uiCandidate = false,
 ): string {
   const lang = normalizeLanguage(rawLang);
   const label = lang.length > 0 ? lang.toUpperCase() : 'TEXT';
@@ -288,7 +292,7 @@ export function renderCodeBlock(
     body = `<pre class="md-code-plain"><code>${escapeHtml(code)}</code></pre>`;
   }
   return (
-    `<div class="md-code" data-lang="${safeLang}">` +
+    `<div class="md-code" data-lang="${safeLang}"${uiCandidate ? ' data-ui-outline' : ''}>` +
     `<div class="md-code-head">` +
     `<span class="md-code-lang">${escapeHtml(label)}</span>` +
     (complete ? '<button type="button" class="md-code-wrap" data-code-wrap hidden ' +
@@ -322,7 +326,10 @@ export function renderMarkdown(source: string, options: MarkdownOptions = {}): s
       },
       code({ text, lang, raw }) {
         const code = codeBlockSource(raw, text);
-        return renderCodeBlock(code.text, lang ?? '', highlight, code.complete);
+        const preview = !!options.uiPreviews && code.complete && lang?.trim() === 'ui' &&
+          code.text.length <= maxOutlineBytes &&
+          !/[\p{Cc}\p{Bidi_Control}]/u.test(code.text.replaceAll('\n', ''));
+        return renderCodeBlock(code.text, lang ?? '', preview ? undefined : highlight, code.complete, preview);
       },
       link({ href, title, tokens }) {
         linkDepth++;

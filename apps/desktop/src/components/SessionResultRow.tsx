@@ -20,8 +20,8 @@ import {
   MessageSquare,
   Pin,
 } from 'lucide-react';
-import type { MouseEvent } from 'react';
-import { RESULT_KEYS } from '../lib/sessionResultKeys';
+import type { MouseEvent, SyntheticEvent } from 'react';
+import { resultFieldBlocked, RESULT_KEYS } from '../lib/sessionResultKeys';
 import { backgroundGesture } from '../lib/tabBackground';
 import type { HomeSession, SessionSearchHit } from '../contract';
 import type { ContextMenuPoint } from '../lib/contextMenu';
@@ -72,6 +72,8 @@ export function SessionResultRow({
   running = false,
   hidden = false,
   search,
+  matchKind,
+  canActivate,
   onOpen,
   onPickSnippet,
   onBackground,
@@ -95,6 +97,8 @@ export function SessionResultRow({
   hidden?: boolean;
   /** T24 full-text hit: match count + snippets rendered under the title line. */
   search?: Pick<SessionSearchHit, 'match_count' | 'snippets'>;
+  matchKind?: 'Exact ID' | 'Text match';
+  canActivate?: () => boolean;
   onOpen: (sessionId: string) => void;
   onPickSnippet?: (index: number) => void;
   onBackground?: BackgroundOpen;
@@ -118,6 +122,16 @@ export function SessionResultRow({
     ? `Open in background tab with ${mac ? '⌘' : 'Ctrl'}-click, middle-click, or the action menu (Shift+F10).`
     : undefined;
 
+  // The row, snippet, secondary action and context menu must all
+  // refer to the still-visible result, including keyboard activation.
+  function guard(event: SyntheticEvent<HTMLElement>) {
+    if (canActivate && (resultFieldBlocked(event.currentTarget) || !canActivate())) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  }
+  const prefix = matchKind ? matchKind + ' — ' : '';
+
   function choose(event: MouseEvent<HTMLButtonElement>) {
     if (event.defaultPrevented) return;
     if (onBackground && backgroundGesture(event, mac)) {
@@ -140,6 +154,19 @@ export function SessionResultRow({
       }${unread ? ' is-unread' : ''}${muted ? ' is-muted' : ''}${running ? ' is-running' : ''}${
         hasSnippets ? ' has-snippets' : ''
       }`}
+      onClickCapture={guard}
+      onAuxClickCapture={guard}
+      onContextMenuCapture={guard}
+      onKeyDownCapture={(event) => {
+        if (!canActivate) return;
+        const menu = event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10');
+        if (!menu && event.key !== 'Enter' && event.key !== ' ') return;
+        if (event.repeat || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 ||
+            event.altKey || event.metaKey || event.ctrlKey || (!menu && event.shiftKey)) {
+          event.preventDefault();
+          event.stopPropagation();
+        } else guard(event);
+      }}
       onContextMenu={
         onOpenMenu
           ? (event) => {
@@ -186,12 +213,12 @@ export function SessionResultRow({
           }
         }}
         disabled={loading}
-        title={`${title} — ${session.workspace_path} · ${formatRelativeTime(session.updated_at, now)}${
+        title={`${prefix}${title} — ${session.workspace_path} · ${formatRelativeTime(session.updated_at, now)}${
           archived ? ' · Archived' : ''
         }${hidden ? ' · Hidden' : ''}${unread ? ' · Unread' : ''}${
           muted ? ' · Muted' : ''
         }${running ? ' · Running' : ''}${search ? ` · ${matchLabel}` : ''}${hint ? '\n' + hint : ''}`}
-        aria-label={`${title} — ${meta}${archived ? ' — Archived' : ''}${
+        aria-label={`${prefix}${title} — ${meta}${archived ? ' — Archived' : ''}${
           hidden ? ' — Hidden' : ''
         }${unread ? ' — Unread' : ''}${muted ? ' — Muted' : ''}${
           running ? ' — Running' : ''
@@ -209,6 +236,11 @@ export function SessionResultRow({
           )}
         </span>
         <span className="session-result-content">
+          {matchKind && (
+            <span className="session-result-snippet">
+              <span className="session-result-badge">{matchKind}</span>
+            </span>
+          )}
           <span className="session-result-line">
             {running && (
               <span

@@ -120,7 +120,9 @@ it('resolves keyboard selection to the first snippet and shows folded prompts', 
 it('keeps title hits on the regular session-only path', async () => {
   await search(opened, { ...result, title_matches: 1 });
   await act(async () => row().click());
-  expect(invoke).toHaveBeenCalledWith('open_session_anywhere', { sessionId: chat.id });
+  expect(invoke).toHaveBeenCalledWith('open_session_anywhere', {
+    sessionId: chat.id, expectedWorkspace: away, expectedCreatedAt: chat.created_at,
+  });
   expect(find()).toBeNull();
 });
 
@@ -185,4 +187,61 @@ it('withdraws the jump if another window hides this session before delivery', as
   await act(async () => complete(opened()));
   expect(find()).toBeNull();
   expect(one('.workbench-scroll').textContent).toContain('First match');
+});
+
+it.each(['hidden', 'archived'])('rejects a newly %s title, snippet and menu before the storage event', async (field) => {
+  await search(opened, { ...result, title_matches: 1 });
+  localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ [field]: [chat.id.toUpperCase()] }));
+  await key('ArrowDown');
+  expect(document.activeElement).toBe(row());
+  await act(async () => row().click());
+  await chooseReply();
+  await key('F10', { shiftKey: true });
+  expect(one('[role=menu]')).toBeNull();
+  expect(invoke.mock.calls.some(([name]) => name === 'open_session_anywhere')).toBe(false);
+  expect(query().value).toBe('match');
+});
+
+it('checks the displayed query on the actual input before opening a result', async () => {
+  await search(opened, { ...result, title_matches: 1 });
+  query().value = 'changed';
+  await act(async () => row().click());
+  await chooseReply();
+  expect(invoke.mock.calls.some(([name]) => name === 'open_session_anywhere')).toBe(false);
+});
+
+it.each(['project', 'reused', 'duplicate'])('rejects a %s mismatch in a regular title activation', async (change) => {
+  const load = () => opened(change === 'project' ? { workspace_path: away + '-changed' } :
+    change === 'reused' ? { session: { ...chat, created_at: NOW + 1 } } : { sessions: [chat, chat] });
+  await search(load, { ...result, title_matches: 1 });
+  await act(async () => row().click());
+  expect(invoke).toHaveBeenCalledWith('open_session_anywhere', {
+    sessionId: chat.id, expectedWorkspace: away, expectedCreatedAt: chat.created_at,
+  });
+  expect(query().value).toBe('match');
+  expect(one('.workbench-scroll')).toBeNull();
+});
+
+it('opens a deliberate transcript hit on a namesake as text, scoped to its real owner', async () => {
+  const token = '@session:' + SESSION_ID;
+  const linked = userMessage(MESSAGE_ID, 'Referenced ' + token, NOW, chat.id);
+  const hits = [result];
+  await search(() => opened({ messages: [linked] }), hits);
+  hits[0] = {
+    ...result, title: token, title_matches: 1, message_matches: 1,
+    snippets: [
+      { source: 'title', text: token, highlights: [] },
+      { source: 'message', message_id: MESSAGE_ID, text: 'Referenced ' + token, highlights: [] },
+    ],
+  };
+  await act(async () => setFieldValue(query(), token, token.length));
+  await act(async () => { await vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS + 10); });
+  expect(row().getAttribute('aria-label')).toContain('Text match');
+  expect(one('[data-source=title]')).toBeNull();
+  expect(one('[data-source=message]').textContent).toContain('Referenced');
+  await act(async () => one('[data-source=message]').click());
+  expect(invoke).toHaveBeenCalledWith('open_session_anywhere', {
+    sessionId: chat.id, expectedWorkspace: away, expectedCreatedAt: chat.created_at,
+  });
+  expect(one('.workbench-scroll')).not.toBeNull();
 });

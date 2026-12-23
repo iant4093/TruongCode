@@ -838,7 +838,7 @@ function TurnCardImpl({
                         sessionLinks={sessionLinks}
                         navigation={navigation}
                         onOpenSessionLink={onOpenSessionLink}
-                        mermaid="closed"
+                        mermaid="closed" uiPreviews
                       />
                     </details>
                   ) : (
@@ -851,7 +851,7 @@ function TurnCardImpl({
                       sessionLinks={sessionLinks}
                       navigation={navigation}
                       onOpenSessionLink={onOpenSessionLink}
-                      mermaid="closed"
+                      mermaid="closed" uiPreviews
                     />
                   )
                 ) : (

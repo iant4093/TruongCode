@@ -2,7 +2,10 @@
 // safe snippet highlight splitting (host-provided UTF-16 offsets), labels, and
 // archived/pinned ordering over ranked hits. No DOM or Tauri access.
 
-import type { MessageDto, ProjectDto, SearchHighlight, SearchSource, SessionSearchHit, SessionSearchVisibility, VisibleSessionSearch } from '../contract';
+import type { HomeOverview, HomeSession, MessageDto, ProjectDto, SearchHighlight, SearchSource, SessionSearchHit, SessionSearchVisibility, VisibleSessionSearch } from '../contract';
+import { closedOwner } from './closedTabHistory';
+import type { HomeBoard } from './homeQuick';
+import { normalizeSessionId } from './sessionMentions';
 import { validAccessWorkspace } from './workspaceAccess';
 import { excludeArchived, excludeHidden, orderPinnedFirst } from './sessionState';
 
@@ -35,10 +38,13 @@ export const SEARCH_DEBOUNCE_MS = 180;
 /** `empty` → recents, `too-short` → min-length hint, `ready` → search. */
 export type SearchQueryState = 'empty' | 'too-short' | 'ready';
 
-export interface SearchTarget {
+export interface SearchOwner {
   sessionId: string;
   workspace: string;
   createdAt: number;
+}
+
+export interface SearchTarget extends SearchOwner {
   messageId: string;
   query: string;
 }
@@ -204,6 +210,26 @@ export interface SearchHitFilterOptions {
 const FILTER_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const validFilterId = (value: string) => typeof value === 'string' && FILTER_ID.test(value)
   && value !== '00000000-0000-0000-0000-000000000000';
+
+/** Home is bounded. An older foreign result may have no entry there,
+ * but a known owner must agree with the result we are about to open.
+ * Native navigation verifies all three fields even on an inventory miss. */
+export function searchOwnerMatches(row: HomeSession, board: HomeBoard, overview: HomeOverview | null) {
+  const { id, workspace_path: workspace, created_at: createdAt } = row;
+  if (row.parent_id !== null || !validFilterId(id) || !validAccessWorkspace(workspace) ||
+      !Number.isSafeInteger(createdAt) || createdAt <= 0 || (overview && overview.workspace_path !== board.workspacePath)) return false;
+  for (const rows of [board.sessions, overview?.sessions ?? []]) {
+    let found = false;
+    for (const item of rows) {
+      if (normalizeSessionId(item.id) !== id) continue;
+      if (found || item.id !== id) return false;
+      found = true;
+    }
+  }
+  const owner = closedOwner({ board, overview }, id);
+  return owner === undefined ? workspace !== board.workspacePath :
+    owner !== null && owner.workspace === workspace && owner.createdAt === createdAt;
+}
 
 /** Stored preferences predate the native search contract and can contain
  * obsolete non-UUID entries. Only real session identities can affect the
