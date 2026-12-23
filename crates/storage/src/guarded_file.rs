@@ -22,6 +22,26 @@ pub fn read_regular_prefix(root: &Path, path: &Path, limit: usize) -> Option<Vec
     }
 }
 
+/// Hold a local drive and every ancestor of a new file without delete sharing.
+/// Supply a canonical drive root and a previously validated relative filename
+/// (including Windows device and stream checks). Never opens the leaf. Keep
+/// the returned handles alive through both the temporary write and publication.
+#[cfg(windows)]
+pub fn pin_local_parent(root: &Path, path: &Path) -> Option<Vec<File>> {
+    use std::path::{Component, Prefix};
+    let mut drive = root.components();
+    if !matches!(drive.next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::VerbatimDisk(_)))
+        || drive.next() != Some(Component::RootDir)
+        || drive.next().is_some()
+        || path.as_os_str().is_empty()
+        || !path.components().all(|part| matches!(part, Component::Normal(name)
+            if name.to_str().is_some_and(|s| !s.contains([':', '/', '\\']) && !s.ends_with(['.', ' ']))))
+    {
+        return None;
+    }
+    platform::pin_parent(root, path)
+}
+
 /// Git renders the link contents as text, never the bytes at its destination.
 pub(crate) fn read_with_links(root: &Path, path: &Path, limit: usize) -> Option<Contents> {
     read(root, path, limit, true)
@@ -198,13 +218,18 @@ mod platform {
         ))
     }
 
-    pub(super) fn read(root: &Path, path: &Path, limit: usize, links: bool) -> Option<Contents> {
+    pub(super) fn pin_parent(root: &Path, path: &Path) -> Option<Vec<File>> {
         let mut parent = root.to_owned();
         let mut pins = vec![open(root, true)?];
         for component in path.parent()?.iter() {
             parent.push(component);
             pins.push(open(&parent, true)?);
         }
+        Some(pins)
+    }
+
+    pub(super) fn read(root: &Path, path: &Path, limit: usize, links: bool) -> Option<Contents> {
+        let _pins = pin_parent(root, path)?;
         let absolute = root.join(path);
         if fs::symlink_metadata(&absolute).ok()?.is_symlink() {
             if !links {

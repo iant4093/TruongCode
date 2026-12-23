@@ -104,11 +104,17 @@ fn regular_metadata(path: &Path) -> Result<std::fs::Metadata, &'static str> {
     Ok(meta)
 }
 
-/// Restrict both native dialogs to local files with an existing, plain
-/// parent chain. Verify the selected file separately when reading.
-pub(crate) fn checked_parent(path: &Path) -> Result<(std::path::PathBuf, &Path), &'static str> {
+/// Reject ambiguous spellings before Path components or a default extension
+/// can silently erase a dot segment supplied by the picker.
+pub(crate) fn check_spelling(path: &Path) -> Result<(), &'static str> {
     let raw = path.to_str().ok_or(UNREADABLE)?;
     if !path.is_absolute() || raw.ends_with(['/', '\\']) || raw.contains('\0') || raw.len() > 32_768
+    {
+        return Err(UNREADABLE);
+    }
+    if raw
+        .split(|ch| ch == '/' || (cfg!(windows) && ch == '\\'))
+        .any(|part| matches!(part, "." | ".."))
     {
         return Err(UNREADABLE);
     }
@@ -122,6 +128,13 @@ pub(crate) fn checked_parent(path: &Path) -> Result<(std::path::PathBuf, &Path),
             return Err(UNREADABLE);
         }
     }
+    Ok(())
+}
+
+/// Restrict both native dialogs to local files with an existing, plain
+/// parent chain. Verify the selected file separately when reading.
+pub(crate) fn checked_parent(path: &Path) -> Result<(std::path::PathBuf, &Path), &'static str> {
+    check_spelling(path)?;
     let root = path.ancestors().last().ok_or(UNREADABLE)?;
     let relative = path.strip_prefix(root).map_err(|_| UNREADABLE)?;
     if !relative

@@ -107,6 +107,17 @@ async fn local_recording_commands_verify_containers_and_only_picker_returns_data
     }
 }
 
+// PathBuf::push normalizes ".." against verbatim Windows paths. Send
+// exactly the untrusted spelling across the picker boundary instead.
+fn raw_segment(dir: &Path, segment: &str, name: &str) -> PathBuf {
+    let mut path = dir.as_os_str().to_owned();
+    path.push(std::path::MAIN_SEPARATOR_STR);
+    path.push(segment);
+    path.push(std::path::MAIN_SEPARATOR_STR);
+    path.push(name);
+    path.into()
+}
+
 #[test]
 fn picker_refuses_non_files_traversal_oversize_and_symlinks() {
     let temp = TempDir::new().unwrap();
@@ -116,16 +127,23 @@ fn picker_refuses_non_files_traversal_oversize_and_symlinks() {
     std::fs::create_dir(&dir).unwrap();
     std::fs::write(&file, WAVE).unwrap();
     let read = |path: &Path| recording::read(path.to_str().unwrap()).err();
+    assert_eq!(read(&file), None);
+    let traversal = raw_segment(&dir, "..", "example.wav");
+    assert!(traversal
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir)));
     for path in [
         PathBuf::from("example.wav"),
         dir.clone(),
-        dir.join("..").join("example.wav"),
+        traversal,
+        raw_segment(&root, ".", "example.wav"),
         root.join("absent.wav"),
         file.join("suffix.wav"),
     ] {
         assert_eq!(
             read(&path).as_deref(),
-            Some("Could not read that recording.")
+            Some("Could not read that recording."),
+            "{path:?}"
         );
     }
     #[cfg(unix)]
@@ -651,6 +669,45 @@ async fn recorded_save_ipc_uses_main_window_and_flat_owner_and_rejects_invalid_s
     provider.shutdown().await;
 }
 
+#[cfg(windows)]
+#[test]
+fn local_recordings_accept_both_drive_prefixes_and_hold_directory_handles() {
+    use crate::export_file::write_recorded_session;
+    use opencode_storage::guarded_file::pin_local_parent;
+    let temp = TempDir::new().unwrap();
+    let selected = temp.path().join("Selected Folder");
+    std::fs::create_dir(&selected).unwrap();
+    let verbatim = selected.canonicalize().unwrap();
+    let ordinary = opencode_tui::runtime::canonicalize_workspace(&selected).unwrap();
+    assert_ne!(verbatim, ordinary);
+    std::fs::write(ordinary.join("voice.wav"), WAVE).unwrap();
+    for (dir, file) in [(&verbatim, "first.JSON"), (&ordinary, "second.json")] {
+        let input = dir.join("voice.wav");
+        assert!(recording::read(input.to_str().unwrap()).is_ok());
+        let output = dir.join(file);
+        assert_eq!(
+            write_recorded_session(&output, b"{}").unwrap(),
+            output.to_string_lossy()
+        );
+        assert!(write_recorded_session(&output, b"replaced").is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), b"{}");
+        for invalid in ["NUL.json", "COM1.json", "x:other.json", "x .json:stream"] {
+            assert!(recording::checked_parent(&dir.join(invalid)).is_err());
+            assert!(write_recorded_session(&dir.join(invalid), b"{}").is_err());
+        }
+        let (root, relative) = recording::checked_parent(&output).unwrap();
+        let pins = pin_local_parent(&root, relative).unwrap();
+        assert!(pins.len() > 1);
+        assert!(pin_local_parent(&root, Path::new(r"..\escape.json")).is_none());
+        assert!(pin_local_parent(&root, &output).is_none());
+        assert!(pin_local_parent(dir, Path::new("x.json")).is_none());
+        assert!(pin_local_parent(&root, Path::new("x:stream.json")).is_none());
+        assert!(std::fs::rename(dir, temp.path().join("moved")).is_err());
+        drop(pins);
+    }
+    std::fs::rename(&ordinary, temp.path().join("moved")).unwrap();
+}
+
 #[test]
 fn recorded_session_files_refuse_aliases_links_non_json_and_overwrite() {
     use crate::export_file::write_recorded_session;
@@ -672,6 +729,12 @@ fn recorded_session_files_refuse_aliases_links_non_json_and_overwrite() {
     }
     assert!(write_recorded_session(Path::new("relative.json"), bytes).is_err());
     assert!(write_recorded_session(&root.join("missing").join("new.json"), bytes).is_err());
+    for alias in [
+        raw_segment(&root, ".", "chosen"),
+        raw_segment(&root, ".", "chosen.json"),
+    ] {
+        assert!(write_recorded_session(&alias, bytes).is_err(), "{alias:?}");
+    }
     let chosen = root.join("chosen");
     let expected = chosen.with_extension("json");
     assert_eq!(
