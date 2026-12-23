@@ -497,6 +497,32 @@ describe('Chat directory', () => {
     expect(field.value).toBe('/cd src');
     expect(container.textContent).toContain('Type /cd directly');
     expectNoSubmissions();
+    field.setSelectionRange(field.value.length, field.value.length);
+    await enterDraft();
+    expect(bridge.cd).not.toHaveBeenCalled();
+    expect(field.value).toBe('/cd src');
+    expect(queueForSession(loadQueueStore(), owner.id)).toHaveLength(0);
+    expectNoSubmissions();
+  });
+
+  it('preserves a selected typed directory until the selection is collapsed and Enter is pressed again', async () => {
+    await mount(false, false, 'build', false, [], '');
+    const field = await typeDraft('/cd src');
+    act(() => { field.focus(); field.setSelectionRange(1, 6, 'backward'); });
+    await enterDraft();
+    await enterDraft(true);
+    expect(bridge.cd).not.toHaveBeenCalled();
+    expect(field.value).toBe('/cd src');
+    expect([field.selectionStart, field.selectionEnd, field.selectionDirection]).toEqual([1, 6, 'backward']);
+    expect(container.textContent).toContain('Clear the text selection before using /cd.');
+    expect(queueForSession(loadQueueStore(), owner.id)).toHaveLength(0);
+    expectNoSubmissions();
+    field.setSelectionRange(field.value.length, field.value.length);
+    bridge.cd.mockResolvedValueOnce('/work/demo/src');
+    await enterDraft();
+    expect(bridge.invoke).toHaveBeenCalledWith('change_session_directory', { ...target, path: 'src' });
+    expect(field.value).toBe('');
+    expectNoSubmissions();
   });
 
   it('requires retyping the prefix when only part of it was inserted from the clipboard', async () => {

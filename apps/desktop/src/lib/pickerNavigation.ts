@@ -40,6 +40,15 @@ export function pickerStep(event: PickerKey, { keymap, mac, anchor, allowShift }
   return letter === 'n' ? 'next' : 'previous';
 }
 
+/** Editable pickers use plain arrows. Leave modified arrows with the
+ * native field for selection and moving by word, paragraph or document. */
+export function pickerFieldStep(event: PickerKey, keymap: EffectiveKeymap, anchor?: HTMLElement | null) {
+  if (event.ctrlKey) return pickerStep(event, { keymap, anchor });
+  if (event.metaKey || event.altKey || event.shiftKey || event.defaultPrevented ||
+      event.isComposing || event.keyCode === 229 || event.getModifierState?.('AltGraph')) return null;
+  return event.key === 'ArrowDown' ? 'next' : event.key === 'ArrowUp' ? 'previous' : null;
+}
+
 export function pickerAliases(keymap?: EffectiveKeymap, allowShift = false): string | undefined {
   if (!(keymap?.isMac ?? detectMacPlatform())) return;
   const keys = allowShift ? ['N', 'P', 'Shift+N', 'Shift+P'] : ['N', 'P'];

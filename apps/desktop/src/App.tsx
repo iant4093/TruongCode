@@ -643,7 +643,7 @@ import {
 import { AttachmentFindKeymap } from './components/AttachmentFind';
 import { stepFindIndex } from './lib/find';
 import { createTranscriptScanner, type FindOverlayRect, type FindPoint, type FindPreview } from './lib/findDom';
-import { captureFindPosition, restoreFindPosition, type FindPosition } from './lib/findPosition';
+import { captureFindPosition, findDestination, restoreFindPosition, type FindPosition } from './lib/findPosition';
 import { TranscriptPlaces } from './lib/transcriptPlace';
 import { PromptFolds } from './lib/promptFold';
 import {
@@ -2731,6 +2731,9 @@ export function App() {
       };
     }
     if (!next.findOpen || promptOwnerChanged) findCursor.current = null;
+    if (promptOwnerChanged || previous.board.activeSession?.parent_id !== next.board.activeSession?.parent_id ||
+        next.findOpen || next.pendingSessionId || next.workspaceBusy || next.view !== 'workbench' || next.navigating ||
+        next.messageNavSession || next.messageNavAnnouncement !== previous.messageNavAnnouncement) findFocusEpoch.current++;
     // Opening and closing Find reveals/refolds prompts synchronously.
     // Capture before React changes those nodes, including palette opens.
     if (promptOwnerChanged || next.view !== 'workbench' || next.pendingSessionId || next.workspaceBusy ||
@@ -3514,6 +3517,8 @@ export function App() {
   useLayoutEffect(() => () => { focusReturnTicket.current += 1; }, []);
   const findReturnFocusRef = useRef<HTMLElement | null>(null);
   const pendingFindPosition = useRef<FindPosition | null>(null);
+  const findFocusEpoch = useRef(0);
+  const readFindDestination = useRef<(() => ReturnType<typeof findDestination>) | null>(null);
   const findCursor = useRef<{ anchor: boolean; previous?: FindPoint } | null>(null);
   const quickOpenReturnFocusRef = useRef<HTMLElement | null>(null);
   const fileViewerReturnFocusRef = useRef<HTMLElement | null>(null);
@@ -5168,15 +5173,24 @@ export function App() {
     return true;
   }
 
-  function consumeDirectoryCommand(cur: AppState): boolean {
-    const path = directoryArgument(cur.draft);
-    if (path === undefined) return false;
+  function directoryDraftWarning(cur: AppState) {
     const intent = directoryIntent.current;
     const field = composeInput.target.current?.field;
     if (intent?.authored !== 3 || (intent.files && intent.files !== cur.composerMenu?.files) ||
         cur.historyCursor !== null || !field?.isConnected || field.value !== cur.draft ||
         field.disabled || field.readOnly || field.dataset.composing || field.closest('[inert]')) {
-      pushToast('info', 'Type /cd directly, then type or paste a path, or choose a workspace folder.');
+      return 'Type /cd directly, then type or paste a path, or choose a workspace folder.';
+    }
+    return field.selectionStart !== field.selectionEnd ? 'Clear the text selection before using /cd.' : null;
+  }
+
+  function consumeDirectoryCommand(cur: AppState): boolean {
+    const path = directoryArgument(cur.draft);
+    if (path === undefined) return false;
+    const intent = directoryIntent.current;
+    const warning = directoryDraftWarning(cur);
+    if (warning) {
+      pushToast('info', warning);
       return true;
     }
     if (matchCustomCommandDraft(cur.draft, cur.composerMenu?.commands ?? [])) return false;
@@ -14488,6 +14502,11 @@ export function App() {
     if (!cur.findOpen) return;
     const anchor = findReturnFocusRef.current;
     findReturnFocusRef.current = null;
+    const scroller = scrollerRef.current;
+    const transcriptOrigin = !anchor || anchor === scroller || anchor.matches('[data-prompt-focus], [data-find-focus]');
+    const hit = transcriptOrigin && canUseWorkbenchOverlay() && !cur.findMessage
+      ? readFindDestination.current?.() : null;
+    const turn = hit && cur.board.turns.find(row => row.id === hit.turnId);
     update((s) => ({
       ...s,
       findOpen: false,
@@ -14498,7 +14517,22 @@ export function App() {
       findRects: [],
       findPreviewRows: [],
     }));
-    restoreShellFocus(anchor);
+    if (!turn || !hit || !scroller) {
+      restoreShellFocus(anchor?.matches('[data-find-focus], [data-prompt-focus]') ? scroller : anchor);
+      return;
+    }
+    const epoch = findFocusEpoch.current;
+    // Wait for the refold and scroll restoration. The guard yields to
+    // concurrent typing, selections, dialogs and a change of session.
+    deferShellFocus(anchor, () => {
+      const now = ref.current;
+      if (epoch !== findFocusEpoch.current || scroller !== scrollerRef.current || !windowFocusedRef.current ||
+          !canUseWorkbenchOverlay() || !messageNavAvailable(now)) return;
+      const index = now.board.turns.findIndex(row => row === turn ||
+        (hit.prompt && row.id === turn.id && row.request === turn.request));
+      if (index >= 0 && hit.focus(loadedLabel('Turn', index + 1, now.board.turns.length))) return;
+      if (document.activeElement === document.body) scroller.focus({ preventScroll: true });
+    });
   }
 
   function handleFindQuery(query: string) {
@@ -17148,6 +17182,8 @@ export function App() {
   const handleScroll = useCallback(() => {
     const el = scrollerRef.current;
     if (!el) return;
+    const findTop = document.activeElement?.getAttribute('data-find-focus');
+    if (findTop && Math.abs(el.scrollTop - Number(findTop)) >= 1 && windowFocusedRef.current) leavePromptFocus(el);
     if (promptCursor.current && Math.abs(el.scrollTop - promptCursor.current.scrollTop) >= 1) {
       promptCursor.current = null;
       if (windowFocusedRef.current) leavePromptFocus(el);
@@ -18600,6 +18636,13 @@ export function App() {
     ownsAction() && state.preferences.activeTabId === ref.current.preferences.activeTabId &&
     primaryComposerAvailable(ref.current) && !sendInFlightRef.current && !mcpPromptBusyRef.current,
   [ownsAction, state.preferences.activeTabId]);
+  const explainDirectorySelection = useCallback((field: HTMLTextAreaElement) => {
+    const cur = ref.current;
+    if (!ownsPrimaryPrompt() || composeInput.target.current?.field !== field || field.value !== cur.draft ||
+        field.selectionStart === field.selectionEnd || directoryArgument(cur.draft) === undefined) return;
+    const warning = directoryDraftWarning(cur);
+    if (warning) pushToast('info', warning);
+  }, [ownsPrimaryPrompt]);
   const historyEntries = promptHistoryRef.current;
   const promptHistory = useMemo(() => ({
     entries: historyEntries,
@@ -20275,6 +20318,14 @@ export function App() {
         return;
       }
       findCursor.current = { anchor: false, previous: scan.point };
+      readFindDestination.current = () => {
+        const now = ref.current;
+        if (frame || !now.findOpen || now.findQuery !== state.findQuery || now.findIndex !== measured ||
+            now.findRects !== scan.rects || !scan.rects.some(rect => rect.index === measured) ||
+            content !== scrollContentRef.current || scroller !== scrollerRef.current ||
+            mutations.takeRecords().length) return null;
+        return findDestination(scroller, scan.point, scan.end);
+      };
       searchArrival.current = cur.findMessage || scan.anchor?.visible
         ? { rects: scan.rects, visible: !!scan.anchor?.visible } : null;
       measured = scan.targetIndex ?? scan.anchor?.index ?? Math.max(0, Math.min(scan.total - 1, cur.findIndex));
@@ -20301,6 +20352,7 @@ export function App() {
     refresh();
     return () => {
       navigateFind.current = null;
+      readFindDestination.current = null;
       mutations.disconnect();
       resize?.disconnect();
       content.removeEventListener('scroll', schedule, true);
@@ -21877,6 +21929,7 @@ export function App() {
               reasoningOwner={JSON.stringify(displayedEffort.target)}
               onReasoningEffort={onReasoningEffortStable}
               onAttachError={onAttachErrorStable}
+              onSelectedDirectory={explainDirectorySelection}
               attachments={state.pendingAttachments}
               onAttachmentsChange={handleAttachmentsChange}
               onBeginAttachmentRead={beginAttachmentRead}

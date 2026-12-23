@@ -44,7 +44,7 @@ export function promptFocus(
       (!reader && source && source !== doc.body && !transcript.contains(source))) return null;
   if (doc.getSelection()?.isCollapsed === false) return null;
   const before = doc.activeElement;
-  const leaving = before?.closest('.palette-panel, [data-prompt-focus]');
+  const leaving = before?.closest('.palette-panel, [data-prompt-focus], [data-find-focus]');
   if (before && !leaving && before.closest('input, textarea, select, [contenteditable], .xterm')) return null;
   return () => {
     const active = doc.activeElement;
@@ -70,7 +70,7 @@ export function promptFocus(
  * instead of dropping the next keystroke on the document body. */
 export function leavePromptFocus(transcript: HTMLElement | null) {
   const active = transcript?.ownerDocument.activeElement;
-  if (transcript && active?.matches('[data-prompt-focus]') && transcript.contains(active)) {
+  if (transcript && active?.matches('[data-prompt-focus], [data-find-focus]') && transcript.contains(active)) {
     promptFocus(transcript, active, false, null)?.();
   }
 }

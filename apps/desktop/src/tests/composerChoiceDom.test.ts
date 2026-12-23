@@ -248,3 +248,109 @@ it('rechecks the same highlighted command after editing was temporarily locked',
   expect(key('Enter')).toBe(true);
   unchanged();
 });
+
+const ctrlN = { ctrlKey: true, code: 'KeyN' };
+const ctrlP = { ctrlKey: true, code: 'KeyP' };
+
+it.each(['@', '/', '/cd '])('navigates %s options with unbound macOS picker keys only', value => {
+  const { input, key, selected, unchanged } = mount({
+    value, keymap: effectiveKeymap({}, true),
+    ...(value === '/cd ' && { files: ['a/index.ts', 'b/index.ts'], commands: buildDesktopCommands(null) }),
+  });
+  expect(input.getAttribute('aria-keyshortcuts')).toContain('Control+N Control+P');
+  const first = selected()!;
+  expect(key('n', ctrlN)).toBe(true);
+  const next = selected()!;
+  expect(next).not.toBe(first);
+  expect(input.getAttribute('aria-activedescendant')).toBe(next.id);
+  expect(key('з', ctrlP)).toBe(true);
+  expect(selected()).toBe(first);
+  expect(key('p', ctrlP)).toBe(true);
+  expect(selected()).toBe(next);
+  for (const keyName of ['ArrowUp', 'ArrowDown']) {
+    for (const modifier of ['shiftKey', 'ctrlKey', 'altKey', 'metaKey']) {
+      expect(key(keyName, { [modifier]: true })).toBe(false);
+      expect(selected()).toBe(next);
+    }
+  }
+  expect(key('n', { ...ctrlN, shiftKey: true })).toBe(false);
+  expect(key('n', { ...ctrlN, isComposing: true })).toBe(false);
+  expect(key('n', { ...ctrlN, keyCode: 229 })).toBe(false);
+  expect(key('n', { ...ctrlN, altKey: true })).toBe(false);
+  expect(selected()).toBe(next);
+  expect(input.value).toBe(value);
+  expect(document.activeElement).toBe(input);
+  unchanged();
+});
+
+it('rejects a stale row, detached shortcut, held step and reassigned or Windows picker key', () => {
+  const { input, key, selected, refresh, unchanged } = mount({ keymap: effectiveKeymap({ quickOpen: ['Ctrl+P'] }, true) });
+  const first = selected();
+  expect(input.getAttribute('aria-keyshortcuts')).not.toContain('Control+P');
+  expect(key('p', ctrlP)).toBe(false);
+  expect(key('n', ctrlP)).toBe(false);
+  act(() => input.blur());
+  expect(key('n', ctrlN)).toBe(false);
+  act(() => input.focus());
+  refresh({ keymap: effectiveKeymap({}, false) });
+  expect(input.getAttribute('aria-keyshortcuts')).not.toMatch(/Control\+[NP]/);
+  expect(key('n', ctrlN)).toBe(false);
+  expect(key('p', ctrlP)).toBe(false);
+  expect(selected()).toBe(first);
+  refresh({ keymap: effectiveKeymap({}, true) });
+  key('n', ctrlN);
+  expect(selected()?.textContent).toBe('beta');
+  refresh({ files: ['alpha'] });
+  expect(key('n', { ...ctrlN, repeat: true })).toBe(true);
+  expect(key('Enter')).toBe(true);
+  expect(selected()).toBeNull();
+  expect(key('ArrowUp', { shiftKey: true })).toBe(false);
+  expect(key('n', ctrlN)).toBe(true);
+  expect(selected()?.textContent).toBe('alpha');
+  refresh({ files: [] });
+  expect(input.getAttribute('aria-keyshortcuts')).not.toMatch(/Control\+[NP]/);
+  expect(key('ArrowDown', { metaKey: true })).toBe(false);
+  expect(key('p', ctrlP)).toBe(true);
+  unchanged();
+});
+
+it.each(['/a', '/cd a'])('does not navigate or activate over a native %s selection', value => {
+  const { input, key, unchanged } = mount({
+    value, keymap: effectiveKeymap({}, true),
+    ...(value === '/cd a' && { files: ['a/index.ts'], commands: buildDesktopCommands(null) }),
+  });
+  input.setSelectionRange(0, 2, 'backward');
+  expect(key('n', ctrlN)).toBe(false);
+  expect(key('ArrowUp')).toBe(false);
+  expect(key('Tab')).toBe(true);
+  expect(key('Enter')).toBe(true);
+  expect([input.selectionStart, input.selectionEnd, input.selectionDirection]).toEqual([0, 2, 'backward']);
+  expect(key('Escape')).toBe(true);
+  expect(document.activeElement).toBe(input);
+  expect(input.value).toBe(value);
+  unchanged();
+});
+
+it('uses the active keymap in sent-prompt search, with no draft change or recall until accepted', () => {
+  const { input, key, unchanged } = mount({
+    value: '', keymap: effectiveKeymap({ quickOpen: ['Ctrl+P'] }, true),
+    promptHistory: { entries: ['first', 'second'], current: () => true },
+  });
+  expect(key('ArrowUp', { shiftKey: true })).toBe(true);
+  const field = document.querySelector<HTMLInputElement>('.prompt-history input')!;
+  const send = (name: string, init: KeyboardEventInit) => {
+    const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key: name, ...init });
+    act(() => { field.dispatchEvent(event); });
+    return event.defaultPrevented;
+  };
+  expect(field.getAttribute('aria-keyshortcuts')).toBe('Control+N');
+  expect(send('n', ctrlN)).toBe(true);
+  expect(input.placeholder).toBe('second');
+  expect(send('p', ctrlP)).toBe(false);
+  expect(send('ArrowUp', { shiftKey: true })).toBe(false);
+  expect(input.placeholder).toBe('second');
+  expect(input.value).toBe('');
+  expect(send('Escape', {})).toBe(true);
+  expect(document.activeElement).toBe(input);
+  unchanged();
+});

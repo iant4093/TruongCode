@@ -617,3 +617,390 @@ fn capped_plain_rows_match_full_rendering_including_styles_and_hidden_counts() {
         compare(&mixed);
     }
 }
+
+#[test]
+fn large_tool_argument_headers_repaint_without_changing_inputs_or_ranges() {
+    use crate::tui::{
+        render::transcript_lines,
+        state::{AppState, ToolCard, ToolStatus},
+        theme::Theme,
+    };
+    let mut state = AppState::new(".");
+    let theme = Theme::default();
+    let payload = "x".repeat(256 * 1024);
+    for (name, args) in [
+        ("write", json!({"path":"one.rs","content":payload})),
+        (
+            "edit",
+            json!({"path":"two.rs","old_string":payload,"new_string":payload}),
+        ),
+        ("apply_patch", json!({"patchText":payload})),
+        ("subagent", json!({"prompt":payload,"agent":"explore"})),
+    ] {
+        let mut card = ToolCard::new(name, name, args);
+        card.status = ToolStatus::Completed;
+        state.transcript.push(TranscriptEntry::Tool(Box::new(card)));
+    }
+    for _ in 0..8 {
+        let (lines, ranges) = transcript_lines(&state, 96, &theme);
+        assert_eq!(ranges, [(0, 1), (2, 3), (4, 5), (6, 7)]);
+        assert!(lines.iter().all(|line| line.width() <= 96));
+        for (ordinal, (start, _)) in ranges.into_iter().enumerate() {
+            assert!(lines[start]
+                .to_string()
+                .contains(&state.tool_card(ordinal).unwrap().name));
+        }
+    }
+    assert_eq!(state.tool_card(0).unwrap().arguments["content"], payload);
+    assert_eq!(state.tool_card(1).unwrap().arguments["old_string"], payload);
+    assert_eq!(state.tool_card(1).unwrap().arguments["new_string"], payload);
+    assert_eq!(state.tool_card(2).unwrap().arguments["patchText"], payload);
+    assert_eq!(state.tool_card(3).unwrap().arguments["prompt"], payload);
+}
+
+#[test]
+fn tool_labels_only_consider_known_direct_fields_and_never_render_body_text() {
+    use crate::tui::state::ToolCard;
+    let label = |name: &str, args| ToolCard::new("call", name, args).arguments_summary();
+    for (name, fields, expected) in [
+        ("read", json!({"path":"src/β.rs", "offset":3}), "src/β.rs"),
+        ("read", json!({"path":"./src/lib.rs"}), "./src/lib.rs"),
+        ("list", json!({"path":"."}), "."),
+        (
+            "write",
+            json!({"path":"dst.rs", "content":"青🙂"}),
+            "dst.rs · 7 B",
+        ),
+        (
+            "edit",
+            json!({"path":"dst.rs","oldString":"blue","newString":"青"}),
+            "dst.rs · 4 → 3 B",
+        ),
+        (
+            "edit",
+            json!({"path":"a", "old_string":"one","new_string":""}),
+            "a · 3 → 0 B",
+        ),
+        (
+            "edit",
+            json!({"path":"a", "old_string":"one","oldString":"two","new_string":"x"}),
+            "a",
+        ),
+        ("apply_patch", json!({"patch":"PRIVATE"}), "7 B"),
+        ("apply_patch", json!({"patchText":"PRIVATE"}), "7 B"),
+        (
+            "glob",
+            json!({"pattern":"src/**/*.rs", "path":"src","ignore":["PRIVATE"]}),
+            "src/**/*.rs",
+        ),
+        (
+            "grep",
+            json!({"pattern":"Worker", "case_sensitive":true,"cursor":"PRIVATE"}),
+            "Worker",
+        ),
+        (
+            "list",
+            json!({"path":"nested dir", "depth":3, "PRIVATE":{"command":"PRIVATE"}}),
+            "nested dir",
+        ),
+    ] {
+        assert_eq!(label(name, fields), expected);
+    }
+    for (name, args) in [
+        (
+            "subagent",
+            json!({"prompt":"PRIVATE", "description":"PRIVATE", "path":"PRIVATE"}),
+        ),
+        ("subtask", json!({"command":"PRIVATE"})),
+        (
+            "session_control",
+            json!({"action":"prompt","text":"PRIVATE"}),
+        ),
+        ("mcp_custom", json!({"path":"PRIVATE"})),
+        ("request_secret", json!({"name":"PRIVATE","hint":"PRIVATE"})),
+        ("question", json!({"questions":[{"header":"PRIVATE"}]})),
+        ("bash", json!({"command":"env NAME=PRIVATE"})),
+        ("webfetch", json!({"url":"https://user:PRIVATE@local/"})),
+        ("read", json!({"path":{"path":"PRIVATE"}})),
+        (
+            "write",
+            json!({"path":["PRIVATE"],"content":{"raw":"PRIVATE"}}),
+        ),
+        (
+            "apply_patch",
+            json!({"patchText":"PRIVATE","patch":"PRIVATE"}),
+        ),
+        ("grep", json!({"options":{"pattern":"PRIVATE"}})),
+        ("read", json!(["PRIVATE",{"path":"PRIVATE"}])),
+        ("read", json!("PRIVATE")),
+        ("edit", json!(null)),
+    ] {
+        assert!(label(name, args).is_empty(), "{name}");
+    }
+    let mut many = json!({"path":"PRIVATE"});
+    for i in 0..64 {
+        many[format!("extra{i}")] = json!("PRIVATE");
+    }
+    assert!(label("read", many).is_empty());
+    for unsafe_label in [
+        "abc\u{1b}[31m",
+        "abc\u{009b}",
+        "abc\nend",
+        "x\u{2066}spoof",
+        "x\u{202e}spoof",
+        r"literal\u001b",
+        r"a\x1b[31m",
+        "src/a%0a",
+        "\u{200b}a",
+        "a?x=1",
+        "s@host",
+        "https://bad",
+        "/root/name",
+        "a/../b",
+        ".env.local",
+        "src/.ssh/config",
+        "keys/client.pem",
+        "a/API_KEY",
+        "sk-private",
+        "github_pat_fake",
+        "Bearer private",
+    ] {
+        for (tool, field) in [("read", "path"), ("grep", "pattern")] {
+            assert!(
+                label(tool, json!({(field):unsafe_label})).is_empty(),
+                "{tool} {unsafe_label:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn checked_tool_labels_keep_the_status_and_clip_at_whole_graphemes() {
+    use crate::tui::{
+        render::transcript_lines,
+        state::{ToolCard, ToolStatus},
+        theme::Theme,
+    };
+    let theme = Theme::default();
+    let row = |path: &str, width| {
+        let mut state = AppState::new(".");
+        let mut card = ToolCard::new("call", "read", json!({"path":path}));
+        card.status = ToolStatus::Error;
+        state.transcript.push(TranscriptEntry::Tool(Box::new(card)));
+        transcript_lines(&state, width, &theme).0.remove(0)
+    };
+    let path = "a👩‍🔬e\u{301}界●abc.rs";
+    let fixed = row("", 96).width();
+    for (room, suffix) in [
+        (2, ""),
+        (3, " a…"),
+        (4, " a👩‍🔬…"),
+        (5, " a👩‍🔬e\u{301}…"),
+        (6, " a👩‍🔬e\u{301}…"),
+        (7, " a👩‍🔬e\u{301}界…"),
+    ] {
+        let width = fixed + 1 + room;
+        let line = row(path, width);
+        assert!(line.width() <= width);
+        assert!(
+            line.to_string()
+                .ends_with(&format!("read{suffix} · failed")),
+            "{line:?}"
+        );
+        assert_eq!(line.spans.last().unwrap().style.fg, Some(theme.error));
+        if !suffix.is_empty() {
+            assert!(line
+                .spans
+                .iter()
+                .any(|s| s.content == suffix && s.style.fg == Some(theme.muted)));
+        }
+    }
+    assert!(row(path, 96).to_string().contains(path));
+    assert!(row(&"a".repeat(160), 180)
+        .to_string()
+        .contains(&format!("read {}… · failed", "a".repeat(71))));
+}
+
+#[tokio::test]
+async fn live_and_replayed_argument_checks_are_lazy_bounded_and_closed_without_a_profile() {
+    use crate::tui::{editor, render::transcript_lines, theme::Theme};
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let id = host.session_id;
+    let session = host.runtime.repository.get_session(id).unwrap().unwrap();
+    let reads = std::cell::Cell::new(0);
+    let synthetic = "FAKEunmarked42";
+    let guard = || {
+        reads.set(reads.get() + 1);
+        Some(editor::ProtectedValues::from_values(vec![
+            synthetic.to_owned(),
+            "opaque-value".to_owned(),
+        ]))
+    };
+    let call = |name: &str, args| AgentEvent::ToolCallStarted {
+        session_id: id,
+        message_id: Uuid::new_v4(),
+        call_id: Uuid::new_v4().to_string(),
+        name: name.into(),
+        arguments: args,
+    };
+    let state = &mut host.state;
+    for name in [
+        "subagent",
+        "subtask",
+        "bash",
+        "webfetch",
+        "request_secret",
+        "question",
+        "todowrite",
+        "mcp_custom",
+        "apply_patch",
+    ] {
+        state.apply_event_with(&call(name, json!({"path":"PRIVATE"})), guard);
+        assert!(state
+            .tool_card(state.tool_count() - 1)
+            .unwrap()
+            .arguments_summary()
+            .is_empty());
+    }
+    for path in [
+        format!("{}{synthetic}", "a".repeat(509)),
+        "control\u{1b}".to_owned(),
+    ] {
+        state.apply_event_with(&call("read", json!({"path":path})), guard);
+        assert!(state
+            .tool_card(state.tool_count() - 1)
+            .unwrap()
+            .arguments_summary()
+            .is_empty());
+    }
+    state.view.hide_tool_details = true;
+    state.apply_event_with(&call("read", json!({"path":"spec.rs"})), guard);
+    state.view.hide_tool_details = false;
+    state.mini_quiet = true;
+    state.mini_replay = Some(2);
+    state.apply_event_with(&call("read", json!({"path":"quiet.rs"})), guard);
+    state.mini_quiet = false;
+    state.mini_replay = None;
+    let mut other = call("read", json!({"path":"other.rs"}));
+    if let AgentEvent::ToolCallStarted { session_id, .. } = &mut other {
+        *session_id = Uuid::new_v4();
+    }
+    state.apply_event_with(&other, guard);
+    assert_eq!(reads.get(), 0);
+    let blocked = format!("{}{synthetic}.rs", "b".repeat(66));
+    state.apply_event_with(&call("read", json!({"path":blocked})), guard);
+    assert_eq!(reads.get(), 1);
+    assert!(state
+        .tool_card(state.tool_count() - 1)
+        .unwrap()
+        .arguments_summary()
+        .is_empty());
+    state.apply_event_with(&call("read", json!({"path":"safe.rs"})), guard);
+    assert_eq!(
+        state
+            .tool_card(state.tool_count() - 1)
+            .unwrap()
+            .arguments_summary(),
+        "safe.rs"
+    );
+    assert_eq!(reads.get(), 2);
+    state.apply_event_with(&call("list", json!({"path":"safe"})), || None);
+    assert!(state
+        .tool_card(state.tool_count() - 1)
+        .unwrap()
+        .arguments_summary()
+        .is_empty());
+
+    let mut row = Message::text(id, Role::Assistant, "", opencode_core::now_millis());
+    row.parts = vec![MessagePart::tool_call(
+        "a",
+        "bash",
+        json!({"command":"PRIVATE"}),
+    )];
+    state.begin_session_with(&session, std::slice::from_ref(&row), guard);
+    assert_eq!(reads.get(), 2);
+    row.parts.extend([
+        MessagePart::tool_call(
+            "b",
+            "write",
+            json!({"path":"lib.rs","content":"NEVER_PRINT"}),
+        ),
+        MessagePart::tool_call("c", "grep", json!({"pattern":blocked})),
+        MessagePart::tool_call("d", "read", json!({"path":"src/lib.rs"})),
+        MessagePart::tool_call("e", "read", json!({"path":"./b3BhcXVlLXZhbHVl.log"})),
+    ]);
+    state.begin_session_with(&session, std::slice::from_ref(&row), guard);
+    assert_eq!(reads.get(), 3);
+    assert_eq!(
+        state.tool_card(1).unwrap().arguments_summary(),
+        "lib.rs · 11 B"
+    );
+    assert!(state.tool_card(2).unwrap().arguments_summary().is_empty());
+    assert_eq!(
+        state.tool_card(3).unwrap().arguments_summary(),
+        "src/lib.rs"
+    );
+    assert!(state.tool_card(4).unwrap().arguments_summary().is_empty());
+    for width in [36, 58, 73, 99, 180] {
+        let (lines, _) = transcript_lines(state, width, &Theme::default());
+        let screen = lines.iter().map(ToString::to_string).collect::<String>();
+        assert!(
+            !screen.contains("PRIVATE")
+                && !screen.contains("NEVER_PRINT")
+                && !screen.contains("bbbbbbb")
+        );
+    }
+    assert_eq!(reads.get(), 3);
+    let mut foreign = session;
+    foreign.workspace_path.push_str(".moved");
+    state.begin_session_with(&foreign, &[row], guard);
+    assert_eq!(reads.get(), 3);
+    assert!(state.tool_card(3).unwrap().arguments_summary().is_empty());
+    assert!(provider.turn_requests().is_empty());
+}
+
+#[test]
+fn tool_headings_keep_registered_names_but_never_copy_untrusted_controls_or_long_inputs() {
+    use crate::tui::{
+        render::transcript_lines,
+        state::{ToolCard, ToolStatus},
+        theme::Theme,
+    };
+    let heading = |name: &str, width| {
+        let mut state = AppState::new(".");
+        let mut card = ToolCard::new("call", name, json!({"nested":{"raw":"PRIVATE"}}));
+        card.status = ToolStatus::Error;
+        state.transcript.push(TranscriptEntry::Tool(Box::new(card)));
+        let line = transcript_lines(&state, width, &Theme::default())
+            .0
+            .remove(0);
+        assert_eq!(state.tool_card(0).unwrap().name, name);
+        assert!(line.width() <= width && line.to_string().ends_with(" · failed"));
+        line.spans[2].content.to_string()
+    };
+    let mcp = opencode_integrations::mcp::namespaced_tool_name("ACME.work", "list-packages.v2");
+    for name in [
+        mcp.as_str(),
+        "request_secret",
+        "session_control",
+        "bash_wait",
+        "subagent",
+    ] {
+        assert_eq!(heading(name, 96), name);
+    }
+    assert!(heading(&mcp, 24).ends_with('…'));
+    for bad in [
+        "",
+        "echo\u{1b}]52;PRIVATE",
+        r"bad\u001b",
+        "a\u{2067}b",
+        "foo\nbar",
+        "user:password@local",
+        "sk-private",
+        &"x".repeat(1024 * 1024),
+    ] {
+        assert_eq!(heading(bad, 96), "tool");
+    }
+}

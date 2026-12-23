@@ -1634,6 +1634,22 @@ fn render_notice(
     ));
 }
 
+// Core tool names and provider-facing MCP IDs use this alphabet. Keep
+// unrecognized input in the original call for matching, off the terminal.
+fn tool_heading(name: &str) -> &str {
+    if name.is_empty()
+        || name.len() > 128
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        || (name != "request_secret" && super::editor::sensitive_line(name))
+    {
+        "tool"
+    } else {
+        name
+    }
+}
+
 fn render_tool_card(
     out: &mut Vec<Line<'static>>,
     card: &ToolCard,
@@ -1678,24 +1694,7 @@ fn render_tool_card(
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(format!("{glyph} "), glyph_style),
-        Span::styled(
-            card.name.clone(),
-            Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
-        ),
     ];
-    let arguments = if state.view.hide_tool_details || worker {
-        String::new()
-    } else {
-        card.arguments_summary()
-    };
-    if !arguments.is_empty() {
-        let budget = width.saturating_sub(24).clamp(8, 72);
-        spans.push(Span::styled(" ", Style::new().fg(theme.muted)));
-        spans.push(Span::styled(
-            truncate_display(&arguments, budget),
-            Style::new().fg(theme.muted),
-        ));
-    }
     let status_text = match card.status {
         ToolStatus::Running => match card.elapsed_ms(now) {
             Some(ms) => format!(" · running {:.1}s", ms as f64 / 1000.0),
@@ -1711,6 +1710,37 @@ fn render_tool_card(
             None => " · failed".to_owned(),
         },
     };
+    let fixed =
+        spans.iter().map(Span::width).sum::<usize>() + Span::raw(status_text.as_str()).width();
+    let heading = tool_heading(&card.name);
+    spans.push(Span::styled(
+        truncate_display(heading, width.saturating_sub(fixed).max(4)),
+        Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
+    ));
+    if !state.view.hide_tool_details && !worker && !card.argument_label.is_empty() {
+        let fixed = fixed + 1 + heading.len();
+        let room = width.saturating_sub(fixed).min(72);
+        if room >= 3 {
+            let mut target = Span::raw(card.argument_label.as_ref());
+            if target.width() > room {
+                let mut clipped = String::new();
+                let mut used = 1;
+                for cluster in target.styled_graphemes(Style::new()) {
+                    used += Span::raw(cluster.symbol).width();
+                    if used > room {
+                        break;
+                    }
+                    clipped.push_str(cluster.symbol);
+                }
+                clipped.push('…');
+                target = Span::raw(clipped);
+            }
+            spans.push(Span::styled(
+                format!(" {}", target.content),
+                theme.muted_style(),
+            ));
+        }
+    }
     spans.push(Span::styled(
         status_text,
         Style::new().fg(if card.status == ToolStatus::Error {

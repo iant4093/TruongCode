@@ -1,4 +1,5 @@
-import { findScale, type FindOverlayRect } from './findDom';
+import { findHitPosition } from './findAnchor';
+import { findScale, type FindOverlayRect, type FindPoint } from './findDom';
 
 /** A short-lived layout measurement. Hold the exact displayed nodes across
  * one Find transition, never a message index or a path to look up later. */
@@ -11,6 +12,71 @@ export interface FindPosition {
   probe: number;
   height: number;
   pinned: boolean;
+}
+
+/** Only the exact visible result is eligible for keyboard handoff. Hold
+ * the measured nodes for one frame, never search again by text or ordinal. */
+export function findDestination(scroller: HTMLElement, start?: FindPoint, end?: FindPoint) {
+  const doc = scroller.ownerDocument;
+  if (!start || !end || !scroller.isConnected || doc.getSelection()?.isCollapsed === false) return null;
+  const section = start.node.parentElement?.closest<HTMLElement>('.turn-request-row, .turn-response');
+  const turn = section?.parentElement;
+  const turnId = turn?.dataset.turnId;
+  if (!section || !turn || !turnId || !turn.matches('article') ||
+      turn.parentElement !== scroller.querySelector(':scope > .transcript-content > .turns')) return null;
+  const prompt = section.matches('.turn-request-row');
+  if (!section.contains(end.node) ||
+      !Number.isSafeInteger(start.offset) || start.offset < 0 || start.offset >= start.node.length ||
+      !Number.isSafeInteger(end.offset) || end.offset < 1 || end.offset > end.node.length) return null;
+  const range = doc.createRange();
+  range.setStart(start.node, start.offset);
+  range.setEnd(end.node, end.offset);
+  const visible = () => {
+    // The live range also catches a text replacement inside a reused node.
+    if (range.startContainer !== start.node || range.startOffset !== start.offset ||
+        range.endContainer !== end.node || range.endOffset !== end.offset) return false;
+    const clip = start.node.parentElement?.closest('.md-body table, .md-body pre');
+    const bar = scroller.previousElementSibling;
+    return !range.collapsed && findHitPosition(range.getClientRects?.(), scroller.getBoundingClientRect(),
+      clip?.getBoundingClientRect(), bar?.matches('.find-bar') ? bar.getBoundingClientRect() : undefined) === 'visible';
+  };
+  if (!visible()) return null;
+  return {
+    turnId, prompt,
+    focus(position: string) {
+      if (section.closest('[inert], [hidden], [aria-hidden="true"]') || !scroller.isConnected ||
+          !scroller.contains(turn) || turn.dataset.turnId !== turnId ||
+          section.parentElement !== turn || doc.getSelection()?.isCollapsed === false) return false;
+      // Closing Find may fold this exact prompt or retire its expanded text.
+      const view = scroller.getBoundingClientRect();
+      const box = section.getBoundingClientRect();
+      if (box.bottom <= view.top || box.top >= view.bottom ||
+          (!visible() && !(prompt && section.querySelector('.turn-bubble-text.is-folded')))) return false;
+
+      // Let the browser handle Tab in both directions. An empty heading
+      // beside the hit skips earlier links in long Markdown without splitting
+      // text, selecting a range, or making any action itself the destination.
+      const heading = doc.createElement('span');
+      heading.className = 'sr-only';
+      heading.tabIndex = -1;
+      heading.dataset.findFocus = String(scroller.scrollTop);
+      heading.setAttribute('role', 'heading');
+      heading.setAttribute('aria-level', '3');
+      heading.setAttribute('aria-label', (prompt ? 'Prompt' : 'Reply') + ' · ' + position);
+      const parent = start.node.parentElement;
+      if (!prompt && parent?.closest('.md-body') && !parent.closest('[data-md-mermaid]')) {
+        const control = parent.closest('a, button, summary, pre, [tabindex]');
+        (control && section.contains(control) ? control : start.node).before(heading);
+      } else {
+        section.prepend(heading);
+      }
+      heading.addEventListener('blur', () => heading.remove(), { once: true });
+      heading.focus({ preventScroll: true });
+      if (doc.activeElement === heading) return true;
+      heading.remove();
+      return false;
+    },
+  };
 }
 
 function viewport(scroller: HTMLElement) {

@@ -496,6 +496,8 @@ pub struct ToolCard {
     pub name: String,
     /// Raw JSON arguments as emitted in `ToolCallStarted`.
     pub arguments: Value,
+    // Checked once on receipt. Never format the original arguments on redraw.
+    pub(super) argument_label: Box<str>,
     /// Current lifecycle status.
     pub status: ToolStatus,
     /// Latest `ToolCallProgress` text (cleared on completion).
@@ -534,14 +536,128 @@ impl std::fmt::Debug for ToolCard {
     }
 }
 
+// One guard per replay or live event. Todo-only replays can share the
+// protected values without building a second set of redaction needles.
+#[derive(Default)]
+struct LabelProtection {
+    values: super::editor::ProtectedValues,
+    redactor: std::cell::OnceCell<opencode_core::secret_redaction::Redactor>,
+}
+
+impl LabelProtection {
+    fn new(values: super::editor::ProtectedValues) -> Self {
+        Self {
+            values,
+            redactor: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn allows(&self, raw: &str, inspected: &str) -> bool {
+        let redactor = self.redactor.get_or_init(|| self.values.output_redactor());
+        if (raw != inspected || raw == ".")
+            && (self.values.contains_diff_value(raw)
+                || (redactor.is_active() && redactor.redact(raw) != raw))
+        {
+            return false;
+        }
+        raw == "." || diff::git_path(inspected, &self.values, redactor)
+    }
+}
+
+// Resolve a fixed set of scalar fields. Never descend into tool data or
+// serialize an object, even when it contains extra flattened options.
+fn argument_label<'a>(
+    name: &str,
+    arguments: &Value,
+    standalone: bool,
+    protect: impl FnOnce() -> Option<&'a LabelProtection>,
+) -> Box<str> {
+    let Some(fields) = arguments.as_object().filter(|map| map.len() <= 32) else {
+        return Box::default();
+    };
+    let text = |key: &str| fields.get(key).and_then(Value::as_str);
+    let bytes = |key: &str, alias: &str| match (fields.get(key), fields.get(alias)) {
+        (Some(Value::String(body)), None) | (None, Some(Value::String(body))) => Some(body.len()),
+        _ => None,
+    };
+    let size = match name {
+        "write" => text("content").map(|body| format!("{} B", body.len())),
+        "edit" => bytes("old_string", "oldString")
+            .zip(bytes("new_string", "newString"))
+            .map(|(old, new)| format!("{old} → {new} B")),
+        "apply_patch" => bytes("patch", "patchText").map(|bytes| format!("{bytes} B")),
+        _ => None,
+    };
+    let target = match name {
+        // Older callers can supply a file-only label. This never changes
+        // the tool's actual argument schema or permission target.
+        "read" if fields.len() == 1 && !fields.contains_key("path") => {
+            text("file_path").or_else(|| text("filePath"))
+        }
+        "read" | "list" | "write" | "edit" | "cd" => text("path"),
+        "glob" | "grep" => text("pattern").or_else(|| text("path")),
+        // Standalone cards also accept a path as their sole display metadata.
+        // Neither command text nor URLs, prompts or nested values qualify.
+        "bash" | "webfetch" | "question" | "request_secret" if standalone && fields.len() == 1 => {
+            text("path")
+        }
+        _ => None,
+    };
+    // Reject the complete field before potentially reading the profile.
+    // A prefix check could expose part of a credential crossing the bound.
+    let target = target
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 512
+                && !s.contains([
+                    '\\', ':', '@', '?', '#', '%', '=', '$', '`', '<', '>', '"', '|',
+                ])
+                && !crate::questions::has_forbidden_control(s, false)
+        })
+        .filter(|s| {
+            // Avoid treating a standalone card's own public tool name as a
+            // credential marker. Always check the whole value against the store.
+            let relative = s.strip_prefix("./").unwrap_or(s);
+            let inspected = if standalone {
+                relative
+                    .strip_prefix(name)
+                    .filter(|tail| tail.starts_with(['-', '_']))
+                    .unwrap_or(relative)
+            } else {
+                relative
+            };
+            protect().is_some_and(|guard| guard.allows(s, inspected))
+        });
+    match (target, size) {
+        (Some(path), Some(size)) => format!("{path} · {size}").into(),
+        (Some(path), None) => path.into(),
+        (None, Some(size)) => size.into(),
+        (None, None) => Box::default(),
+    }
+}
+
 impl ToolCard {
-    /// Build a running card for a `ToolCallStarted` event.
+    /// Build a standalone card from caller-provided metadata. Event and
+    /// replay cards go through the host's checked profile instead.
     pub fn new(call_id: impl Into<String>, name: impl Into<String>, arguments: Value) -> Self {
+        let name = name.into();
+        let protected = LabelProtection::default();
+        let label = argument_label(&name, &arguments, true, || Some(&protected));
+        Self::with_label(call_id, name, arguments, label)
+    }
+
+    fn with_label(
+        call_id: impl Into<String>,
+        name: impl Into<String>,
+        arguments: Value,
+        argument_label: Box<str>,
+    ) -> Self {
         Self {
             message_id: None,
             call_id: call_id.into(),
             name: name.into(),
             arguments,
+            argument_label,
             status: ToolStatus::Running,
             progress: String::new(),
             output: String::new(),
@@ -559,13 +675,19 @@ impl ToolCard {
 
     // Task arguments and failure details can include credentials or terminal
     // escapes. Only the protected task view may display their labels.
-    fn for_transcript(call_id: &str, name: &str, arguments: &Value) -> Self {
+    fn for_transcript<'a>(
+        call_id: &str,
+        name: &str,
+        arguments: &Value,
+        protect: impl FnOnce() -> Option<&'a LabelProtection>,
+    ) -> Self {
+        let label = argument_label(name, arguments, false, protect);
         let arguments = if name == "todowrite" {
             Value::Null
         } else {
             arguments.clone()
         };
-        Self::new(call_id, name, arguments)
+        Self::with_label(call_id, name, arguments, label)
     }
 
     fn finish(
@@ -605,10 +727,7 @@ impl ToolCard {
 
     /// One-line argument summary shown next to the tool name.
     pub fn arguments_summary(&self) -> String {
-        match &self.arguments {
-            Value::Null => String::new(),
-            other => serde_json::to_string(other).unwrap_or_else(|_| "{}".to_owned()),
-        }
+        self.argument_label.to_string()
     }
 
     /// Elapsed milliseconds since the call started, or the recorded duration.
@@ -2820,6 +2939,8 @@ impl AppState {
         protect: impl FnOnce() -> Option<super::editor::ProtectedValues>,
     ) {
         self.rewind_window.include(messages);
+        let protected = std::cell::LazyCell::new(|| protect().map(LabelProtection::new));
+        let visible = !self.view.hide_tool_details && !self.quiet_mini();
         let mut latest_tasks: Option<(usize, Uuid, &Value)> = None;
         // A provider may restart call numbering at each step. Match results
         // in order within the owning batch, never by a global last-result map.
@@ -2951,7 +3072,13 @@ impl AppState {
                             pending.clear();
                             first_call = false;
                         }
-                        let mut card = ToolCard::for_transcript(call_id, name, arguments);
+                        let mut card = ToolCard::for_transcript(call_id, name, arguments, || {
+                            if owned && visible {
+                                protected.as_ref()
+                            } else {
+                                None
+                            }
+                        });
                         card.message_id = Some(message.id);
                         pending
                             .entry((message.session_id, call_id, name))
@@ -3026,7 +3153,11 @@ impl AppState {
         }
         self.rewind_through = self.transcript.len();
         if let Some((_, session, arguments)) = latest_tasks {
-            self.restore_todos(session, arguments, protect().as_ref());
+            self.restore_todos(
+                session,
+                arguments,
+                protected.as_ref().map(|guard| &guard.values),
+            );
         }
         self.stream_assistant = None;
         self.stream_reasoning = None;
@@ -3072,7 +3203,22 @@ impl AppState {
     /// Events without a session id (`PermissionResolved`, global
     /// `Error`) are always considered.
     pub fn apply_event(&mut self, event: &AgentEvent) {
-        self.apply_event_with(event, || None);
+        // The standalone reducer also accepts a caller-provided file
+        // label. The terminal host always uses apply_event_with and its
+        // real profile, where a failed lookup must hide the entire target.
+        self.apply_event_with(event, || match event {
+            AgentEvent::ToolCallStarted {
+                arguments: Value::Object(fields),
+                ..
+            } if fields.len() == 1
+                && ["path", "file_path", "filePath"]
+                    .iter()
+                    .any(|field| fields.contains_key(*field)) =>
+            {
+                Some(super::editor::ProtectedValues::default())
+            }
+            _ => None,
+        });
     }
 
     pub(super) fn apply_event_with(
@@ -3223,7 +3369,17 @@ impl AppState {
             } => {
                 self.stream_assistant = None;
                 self.stream_reasoning = None;
-                let mut card = ToolCard::for_transcript(call_id, name, arguments);
+                let protected = std::cell::LazyCell::new(|| protect().map(LabelProtection::new));
+                let mut card = ToolCard::for_transcript(call_id, name, arguments, || {
+                    if self.session_id == Some(*session_id)
+                        && !self.view.hide_tool_details
+                        && !self.quiet_mini()
+                    {
+                        protected.as_ref()
+                    } else {
+                        None
+                    }
+                });
                 card.message_id = Some(*message_id);
                 card.started_at = Some(Instant::now());
                 card.diff_origin = diff::Origin::start(self, *session_id, name);

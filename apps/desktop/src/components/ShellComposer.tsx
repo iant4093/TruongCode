@@ -213,7 +213,7 @@ export function ShellComposer({ sessionId, workspace, focusSignal, locked, denia
             }
           }}
         />
-        {searching && <PromptHistory shell entries={history} editor={input} onClose={closeSearch} />}
+        {searching && <PromptHistory shell entries={history} editor={input} keymap={keymap} onClose={closeSearch} />}
         <div className="composer-toolbar">
           <span className="composer-toolbar-main">
             <SquareTerminal size={15} aria-hidden="true" />

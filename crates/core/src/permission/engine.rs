@@ -108,7 +108,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use async_trait::async_trait;
-use globset::{Glob, GlobMatcher};
+use globset::{Candidate, Glob, GlobMatcher};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -174,6 +174,29 @@ impl CompiledRule {
     fn compile(rule: PermissionRule) -> Result<Self, PermissionError> {
         let matcher = compile_pattern(&rule.pattern)?;
         Ok(Self { rule, matcher })
+    }
+
+    fn matches_target(&self, target: &str, candidate: &Candidate<'_>) -> bool {
+        if self.matcher.is_match_candidate(candidate) {
+            return true;
+        }
+        // Only an explicitly dot-prefixed file denial sees the extra
+        // spelling. Offering "./file" to every pattern would make a
+        // dotfile rule such as ".*" block the entire workspace.
+        self.rule.effect == PermissionEffect::Deny
+            && self.rule.pattern.starts_with("./")
+            && matches!(
+                self.rule.action,
+                PermissionAction::Read
+                    | PermissionAction::Edit
+                    | PermissionAction::Glob
+                    | PermissionAction::Grep
+            )
+            && !target.is_empty()
+            && !target.starts_with('/')
+            && !target.contains(':')
+            && target != "mcp resources"
+            && self.matcher.is_match(format!("./{target}"))
     }
 }
 
@@ -456,8 +479,9 @@ impl PermissionEngine {
                     && r.rule.effect == PermissionEffect::Deny
                     && !matches!(r.rule.pattern.as_str(), "*" | "**")
             });
+        let candidate = std::cell::LazyCell::new(|| Candidate::new(normalized));
         let relevant = |r: &CompiledRule| {
-            r.rule.action == action && (components || r.matcher.is_match(normalized))
+            r.rule.action == action && (components || r.matches_target(normalized, &candidate))
         };
         let saved = |r: &CompiledRule| {
             r.rule.scope == PermissionScope::Project && r.rule.effect == PermissionEffect::Allow
@@ -760,6 +784,23 @@ impl PermissionEngine {
 #[async_trait]
 impl PermissionRequester for PermissionEngine {
     fn is_explicitly_denied(&self, action: PermissionAction, target: &str) -> bool {
+        if matches!(
+            action,
+            PermissionAction::Read
+                | PermissionAction::Edit
+                | PermissionAction::Glob
+                | PermissionAction::Grep
+        ) {
+            // Walkers consult this for every entry and spelling. Saved
+            // approvals can change into denials, so check those first.
+            let normalized = normalize_target(target);
+            return self.with_current_rules(action, &normalized, true, |rules| {
+                rules
+                    .iter()
+                    .any(|r| r.rule.action == action && r.rule.effect == PermissionEffect::Deny)
+                    && evaluate_rules(rules, action, &normalized) == PermissionEffect::Deny
+            });
+        }
         self.evaluate(action, target) == PermissionEffect::Deny
     }
 
@@ -804,8 +845,12 @@ pub fn pattern_specificity(pattern: &str) -> usize {
 }
 
 /// Normalize a permission target for matching: `\` becomes `/` on every OS.
-fn normalize_target(target: &str) -> String {
-    normalize_path(Path::new(target))
+fn normalize_target(target: &str) -> std::borrow::Cow<'_, str> {
+    if target.contains('\\') {
+        std::borrow::Cow::Owned(normalize_path(Path::new(target)))
+    } else {
+        std::borrow::Cow::Borrowed(target)
+    }
 }
 
 /// Whether a prompt must be answered explicitly for this operation alone.
@@ -870,10 +915,14 @@ fn evaluate_rules(
 ) -> PermissionEffect {
     let once_only = requires_one_time_consent(action, normalized_target);
     let paid = paid_classification(action, normalized_target).is_some();
+    // A recursive walk may compare thousands of file names against the
+    // entire policy. Split a target into glob components once per scan.
+    let candidate = std::cell::LazyCell::new(|| Candidate::new(normalized_target));
     let mut last_match: Option<PermissionEffect> = None;
     let mut last_allow_pattern: Option<&str> = None;
     for compiled in rules {
-        if compiled.rule.action != action || !compiled.matcher.is_match(normalized_target) {
+        if compiled.rule.action != action || !compiled.matches_target(normalized_target, &candidate)
+        {
             continue;
         }
         if (once_only || paid || compiled.rule.scope == PermissionScope::Global)

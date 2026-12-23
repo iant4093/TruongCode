@@ -444,6 +444,7 @@ export function buildMentionItems(
   query: string,
   limits: { skills?: number; sessions?: number; files?: number; agents?: number } = {},
   agents: readonly AgentOption[] = [],
+  fileQuery = query,
 ): MentionItem[] {
   const skillLimit = limits.skills ?? MAX_SKILL_ITEMS;
   const agentLimit = limits.agents ?? MAX_AGENT_ITEMS;
@@ -466,7 +467,7 @@ export function buildMentionItems(
     query,
     sessionLimit,
   ).map((session) => ({ kind: 'session' as const, session }));
-  const fileItems: MentionItem[] = filterWorkspaceFiles(files, query, fileLimit).map((path) => ({
+  const fileItems: MentionItem[] = filterWorkspaceFiles(files, fileQuery, fileLimit).map((path) => ({
     kind: 'file' as const,
     path,
   }));

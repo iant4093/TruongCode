@@ -29,6 +29,8 @@ export interface FindPoint { node: Text; offset: number }
 export interface TranscriptFindScan {
   anchor?: FindAnchor;
   point?: FindPoint;
+  /** End of the same active rendered run, only while Find is open. */
+  end?: FindPoint;
   total: number;
   /** Only set when a requested message has a visible matching text run. */
   targetIndex?: number;
@@ -287,7 +289,10 @@ export function createTranscriptScanner(query: string) {
       const box = clip(block)?.box;
       for (let index = Math.max(markFrom, base); index < through; index++) {
         const { node, start, end } = selectMatch(range, block, index);
-        if (position && index === active) results.point = { node, offset: range.startOffset };
+        if (position && index === active) {
+          results.point = { node, offset: range.startOffset };
+          results.end = { node: range.endContainer as Text, offset: range.endOffset };
+        }
         if (preview && index >= previewFrom && index < previewFrom + FIND_PREVIEW_LIMIT) {
           results.previews.push({ index, source: sourceFor(node), ...findSnippet(text, start, end) });
         }

@@ -1,11 +1,30 @@
 // @vitest-environment jsdom
 import { expect, it } from 'vitest';
 import { effectiveKeymap } from '../lib/keymap';
-import { pickerAliases, pickerStep } from '../lib/pickerNavigation';
+import { pickerAliases, pickerFieldStep, pickerStep } from '../lib/pickerNavigation';
 
 const mac = effectiveKeymap({}, true);
 const windows = effectiveKeymap({}, false);
 const next = { key: 'n', code: 'KeyN', ctrlKey: true };
+
+it('reserves only plain field arrows and unassigned platform aliases', () => {
+  for (const map of [mac, windows]) {
+    expect(pickerFieldStep({ key: 'ArrowDown' }, map)).toBe('next');
+    expect(pickerFieldStep({ key: 'ArrowUp' }, map)).toBe('previous');
+    for (const key of ['ArrowUp', 'ArrowDown']) {
+      for (const mods of [
+        { shiftKey: true }, { altKey: true }, { ctrlKey: true }, { metaKey: true }, { isComposing: true },
+        { keyCode: 229 }, { getModifierState: (name: string) => name === 'AltGraph' }, { defaultPrevented: true },
+      ]) expect(pickerFieldStep({ key, ...mods }, map)).toBeNull();
+    }
+    for (const key of ['ArrowLeft', 'ArrowRight', 'Home', 'End', 'n', 'p']) {
+      expect(pickerFieldStep({ key }, map)).toBeNull();
+    }
+  }
+  expect(pickerFieldStep(next, mac)).toBe('next');
+  expect(pickerFieldStep(next, windows)).toBeNull();
+  expect(pickerFieldStep(next, effectiveKeymap({ quickOpen: ['Ctrl+N'] }, true))).toBeNull();
+});
 
 it('uses typed Latin keys, physical non-Latin keys and no editing or composition aliases', () => {
   expect(pickerStep(next, { keymap: mac })).toBe('next');

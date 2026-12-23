@@ -2444,6 +2444,11 @@ async fn terminal_worker_activity_follows_the_running_child_after_launch_and_sto
                 && !primary.contains("private-worker-thread"),
             "{primary}"
         );
+        // Check private-screen bytes too, including intermediate running
+        // frames and the cancelled card after the worker label disappears.
+        let complete = String::from_utf8_lossy(&term.bytes);
+        assert!(!complete.contains("WORKER_PRIVATE_PROMPT"));
+        assert!(!complete.contains("private-worker-thread"));
         drop(releases);
         server.shutdown().await;
     }

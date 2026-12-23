@@ -3,9 +3,11 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
+import { ShellComposer } from '../components/ShellComposer';
 import type { AgentEvent } from '../contract';
 import { PROMPT_HISTORY_STORAGE_KEY } from '../lib/drafts';
 import { setFieldValue } from '../lib/fieldEdit';
+import { effectiveKeymap } from '../lib/keymap';
 import { draftAt, loadWorkspaceDrafts } from '../lib/workspaceDrafts';
 import { SESSION_ID, session, snapshot } from './fixtures';
 
@@ -89,6 +91,62 @@ function noSend() {
 }
 
 describe('Shift+Up sent-prompt browser', () => {
+  it('returns to editing on Escape without accepting the highlighted row on focus restoration', async () => {
+    await mount();
+    open();
+    type(filter(), 'release');
+    key(filter(), 'ArrowDown');
+    expect(editor().placeholder).toBe(recent[2]);
+    for (const modifier of ['shiftKey', 'ctrlKey', 'altKey', 'metaKey']) {
+      expect(key(filter(), 'ArrowUp', { [modifier]: true })).toBe(false);
+      expect(editor().placeholder).toBe(recent[2]);
+    }
+    filter().setSelectionRange(1, 3);
+    expect(key(filter(), 'Enter')).toBe(true);
+    expect(key(filter(), 'Tab')).toBe(true);
+    expect(document.activeElement).toBe(filter());
+    expect(editor().value).toBe('');
+    expect(key(filter(), 'Escape')).toBe(true);
+    expect(filter()).toBeNull();
+    expect(document.activeElement).toBe(editor());
+    expect(editor().value).toBe('');
+    expect(saved()).toBeUndefined();
+    open();
+    expect(editor().placeholder).toBe(recent[0]);
+    expect(key(filter(), 'Escape')).toBe(true);
+    expect(editor().value).toBe('');
+    expect(saved()).toBeUndefined();
+    noSend();
+  });
+
+  it('uses the shell keymap for reviewed command history without re-running anything', async () => {
+    host.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd !== 'run_session_shell') throw Error('Unexpected command ' + cmd);
+      return { success: true, output: 'offline' };
+    });
+    await act(async () => root.render(createElement(ShellComposer, {
+      sessionId: SESSION_ID, workspace, focusSignal: 0, locked: false,
+      keymap: effectiveKeymap({ quickOpen: ['Ctrl+P'] }, true), onExit: vi.fn(),
+    })));
+    const commands = ['pwd', 'ls'];
+    for (const command of commands) {
+      type(editor(), command);
+      await act(async () => { key(editor(), 'Enter'); });
+    }
+    expect(key(editor(), 'ArrowUp', { shiftKey: true })).toBe(true);
+    const search = document.querySelector<HTMLInputElement>('.prompt-history input')!;
+    expect(search.getAttribute('aria-keyshortcuts')).toBe('Control+N');
+    expect(key(search, 'n', { ctrlKey: true, code: 'KeyN' })).toBe(true);
+    expect(key(search, 'p', { ctrlKey: true, code: 'KeyP' })).toBe(false);
+    expect(rows()[1]!.getAttribute('aria-selected')).toBe('true');
+    expect(editor().value).toBe('');
+    expect(key(search, 'Enter')).toBe(true);
+    expect(editor().value).toBe('pwd');
+    expect(document.activeElement).toBe(editor());
+    expect(host.invoke.mock.calls.map(([cmd, args]) => [cmd, args.command])).toEqual(
+      commands.map(command => ['run_session_shell', command]));
+  });
+
   it('previews newest first, clamps arrows and highlights literal matching text without changing the draft', async () => {
     await mount();
     open();

@@ -102,17 +102,29 @@ pub struct DenyFilter {
     action: PermissionAction,
     workspace: PathBuf,
     physical: PathBuf,
+    working: Option<(PathBuf, PathBuf)>,
 }
 
 impl DenyFilter {
     /// Bind pruning to this workspace and requester. Glob and grep also
     /// honor read denials, including on parent directories and aliases.
     pub fn new(ctx: &ToolContext, action: PermissionAction) -> Result<Self, ToolError> {
-        Self::for_workspace(
+        let mut filter = Self::for_workspace(
             ctx.permission_requester.clone(),
             action,
             &ctx.workspace_root,
-        )
+        )?;
+        // A session can change directory. Keep the workspace spellings
+        // as well as the current folder. A missing old cwd must not
+        // prevent an absolute request to recover the session.
+        if ctx.working_dir != filter.workspace && ctx.working_dir != filter.physical {
+            if let Ok(current) = fs::canonicalize(&ctx.working_dir) {
+                if current.starts_with(&filter.physical) {
+                    filter.working = Some((ctx.working_dir.clone(), current));
+                }
+            }
+        }
+        Ok(filter)
     }
 
     /// Bind deny checks for an explicit user selection before there is a
@@ -127,6 +139,7 @@ impl DenyFilter {
             action,
             workspace: workspace.to_owned(),
             physical: fs::canonicalize(workspace)?,
+            working: None,
         })
     }
 
@@ -143,6 +156,29 @@ impl DenyFilter {
             return Some(PermissionAction::Read);
         }
         None
+    }
+
+    // Only a veto may use a relative spelling. Real requests and saved
+    // approvals keep the original absolute target. Component boundaries
+    // keep an external selection from inheriting another project's aliases.
+    fn relative_denial(&self, path: &Path) -> Option<(PermissionAction, String)> {
+        let relative = |logical: &Path, physical: &Path| {
+            path.strip_prefix(logical)
+                .or_else(|_| path.strip_prefix(physical))
+                .ok()
+                .filter(|suffix| !suffix.as_os_str().is_empty())
+        };
+        let denied = |suffix: &Path| {
+            let target = normalize_path(suffix);
+            self.denied_action(&target).map(|action| (action, target))
+        };
+        let suffix = relative(&self.workspace, &self.physical)?;
+        if let Some(veto) = denied(suffix) {
+            return Some(veto);
+        }
+        let (logical, physical) = self.working.as_ref()?;
+        let local = relative(logical, physical)?;
+        (local != suffix).then(|| denied(local)).flatten()
     }
 
     fn denied_path(&self, path: &Path) -> Option<(PermissionAction, String)> {
@@ -172,7 +208,7 @@ impl DenyFilter {
                 }
             }
         }
-        None
+        self.relative_denial(path)
     }
 
     fn ancestors(&self, path: &Path, root: &Path) -> Option<(PermissionAction, String)> {

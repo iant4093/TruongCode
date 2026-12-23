@@ -1666,3 +1666,69 @@ async fn a_revoked_shell_exception_cannot_mask_a_component_deny_for_trusted_agen
         PermissionDecision::Deny
     );
 }
+
+#[test]
+fn dot_relative_denials_apply_only_to_file_resources_and_never_create_grants() {
+    use PermissionAction::{Edit, Glob, Grep, Read, Shell};
+    use PermissionEffect::{Allow, Ask, Deny};
+    use PermissionScope::Global;
+    for action in [Read, Edit, Glob, Grep, Shell] {
+        let policy = PermissionEngine::new(
+            EventBus::new(1),
+            [rule(action, "./*", Deny, Global)],
+            PermissionMode::Interactive,
+        )
+        .unwrap();
+        assert_eq!(
+            policy.evaluate(action, "sub/file"),
+            if action == Shell { Ask } else { Deny }
+        );
+        assert_eq!(policy.evaluate(action, "./sub/file"), Deny);
+        for target in [
+            "/work/sub/file",
+            "C:/work/sub/file",
+            "history://search",
+            "output://tool",
+            "skill:notes",
+            "mcp resources",
+            "mcp resource: help",
+        ] {
+            assert_eq!(policy.evaluate(action, target), Ask, "{target}");
+        }
+        let permit = PermissionEngine::new(
+            EventBus::new(1),
+            [rule(action, "./*", Allow, Global)],
+            PermissionMode::Interactive,
+        )
+        .unwrap();
+        assert_eq!(permit.evaluate(action, "sub/file"), Ask);
+    }
+}
+
+#[test]
+fn relative_denials_survive_live_approval_filtering_and_changed_grants_still_veto_walks() {
+    use PermissionAction::Read;
+    use PermissionEffect::{Allow, Deny};
+    use PermissionScope::{Global, Project};
+    let policy = PermissionEngine::new(
+        EventBus::new(1),
+        [
+            rule(Read, "./module/*", Deny, Global),
+            rule(Read, "module/visible", Allow, Project),
+            rule(Read, "revoked", Allow, Project),
+            rule(Read, "unavailable", Allow, Project),
+        ],
+        PermissionMode::Interactive,
+    )
+    .unwrap()
+    .with_approval_check(Arc::new(|_, target| match target {
+        "revoked" => Ok(Some(Deny)),
+        "unavailable" => Err(PermissionError::Unavailable),
+        _ => Ok(Some(Allow)),
+    }));
+    for target in ["module/visible", "revoked", "unavailable"] {
+        assert_eq!(policy.evaluate(Read, target), Deny, "{target}");
+        assert!(policy.is_explicitly_denied(Read, target), "{target}");
+    }
+    assert!(!policy.is_explicitly_denied(Read, "visible"));
+}

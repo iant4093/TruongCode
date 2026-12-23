@@ -104,6 +104,7 @@ import {
 } from '../lib/recordings';
 import { composerKey, composerKeyHints, defaultComposerKeys, type DirectSubmit, type QueueIntent } from '../lib/composerKeys';
 import { resolveKeymapAction, type EffectiveKeymap } from '../lib/keymap';
+import { pickerAliases, pickerFieldStep } from '../lib/pickerNavigation';
 import { AttachmentHistory, type MediaSelection } from '../lib/attachmentHistory';
 import { canReadTextDrop, contextPickError, CONTEXT_ERRORS, MAX_CONTEXT_BYTES } from '../lib/localContext';
 import { AttachmentContext } from './AttachmentContext';
@@ -176,6 +177,7 @@ import {
   type MentionItem,
 } from '../lib/composer';
 import { reviewedChoiceIndex, type PopupItem } from '../lib/composerChoice';
+import { composerSample, useComposerFiles } from '../lib/composerFiles';
 import { agentDisplayName, agentModelBadge } from '../lib/agents';
 import {
   ACCESS_MODE_OPTIONS,
@@ -344,6 +346,7 @@ function ComposerImpl({
   onOpenWorktreeMenu,
   onCommand,
   onMenuOpen,
+  onSelectedDirectory,
   onAttachError,
   ariaShortcuts,
   keymap = defaultComposerKeys,
@@ -503,6 +506,8 @@ function ComposerImpl({
   onCommand: (command: ComposerCommand) => void;
   /** Called when a popup opens so the host can refresh workspace files and skills. */
   onMenuOpen?: () => void;
+  /** Explain a blocked /cd without invoking any send or navigation action. */
+  onSelectedDirectory?: (field: HTMLTextAreaElement) => void;
   /** Surface an attach failure (outside workspace, unreadable file) as a toast. */
   onAttachError: (message: string) => void;
   /** T50: effective `aria-keyshortcuts` per editable action (unbound omitted). */
@@ -934,9 +939,22 @@ function ComposerImpl({
     () => agents.filter((option) => option.name.length > 0),
     [agents],
   );
+  const mentioning = trigger?.kind === 'mention';
+  const searchOwner = useMemo(() => ({}), [pasteOwner, historySignal]);
+  const fileSearch = useComposerFiles({
+    field: textareaRef, workspace: workspacePath, owner: searchOwner,
+    // App supplies the same live draft revision guard for dictation.
+    current: localContextEnabled && !local && !editingComment && !dictation.recording &&
+      !attachmentBusy && !plusBusy && !preview && !plusOpen && !agentOpen && !accessOpen
+      ? ownsDictation : undefined,
+    trigger: mentioning ? trigger : null,
+  });
+  const sample = useMemo(() => mentioning ? composerSample(workspacePath, files) : [], [mentioning, workspacePath, files]);
+  // After success the fresh query replaces the small menu sample. A removed
+  // match must not be reintroduced by an older list or by a late response.
+  const mentionFiles = fileSearch.paths ?? sample;
   // T44: only top-level sessions with a valid UUID can be one `@session:` token.
   // Archived/hidden/pending-delete/active filtering is done by App.
-  const mentioning = trigger?.kind === 'mention';
   const mentionSessions = useMemo(() => {
     if (!mentioning) return [];
     if (typeof sessions === 'function') return sessions();
@@ -958,7 +976,7 @@ function ComposerImpl({
     const media = matchingAttachments(choices, trigger.query)
       .map((choice) => ({ kind: 'attachment' as const, choice }));
     return [...media, ...buildMentionItems(
-      files,
+      mentionFiles,
       mentionSkills,
       mentionSessions,
       trigger.query,
@@ -969,8 +987,9 @@ function ComposerImpl({
         files: MAX_COMPOSER_ITEMS,
       },
       mentionAgents,
+      fileSearch.query ?? trigger.query,
     )];
-  }, [trigger, commands, files, directories, choices, mentionSkills, mentionAgents, mentionSessions]);
+  }, [trigger, commands, mentionFiles, fileSearch.query, directories, choices, mentionSkills, mentionAgents, mentionSessions]);
 
   // Sections are rendered whenever the popup can offer skills, agents or
   // sessions, so the `@` popup reads "Skills" / "Agents" / "Sessions" /
@@ -992,6 +1011,7 @@ function ComposerImpl({
     ? popupChoice.item ? reviewedChoiceIndex(items, popupChoice.item) : -1
     : 0;
   const changedChoice = active === -1;
+  const checkingChoice = changedChoice && popupChoice?.item?.kind === 'file' && fileSearch.pending;
   if (popupChoice) {
     // Composition can temporarily replace the token and then cancel. Compare
     // the committed draft and caret span when the popup becomes visible again.
@@ -1000,7 +1020,7 @@ function ComposerImpl({
     if (popupChoice.owner !== pasteOwner || popupChoice.historySignal !== historySignal || dismissed ||
         (!composing && (popupChoice.value !== value || (!locked && newTrigger)))) {
       setPopupChoice(null);
-    } else if (changedChoice && popupChoice.item) {
+    } else if (changedChoice && !checkingChoice && popupChoice.item) {
       // Do not revive a lost choice on a second, later refresh.
       setPopupChoice({ ...popupChoice, item: null });
     }
@@ -1015,12 +1035,13 @@ function ComposerImpl({
   }
   // A mention query that matches nothing shows a non-selectable empty state
   // instead of silently vanishing; slash commands keep their old behavior.
-  const mentionEmpty = !changedChoice && trigger?.kind === 'mention' && items.length === 0;
-  const popupOpen = trigger !== null && (items.length > 0 || mentionEmpty || changedChoice);
-  const changeHint = changedChoice
+  const unresolvedFile = !items.length && fileSearch.incomplete;
+  const mentionEmpty = !changedChoice && !fileSearch.hint && mentioning && items.length === 0;
+  const popupOpen = trigger !== null && (items.length > 0 || mentioning || changedChoice);
+  const changeHint = changedChoice && !checkingChoice
     ? items.length ? 'Suggestions changed. Choose again or press Esc to dismiss.'
       : 'Suggestion unavailable. Edit the prompt or press Esc to dismiss.'
-    : null;
+    : fileSearch.hint;
   const [historySearch, setHistorySearch] = useState<{
     source: PromptHistorySource; entries: string[]; signal: number;
   } | null>(null);
@@ -1087,7 +1108,7 @@ function ComposerImpl({
     }
     if (changedChoice) popup.scrollTop = 0;
     else revealInComposer(popup, popup.querySelector('[aria-selected="true"]'));
-  }, [popupOpen, active, changedChoice, triggerKind, trigger?.query, items.length, popupMaxHeight]);
+  }, [popupOpen, active, changedChoice, changeHint, triggerKind, trigger?.query, items.length, popupMaxHeight]);
 
   // The workspace file list is live: refresh it when a popup opens.
   useEffect(() => {
@@ -1332,7 +1353,11 @@ function ComposerImpl({
 
   function selectItem(index: number) {
     const item = items[index];
-    if (!item || trigger === null) return;
+    const field = textareaRef.current;
+    // A slash menu can remain visible when the command is selected in the
+    // native field. Editing that selection must never launch the command.
+    if (!item || trigger === null || !field || field.value !== value ||
+        field.selectionStart !== field.selectionEnd) return;
     if (item.kind === 'attachment') {
       mentionAttachment(item.choice, true);
       return;
@@ -2195,16 +2220,20 @@ function ComposerImpl({
       event.preventDefault();
       return;
     }
+    const step = popupOpen && !binding ? pickerFieldStep(event.nativeEvent, keymap, textareaRef.current) : null;
+    const hasSelection = event.currentTarget.selectionStart !== event.currentTarget.selectionEnd;
+    const editingSelection = popupOpen && (hasSelection || event.currentTarget.value !== value);
+    if (editingSelection && step) return;
+    const submitting = (event.key === 'Enter' && !event.shiftKey) || (!!binding && binding !== 'composerNewline');
+    const selectedDirectory = hasSelection && submitting && directoryArgument(value) !== undefined;
     // A vanished row must not turn the same keystroke into a send, queue,
     // steer or history recall. Require a new choice, an edit or Escape.
-    if (changedChoice && (
-      (event.key === 'Tab' && !event.shiftKey) ||
-      (event.key === 'Enter' && !event.shiftKey) ||
-      (binding && binding !== 'composerNewline') ||
-      ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && (!items.length || event.repeat))
-    )) {
+    const guarded = changedChoice || unresolvedFile || editingSelection;
+    const accepts = submitting || (event.key === 'Tab' && !event.shiftKey);
+    if (selectedDirectory || (guarded && (accepts || (step && (!items.length || event.repeat))))) {
       event.preventDefault();
       event.stopPropagation();
+      if (selectedDirectory && !event.repeat) onSelectedDirectory?.(event.currentTarget);
       return;
     }
     if (popupOpen && (items.length > 0 || event.key === 'Escape')) {
@@ -2216,9 +2245,9 @@ function ComposerImpl({
         setDismissed(true);
         return;
       }
-      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      if (step) {
         event.preventDefault();
-        const down = event.key === 'ArrowDown';
+        const down = step === 'next';
         highlight(changedChoice ? down ? 0 : items.length - 1 : stepMentionIndex(active, down ? 1 : -1, items.length));
         return;
       }
@@ -2562,6 +2591,7 @@ function ComposerImpl({
       {searching && (
         <PromptHistory
           editor={textareaRef}
+          keymap={keymap}
           entries={historySearch.entries}
           onPreview={setHistoryPreview}
           onClose={closeHistory}
@@ -2947,7 +2977,8 @@ function ComposerImpl({
           aria-activedescendant={
             popupOpen && !changedChoice && items.length > 0 ? `${listId}-option-${active}` : undefined
           }
-          aria-keyshortcuts={canSearch ? [keys.aria, 'Shift+ArrowUp'].filter(Boolean).join(' ') : keys.aria}
+          aria-keyshortcuts={[keys.aria, canSearch && 'Shift+ArrowUp',
+            popupOpen && items.length > 0 && pickerAliases(keymap)].filter(Boolean).join(' ') || undefined}
           title={[busy ? keys.promptBusy : keys.promptIdle, canSearch && 'Shift+↑ searches sent prompts'].filter(Boolean).join(' · ')}
           spellCheck={!local && spellcheck}
           autoComplete={local ? 'off' : undefined}
@@ -2959,6 +2990,7 @@ function ComposerImpl({
             // A cancelled composition may restore the same text at a
             // different caret, without a final change or select event.
             syncCaret();
+            fileSearch.arm();
             setComposing(false);
           }}
           onInput={(event) => {
@@ -2992,6 +3024,8 @@ function ComposerImpl({
             const type = (event.nativeEvent as InputEvent).inputType;
             const undo = type === 'historyUndo';
             const redo = type === 'historyRedo';
+            if (undo || redo) fileSearch.clear();
+            else fileSearch.arm();
             setDismissed(undo || redo);
             setCaret(textarea.selectionStart);
             if (undo || redo) {
@@ -3006,7 +3040,11 @@ function ComposerImpl({
           }}
           onKeyDown={handleKeydown}
           onSelect={syncCaret}
-          onClick={syncCaret}
+          onClick={() => {
+            syncCaret();
+            fileSearch.arm();
+          }}
+          onBlur={fileSearch.clear}
           disabled={locked && !keepFocusWhileLocked}
           readOnly={locked && keepFocusWhileLocked}
           aria-disabled={locked || undefined}

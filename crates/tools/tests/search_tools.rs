@@ -1738,3 +1738,193 @@ async fn grep_context_resumes_complete_groups_at_line_and_byte_limits() {
         assert_eq!(offset, count + 1);
     }
 }
+
+fn relative_denials(root: &Path) -> ToolContext {
+    use PermissionAction::{Edit, Glob, Grep, Read};
+    use PermissionEffect::{Allow, Deny};
+    let mut ctx = context(root, Permissions::allowing());
+    ctx.working_dir = root.join("module");
+    let mut rules = vec![];
+    for action in [Read, Glob, Grep, Edit] {
+        rules.push(PermissionRule {
+            action,
+            pattern: "*".into(),
+            effect: Allow,
+            scope: PermissionScope::Global,
+        });
+    }
+    for (action, pattern) in [
+        (Read, "module/private"),
+        (Read, "./module/key.*"),
+        (Read, "cwd-only.txt"),
+        (Edit, "module/new.*"),
+        (Glob, "module/glob-only.*"),
+        (Grep, "./grep-only.*"),
+        (Read, ".*"),
+    ] {
+        rules.push(PermissionRule {
+            action,
+            pattern: pattern.into(),
+            effect: Deny,
+            scope: PermissionScope::Global,
+        });
+    }
+    ctx.permission_requester = Arc::new(
+        PermissionEngine::new(ctx.events.clone(), rules, PermissionMode::Interactive).unwrap(),
+    );
+    ctx
+}
+
+#[tokio::test]
+async fn relative_file_rules_prune_before_paging_and_cover_resolution_and_edits() {
+    use opencode_tools::path_guard::{guard_workspace_path, DenyFilter};
+    use PermissionAction::{Edit, Glob, Grep, Read};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for name in [
+        "private/hidden.txt",
+        "key.txt",
+        "cwd-only.txt",
+        "visible.txt",
+    ] {
+        write_file(root, &format!("module/{name}"), "needle");
+    }
+    let ctx = relative_denials(root);
+    let mut events = ctx.events.subscribe();
+    for name in ["private/hidden.txt", "key.txt", "cwd-only.txt"] {
+        for spelling in [name.to_owned(), normalize_path(&ctx.working_dir.join(name))] {
+            let guard = guard_workspace_path(&ctx, &spelling).unwrap();
+            assert!(
+                DenyFilter::new(&ctx, Read).unwrap().blocked(&guard),
+                "{spelling}"
+            );
+            let result = ReadTool::for_agent()
+                .execute(json!({"path":spelling}), &ctx)
+                .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(ToolError::PermissionDenied { action: Read, .. })
+                ),
+                "{name}: {result:?}"
+            );
+        }
+    }
+    for (tool, args) in [
+        (
+            &ReadTool::for_agent() as &dyn Tool,
+            json!({"path":".","limit":1}),
+        ),
+        (&ListTool::new(), json!({"limit":1})),
+        (&GlobTool::new(), json!({"pattern":"**/*","limit":1})),
+        (&GrepTool::new(), json!({"pattern":"needle","limit":1})),
+    ] {
+        let out = tokio::time::timeout(Duration::from_secs(3), tool.execute(args, &ctx))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(out.content.contains("visible.txt"), "{out:?}");
+        assert!(!out.truncated, "{out:?}");
+        assert!(out.metadata.get("next_offset").is_none());
+        for name in ["private", "hidden", "key.txt", "cwd-only"] {
+            assert!(!out.content.contains(name), "{out:?}");
+        }
+    }
+    for (name, denied) in [
+        ("new.rs", Edit),
+        ("glob-only.rs", Glob),
+        ("grep-only.rs", Grep),
+    ] {
+        let item = guard_workspace_path(&ctx, name).unwrap();
+        for action in [Read, Glob, Grep, Edit] {
+            assert_eq!(
+                DenyFilter::new(&ctx, action).unwrap().blocked(&item),
+                action == denied,
+                "{name} {action:?}"
+            );
+        }
+        assert!(
+            matches!(item.check_permission(&ctx,denied).await,Err(ToolError::PermissionDenied{action,..})if action==denied)
+        );
+    }
+    assert!(events.try_recv().is_err());
+}
+
+#[test]
+fn relative_file_rules_cover_selections_and_do_not_grant_or_cross_workspaces() {
+    use opencode_tools::path_guard::{guard_workspace_path, DenyFilter};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("a");
+    let inside = write_file(&root, "module/private/a", "ok");
+    let outside = write_file(tmp.path(), "ab/module/private/a", "ok");
+    let ctx = relative_denials(&root);
+    let policy = DenyFilter::for_workspace(
+        ctx.permission_requester.clone(),
+        PermissionAction::Read,
+        &root,
+    )
+    .unwrap();
+    assert!(policy.selection_blocked(&inside, &inside.canonicalize().unwrap()));
+    assert!(!policy.selection_blocked(&outside, &outside.canonicalize().unwrap()));
+    let ordinary = guard_workspace_path(&ctx, "visible.txt").unwrap();
+    assert!(!policy.blocked(&ordinary));
+    let parent = write_file(&root, "other/cwd-only.txt", "ok");
+    assert!(!DenyFilter::new(&ctx, PermissionAction::Read)
+        .unwrap()
+        .selection_blocked(&parent, &parent.canonicalize().unwrap()));
+}
+
+#[cfg(unix)]
+#[test]
+fn relative_file_rules_match_physical_and_logical_aliases_from_nested_cwd() {
+    use opencode_tools::path_guard::{guard_workspace_path, DenyFilter};
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write_file(root, "module/private/blocked", "test");
+    write_file(root, "module/public/visible", "test");
+    symlink("private", root.join("module/open")).unwrap();
+    symlink("public", root.join("module/key.folder")).unwrap();
+    let ctx = relative_denials(root);
+    let policy = DenyFilter::new(&ctx, PermissionAction::Read).unwrap();
+    for name in ["open/blocked", "key.folder/visible"] {
+        assert!(
+            policy.blocked(&guard_workspace_path(&ctx, name).unwrap()),
+            "{name}"
+        );
+    }
+    assert!(!policy.blocked(&guard_workspace_path(&ctx, "public/visible").unwrap()));
+}
+
+#[tokio::test]
+async fn relative_file_allows_never_authorize_the_resolved_spelling_or_write_a_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let path = write_file(root, "child.txt", "content");
+    let mut ctx = context(root, Permissions::allowing());
+    let policy = Arc::new(
+        PermissionEngine::new(
+            ctx.events.clone(),
+            [
+                path_rule(
+                    PermissionAction::Read,
+                    Path::new("child.txt"),
+                    PermissionEffect::Allow,
+                ),
+                path_rule(
+                    PermissionAction::Read,
+                    Path::new("./child.txt"),
+                    PermissionEffect::Allow,
+                ),
+            ],
+            PermissionMode::NonInteractive,
+        )
+        .unwrap(),
+    );
+    ctx.permission_requester = policy.clone();
+    assert!(
+        matches!(ReadTool::for_agent().execute(json!({"path":"child.txt"}),&ctx).await,
+        Err(ToolError::PermissionDenied{target,..}) if target==normalize_path(&path))
+    );
+    assert_eq!(policy.rules().len(), 2);
+}

@@ -949,3 +949,92 @@ it('returns to a verified open prompt in its original chat and honors a changed 
   expect(digest).toHaveBeenCalledTimes(2);
   expect(JSON.stringify(localStorage)).not.toContain('Line 13');
 });
+
+/** Real application close flow, with only the native Range layout stubbed. */
+async function visibleFind(worker: boolean, run: (scroller: HTMLElement, flush: () => void) => Promise<void>) {
+  await mount({ foldUserMessages: true }, { worker, text: lines(4400) + '\nlast line', reply: 'here is **a hit**' });
+  const scroller = get('.workbench-scroll');
+  Object.defineProperties(scroller, { clientHeight: { value: 540 }, scrollHeight: { value: 2300 } });
+  scroller.getBoundingClientRect = () => new DOMRect(0, 0, 700, 540);
+  get('[data-turn-id]').getBoundingClientRect = () => new DOMRect(0, 20, 700, 400);
+  get('.turn-request-row').getBoundingClientRect = () => new DOMRect(0, 20, 700, 240);
+  get('.turn-response').getBoundingClientRect = () => new DOMRect(0, 260, 700, 160);
+  const original = Object.getOwnPropertyDescriptor(Range.prototype, 'getClientRects');
+  Object.defineProperty(Range.prototype, 'getClientRects', {
+    configurable: true, value: () => [new DOMRect(15, 190 - scroller.scrollTop, 60, 12)],
+  });
+  try {
+    act(() => { window.dispatchEvent(new Event('focus')); });
+    await run(scroller, holdFocusFrames());
+  } finally {
+    if (original) Object.defineProperty(Range.prototype, 'getClientRects', original);
+    else Reflect.deleteProperty(Range.prototype, 'getClientRects');
+  }
+}
+
+it.each([false, true])('hands off only on explicit Find close in a worker or primary chat (worker %s)', async worker => {
+  await visibleFind(worker, async (scroller, flush) => {
+    for (const prompt of [true, false]) {
+      act(() => scroller.focus());
+      await key('f', { code: 'KeyF', ctrlKey: true }, scroller);
+      await type('.find-input', prompt ? 'last line' : 'is a hit');
+      flush();
+      expect(get('[data-find-status]').textContent).toBe('1 of 1');
+      expect(document.activeElement).toBe(get('.find-input'));
+      expect(get('[data-find-focus]')).toBeNull();
+      if (prompt) await key('Escape', {}, get('.find-input'));
+      else await click('.find-close');
+      expect(get('.find-input')).toBeNull();
+      flush();
+      const heading = get('[data-find-focus]');
+      expect(document.activeElement).toBe(heading);
+      expect(heading.tabIndex).toBe(-1);
+      expect(heading.getAttribute('aria-label')).toBe((prompt ? 'Prompt' : 'Reply') + ' · Turn 1 of 1 loaded');
+      expect(get('.turn-bubble-text').textContent).toBe(lines(12));
+      expect(heading.closest(prompt ? '.turn-request-row' : '.turn-response')).toBeTruthy();
+      scroller.scrollTop += 50;
+      await act(async () => { scroller.dispatchEvent(new Event('scroll')); });
+      expect(document.activeElement).toBe(scroller);
+      expect(get('[data-find-focus]')).toBeNull();
+    }
+  });
+});
+
+it('keeps the original editor selection and yields to a later editor, selection, or permission', async () => {
+  await visibleFind(false, async (scroller, flush) => {
+    await type('.composer-input', 'Keep selected text');
+    const editor = get('.composer-input') as HTMLTextAreaElement;
+    const select = () => act(() => { editor.focus(); editor.setSelectionRange(3, 10, 'backward'); });
+    const dismiss = async (from: HTMLElement) => {
+      act(() => from.focus());
+      await key('f', { code: 'KeyF', ctrlKey: true }, from);
+      await type('.find-input', 'is a hit');
+      flush();
+      expect(get('[data-find-status]').textContent).toBe('1 of 1');
+      await click('.find-close');
+    };
+    select();
+    await dismiss(editor);
+    flush();
+    expect(document.activeElement).toBe(editor);
+    await dismiss(scroller);
+    select();
+    flush();
+    expect(document.activeElement).toBe(editor);
+    expect([editor.value, editor.selectionStart, editor.selectionEnd, editor.selectionDirection])
+      .toEqual(['Keep selected text', 3, 10, 'backward']);
+    await dismiss(scroller);
+    const selection = document.getSelection()!;
+    selection.selectAllChildren(get('.turn-response strong'));
+    flush();
+    expect(selection.toString()).toBe('a hit');
+    expect(get('[data-find-focus]')).toBeNull();
+    selection.removeAllRanges();
+    await dismiss(scroller);
+    const permission = { id: 'next', action: 'read' as const, target: 'note.txt', session_id: SESSION_ID };
+    await act(async () => bridge.agent?.({ payload: { type: 'permission_requested', request: permission } }));
+    flush();
+    expect(get('[role=alertdialog] .permission-target')?.textContent).toBe('note.txt');
+    expect(get('[data-find-focus]')).toBeNull();
+  });
+});

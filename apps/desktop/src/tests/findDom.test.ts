@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createTranscriptScanner, FIND_HIGHLIGHT_LIMIT, FIND_PREVIEW_LIMIT } from '../lib/findDom';
 import { FIND_ANCHOR_LIMIT } from '../lib/findAnchor';
+import { findDestination } from '../lib/findPosition';
 
 const original = Object.getOwnPropertyDescriptor(Range.prototype, 'getClientRects');
 const measured = vi.fn();
@@ -350,3 +351,86 @@ it('retains explicit target ownership and degrades to ordinary navigation withou
   expect(noLayout.anchor).toBeUndefined();
   expect(noLayout.point?.node).toBe(content.lastChild!.firstChild);
 });
+
+function visibleReply() {
+  content.className = 'transcript-content';
+  content.innerHTML = '<div class="turns"><article data-turn-id="a"><div class="turn-response">' +
+    '<div class="md-body"><p><button>Earlier</button></p><p>See <b>here</b> please.</p><button>Later</button></div>' +
+    '</div></article></div>';
+  const response = content.querySelector<HTMLElement>('.turn-response')!;
+  response.getBoundingClientRect = () => new DOMRect(0, 30, 430, 480);
+  const result = createTranscriptScanner('See here')(content, scroller, 0, false, 'refresh', undefined, { anchor: false });
+  return { response, start: result.point!, end: result.end! };
+}
+
+it('keeps the keyboard at a visible split match without adding a Tab stop or altering the text', () => {
+  const { response, start, end } = visibleReply();
+  expect(start).toEqual({ node: response.querySelector('p + p')!.firstChild, offset: 0 });
+  expect(end).toEqual({ node: response.querySelector('b')!.firstChild, offset: 4 });
+  const before = response.innerHTML;
+  const hit = findDestination(scroller, start, end)!;
+  expect(hit.turnId).toBe('a');
+  expect(hit.prompt).toBe(false);
+  expect(document.activeElement).toBe(document.body);
+  expect(hit.focus('Turn 12 of 20 loaded')).toBe(true);
+  const marker = document.activeElement!;
+  expect(marker.getAttribute('aria-label')).toBe('Reply · Turn 12 of 20 loaded');
+  expect(marker.nextSibling).toBe(start.node);
+  expect(marker.getAttribute('tabindex')).toBe('-1');
+  expect(document.getSelection()?.toString()).toBe('');
+  expect(response.textContent).toBe('EarlierSee here please.Later');
+  response.querySelector<HTMLElement>('button:last-child')!.focus();
+  expect(response.innerHTML).toBe(before);
+});
+
+it.each(['offscreen', 'bar', 'clip', 'crossed', 'backwards', 'missing', 'outside'])(
+  'does not manufacture a destination for a result that is %s', (situation) => {
+    const { response, start, end } = visibleReply();
+    switch (situation) {
+      case 'offscreen': scroller.getBoundingClientRect = () => new DOMRect(0, 140, 50, 160); break;
+      case 'bar': {
+        const bar = document.createElement('div');
+        bar.className = 'find-bar';
+        bar.getBoundingClientRect = () => new DOMRect(20, 32, 80, 90);
+        scroller.before(bar);
+        break;
+      }
+      case 'clip': {
+        const pre = document.createElement('pre');
+        pre.getBoundingClientRect = () => new DOMRect(110, 40, 64, 90);
+        response.querySelector('.md-body')!.append(pre);
+        pre.append(start.node.parentElement!);
+        break;
+      }
+      case 'crossed': end.node = document.createTextNode('elsewhere'); break;
+      case 'backwards': end.node = start.node; start.offset = 3; end.offset = 2; break;
+      case 'missing': start.node.remove(); break;
+      case 'outside': start.offset = -1; break;
+    }
+    try {
+      expect(findDestination(scroller, start, end)).toBeNull();
+    } finally {
+      if (situation === 'bar') scroller.previousElementSibling?.remove();
+    }
+  },
+);
+
+it.each(['replace', 'overwrite', 'scroll', 'selection', 'owner', 'detached', 'inert'])(
+  'rechecks a result at the focus frame after %s', (situation) => {
+    const { response, start, end } = visibleReply();
+    const hit = findDestination(scroller, start, end)!;
+    switch (situation) {
+      case 'replace': end.node.replaceWith(end.node.cloneNode()); break;
+      case 'overwrite': end.node.data = 'then'; break;
+      case 'scroll': response.getBoundingClientRect = () => new DOMRect(0, 640, 600, 100); break;
+      case 'selection': document.getSelection()!.selectAllChildren(response); break;
+      case 'owner': response.parentElement!.dataset.turnId = 'other'; break;
+      case 'detached': scroller.remove(); break;
+      case 'inert': scroller.setAttribute('inert', ''); break;
+    }
+    const before = document.getSelection()?.toString();
+    expect(hit.focus('Turn 1 of 1 loaded')).toBe(false);
+    expect(document.getSelection()?.toString()).toBe(before);
+    expect(response.querySelector('[data-find-focus]')).toBeNull();
+  },
+);

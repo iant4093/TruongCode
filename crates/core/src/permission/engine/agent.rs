@@ -107,10 +107,11 @@ impl AgentPermissionPolicy {
             return Some(PermissionEffect::Deny);
         }
         let normalized = super::normalize_target(target);
+        let candidate = std::cell::LazyCell::new(|| globset::Candidate::new(normalized.as_ref()));
         let mut last_match: Option<PermissionEffect> = None;
         let mut last_allow_pattern: Option<&str> = None;
         for compiled in &self.rules {
-            if compiled.rule.action != action || !compiled.matcher.is_match(&normalized) {
+            if compiled.rule.action != action || !compiled.matches_target(&normalized, &candidate) {
                 continue;
             }
             last_match = Some(compiled.rule.effect);

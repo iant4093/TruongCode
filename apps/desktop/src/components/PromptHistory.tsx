@@ -1,14 +1,17 @@
-import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { History } from 'lucide-react';
 import { promptHits } from '../lib/promptHistory';
+import { pickerAliases, pickerFieldStep } from '../lib/pickerNavigation';
+import type { EffectiveKeymap } from '../lib/keymap';
 
 export function PromptHistory({
-  entries, editor, onPreview, onClose, shell = false,
+  entries, editor, keymap, onPreview, onClose: finish, shell = false,
 }: {
   entries: readonly string[];
   editor: RefObject<HTMLTextAreaElement | null>;
+  keymap: EffectiveKeymap;
   onPreview?: (text: string) => void;
   /** Shell recall requires an explicit selection. Refocusing the editor cancels. */
   shell?: boolean;
@@ -20,6 +23,14 @@ export function PromptHistory({
   const popup = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const composing = useRef(false);
+  // Escape restores editor focus synchronously. Ignore that focusin before
+  // React unmounts this list, or it will accept the highlighted preview.
+  const closing = useRef(false);
+  const onClose = useCallback((text: string | null, focus: boolean) => {
+    if (closing.current) return;
+    closing.current = true;
+    finish(text, focus);
+  }, [finish]);
   const [position, setPosition] = useState<CSSProperties>({});
   const [query, setQuery] = useState('');
   const [active, setActive] = useState(0);
@@ -105,6 +116,7 @@ export function PromptHistory({
           aria-expanded="true"
           aria-controls={id}
           aria-activedescendant={selected ? id + '-' + selected.index : undefined}
+          aria-keyshortcuts={hits.length ? pickerAliases(keymap) : undefined}
           placeholder={shell ? 'Search commands' : searchLabel}
           autoComplete="off"
           autoCorrect="off"
@@ -116,18 +128,21 @@ export function PromptHistory({
           onCompositionEnd={() => { composing.current = false; }}
           onKeyDown={(event) => {
             event.stopPropagation();
-            if (composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
+            if (event.defaultPrevented || composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
+            const field = event.currentTarget;
+            const ready = field.value === query && field.selectionStart === field.selectionEnd;
             if (event.key === 'Escape') {
               event.preventDefault();
               onClose(null, true);
             } else if (event.key === 'Enter' || event.key === 'Tab') {
               event.preventDefault();
-              if (event.repeat || event.currentTarget.value !== query) return;
+              if (event.repeat || !ready) return;
               if (selected || event.key === 'Tab') onClose(preview || null, true);
-            } else if ((event.key === 'ArrowUp' || event.key === 'ArrowDown') &&
-                !event.metaKey && !event.altKey && !event.ctrlKey) {
+            } else if (hits.length && ready) {
+              const step = pickerFieldStep(event.nativeEvent, keymap, input.current);
+              if (!step) return;
               event.preventDefault();
-              const delta = event.key === 'ArrowUp' ? -1 : 1;
+              const delta = step === 'previous' ? -1 : 1;
               setActive((at) => Math.max(0, Math.min(hits.length - 1, at + delta)));
             }
           }}
