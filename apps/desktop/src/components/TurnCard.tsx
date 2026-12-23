@@ -50,6 +50,7 @@ import { estimateContextMenuHeight, messageMenuSections } from '../lib/contextMe
 import { composerFallback, findCodeBlockText, pointFromElement, selectElementText } from '../lib/fieldEdit';
 import { oversizedPrompt, promptChunks, promptPreview } from '../lib/promptLayout';
 import { promptQuotePreview } from '../lib/promptQuotes';
+import { useTimelineDisclosure, type DisclosureControls } from '../lib/timelineDisclosure';
 import type { PromptFoldControls } from '../lib/promptFold';
 import { turnAnchorMessageId, turnAssistantAnchorMessageId } from '../lib/messageHistory';
 import {
@@ -59,7 +60,7 @@ import {
   type QuoteDraft,
 } from '../lib/messageQuotes';
 import { quoteMessageZone, resolveQuoteSelection } from '../lib/messageQuotesDom';
-import type { ToolStepView, TurnRequest, TurnView } from '../lib/ledger';
+import type { ReasoningBlock as Reasoning, ToolStepView, TurnRequest, TurnView } from '../lib/ledger';
 import type { DraftAction } from '../lib/requestDraft';
 import { turnCopyText, turnFeed } from '../lib/ledger';
 import { COMPACT, presentTimeline, type TimelineDetail } from '../lib/timelineDetail';
@@ -101,7 +102,17 @@ function renderNotice(notice: TurnView['notices'][number]) {
   return <NoticeBanner key={notice.id} kind={notice.kind} text={notice.text} className="turn-notice" />;
 }
 
-const ReasoningBlock = memo(function ReasoningBlock({ text, run, expanded }: { text: string; run?: symbol; expanded: boolean }) {
+const ReasoningBlock = memo(function ReasoningBlock({ text, block, turn, run, expanded, disclosures }: {
+  text: string; block: Reasoning; turn?: TurnView; run?: symbol; expanded: boolean; disclosures?: DisclosureControls;
+}) {
+  const scope = useMemo(() => Symbol(), [
+    disclosures, expanded, block.messageId, turn?.id, turn?.startedAt, turn && disclosures && block,
+  ]);
+  const item = useMemo(() => disclosures && turn
+    ? { kind: 'reasoning' as const, turn, block, placement: expanded ? 'expanded' as const : 'grouped' as const }
+    : null, [disclosures, turn, block, expanded]);
+  const [choice, change] = useTimelineDisclosure(disclosures, item, scope);
+  const open = choice.open ?? expanded;
   const body = useRef<HTMLDivElement>(null);
   const previous = useRef<symbol | undefined>(undefined);
   // React replaces a text child on every change and clears any selection.
@@ -121,8 +132,17 @@ const ReasoningBlock = memo(function ReasoningBlock({ text, run, expanded }: { t
   }, [text, run]);
 
   return (
-    <details className="reasoning" open={expanded || undefined}>
-      <summary>
+    <details className="reasoning" open={open || undefined}>
+      <summary onClick={event => {
+        // Native details can also be opened by Find. Only a deliberate
+        // click or keyboard activation of this summary is a saved choice.
+        if (event.defaultPrevented || event.button !== 0) return;
+        const details = event.currentTarget.closest('details');
+        if (!details) return;
+        event.preventDefault();
+        details.open = !details.open;
+        change({ open: details.open });
+      }}>
         <ChevronRight size={13} className="reasoning-chevron" aria-hidden="true" />
         <span className="reasoning-label">Reasoning</span>
         <span className="reasoning-meta">{text.length.toLocaleString()} characters</span>
@@ -376,6 +396,7 @@ function TurnCardImpl({
   navigation,
   foldUserMessages = false,
   promptFolds,
+  disclosures,
   detail = COMPACT,
   showSources = false,
   revealPrompts = false,
@@ -405,6 +426,7 @@ function TurnCardImpl({
   navigation?: FileNavigation;
   foldUserMessages?: boolean;
   promptFolds?: PromptFoldControls;
+  disclosures?: DisclosureControls;
   detail?: TimelineDetail;
   showSources?: boolean;
   revealPrompts?: boolean;
@@ -802,6 +824,9 @@ function TurnCardImpl({
                 item.kind === 'block' ? (
                   item.block.kind === 'reasoning' ? (
                     <ReasoningBlock key={item.block.id} text={item.block.text} run={liveRun(item.block)}
+                      block={item.block}
+                      turn={disclosures && turn.status === 'completed' ? turn : undefined}
+                      disclosures={detail.timelineReasoning === 'hidden' ? undefined : disclosures}
                       expanded={detail.timelineReasoning === 'expanded'} />
                   ) : item.block.kind === 'compaction' ? (
                     <details className="compaction-block" key={item.block.id}>
@@ -859,6 +884,8 @@ function TurnCardImpl({
                     key={JSON.stringify(['tools', item.tools[0]?.messageId, item.tools[0]?.callId ?? itemIndex])}
                     tools={item.tools}
                     allTools={turn.tools}
+                    turn={turn}
+                    disclosures={disclosures}
                     activeLaunches={activeLaunches}
                     placement={item.placement}
                     appViews={appViews}

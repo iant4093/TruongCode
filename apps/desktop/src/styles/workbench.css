@@ -15880,10 +15880,54 @@ html[data-resolved-scheme='light'] .composer-toolbar .composer-model-trigger[ari
   text-align: center;
 }
 
-.find-preview-pages span {
+.find-preview-position {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding-inline: 4px;
+}
+
+.find-preview-number {
+  width: 9ch;
+  min-width: 0;
+  height: 24px;
+  padding-inline: 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.find-preview-number[aria-invalid="true"] { border-color: var(--danger-text, #f08a82); }
+
+.find-preview-range {
+  flex: 1;
+  min-width: 36px;
+  height: 24px;
+  margin: 0;
+  accent-color: var(--accent-blue);
+  cursor: pointer;
+}
+
+.find-preview-position input:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: 1px;
+}
+
+.find-preview-position span {
+  flex: 0 1 12ch;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+
+@container workbench-shell (max-width: 400px) {
+  .find-preview-position span { display: none; }
 }
 
 .find-previews [role="option"] {

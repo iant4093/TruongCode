@@ -4599,6 +4599,93 @@ async fn terminal_direct_steer_recovery_needs_a_fresh_visible_send_and_keeps_min
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_queue_label_click_only_opens_private_review_in_both_layouts() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let cassette = root.path().join("queued-click.jsonl");
+        let answer = include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+            .lines()
+            .nth(3)
+            .unwrap();
+        fs::write(&cassette, format!("{answer}\n{answer}\n")).unwrap();
+        let (arrived, ready) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        let server = MockCassetteServer::start_with_gate(cassette, Some((arrived, held))).await;
+        let mut term = if mini {
+            Pty::launch(root.path(), server.base_url(), &["--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), server.base_url(), &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        term.send(b"hold this response\r");
+        // A whole series of composer frames can fill the slave before the
+        // submit key is decoded. Drain them while waiting for actual I/O.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while server.request_count() == 0 {
+            term.pump();
+            assert!(
+                Instant::now() < deadline && term.child.try_wait().unwrap().is_none(),
+                "No request in Mini={mini}"
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(10), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        term.send(b"Q_CLICK_PRIVATE\x11\x1b[200~QUEUE_DRAFT\x1b[201~");
+        term.wait_for_draft_frame("QUEUE_DRAFT");
+        let (x, y) = tool_control(&mut term, 32, 114, "1 queued");
+        // The queue is still armed. Dragging back to the very same
+        // cell must leave both the preview and the composer untouched.
+        term.send(
+            format!("\x1b[<0;{x};{y}M\x1b[<32;{x};{y}M\x1b[<0;{x};{y}m\x1b[200~_KEPT\x1b[201~")
+                .as_bytes(),
+        );
+        term.wait_for_draft_frame("_KEPT");
+        let (x, y) = tool_control(&mut term, 31, 112, "1 queued");
+        term.send(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m\x1b[3~").as_bytes());
+        term.wait("Queued prompts");
+        term.wait("Q_CLICK_PRIVATE");
+        term.wait("Ctrl+S Review steer");
+        term.wait("\x1b[?25l");
+        // A buffered Delete must not have armed removal on this new
+        // menu. Confirm the selected queue row on a fresh resize.
+        term.resize(33, 118);
+        term.wait("Queued prompts");
+        term.wait("Q_CLICK_PRIVATE");
+        term.wait("Ctrl+S Review steer");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b");
+        term.wait("\x1b[?25h");
+        tool_control(&mut term, 32, 114, "1 paused");
+        assert_eq!(server.request_count(), 1);
+        release.send(()).unwrap();
+        term.wait_for_draft_frame(if mini { "1 step" } else { "Turn complete" });
+        term.resize(31, 112);
+        term.wait("1 paused");
+        term.wait("Q_CLICK_PRIVATE");
+        term.wait_for_draft_frame("QUEUE_DRAFT_KEPT");
+        term.shutdown();
+        let requests = server.recorded_requests();
+        assert_eq!(requests.len(), 1);
+        let public = Pty::primary(&term.bytes);
+        for hidden in [
+            "Q_CLICK_PRIVATE",
+            "QUEUE_DRAFT",
+            "Queued prompts",
+            "Ctrl+S Review steer",
+        ] {
+            assert!(!requests[0].body.contains(hidden));
+            assert!(!public.contains(hidden), "{hidden}");
+        }
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn terminal_queue_steer_keeps_review_private_and_dispatches_once_on_the_current_turn() {
     for mini in [true, false] {
         let root = tempfile::tempdir().unwrap();

@@ -334,6 +334,123 @@ impl QuestionScreen {
 mod background_pointer;
 mod tool_pointer;
 use background_pointer::BackgroundPointer;
+
+// Match a gesture to the exact waiting list and foreground job that were
+// painted. No draft or prompt text is retained by a pointer.
+struct QueuePointer {
+    labels: super::queue::Labels,
+    screen: ratatui::layout::Size,
+    tab: super::tabs::Identity,
+    owner: std::sync::Weak<()>,
+    sequence: u64,
+    job: Option<u64>,
+    epoch: u64,
+    revision: Uuid,
+    pressed: Option<(u16, u16)>,
+}
+
+impl QueuePointer {
+    fn current(&self, host: &Host) -> bool {
+        let state = &host.state;
+        self.tab.id == host.session_id
+            && state.session_id == Some(self.tab.id)
+            && state
+                .tabs
+                .find(self.tab.id)
+                .is_some_and(|tab| tab.identity() == self.tab)
+            && self.owner.ptr_eq(&Arc::downgrade(&host.checkout_owner))
+            && self.job == host.active_job
+            && self.sequence == host.job_seq
+            && self.job.is_none_or(|job| job == self.sequence)
+            && self.epoch == state.transcript_epoch
+            && self.revision == state.followups.revision()
+            && self.labels == state.queue_labels
+            && state.queue_label_ready()
+            && state.workspace_root == host.runtime.workspace_root
+            && host.active_clipboard.is_none()
+            && host.terminal_action.is_none()
+            && !host.quitting
+            && host.subtask.is_none()
+    }
+}
+
+impl Host {
+    fn paint_queue_labels(&mut self, screen: ratatui::layout::Size) {
+        let prior = self.queue_pointer.take();
+        let labels = self.state.queue_labels;
+        if labels[0].is_none() {
+            return;
+        }
+        if let Some(pointer) = prior.filter(|p| p.screen == screen && p.current(self)) {
+            self.queue_pointer = Some(pointer);
+            return;
+        }
+        let Some(tab) = self.state.tabs.find(self.session_id) else {
+            return;
+        };
+        let pointer = QueuePointer {
+            labels,
+            screen,
+            tab: tab.identity(),
+            owner: Arc::downgrade(&self.checkout_owner),
+            sequence: self.job_seq,
+            job: self.active_job,
+            epoch: self.state.transcript_epoch,
+            revision: self.state.followups.revision(),
+            pressed: None,
+        };
+        if pointer.current(self) {
+            self.queue_pointer = Some(Box::new(pointer));
+        }
+    }
+
+    fn queue_click(
+        &mut self,
+        mut target: Box<QueuePointer>,
+        mouse: crossterm::event::MouseEvent,
+    ) -> Option<Vec<Effect>> {
+        use crossterm::event::{
+            MouseButton::Left,
+            MouseEventKind::{Down, Moved, Up},
+        };
+        let point = (mouse.column, mouse.row);
+        if mouse.kind == Moved {
+            target.pressed = None;
+            self.queue_pointer = Some(target);
+            return None;
+        }
+        if !mouse.modifiers.is_empty()
+            || !(mouse.kind == Down(Left)
+                || (mouse.kind == Up(Left) && target.pressed == Some(point)))
+        {
+            return None;
+        }
+        let index = target
+            .labels
+            .iter()
+            .position(|rect| rect.is_some_and(|r| r.contains(point.into())))?;
+        // Only check persistent ownership on an explicit press or release.
+        if !target.current(self)
+            || !self.prompt_owner(target.tab.id).is_some_and(|row| {
+                self.visible_copy_owner(&row) && self.foreground_owner_matches(&row)
+            })
+            || self
+                .turn_runner
+                .as_ref()
+                .is_some_and(|runner| !self.same_tab_route(runner))
+        {
+            return None;
+        }
+        if mouse.kind == Down(Left) {
+            target.pressed = Some(point);
+            self.queue_pointer = Some(target);
+            Some(Vec::new())
+        } else {
+            Some(self.state.inspect_clicked_prompt(index))
+        }
+    }
+}
+
 /// Event-loop host owning the runtime, the current runner/session and state.
 pub(crate) struct Host {
     runtime: Runtime,
@@ -400,6 +517,7 @@ pub(crate) struct Host {
     questions: Arc<QuestionBroker>,
     question_screen: QuestionScreen,
     background_pointer: Option<Box<BackgroundPointer>>,
+    queue_pointer: Option<Box<QueuePointer>>,
     /// T101: broker lifecycle events consumed by the event loop (asked /
     /// resolved) so the ask-user overlay follows the waiting tool exactly.
     question_rx: mpsc::UnboundedReceiver<QuestionEvent>,
@@ -750,6 +868,7 @@ impl Host {
             questions,
             question_screen: QuestionScreen::default(),
             background_pointer: None,
+            queue_pointer: None,
             question_rx,
             secrets,
             secret_store,
@@ -1116,6 +1235,8 @@ impl Host {
                 };
                 if native {
                     self.background_pointer = None;
+                    self.queue_pointer = None;
+                    self.state.queue_labels = Default::default();
                     self.state.tool_pointer = None;
                     self.state.tab_mention = None;
                     self.state.close_activity();
@@ -1158,6 +1279,7 @@ impl Host {
                         })
                         .map_err(TuiError::Io)?;
                     self.paint_background_hint(completed.area.as_size());
+                    self.paint_queue_labels(completed.area.as_size());
                     self.question_screen
                         .painted(completed.area.as_size(), &self.state);
                     self.request_session_image();
@@ -1281,9 +1403,11 @@ impl Host {
                                     if self.state.selection.moved_screen(size)
                                         || self.state.tab_pointer.moved_screen(size)
                                         || self.background_pointer.as_ref().is_some_and(|target| target.screen!=size)
+                                        || self.queue_pointer.as_ref().is_some_and(|target| target.screen!=size)
                                         || self.state.tool_pointer.as_ref().is_some_and(|target| target.screen!=size)
                                     {
                                         self.background_pointer=None;
+                                        self.queue_pointer=None;
                                         self.state.tool_pointer=None;
                                         self.state.tab_pointer.clear();
                                         self.state.scrollbar_input = None;
@@ -1294,6 +1418,7 @@ impl Host {
                             }
                             if !mouse_capture && matches!(event, Event::Mouse(_)) {
                                 self.background_pointer=None;
+                                self.queue_pointer=None;
                                 self.state.tool_pointer=None;
                                 self.state.tab_pointer.clear();
                                 self.state.scrollbar_input = None;
@@ -1304,6 +1429,7 @@ impl Host {
                                 self.interrupt_clipboard(&event);
                                 self.state.close_activity();
                                 self.background_pointer=None;
+                                self.queue_pointer=None;
                                 self.state.tool_pointer=None;
                                 self.state.scrollbar_input = None;
                                 dirty = true;
@@ -1717,6 +1843,7 @@ impl Host {
         // Any other input or earlier consumer (including a transcript
         // selection) breaks a background gesture, even between frames.
         let background = self.background_pointer.take();
+        let queue = self.queue_pointer.take();
         let tools = self.state.tool_pointer.take();
         let confirm_tabs=self.state.tabs.memory_frame.take().is_some_and(|frame|{
             use crossterm::event::{KeyCode,KeyEventKind};
@@ -2112,8 +2239,13 @@ impl Host {
                     || self.terminal_action.is_some()
                     || self.state.session_id != Some(self.session_id)
                     || self.state.workspace_root != self.runtime.workspace_root;
-                if let Some(target) = background.filter(|_| !blocked && !wheel && !selected) {
-                    if let Some(effects) = self.background_click(target, mouse) {
+                if !blocked && !wheel && !selected {
+                    let clicked = queue
+                        .and_then(|target| self.queue_click(target, mouse))
+                        .or_else(|| {
+                            background.and_then(|target| self.background_click(target, mouse))
+                        });
+                    if let Some(effects) = clicked {
                         self.state.tab_pointer.clear();
                         self.state.scrollbar_input = None;
                         for effect in effects {

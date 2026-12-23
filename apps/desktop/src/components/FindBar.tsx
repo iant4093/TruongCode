@@ -4,12 +4,15 @@ import { useId, useLayoutEffect, useRef, useState, type RefObject } from 'react'
 import { ArrowLeft, ChevronDown, ChevronsDown, ChevronsUp, ChevronUp, Search, X } from 'lucide-react';
 import { findStatusLabel, stepFindIndex } from '../lib/find';
 import { FIND_HIGHLIGHT_LIMIT, FIND_PREVIEW_LIMIT, findScale, type FindPreview } from '../lib/findDom';
+import { previewIndex, previewStart, previewWheel } from '../lib/findPreview';
 import { detectMacPlatform, fixedShortcutLabel, matchesFixedFindNext, matchesFixedFindPrevious } from '../lib/keymap';
 
 interface PreviewCursor {
   owner: FindPreview[];
   rows: FindPreview[];
   index: number;
+  floating?: boolean;
+  invalid?: string;
 }
 
 export function FindBar({
@@ -43,10 +46,20 @@ export function FindBar({
   const listId = useId();
   const list = useRef<HTMLDivElement>(null);
   const back = useRef<HTMLButtonElement>(null);
+  const count = useRef<HTMLButtonElement>(null);
+  const rail = useRef<HTMLInputElement>(null);
+  const pressed = useRef<FindPreview | null>(null);
+  const composing = useRef<FindPreview[] | null>(null);
+  const wheel = useRef(0);
+  const hoverTimer = useRef<number | undefined>(undefined);
+  const previewEnter = useRef(false);
   const [cursor, setCursor] = useState<PreviewCursor | 'hover' | null>(null);
   const open = cursor !== null && previews.length > 0;
-  const pinned = cursor !== 'hover' && cursor !== null;
-  const page = pinned && cursor.owner === previews ? cursor : null;
+  const armed = cursor !== 'hover' && cursor !== null;
+  const pinned = armed && !cursor.floating;
+  const page = armed && cursor.owner === previews ? cursor : null;
+  const changed = armed && !page;
+  const changedHint = 'Matches changed. Reopen previews to choose a result.';
   const rows = page?.rows ?? previews;
   const first = rows[0]?.index ?? 0;
   const last = first + rows.length - 1;
@@ -54,18 +67,33 @@ export function FindBar({
   const optionId = (index: number) => listId + '-' + index;
   const hint = total > FIND_HIGHLIGHT_LIMIT
     ? 'The nearest ' + FIND_HIGHLIGHT_LIMIT + ' matches are highlighted.' : undefined;
-  function browse(index: number) {
+  function browse(index: number, from: 'query' | 'control' | 'wheel' = 'query') {
+    if (index < 0 || index >= total || (from !== 'query' && changed)) return false;
     let choices = rows;
     if (index < first || index > last) {
-      // Page at the edge, including a wrap across the first or last result.
-      const offset = index < first ? Math.min(index, first - FIND_PREVIEW_LIMIT)
-        : Math.max(first + FIND_PREVIEW_LIMIT, index - FIND_PREVIEW_LIMIT + 1);
-      const start = Math.max(0, Math.min(total - FIND_PREVIEW_LIMIT, offset));
-      choices = onBrowse(previews, start);
+      choices = onBrowse(previews, previewStart(index, first, total));
     }
-    if (!choices.some((row) => row.index === index)) return;
-    setCursor({ owner: previews, rows: choices, index });
-    inputRef.current?.focus({ preventScroll: true });
+    if (!choices.some((row) => row.index === index)) return false;
+    if (from !== 'wheel') wheel.current = 0;
+    setCursor({ owner: previews, rows: choices, index, floating: from === 'wheel' && !pinned });
+    if (from === 'query') inputRef.current?.focus({ preventScroll: true });
+    return true;
+  }
+  function pin() {
+    if (selected && !pinned) browse(selected.index, 'control');
+  }
+  function editNumber(raw: string) {
+    const index = previewIndex(raw, total);
+    if (index !== null && !composing.current && browse(index, 'control')) return;
+    if (selected && !changed) {
+      setCursor({ owner: previews, rows, index: selected.index, invalid: raw.length <= 16 ? raw : '' });
+    }
+  }
+  function leave() {
+    window.clearTimeout(hoverTimer.current);
+    hoverTimer.current = window.setTimeout(() => {
+      setCursor(value => value === 'hover' || value?.floating ? null : value);
+    }, 160);
   }
   function step(move: () => void) {
     setCursor(null);
@@ -73,9 +101,44 @@ export function FindBar({
   }
   function select(row: FindPreview) {
     setCursor(null);
-    onPick(row);
+    if (!changed) onPick(row);
     inputRef.current?.focus({ preventScroll: true });
   }
+  useLayoutEffect(() => {
+    wheel.current = 0;
+    composing.current = null;
+  }, [open, previews]);
+  useLayoutEffect(() => {
+    if (!open) {
+      pressed.current = null;
+      if (cursor !== null) setCursor(null);
+    }
+    return () => window.clearTimeout(hoverTimer.current);
+  }, [open]);
+  // React's delegated wheel handler is passive. Bind to the two actual
+  // controls so the scrollable list, text fields and transcript remain native.
+  useLayoutEffect(() => {
+    if (!open || !selected || total < 2 || changed) return;
+    const trigger = count.current;
+    const slider = rail.current;
+    let index = selected.index;
+    function move(event: WheelEvent) {
+      if (composing.current) return;
+      const delta = previewWheel(event, wheel.current);
+      if (!delta) return;
+      event.preventDefault();
+      wheel.current = delta.remainder;
+      if (!delta.steps) return;
+      const next = ((index + delta.steps) % total + total) % total;
+      if (browse(next, 'wheel')) index = next;
+    }
+    trigger?.addEventListener('wheel', move, { passive: false });
+    slider?.addEventListener('wheel', move, { passive: false });
+    return () => {
+      trigger?.removeEventListener('wheel', move);
+      slider?.removeEventListener('wheel', move);
+    };
+  });
   useLayoutEffect(() => {
     if (!open) return;
     const viewport = list.current;
@@ -93,10 +156,17 @@ export function FindBar({
       }
       const item = viewport.querySelector<HTMLElement>('[aria-selected="true"]');
       if (!item) return;
-      if (item.offsetTop < viewport.scrollTop) viewport.scrollTop = item.offsetTop;
-      else if (item.offsetTop + item.offsetHeight > viewport.scrollTop + viewport.clientHeight) {
-        viewport.scrollTop = item.offsetTop + item.offsetHeight - viewport.clientHeight;
-      }
+      // Integer offsets can clip the row by two physical pixels at 120%.
+      // Round outward from the measured edges, scrolling only the list.
+      const port = viewport.getBoundingClientRect();
+      const choice = item.getBoundingClientRect();
+      const scale = findScale(viewport, port);
+      const height = port.height ? Math.floor(port.height / scale) : viewport.clientHeight;
+      const top = choice.height ? Math.floor((choice.top - port.top) / scale) : item.offsetTop - viewport.scrollTop;
+      const bottom = choice.height ? Math.ceil((choice.bottom - port.top) / scale) : top + item.offsetHeight;
+      if (bottom - top > height) viewport.scrollTop += (top + bottom - height) / 2;
+      else if (top < 0) viewport.scrollTop += top;
+      else if (bottom > height) viewport.scrollTop += bottom - height;
     };
     layout();
     if (!bar || !shell || typeof ResizeObserver === 'undefined') return;
@@ -105,7 +175,7 @@ export function FindBar({
     observer.observe(bar);
     if (bar.parentElement) observer.observe(bar.parentElement);
     return () => observer.disconnect();
-  }, [open, selected?.index]);
+  }, [open, selected?.index, rows]);
   // Find next/previous are fixed keys, but their labels are platform-aware
   // (⌘G/⇧⌘G on macOS, Ctrl+G/Ctrl+Shift+G elsewhere) — T50 hint consistency.
   const isMac = detectMacPlatform();
@@ -113,12 +183,24 @@ export function FindBar({
   const previousLabel = fixedShortcutLabel('findPrevious', isMac);
   return (
     <div className="find-bar session-find-bar" role="search" aria-label="Find in session"
-      onMouseLeave={() => setCursor((value) => value === 'hover' ? null : value)}
+      onMouseEnter={() => window.clearTimeout(hoverTimer.current)}
+      onMouseLeave={() => { if (open && !pinned) leave(); }}
       onBlur={(event) => {
+        const slider = rail.current;
+        // WebKit blurs a range under the pointer as its native drag starts.
+        // Keep that one gesture alive without capturing a later focus change.
+        if (slider && event.target === slider && !event.relatedTarget && slider.matches(':active')) {
+          queueMicrotask(() => {
+            const doc = slider.ownerDocument;
+            if (slider === rail.current && slider.isConnected && slider.matches(':active') &&
+                doc.hasFocus() && doc.activeElement === doc.body) slider.focus({ preventScroll: true });
+          });
+          return;
+        }
         if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setCursor(null);
       }}
       onKeyDown={(event) => {
-        if (event.key === 'Escape' && !event.nativeEvent.isComposing && event.keyCode !== 229 && open) {
+        if (event.key === 'Escape' && !composing.current && !event.nativeEvent.isComposing && event.keyCode !== 229 && open) {
           event.preventDefault();
           event.stopPropagation();
           setCursor(null);
@@ -139,7 +221,8 @@ export function FindBar({
         aria-description={[
           onBack && 'Shift and Tab focuses Return to Quick switcher.',
           previews.length > 0 && 'Use Up and Down to preview matches. Enter jumps to the selected match.',
-          total > FIND_PREVIEW_LIMIT && previews.length > 0 && 'Page Up and Page Down browse more matches.',
+          total > FIND_PREVIEW_LIMIT && previews.length > 0 &&
+            'Page Up and Page Down browse more matches. Tab to the match number to preview a specific result.',
         ].filter(Boolean).join(' ') || undefined}
         role={previews.length ? 'combobox' : undefined}
         aria-expanded={previews.length ? open : undefined}
@@ -184,8 +267,9 @@ export function FindBar({
           if (event.key === 'Enter') {
             event.preventDefault();
             event.stopPropagation();
-            if (onBack && event.repeat) return;
-            if (open && selected && pinned && !event.shiftKey) {
+            if (event.repeat && (onBack || previewEnter.current || open)) return;
+            previewEnter.current = open && armed && !event.shiftKey;
+            if (open && selected && armed && !event.shiftKey) {
               // A stream edit may replace the preview between key presses.
               if (page) select(selected);
               else setCursor(null);
@@ -197,13 +281,15 @@ export function FindBar({
           }
         }}
       />
-      {previews.length > 0 ? <button type="button" className="find-status find-preview-trigger"
+      {previews.length > 0 ? <button type="button" ref={count} className="find-status find-preview-trigger"
         data-find-status aria-label={'Preview matches, ' + status} aria-haspopup="listbox"
         aria-expanded={open} aria-controls={open ? listId : undefined}
-        title={'Preview matches (↑/↓)' + (hint ? ' · ' + hint : '')}
+        title={'Preview matches (↑/↓) · Scroll to browse' + (hint ? ' · ' + hint : '')}
         onMouseEnter={() => setCursor((value) => value ?? 'hover')}
+        onMouseDown={event => { if (event.button === 0) event.preventDefault(); }}
         onClick={() => {
-          setCursor(pinned ? null : { owner: previews, rows: previews, index: current });
+          if (pinned) setCursor(null);
+          else pin();
           inputRef.current?.focus({ preventScroll: true });
         }}>
         <span role="status" aria-live="polite">{status}</span>
@@ -218,9 +304,11 @@ export function FindBar({
         {status || 'Type to search'}
       </span>}
       {open && <div className="find-previews">
-        {total > FIND_PREVIEW_LIMIT && (
+        {total > FIND_PREVIEW_LIMIT && selected && (
           <div className="find-preview-pages" role="group" aria-label="Preview pages"
-            onMouseDown={(event) => event.preventDefault()}>
+            onMouseDown={(event) => {
+              if (!(event.target instanceof HTMLInputElement)) event.preventDefault();
+            }}>
             <button type="button" className="find-button" tabIndex={-1} disabled={selected?.index === 0}
               aria-label="First preview" title="First preview" onClick={() => browse(0)}>
               <ChevronsUp size={14} aria-hidden="true" />
@@ -229,7 +317,64 @@ export function FindBar({
               aria-label="Previous preview page" title="Previous preview page (Page Up)" onClick={() => browse(first - 1)}>
               <ChevronUp size={14} aria-hidden="true" />
             </button>
-            <span>{first + 1}–{last + 1}</span>
+            <div className="find-preview-position" onFocus={pin}
+              onKeyDown={event => {
+                if (composing.current || event.nativeEvent.isComposing || event.keyCode === 229 ||
+                    event.getModifierState('AltGraph')) {
+                  event.stopPropagation();
+                  return;
+                }
+                if (matchesFixedFindNext(event, isMac) || matchesFixedFindPrevious(event, isMac)) {
+                  setCursor(null);
+                  inputRef.current?.focus({ preventScroll: true });
+                  return;
+                }
+                if (event.key === 'Enter') {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  if (event.repeat || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+                  previewEnter.current = true;
+                  if (!page || page.invalid === undefined) select(selected);
+                } else if (/^(Arrow(Up|Down|Left|Right)|Home|End|PageUp|PageDown|Backspace|Delete)$/.test(event.key)) {
+                  event.stopPropagation(); // Preserve native range and text editing.
+                }
+              }}>
+              <input type="text" className="find-preview-number" inputMode="numeric" autoComplete="off"
+                spellCheck={false} aria-label="Preview match number" aria-controls={listId}
+                aria-description={changed ? changedHint : 'Type a number from 1 to ' + total + '. Enter jumps to the preview.'}
+                title={changed ? changedHint : 'Preview a match from 1 to ' + total + ' · Enter to jump'}
+                aria-invalid={page?.invalid !== undefined}
+                readOnly={changed}
+                placeholder={changed ? 'Updated' : undefined}
+                value={changed ? '' : page?.invalid ?? String(selected.index + 1)}
+                onFocus={event => event.currentTarget.select()}
+                onMouseDown={event => {
+                  const field = event.currentTarget;
+                  if (event.button === 0 && field.ownerDocument.activeElement !== field) {
+                    event.preventDefault();
+                    field.focus({ preventScroll: true });
+                  }
+                }}
+                onCompositionStart={() => { composing.current = previews; }}
+                onCompositionEnd={event => {
+                  const owner = composing.current;
+                  composing.current = null;
+                  if (owner === previews) editNumber(event.currentTarget.value);
+                }}
+                onChange={event => editNumber(event.currentTarget.value)}
+              />
+              <input type="range" ref={rail} className="find-preview-range" aria-label="Browse match previews"
+                aria-controls={listId} min={1} max={total} step={1} value={selected.index + 1}
+                aria-disabled={changed}
+                aria-valuetext={changed ? changedHint : 'Match ' + (selected.index + 1) + ' of ' + total}
+                title={changed ? changedHint : 'Preview match ' + (selected.index + 1) + ' of ' + total + ' · Enter to jump'}
+                onPointerDown={event => {
+                  if (event.button === 0 && event.isPrimary) event.currentTarget.focus({ preventScroll: true });
+                }}
+                onChange={event => browse(event.currentTarget.valueAsNumber - 1, 'control')}
+              />
+              <span>{first + 1}–{last + 1}</span>
+            </div>
             <button type="button" className="find-button" tabIndex={-1} disabled={last === total - 1}
               aria-label="Next preview page" title="Next preview page (Page Down)" onClick={() => browse(last + 1)}>
               <ChevronDown size={14} aria-hidden="true" />
@@ -244,7 +389,17 @@ export function FindBar({
           {rows.map((row) => <button type="button" role="option" key={row.index}
             id={optionId(row.index)} aria-selected={selected?.index === row.index} tabIndex={-1}
             aria-posinset={row.index + 1} aria-setsize={total}
-            onMouseDown={(event) => event.preventDefault()} onClick={() => select(row)}>
+            onMouseDown={event => {
+              event.preventDefault();
+              if (event.button === 0) pressed.current = row;
+            }}
+            onClick={event => {
+              // A streamed change can reuse a hovered option's ordinal while
+              // the mouse is down. Keyboard activation has no pointer press.
+              const held = pressed.current;
+              pressed.current = null;
+              if (!event.detail || !held || held === row) select(row);
+            }}>
             <span className="muted">{row.source} · {row.index + 1}</span>
             <span dir="auto">{row.before}<mark>{row.match}</mark>{row.after}</span>
           </button>)}

@@ -12,7 +12,7 @@ import { TRANSCRIPT_PLACES_KEY } from '../lib/transcriptPlaceStore';
 import { paletteSettings } from '../lib/settingsSearch';
 import {
   SESSION_ID, SESSION_ID_2, CHILD_SESSION_ID, MESSAGE_ID, MESSAGE_ID_2, NOW,
-  assistantMessage, session, snapshot, textPart, userMessage,
+  assistantMessage, reasoningPart, session, snapshot, textPart, toolCallPart, toolMessage, toolResultPart, userMessage,
 } from './fixtures';
 
 const bridge = vi.hoisted(() => ({
@@ -861,7 +861,7 @@ it('changes a whole activity preset in one edit and persists a custom preference
   expect((get('.composer-input') as HTMLTextAreaElement).value).toBe('Keep this local text');
 });
 
-async function readerTabs(rememberTranscriptPosition = false) {
+async function readerTabs(rememberTranscriptPosition = false, activity?: 'compact' | 'expanded') {
   const chats = [session(), session({ id: SESSION_ID_2, title: 'Other chat' })];
   const detail = (index: number) => {
     const selected = chats[index]!;
@@ -869,7 +869,12 @@ async function readerTabs(rememberTranscriptPosition = false) {
       session: selected, sessions: chats,
       messages: [
         userMessage(MESSAGE_ID, request, NOW, selected.id),
-        assistantMessage(MESSAGE_ID_2, [textPart('Saved answer')], NOW + 1, selected.id),
+        ...(activity ? [
+          assistantMessage(MESSAGE_ID_2, [reasoningPart('Sensitive reasoning'),
+            toolCallPart('private-call', 'bash', { command: 'inspect' })], NOW + 1, selected.id),
+          toolMessage('dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+            [toolResultPart('private-call', 'bash', 'Sensitive result')], NOW + 1, selected.id),
+        ] : [assistantMessage(MESSAGE_ID_2, [textPart('Saved answer')], NOW + 1, selected.id)]),
       ],
     });
   };
@@ -884,9 +889,50 @@ async function readerTabs(rememberTranscriptPosition = false) {
   localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
     openTabs: chats.map((chat, index) => ({ id: 'tab-' + index, sessionId: chat.id })),
     activeTabId: 'tab-0', scrollToBottomOnSubmit: true, reduceMotion: 'off', rememberTranscriptPosition,
+    ...(activity === 'expanded' && { timelineReasoning: 'expanded', timelineShell: 'expanded' }),
   }));
   await act(async () => root.render(createElement(App)));
 }
+
+it.each(['compact', 'expanded'] as const)('restores only explicit %s disclosures for an exact chat', async mode => {
+  const digest = vi.spyOn(recordings, 'attachmentDigest');
+  const expanded = mode === 'expanded';
+  const state = () => ({
+    reasoning: (get('details.reasoning') as HTMLDetailsElement).open,
+    group: get('.tool-summary-toggle').getAttribute('aria-expanded') === 'true',
+    preview: !!get('.tool-preview'),
+  });
+  async function visit(index: number) {
+    await click('[role=tab][data-tab-id="tab-' + index + '"]');
+    await act(async () => { await Promise.all(digest.mock.results.map(item => item.value)); });
+  }
+  try {
+    await readerTabs(false, mode);
+    const initial = { reasoning: expanded, group: expanded, preview: expanded };
+    expect(state()).toEqual(initial);
+    expect(digest).not.toHaveBeenCalled();
+    await click('details.reasoning summary');
+    if (!expanded) await click('.tool-summary-toggle');
+    await click('.tool-expand[aria-expanded]');
+    const chosen = { reasoning: !expanded, group: true, preview: !expanded };
+    expect(state()).toEqual(chosen);
+    // Chat two deliberately shares the complete turn, call and result IDs.
+    await visit(1);
+    expect(state()).toEqual(initial);
+    await visit(0);
+    expect(state()).toEqual(chosen);
+    await click('.tool-summary-toggle');
+    await visit(1);
+    await visit(0);
+    expect(state()).toEqual({ ...chosen, group: false, preview: false });
+    await click('.tool-summary-toggle');
+    expect(state()).toEqual(chosen);
+    expect(JSON.stringify([localStorage, sessionStorage])).not.toMatch(/Sensitive|private-call/);
+    expect(bridge.invoke.mock.calls.some(([cmd]) => cmd === 'send_prompt' || cmd === 'run_tool')).toBe(false);
+  } finally {
+    digest.mockRestore();
+  }
+});
 
 it('returns to a saved reply on a new App mount, clears it on opt-out and never fetches history for restoration', async () => {
   const digests = vi.spyOn(crypto.subtle, 'digest');

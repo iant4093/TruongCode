@@ -138,6 +138,7 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
         }
     }
     state.enable_question_tabs();
+    state.queue_labels = Default::default();
     state.background_hint = None;
     let prior_question = state.question_page.take();
     let prior_pointer = std::mem::take(&mut state.question_pointer);
@@ -602,6 +603,15 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState, prior_question: Option<Que
     if let Overlay::Queue(menu) = &mut state.overlay {
         let (rect, _, preview) = queue_geometry(frame.area(), menu.matches.len());
         menu.painted = steer.filter(|_| rect.width >= 38 && rect.height >= 7 && preview != 0);
+        if rect.width >= 38
+            && rect.height >= 7
+            && preview != 0
+            && state.pending_permission.is_none()
+            && state.pending_question.is_none()
+            && state.pending_secret.is_none()
+        {
+            menu.click_wait = false;
+        }
         menu.preview_size = (usize::from(rect.width.saturating_sub(2)), preview);
         menu.confirmation_visible = menu.deleting
             && rect.width >= 38
@@ -663,6 +673,7 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState, prior_question: Option<Que
     }
     state.bind_scrollbar(viewport.as_ref().and_then(|view| view.track));
     state.tab_pointer.bind(modals.tabs);
+    state.queue_labels = modals.queue_labels;
     state.background_hint = modals.background_hint;
     state.permission_view = modals.permission;
     state.mark_tool_frame(modals.secret_visible);
@@ -754,6 +765,7 @@ struct ModalLayout {
     file_path: Option<FilePaint>,
     navigation: Option<super::find::Selection>,
     tabs: Option<tab_strip::Projection>,
+    queue_labels: super::queue::Labels,
     background_hint: Option<Rect>,
     permission: Option<PermissionViewport>,
     help: Option<HelpScroll>,
@@ -791,6 +803,7 @@ fn draw_frame(
                 saved_ready: false,
                 file_path: None,
                 tabs: None,
+                queue_labels: Default::default(),
                 background_hint: None,
                 navigation: None,
                 permission: render_permission_modal(frame, area, modal, state, &theme),
@@ -877,6 +890,7 @@ fn draw_frame(
     let width = usize::from(content.width).max(1);
     let preview = super::find::Preview::new(state, width);
     let mut offset = render_transcript(frame, transcript_area, state, &theme, preview.as_ref());
+    let mut queue_labels = Default::default();
     if let Some(find) = preview.as_ref() {
         render_find(frame, composer_area, find, &theme);
     } else {
@@ -887,6 +901,7 @@ fn draw_frame(
             &theme,
             images,
             offset.as_mut().map(|view| &mut view.image_hits),
+            (interactive && state.queue_label_ready()).then_some(&mut queue_labels),
         );
     }
     let background_hint = render_footer(frame, footer_area, state, &theme);
@@ -902,6 +917,7 @@ fn draw_frame(
         modals.navigation = Some(find.selection);
     }
     modals.tabs = tabs;
+    modals.queue_labels = queue_labels;
     modals.background_hint = background_hint;
     (offset, modals)
 }
@@ -2358,6 +2374,7 @@ fn render_composer(
     theme: &Theme,
     images: Option<&super::thumbnail::PromptImages>,
     mut image_hits: Option<&mut Vec<super::thumbnail::session::Painted>>,
+    mut labels: Option<&mut super::queue::Labels>,
 ) {
     if area.height == 0 || area.width == 0 {
         return;
@@ -2495,8 +2512,29 @@ fn render_composer(
                 .take(width)
                 .map(|ch| if ch.is_control() { ' ' } else { ch })
                 .collect::<String>();
+            // Only the count or row number is a control. Keep previews
+            // and the keyboard restore hint outside the clickable area.
+            let (control, rest) = label.split_at(label.find(" · ").unwrap_or(label.len()));
+            let style = Style::new().fg(theme.accent_soft);
+            let mut highlight = style;
+            let number = control.trim_start();
+            let padding = control.len() - number.len();
+            if let Some(hits) = labels
+                .as_deref_mut()
+                .filter(|hits| control.len() <= width && (index == 0 || hits[0].is_some()))
+            {
+                hits[index] = Some(Rect::new(
+                    inner.x + padding as u16,
+                    inner.y,
+                    number.len() as u16,
+                    1,
+                ));
+                highlight = style.add_modifier(Modifier::UNDERLINED);
+            }
             let line = Line::from(vec![
-                Span::styled(label, Style::new().fg(theme.accent_soft)),
+                Span::styled(&control[..padding], style),
+                Span::styled(number, highlight),
+                Span::styled(rest, style),
                 Span::styled(truncate_display(&preview, width), theme.muted_style()),
             ]);
             frame.render_widget(
@@ -4142,6 +4180,7 @@ fn render_modal_overlays(
         file_path: None,
         navigation,
         tabs: None,
+        queue_labels: Default::default(),
         background_hint: None,
         permission: permission
             .filter(|_| state.pending_secret.is_none() && state.pending_question.is_none()),
@@ -5375,7 +5414,9 @@ fn render_queue(
         let row = format!("{marker} {}  {short}", index + 1);
         lines.push(Line::styled(truncate_display(&row, width), style));
     }
-    let (hint, color) = if menu.deleting && (rect.width < 38 || rect.height < 7) {
+    let (hint, color) = if menu.click_wait && (rect.width < 38 || rect.height < 7 || preview == 0) {
+        ("Enlarge to review · Esc back", theme.warning)
+    } else if menu.deleting && (rect.width < 38 || rect.height < 7) {
         ("Enlarge to confirm removal", theme.warning)
     } else if menu.deleting {
         ("Del again to remove · Esc to keep", theme.warning)

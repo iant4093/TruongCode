@@ -76,13 +76,13 @@ export function timelineDetail(raw: Partial<Record<DetailKey, unknown>>): Timeli
   return result;
 }
 
-function toolPlacement(tool: ToolStepView, setting: TimelineDetail) {
+export function toolDetailKey(tool: ToolStepView): DetailKey {
   switch (tool.name.trim().toLowerCase()) {
     case 'bash': case 'shell': case 'bash_wait': case 'bash_output': case 'bash_kill': case 'cd':
-      return setting.timelineShell;
-    case 'edit': case 'write': case 'apply_patch': case 'patch': return setting.timelineEdits;
-    case 'subagent': return setting.timelineWorkers;
-    default: return setting.timelineTools;
+      return 'timelineShell';
+    case 'edit': case 'write': case 'apply_patch': case 'patch': return 'timelineEdits';
+    case 'subagent': return 'timelineWorkers';
+    default: return 'timelineTools';
   }
 }
 
@@ -131,7 +131,7 @@ export function presentTimeline(
     let group: ToolStepView[] | null = null;
     for (const tool of item.tools) {
       if (isTimelineHiddenTool(tool.name)) continue;
-      let placement = toolPlacement(tool, settings);
+      let placement = settings[toolDetailKey(tool)];
       if (placement === 'hidden') {
         const protectedRow = !settled || tool.status !== 'completed' || tool.isError || activeLaunches?.has(tool) ||
           tool.truncated || tool.images.length > 0 || tool === selected || tool.callId === selected ||

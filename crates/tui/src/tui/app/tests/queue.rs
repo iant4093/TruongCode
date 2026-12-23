@@ -1427,3 +1427,207 @@ mod pending_steers {
         endpoint.shutdown();
     }
 }
+
+mod pointer {
+    use super::*;
+    use crossterm::event::{
+        MouseButton::{Left, Right},
+        MouseEvent,
+        MouseEventKind::{self, Down, Drag, Up},
+    };
+    use ratatui::{backend::TestBackend, buffer::Buffer, Terminal};
+
+    type Point = (u16, u16);
+
+    fn paint(host: &mut Host, w: u16, h: u16) -> Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        let frame = terminal
+            .draw(|frame| render::draw_interactive(frame, &mut host.state))
+            .unwrap();
+        host.paint_queue_labels(frame.area.as_size());
+        terminal.backend().buffer().clone()
+    }
+    fn point(host: &mut Host, row: usize, text: &str) -> Point {
+        let screen = paint(host, 116, 27);
+        let rect = host.queue_pointer.as_ref().expect("painted queue").labels[row].unwrap();
+        assert_eq!(rect.height, 1);
+        let label = (rect.x..rect.right())
+            .map(|x| {
+                let cell = &screen[(x, rect.y)];
+                assert!(cell.modifier.contains(ratatui::style::Modifier::UNDERLINED));
+                cell.symbol()
+            })
+            .collect::<String>();
+        assert_eq!(label, text);
+        (rect.x, rect.y)
+    }
+    async fn mouse(
+        host: &mut Host,
+        kind: MouseEventKind,
+        (column, row): Point,
+        modifiers: KeyModifiers,
+    ) {
+        host.handle_terminal_event(Event::Mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers,
+        }))
+        .await;
+    }
+    async fn left(host: &mut Host, kind: MouseEventKind, point: Point) {
+        mouse(host, kind, point, KeyModifiers::NONE).await;
+    }
+
+    #[tokio::test]
+    async fn clicked_queue_opens_exact_paused_row_and_waits_for_its_own_frame() {
+        let endpoint = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        let mut host = test_host(&fixture).await;
+        prepare_queue_job(&mut host);
+        for text in ["private first", "private second"] {
+            queue_text(&mut host, text).await;
+        }
+        host.state.composer.set_text("unsent");
+        host.state.composer.move_left();
+        let p = point(&mut host, 1, "2");
+        left(&mut host, Down(Left), p).await;
+        assert!(host.state.overlay.is_none() && host.state.followups.running(host.session_id));
+        assert_eq!(point(&mut host, 1, "2"), p);
+        left(&mut host, Up(Left), p).await;
+        assert!(
+            matches!(&host.state.overlay, Overlay::Queue(menu) if menu.click_wait && menu.selection()==Some(1))
+        );
+        assert!(!host.state.followups.running(host.session_id));
+        assert!(host.state.awaiting_queue_frame());
+        assert!(display(&mut host, 32, 8).contains("Enlarge to review"));
+        for key in [KeyCode::Delete, KeyCode::Up, KeyCode::Enter] {
+            host_key_plain(&mut host, key).await;
+        }
+        host_key(&mut host, KeyCode::Char('s'), KeyModifiers::CONTROL).await;
+        host.handle_terminal_event(Event::Paste("first".into()))
+            .await;
+        assert!(
+            matches!(&host.state.overlay, Overlay::Queue(menu) if menu.click_wait && menu.selection()==Some(1)
+            && menu.query.is_empty() && menu.review.is_none() && !menu.deleting && menu.warning.is_none())
+        );
+        let screen = display(&mut host, 116, 27);
+        assert!(screen.contains("› 2  private second"));
+        assert!(matches!(&host.state.overlay, Overlay::Queue(menu) if !menu.click_wait));
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert_eq!(host.state.composer.text(), "unsent");
+        assert_eq!(host.state.composer.cursor(), 5);
+        complete(&mut host).await;
+        assert!(host.active_job.is_none());
+        host.state.composer.clear();
+        let p = point(&mut host, 0, "2 paused");
+        left(&mut host, Down(Left), p).await;
+        left(&mut host, Up(Left), p).await;
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert!(
+            matches!(&host.state.overlay, Overlay::Queue(menu) if menu.click_wait && menu.selection()==Some(0))
+        );
+        assert_eq!(waiting(&host), ["private first", "private second"]);
+        assert!(host.state.composer.text().is_empty());
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert!(host.state.overlay.is_none());
+        workspace_shortcut(&mut host, 'q').await;
+        assert!(
+            matches!(&host.state.overlay,Overlay::Queue(menu) if menu.selection()==Some(0) && !menu.click_wait)
+        );
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.composer.text(), "private first");
+        assert_eq!(waiting(&host), ["private second"]);
+        assert!(endpoint.turn_requests().is_empty());
+        endpoint.shutdown();
+    }
+
+    #[tokio::test]
+    async fn queue_label_only_accepts_visibly_owned_matching_clicks() {
+        let endpoint = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        let mut host = test_host(&fixture).await;
+        prepare_queue_job(&mut host);
+        queue_text(&mut host, "hold").await;
+        for case in [
+            "drag", "other", "modifier", "outside", "hint", "preview", "resize", "reflow", "epoch",
+            "job", "owner", "session", "modal", "archive", "agent", "off", "changed",
+        ] {
+            let p = point(&mut host, 0, "1 queued");
+            let start = match case {
+                "hint" => (p.0 + 12, p.1),
+                "preview" => (p.0 + 42, p.1),
+                _ => p,
+            };
+            let button = if case == "other" { Right } else { Left };
+            let modifiers = if case == "modifier" {
+                KeyModifiers::SHIFT
+            } else {
+                KeyModifiers::NONE
+            };
+            mouse(&mut host, Down(button), start, modifiers).await;
+            let old = Arc::clone(&host.checkout_owner);
+            let session = host.session_id;
+            let repo = host.runtime.repository.clone();
+            match case {
+                "drag" => left(&mut host, Drag(Left), p).await,
+                "resize" => {
+                    host.handle_terminal_event(Event::Resize(116, 27)).await;
+                }
+                "reflow" => {
+                    paint(&mut host, 110, 27);
+                }
+                "epoch" => host.state.transcript_epoch += 1,
+                "job" => host.job_seq += 1,
+                "owner" => host.checkout_owner = Arc::new(()),
+                "session" => host.state.session_id = Some(Uuid::new_v4()),
+                "modal" => host.state.overlay = Overlay::Help,
+                "archive" => {
+                    repo.set_session_archived(session, true).unwrap();
+                }
+                "agent" => {
+                    repo.set_session_agent(session, Some("changed")).unwrap();
+                }
+                "off" => host.state.view.mouse_capture = false,
+                "changed" => {
+                    host.state.composer.set_text("also hold");
+                    host.state.queue_draft(session, host.job_seq);
+                }
+                _ => {}
+            }
+            let end = if case == "outside" {
+                (p.0 + 1, p.1)
+            } else {
+                start
+            };
+            mouse(&mut host, Up(button), end, modifiers).await;
+            assert!(!matches!(host.state.overlay, Overlay::Queue(_)), "{case}");
+            assert!(host.state.followups.running(session), "{case}");
+            match case {
+                "job" => host.job_seq -= 1,
+                "owner" => host.checkout_owner = old,
+                "session" => host.state.session_id = Some(session),
+                "modal" => host.state.overlay = Overlay::None,
+                "archive" => {
+                    repo.set_session_archived(session, false).unwrap();
+                }
+                "agent" => {
+                    repo.set_session_agent(session, None).unwrap();
+                }
+                "off" => host.state.view.mouse_capture = true,
+                _ => {}
+            }
+        }
+        assert_eq!(waiting(&host), ["hold", "also hold"]);
+        for (w, h) in [(6, 24), (110, 2)] {
+            paint(&mut host, w, h);
+            assert!(host.state.queue_labels.iter().all(Option::is_none));
+            assert!(host.queue_pointer.is_none());
+        }
+        host.state.view.mouse_capture = false;
+        paint(&mut host, 116, 27);
+        assert!(host.queue_pointer.is_none());
+        assert!(endpoint.turn_requests().is_empty());
+        endpoint.shutdown();
+    }
+}

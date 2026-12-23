@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { TurnCard } from '../components/TurnCard';
 import { createTurn, type TurnView } from '../lib/ledger';
+import type { DisclosureControls } from '../lib/timelineDisclosure';
 import { COMPACT, DETAIL_PRESETS, type TimelineDetail } from '../lib/timelineDetail';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -32,9 +33,9 @@ afterEach(() => {
   act(() => root.unmount());
   container.remove();
 });
-const render = (detail: TimelineDetail, revealPrompts = false) => act(() => {
+const render = (detail: TimelineDetail, revealPrompts = false, disclosures?: DisclosureControls) => act(() => {
   root.render(createElement(TurnCard, {
-    turn, detail, revealPrompts, onSelectTool: vi.fn(), selectedCallId: null,
+    turn, detail, revealPrompts, disclosures, onSelectTool: vi.fn(), selectedCallId: null,
     onForkHere: vi.fn(), onRewindHere: vi.fn(), sessionLinks: new Map(), onQuote: vi.fn(), onOpenSessionLink: vi.fn(),
   }));
 });
@@ -83,4 +84,33 @@ it('reveals one turn at a time and recovers hidden progress for Find without hid
   turn = { ...turn, notices: [...turn.notices, { kind: 'error', id: 'alert', text: 'Action needed' }] };
   render(minimal);
   expect(get('.turn-notices').textContent).toContain('Action needed');
+});
+
+it('keeps an output preview with its own call when Show hidden activity inserts a row in the middle', () => {
+  const source = turn.tools[0]!;
+  turn.tools = ['read', 'edit', 'read'].map((name, index) => ({
+    ...source, seq: index + 3, name, callId: 'call-' + index, resultId: 'result-' + index,
+    output: ['first', 'hidden output', 'third'][index]!,
+  }));
+  turn.blocks = [];
+  render({ ...COMPACT, timelineEdits: 'hidden' }, false, { restore: () => null, change: vi.fn() });
+  click('.tool-summary-toggle');
+  const previews = container.querySelectorAll<HTMLButtonElement>('[aria-label="Show read output preview"]');
+  expect(previews).toHaveLength(2);
+  act(() => previews[1]!.click());
+  expect(get('.tool-preview-pre').textContent).toBe('third');
+  click('.turn-activity-toggle');
+  expect(get('[aria-label="Show edit output preview"]')).not.toBeNull();
+  expect(get('.tool-preview-pre').textContent).toBe('third');
+  expect(container.textContent).not.toContain('hidden output');
+});
+
+it('reveals a new tool failure even after closing a previously expanded group', () => {
+  render(DETAIL_PRESETS[0].values);
+  click('.tool-summary-toggle');
+  expect(get('.tool-steps')).toBeNull();
+  turn = { ...turn, tools: [{ ...turn.tools[0]!, status: 'error', isError: true, output: 'failed' }] };
+  render(DETAIL_PRESETS[0].values);
+  expect(get('.tool-summary-toggle').getAttribute('aria-expanded')).toBe('true');
+  expect(get('.tool-preview-pre').textContent).toBe('failed');
 });

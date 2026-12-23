@@ -2220,6 +2220,7 @@ pub struct AppState {
     pub(super) lookup_screen: Option<ratatui::layout::Size>,
     pub(super) tab_link: Option<Box<super::tabs::Link>>,
     /// Only the complete, unobscured Ctrl+B footer hint in the last frame.
+    pub(super) queue_labels: super::queue::Labels,
     pub(super) background_hint: Option<ratatui::layout::Rect>,
     pub(super) selection: super::clipboard::selection::Selection,
     /// Per-entry overrides belong to this replay only, never to settings.
@@ -2536,6 +2537,7 @@ impl AppState {
             tab_lookup_ticket: None,
             lookup_screen: None,
             tab_link: None,
+            queue_labels: Default::default(),
             background_hint: None,
             selection: Default::default(),
             folded_summaries: HashMap::new(),
@@ -2962,6 +2964,7 @@ impl AppState {
         self.tab_lookup_ticket = None;
         self.lookup_screen = None;
         self.tab_link = None;
+        self.queue_labels = Default::default();
         self.background_hint = None;
         self.selection.clear();
         self.transcript.clear();
@@ -5064,6 +5067,7 @@ impl AppState {
         self.tab_lookup_ticket = None;
         self.lookup_screen = None;
         self.tab_link = None;
+        self.queue_labels = Default::default();
         self.background_hint = None;
         self.selection.clear();
         self.variant_request = None;

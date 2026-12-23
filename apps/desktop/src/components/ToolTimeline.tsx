@@ -6,11 +6,12 @@
 // inspector without expanding the group. `todowrite` rows are hidden entirely;
 // the working plan lives in the inspector. Errors show a `N failed` marker and
 // auto-expand so they are never silent.
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ChevronRight, CircleCheck, CircleX, FileText, GitCompare, Loader2 } from 'lucide-react';
 import { timelineTargets, type PatchChange, type TimelineTargets } from '../lib/toolChange';
 import { fileTargetLabel, type FileNavigation } from '../lib/fileNavigation';
-import { visibleToolRows, type ToolStepView } from '../lib/ledger';
+import { useTimelineDisclosure, type DisclosureControls } from '../lib/timelineDisclosure';
+import { visibleToolRows, type TurnView, type ToolStepView } from '../lib/ledger';
 import type { Placement } from '../lib/timelineDetail';
 import { newestDiffTool, summarizeTools } from '../lib/toolSummary';
 import { formatDuration, summarizeToolCall } from '../lib/format';
@@ -40,6 +41,8 @@ function previewFor(output: string): { text: string; truncated: boolean } {
 export function ToolTimeline({
   tools,
   allTools = tools,
+  turn,
+  disclosures,
   activeLaunches,
   placement = 'grouped',
   appViews,
@@ -51,6 +54,8 @@ export function ToolTimeline({
   tools: readonly ToolStepView[];
   /** Keep duplicate checks scoped to the complete turn when a run is split. */
   allTools?: readonly ToolStepView[];
+  turn?: TurnView;
+  disclosures?: DisclosureControls;
   activeLaunches?: ReadonlySet<ToolStepView>;
   placement?: Placement;
   appViews?: readonly McpAppLink[];
@@ -60,11 +65,38 @@ export function ToolTimeline({
   navigation?: FileNavigation;
 }) {
   const listId = useId();
-  const [override, setOpen] = useState<boolean | null>(null);
-  const open = override ?? (placement === 'separate' || placement === 'expanded');
-  const [previews, setPreviews] = useState<Record<string, boolean>>({});
   const summary = summarizeTools(tools, activeLaunches);
   const rows = visibleToolRows(tools);
+  // T75: a run that returned images (for example browser_screenshot) opens by
+  // default so the attached thumbnails are visible without an extra click.
+  const hasImages = rows.some((tool) => tool.images.length > 0);
+  // Reveal the action, never fetch a document on render. The owner may
+  // expire while this timeline remains mounted.
+  const views = useMemo(() => {
+    if (!appViews?.length || !navigation?.sessionId) return undefined;
+    const matches = new Map<ToolStepView, McpAppLink>();
+    for (const tool of tools) {
+      const link = matchingView(appViews, navigation.sessionId, tool, allTools);
+      if (link) matches.set(tool, link);
+    }
+    return matches;
+  }, [tools, allTools, appViews, navigation?.sessionId]);
+  const hasView = !!views?.size;
+
+  // Errors, images and app views always reveal themselves as they arrive.
+  // User choices apply only to the exact, verified group of completed calls.
+  const automatic = summary.errorCount > 0 || hasImages || hasView;
+  const stable = !automatic && !summary.running && turn?.status === 'completed' ? turn : null;
+  // Live calls retain their own manual state while tokens arrive. A
+  // rebuilt durable group must prove its membership and contents again.
+  const durable = disclosures && tools.every(tool => tool.resultId) ? allTools : undefined;
+  const scope = useMemo(() => Symbol(), [
+    disclosures, turn?.id, turn?.startedAt, placement, summary.errorCount, hasImages, hasView, durable,
+  ]);
+  const item = useMemo(() => disclosures && stable
+    ? { kind: 'tools' as const, turn: stable, rows: tools, placement } : null, [disclosures, stable, tools, placement]);
+  const [choice, setChoice] = useTimelineDisclosure(disclosures, item, scope);
+  const open = choice.open ?? (automatic || placement === 'separate' || placement === 'expanded');
   const latest = newestDiffTool(rows);
   const targets = useMemo(() => {
     const result = new Map<ToolStepView, TimelineTargets>();
@@ -93,30 +125,6 @@ export function ToolTimeline({
   const activeStart = summary.running && !open ? rows.reduce<number | null>(
     (start, row) => row.status === 'running' ? row.startedAt : start, null,
   ) : null;
-  // T75: a run that returned images (for example browser_screenshot) opens by
-  // default so the attached thumbnails are visible without an extra click.
-  const hasImages = rows.some((tool) => tool.images.length > 0);
-  // Reveal the action, never fetch a document on render. The owner may
-  // expire while this timeline remains mounted.
-  const views = useMemo(() => {
-    if (!appViews?.length || !navigation?.sessionId) return undefined;
-    const matches = new Map<ToolStepView, McpAppLink>();
-    for (const tool of tools) {
-      const link = matchingView(appViews, navigation.sessionId, tool, allTools);
-      if (link) matches.set(tool, link);
-    }
-    return matches;
-  }, [tools, allTools, appViews, navigation?.sessionId]);
-  const hasView = !!views?.size;
-
-  // Abnormal states are never silent: an error auto-reveals the detailed rows
-  // (and its group summary keeps a `N failed` marker afterwards).
-  useEffect(() => {
-    if (summary.errorCount > 0 || hasImages || hasView) {
-      setOpen(true);
-    }
-  }, [summary.errorCount, hasImages, hasView]);
-
   if (summary.total === 0) {
     return null;
   }
@@ -134,7 +142,7 @@ export function ToolTimeline({
           aria-expanded={open}
           aria-controls={listId}
           title={open ? 'Hide tool calls' : 'Show tool calls'}
-          onClick={() => setOpen(!open)}
+          onClick={() => setChoice({ ...choice, open: !open })}
         >
           <ChevronRight
             size={13}
@@ -190,7 +198,10 @@ export function ToolTimeline({
             const workerRunning = activeLaunches?.has(tool);
             const status = workerRunning ? 'running' : tool.status;
             const row = JSON.stringify([tool.messageId, tool.callId]);
-            const previewOpen = previews[row] ?? placement === 'expanded';
+            // A hidden activity can be inserted between calls in this very
+            // group. Tie each choice to its row, never its visible index.
+            const previewId = tool.resultId ? tool.seq : row;
+            const previewOpen = choice.previews?.[previewId] ?? placement === 'expanded';
             const app = views?.get(tool);
             const preview = previewFor(tool.output);
             const hasPreview =
@@ -281,12 +292,9 @@ export function ToolTimeline({
                           : `Show ${tool.name} output preview`
                       }
                       title={previewOpen ? 'Hide output preview' : 'Preview output'}
-                      onClick={() =>
-                        setPreviews((current) => ({
-                          ...current,
-                          [row]: !previewOpen,
-                        }))
-                      }
+                      onClick={() => setChoice({
+                        ...choice, previews: { ...choice.previews, [previewId]: !previewOpen },
+                      })}
                     >
                       <ChevronRight size={14} className={previewOpen ? 'chev-open' : undefined} />
                     </button>

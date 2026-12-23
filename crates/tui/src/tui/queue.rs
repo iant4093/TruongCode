@@ -13,6 +13,8 @@ use uuid::Uuid;
 
 use super::state::{AppState, Effect, NoticeKind, Overlay};
 
+pub(super) type Labels = [Option<ratatui::layout::Rect>; 2];
+
 const QUERY_CHARS: usize = 256;
 const OCCUPIED: &str = "Empty the draft and detach files before restoring a follow-up.";
 
@@ -33,6 +35,7 @@ pub struct QueueRequest {
     pub(super) session: Uuid,
     revision: Uuid,
     action: QueueAction,
+    clicked: Option<usize>,
     row: Option<(usize, Uuid)>,
     draft: Option<String>,
 }
@@ -55,6 +58,7 @@ pub struct QueueMenu {
     pub(super) query: String,
     pub(super) matches: Vec<usize>,
     pub(super) selected: usize,
+    pub(super) click_wait: bool,
     pub(super) deleting: bool,
     pub(super) confirmation_visible: bool,
     pub(super) warning: Option<&'static str>,
@@ -117,6 +121,29 @@ impl AppState {
         }
     }
 
+    pub(super) fn queue_label_ready(&self) -> bool {
+        self.view.mouse_capture
+            && self.overlay.is_none()
+            && self.worker_parent.is_none()
+            && self.prompt_available()
+            && !self.leader_pending()
+            && self.status_location().is_none()
+            && self.restored_review().is_none()
+            && !self.selection.active()
+            && self.queued().is_some()
+            && self
+                .session_id
+                .is_some_and(|s| !self.followups.delivery_pending(s))
+    }
+
+    pub(super) fn inspect_clicked_prompt(&mut self, index: usize) -> Vec<Effect> {
+        let mut effects = self.queue_request(QueueAction::Inspect { slash: false });
+        if let [Effect::Queue(request)] = effects.as_mut_slice() {
+            request.clicked = Some(index);
+        }
+        effects
+    }
+
     pub(super) fn queue_request(&mut self, action: QueueAction) -> Vec<Effect> {
         self.suppress_repeat = true;
         let Some(session) = self.session_id else {
@@ -157,6 +184,7 @@ impl AppState {
             session,
             revision: self.followups.revision(),
             action,
+            clicked: None,
             row,
             draft,
         })]
@@ -167,6 +195,7 @@ impl AppState {
             session,
             revision,
             action,
+            clicked,
             row,
             draft,
         } = request;
@@ -209,6 +238,13 @@ impl AppState {
                 }
             }
             QueueAction::Inspect { slash } => {
+                if clicked.is_some_and(|index| {
+                    slash
+                        || !self.queue_label_ready()
+                        || self.queued().is_none_or(|items| index >= items.len())
+                }) {
+                    return;
+                }
                 let mut query = String::new();
                 if slash {
                     if self.composer.cursor() != self.composer.chars().len() {
@@ -245,7 +281,8 @@ impl AppState {
                     selection_id: Uuid::new_v4(),
                     query,
                     matches: Vec::new(),
-                    selected: 0,
+                    selected: clicked.unwrap_or_default(),
+                    click_wait: clicked.is_some(),
                     deleting: false,
                     confirmation_visible: false,
                     warning: None,
@@ -316,6 +353,9 @@ impl AppState {
         let Overlay::Queue(menu) = &mut self.overlay else {
             return;
         };
+        if menu.click_wait {
+            return;
+        }
         menu.reset_selection();
         if let Some(text) = text {
             if text.len() > QUERY_CHARS * 4
@@ -342,6 +382,17 @@ impl AppState {
         let press = key.kind == KeyEventKind::Press;
         let plain = key.modifiers.is_empty();
         let ctrl = key.modifiers == KeyModifiers::CONTROL;
+        // A click only inspects. Buffered keys must not restore, move,
+        // steer or delete the entry before the requested row is shown.
+        if menu.click_wait {
+            if press
+                && ((plain && key.code == KeyCode::Esc)
+                    || (ctrl && matches!(key.code, KeyCode::Char('c' | 'C'))))
+            {
+                self.close_queue();
+            }
+            return Vec::new();
+        }
         if menu.review.is_some()
             || menu.ticket.is_some()
             || (!menu.deleting && ctrl && matches!(key.code, KeyCode::Char('s' | 'S')))
@@ -506,7 +557,7 @@ impl AppState {
 
     pub(super) fn awaiting_queue_frame(&self) -> bool {
         matches!(&self.overlay,Overlay::Queue(menu)
-            if menu.deleting && !menu.confirmation_visible
+            if menu.click_wait || menu.deleting && !menu.confirmation_visible
                 || menu.review.as_ref().is_some_and(|review| !review.visible)
                 || menu.review.is_none() && menu.painted.is_none() && self.queue_source().is_some())
     }

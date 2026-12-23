@@ -466,6 +466,7 @@ import { SidebarRail } from './components/SidebarRail';
 import { useSidebarPeek } from './lib/sidebarPeek';
 import { TopTabsBar } from './components/TopTabsBar';
 import { TurnCard, type SessionChipMenu } from './components/TurnCard';
+import { timelineFamily, TimelineDisclosures } from './lib/timelineDisclosure';
 import { timelineDetail } from './lib/timelineDetail';
 import { useMcpAppViews } from './lib/mcpAppViews';
 import {
@@ -2349,6 +2350,7 @@ export function App() {
   const sectionToast = useRef<{ token: number; id: number } | null>(null);
   const [transcriptPlaces] = useState(() => new TranscriptPlaces());
   const [promptFolds] = useState(() => new PromptFolds());
+  const [disclosures] = useState(() => new TimelineDisclosures());
   const [diagnosticHistory] = useState(() => new DiagnosticHistory());
   useEffect(() => () => diagnosticHistory.clear(), [diagnosticHistory]);
   const panelClosedAt = useRef<number | null>(null);
@@ -2821,6 +2823,9 @@ export function App() {
     if (next.movedShells && (changedOwner || !next.board.busy)) {
       next = { ...next, movedShells: undefined };
     }
+    if (changedOwner || previous.preferences !== next.preferences ||
+        previous.board.activeSession !== next.board.activeSession || previous.board.sessions !== next.board.sessions ||
+        next.board.turns.length < previous.board.turns.length) disclosures.reconcile(next.board, next.preferences);
     if (previous.preferences.foldUserMessages && !next.preferences.foldUserMessages) promptFolds.clear();
     else if (!changedOwner && previous.board.turns !== next.board.turns &&
         (next.board.turns.length < previous.board.turns.length || previous.board.activeSession !== next.board.activeSession)) {
@@ -10946,6 +10951,7 @@ export function App() {
       if (board.activeSessionId) {
         transcriptPlaces.forget(board.workspacePath, [board.activeSessionId]);
         promptFolds.forget(board.workspacePath, [board.activeSessionId]);
+        disclosures.forget(board.workspacePath, [board.activeSessionId]);
       }
       const draft = reviewed?.review.draft ?? draftForSession(id ?? null);
       lastResyncAtRef.current = Date.now();
@@ -11431,6 +11437,7 @@ export function App() {
       const removed = [...removedIds];
       transcriptPlaces.forget(workspace, removed);
       promptFolds.forget(workspace, removed);
+      disclosures.forget(workspace, removed);
       directSteers.clear(removedIds);
       syncWithdrawals();
       setSteerRecoveries(directSteers.recovery);
@@ -16235,6 +16242,7 @@ export function App() {
     if (board.activeSessionId) {
       transcriptPlaces.forget(board.workspacePath, [board.activeSessionId]);
       promptFolds.forget(board.workspacePath, [board.activeSessionId]);
+      disclosures.forget(board.workspacePath, [board.activeSessionId]);
     }
     const nextDraft = draftForSession(board.activeSessionId);
     lastResyncAtRef.current = Date.now();
@@ -20566,6 +20574,15 @@ export function App() {
     return current.composerOwner === promptGeneration && current.phase === 'ready' && !current.setupReconfigure &&
       current.view === 'workbench' && current.preferences.foldUserMessages ? current.board : null;
   }), [promptFolds, promptGeneration]);
+  const disclosureFamily = useMemo(
+    () => board.activeSession?.parent_id ? timelineFamily(board) : null,
+    [board.activeSession, board.sessions],
+  );
+  const disclosureControls = useMemo(() => disclosures.bind(() => {
+    const current = ref.current;
+    return current.composerOwner === promptGeneration && current.phase === 'ready' && !current.setupReconfigure &&
+      current.view === 'workbench' ? current : null;
+  }), [disclosures, promptGeneration, disclosureFamily]);
 
   // T27: context-menu modules (edit/link/message menus) emit toasts through a
   // tiny bridge; forward them to the existing toast stack (one subscription).
@@ -22602,6 +22619,7 @@ export function App() {
                           navigation={fileNavigation}
                           foldUserMessages={state.preferences.foldUserMessages}
                           promptFolds={foldControls}
+                          disclosures={disclosureControls}
                           detail={transcriptDetail}
                           showSources={state.preferences.showSources}
                           revealPrompts={state.findOpen}
