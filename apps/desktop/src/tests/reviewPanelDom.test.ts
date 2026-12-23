@@ -194,6 +194,188 @@ describe('ReviewPanel diff navigation', () => {
     return event.defaultPrevented;
   }
 
+
+  const filter = () => container.querySelector<HTMLInputElement>('.review-path-filter input')!;
+  const list = () => container.querySelector<HTMLElement>('.review-groups')!;
+  const visible = () => Array.from(list().querySelectorAll<HTMLElement>('.review-row'), (row) => row.dataset.reviewPath);
+  const previous = () => action('Previous changed file');
+  const next = () => action('Next changed file');
+
+  function type(value: string, field: HTMLInputElement | HTMLTextAreaElement = filter()) {
+    act(() => {
+      field.focus();
+      const proto = field instanceof HTMLInputElement ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
+      Object.getOwnPropertyDescriptor(proto, 'value')!.set!.call(field, value);
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  }
+
+  it('filters the loaded paths without changing selection, then cycles only matching files in display order', async () => {
+    await renderPanel();
+    expect(filter().getAttribute('aria-controls')).toBe(list().id);
+    type('  FiLe-1 ');
+    const hits = [1, 10, 11, 12].map((i) => FILES[i]!.path);
+    expect(visible()).toEqual(hits);
+    expect(current()).toBe(LONG_PATH);
+    expect(list().hasAttribute('aria-activedescendant')).toBe(false);
+    expect(container.querySelector('.review-path-total')?.textContent).toContain('4 of 14');
+    expect(container.querySelector('.review-path-scope')?.textContent).toContain('Current file outside filter.');
+    expect(container.querySelector('.review-path-scope')?.textContent).toContain('Find, Copy patch and Export patch include all 14 files.');
+    act(() => previous().click());
+    expect(current()).toBe(hits[3]);
+    expect(list().getAttribute('aria-activedescendant')).toBe('review-file-12');
+    act(() => next().click());
+    expect(current()).toBe(hits[0]);
+    pane().focus();
+    expect(arrow(']')).toBe(true);
+    expect(current()).toBe(hits[1]);
+    expect(arrow('ArrowLeft')).toBe(true);
+    expect(current()).toBe(hits[0]);
+    list().focus();
+    expect(arrow('End', list())).toBe(true);
+    expect(current()).toBe(hits[3]);
+    expect(arrow('ArrowDown', list())).toBe(true);
+    expect(current()).toBe(hits[0]);
+    expect(arrow('ArrowUp', list())).toBe(true);
+    expect(current()).toBe(hits[3]);
+    expect(arrow('Home', list())).toBe(true);
+    expect(current()).toBe(hits[0]);
+    act(() => action('Clear file filter').click());
+    expect(document.activeElement).toBe(filter());
+    expect(visible()).toHaveLength(FILES.length);
+    expect(current()).toBe(hits[0]);
+    expect(reviewChanges).toHaveBeenCalledTimes(1);
+  });
+
+  it('matches literal old and new names with Unicode normalization and native path separators', async () => {
+    const moved: ReviewFile = {
+      ...FILES[1]!, status: 'renamed', path: 'new/[item]+.ts', old_path: 'old/Café input.ts',
+    };
+    vi.mocked(reviewChanges).mockResolvedValue({ ...REVIEW, files: [FILES[0]!, moved] });
+    await renderPanel();
+    type('OLD\\Cafe\u0301 IN');
+    expect(visible()).toEqual([moved.path]);
+    expect(list().textContent).toContain('from old/Café input.ts');
+    expect(current()).toBe(LONG_PATH);
+    expect(arrow('Enter', filter())).toBe(true);
+    expect(document.activeElement).toBe(pane());
+    expect(current()).toBe(moved.path);
+    expect(next().disabled).toBe(true);
+    type('[item]+.');
+    expect(visible()).toEqual([moved.path]);
+    type('      ');
+    expect(visible()).toHaveLength(2);
+    expect(container.querySelector('.review-path-scope')).toBeNull();
+    expect(reviewChanges).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the active diff but removes hidden row actions and shortcuts when there are no matches', async () => {
+    const prepare = vi.fn();
+    await renderPanel({ prepareMention: prepare });
+    type('nothing matches');
+    expect(visible()).toEqual([]);
+    expect(list().textContent).toContain('No matching files');
+    expect(list().hasAttribute('aria-activedescendant')).toBe(false);
+    expect(list().hasAttribute('aria-keyshortcuts')).toBe(false);
+    expect(pane().hasAttribute('aria-keyshortcuts')).toBe(false);
+    expect(previous().disabled && next().disabled).toBe(true);
+    expect(arrow('Enter', filter())).toBe(true);
+    expect(document.activeElement).toBe(filter());
+    expect(arrow('Enter', list(), { shiftKey: true })).toBe(false);
+    expect(prepare).not.toHaveBeenCalled();
+    expect(current()).toBe(LONG_PATH);
+    expect(arrow('Escape', filter())).toBe(true);
+    expect(filter().value).toBe('');
+    expect(visible()).toHaveLength(FILES.length);
+    expect(arrow('Escape', filter())).toBe(true);
+    expect(document.activeElement).toBe(list());
+    expect(onClose).not.toHaveBeenCalled();
+    expect(JSON.stringify(localStorage)).not.toContain('nothing matches');
+  });
+
+  it('keeps IME, input edit keys and reading keys separate from file navigation', async () => {
+    await renderPanel();
+    filter().focus();
+    act(() => {
+      // Native composition and input can arrive before a render.
+      filter().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(filter(), 'file-11.ts');
+      filter().dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: true }));
+    });
+    expect(arrow('Escape', filter())).toBe(false);
+    expect(arrow('Enter', filter())).toBe(false);
+    expect(arrow('ArrowDown', filter())).toBe(false);
+    expect(current()).toBe(LONG_PATH);
+    expect(visible()).toHaveLength(FILES.length);
+    act(() => { filter().dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+    expect(visible()).toEqual([FILES[11]!.path]);
+    expect(arrow('Enter', filter(), { isComposing: true })).toBe(false);
+    expect(arrow('Enter', filter(), { keyCode: 229 })).toBe(false);
+    expect(arrow('Enter', filter(), {}, true)).toBe(false);
+    expect(arrow('Enter', filter(), { ctrlKey: true })).toBe(false);
+    expect(arrow('Home', filter())).toBe(false);
+    expect(arrow('ArrowLeft', filter())).toBe(false);
+    expect(arrow('ArrowRight', filter())).toBe(false);
+    expect(arrow('End', filter())).toBe(false);
+    expect(current()).toBe(LONG_PATH);
+    await rerender({ readingKeys: true });
+    expect(arrow('ArrowDown', filter())).toBe(false);
+    expect(current()).toBe(LONG_PATH);
+    await rerender({ readingKeys: false });
+    expect(arrow('ArrowDown', filter())).toBe(true);
+    expect(document.activeElement).toBe(list());
+    expect(current()).toBe(FILES[11]!.path);
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('does not lose a pending line comment to filtering, keyboard steps or row clicks', async () => {
+    await renderPanel({ workspacePath: '/workspace' });
+    act(() => container.querySelector<HTMLButtonElement>('[data-review-comment-button="new:2"]')!.click());
+    const editor = container.querySelector<HTMLTextAreaElement>('.review-comment-input')!;
+    type('Unsaved comment', editor);
+    type('file-12');
+    expect(previous().disabled && next().disabled).toBe(true);
+    expect(arrow('Enter', filter())).toBe(true);
+    expect(arrow('ArrowUp', filter())).toBe(true);
+    act(() => list().querySelector<HTMLButtonElement>('.review-row')!.click());
+    expect(current()).toBe(LONG_PATH);
+    expect(editor.value).toBe('Unsaved comment');
+    expect(editor.isConnected).toBe(true);
+    pressEscape(filter());
+    expect(filter().value).toBe('');
+    expect(editor.isConnected).toBe(true);
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('keeps Find over all loaded code while typing and drops filters across owners, closes and sources', async () => {
+    await renderPanel();
+    act(() => action('Find in changes').click());
+    const find = container.querySelector<HTMLInputElement>('.review-find-bar input')!;
+    type('payload', find);
+    const currentHit = pane().querySelector('[data-review-current]');
+    expect(currentHit).not.toBeNull();
+    type('legacy');
+    expect(visible()).toEqual([FILES.at(-1)!.path]);
+    expect(current()).toBe(LONG_PATH);
+    expect(find.value).toBe('payload');
+    expect(find.isConnected).toBe(true);
+    expect(pane().querySelector('[data-review-current]')).toBe(currentHit);
+    expect(document.activeElement).toBe(filter());
+    await rerender({ refreshKey: 1 });
+    expect(filter().value).toBe('legacy');
+    await rerender({ workspacePath: '/project' });
+    expect(filter().value).toBe('');
+    type('nothing');
+    await rerender({ open: false });
+    await rerender({ open: true });
+    expect(filter().value).toBe('');
+    type('file');
+    vi.mocked(reviewChanges).mockResolvedValue({ ...REVIEW, source: 'uncommitted', is_git: true });
+    act(() => sourceTab('uncommitted').click());
+    await settle();
+    expect(filter().value).toBe('');
+  });
+
   it('wraps in displayed order, keeps focus and reveals a new diff from its start', async () => {
     await renderPanel();
     const diff = pane();

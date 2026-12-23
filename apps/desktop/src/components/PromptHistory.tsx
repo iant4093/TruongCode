@@ -5,15 +5,18 @@ import { History } from 'lucide-react';
 import { promptHits } from '../lib/promptHistory';
 
 export function PromptHistory({
-  entries, editor, onPreview, onClose,
+  entries, editor, onPreview, onClose, shell = false,
 }: {
   entries: readonly string[];
   editor: RefObject<HTMLTextAreaElement | null>;
-  onPreview: (text: string) => void;
+  onPreview?: (text: string) => void;
+  /** Shell recall requires an explicit selection. Refocusing the editor cancels. */
+  shell?: boolean;
   /** Only an explicit pick or editor focus keeps a prompt. */
   onClose: (text: string | null, focus: boolean) => void;
 }) {
   const id = useId();
+  const searchLabel = shell ? 'Search recent shell commands' : 'Search sent prompts';
   const popup = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const composing = useRef(false);
@@ -55,7 +58,7 @@ export function PromptHistory({
   }, [editor]);
 
   useLayoutEffect(() => {
-    onPreview(preview);
+    onPreview?.(preview);
     const row = popup.current?.querySelector<HTMLElement>('[aria-selected="true"]');
     const list = row?.parentElement;
     if (!row || !list) return;
@@ -72,7 +75,7 @@ export function PromptHistory({
       if (target instanceof Node && popup.current?.contains(target)) return;
       if (target === editor.current) {
         if (event.type === 'focusin') {
-          onClose(!composing.current && input.current?.value === query && preview ? preview : null, false);
+          onClose(!shell && !composing.current && input.current?.value === query && preview ? preview : null, false);
         }
       } else {
         onClose(null, false);
@@ -87,7 +90,7 @@ export function PromptHistory({
       document.removeEventListener('focusin', outside, true);
       window.removeEventListener('blur', leaveWindow);
     };
-  }, [editor, onClose, preview, query]);
+  }, [editor, onClose, preview, query, shell]);
 
   return createPortal(
     <div className="composer-popup prompt-history" ref={popup} style={position}>
@@ -97,12 +100,12 @@ export function PromptHistory({
           ref={input}
           type="search"
           role="combobox"
-          aria-label="Search sent prompts"
+          aria-label={searchLabel}
           aria-autocomplete="list"
           aria-expanded="true"
           aria-controls={id}
           aria-activedescendant={selected ? id + '-' + selected.index : undefined}
-          placeholder="Search sent prompts"
+          placeholder={shell ? 'Search commands' : searchLabel}
           autoComplete="off"
           autoCorrect="off"
           spellCheck={false}
@@ -131,7 +134,7 @@ export function PromptHistory({
         />
         <span className="muted" aria-hidden="true">{selected ? active + 1 + ' / ' + hits.length : '0'}</span>
       </div>
-      <div role="listbox" aria-label="Sent prompts" id={id} className="prompt-history-list">
+      <div role="listbox" aria-label={shell ? 'Recent shell commands' : 'Sent prompts'} id={id} className="prompt-history-list">
         {hits.map((item, at) => (
           <div
             key={item.index}
@@ -151,7 +154,7 @@ export function PromptHistory({
           </div>
         ))}
       </div>
-      {!hits.length && <div className="composer-popup-empty" role="status">No matching prompts</div>}
+      {!hits.length && <div className="composer-popup-empty" role="status">{shell ? 'No matching commands' : 'No matching prompts'}</div>}
     </div>, document.body,
   );
 }

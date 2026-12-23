@@ -75,6 +75,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import {
   AlertTriangle,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
@@ -97,8 +98,11 @@ import {
   RefreshCw,
   Reply as ReplyIcon,
   RotateCcw,
+  Search,
   SpellCheck,
+  UnfoldVertical,
   WrapText,
+  X,
 } from 'lucide-react';
 import { isTauri } from '../lib/tauri';
 import {
@@ -113,10 +117,8 @@ import {
 } from '../contract';
 import {
   describeReviewError,
-  edgeReviewPath,
   flattenReviewFiles,
   groupReviewFiles,
-  nextReviewPath,
   REVIEW_IGNORE_WHITESPACE_LABEL,
   REVIEW_SOURCE_LABELS,
   REVIEW_SOURCE_TITLES,
@@ -185,6 +187,8 @@ import {
 import { resolveToolChange, type ToolChangeRequest } from '../lib/toolChange';
 import { exactFileReview, matchesFilesRequest, unavailableFileReview, type FilesReviewRequest } from '../lib/reviewFile';
 import { ReviewDiff } from './ReviewDiff';
+import { useReviewContext } from '../lib/reviewContext';
+import { MAX_REVIEW_PATH_QUERY, reviewPaths } from '../lib/reviewPaths';
 import { ReviewFindBar, ReviewFindButton, useReviewFind } from './ReviewFindBar';
 import { resolveKeymapAction, type EffectiveKeymap } from '../lib/keymap';
 import { hasCodeSelection, reviewSelectionAnchor, useReviewLayout } from '../lib/reviewLayoutView';
@@ -301,7 +305,7 @@ export function ReviewPanel({
   const native = isTauri();
   const [payload, setPayload] = useState<{ review: SessionReview; file?: FilesReviewRequest; native: boolean } | null>(null);
   const review = payload && payload.native === native && payload.file === fileRequest ? payload.review : null;
-  const loadedFor = useRef<{ sessionId: string | null; workspace: string } | null>(null);
+  const loadedFor = useRef<{ sessionId: string | null; workspace: string; refreshKey: number; reloadKey: number } | null>(null);
   const [error, setError] = useState('');
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   // T68: source + explicit base are per-open-drawer state; reset on close,
@@ -382,6 +386,15 @@ export function ReviewPanel({
   const consumedChange = useRef<ToolChangeRequest | undefined>(undefined);
   const [destination, setDestination] = useState<{ request: ToolChangeRequest; key: string | null } | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
+  const pathInput = useRef<HTMLInputElement | null>(null);
+  const [pathQuery, setPathQuery] = useState('');
+  const composingPath = useRef(false);
+  const [pathComposition, setPathComposition] = useState<string | null>(null);
+  useLayoutEffect(() => {
+    composingPath.current = false;
+    setPathQuery('');
+    setPathComposition(null);
+  }, [open, sessionId, workspace, source, base, fileRequest]);
   const diffRef = useRef<HTMLDivElement | null>(null);
   const layout = useReviewLayout(diffRef, open && phase === 'ready');
 
@@ -444,8 +457,8 @@ export function ReviewPanel({
     setCollapsedPaths(new Set<string>());
   }, [whitespaceActive]);
 
-  // Switching files drops any half-written composer / delete confirmation so a
-  // draft can never be saved against the wrong file.
+  // File navigation is pinned during comment editing. A refreshed review
+  // can still remove the editor's file. Never attach it to a different one.
   useEffect(() => {
     setComposer(null);
     setConfirmDeleteId(null);
@@ -540,7 +553,7 @@ export function ReviewPanel({
           setSelectedPath(null);
           return;
         }
-        loadedFor.current = { sessionId, workspace };
+        loadedFor.current = { sessionId, workspace, refreshKey, reloadKey };
         setPayload({ review: next, file: fileRequest, native });
         setPhase('ready');
         if (fileRequest) {
@@ -632,11 +645,14 @@ export function ReviewPanel({
   }, [onQuote, selectionQuote]);
 
   const files = review?.files ?? [];
-  const groups = useMemo(() => groupReviewFiles(files), [files]);
   const flat = useMemo(() => flattenReviewFiles(files), [files]);
   const indices = useMemo(() => firstFileIndices(flat), [flat]);
   const activeIndex = selectedPath === null ? -1 : indices.get(selectedPath) ?? -1;
   const selected = flat[activeIndex] ?? null;
+  const paths = useMemo(() => reviewPaths(flat, selected, pathQuery), [flat, selected, pathQuery]);
+  const groups = useMemo(() => groupReviewFiles(paths.files), [paths.files]);
+  const inList = paths.index >= 0;
+  const showFilter = !fileRequest && (flat.length > 1 || !!pathQuery);
   const fileTarget = useMemo(() => selected && navigation && workspace === navigation.workspace
     ? reviewFileTarget(selected, workspace) : null, [selected, workspace, navigation]);
   const canOpenFile = open && phase === 'ready' && loadedFor.current?.sessionId === sessionId &&
@@ -644,6 +660,22 @@ export function ReviewPanel({
 
   const mentionReady = canOpenFile && !expanded && !composer && !confirmDeleteId && !patchBusy;
   const mentions = useFileMention(mentionReady ? prepareMention : undefined, 'review', workspace, flat);
+
+  const selectedCollapsible =
+    selected !== null && !selected.binary && selected.diff.length > 0;
+  const selectedCollapsed =
+    selectedCollapsible && selected !== null && collapsedPaths.has(selected.path);
+  // Keep the loaded Review untouched for copy, export and file actions.
+  // Only display, line anchors and Find may see extra context.
+  const context = useReviewContext(
+    native && canOpenFile && loadedFor.current?.refreshKey === refreshKey && loadedFor.current.reloadKey === reloadKey &&
+      !fileRequest && !selectedCollapsed && !whitespaceActive &&
+      review?.source === source && (base === null || review.base === base) ? review : null,
+    selected,
+    diffRef,
+    !!(composer || confirmDeleteId || patchBusy || selectionQuote),
+  );
+  const displayDiff = context.view?.diff ?? selected?.diff ?? '';
 
   // --- T77: inline review comments -----------------------------------------
   // Anchors come from the selected file's real parsed diff; comments are
@@ -654,8 +686,8 @@ export function ReviewPanel({
     () =>
       selected === null
         ? []
-        : buildReviewAnchors(selected.path, selected.old_path ?? null, selected.diff),
-    [selected],
+        : buildReviewAnchors(selected.path, selected.old_path ?? null, displayDiff),
+    [selected, displayDiff],
   );
   const resolvedComments = useMemo(
     () =>
@@ -740,10 +772,6 @@ export function ReviewPanel({
   const allCollapsed =
     collapsibleFiles.length > 0 &&
     collapsibleFiles.every((file) => collapsedPaths.has(file.path));
-  const selectedCollapsible =
-    selected !== null && !selected.binary && selected.diff.length > 0;
-  const selectedCollapsed =
-    selectedCollapsible && selected !== null && collapsedPaths.has(selected.path);
   const changeKey = canOpenFile && source === 'session' && destination && destination.request === change &&
     selected?.path === change.target.path ? destination.key : null;
   useLayoutEffect(() => {
@@ -1230,8 +1258,12 @@ export function ReviewPanel({
   // ancestors (including the sliding panel) while its entrance transform is
   // still running, nudging the whole workbench sideways at narrow widths.
   useEffect(() => {
-    if (!open || activeIndex < 0) return;
+    if (!open) return;
     const list = listRef.current;
+    if (!inList) {
+      if (list) list.scrollTop = 0;
+      return;
+    }
     const node = list?.querySelector<HTMLElement>(`[data-review-index="${activeIndex}"]`);
     if (!list || !node) return;
     const listRect = list.getBoundingClientRect();
@@ -1241,7 +1273,7 @@ export function ReviewPanel({
     } else if (rowRect.bottom > listRect.bottom) {
       list.scrollTop += rowRect.bottom - listRect.bottom;
     }
-  }, [open, activeIndex, files]);
+  }, [open, activeIndex, paths.files, inList]);
 
   const refresh = useCallback(() => {
     setReloadKey((value) => value + 1);
@@ -1270,6 +1302,7 @@ export function ReviewPanel({
     canOpenFile && !composer && !confirmDeleteId && !patchBusy && collapsibleFiles.length ? flat : null,
     layout.split,
     keymap,
+    context.view,
   );
   const match = find.position;
   useLayoutEffect(() => {
@@ -1315,7 +1348,9 @@ export function ReviewPanel({
       }
     }
   }, [open, marks, selectedCollapsed, layout.wrapped]);
+  const pinnedComment = !!(composer || confirmDeleteId);
   const chooseFile = (path: string) => {
+    if (pinnedComment) return;
     find.dismiss();
     setSelectedPath(path);
   };
@@ -1418,7 +1453,54 @@ export function ReviewPanel({
   };
 
   const paneKeysEnabled = canOpenFile && !readingKeys && !find.open && !composer && !confirmDeleteId && !patchBusy;
-  const cycleDiffFiles = paneKeysEnabled && activeIndex >= 0 && flat.length > 1 && indices.size === flat.length;
+  const canBrowse = canOpenFile && !pinnedComment && !patchBusy && pathComposition === null &&
+    paths.files.length > 0 && indices.size === flat.length;
+  const canStep = canBrowse && (paths.files.length > 1 || !inList);
+  const cycleDiffFiles = paneKeysEnabled && activeIndex >= 0 && canStep;
+  const stepFile = (forward: boolean) => {
+    const next = forward ? paths.next : paths.previous;
+    if (!canStep || !next || next.path === selectedPath) return;
+    const pane = diffRef.current;
+    if (pane) {
+      pane.scrollTop = 0;
+      pane.scrollLeft = 0;
+    }
+    chooseFile(next.path);
+  };
+  function clearPathFilter() {
+    composingPath.current = false;
+    setPathQuery('');
+    setPathComposition(null);
+    pathInput.current?.focus({ preventScroll: true });
+  }
+  function pathKey(event: React.KeyboardEvent<HTMLInputElement>) {
+    const { key, currentTarget: input, nativeEvent } = event;
+    if (event.defaultPrevented || composingPath.current || pathComposition !== null || nativeEvent.isComposing ||
+        event.keyCode === 229 || event.getModifierState('AltGraph')) {
+      event.stopPropagation();
+      return;
+    }
+    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey ||
+        nativeEvent.getModifierState('OS') || nativeEvent.getModifierState('Super') ||
+        nativeEvent.getModifierState('Hyper') || document.activeElement !== input ||
+        input.closest('[hidden], [inert]') || getContextMenuRequest() ||
+        document.querySelector('[aria-modal="true"], dialog[open]')) return;
+    const arrow = key === 'ArrowDown' || key === 'ArrowUp';
+    if (!arrow && key !== 'Enter' && key !== 'Escape') return;
+    if (arrow && (readingKeys || (keymap && resolveKeymapAction(event, keymap)))) return;
+    event.stopPropagation();
+    event.preventDefault();
+    if (event.repeat) return;
+    if (key === 'Escape') {
+      if (pathQuery) clearPathFilter();
+      else listRef.current?.focus({ preventScroll: true });
+      return;
+    }
+    if (!canBrowse) return;
+    if (!inList) stepFile(key !== 'ArrowUp');
+    const target = arrow ? listRef.current : diffRef.current;
+    target?.focus({ preventScroll: true });
+  }
 
   const onPanelKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
     if (find.handleKey(event)) return;
@@ -1459,7 +1541,7 @@ export function ReviewPanel({
     // control navigation, never changed-file selection.
     if (target !== null && target.closest('[data-review-comment-ui]') !== null) return;
     if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
-    if (files.length === 0) return;
+    if (!paths.files.length || pinnedComment || target?.closest('.review-path-tools')) return;
     if (target === diffRef.current && !paneKeysEnabled) return;
     const bracket = event.key === '[' || event.key === ']';
     if (bracket || event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
@@ -1478,38 +1560,29 @@ export function ReviewPanel({
       const forward = bracket
         ? event.key === ']'
         : (event.key === 'ArrowRight') !== (getComputedStyle(pane).direction === 'rtl');
-      const step = forward ? 1 : -1;
-      const next = flat[(activeIndex + step + flat.length) % flat.length];
-      if (!next || next.path === selectedPath) return;
       event.preventDefault();
       event.stopPropagation();
-      pane.scrollTop = 0;
-      pane.scrollLeft = 0;
-      chooseFile(next.path);
+      stepFile(forward);
       return;
     }
-    if (event.key === 'ArrowDown') {
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      if (!canBrowse) return;
       event.preventDefault();
-      const next = nextReviewPath(files, selectedPath, 1);
-      if (next !== null) chooseFile(next);
-      return;
-    }
-    if (event.key === 'ArrowUp') {
-      event.preventDefault();
-      const next = nextReviewPath(files, selectedPath, -1);
-      if (next !== null) chooseFile(next);
+      stepFile(event.key === 'ArrowDown');
       return;
     }
     if (event.key === 'Home' || event.key === 'End') {
+      if (!canBrowse) return;
       event.preventDefault();
-      const edge = edgeReviewPath(files, event.key === 'Home' ? 'first' : 'last');
-      if (edge !== null) chooseFile(edge);
+      const edge = paths.files[event.key === 'Home' ? 0 : paths.files.length - 1];
+      if (edge) chooseFile(edge.path);
       return;
     }
     if (event.key === 'Enter') {
       // Native activation on a focused row / header button is left alone.
       if (target && target.closest('button, a')) return;
-      if (selected !== null) {
+      if (canBrowse && !inList && target === listRef.current) stepFile(true);
+      if (selected !== null || (canBrowse && target === listRef.current)) {
         event.preventDefault();
         diffRef.current?.focus({ preventScroll: true });
       }
@@ -1518,7 +1591,6 @@ export function ReviewPanel({
 
   const summaryVisible = phase === 'ready' && review !== null && review.files.length > 0;
   const loading = phase === 'loading';
-  const pinnedComment = !!(composer || confirmDeleteId);
   const exportHint = fileRequest ? 'Show all uncommitted changes before exporting a patch' : undefined;
   // T68 source metadata comes from the latest response; an old response (or a
   // pre-T68 mock without `is_git`) leaves every source selectable.
@@ -2383,23 +2455,93 @@ export function ReviewPanel({
                 <span>Some changes aren’t shown.</span>
               </div>
             )}
+            {showFilter && (
+              <div className="review-path-tools">
+                <div className="review-path-filter">
+                  <label className="review-path-field">
+                    <Search size={13} aria-hidden="true" />
+                    <input
+                      ref={pathInput}
+                      type="text"
+                      role="searchbox"
+                      aria-label="Filter changed files"
+                      aria-controls="review-changed-files"
+                      aria-describedby={paths.active ? 'review-path-total review-path-scope' : 'review-path-total'}
+                      placeholder="Filter files"
+                      autoComplete="off"
+                      autoCorrect="off"
+                      autoCapitalize="off"
+                      spellCheck={false}
+                      maxLength={MAX_REVIEW_PATH_QUERY}
+                      value={pathComposition ?? pathQuery}
+                      onChange={(event) => {
+                        const value = event.currentTarget.value.slice(0, MAX_REVIEW_PATH_QUERY);
+                        // Some WebViews batch compositionstart and the first input.
+                        if (composingPath.current || (event.nativeEvent as InputEvent).isComposing) setPathComposition(value);
+                        else setPathQuery(value);
+                      }}
+                      onCompositionStart={(event) => {
+                        composingPath.current = true;
+                        setPathComposition(event.currentTarget.value);
+                      }}
+                      onCompositionEnd={(event) => {
+                        composingPath.current = false;
+                        setPathQuery(event.currentTarget.value.slice(0, MAX_REVIEW_PATH_QUERY));
+                        setPathComposition(null);
+                      }}
+                      onBlur={() => {
+                        composingPath.current = false;
+                        setPathComposition(null);
+                      }}
+                      onKeyDown={pathKey}
+                    />
+                  </label>
+                  {pathQuery && pathComposition === null && (
+                    <button type="button" className="icon-button" title="Clear file filter" aria-label="Clear file filter"
+                      onMouseDown={(event) => event.preventDefault()} onClick={clearPathFilter}>
+                      <X size={13} aria-hidden="true" />
+                    </button>
+                  )}
+                  <span className="review-path-total muted tabular" role="status" aria-atomic="true" id="review-path-total">
+                    {paths.files.length} of {flat.length}
+                    <span className="sr-only"> changed files{paths.outside ? '. Current file outside filter.' : ''}</span>
+                  </span>
+                  <button type="button" className="icon-button" title="Previous changed file"
+                    aria-label="Previous changed file" disabled={!canStep} onClick={() => stepFile(false)}>
+                    <ChevronLeft size={15} aria-hidden="true" />
+                  </button>
+                  <button type="button" className="icon-button" title="Next changed file"
+                    aria-label="Next changed file" disabled={!canStep} onClick={() => stepFile(true)}>
+                    <ChevronRight size={15} aria-hidden="true" />
+                  </button>
+                </div>
+                {paths.active && (
+                  <div className="review-path-scope muted" id="review-path-scope">
+                    {paths.outside && <span>Current file outside filter. </span>}
+                    Find, Copy patch and Export patch include all {flat.length} files.
+                  </div>
+                )}
+              </div>
+            )}
             <div
               ref={listRef}
+              id="review-changed-files"
               className="review-groups"
-              role="listbox"
-              tabIndex={0}
-              aria-label="Changed files"
-              aria-keyshortcuts={prepareMention && mentionReady && selected && selected.status !== 'deleted'
+              role={paths.files.length ? 'listbox' : 'status'}
+              tabIndex={paths.files.length ? 0 : -1}
+              aria-label={paths.files.length ? 'Changed files' : undefined}
+              aria-keyshortcuts={prepareMention && mentionReady && inList && selected && selected.status !== 'deleted'
                 ? 'Shift+Enter' : undefined}
-              aria-description={prepareMention ? 'Shift+Enter adds an existing file path to the prompt.' : undefined}
+              aria-description={prepareMention && inList ? 'Shift+Enter adds an existing file path to the prompt.' : undefined}
               onClickCapture={mentions.click}
               onKeyDown={(event) => {
-                if (prepareMention && event.target === event.currentTarget && selected && selected.status !== 'deleted') {
+                if (prepareMention && inList && event.target === event.currentTarget && selected && selected.status !== 'deleted') {
                   mentions.key(event, selected.path);
                 }
               }}
-              aria-activedescendant={activeIndex >= 0 ? `review-file-${activeIndex}` : undefined}
+              aria-activedescendant={inList ? `review-file-${activeIndex}` : undefined}
             >
+              {!paths.files.length && <div className="review-path-empty muted">No matching files</div>}
               {groups.map((group) => {
                 const GroupIcon = GROUP_ICONS[group.status];
                 return (
@@ -2425,6 +2567,7 @@ export function ReviewPanel({
                           type="button"
                           role="option"
                           aria-selected={active}
+                          aria-disabled={(pinnedComment && !active) || undefined}
                           data-review-index={index}
                           data-review-path={file.path}
                           className={`review-row${active ? ' is-active' : ''}`}
@@ -2451,7 +2594,10 @@ export function ReviewPanel({
                           >
                             {STATUS_MARK[file.status]}
                           </span>
-                          <span className="review-row-path mono">{file.path}</span>
+                          <span className="review-row-path mono">
+                            {file.path}
+                            {paths.active && file.old_path && <span className="review-path-prior muted">from {file.old_path}</span>}
+                          </span>
                           {(fileCommentCounts.get(file.path) ?? 0) > 0 && (
                             <span
                               className="review-row-comment-count tabular"
@@ -2547,6 +2693,23 @@ export function ReviewPanel({
                             title={fileTargetLabel(fileTarget)} aria-label={fileTargetLabel(fileTarget)}
                             onClick={(event) => navigation.open(fileTarget, event.currentTarget)}>
                             <FileText size={13} aria-hidden="true" />
+                          </button>
+                        )}
+                        {context.available && (
+                          <button type="button" className="icon-button review-diff-action review-context"
+                            aria-label={context.pending ? context.title : 'Show unchanged lines'}
+                            aria-pressed={!!context.view} aria-disabled={context.blocked || undefined}
+                            aria-controls="review-diff-body" title={context.title}
+                            onMouseDown={(event) => {
+                              if (event.button === 0 && (context.blocked || hasCodeSelection(diffRef.current) ||
+                                  document.activeElement === find.input.current)) event.preventDefault();
+                            }}
+                            onClick={() => {
+                              if (!context.blocked && !context.pending && !hasCodeSelection(diffRef.current)) find.rememberPosition();
+                              context.toggle();
+                            }}>
+                            <UnfoldVertical size={13} strokeWidth={1.9} aria-hidden="true" />
+                            {context.pending ? 'Cancel' : 'Context'}
                           </button>
                         )}
                         {selectedCollapsible && (
@@ -2678,6 +2841,12 @@ export function ReviewPanel({
                         )}
                       </span>
                     </span>
+                    {context.available && (
+                      <div className={context.message && !context.pending ? 'review-layout-note' : 'sr-only'}
+                        role="status" data-quote-ignore>
+                        {context.message ?? (context.view ? 'Unchanged lines shown. Patch actions keep the original diff.' : '')}
+                      </div>
+                    )}
                   </div>
                   {selectedCollapsed ? (
                     <div className="review-collapsed" id="review-diff-body" role="status">
@@ -2713,7 +2882,7 @@ export function ReviewPanel({
                         <ReviewDiff
                           path={selected.path}
                           oldPath={selected.old_path ?? null}
-                          diff={selected.diff}
+                          diff={displayDiff}
                           threads={visibleThreads}
                           showComments={showComments}
                           showWordDiff={inlineChanges}

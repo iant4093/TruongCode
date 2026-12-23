@@ -2439,6 +2439,116 @@ describe('Local shell composer', () => {
     });
   }
 
+  const historyInput = () => document.querySelector<HTMLInputElement>('.prompt-history input');
+  const press = async (key: string, options: KeyboardEventInit = {}) => {
+    const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...options });
+    await act(async () => { document.activeElement?.dispatchEvent(event); });
+    return event.defaultPrevented;
+  };
+  const run = async (text: string, success = true) => {
+    await typeDraft(text);
+    bridge.invoke.mockResolvedValueOnce({ success, output: 'done' });
+    await enterDraft();
+  };
+
+  it('recalls only eligible successful commands, preserves the typed draft and never runs on selection', async () => {
+    await mount(false, false, 'build');
+    await toggle();
+    await run('GiT status');
+    await run('Get-ChildItem ".\\source files"');
+    await run('ls failed', false);
+    await run('cat .env');
+    await run(' ls hidden');
+    const input = await typeDraft('unsent');
+    input.focus();
+    input.setSelectionRange(2, 4);
+    expect(await press('ArrowUp')).toBe(false);
+    input.setSelectionRange(2, 2);
+    for (const options of [{ shiftKey: true }, { metaKey: true }, { altKey: true }, { isComposing: true }]) {
+      await press('ArrowUp', options);
+      expect(input.value).toBe('unsent');
+      expect(historyInput()).toBeNull();
+    }
+    expect(await press('ArrowUp')).toBe(true);
+    expect(input.value).toBe('Get-ChildItem ".\\source files"');
+    await press('ArrowUp');
+    expect(input.value).toBe('GiT status');
+    await press('ArrowDown');
+    await press('ArrowDown');
+    expect(input.value).toBe('unsent');
+    expect(input.selectionStart).toBe(2);
+    await press('ArrowUp');
+    await press('Escape');
+    expect(input.value).toBe('unsent');
+    await typeDraft('');
+    expect(await press('ArrowUp', { shiftKey: true })).toBe(true);
+    const filter = historyInput()!;
+    expect(document.activeElement).toBe(filter);
+    expect(document.querySelectorAll('.prompt-history [role="option"]')).toHaveLength(2);
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(filter, 'git');
+      filter.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(document.querySelectorAll('.prompt-history [role="option"]')).toHaveLength(1);
+    await press('Enter', { repeat: true });
+    expect(historyInput()).toBe(filter);
+    await press('Enter');
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe('GiT status');
+    expect(runs()).toHaveLength(5);
+    await toggle();
+    expect(container.querySelector<HTMLTextAreaElement>('.composer-input')?.value).toBe('My parent draft');
+    await toggle();
+    await press('ArrowUp', { shiftKey: true });
+    expect(historyInput()).toBeNull();
+    expect(prompt()?.value).toBe('');
+    expect(JSON.stringify(localStorage)).not.toMatch(/GiT status|Get-ChildItem|unsent|\.env|ls failed|ls hidden/);
+    expectNoSubmissions();
+  });
+
+  it('clears recall on a local permission denial and discards a racing success', async () => {
+    await mount(false, false, 'build');
+    await toggle();
+    await run('git status');
+    expect(container.querySelector('.shell-history-trigger')).not.toBeNull();
+    await typeDraft('ls src');
+    let finish!: () => void;
+    bridge.invoke.mockReturnValueOnce(new Promise((resolve) => {
+      finish = () => resolve({ success: true, output: 'outdated result' });
+    }));
+    await enterDraft();
+    const request = { id: 'known', session_id: owner.id, action: 'shell' as const, target: 'ls src' };
+    await act(async () => bridge.agentEvent?.({ payload: { type: 'permission_requested', request } }));
+    await act(async () => bridge.agentEvent?.({
+      payload: { type: 'permission_resolved', request_id: request.id, decision: 'deny' },
+    }));
+    await act(async () => finish());
+    expect(container.querySelector('.shell-history-trigger')).toBeNull();
+    expect(container.querySelector('.shell-output')?.textContent).toContain('Shell permission denied.');
+    expect(container.textContent).not.toContain('outdated result');
+    expectNoSubmissions();
+  });
+
+  it('never adopts a delayed result or command after exiting and reopening the same shell', async () => {
+    await mount(false, false, 'build');
+    await toggle();
+    await typeDraft('git diff');
+    let finish!: () => void;
+    bridge.invoke.mockReturnValueOnce(new Promise((resolve) => {
+      finish = () => resolve({ success: true, output: 'outdated result' });
+    }));
+    await enterDraft();
+    bridge.invoke.mockResolvedValueOnce(true);
+    await toggle();
+    await toggle();
+    await typeDraft('still typing');
+    await act(async () => finish());
+    expect(prompt()?.value).toBe('still typing');
+    expect(container.querySelector('.shell-history-trigger')).toBeNull();
+    expect(container.querySelector('.shell-output')).toBeNull();
+    expectNoSubmissions();
+  });
+
   it('keeps a chat draft separate and displays command output as transient plain text', async () => {
     await mount(false, false, 'build');
     await toggle();

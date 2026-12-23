@@ -7,7 +7,7 @@ use crate::{
     tui::{
         editor::ProtectedValues,
         file_search::workspace_context,
-        state::diff::{git_path, GitChanges},
+        state::diff::{git_path, review::Draft, GitChanges},
     },
     worktrees::WorkspaceDirectory,
 };
@@ -247,6 +247,41 @@ impl Host {
         Some(row)
     }
 
+    /// Recheck access without running another Git command. The user
+    /// explicitly requested the displayed snapshot, even if a file changed.
+    fn checked_review_draft(&self, ticket: Uuid) -> Option<Draft> {
+        let menu = self.state.displayed_diff()?;
+        let session = self.git_owner()?;
+        let file = menu.confirmed_review(&self.state, ticket, &session, &self.active_agent)?;
+        let protected = reference_protection(&self.runtime, &self.secret_store).ok()?;
+        let access = Access::new(self, menu.source, protected)?;
+        if !access.file(&file.path)
+            || menu.base.as_ref().is_some_and(|base| {
+                !access.allow_bases(Some(&base.value))
+                    || !base.value.permitted(|name| access.reference(name))
+            })
+        {
+            return None;
+        }
+        file.review_draft(menu.review_scope(), &access.protected)
+    }
+
+    pub(super) fn draft_git_review(&mut self, ticket: Uuid) {
+        if !matches!(&self.state.overlay,Overlay::Diff(menu) if menu.review_confirmation()==Some(ticket))
+        {
+            return;
+        }
+        if let Some(draft) = self.checked_review_draft(ticket) {
+            draft.install(&mut self.state);
+        } else {
+            self.state.close_overlay();
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "Cannot verify this review. Draft kept. Reopen the changes.",
+            );
+        }
+    }
+
     fn git_unavailable(&mut self) {
         self.state.close_overlay();
         self.state.push_notice(
@@ -391,6 +426,7 @@ impl Host {
                                 && base.value.permitted(|name| access.reference(name))
                         }) =>
                 {
+                    menu.bind_review(reply.session, reply.agent, reply.pin);
                     changes.install(menu, &access.protected, &access.redactor, |path| {
                         access.file(path)
                     });

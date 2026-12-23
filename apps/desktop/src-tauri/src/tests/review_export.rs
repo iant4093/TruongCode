@@ -4,6 +4,8 @@ use super::*;
 use opencode_storage::{repository::SqliteRepository, review::SessionReview};
 use std::fs;
 
+mod context;
+
 struct Workbench {
     fixture: WorkspaceFixture,
     provider: MockProvider,
@@ -17,12 +19,16 @@ struct Workbench {
 
 impl Workbench {
     async fn start() -> Self {
+        Self::with_text("before\n", "visible\n").await
+    }
+
+    async fn with_text(before: &str, after: &str) -> Self {
         let provider = MockProvider::start(vec![]).await;
         let fixture = WorkspaceFixture::new(&provider.base_url);
-        fixture.write_workspace_file("app.txt", "before\n");
+        fixture.write_workspace_file("app.txt", before);
         fixture.write_workspace_file("other.txt", "elsewhere\n");
         init_git_workspace(&fixture.workspace);
-        fixture.write_workspace_file("app.txt", "visible\n");
+        fixture.write_workspace_file("app.txt", after);
         fixture.write_workspace_file("other.txt", "second\n");
         let app = crate::with_commands(mock_builder())
             .build(mock_context_with_updater_plugin())
@@ -139,6 +145,7 @@ async fn display_bound_review_requires_the_exact_owner_and_main_window() {
         for command in [
             "review_changes",
             "review_session",
+            "read_review_context",
             "prepare_review_export",
             "export_reviewed_patch",
             "export_review_patch",

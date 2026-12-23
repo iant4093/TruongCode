@@ -169,10 +169,13 @@ impl AppState {
             return;
         }
         let text = self.composer.text();
-        let prefix = VERB
-            .get(..text.len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&text));
-        if prefix || reference(&text) {
+        // Prompt commands share the edit chain, never the consent
+        // to read an excerpt or a reference.
+        let prefix = [VERB, "/init", "/review"].iter().any(|verb| {
+            verb.get(..text.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&text))
+        });
+        if prefix || reference(&text) || self.native_prompt_command(&text).is_some() {
             if text != "/" && !prior.is_some_and(|prev| prev.continues(self)) {
                 return;
             }
@@ -180,6 +183,14 @@ impl AppState {
             return;
         }
         self.mark_local_command(text);
+    }
+
+    pub(in crate::tui) fn direct_command_id(&self) -> Option<Uuid> {
+        self.composer
+            .typed_context
+            .as_ref()
+            .filter(|typed| !typed.intent.inline() && typed.intent.matches(self))
+            .map(|typed| typed.intent.id)
     }
 
     pub(in crate::tui) fn choose_reference(&mut self) -> Vec<Effect> {

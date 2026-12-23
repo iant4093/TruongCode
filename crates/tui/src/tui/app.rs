@@ -665,6 +665,10 @@ impl Host {
             );
             return;
         }
+        if let Some(warning) = self.state.direct_prompt_warning(prompt) {
+            self.state.push_notice(NoticeKind::Warning, warning);
+            return;
+        }
         if super::clipboard::command(prompt) {
             self.state
                 .push_notice(NoticeKind::Warning, super::clipboard::DIRECT);
@@ -1499,7 +1503,10 @@ impl Host {
             return;
         }
         if matches!(self.state.overlay, Overlay::Diff(_))
-            && !matches!(effect, Effect::Diff(_) | Effect::Quit | Effect::CancelTurn)
+            && !matches!(
+                effect,
+                Effect::Diff(_) | Effect::DraftGitReview(_) | Effect::Quit | Effect::CancelTurn
+            )
         {
             return;
         }
@@ -1699,6 +1706,7 @@ impl Host {
             Effect::Media { session, action } => self.media_action(session, action),
             Effect::Jobs(id) => self.authorize_jobs(id),
             Effect::Workers(id) => self.workers_action(id).await,
+            Effect::DraftGitReview(ticket) => self.draft_git_review(ticket),
             Effect::Diff(ticket) => self.open_diff(ticket),
             Effect::OpenHandoffs(session) => self.open_handoffs(session),
             Effect::SaveHandoffs(ticket) => self.save_handoffs(ticket),
@@ -2108,6 +2116,13 @@ impl Host {
     }
 
     fn steer_turn(&mut self, session: Uuid) {
+        if let Some(warning) = self
+            .state
+            .direct_prompt_warning(&self.state.composer.text())
+        {
+            self.state.push_notice(NoticeKind::Warning, warning);
+            return;
+        }
         if super::clipboard::command(&self.state.composer.text()) {
             self.state
                 .push_notice(NoticeKind::Warning, super::clipboard::DIRECT);
@@ -2148,6 +2163,10 @@ impl Host {
     }
 
     fn start_turn(&mut self, prompt: String, source: TurnSource) {
+        if let Some(warning) = self.state.direct_prompt_warning(&prompt) {
+            self.state.push_notice(NoticeKind::Warning, warning);
+            return;
+        }
         if super::clipboard::command(&prompt) {
             self.state
                 .push_notice(NoticeKind::Warning, super::clipboard::DIRECT);
@@ -3199,6 +3218,14 @@ impl Host {
             self.state.composer.set_text(&invocation.draft);
             return;
         }
+        if let Some(warning) = self
+            .state
+            .direct_prompt_warning(&invocation.draft)
+            .or_else(|| self.state.direct_prompt_warning(&invocation.prompt))
+        {
+            self.fail_command(&invocation, warning);
+            return;
+        }
         if super::clipboard::command(&invocation.draft)
             || super::clipboard::command(&invocation.prompt)
         {
@@ -4101,6 +4128,7 @@ mod tests {
     mod fork_picker;
     mod git_diff;
     mod goal;
+    mod init;
     mod jobs;
     mod lineage;
     mod live_replay;
@@ -4118,6 +4146,7 @@ mod tests {
     mod queue;
     mod recall;
     mod recent_models;
+    mod review;
     mod saved_drafts;
     mod scrollbar;
     mod selection;

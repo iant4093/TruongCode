@@ -431,7 +431,11 @@ fn help(frame: &mut Frame, inner: Rect, theme: &Theme, git: bool) {
         "d                 Choose source · B to compare with a branch",
         "/                 Find files · click a file to jump",
         "Shift+F           Find text in loaded changes",
-        "m                 Review · M or right-click for a menu",
+        if git {
+            "m Review · M or right-click menu · A Draft marked file"
+        } else {
+            "m                 Review · M or right-click for a menu"
+        },
         "F7                Hide tool details and close",
         "? or Esc          Back to changes",
         if git {
@@ -455,7 +459,11 @@ fn help(frame: &mut Frame, inner: Rect, theme: &Theme, git: bool) {
         "Keys · Esc Back · f Chat",
         "n p File / Find F Text",
         "[ ]   Prev / next hunk",
-        "m Review  M Menu",
+        if git {
+            "m Mark  M Menu  A Draft"
+        } else {
+            "m Review  M Menu"
+        },
         "v View  b List  w Wrap",
         "s All d Source B Base",
         "↑↓ Move  ←→ Pan  F7 Hide",
@@ -639,6 +647,50 @@ fn filtered_list(
     painted
 }
 
+/// Never enable drafting from a truncated path, clipped warning or
+/// stale confirmation left over from a different layout.
+fn confirm_draft(frame: &mut Frame, inner: Rect, menu: &Menu, theme: &Theme) -> bool {
+    use super::{markdown, workspace_paths, WrapMode};
+    let Some(file) = menu.review_file().filter(|file| file.reviewed) else {
+        frame.render_widget(Paragraph::new("Review unavailable · Esc Back"), inner);
+        return false;
+    };
+    let width = usize::from(inner.width);
+    let mut lines = vec![
+        Line::styled(
+            format!("Draft a {} review?", menu.review_scope()),
+            theme.muted_style(),
+        ),
+        Line::default(),
+    ];
+    lines.extend(
+        markdown::wrap_ranges(&file.path, width, WrapMode::Hard)
+            .into_iter()
+            .map(|range| workspace_paths::path_line(&file.path[range])),
+    );
+    lines.extend([
+        Line::default(),
+        Line::raw(format!(
+            "{} · +{} -{}",
+            file.operation, file.added, file.removed
+        )),
+        Line::raw("Only this displayed Git snapshot."),
+        Line::raw("Edit the prompt before sending."),
+        Line::styled("Sending may cost money.", Style::new().fg(theme.warning)),
+        Line::default(),
+        Line::styled(
+            "D Create draft  ·  Esc Cancel",
+            Style::new().fg(theme.accent_soft),
+        ),
+    ]);
+    if lines.len() > usize::from(inner.height) || lines.iter().any(|line| line.width() > width) {
+        frame.render_widget(Paragraph::new("Enlarge to draft · Esc Cancel"), inner);
+        return false;
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+    true
+}
+
 pub(super) fn draw(
     frame: &mut Frame,
     area: Rect,
@@ -674,6 +726,12 @@ pub(super) fn draw(
     let width = usize::from(inner.width);
     if page == 0 {
         frame.render_widget(Paragraph::new("Enlarge window · Esc"), inner);
+        return painted;
+    }
+    if let Some(ticket) = menu.review_confirmation() {
+        if confirm_draft(frame, inner, menu, theme) {
+            painted.draft = Some(ticket);
+        }
         return painted;
     }
     if let Some(picker) = &menu.bases {
@@ -818,7 +876,18 @@ pub(super) fn draw(
         content.resize_with(page + 3, Line::default);
     }
     let status = if issues.is_empty() {
-        Line::styled(refresh, theme.muted_style())
+        let refresh = if let Some(file) = menu.review_file() {
+            let hint = if file.reviewed {
+                painted.review = Some(menu.selected);
+                "A Draft review"
+            } else {
+                "m Mark · A Draft review"
+            };
+            format!("{hint} · {refresh}")
+        } else {
+            refresh.into()
+        };
+        Line::styled(truncate_display(&refresh, width), theme.muted_style())
     } else {
         Line::styled(
             truncate_display(&format!("Partial · {}", issues.join(" · ")), width),

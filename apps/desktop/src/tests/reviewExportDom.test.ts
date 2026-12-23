@@ -219,3 +219,212 @@ it('does not copy or save an older result during refresh or after a failed owner
   expect(save()?.disabled).toBe(true);
   expect(approvals()).toEqual([]);
 });
+
+const contextButton = '.review-context';
+const contextual = files.map((file) => {
+  const header = ['diff --git a/' + file.path + ' b/' + file.path, 'index 1122..3344 100644',
+    '--- a/' + file.path, '+++ b/' + file.path, ''].join('\n');
+  const edit = '-prior\n+reviewed ' + file.path + '\n';
+  return {
+    ...file,
+    diff: header + '@@ -5 +5 @@\n' + edit,
+    full: header + '@@ -1,7 +1,7 @@\n hidden line\n reviewed nearby\n \n top\n' + edit + ' bottom\n end\n',
+  };
+});
+const first = contextual[0]!;
+const response = { review_ticket: reviewTicket, path: first.path, diff: first.full };
+
+function enableContext(body: () => Promise<unknown>, change: Partial<SessionReview> = {}) {
+  const standard = native.invoke.getMockImplementation()!;
+  const wire = contextual.map(({ full: _full, ...file }) => file);
+  native.invoke.mockImplementation(async (name, args) => {
+    if (name === 'read_review_context') return body();
+    const result = await standard(name, args);
+    return name === 'review_changes' ? { ...(result as SessionReview), files: wire, ...change } : result;
+  });
+}
+
+const contexts = () => native.invoke.mock.calls.filter(([name]) => name === 'read_review_context');
+const diffText = () => container.querySelector('.review-diff-view')?.textContent ?? '';
+
+it('expands only on demand and preserves Find, line numbers and the original export approval', async () => {
+  enableContext(async () => response);
+  await render();
+  expect(contexts()).toEqual([]);
+  expect(diffText()).not.toContain('hidden line');
+  await click('button[aria-label="Find in changes"]');
+  const input = container.querySelector<HTMLInputElement>('.review-find-bar input')!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'hidden line');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  expect(container.querySelector('[data-review-current]')).toBeNull();
+  await click(contextButton);
+  expect(contexts()).toEqual([['read_review_context', { reviewTicket, path: first.path }]]);
+  expect(input.value).toBe('hidden line');
+  expect(document.activeElement).toBe(input);
+  expect(container.querySelector('[data-review-anchor="new:1"] [data-review-current]')?.textContent).toBe('hidden line');
+  expect(container.querySelector('[data-review-anchor="new:5"] .diff-text')?.textContent).toBe('reviewed a.txt');
+  expect(container.querySelector('[data-review-anchor="old:5"] .diff-text')?.textContent).toBe('prior');
+  await click(fileExport);
+  expect(approvals()).toEqual([['prepare_review_export', { reviewTicket, scope: { kind: 'file', path: first.path } }]]);
+  expect(committed()).toEqual([['export_reviewed_patch', { saveTicket, path: destination }]]);
+  expect(JSON.stringify(native.invoke.mock.calls)).not.toContain('hidden line');
+  await click(contextButton);
+  expect(diffText()).not.toContain('hidden line');
+  expect(contexts()).toHaveLength(1);
+  expect(JSON.stringify(localStorage)).not.toContain('hidden line');
+});
+
+it('keeps the original first Find result when an earlier unchanged row matches the same query', async () => {
+  enableContext(async () => response);
+  await render();
+  await click('button[aria-label="Find in changes"]');
+  const input = container.querySelector<HTMLInputElement>('.review-find-bar input')!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'reviewed');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const active = () => container.querySelector('[data-review-current]')?.closest('[data-review-anchor]')
+    ?.getAttribute('data-review-anchor');
+  expect(active()).toBe('new:5');
+  await click(contextButton);
+  expect(active()).toBe('new:5');
+  await click('.review-find-bar [aria-label="Previous match"]');
+  expect(active()).toBe('new:2');
+  await click('.review-find-bar [aria-label="Next match"]');
+  expect(active()).toBe('new:5');
+  await click(contextButton);
+  expect(active()).toBe('new:5');
+  expect(input.value).toBe('reviewed');
+});
+
+it.each(['cancel', 'reselect', 'collapse', 'close', 'refresh', 'project', 'chat', 'draft', 'selection'])(
+  'discards late context after %s without reviving it on the same file',
+  async (action) => {
+    const pending = deferred<unknown>();
+    enableContext(() => pending.promise);
+    await render();
+    await click(contextButton);
+    expect(contexts()).toHaveLength(1);
+    expect(container.querySelector(contextButton)?.textContent).toContain('Cancel');
+    if (action === 'cancel') await click(contextButton);
+    if (action === 'reselect') { await click('#review-file-1'); await click('#review-file-0'); }
+    if (action === 'collapse') {
+      await click('[data-testid="review-collapse-file"]');
+      expect(container.querySelector(contextButton)).toBeNull();
+      await click('[data-testid="review-collapse-file"]');
+    }
+    if (action === 'close') { await render({ open: false }); await render({ open: true }); }
+    if (action === 'refresh') await render({ refreshKey: 1 });
+    if (action === 'project') await render({ workspacePath: '/work/two' });
+    if (action === 'chat') await render({ sessionId: 'other' });
+    if (action === 'draft') await click('[data-review-comment-button="new:5"]');
+    if (action === 'selection') {
+      const range = document.createRange();
+      range.selectNodeContents(container.querySelector('[data-review-anchor="new:5"] .diff-text')!);
+      window.getSelection()!.removeAllRanges();
+      window.getSelection()!.addRange(range);
+      expect(window.getSelection()?.toString()).toBe('reviewed a.txt');
+    }
+    await act(async () => { pending.finish(response); });
+    expect(contexts()).toHaveLength(1);
+    expect(diffText()).not.toContain('hidden line');
+    expect(container.querySelector(contextButton)?.getAttribute('aria-pressed')).toBe('false');
+    if (action === 'selection') {
+      expect(window.getSelection()?.toString()).toBe('reviewed a.txt');
+      window.getSelection()!.removeAllRanges();
+    }
+    if (action === 'draft') {
+      expect(container.querySelector('[data-review-comment-input]')).not.toBeNull();
+      await click(contextButton);
+      expect(contexts()).toHaveLength(1);
+    }
+  },
+);
+
+it('forgets visible context on collapse and reselection, with no automatic re-read', async () => {
+  enableContext(async () => response);
+  await render();
+  for (const sequence of [
+    ['#review-file-1', '#review-file-0'],
+    ['[data-testid="review-collapse-file"]', '[data-testid="review-collapse-file"]'],
+  ]) {
+    const previous = contexts().length;
+    await click(contextButton);
+    expect(diffText()).toContain('hidden line');
+    for (const selector of sequence) await click(selector);
+    expect(diffText()).not.toContain('hidden line');
+    expect(contexts()).toHaveLength(previous + 1);
+  }
+});
+
+it('rejects incorrect context owners, unbounded bodies and unknown errors without displaying private data', async () => {
+  const answers = [
+    { ...response, review_ticket: saveTicket },
+    { ...response, path: 'other.txt' },
+    { ...response, diff: 'hidden line' },
+    { ...response, diff: first.full + '🔎'.repeat(16400) + '\n' },
+    { ...response, diff: first.full + ' \n'.repeat(4096) },
+    { ...response, diff: first.full + 'a'.repeat(2001) + '\n' },
+    { ...response, diff: first.full + '\0\n' },
+    { ...response, diff: 1 },
+    null,
+  ];
+  enableContext(async () => {
+    if (answers.length) return answers.shift();
+    throw new Error('/private/code.txt hidden line');
+  });
+  await render();
+  const attempts = answers.length + 1;
+  for (let i = 0; i < attempts; i++) {
+    await click(contextButton);
+    expect(container.querySelector('.review-layout-note')?.textContent).toMatch(/review changed|unavailable/);
+    expect(container.textContent).not.toContain('hidden line');
+    expect(container.textContent).not.toContain('/private');
+  }
+});
+
+it('communicates when all context is visible without changing the loaded view', async () => {
+  enableContext(async () => ({ ...response, diff: null }));
+  await render();
+  const expected = diffText();
+  await click(contextButton);
+  expect(container.querySelector('.review-layout-note')?.textContent).toBe('All lines are already shown.');
+  expect(diffText()).toBe(expected);
+  expect(container.querySelector(contextButton)?.getAttribute('aria-pressed')).toBe('false');
+});
+
+it('does not offer expansion on partial changes, hidden paths or renamed files', async () => {
+  enableContext(async () => response, {
+    files: [{ ...first, truncated: true }, { ...first, path: '.env' }, { ...first, path: 'b', old_path: 'old' }],
+  });
+  await render();
+  for (let i = 0; i < 3; i++) {
+    await click('#review-file-' + i);
+    expect(container.querySelector(contextButton)).toBeNull();
+  }
+  expect(contexts()).toHaveLength(0);
+});
+
+it.each(['all', 'file'] as const)('keeps a pending %s export scoped to the original Review while filtering', async (kind) => {
+  const pending = deferred<string>();
+  native.save.mockReturnValueOnce(pending.promise);
+  await render();
+  const filter = container.querySelector<HTMLInputElement>('.review-path-filter input')!;
+  const set = (value: string) => act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(filter, value);
+    filter.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  set('b.txt');
+  const scope = kind === 'all' ? { kind } : { kind, path: 'a.txt' };
+  await click(kind === 'all' ? allExport : fileExport);
+  await vi.waitFor(() => expect(native.save).toHaveBeenCalledTimes(1));
+  set('nothing');
+  expect(container.querySelector('.review-groups')?.textContent).toContain('No matching files');
+  expect(container.querySelector<HTMLButtonElement>('[aria-label="Next changed file"]')?.disabled).toBe(true);
+  expect(approvals()).toEqual([['prepare_review_export', { reviewTicket, scope }]]);
+  await act(async () => pending.finish(destination));
+  expect(committed()).toEqual([['export_reviewed_patch', { saveTicket, path: destination }]]);
+  expect(native.invoke.mock.calls.filter(([name]) => name === 'review_changes')).toHaveLength(1);
+});

@@ -30,7 +30,11 @@ export type ReviewFindMarks = ReadonlyMap<string, readonly ReviewFindMark[]>;
 /** Index only the code the renderer actually got. No gutter text, patch
  * headers, comments, omitted sections, or lookups of workspace files.
  * Defense in depth for the host's 200-file / 512 KiB total patch budget. */
-export function indexReview(files: readonly ReviewFile[], split: boolean): ReviewFindIndex {
+export function indexReview(
+  files: readonly ReviewFile[],
+  split: boolean,
+  context?: { file: ReviewFile; diff: string },
+): ReviewFindIndex {
   const rows: ReviewFindRow[] = [];
   const text: string[] = [];
   let partial = files.length > 200;
@@ -42,7 +46,11 @@ export function indexReview(files: readonly ReviewFile[], split: boolean): Revie
       break;
     }
     remaining -= file.diff.length;
-    const parsed = parseUnifiedDiff(file.diff);
+    // One verified file may display additional context. Keep the original
+    // object as the hit owner so a step can move to another file and retire
+    // the context without retiring the active search or retaining the body.
+    const extra = context?.file === file ? context.diff : null;
+    const parsed = parseUnifiedDiff(extra && extra.length <= 65536 ? extra : file.diff);
     if (!parsed.length) partial = true;
     parsed.forEach((section, f) => section.hunks.forEach((hunk, h) => {
       const order = hunk.lines.map((_, i) => i);
@@ -83,7 +91,9 @@ export function reviewFindResults(index: ReviewFindIndex, query: string) {
      * Keep the exact occurrence, even on a repeated or renamed line. */
     current(location: ReviewFindLocation | null): number {
       if (!location) return 0;
-      const line = index.rows.findIndex((r) => r.file === location.row.file && r.key === location.row.key) + 1;
+      // The hunk/row key changes when unchanged lines become visible.
+      const { file, side, line: number } = location.row;
+      const line = index.rows.findIndex((r) => r.file === file && r.side === side && r.line === number) + 1;
       if (!line) return 0;
       for (let i = hits.firstOnOrAfter(line); i < hits.count; i++) {
         const hit = hits.at(i)!;

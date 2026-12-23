@@ -1486,6 +1486,20 @@ pub async fn review_changes(
         .await
 }
 
+/// Expand one file in an exact, already displayed review. This does not
+/// reserve or change the patch selected for export.
+#[tauri::command]
+pub(crate) async fn read_review_context(
+    state: State<'_, Arc<AppRuntime>>,
+    review_ticket: uuid::Uuid,
+    path: String,
+) -> Result<crate::app::review_export::ContextReply, String> {
+    state
+        .inner()
+        .read_review_context(review_ticket, &path)
+        .await
+}
+
 /// Revalidate the displayed review and bind the exact scope before the dialog.
 #[tauri::command]
 pub(crate) async fn prepare_review_export(

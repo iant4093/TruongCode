@@ -258,11 +258,15 @@ pub enum BuiltinCommand {
     Context,
     /// Preview a configured local reference by name.
     Reference,
+    /// Prepare an editable project-instructions prompt.
+    Init,
+    /// Fallback in a loaded terminal catalog without a custom review.
+    Review,
 }
 
 impl BuiltinCommand {
     /// Every built-in command in palette order.
-    pub const ALL: [BuiltinCommand; 52] = [
+    pub const ALL: [BuiltinCommand; 54] = [
         BuiltinCommand::Plan,
         BuiltinCommand::Build,
         BuiltinCommand::Compact,
@@ -315,6 +319,8 @@ impl BuiltinCommand {
         BuiltinCommand::Goal,
         BuiltinCommand::Context,
         BuiltinCommand::Reference,
+        BuiltinCommand::Init,
+        BuiltinCommand::Review,
     ];
 
     pub(super) fn yields_to_custom(self) -> bool {
@@ -352,6 +358,8 @@ impl BuiltinCommand {
                 | Self::Stats
                 | Self::Lineage
                 | Self::Debug
+                | Self::Init
+                | Self::Review
         )
     }
 
@@ -405,6 +413,8 @@ impl BuiltinCommand {
             BuiltinCommand::Goal => "goal",
             BuiltinCommand::Context => "context",
             BuiltinCommand::Reference => "reference",
+            BuiltinCommand::Init => "init",
+            BuiltinCommand::Review => "review",
             BuiltinCommand::Diagnostics => "diagnostics",
             BuiltinCommand::Export => "export",
             BuiltinCommand::Stats => "stats",
@@ -461,6 +471,12 @@ impl BuiltinCommand {
             BuiltinCommand::Aside => "Ask a side question · review context and cost first",
             BuiltinCommand::Context => {
                 "Preview local text · /context file PATH or /context dir PATH"
+            }
+            BuiltinCommand::Review => {
+                "Review one Git change · /review [worktree|branch] · draft only"
+            }
+            BuiltinCommand::Init => {
+                "Draft repository instructions · /init [focus] · review before sending"
             }
             BuiltinCommand::Reference => {
                 "List aliases or preview /reference NAME/path, optionally with #7-12"
@@ -628,11 +644,13 @@ pub fn builtin_commands() -> Vec<SlashCommand> {
         .collect()
 }
 
-/// The shared eight plus terminal-specific commands.
+/// The shared eight plus unconditional terminal commands. A review
+/// shortcut can be resolved only after loading the workspace catalog.
 pub fn tui_builtin_commands() -> Vec<SlashCommand> {
     BuiltinCommand::ALL
         .iter()
         .copied()
+        .filter(|command| *command != BuiltinCommand::Review)
         .map(SlashCommand::builtin)
         .collect()
 }
@@ -655,6 +673,7 @@ pub fn collect_commands(commands: &BTreeMap<String, CommandDefinition>) -> Vec<S
 /// `commands list` still see that file unchanged.
 pub fn collect_tui_commands(commands: &BTreeMap<String, CommandDefinition>) -> Vec<SlashCommand> {
     let mut palette = tui_builtin_commands();
+    palette.push(SlashCommand::builtin(BuiltinCommand::Review));
     // Preserve existing custom shortcuts when adding navigation commands.
     palette.retain(|row| {
         !matches!(row.kind, SlashCommandKind::Builtin(c)
@@ -1669,7 +1688,8 @@ mod tests {
                 "btw",
                 "goal",
                 "context",
-                "reference"
+                "reference",
+                "init"
             ]
         );
         assert!(palette.iter().all(SlashCommand::is_builtin));
@@ -1693,7 +1713,8 @@ mod tests {
         assert!(redo.contains(&4));
         let agent = filter_slash_commands(&palette, "agent");
         assert_eq!(agent, vec![8]);
-        assert_eq!(filter_slash_commands(&palette, "").len(), 52);
+        assert_eq!(filter_slash_commands(&palette, "").len(), 53);
+        assert_eq!(filter_slash_commands(&palette, "init").first(), Some(&52));
         assert_eq!(
             filter_slash_commands(&palette, "reference").first(),
             Some(&51)

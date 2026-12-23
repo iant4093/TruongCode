@@ -22,6 +22,7 @@ export function useReviewFind(
   files: readonly ReviewFile[] | null,
   split: boolean,
   keymap?: EffectiveKeymap,
+  context?: { file: ReviewFile; diff: string },
 ) {
   const bindings = useMemo(() => keymap ?? effectiveKeymap({}, detectMacPlatform()), [keymap]);
   const { isMac } = bindings;
@@ -32,7 +33,7 @@ export function useReviewFind(
   const [search, setSearch] = useState<Search | null>(null);
   const open = !!files && files === search?.files;
   const query = open ? search.query : '';
-  const index = useMemo(() => open ? indexReview(files, split) : null, [files, open, split]);
+  const index = useMemo(() => open ? indexReview(files, split, context) : null, [files, open, split, context]);
   const results = useMemo(() => index && query ? reviewFindResults(index, query) : null, [index, query]);
   const count = results?.count ?? 0;
   const current = useMemo(() => results?.current(search?.location ?? null) ?? 0, [results, search]);
@@ -107,6 +108,13 @@ export function useReviewFind(
   return {
     available: !!files, trigger, input, open, query, count, current, position, isMac,
     handleKey, step, close, dismiss, toggle: open ? close : focus, partial: !!index?.partial,
+    rememberPosition() {
+      // The initial match has no explicit location until the first step.
+      // Anchor it before a context toggle can add hits earlier in this file.
+      if (search && position && !search.location) {
+        setSearch({ ...search, location: { row: position.row, start: position.start } });
+      }
+    },
     change(value: string) {
       if (files) setSearch({ files, query: value.slice(0, MAX_REVIEW_FIND_QUERY), location: null });
     },

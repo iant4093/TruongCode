@@ -97,6 +97,8 @@ impl Row {
             Attach => ("Attach an image or PDF", "Prompt", ""),
             Context => ("Preview workspace file or folder", "Prompt", ""),
             Reference => ("Browse named local references", "Prompt", ""),
+            Init => ("Draft AGENTS.md instructions", "Prompt", ""),
+            Review => ("Draft a Git review", "Prompt", ""),
             PasteImage => ("Paste image from clipboard", "Prompt", "Ctrl+X Y"),
             Detach => ("Remove an attachment", "Prompt", ""),
             Media => ("Browse images and PDFs", "Prompt", "Ctrl+X I"),
@@ -131,6 +133,8 @@ impl Row {
             Action::Custom(_)
                 | Action::Native(
                     Undo | Redo
+                        | Init
+                        | Review
                         | Rename
                         | Plan
                         | Build
@@ -342,6 +346,8 @@ impl Row {
             Action::Locate(_) => "Find this exact session ID in the current workspace.",
             Action::OpenChats => "Search recent primary chats by title, ID or folder.",
             Action::McpPrompts => "Browse connected servers. Fetch and send require separate confirmation.",
+            Action::Native(Builtin::Review) => "Compare worktree changes. Mark one file with m, then A to prepare a review draft.",
+            Action::Native(Builtin::Init) => "Fill the empty composer. Edit the draft before sending.",
             Action::Native(Builtin::Context) => super::excerpt::USAGE,
             Action::Native(Builtin::Reference) => super::excerpt::REFERENCE_USAGE,
             Action::Native(Builtin::PasteImage) => {
@@ -728,7 +734,10 @@ impl AppState {
         }
         if matches!(
             row.action,
-            Action::Stash | Action::StashPrompt | Action::RestorePrompt
+            Action::Stash
+                | Action::StashPrompt
+                | Action::RestorePrompt
+                | Action::Native(Init | Review)
         ) && menu.stash != self.stash_stamp()
         {
             self.close_overlay();
@@ -743,6 +752,12 @@ impl AppState {
         let session = menu.session;
         self.close_overlay();
         self.suppress_repeat = true;
+        if row.action == Action::Native(Review) {
+            return self.prepare_git_review(true);
+        }
+        if row.action == Action::Native(Init) {
+            return self.prepare_init(true);
+        }
         if row.action == Action::Native(Reference) {
             self.prepare_reference();
             return Vec::new();

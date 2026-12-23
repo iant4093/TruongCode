@@ -991,6 +991,7 @@ interface AppState {
   setupReturn?: { target: SetupDestination; interrupted: boolean };
   draft: string;
   shellMode: boolean;
+  shellDenial?: string;
   /** A price confirmation or a single direct send. Never written to drafts or preferences. */
   fast: FastChoice | null;
   /** Prompt-history cursor: null = in-progress draft, 0 = newest sent prompt (T18). */
@@ -2339,9 +2340,14 @@ export function App() {
     }
     // A shell prompt never follows navigation into another context.
     if (next.shellMode && (next.view !== 'workbench' || next.setupReconfigure ||
-        next.board.mode !== 'build' || !sameComposerOrigin(ref.current.board, next.board))) {
+        next.board.mode !== 'build' || !sameComposerOrigin(prior.board, next.board) ||
+        prior.preferences.activeTabId !== next.preferences.activeTabId ||
+        prior.board.activeSession?.created_at !== next.board.activeSession?.created_at ||
+        next.board.activeSession?.parent_id !== null || next.board.activeSession?.mode !== 'build' ||
+        next.board.activeSession.id !== next.board.activeSessionId)) {
       next = { ...next, shellMode: false };
     }
+    if (!next.shellMode && next.shellDenial) next = { ...next, shellDenial: undefined };
     // Retire old attachment reads and context before rendering the new
     // composer. Identity alone misses a switch away and back, or edits the
     // user has since erased while a send was awaiting the host.
@@ -7072,6 +7078,10 @@ export function App() {
       const { request_id: id, decision } = event;
       if (permissionReplies.retired(id)) return;
       if (decision === 'deny' && cur.sessionJobs?.copyPermission?.id === id) revokeJobCopy();
+      if (decision === 'deny' && cur.shellMode && cur.board.permissions.some((request) =>
+          request.id === id && request.action === 'shell' && request.session_id === cur.board.activeSessionId)) {
+        update((s) => ({ ...s, shellDenial: id }));
+      }
       permissionReplies.retire(id);
       automaticReplies.current.get(id)?.sender.clear();
       lastAllowed.current = currentPermission(cur.board.permissions)?.id === id && decision === 'allow'
@@ -19642,11 +19652,14 @@ export function App() {
             )}
             {state.shellMode && board.activeSessionId ? (
               <ShellComposer
-                key={board.activeSessionId}
+                key={JSON.stringify([board.workspacePath, board.activeSessionId, board.activeSession?.created_at,
+                  state.preferences.activeTabId, board.agent, activeAccessMode])}
                 sessionId={board.activeSessionId}
                 workspace={board.workspacePath}
                 focusSignal={editorFocusSignal}
-                locked={Boolean(shellModeBlocked(state))}
+                locked={Boolean(shellModeBlocked(state)) || !workbenchInputAvailable(state)}
+                denial={state.shellDenial}
+                keymap={currentKeymap}
                 onExit={exitShell}
               />
             ) : <Composer

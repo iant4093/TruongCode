@@ -244,6 +244,8 @@ pub enum Effect {
     Workers(Uuid),
     /// Open only the live diff snapshot requested by this terminal.
     Diff(Uuid),
+    /// Convert a confirmed, displayed snapshot into an editable draft.
+    DraftGitReview(Uuid),
     /// Review terminal chat actions for the displayed primary session.
     OpenHandoffs(Uuid),
     /// Redeem a single approval for the currently displayed change.
@@ -1916,6 +1918,94 @@ impl AppState {
         (name.eq_ignore_ascii_case("/fast") && self.has_fast_command()).then_some(text.trim_start())
     }
 
+    pub(super) fn native_prompt_command(&self, text: &str) -> Option<BuiltinCommand> {
+        let name = text.split_whitespace().next()?.strip_prefix('/')?;
+        let command = [BuiltinCommand::Init, BuiltinCommand::Review]
+            .into_iter()
+            .find(|command| name.eq_ignore_ascii_case(command.name()))?;
+        self.commands
+            .iter()
+            .any(|row| row.kind == SlashCommandKind::Builtin(command))
+            .then_some(command)
+    }
+
+    pub(super) fn direct_prompt_warning(&self, text: &str) -> Option<&'static str> {
+        match self.native_prompt_command(text)? {
+            BuiltinCommand::Review => Some("Type /review directly to inspect Git changes."),
+            BuiltinCommand::Init => Some("Type /init directly to prepare a draft."),
+            _ => None,
+        }
+    }
+
+    pub(super) fn command_selected(&self, command: BuiltinCommand) -> bool {
+        matches!(&self.overlay, Overlay::Slash{selected,matches,..}
+            if matches.get(*selected).and_then(|index| self.commands.get(*index))
+            .is_some_and(|row| row.kind == SlashCommandKind::Builtin(command)))
+    }
+
+    pub(super) fn init_selected(&self) -> bool {
+        self.command_selected(BuiltinCommand::Init)
+    }
+
+    /// Only a direct, complete command (or the explicit palette action on
+    /// an empty composer) can prepare this draft. No host action is issued.
+    pub(super) fn prepare_init(&mut self, palette: bool) -> Vec<Effect> {
+        self.suppress_repeat = true;
+        let active = self.session_id.is_some_and(|id| self.workspace_idle(id));
+        let origin = if palette {
+            self.composer.is_empty() && self.composer.copy_origin()
+        } else {
+            self.direct_command_id().is_some()
+        };
+        if !active || self.has_files() || !origin || self.native_prompt_command("/init").is_none() {
+            self.push_notice(
+                NoticeKind::Warning,
+                "Draft kept. Type /init directly in an idle chat without attachments.",
+            );
+            return Vec::new();
+        }
+        let draft = self.composer.text();
+        let focus = if palette
+            || "/init"
+                .get(..draft.len())
+                .is_some_and(|part| !draft.is_empty() && part.eq_ignore_ascii_case(&draft))
+        {
+            ""
+        } else if draft.starts_with('/')
+            && self.native_prompt_command(&draft) == Some(BuiltinCommand::Init)
+        {
+            draft["/init".len()..].trim()
+        } else {
+            self.push_notice(
+                NoticeKind::Warning,
+                "Draft kept. Use /init or /init followed by a focus.",
+            );
+            return Vec::new();
+        };
+        if draft.chars().any(super::palette::unsafe_character) {
+            self.push_notice(
+                NoticeKind::Warning,
+                "Use a single line of visible text with /init.",
+            );
+            return Vec::new();
+        }
+        let mut prompt = if self.mode.is_read_only() {
+            String::from("Inspect this repository and propose a concise AGENTS.md for its root in chat. Leave all files unchanged.")
+        } else {
+            String::from("Inspect this repository and create or update AGENTS.md at its root.")
+        };
+        prompt.push_str(" Verify the project layout, conventions, build and test commands. Preserve useful existing guidance. Keep the instructions concise and specific to this repository. Exclude secrets.");
+        if !focus.is_empty() {
+            prompt.push_str("\n\n");
+            prompt.push_str(focus);
+        }
+        self.close_overlay();
+        self.composer.typed_context = None;
+        self.composer
+            .replace_token(0, self.composer.chars().len(), &prompt);
+        Vec::new()
+    }
+
     pub(super) fn review_fast(&mut self, slash: bool) -> Vec<Effect> {
         self.suppress_repeat = true;
         let Some(session) = self.session_id else {
@@ -3559,6 +3649,10 @@ impl AppState {
             return CustomCommandSubmit::NotCommand;
         };
         let prompt = expand_command_template(&template, parsed.args_text);
+        if let Some(warning) = self.direct_prompt_warning(&prompt) {
+            self.push_notice(NoticeKind::Warning, warning);
+            return CustomCommandSubmit::Rejected;
+        }
         if super::clipboard::command(&prompt) || super::clipboard::command(&draft) {
             self.push_notice(NoticeKind::Warning, super::clipboard::DIRECT);
             return CustomCommandSubmit::Rejected;
@@ -4456,6 +4550,8 @@ impl AppState {
                 if !matches!(
                     builtin,
                     BuiltinCommand::Fork
+                        | BuiltinCommand::Init
+                        | BuiltinCommand::Review
                         | BuiltinCommand::Export
                         | BuiltinCommand::Editor
                         | BuiltinCommand::View
@@ -4485,6 +4581,8 @@ impl AppState {
                     self.composer.clear();
                 }
                 match builtin {
+                    BuiltinCommand::Init => self.prepare_init(false),
+                    BuiltinCommand::Review => self.prepare_git_review(false),
                     BuiltinCommand::Fork => {
                         self.typed_fork().unwrap_or_else(|| self.submit_fork(None))
                     }
@@ -4700,8 +4798,20 @@ impl AppState {
         let folder = self.file_menu.folder.take();
         self.file_menu.reset();
         let mcp = self.pin_mcp_draft();
+        let chars = self.composer.chars();
+        // Prompt arguments never initiate a file lookup.
+        let prompt = chars.first() == Some(&'/')
+            && ["/init", "/review"].into_iter().any(|verb| {
+                chars.get(verb.len()).is_some_and(|c| c.is_whitespace())
+                    && chars[..verb.len()]
+                        .iter()
+                        .zip(verb.chars())
+                        .all(|(a, b)| a.eq_ignore_ascii_case(&b))
+                    && self.native_prompt_command(verb).is_some()
+            });
         if self.composer.selection().is_some()
-            || mcp && self.composer.chars().iter().any(|c| c.is_whitespace())
+            || prompt
+            || mcp && chars.iter().any(|c| c.is_whitespace())
         {
             self.overlay = Overlay::None;
             return;

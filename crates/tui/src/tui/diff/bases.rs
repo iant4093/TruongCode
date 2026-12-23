@@ -10,10 +10,16 @@ use opencode_storage::{git_review::GitReviewBase, repository::SessionRecord};
 use std::sync::Arc;
 
 #[derive(PartialEq)]
-struct Owner {
-    session: SessionRecord,
-    agent: Option<String>,
-    pin: WorkspaceDirectory,
+pub(super) struct Owner {
+    pub(super) session: SessionRecord,
+    pub(super) agent: Option<String>,
+    pub(super) pin: WorkspaceDirectory,
+}
+
+impl Owner {
+    pub(super) fn current(&self, session: &SessionRecord, agent: &Option<String>) -> bool {
+        self.pin.is_current() && &self.session == session && &self.agent == agent
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -29,10 +35,7 @@ impl Base {
         agent: &Option<String>,
         pin: &WorkspaceDirectory,
     ) -> bool {
-        self.owner.pin.is_current()
-            && &self.owner.pin == pin
-            && &self.owner.session == session
-            && &self.owner.agent == agent
+        self.owner.current(session, agent) && &self.owner.pin == pin
     }
 
     pub(in crate::tui) fn label(&self) -> String {

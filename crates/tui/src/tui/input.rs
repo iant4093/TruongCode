@@ -201,6 +201,8 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("F1", "Open offline help · /help or /docs"),
     ("/mcps", "Tab browses connected prompts · /server:prompt [arguments]"),
     ("/todos", "Review the working plan and task progress"),
+    ("/review [worktree|branch]", "Inspect Git changes · m mark one file · A draft a review"),
+    ("/init [focus]", "Prepare an editable AGENTS.md prompt · Enter again to send"),
     ("/debug", "Private overview · /debug panel or /debug console"),
     ("/", "Slash command palette at the start of the composer"),
     ("@", "Insert path · @file#2-8 previews lines · Ctrl+Y inserts"),
@@ -739,6 +741,13 @@ impl AppState {
         // Choosing a filename must never also run /cd or request Fast mode.
         let popup_open = self.overlay.is_completion();
         if popup_open {
+            if matches!(key.code, KeyCode::Enter | KeyCode::Tab)
+                && (self.init_selected()
+                    || self.command_selected(super::completions::BuiltinCommand::Review))
+                && (key.kind != KeyEventKind::Press || !key.modifiers.is_empty())
+            {
+                return Vec::new();
+            }
             if matches!(self.overlay, Overlay::Files { .. })
                 && key.kind != KeyEventKind::Press
                 && matches!(key.code, KeyCode::Enter | KeyCode::Tab)
@@ -786,6 +795,16 @@ impl AppState {
         }
 
         if !alt && !shift && key.code == KeyCode::Enter {
+            if let Some(command) = self.native_prompt_command(&self.composer.text()) {
+                if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
+                    return Vec::new();
+                }
+                return match command {
+                    super::completions::BuiltinCommand::Init => self.prepare_init(false),
+                    super::completions::BuiltinCommand::Review => self.prepare_git_review(false),
+                    _ => Vec::new(),
+                };
+            }
             if let Some(effects) = self.typed_diff() {
                 return effects;
             }
@@ -1115,7 +1134,8 @@ impl AppState {
     // Shared by ordinary Enter and a confirmed Fast turn. Capture history
     // and file markers only after the host has accepted the paid request.
     pub(super) fn take_direct_prompt(&mut self) -> Option<String> {
-        if super::clipboard::command(&self.composer.text())
+        if self.native_prompt_command(&self.composer.text()).is_some()
+            || super::clipboard::command(&self.composer.text())
             || super::goal::command(&self.composer.text())
             || super::excerpt::command(&self.composer.text())
             || super::mcp_prompt::command(&self.composer.text()).is_some()
@@ -1686,6 +1706,9 @@ impl AppState {
             return self.handoff_key(key);
         }
         if matches!(self.overlay, Overlay::Diff(_)) {
+            if let Some(effects) = self.git_review_key(key) {
+                return effects;
+            }
             if self.diff_find_key(key) {
                 return Vec::new();
             }

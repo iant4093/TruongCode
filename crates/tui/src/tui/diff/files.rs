@@ -12,6 +12,8 @@ pub(in crate::tui) struct Painted {
     pub(in crate::tui) rows: Vec<(Rect, usize)>,
     pub(in crate::tui) selected: Option<usize>,
     pub(in crate::tui) hit: bool,
+    pub(in crate::tui) review: Option<usize>,
+    pub(in crate::tui) draft: Option<uuid::Uuid>,
     pub(in crate::tui) action: Option<(Rect, usize)>,
 }
 
@@ -139,6 +141,9 @@ impl Menu {
     }
 
     pub(in crate::tui) fn file_pointer(&mut self, event: MouseEvent) -> bool {
+        if self.review_confirmation().is_some() {
+            return true;
+        }
         if self.bases.is_some() {
             return false;
         }
@@ -238,6 +243,6 @@ impl Menu {
             filter.step(down, distance);
             return true;
         }
-        self.confirm.is_some()
+        self.confirm.is_some() || self.review_confirmation().is_some()
     }
 }

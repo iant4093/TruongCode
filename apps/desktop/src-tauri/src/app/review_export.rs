@@ -18,6 +18,9 @@ use crate::{
 };
 use opencode_storage::review::ReviewSource;
 
+mod context;
+pub(crate) use context::ContextReply;
+
 const CHANGED: &str = "The review changed. Refresh Review and try again.";
 
 #[derive(serde::Serialize)]
@@ -67,6 +70,7 @@ pub(super) struct Slot {
 struct Approved {
     plan: Plan,
     digest: blake3::Hash,
+    context_paths: std::collections::HashSet<blake3::Hash>,
 }
 
 fn digest(review: &SessionReview) -> Result<blake3::Hash, String> {
@@ -385,9 +389,14 @@ impl AppRuntime {
         let review_ticket = plan.request;
         if review_ticket.is_some() {
             let digest = digest(&review)?;
+            let context_paths = context::approved_paths(&review, plan.ignore_whitespace);
             let mut state = self.inner.lock().await;
             plan.valid_display(self, &state)?;
-            state.review_export.loaded = Some(Arc::new(Approved { plan, digest }));
+            state.review_export.loaded = Some(Arc::new(Approved {
+                plan,
+                digest,
+                context_paths,
+            }));
         }
         Ok(Reply {
             review,

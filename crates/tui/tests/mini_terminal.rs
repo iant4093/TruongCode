@@ -2083,6 +2083,128 @@ fn palette_stash_round_trip_keeps_unsent_text_private_in_both_layouts() {
 }
 
 #[test]
+fn init_only_prepares_a_private_editable_draft_in_both_terminal_layouts() {
+    for (mini, palette) in [(true, false), (false, false), (true, true), (false, true)] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--quiet", "--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        if palette {
+            term.send(b"\x10");
+            term.wait("Commands");
+            term.send(b"\x1b[200~init\x1b[201~");
+            term.wait("empty");
+            term.send(b"\r");
+        } else {
+            term.send(b"/init PRIVATE_INIT_FOCUS\r");
+        }
+        // /jobs has an "Inspect" description while typing the slash.
+        // Synchronize on draft-only text before checking complete redraws.
+        term.wait_for_draft_frame("secrets.");
+        let tail = if palette {
+            "secrets."
+        } else {
+            "PRIVATE_INIT_FOCUS"
+        };
+        term.resize(34, 146);
+        term.wait("Inspect");
+        term.wait("AGENTS.md");
+        term.wait("Exclude");
+        term.wait_for_draft_frame(tail);
+        let mark = term.mark;
+        term.resize(32, 132);
+        term.wait("AGENTS.md");
+        term.wait("Exclude");
+        term.wait_for_draft_frame(tail);
+        let shown = String::from_utf8_lossy(&term.bytes[mark..term.mark]);
+        assert_eq!(shown.matches("AGENTS.md").count(), 1);
+        assert!(shown.contains("Inspect") && !shown.contains("running"));
+        term.send(b"\x1b[200~_EDITABLE\x1b[201~");
+        term.wait_for_draft_frame("_EDITABLE");
+        term.shutdown();
+        assert!(!root.path().join("project/AGENTS.md").exists());
+        let public = Pty::primary(&term.bytes);
+        for hidden in [
+            "AGENTS.md",
+            "PRIVATE_INIT_FOCUS",
+            "_EDITABLE",
+            "/init",
+            "Inspect",
+        ] {
+            assert!(!public.contains(hidden), "{hidden}");
+        }
+    }
+}
+
+#[test]
+fn reviewed_git_file_stays_private_and_editable_in_both_terminal_layouts() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--quiet", "--no-replay"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait(if mini {
+            "Scrollback on"
+        } else {
+            "RECENT_REPLY"
+        });
+        let project = review_repository(root.path());
+        fs::write(project.join("SCRUTINY.rs"), "PRIVATE_GIT_PAYLOAD\n").unwrap();
+        term.send(b"/review\r");
+        term.wait("Git worktree changes");
+        term.wait("PRIVATE_GIT_PAYLOAD");
+        term.wait("m Mark");
+        term.wait("\x1b[?25l");
+        term.send(b"m");
+        term.wait("\x1b[?25l");
+        term.resize(34, 146);
+        term.wait("1 reviewed");
+        term.wait("A Draft review");
+        term.wait("\x1b[?25l");
+        term.send(b"A");
+        term.wait("Sending may cost money.");
+        term.wait("D Create draft");
+        term.wait("\x1b[?25l");
+        term.resize(32, 132);
+        term.wait("Draft a worktree review?");
+        term.wait("SCRUTINY.rs");
+        term.wait("Sending may cost money.");
+        term.wait("D Create draft");
+        term.wait("\x1b[?25l");
+        term.send(b"D");
+        term.wait_for_draft_frame("PRIVATE_GIT_PAYLOAD");
+        term.send(b"\x1b[200~REVIEW_ADDITION\x1b[201~");
+        term.wait_for_draft_frame("REVIEW_ADDITION");
+        term.shutdown();
+        assert_eq!(
+            fs::read_to_string(project.join("SCRUTINY.rs")).unwrap(),
+            "PRIVATE_GIT_PAYLOAD\n"
+        );
+        let public = Pty::primary(&term.bytes);
+        for private in [
+            "/review",
+            "PRIVATE_GIT_PAYLOAD",
+            "SCRUTINY.rs",
+            "Sending may cost money.",
+            "REVIEW_ADDITION",
+            "review.diff",
+        ] {
+            assert!(!public.contains(private), "{private}");
+        }
+    }
+}
+
+#[test]
 fn launch_location_creates_a_blank_chat_in_the_starting_project_without_public_history() {
     for mini in [false, true] {
         let root = tempfile::tempdir().unwrap();

@@ -21,6 +21,8 @@ pub(in crate::tui) mod files;
 pub(in crate::tui) mod find;
 #[path = "diff/parse.rs"]
 mod parse;
+#[path = "diff/review.rs"]
+pub(in crate::tui) mod review;
 #[path = "diff/wrap.rs"]
 pub(in crate::tui) mod wrap;
 pub(in crate::tui) use parse::git::{git_path, GitChanges};
@@ -107,6 +109,7 @@ impl File {
 pub struct Menu {
     origin: Origin,
     pub(in crate::tui) source: ReviewSource,
+    draft: Option<review::Intent>,
     pub(in crate::tui) pending: Option<Uuid>,
     pub(in crate::tui) loading: Option<std::sync::Arc<Uuid>>,
     pub(in crate::tui) files: Vec<File>,
@@ -471,6 +474,7 @@ impl AppState {
                 workspace: self.workspace_root.clone(),
             },
             pending: Some(id),
+            draft: review::Intent::begin(self, source),
             source,
             loading: None,
             files: vec![],

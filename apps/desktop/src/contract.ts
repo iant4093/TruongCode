@@ -3836,6 +3836,28 @@ function validReviewTicket(ticket: unknown): ticket is string {
     /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(ticket);
 }
 
+/** One display-only context response. It cannot be submitted for export. */
+export async function readReviewContext(reviewTicket: string, path: string): Promise<string | null> {
+  if (!validReviewTicket(reviewTicket) || !path || path.length > 4096) throw new Error(reviewChanged);
+  const result = await invoke<{ review_ticket: string; path: string; diff: string | null }>(
+    'read_review_context', { reviewTicket, path },
+  );
+  if (result?.review_ticket !== reviewTicket || result.path !== path) throw new Error(reviewChanged);
+  if (result.diff === null) return null;
+  if (typeof result.diff !== 'string' || result.diff.length > 65536 ||
+      !result.diff.startsWith('diff --git a/' + path + ' b/' + path + '\n') ||
+      !result.diff.includes('\n@@ -') || !result.diff.endsWith('\n') ||
+      new TextEncoder().encode(result.diff).byteLength > 65536) throw new Error(reviewChanged);
+  // Four Git headers, one unified hunk, bounded rows, at most two
+  // no-newline markers and the trailing split token.
+  const lines = result.diff.split('\n');
+  if (lines.length > 4096 + 8 || lines.some((line) =>
+      line.includes('\0') || (line.length > 2000 && Array.from(line).length > 2000))) {
+    throw new Error(reviewChanged);
+  }
+  return result.diff;
+}
+
 /** The host binds this explicit choice to the displayed bytes before showing Save. */
 export async function prepareReviewExport(
   reviewTicket: string | undefined,
