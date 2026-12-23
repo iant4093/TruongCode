@@ -12,6 +12,7 @@ opencode-core = { path = "../core" }
 async-trait.workspace = true
 directories.workspace = true
 futures.workspace = true
+image.workspace = true
 keyring.workspace = true
 lsp-types.workspace = true
 reqwest.workspace = true

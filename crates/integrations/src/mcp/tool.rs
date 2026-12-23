@@ -301,6 +301,12 @@ impl McpTool {
             };
             return Err(ToolError::Other(message));
         }
+        let images = tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled()=>return Err(ToolError::Cancelled),
+            _ = self.retired.cancelled()=>return Err(ToolError::Other("MCP tool changed while reading its result.".into())),
+            images = super::images::collect(&result) => images,
+        };
         if let Some(views) = &self.client.app_views {
             if self.app_uri.is_some()
                 && generation == self.client.session_generation()
@@ -315,7 +321,7 @@ impl McpTool {
                 }
             }
         }
-        Ok(ToolOutput::text(outcome.content))
+        Ok(ToolOutput::text(outcome.content).with_images(images))
     }
 }
 

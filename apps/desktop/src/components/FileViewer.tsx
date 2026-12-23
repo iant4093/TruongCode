@@ -16,6 +16,7 @@
 //    and a checkerboard backdrop; SVG is rendered as an image, never inline;
 //  * HTML → `<iframe sandbox="" srcDoc>` with an empty allow-list (no scripts,
 //    same-origin, forms, popups or top navigation) and a visible notice.
+//    Reader replaces that frame with bounded text and Find on explicit choice.
 //
 // T83 extends the same media command to audio (MP3/WAV/M4A/OGG/FLAC, 24 MiB),
 // video (MP4/WebM/MOV, 32 MiB) and PDF (32 MiB). Audio/video render through the
@@ -177,6 +178,8 @@ import {
 } from '../lib/imageViewer';
 import { ImageZoomViewer } from './ImageZoomViewer';
 import { MarkdownFilePreview } from './MarkdownFilePreview';
+import { HtmlReader } from './HtmlReader';
+import { readHtml } from '../lib/htmlReader';
 import { scrollToMarkdownHeading } from '../lib/markdownHeadings';
 import { MermaidDiagram } from './MermaidDiagram';
 import {
@@ -333,10 +336,13 @@ export function FileViewer({
   }, [file, path, tabs?.tabs.active]);
   const headingTarget = !initialLine && previewKind === 'markdown' && !!initialHeading;
   const initialMode = initialLine ? 'source' : headingTarget ? 'preview' : position?.mode ?? 'auto';
-  const [modeChoice, setModeChoice] = useState<FileViewModeChoice>(initialMode);
+  const [modeChoice, setModeChoice] = useState<FileViewModeChoice | 'reader'>(initialMode);
   const [line, setLine] = useState(initialLine);
   const [commentOpen, setCommentOpen] = useState(false);
-  const mode = commentOpen ? 'source' : headingTarget ? 'preview' : resolveFileViewMode(previewKind, modeChoice);
+  const mode = commentOpen ? 'source' : headingTarget ? 'preview' :
+    resolveFileViewMode(previewKind, modeChoice === 'reader' ? 'auto' : modeChoice);
+  const reader = mode === 'preview' && previewKind === 'html' && modeChoice === 'reader';
+  const positionMode = reader ? 'reader' : mode;
   const showModeToggle = previewToggleVisible(previewKind);
   const [mediaState, setMediaState] = useState<MediaState>({ status: 'idle' });
   const [mediaAttempt, setMediaAttempt] = useState(0);
@@ -553,7 +559,7 @@ export function FileViewer({
   const copyReady = sourceReady && !suspended;
   const paths = useMemo(() => copyReady && file && matchesFileLabel(file)
     ? filePaths(tabs?.tabs.workspace, file.path) : null,
-  [copyReady, file, mode, tabs?.tabs.workspace, tabs?.tabs.root, watchEvent?.seq]);
+  [copyReady, file, positionMode, tabs?.tabs.workspace, tabs?.tabs.root, watchEvent?.seq]);
   const copySource = useRef(paths);
   useLayoutEffect(() => {
     copySource.current = paths;
@@ -569,12 +575,18 @@ export function FileViewer({
       activePathRef.current === path && (currentFile?.() ?? true);
   }
   const markdownFind = previewReady && previewKind === 'markdown' && !!file.content;
+  const readerFile = reader && ready && file.path === path && (!tabs || (tabs.tabs.active === path &&
+    tabs.tabs.paths.includes(path) && (expectedWorkspace === undefined || tabs.tabs.workspace === expectedWorkspace)))
+    ? file : null;
+  const article = useMemo(() => readerFile && readHtml(readerFile.content, readerFile.truncated), [readerFile]);
+  const readerFind = previewReady && !!article?.blocks.length;
   const office = previewReady && previewKind === 'office' ? file.office : null;
   const officeIndex = useMemo(() => office ? indexOffice(office) : null, [office]);
   const tableFind = previewReady && !file.binary ? tableView : null;
   const find = useFileFind(
-    ready && (officeIndex || tableFind || (!file.binary && (mode === 'source' || markdownFind))) ? file : null,
-    tabs, markdownFind ? currentMarkdown : officeIndex ? currentOffice : tableFind ? currentTable : undefined,
+    ready && (officeIndex || tableFind || (!file.binary && (mode === 'source' || markdownFind || readerFind))) ? file : null,
+    tabs, markdownFind ? currentMarkdown : readerFind ? currentReader :
+      officeIndex ? currentOffice : tableFind ? currentTable : undefined,
     officeIndex, tableFind,
   );
   const cellMenu = useTableCellMenu({
@@ -584,24 +596,25 @@ export function FileViewer({
   useLayoutEffect(() => {
     if (!ready || !onRemember) return;
     const scroll = panelRef.current?.querySelector<HTMLElement>('.file-viewer-code-wrap, .file-preview-scroll');
-    if (!restored.current && !initialLine && position && scroll && position.mode === mode) {
+    if (!restored.current && !initialLine && position && scroll && position.mode === positionMode) {
       scroll.scrollTop = position.top;
       scroll.scrollLeft = position.left;
     }
     restored.current = true;
     return () => {
-      if (scroll) onRemember({ mode, top: scroll.scrollTop, left: scroll.scrollLeft });
+      if (scroll) onRemember({ mode: positionMode, top: scroll.scrollTop, left: scroll.scrollLeft });
     };
-  }, [ready, mode, path]);
+  }, [ready, positionMode, path]);
 
   function currentMarkdown() { return currentPreview('markdown'); }
+  function currentReader() { return readerFind ? currentPreview('html') : null; }
   function currentOffice() { return currentPreview('office'); }
   function currentTable() { return currentPreview('table'); }
-  function currentPreview(kind: 'markdown' | 'office' | 'table') {
+  function currentPreview(kind: 'markdown' | 'office' | 'table' | 'html') {
     if (!previewReady || previewKind !== kind || refreshInFlightRef.current || activePathRef.current !== path ||
         getContextMenuRequest() || (currentFile && !currentFile())) return null;
     const region = panelRef.current?.querySelector<HTMLElement>(
-      kind === 'table' ? '.file-preview-table-wrap' : '[data-' + kind + '-preview]',
+      kind === 'table' ? '.file-preview-table-wrap' : kind === 'html' ? '[data-html-reader]' : '[data-' + kind + '-preview]',
     );
     return region?.isConnected && !region.closest('[hidden], [inert]') ? region : null;
   }
@@ -868,7 +881,7 @@ export function FileViewer({
     if (target.trim().length === 0) return undefined;
     const seq = ++watchProbeRef.current;
     let cancelled = false;
-    if (previewKind === 'markdown' || fileContext?.comments) setCheckingPreview(true);
+    if (previewKind === 'markdown' || previewKind === 'html' || fileContext?.comments) setCheckingPreview(true);
     const apply = (reading: FileFreshness) => {
       if (cancelled || unavailableRef.current || seq !== watchProbeRef.current || activePathRef.current !== target) return;
       if (reading === 'removed') {
@@ -1434,6 +1447,9 @@ export function FileViewer({
   }
 
   function renderHtmlPreview(loaded: WorkspaceFileContent) {
+    if (reader) {
+      return <HtmlReader article={article} find={find.markdown} ready={() => currentReader() !== null} />;
+    }
     const model = htmlPreviewModel(loaded.content, loaded.truncated);
     return (
       <div className="file-preview file-preview-html-wrap" data-preview-kind="html">
@@ -1830,7 +1846,7 @@ export function FileViewer({
                 <button
                   type="button"
                   className="button button-quiet"
-                  aria-pressed={mode === 'preview'}
+                  aria-pressed={mode === 'preview' && !reader}
                   disabled={commentOpen}
                   title={commentOpen ? 'Save or cancel the comment before switching to Preview' : undefined}
                   onClick={() => {
@@ -1842,6 +1858,20 @@ export function FileViewer({
                 >
                   Preview
                 </button>
+                {previewKind === 'html' && (
+                  <button type="button" className="button button-quiet" aria-pressed={reader}
+                    disabled={commentOpen || !ready || suspended || refreshing || checkingPreview ||
+                      freshness !== 'current' || (!!tabs && !sourceReady)}
+                    data-file-view-mode="reader" title="Read and find text without loading styles or images"
+                    onClick={() => {
+                      if (panelRef.current?.querySelector('[data-source-editor]') ||
+                          refreshInFlightRef.current || (currentFile && !currentFile())) return;
+                      setLine(undefined);
+                      setModeChoice('reader');
+                    }}>
+                    Reader
+                  </button>
+                )}
                 <button
                   type="button"
                   className="button button-quiet"

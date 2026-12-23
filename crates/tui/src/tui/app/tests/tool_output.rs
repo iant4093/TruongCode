@@ -1004,3 +1004,306 @@ fn tool_headings_keep_registered_names_but_never_copy_untrusted_controls_or_long
         assert_eq!(heading(bad, 96), "tool");
     }
 }
+
+mod pointer {
+    use super::*;
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::{backend::TestBackend, Terminal};
+
+    type Point = (u16, u16);
+    const DOWN: MouseEventKind = MouseEventKind::Down(MouseButton::Left);
+    const UP: MouseEventKind = MouseEventKind::Up(MouseButton::Left);
+
+    fn paint(host: &mut Host, size: (u16, u16), needle: &str) -> Vec<Point> {
+        let mut term = Terminal::new(TestBackend::new(size.0, size.1)).unwrap();
+        term.draw(|f| render::draw_interactive(f, &mut host.state))
+            .unwrap();
+        let buffer = term.backend().buffer();
+        let mut hits = Vec::new();
+        for y in 0..size.1 {
+            for x in 0..size.0 {
+                if needle.chars().enumerate().all(|(i, c)| {
+                    let column = x + i as u16;
+                    column < size.0 && buffer[(column, y)].symbol() == c.to_string()
+                }) {
+                    hits.push((x, y));
+                }
+            }
+        }
+        hits
+    }
+
+    async fn mouse(host: &mut Host, kind: MouseEventKind, (column, row): Point) {
+        host.handle_terminal_event(Event::Mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }))
+        .await;
+    }
+
+    async fn click(host: &mut Host, point: Point) {
+        mouse(host, DOWN, point).await;
+        mouse(host, UP, point).await;
+    }
+
+    fn expanded(host: &Host, ordinal: usize) -> bool {
+        host.state.tool_card(ordinal).unwrap().expanded
+    }
+
+    #[tokio::test]
+    async fn exact_painted_arrow_expands_one_result_and_the_clipping_hint_opens_only_its_reader() {
+        let endpoint = MockAnthropic::start().await;
+        for mini in [false, true] {
+            let fixture = TuiFixture::new(&endpoint.base_url);
+            let mut host = test_host(&fixture).await;
+            if mini {
+                host.state.mini_replay = Some(30);
+            }
+            append(&host, "again", lines(), false);
+            append(&host, "again", "different".into(), false);
+            host.load_session(host.session_id).await;
+            let saved = host
+                .runtime
+                .repository
+                .load_messages(host.session_id)
+                .unwrap();
+            host.state.composer.set_text("keep typing here");
+            host.state.view.f11_leader = mini;
+
+            let size = (112, 68);
+            let controls = paint(&mut host, size, "▸ ✓ bash");
+            assert_eq!(controls.len(), 2);
+            let p = controls[0];
+            click(&mut host, (p.0 + 1, p.1)).await;
+            assert!(!expanded(&host, 0));
+            mouse(&mut host, DOWN, p).await;
+            assert!(!expanded(&host, 0));
+            assert_eq!(paint(&mut host, size, "▸ ✓ bash"), controls);
+            mouse(&mut host, UP, p).await;
+            assert!(expanded(&host, 0) && !expanded(&host, 1));
+            assert_eq!(paint(&mut host, size, "▾ ✓ bash"), [p]);
+            // The visible shortcut on the first card still refers to its
+            // own output when the second card has keyboard focus.
+            host.state.selected_tool = Some(1);
+            let hint = if mini {
+                "F11 O inspect"
+            } else {
+                "Ctrl+X O inspect"
+            };
+            let inspect = paint(&mut host, size, hint);
+            assert_eq!(inspect.len(), 1);
+            click(&mut host, inspect[0]).await;
+            let screen = draw(&mut host);
+            assert!(
+                screen.contains("Tool output")
+                    && screen.contains("COMPILER_START")
+                    && !screen.contains("different"),
+                "{screen}"
+            );
+            key(&mut host, KeyCode::End).await;
+            assert!(draw(&mut host).contains("LAST_DIAGNOSTIC"));
+            key(&mut host, KeyCode::Esc).await;
+            assert_eq!(host.state.selected_tool, Some(1));
+            let open = paint(&mut host, size, "▾ ✓ bash");
+            assert_eq!(open, [p]);
+            click(&mut host, p).await;
+            assert!(!expanded(&host, 0) && !expanded(&host, 1));
+            assert!(paint(&mut host, size, "COMPILER_START").is_empty());
+            assert_eq!(host.state.composer.text(), "keep typing here");
+            assert_eq!(
+                host.runtime
+                    .repository
+                    .load_messages(host.session_id)
+                    .unwrap(),
+                saved
+            );
+        }
+        assert!(endpoint.turn_requests().is_empty());
+        endpoint.shutdown();
+    }
+
+    #[tokio::test]
+    async fn transcript_selection_owns_a_release_over_a_tool_disclosure() {
+        let endpoint = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        let mut host = test_host(&fixture).await;
+        append(&host, "only", "withheld".into(), false);
+        host.load_session(host.session_id).await;
+        host.state.transcript.push(TranscriptEntry::User {
+            text: "drag this sentence".into(),
+        });
+        let size = (112, 30);
+        let p = paint(&mut host, size, "▸ ✓ bash")[0];
+        let a = paint(&mut host, size, "drag this sentence")[0];
+        assert!(!host.state.view.copy_on_select);
+        mouse(&mut host, DOWN, a).await;
+        paint(&mut host, size, "drag");
+        mouse(
+            &mut host,
+            MouseEventKind::Drag(MouseButton::Left),
+            (a.0 + 4, a.1),
+        )
+        .await;
+        assert!(host.state.selection.active());
+        assert_eq!(paint(&mut host, size, "▸ ✓ bash"), [p]);
+        assert!(host.state.tool_pointer.is_none());
+        mouse(&mut host, UP, p).await;
+        assert!(!expanded(&host, 0));
+        assert!(host.state.overlay.is_none());
+        assert!(endpoint.turn_requests().is_empty());
+        endpoint.shutdown();
+    }
+
+    #[tokio::test]
+    async fn stale_covered_or_interrupted_disclosures_cannot_expose_a_different_tool() {
+        let endpoint = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        let mut host = test_host(&fixture).await;
+        append(&host, "only", "never selected".into(), false);
+        let session = host.session_id;
+        let size = (112, 30);
+        for scenario in [
+            "other_cell",
+            "release",
+            "drag",
+            "move",
+            "wheel",
+            "resize",
+            "reflow",
+            "masked",
+            "capture",
+            "hide",
+            "mini",
+            "tab",
+            "owner",
+            "epoch",
+            "focus",
+            "same_length",
+            "changed_label",
+            "pair",
+            "duplicate",
+            "archive",
+        ] {
+            host.session_id = session;
+            host.state.view.hide_tool_details = false;
+            host.state.view.mouse_capture = true;
+            host.state.mini_replay = None;
+            host.state.mini_quiet = false;
+            host.load_session(session).await;
+            let p = paint(&mut host, size, "▸ ✓ bash")[0];
+            assert!(host.state.tool_pointer.is_some(), "{scenario}");
+            if scenario != "release" {
+                mouse(&mut host, DOWN, p).await;
+            }
+            let mut end = p;
+            match scenario {
+                "release" => {}
+                "other_cell" => end.0 += 1,
+                "drag" => {
+                    mouse(
+                        &mut host,
+                        MouseEventKind::Drag(MouseButton::Left),
+                        (p.0 + 3, p.1),
+                    )
+                    .await
+                }
+                "move" => mouse(&mut host, MouseEventKind::Moved, p).await,
+                "wheel" => mouse(&mut host, MouseEventKind::ScrollUp, p).await,
+                "resize" => {
+                    host.handle_terminal_event(Event::Resize(111, 30)).await;
+                }
+                "reflow" => {
+                    paint(&mut host, (111, 30), "▸");
+                    paint(&mut host, size, "▸");
+                }
+                "masked" => {
+                    host.state.busy = true;
+                    paint(&mut host, size, "▸");
+                    host.state.busy = false;
+                    paint(&mut host, size, "▸");
+                }
+                "capture" => host.state.view.mouse_capture = false,
+                "hide" => host.state.view.hide_tool_details = true,
+                "mini" => {
+                    host.state.mini_replay = Some(10);
+                    host.state.mini_quiet = true;
+                }
+                "tab" => host.session_id = Uuid::new_v4(),
+                "owner" => host.checkout_owner = Arc::new(()),
+                "epoch" => host.state.transcript_epoch += 1,
+                "focus" => {
+                    host.handle_terminal_event(Event::FocusLost).await;
+                }
+                "same_length" => {
+                    let TranscriptEntry::Tool(card) = &mut host.state.transcript[0] else {
+                        panic!("card")
+                    };
+                    card.output.replace_range(..1, "X");
+                }
+                "changed_label" => {
+                    let TranscriptEntry::Tool(card) = &mut host.state.transcript[0] else {
+                        panic!("card")
+                    };
+                    card.argument_label = "different summary".into();
+                }
+                "pair" => host.state.paired_outputs.clear(),
+                "duplicate" => {
+                    host.state.transcript.push(host.state.transcript[0].clone());
+                    paint(&mut host, size, "▸");
+                    mouse(&mut host, DOWN, p).await;
+                }
+                "archive" => {
+                    host.runtime
+                        .repository
+                        .set_session_archived(session, true)
+                        .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            mouse(&mut host, UP, end).await;
+            assert!(!expanded(&host, 0), "{scenario}");
+            assert!(host.state.overlay.is_none(), "{scenario}");
+            assert!(host.state.composer.is_empty());
+        }
+        assert!(endpoint.turn_requests().is_empty());
+        endpoint.shutdown();
+    }
+
+    #[tokio::test]
+    async fn tool_disclosure_respects_denied_and_protected_values_and_never_parses_fake_hints() {
+        let endpoint = MockAnthropic::start().await;
+        for (name, output) in [
+            ("policy", "PRIVATE_RESULT"),
+            ("credentials", "tui-test-key"),
+            ("joined", "tui-test\n-key"),
+            ("filtered", "Authorization: PRIVATE_RESULT"),
+            ("controls", "unsafe\u{202e}row"),
+            ("fake", "Ctrl+X O inspect"),
+        ] {
+            let fixture = TuiFixture::new(&endpoint.base_url);
+            if name == "policy" {
+                fixture.write_global_config("[permissions.read]\n'history://search'='deny'\n");
+            }
+            let mut host = test_host(&fixture).await;
+            append(&host, name, output.into(), false);
+            host.load_session(host.session_id).await;
+            let size = (112, 30);
+            let control = paint(&mut host, size, "▸ ✓ bash")[0];
+            click(&mut host, control).await;
+            let fake = name == "fake";
+            assert_eq!(expanded(&host, 0), fake, "{name}");
+            if fake {
+                let hint = paint(&mut host, size, output)[0];
+                click(&mut host, hint).await;
+                assert!(host.state.overlay.is_none());
+            } else {
+                let screen = draw(&mut host);
+                assert!(!screen.contains("PRIVATE_RESULT") && !screen.contains("tui-test-key"));
+            }
+        }
+        assert!(endpoint.turn_requests().is_empty());
+        endpoint.shutdown();
+    }
+}

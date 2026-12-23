@@ -63,8 +63,8 @@
 //! request reaches the server. Invalid arguments become `ToolError::InvalidArguments`; an MCP
 //! `isError: true` result becomes `ToolError::Other(<concatenated text>)`; JSON-RPC, HTTP and
 //! transport failures also map to typed `ToolError`s. Tool results concatenate text content;
-//! image, audio, resource and resource-link items are summarized safely instead of echoing base64
-//! payloads.
+//! eligible image blocks become bounded still images for the runner. Other media and
+//! resource links remain summaries. Binary payloads never become text.
 //!
 //! # Transports
 //!
@@ -147,6 +147,7 @@ mod app_views;
 mod client;
 mod forms;
 mod http;
+mod images;
 mod limits;
 mod manager;
 mod modern;

@@ -332,6 +332,7 @@ impl QuestionScreen {
 }
 
 mod background_pointer;
+mod tool_pointer;
 use background_pointer::BackgroundPointer;
 /// Event-loop host owning the runtime, the current runner/session and state.
 pub(crate) struct Host {
@@ -1083,6 +1084,7 @@ impl Host {
                 };
                 if native {
                     self.background_pointer = None;
+                    self.state.tool_pointer = None;
                     self.state.history_barrier = false;
                     self.state.clipboard_barrier = false;
                     self.state.selection.clear();
@@ -1217,8 +1219,10 @@ impl Host {
                                     let size=terminal.size()?;
                                     if self.state.selection.moved_screen(size)
                                         || self.background_pointer.as_ref().is_some_and(|target| target.screen!=size)
+                                        || self.state.tool_pointer.as_ref().is_some_and(|target| target.screen!=size)
                                     {
                                         self.background_pointer=None;
+                                        self.state.tool_pointer=None;
                                         self.state.tab_pointer.clear();
                                         self.state.scrollbar_input = None;
                                         dirty = true;
@@ -1228,6 +1232,7 @@ impl Host {
                             }
                             if !mouse_capture && matches!(event, Event::Mouse(_)) {
                                 self.background_pointer=None;
+                                self.state.tool_pointer=None;
                                 self.state.tab_pointer.clear();
                                 self.state.scrollbar_input = None;
                                 continue;
@@ -1236,6 +1241,7 @@ impl Host {
                                 || self.state.toggle_quiet_review(&event) {
                                 self.interrupt_clipboard(&event);
                                 self.background_pointer=None;
+                                self.state.tool_pointer=None;
                                 self.state.scrollbar_input = None;
                                 dirty = true;
                                 continue;
@@ -1602,6 +1608,7 @@ impl Host {
         // Any other input or earlier consumer (including a transcript
         // selection) breaks a background gesture, even between frames.
         let background = self.background_pointer.take();
+        let tools = self.state.tool_pointer.take();
         if matches!(event, Event::Resize(_, _) | Event::FocusLost) {
             self.state.output_target = None;
         }
@@ -1956,6 +1963,13 @@ impl Host {
                         for effect in effects {
                             self.execute_effect(effect).await;
                         }
+                        return true;
+                    }
+                }
+                if let Some(pointer) = tools.filter(|_| !blocked && !wheel && !selected) {
+                    if self.tool_click(pointer, mouse) {
+                        self.state.tab_pointer.clear();
+                        self.state.scrollbar_input = None;
                         return true;
                     }
                 }

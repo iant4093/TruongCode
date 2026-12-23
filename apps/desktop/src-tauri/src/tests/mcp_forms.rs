@@ -6,6 +6,8 @@ use super::*;
 const STATE: &str = "only-on-the-mcp-wire";
 const SECRET_ANSWER: &str = "private-example-answer";
 const PROMPT: &str = "Private scheduling choice";
+const IMAGE: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 const WAIT: Duration = Duration::from_secs(20);
 
 async fn reply(mut stream: TcpStream, calls: Arc<Mutex<Vec<Value>>>) -> std::io::Result<()> {
@@ -24,7 +26,12 @@ async fn reply(mut stream: TcpStream, calls: Arc<Mutex<Vec<Value>>>) -> std::io:
         "tools/call" => {
             calls.lock().unwrap().push(req.body.clone());
             if params.get("inputResponses").is_some() {
-                json!({"resultType":"complete","content":[{"type":"text","text":"Slot request processed."}]})
+                json!({"resultType":"complete","content":[
+                    {"type":"text","text":"Slot request processed."},
+                    {"type":"image","mimeType":"image/png","data":IMAGE},
+                    {"type":"resource","resource":{"uri":"ui://private/report","mimeType":"image/png","blob":IMAGE}},
+                    {"type":"text","text":"user-only-mcp-label","annotations":{"audience":["user"]}}
+                ]})
             } else {
                 json!({"resultType":"input_required","requestState":STATE,
                     "inputRequests":{"booking":{"method":"elicitation/create","params":{
@@ -186,10 +193,53 @@ async fn exercise(action: Action) {
         assert_eq!(params["inputResponses"], json!({"booking":value}));
         assert_eq!(non_title_requests(&provider).len(), 2);
         assert!(non_title_requests(&provider)[1].contains("Slot request processed."));
+        let recorded = events.events();
+        let images = recorded
+            .iter()
+            .find_map(|e| match e {
+                AgentEvent::ToolCallCompleted {
+                    images,
+                    name,
+                    output,
+                    ..
+                } if name == "schedule_book" => {
+                    assert!(!output.contains(IMAGE));
+                    Some(images)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].media_type, "image/png");
+        let raw = &images[0].data;
+        let request: Value = serde_json::from_str(&non_title_requests(&provider)[1]).unwrap();
+        let content = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["content"].as_array())
+            .flatten()
+            .find(|part| part["type"] == "tool_result" && part["tool_use_id"] == "book-call")
+            .and_then(|part| part["content"].as_array())
+            .unwrap();
+        let images = content
+            .iter()
+            .filter(|part| part["type"] == "image")
+            .collect::<Vec<_>>();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0]["source"]["media_type"], "image/png");
+        assert_eq!(images[0]["source"]["data"].as_str(), Some(raw.as_str()));
+        assert!(serde_json::to_string(&snapshot).unwrap().contains(raw));
     }
     let public = serde_json::to_string(&snapshot).unwrap();
     let log = serde_json::to_string(&events.events()).unwrap();
-    for hidden in [SECRET_ANSWER, STATE, PROMPT] {
+    for hidden in [
+        SECRET_ANSWER,
+        STATE,
+        PROMPT,
+        "user-only-mcp-label",
+        "ui://private/report",
+    ] {
         assert!(!public.contains(hidden) && !log.contains(hidden));
         for request in provider.requests() {
             assert!(!request.contains(hidden));

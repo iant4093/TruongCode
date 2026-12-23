@@ -15,7 +15,7 @@ import { markdownLinkTab, watchMarkdownLinks } from '../lib/markdownLinkTip';
 
 // WebKit can mismeasure ranges and overflow the viewport on very long
 // single text nodes. Inline spans keep one continuous Find / quote block.
-const HeaderText = memo(function HeaderText({ text }: { text: string }) {
+export const FileBlockText = memo(function FileBlockText({ text }: { text: string }) {
   const size = 8192;
   if (text.length <= size) return text;
   const segments = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter().segment(text) : null;
@@ -43,8 +43,8 @@ function FileProperties({ entries }: { entries: MarkdownProperty[] }) {
     <dl id={id} aria-label="File properties" data-markdown-properties>
       {visible.map(({ key, value, nested }, index) => (
         <Fragment key={index}>
-          <dt><HeaderText text={key} /></dt>
-          <dd><pre data-nested={nested}><HeaderText text={value} /></pre></dd>
+          <dt><FileBlockText text={key} /></dt>
+          <dd><pre data-nested={nested}><FileBlockText text={value} /></pre></dd>
         </Fragment>
       ))}
     </dl>
@@ -212,7 +212,7 @@ export function MarkdownFilePreview({ file, text, mermaid, workspace, context, r
                 ? <FileProperties key={revision} entries={properties} />
                 : <pre className="md-file-header" aria-label="YAML frontmatter" data-markdown-yaml
                     tabIndex={literal && literal.length > 65536 ? 0 : undefined}>
-                    <HeaderText text={literal ?? ''} />
+                    <FileBlockText text={literal ?? ''} />
                   </pre>}
               {body && <MarkdownView key={file.path} text={body} mermaid={mermaid} previewTab={previewTab} />}
             </div>
@@ -239,7 +239,7 @@ export function MarkdownFilePreview({ file, text, mermaid, workspace, context, r
   );
 }
 
-function MarkdownHighlights({ find, ready }: { find: MarkdownFindPosition; ready: () => boolean }) {
+export function MarkdownHighlights({ find, ready }: { find: MarkdownFindPosition; ready: () => boolean }) {
   const [rects, setRects] = useState<FindOverlayRect[]>([]);
   const latest = useRef(ready);
   latest.current = ready;

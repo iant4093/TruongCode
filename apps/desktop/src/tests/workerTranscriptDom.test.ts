@@ -1861,6 +1861,164 @@ describe('Selecting source in the active chat', () => {
   });
 });
 
+describe('automatic delivery during inline queue edits', () => {
+  const target = { kind: 'chat', workspace: '/work/demo', sessionId: owner.id, createdAt: owner.created_at } as const;
+  const field = () => container.querySelector<HTMLTextAreaElement>('.followup-queue-edit-input');
+  const saved = () => queueForSession(loadQueueStore(), owner.id).map(item => item.text);
+  const sendHere = '[aria-label="Send the reviewed queued message to the current chat"]';
+  const button = (selector: string) => container.querySelector<HTMLButtonElement>(selector)!;
+  const click = async (selector: string) => act(async () => button(selector).click());
+  const next = '.followup-queue-send-next';
+  const finish = (session = owner.id) => act(async () => bridge.agentEvent?.({
+    payload: { type: 'turn_finished', session_id: session, reason: 'completed', steps: 1 },
+  }));
+  const start = async (index = 0, text = 'Updated in the queue') => {
+    await act(async () => container.querySelectorAll<HTMLButtonElement>('.followup-queue-edit')[index].click());
+    const input = field()!;
+    expect(document.activeElement).toBe(input);
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, text);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.setSelectionRange(1, 6, 'backward');
+      input.dispatchEvent(new Event('select', { bubbles: true }));
+    });
+    expect(JSON.stringify(localStorage)).not.toContain(text);
+    return input;
+  };
+
+  async function setup(busy = true, legacy = false) {
+    const first = enqueuePrompt({}, owner.id, 'Original', { target: legacy ? undefined : target }).store;
+    saveQueueStore(enqueuePrompt(first, owner.id, 'Second', { target }).store);
+    await mount(busy, false, 'build');
+    const host = bridge.invoke.getMockImplementation()!;
+    bridge.invoke.mockImplementation(async (name, args) => {
+      if (name === 'bootstrap') return snapshot(owner, false);
+      if (name === 'send_prompt' || name === 'send_prompt_to_session') return { session_id: owner.id };
+      return host(name, args);
+    });
+  }
+
+  it.each([
+    ['save', 0, 'Updated in the queue', 'Second'],
+    ['cancel', 0, 'Original', 'Second'],
+    ['save', 1, 'Original', 'Updated in the queue'],
+  ] as const)('holds the whole queue after a missed turn, including after %s on row %i', async (action, index, head, tail) => {
+    await setup();
+    const input = await start(index);
+    await finish();
+    expectNoSubmissions();
+    expect(saved()).toEqual(['Original', 'Second']);
+    expect(field()).toBe(input);
+    expect(input.value).toBe('Updated in the queue');
+    expect(button(next).disabled).toBe(true);
+    expect(container.querySelector('.followup-queue-note')?.textContent).toContain('Send next');
+    await click('.followup-queue-edit-' + action);
+    expect(field()).toBeNull();
+    expect(saved()).toEqual([head, tail]);
+    // A second natural completion, and Alt+Enter in a different input, must
+    // not implicitly send the old or new version of an interrupted edit.
+    await finish();
+    await enterDraft(true);
+    expectNoSubmissions();
+    expect(container.querySelector<HTMLTextAreaElement>('.composer-input')!.value).toBe('My parent draft');
+    await click(next);
+    expect(bridge.invoke.mock.calls.filter(([name]) => name === 'send_prompt'))
+      .toEqual([['send_prompt', { prompt: head, queueTarget: target }]]);
+    expect(saved()).toEqual([tail]);
+  });
+
+  it.each([false, true])('keeps an edit through a worker tab switch and a hidden completion (new owner %s)', async replaced => {
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+      openTabs: [{ id: 'parent-tab', sessionId: owner.id }, { id: 'worker-tab', sessionId: worker.id }],
+      activeTabId: 'parent-tab',
+    }));
+    await setup();
+    const host = bridge.invoke.getMockImplementation()!;
+    const incoming = replaced ? { ...owner, created_at: 16 } : owner;
+    let shown = snapshot(owner, true);
+    bridge.invoke.mockImplementation(async (name, args) => {
+      if (name === 'load_session') {
+        shown = args.sessionId === worker.id
+          ? { ...snapshot(worker, false), running_session_ids: [owner.id], running_session_id: owner.id }
+          : { ...snapshot(incoming, false), sessions: [worker, incoming] };
+        return shown;
+      }
+      if (name === 'bootstrap') return shown;
+      return host(name, args);
+    });
+    const initial = await start();
+    await click('[role="tab"][data-tab-id="worker-tab"]');
+    expect(initial.isConnected).toBe(false);
+    expect(field()).toBeNull();
+    shown = snapshot(worker, false);
+    await finish();
+    expectNoSubmissions();
+    expect(saved()).toEqual(['Original', 'Second']);
+    await click('[role="tab"][data-tab-id="parent-tab"]');
+    const resumed = field();
+    if (replaced) {
+      expect(resumed).toBeNull();
+      expect(container.textContent).not.toContain('Updated in the queue');
+      await click(next);
+      expect(button(sendHere)).toBeTruthy();
+    } else {
+      expect(resumed?.value).toBe('Updated in the queue');
+      expect([resumed?.selectionStart, resumed?.selectionEnd]).toEqual([1, 6]);
+      await click('.followup-queue-edit-save');
+      expect(saved()).toEqual(['Updated in the queue', 'Second']);
+    }
+    expectNoSubmissions();
+    expect(container.querySelector('.followup-queue-count')?.textContent).toContain('Paused');
+  });
+
+  it('lets a new version saved before completion drain once under the original owner', async () => {
+    await setup();
+    await start();
+    await click('.followup-queue-edit-save');
+    expectNoSubmissions();
+    await finish();
+    expect(bridge.invoke.mock.calls.filter(([name]) => name === 'send_prompt'))
+      .toEqual([['send_prompt', { prompt: 'Updated in the queue', queueTarget: target }]]);
+    expect(saved()).toEqual(['Second']);
+  });
+
+  it('invalidates an old transfer confirmation at edit start, even after Cancel', async () => {
+    await setup(false, true);
+    for (const cancel of [false, true]) {
+      await click(next);
+      await start();
+      if (cancel) await click('.followup-queue-edit-cancel');
+      await click(sendHere);
+      expectNoSubmissions();
+      if (!cancel) await click('.followup-queue-edit-cancel');
+      expect(saved()).toEqual(['Original', 'Second']);
+    }
+    await click(next);
+    await click(sendHere);
+    expect(saved()).toEqual(['Second']);
+  });
+
+  it('keeps the same editor through a permission and retains unsaved changes on failed validation', async () => {
+    await setup();
+    const input = await start(0, '/cd ./private');
+    await click('.followup-queue-edit-save');
+    expect(container.querySelector('.followup-queue-error')?.textContent).toContain('/cd');
+    const request = { id: 'pause', session_id: owner.id, action: 'read' as const, target: 'file' };
+    await act(async () => bridge.agentEvent?.({ payload: { type: 'permission_requested', request } }));
+    expect(input.readOnly).toBe(true);
+    expect(button('.followup-queue-edit-cancel').disabled).toBe(true);
+    await act(async () => bridge.agentEvent?.({
+      payload: { type: 'permission_resolved', request_id: request.id, decision: 'deny' },
+    }));
+    expect(input.readOnly).toBe(false);
+    await finish();
+    expectNoSubmissions();
+    expect(field()).toBe(input);
+    expect(input.value).toBe('/cd ./private');
+    expect(JSON.stringify(localStorage)).not.toContain('./private');
+  });
+});
+
 describe('Session file tabs', () => {
   const originalScroll = Element.prototype.scrollIntoView;
   const observeFingerprints = () => vi.spyOn(crypto.subtle, 'digest');

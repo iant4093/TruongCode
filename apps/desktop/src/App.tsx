@@ -817,6 +817,7 @@ import {
   type QueueStore,
   type QueuedPrompt,
 } from './lib/followups';
+import { QueueEdits, type QueueEdit } from './lib/queueEdits';
 import { ArchiveSync, mergeSessionArchives } from './lib/archive';
 import {
   ARCHIVE_TOAST_MS, ArchiveHistory, restoredArchiveTabs, type ArchiveBatch,
@@ -3200,6 +3201,9 @@ export function App() {
   // The active project's pending queue is projected into 'new' only in memory.
   const [queues, setQueues] = useState<QueueStore>(() => withoutPending(loadQueueStore()));
   const queuesRef = useRef<QueueStore>(queues);
+  const [queueEdits] = useState(() => new QueueEdits());
+  const [, refreshQueueEdits] = useState(0);
+  const queueTransferEpoch = useRef(0);
   const commitQueues = useCallback((next: QueueStore, persist = true) => {
     if (next === queuesRef.current) return true;
     const previous = queuesRef.current;
@@ -3303,7 +3307,10 @@ export function App() {
       setDraftsRevision((revision) => revision + 1);
     }
     const migrated = migrateNewThreadQueue(queuesRef.current, sessionId, destination);
-    if (migrated.store !== queuesRef.current) commitQueues(migrated.store);
+    if (migrated.store !== queuesRef.current) {
+      queueEdits.adopt(queuesRef.current.new ?? [], queueForSession(migrated.store, sessionId), destination);
+      commitQueues(migrated.store);
+    }
     if (heldQueuesRef.current.delete(NEW_THREAD_QUEUE_KEY)) {
       heldQueuesRef.current.add(queueStorageKey(sessionId));
     }
@@ -3431,6 +3438,7 @@ export function App() {
           if (parked.queue) {
             const previous = queuesRef.current;
             const moved = migrateNewThreadQueue(projectPending(previous, parked.queue), id, destination);
+            queueEdits.adopt(parked.queue, queueForSession(moved.store, id), destination);
             commitQueues(projectPending(moved.store, previous.new));
           }
           rememberDraft({ text: undefined, choice: undefined, queue: undefined, access: undefined }, first.workspace);
@@ -3994,7 +4002,7 @@ export function App() {
       return;
     }
     const bucket = queueStorageKey(pending.sessionId);
-    if (heldQueuesRef.current.has(bucket)) {
+    if (heldQueuesRef.current.has(bucket) || queueEdits.defer(queueForSession(queuesRef.current, pending.sessionId))) {
       pendingDrainRef.current = null;
       clearDrainTimer();
       return;
@@ -4074,8 +4082,9 @@ export function App() {
   async function drainHiddenQueue(sessionId: string): Promise<void> {
     if (hiddenDrainInFlightRef.current.has(sessionId)) return;
     const bucket = queueStorageKey(sessionId);
-    if (heldQueuesRef.current.has(bucket) || drainingRef.current === bucket) return;
-    const item = queueForSession(queuesRef.current, sessionId)[0];
+    const rows = queueForSession(queuesRef.current, sessionId);
+    if (heldQueuesRef.current.has(bucket) || drainingRef.current === bucket || queueEdits.defer(rows)) return;
+    const item = rows[0];
     if (!item) return;
     hiddenDrainInFlightRef.current.add(sessionId);
     try {
@@ -4160,6 +4169,7 @@ export function App() {
     const owner = ref.current.composerOwner;
     const tab = ref.current.preferences.activeTabId;
     const original = new WeakRef(item);
+    const epoch = queueTransferEpoch.current;
     const id = target.kind === 'chat' ? target.sessionId : null;
     for (const toast of ref.current.toasts) {
       if (toast.action?.queueReview) dismissToast(toast.id);
@@ -4178,7 +4188,7 @@ export function App() {
           dismissToast(notice);
           const head = queueForSession(queuesRef.current, id)[0];
           if (!now.toasts.some((toast) => toast.id === notice) || !workbenchInputAvailable(now) ||
-              now.shellMode || owner !== now.composerOwner ||
+              now.shellMode || epoch !== queueTransferEpoch.current || owner !== now.composerOwner ||
               tab !== now.preferences.activeTabId || !head || head !== original.deref() ||
               !sameQueueTarget(target, displayedQueueTarget(now.board))) {
             pushToast('warning', 'The chat or queue changed. Review the message again.');
@@ -4220,8 +4230,9 @@ export function App() {
     // still be the one this prompt belongs to.
     if (queueStorageKey(cur.board.activeSessionId) !== expectedKey) return;
     const queued = queueForSession(queuesRef.current, targetSessionId);
+    if (options.auto ? queueEdits.defer(queued) : queueEdits.editing(queued)) return;
     const current = queued.find((entry) => entry.id === item.id);
-    if (current === undefined) return;
+    if (current !== item) return;
     if (holdQueuedLocalAction(current.text, targetSessionId)) return;
     const target = displayedQueueTarget(cur.board);
     if (!target || !sameQueueTarget(options.reviewed ?? current.target, target)) {
@@ -4231,6 +4242,7 @@ export function App() {
       else offerQueueTransfer(current, target);
       return;
     }
+    if (!options.auto) queueEdits.resume(queued);
     clearFast();
     drainingRef.current = expectedKey;
     try {
@@ -4429,8 +4441,13 @@ export function App() {
         pushToast('info', 'Finish steering the queued message first. Your draft is unchanged.');
         return true;
       }
+      const rows = queueForSession(queuesRef.current, sessionId);
+      if (!cur.board.busy && (queueEdits.editing(rows) || queueEdits.paused(rows))) {
+        pushToast('info', 'The queue is paused. Choose Send next to resume. Your draft is unchanged.');
+        return true;
+      }
       const outstanding = drainingRef.current === queueStorageKey(sessionId) ? 1 : 0;
-      if (queueForSession(queuesRef.current, sessionId).length + outstanding < MAX_QUEUE_ITEMS) return false;
+      if (rows.length + outstanding < MAX_QUEUE_ITEMS) return false;
       pushToast('info', `Queue is full (${MAX_QUEUE_ITEMS}). Send or remove a queued prompt first.`);
       return true;
     };
@@ -5043,7 +5060,8 @@ export function App() {
   }
 
   /** Inline edit save; returns a user-facing error or null on success. */
-  function handleEditQueued(id: string, text: string): string | null {
+  function handleEditQueued(edit: QueueEdit, text: string): string | null {
+    const id = edit.item.id;
     if (isPrivateCommand(text) || desktopAction(text)) return 'Run this local command directly in the composer.';
     if (directoryArgument(text) !== undefined) return 'Run /cd directly in an idle chat.';
     const sessionId = ref.current.board.activeSessionId;
@@ -5053,6 +5071,8 @@ export function App() {
       if (result.reason === 'too-long') return 'Prompt is too long to queue.';
       return 'This prompt is no longer queued.';
     }
+    queueEdits.finish(edit, queueForSession(result.store, sessionId).find(item => item.id === id));
+    refreshQueueEdits(version => version + 1);
     commitQueues(result.store);
     return null;
   }
@@ -8467,7 +8487,11 @@ export function App() {
         const queuedCount =
           queueForSession(queuesRef.current, finishedSessionId).length +
           (awaitingAdoption ? queueForSession(queuesRef.current, null).length : 0);
-        const manualStop =
+        // An edit outlives its strip on tab switches. Pause the exact queue
+        // before resync, even if Save or Cancel follows in this same tick.
+        const editing = queueEdits.defer(queueForSession(queuesRef.current, finishedSessionId)) ||
+          (awaitingAdoption && sessionActive && queueEdits.defer(queueForSession(queuesRef.current, null)));
+        const manualStop = editing ||
           heldQueuesRef.current.has(finishedBucket) ||
           (awaitingAdoption && heldQueuesRef.current.has(NEW_THREAD_QUEUE_KEY));
         if (
@@ -19301,7 +19325,19 @@ export function App() {
   const queueWithdrawal = queueReview && withdrawalTarget ? withdrawals.find((row) =>
     row.kind === 'queue' && row.entry === queueReview && sameSteerTurn(withdrawalTarget, row.entry.target)) : undefined;
   const queueTitle = queueTargetTurn && board.activeSession ? sessionTitle(board.activeSession) : '';
-  const queueHeld = heldQueuesRef.current.has(queueStorageKey(queueSession));
+  const queueHeld = heldQueuesRef.current.has(queueStorageKey(queueSession)) || queueEdits.paused(activeQueue);
+  const queueEdit = queueEdits.editing(activeQueue);
+  const queueDestination = useMemo(() => activeQueue.length ? displayedQueueTarget(board) : undefined,
+    [activeQueue.length, board.workspacePath, board.activeSessionId, board.activeSession, board.sessions]);
+  useLayoutEffect(() => {
+    if (queueEdit && !queueLocked && queueDestination && !sameQueueTarget(queueDestination, queueEdit.owner)) {
+      // A replaced chat may still have this bucket in storage. Never reveal
+      // an unsaved draft there, or let the old text go out unattended.
+      queueEdits.defer(activeQueue);
+      queueEdits.finish(queueEdit);
+      refreshQueueEdits(version => version + 1);
+    }
+  }, [activeQueue, queueEdit, queueLocked, queueDestination, queueEdits]);
   const queueBusy = board.busy;
   const queueTurn = board.streamingTurnId;
   const queueActions = useMemo(() => {
@@ -19309,27 +19345,63 @@ export function App() {
     // An item ID is only unique in its own immutable bucket. Check that
     // the user still sees the same queue, including after A → B → A,
     // auto-drain, reorder and the handoff from a draft to a saved chat.
-    const current = () => {
+    const current = (allowEdit = false) => {
       const cur = ref.current;
-      return cur.composerOwner === queueOwner && cur.preferences.activeTabId === queueTab &&
+      return (allowEdit || !queueEdit) && queueEdits.editing(activeQueue) === queueEdit &&
+        cur.composerOwner === queueOwner && cur.preferences.activeTabId === queueTab &&
         cur.board.activeSessionId === queueSession && !queueControlsLocked(cur) &&
         (!queueSession || !queueSteersRef.current.has(queueSession)) &&
         workerParentId(cur.board) === null && queueForSession(queuesRef.current, queueSession) === activeQueue;
     };
-    const destination = displayedQueueTarget(board);
+    const destination = queueDestination;
     const canMove = () => {
       const cur = ref.current;
       const key = queueStorageKey(queueSession);
-      return current() && primaryComposerAvailable(cur) && !getContextMenuRequest() &&
+      return current(true) && primaryComposerAvailable(cur) && !getContextMenuRequest() &&
         sameQueueTarget(destination, displayedQueueTarget(cur.board)) &&
         cur.board.busy === queueBusy && cur.board.streamingTurnId === queueTurn &&
         activeSteer(cur.board) === queueTargetTurn &&
         (!queueTargetTurn || !steeringInFlight.current.has(queueTargetTurn.turn.turn_id)) &&
-        heldQueuesRef.current.has(key) === queueHeld && drainingRef.current !== key &&
+        (heldQueuesRef.current.has(key) || queueEdits.paused(activeQueue)) === queueHeld && drainingRef.current !== key &&
         (queueSession ? !hiddenDrainInFlightRef.current.has(queueSession) &&
           pendingDrainRef.current?.sessionId !== queueSession : !pendingDrainRef.current?.awaitingAdoption);
     };
     return {
+      editor: {
+        resume: queueEdit && sameQueueTarget(queueEdit.owner, destination) ? queueEdit : undefined,
+        start(item: QueuedPrompt) {
+          const key = queueStorageKey(queueSession);
+          if (!current() || !destination || !sameQueueTarget(destination, displayedQueueTarget(ref.current.board)) ||
+              !activeQueue.includes(item) || getContextMenuRequest()) return;
+          if (drainingRef.current === key || (queueSession && hiddenDrainInFlightRef.current.has(queueSession))) {
+            pushToast('info', 'A queued prompt is being sent. Try editing again once it finishes.');
+            return;
+          }
+          queueTransferEpoch.current++;
+          const edit = queueEdits.start(item, destination);
+          const pending = pendingDrainRef.current;
+          if (pending && (queueSession ? pending.sessionId === queueSession : pending.awaitingAdoption)) {
+            queueEdits.defer(activeQueue);
+            pendingDrainRef.current = null;
+            clearDrainTimer();
+          }
+          refreshQueueEdits(version => version + 1);
+          return edit;
+        },
+        remember(edit: QueueEdit, draft: QueueEdit['draft']) {
+          const cur = ref.current;
+          if (cur.composerOwner === queueOwner && cur.preferences.activeTabId === queueTab &&
+              queueEdits.matches(edit, queueForSession(queuesRef.current, queueSession), displayedQueueTarget(cur.board))) {
+            edit.draft = draft;
+          }
+        },
+        cancel(edit: QueueEdit) {
+          if (!current(true) || !queueEdits.matches(edit, activeQueue, displayedQueueTarget(ref.current.board))) return false;
+          queueEdits.finish(edit);
+          refreshQueueEdits(version => version + 1);
+          return true;
+        },
+      },
       steer: queueTargetTurn || queueReview ? {
         target: queueTargetTurn,
         review: queueReview,
@@ -19352,15 +19424,16 @@ export function App() {
       onReorder(item: QueuedPrompt, position: number) {
         if (canMove()) commitQueues(moveQueuedPromptTo(queuesRef.current, queueSession, item, position));
       },
-      onEdit(id: string, text: string) {
-        return current() ? handleEditQueued(id, text) : 'This queue changed. Review the prompt again.';
+      onEdit(id: string, text: string, edit?: QueueEdit) {
+        return edit && edit.item.id === id && edit.draft.text === text && current(true) &&
+          queueEdits.matches(edit, activeQueue, displayedQueueTarget(ref.current.board))
+          ? handleEditQueued(edit, text) : 'This queue changed. Review the prompt again.';
       },
       onClear() { if (current()) handleClearQueued(); },
       onSendNext() { if (current()) handleSendNext(); },
     };
   }, [activeQueue, queueOwner, queueTab, queueSession, queueTargetTurn, queueReview, queueTitle,
-    queueWithdrawal, withdrawalDisabled, queueHeld, queueBusy, queueTurn,
-    board.workspacePath, board.activeSession?.created_at]);
+    queueWithdrawal, withdrawalDisabled, queueHeld, queueBusy, queueTurn, queueEdits, queueEdit, queueDestination]);
   const runningSessionIds = runningSessionIdsOf(board);
   const hasRunning = runningSessionIds.length > 0;
   // Index only the immutable local list. Running ownership and the mutable

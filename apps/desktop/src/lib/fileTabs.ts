@@ -170,7 +170,7 @@ export function saveFileTabs(tabs: readonly FileTabs[]): void {
 
 // Position is a bounded in-memory hint. No DOM nodes, snapshots or media.
 export interface FilePosition {
-  mode: FileViewModeChoice;
+  mode: FileViewModeChoice | 'reader';
   left: number;
   top: number;
 }

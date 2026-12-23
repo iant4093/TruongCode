@@ -246,7 +246,7 @@ pub(crate) struct ToolsPage {
 /// An MCP App may register actions exclusively for its own UI. An
 /// omitted audience defaults to both. Do not infer model permission
 /// from a malformed or explicitly empty audience.
-fn model_visible(tool: &Value) -> bool {
+pub(super) fn model_visible(tool: &Value) -> bool {
     let Some(ui) = tool.get("_meta").and_then(|meta| meta.get("ui")) else {
         return true;
     };
@@ -398,6 +398,28 @@ pub(crate) fn parse_tools_page(result: &Value) -> Result<ToolsPage, McpError> {
     })
 }
 
+/// Only blocks explicitly available to the assistant, or blocks with
+/// no audience restriction. Renderer-only text and images stay private.
+pub(super) fn assistant_content(part: &Value) -> bool {
+    if !model_visible(part) || part.get("_meta").is_some_and(|v| !v.is_object()) {
+        return false;
+    }
+    match part.get("annotations") {
+        None => true,
+        Some(Value::Object(annotations)) => match annotations.get("audience") {
+            None => true,
+            Some(Value::Array(roles)) => {
+                roles
+                    .iter()
+                    .all(|r| matches!(r.as_str(), Some("assistant" | "user")))
+                    && roles.iter().any(|r| r == "assistant")
+            }
+            Some(_) => false,
+        },
+        Some(_) => false,
+    }
+}
+
 /// Normalized outcome of one `tools/call` request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ToolCallOutcome {
@@ -421,9 +443,21 @@ pub(crate) fn parse_tool_call_result(result: &Value) -> Result<ToolCallOutcome, 
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let mut pieces: Vec<String> = Vec::new();
+    if !assistant_content(result) {
+        return Ok(ToolCallOutcome {
+            content: "[MCP private result omitted]".into(),
+            is_error,
+        });
+    }
     if let Some(items) = object.get("content").and_then(Value::as_array) {
         for item in items {
-            let piece = summarize_content_item(item);
+            let piece = if !assistant_content(item)
+                || item.get("resource").is_some_and(|r| !assistant_content(r))
+            {
+                "[MCP private content omitted]".to_owned()
+            } else {
+                summarize_content_item(item)
+            };
             if !piece.is_empty() {
                 pieces.push(piece);
             }
@@ -510,7 +544,14 @@ fn summarize_resource(resource: &Value) -> String {
     if let Some(text) = object.get("text").and_then(Value::as_str) {
         format!("[resource: {uri}]\n{text}")
     } else if let Some(blob) = object.get("blob").and_then(Value::as_str) {
-        format!("[resource: {uri}, {mime}, {} base64 chars]", blob.len())
+        if mime.len() <= 32
+            && opencode_core::image::ALLOWED_IMAGE_TYPES
+                .contains(&mime.trim().to_ascii_lowercase().as_str())
+        {
+            format!("[image: {mime}, {} base64 chars]", blob.len())
+        } else {
+            format!("[resource: {uri}, {mime}, {} base64 chars]", blob.len())
+        }
     } else {
         format!("[resource: {uri}, {mime}]")
     }

@@ -141,6 +141,7 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     state.background_hint = None;
     let prior_question = state.question_page.take();
     let prior_pointer = std::mem::take(&mut state.question_pointer);
+    let prior_tools = state.tool_pointer.take();
     state.painted_tool = None;
     state.painted_delete = None;
     if state.current_saved_search().is_none() {
@@ -338,6 +339,9 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
         }
     } else {
         draw_chat(frame, state, prior_question);
+        if let Some(tools) = &mut state.tool_pointer {
+            tools.keep_press(prior_tools);
+        }
         if prior_question.is_some() && prior_question == state.question_page {
             state.question_pointer.keep_press(prior_pointer);
         }
@@ -651,6 +655,8 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState, prior_question: Option<Que
         state.pending_jump = None;
         state.scroll_back = viewport.offset;
         if state.overlay.is_none() {
+            state.tool_pointer =
+                super::tool_output::Pointer::paint(state, frame.area().as_size(), viewport.regions);
             state.output_target = viewport.output.and_then(|(entry, ordinal)| {
                 super::tool_output::Source::painted(state, entry, ordinal).map(Box::new)
             });
@@ -659,6 +665,7 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState, prior_question: Option<Que
 }
 
 struct Viewport {
+    regions: Vec<super::tool_output::Region>,
     output: Option<(usize, usize)>,
     selection: Option<TextProjection>,
     images: Vec<super::media::Source>,
@@ -1132,6 +1139,53 @@ fn transcript_content(area: Rect, state: &AppState) -> Rect {
     }
 }
 
+struct OutputRow {
+    entry: usize,
+    ordinal: usize,
+    inspect: Option<OutputHint>,
+}
+
+struct OutputHint {
+    line: usize,
+    offset: usize,
+    width: usize,
+}
+
+impl OutputRow {
+    fn regions(
+        &self,
+        content: Rect,
+        top: usize,
+        header: usize,
+        areas: &mut Vec<super::tool_output::Region>,
+    ) {
+        let mut add = |line: usize, column: usize, width: usize, inspect: bool| {
+            let Some(y) = line.checked_sub(top) else {
+                return;
+            };
+            if y < usize::from(content.height) && column + width <= usize::from(content.width) {
+                areas.push(super::tool_output::Region {
+                    entry: self.entry,
+                    ordinal: self.ordinal,
+                    cells: Rect::new(
+                        content.x + column as u16,
+                        content.y + y as u16,
+                        width as u16,
+                        1,
+                    ),
+                    inspect,
+                });
+            }
+        };
+        if content.width >= 10 {
+            add(header, 2, 1, false); // Exact ▸ or ▾ in the first header span.
+        }
+        if let Some(hint) = &self.inspect {
+            add(hint.line, hint.offset, hint.width, true);
+        }
+    }
+}
+
 fn render_transcript(
     frame: &mut Frame,
     area: Rect,
@@ -1266,15 +1320,30 @@ fn render_transcript(
         .partition_point(|&start| start <= top)
         .checked_sub(1)
         .filter(|_| top < total);
-    let output = outputs.into_iter().rev().find(|&(_, ordinal)| {
-        let (start, end) = card_ranges[ordinal];
-        state
-            .selected_tool
-            .is_none_or(|selected| selected == ordinal)
-            && start < top.saturating_add(height)
-            && end > top
-    });
+    let mut regions = Vec::new();
+    let mut output = None;
+    let pointer = state.selectable_chat() && !state.view.hide_tool_details && !state.quiet_mini();
+    for row in outputs.iter().rev() {
+        let (start, end) = card_ranges[row.ordinal];
+        if end <= top {
+            break;
+        }
+        if start >= top.saturating_add(height) {
+            continue;
+        }
+        if output.is_none()
+            && state
+                .selected_tool
+                .is_none_or(|selected| selected == row.ordinal)
+        {
+            output = Some((row.entry, row.ordinal));
+        }
+        if pointer {
+            row.regions(content, top, start, &mut regions);
+        }
+    }
     Some(Viewport {
+        regions,
         output,
         selection,
         images: visible_images,
@@ -1373,7 +1442,7 @@ fn transcript_layout(
     theme: &Theme,
     starts: &mut Vec<usize>,
     images: &mut session_images::Layout,
-    outputs: &mut Vec<(usize, usize)>,
+    outputs: &mut Vec<OutputRow>,
 ) -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
     let width = width.max(1);
     if state.transcript.is_empty() {
@@ -1544,9 +1613,21 @@ fn transcript_layout(
                     || card.status == ToolStatus::Error
                     || card.message_id.is_none()
                 {
-                    render_tool_card(&mut out, card, state, selected, entry_index, width, theme);
+                    let inspect = render_tool_card(
+                        &mut out,
+                        card,
+                        state,
+                        selected,
+                        entry_index,
+                        width,
+                        theme,
+                    );
                     if card.status != ToolStatus::Running && !card.output.is_empty() {
-                        outputs.push((entry_index, ordinal));
+                        outputs.push(OutputRow {
+                            entry: entry_index,
+                            ordinal,
+                            inspect,
+                        });
                     }
                     images.reserve(state, entry_index, width, &mut out);
                 }
@@ -1676,7 +1757,7 @@ fn render_tool_card(
     entry: usize,
     width: usize,
     theme: &Theme,
-) {
+) -> Option<OutputHint> {
     let now = Instant::now();
     let worker = state.active_worker_at(entry);
     let (glyph, glyph_style) = match card.status {
@@ -1783,7 +1864,7 @@ fn render_tool_card(
     }
     out.push(header);
     if !card.expanded || state.view.hide_tool_details {
-        return;
+        return None;
     }
 
     if let Some(diff) = &card.diff {
@@ -1809,7 +1890,7 @@ fn render_tool_card(
                 &[Span::raw("    ")],
             ));
         }
-        return;
+        return None;
     }
     if !card.images.is_empty() {
         for image in &card.images {
@@ -1823,6 +1904,7 @@ fn render_tool_card(
             )));
         }
     }
+    let mut inspect = None;
     if !card.output.is_empty() {
         let output_style = if card.is_error {
             Style::new().fg(theme.error)
@@ -1846,13 +1928,21 @@ fn render_tool_card(
                         .is_some_and(|id| state.paired_outputs.get(&entry) == Some(&id))
                     && card.name != "request_secret"
                 {
-                    let shortcut = state.view.leader_label();
-                    if width < 65 {
-                        format!("  … {shortcut} O inspect · {hidden} more output lines")
+                    let shortcut = format!("{} O inspect", state.view.leader_label());
+                    let prefix = if width < 65 {
+                        "  … ".into()
                     } else {
-                        format!(
-                            "    … {hidden} more output lines (view capped) · {shortcut} O inspect"
-                        )
+                        format!("    … {hidden} more output lines (view capped) · ")
+                    };
+                    inspect = Some(OutputHint {
+                        line: out.len() + lines.len(),
+                        offset: Span::raw(prefix.as_str()).width(),
+                        width: Span::raw(shortcut.as_str()).width(),
+                    });
+                    if width < 65 {
+                        format!("{prefix}{shortcut} · {hidden} more output lines")
+                    } else {
+                        format!("{prefix}{shortcut}")
                     }
                 } else {
                     format!("    … {hidden} more output lines (view capped)")
@@ -1875,6 +1965,7 @@ fn render_tool_card(
                 .add_modifier(Modifier::ITALIC),
         )));
     }
+    inspect
 }
 
 fn welcome_lines(state: &AppState, theme: &Theme) -> Vec<Line<'static>> {

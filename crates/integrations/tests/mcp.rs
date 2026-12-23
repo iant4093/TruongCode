@@ -199,6 +199,7 @@ fn run_mock_stdio_server(mode: &str) {
             match method {
                 "initialize" => rpc_result(&id, mock_initialize_response(mode)),
                 "tools/list" => mock_tools_list_response(&id, mode, &params),
+                "tools/call" if mode == "image_result" => rpc_result(&id, images::result(&params)),
                 "tools/call" if mode == "legacy_form" => rpc_result(&id, forms::reply(&params)),
                 "tools/call" => mock_tools_call_response(&id, &params, &label),
                 "prompts/list" => mock_prompts_list_response(&id, mode, &params),
@@ -5292,6 +5293,9 @@ async fn http_error_diagnostic_is_bounded_even_when_the_body_never_finishes() {
     server.abort();
     manager.shutdown().await;
 }
+
+#[path = "mcp/images.rs"]
+mod images;
 
 #[path = "mcp/forms.rs"]
 mod forms;

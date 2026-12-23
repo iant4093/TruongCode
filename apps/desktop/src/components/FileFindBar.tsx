@@ -16,7 +16,7 @@ import type { FileTabControls } from './FileTabsBar';
 type Preview = () => HTMLElement | null;
 
 /** One document view owns its query. Source searches original lines.
- * Preview searches rendered Markdown, decoded Office text or visible table cells. */
+ * Preview searches rendered Markdown, HTML Reader, decoded Office text or visible table cells. */
 export function useFileFind(
   file: WorkspaceFileContent | null, tabs?: FileTabControls, preview?: Preview, office?: OfficeIndex | null,
   table?: TableFindScope | null,
@@ -116,7 +116,13 @@ export function useFileFind(
     const abandon = () => { priorSelection.current = null; };
     region.addEventListener('pointerdown', abandon);
     region.addEventListener('focusin', abandon);
+    // HTML Reader is static. If the actual article changes while focus is
+    // in Find, its previous selection is no longer available for restoration.
+    const article = region.hasAttribute('data-html-reader') && region.querySelector('.md-body');
+    const changes = article ? new MutationObserver(abandon) : null;
+    if (article) changes?.observe(article, { childList: true, subtree: true, characterData: true });
     return () => {
+      changes?.disconnect();
       region.removeEventListener('pointerdown', abandon);
       region.removeEventListener('focusin', abandon);
     };
@@ -133,12 +139,15 @@ export function useFileFind(
       ? active : trigger.current;
     setSearch({ path: file.path, query: '', owner });
   }
+  function keepSelection() {
+    return !!table || priorSelection.current?.root.hasAttribute('data-html-reader');
+  }
   function close() {
     const saved = priorSelection.current;
     const selection = saved?.root.ownerDocument.getSelection();
-    // Returning focus itself can collapse a still-intact table selection.
+    // Returning focus itself can collapse a still-intact table or Reader selection.
     // Don't revive an old range over a new selection made in the meantime.
-    const unchanged = table && saved && selection && selection.anchorNode === saved.anchor &&
+    const unchanged = keepSelection() && saved && selection && selection.anchorNode === saved.anchor &&
       selection.anchorOffset === saved.start && selection.focusNode === saved.focus && selection.focusOffset === saved.end;
     const resume = saved && selection && (selection.isCollapsed || unchanged) && latest.current?.() === saved.root &&
       saved.root.ownerDocument.activeElement?.closest('.file-find-bar');
@@ -152,7 +161,8 @@ export function useFileFind(
     // WebKit and Chromium can also collapse the document selection while
     // typing in a search input. Restore it only on an explicit close and
     // only if interaction never moved back into the document.
-    if (resume && selection.isCollapsed && saved.root.contains(saved.anchor) && saved.root.contains(saved.focus) &&
+    if (resume && selection.isCollapsed && latest.current?.() === saved.root &&
+        saved.root.contains(saved.anchor) && saved.root.contains(saved.focus) &&
         saved.start <= (saved.anchor.nodeValue?.length ?? saved.anchor.childNodes.length) &&
         saved.end <= (saved.focus.nodeValue?.length ?? saved.focus.childNodes.length)) {
       selection.setBaseAndExtent(saved.anchor, saved.start, saved.focus, saved.end);
@@ -182,7 +192,7 @@ export function useFileFind(
   }
   return {
     available: !!file, rendered, trigger, open, input, isMac, query, current, position, handleKey, close, step,
-    total: hits?.count ?? 0, markdown, officeMatch, tableMatch, inTable: !!table, dismiss,
+    total: hits?.count ?? 0, markdown, officeMatch, tableMatch, keepSelection, dismiss,
     partial: !!index?.partial || !!office?.preview.truncated || !!table?.partial,
     shortcut: shortcut[0] ? formatChord(shortcut[0], isMac) : '',
     ariaShortcut: ariaKeyshortcuts(shortcut, isMac),
@@ -236,8 +246,8 @@ export function FileFindBar({ find }: { find: FileFind }) {
       </span>
       <span className="find-actions" onMouseDown={(event) => {
         // WebKit blurs to the document body on pointer activation. Keep
-        // the field focused so closing can restore the table selection.
-        if (find.inTable && event.button === 0 && input.current === document.activeElement) event.preventDefault();
+        // the field focused so closing can restore the document selection.
+        if (find.keepSelection() && event.button === 0 && input.current === document.activeElement) event.preventDefault();
       }}>
         <button type="button" className="find-button" aria-label="Previous match"
           title={'Previous match (' + fixedShortcutLabel('findPrevious', isMac) + ' / Shift+Enter)'}

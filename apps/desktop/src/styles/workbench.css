@@ -16770,7 +16770,7 @@ button.file-viewer-ln[aria-pressed="true"] {
 /* In short windows the selected tab already identifies the document.
    Keep the title accessible and use the saved space for the search result. */
 @media (max-height: 460px) {
-  .file-viewer-panel.has-tabs:has(.file-find-bar):has([data-markdown-preview], .file-viewer-code-wrap, .office-preview, .file-preview-table-wrap) {
+  .file-viewer-panel.has-tabs:has(.file-find-bar):has([data-markdown-preview], [data-html-reader], .file-viewer-code-wrap, .office-preview, .file-preview-table-wrap) {
     .file-viewer-title-wrap,
     .file-viewer-icon {
       position: absolute;
@@ -16795,8 +16795,8 @@ button.file-viewer-ln[aria-pressed="true"] {
 
 /* Leave room to read below a heading after a jump in a short window. */
 @media (max-height: 460px) {
-  .file-viewer-layer:has([data-markdown-preview], .file-viewer-code-wrap, .office-preview, .file-preview-table-wrap) { padding: 5px; }
-  .file-viewer-panel.has-tabs:has([data-markdown-preview], .file-viewer-code-wrap, .office-preview, .file-preview-table-wrap) {
+  .file-viewer-layer:has([data-markdown-preview], [data-html-reader], .file-viewer-code-wrap, .office-preview, .file-preview-table-wrap) { padding: 5px; }
+  .file-viewer-panel.has-tabs:has([data-markdown-preview], [data-html-reader], .file-viewer-code-wrap, .office-preview, .file-preview-table-wrap) {
     .file-tabs-bar { padding: 1px 6px; }
     .file-viewer-head { padding: 4px 6px; gap: 3px 6px; }
     .file-viewer-name-row { flex-wrap: nowrap; }
@@ -16918,7 +16918,7 @@ button.file-preview-table-location:hover { color: var(--text-primary); }
 button.file-preview-table-location:focus-visible { outline: 1px solid var(--text-secondary); }
 #table-cell-confirm .context-menu-meta { white-space: normal; }
 
-.file-viewer-panel[data-viewing-table] { container: table-view / inline-size; }
+.file-viewer-panel:is([data-viewing-table], :has([data-file-view-mode="reader"])) { container: table-view / inline-size; }
 .file-preview-table-notices { display: contents; }
 
 @media (max-height: 480px) {
@@ -16932,7 +16932,7 @@ button.file-preview-table-location:focus-visible { outline: 1px solid var(--text
 }
 
 @container table-view (max-width: 400px) {
-  .file-viewer-panel.has-tabs[data-viewing-table]:has(.file-find-bar) {
+  .file-viewer-panel.has-tabs:is([data-viewing-table], :has([data-html-reader])):has(.file-find-bar) {
     .file-viewer-title-wrap, .file-viewer-icon {
       position: absolute;
       width: 1px;
@@ -17411,6 +17411,51 @@ html[data-resolved-scheme='light'] .file-preview-table tbody tr:hover td {
 
 html[data-resolved-scheme='light'] .mermaid-diagram {
   box-shadow: 0 1px 2px rgba(31, 30, 27, 0.04);
+}
+
+.html-reader-notice {
+  flex: none;
+  padding: 7px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+}
+
+.file-preview-html-reader .file-preview-scroll { padding: 20px 28px 30px; }
+.file-preview-html-reader .md-body pre {
+  margin: 0 0 12px;
+  padding: 12px;
+  overflow: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+  background: var(--surface-card);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  white-space: pre;
+}
+.file-preview-html-reader .md-body th { background: var(--surface-card); }
+.file-preview-html-reader .html-reader-wide { white-space: pre; }
+
+/* Leave the file name and all three modes visible at the minimum window
+   width, including a sidebar and increased app zoom. */
+@container table-view (max-width: 810px) {
+  .file-viewer-panel:has([data-file-view-mode="reader"]) {
+    .file-viewer-head :is(.file-viewer-copy, .file-viewer-open-in) { width: 28px; padding: 0; }
+    .file-viewer-head :is(.file-viewer-copy, .file-viewer-open-in) span { display: none; }
+  }
+}
+@container table-view (max-width: 680px) {
+  .file-viewer-panel:has([data-file-view-mode="reader"]) {
+    .file-viewer-head, .file-viewer-actions { flex-wrap: wrap; max-width: 100%; }
+    .file-viewer-head { gap: 4px 6px; padding: 6px 8px; }
+    .file-viewer-icon, .file-viewer-size, .file-viewer-lang { display: none; }
+    .file-viewer-mode .button { padding-inline: 4px; }
+  }
+}
+
+@media (max-width: 640px), (max-height: 460px) {
+  .file-preview-html-reader .file-preview-scroll { padding: 10px 12px; }
+  .html-reader-notice { padding: 3px 8px; font-size: 11px; }
 }
 
 /* Sandboxed HTML preview: opaque white document surface in both themes (the

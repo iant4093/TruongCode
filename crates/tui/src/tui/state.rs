@@ -2277,6 +2277,7 @@ pub struct AppState {
     /// Selected tool-card ordinal, if any.
     pub selected_tool: Option<usize>,
     pub(super) output_target: Option<Box<super::tool_output::Source>>,
+    pub(super) tool_pointer: Option<Box<super::tool_output::Pointer>>,
     /// Active popup/overlay.
     pub overlay: Overlay,
     /// Permission modal currently shown.
@@ -2543,6 +2544,7 @@ impl AppState {
             interrupted_leader: None,
             selected_tool: None,
             output_target: None,
+            tool_pointer: None,
             overlay: Overlay::None,
             pending_permission: None,
             permission_view: None,
@@ -2912,6 +2914,7 @@ impl AppState {
         self.paired_outputs.clear();
         self.active_launches.clear();
         self.output_target = None;
+        self.tool_pointer = None;
         self.restored_rows.clear();
         self.bookmark_rows_valid = true;
         self.rewind_window = Default::default();

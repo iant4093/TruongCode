@@ -9,10 +9,12 @@ use super::{
 };
 use crate::runtime::aside::Guard;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::layout::{Rect, Size};
 use std::{
     fmt,
     hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
+    sync::{Arc, Weak},
 };
 use zeroize::Zeroizing;
 
@@ -39,14 +41,21 @@ pub struct Source {
 
 impl Source {
     pub(super) fn painted(state: &AppState, entry: usize, ordinal: usize) -> Option<Self> {
+        if state
+            .selected_tool
+            .is_some_and(|selected| selected != ordinal)
+        {
+            return None;
+        }
+        Self::snapshot(state, entry, ordinal)
+    }
+
+    fn snapshot(state: &AppState, entry: usize, ordinal: usize) -> Option<Self> {
         if !state.tab_idle()
             || state.worker_parent.is_some()
             || !state.bookmark_rows_valid
             || state.quiet_mini()
             || state.view.hide_tool_details
-            || state
-                .selected_tool
-                .is_some_and(|current| current != ordinal)
         {
             return None;
         }
@@ -71,6 +80,16 @@ impl Source {
         std::mem::discriminant(&card.status).hash(&mut stamp);
         card.is_error.hash(&mut stamp);
         card.truncated.hash(&mut stamp);
+        card.argument_label.hash(&mut stamp);
+        card.expanded.hash(&mut stamp);
+        if let Some(diff) = &card.diff {
+            diff.len().hash(&mut stamp);
+            if diff.len() <= MAX_BYTES {
+                diff.hash(&mut stamp);
+            }
+        }
+        state.follow_latest.hash(&mut stamp);
+        state.mini_replay.hash(&mut stamp);
         card.output.len().hash(&mut stamp);
         if card.output.len() <= MAX_BYTES {
             card.output.hash(&mut stamp);
@@ -92,13 +111,230 @@ impl Source {
     }
 
     fn card<'a>(&self, state: &'a AppState) -> Option<&'a ToolCard> {
-        if Self::painted(state, self.entry, self.ordinal)? != *self {
+        if Self::snapshot(state, self.entry, self.ordinal)? != *self {
             return None;
         }
         let TranscriptEntry::Tool(card) = state.transcript.get(self.entry)? else {
             return None;
         };
         Some(card)
+    }
+
+    fn unique_card<'a>(&self, state: &'a AppState) -> Result<&'a ToolCard, &'static str> {
+        let card = self.card(state).ok_or(STALE)?;
+        let duplicates = state.transcript.iter().filter(|entry|
+            matches!(entry, TranscriptEntry::Tool(other) if other.message_id == card.message_id && other.call_id == card.call_id)
+        ).take(2).count();
+        if duplicates != 1
+            || !state
+                .tool_card(self.ordinal)
+                .is_some_and(|actual| std::ptr::eq(card, actual))
+        {
+            return Err(STALE);
+        }
+        Ok(card)
+    }
+
+    pub(super) fn disclose(
+        &self,
+        state: &mut AppState,
+        check: impl FnOnce() -> Result<Guard, &'static str>,
+    ) -> Result<(), &'static str> {
+        let card = self.unique_card(state)?;
+        if !card.expanded {
+            let guard = check()?;
+            // The inline renderer cannot replace private lines as the reader
+            // does. Leave the disclosure closed if it cannot be shown safely.
+            for text in std::iter::once(card.output.as_str()).chain(card.diff.as_deref()) {
+                if checked(text, &guard)?.split('\n').any(private_line) {
+                    return Err(PRIVATE);
+                }
+            }
+        }
+        if !state.toggle_tool_card(self.ordinal) {
+            return Err(STALE);
+        }
+        // The arrow is still the user's reading position. The keyboard's
+        // automatic scroll to the end of a selected result would hide it.
+        state.selected_tool = None;
+        state.follow_latest = false;
+        state.output_target = None;
+        Ok(())
+    }
+}
+
+fn checked(text: &str, guard: &Guard) -> Result<Zeroizing<String>, &'static str> {
+    if text.len() > MAX_BYTES || text.split('\n').nth(MAX_LINES).is_some() {
+        return Err(TOO_LONG);
+    }
+    let normalized = Zeroizing::new(text.replace("\r\n", "\n"));
+    if crate::questions::has_forbidden_control(&normalized, true)
+        || !guard.safe(&normalized)
+        || !guard.safe(&Zeroizing::new(normalized.replace(['\n', '\t'], "")))
+    {
+        return Err(PRIVATE);
+    }
+    Ok(normalized)
+}
+
+fn private_line(line: &str) -> bool {
+    super::editor::sensitive_line(line)
+        || line
+            .chars()
+            .any(|ch| ch != '\t' && !find::safe_character(ch))
+}
+
+/// Cell coordinates of a disclosure arrow or a complete, generated
+/// inspection shortcut. No argument or output text is matched on screen.
+pub(super) struct Region {
+    pub entry: usize,
+    pub ordinal: usize,
+    pub cells: Rect,
+    pub inspect: bool,
+}
+
+#[derive(PartialEq, Eq)]
+struct Hit {
+    cells: Rect,
+    inspect: bool,
+    source: Source,
+}
+
+struct Press {
+    index: usize,
+    point: (u16, u16),
+    owner: Weak<()>,
+}
+
+pub(super) struct Pointer {
+    pub screen: Size,
+    hits: Vec<Hit>,
+    press: Option<Press>,
+}
+
+impl fmt::Debug for Pointer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ToolPointer").finish_non_exhaustive()
+    }
+}
+
+impl Pointer {
+    fn available(state: &AppState) -> bool {
+        state.selectable_chat()
+            && !state.selection.active()
+            && !state.quiet_mini()
+            && !state.view.hide_tool_details
+            && state.worker_parent.is_none()
+            && state.status_location().is_none()
+            && state.restored_review().is_none()
+    }
+
+    pub(super) fn paint(state: &AppState, screen: Size, regions: Vec<Region>) -> Option<Box<Self>> {
+        if !Self::available(state) || regions.is_empty() {
+            return None;
+        }
+        let mut hits = Vec::new();
+        // Bound fingerprinting across an entire viewport, even when a huge
+        // terminal shows a long run of collapsed tool results.
+        let mut remaining = 8 * MAX_BYTES;
+        for region in regions {
+            let Some(TranscriptEntry::Tool(card)) = state.transcript.get(region.entry) else {
+                continue;
+            };
+            let size = card
+                .output
+                .len()
+                .saturating_add(card.diff.as_ref().map_or(0, String::len));
+            if card.call_id.len() > opencode_core::agent::MAX_TOOL_IDENTITY_BYTES
+                || card.name.len() > opencode_core::agent::MAX_TOOL_IDENTITY_BYTES
+                || size > remaining
+                || card.output.len() > MAX_BYTES
+                || card.diff.as_ref().is_some_and(|d| d.len() > MAX_BYTES)
+                || state.active_worker_at(region.entry)
+                || (!region.inspect && !card.images.is_empty())
+            {
+                continue;
+            }
+            let Some(source) = Source::snapshot(state, region.entry, region.ordinal) else {
+                continue;
+            };
+            remaining -= size;
+            hits.push(Hit {
+                cells: region.cells,
+                inspect: region.inspect,
+                source,
+            });
+        }
+        (!hits.is_empty()).then(|| {
+            Box::new(Self {
+                screen,
+                hits,
+                press: None,
+            })
+        })
+    }
+
+    pub(super) fn keep_press(&mut self, previous: Option<Box<Self>>) {
+        let Some(mut old) = previous.filter(|old| old.screen == self.screen) else {
+            return;
+        };
+        let Some(mut press) = old.press.take() else {
+            return;
+        };
+        let Some(prior) = old.hits.get(press.index) else {
+            return;
+        };
+        if let Some(index) = self.hits.iter().position(|h| h == prior) {
+            press.index = index;
+            self.press = Some(press);
+        }
+    }
+
+    pub(super) fn cancel(&mut self) {
+        self.press = None;
+    }
+
+    pub(super) fn down(&mut self, state: &AppState, point: (u16, u16), owner: &Arc<()>) -> bool {
+        if !Self::available(state) {
+            return false;
+        }
+        let Some(index) = self
+            .hits
+            .iter()
+            .position(|h| h.cells.contains(point.into()) && h.source.card(state).is_some())
+        else {
+            return false;
+        };
+        self.press = Some(Press {
+            index,
+            point,
+            owner: Arc::downgrade(owner),
+        });
+        true
+    }
+
+    pub(super) fn release(
+        &mut self,
+        state: &AppState,
+        point: (u16, u16),
+        owner: &Arc<()>,
+    ) -> Option<(Source, bool)> {
+        let press = self.press.take()?;
+        if !Self::available(state)
+            || press.point != point
+            || !press.owner.ptr_eq(&Arc::downgrade(owner))
+        {
+            return None;
+        }
+        let hit = self.hits.get(press.index)?;
+        if !hit.cells.contains(point.into()) || state.active_worker_at(hit.source.entry) {
+            return None;
+        }
+        let card = hit.source.card(state)?;
+        if !hit.inspect && !card.images.is_empty() {
+            return None;
+        }
+        Some((hit.source.clone(), hit.inspect))
     }
 }
 
@@ -132,33 +368,14 @@ impl Menu {
         source: Source,
         guard: &Guard,
     ) -> Result<Self, &'static str> {
-        let card = source.card(state).ok_or(STALE)?;
-        let duplicates = state.transcript.iter().filter(|entry|
-            matches!(entry, TranscriptEntry::Tool(other) if other.message_id == card.message_id && other.call_id == card.call_id)
-        ).take(2).count();
-        if duplicates != 1 {
-            return Err(STALE);
-        }
-        if card.output.len() > MAX_BYTES || card.output.split('\n').nth(MAX_LINES).is_some() {
-            return Err(TOO_LONG);
-        }
-        let normalized = Zeroizing::new(card.output.replace("\r\n", "\n"));
-        if crate::questions::has_forbidden_control(&normalized, true)
-            || !guard.safe(&normalized)
-            || !guard.safe(&Zeroizing::new(normalized.replace(['\n', '\t'], "")))
-        {
-            return Err(PRIVATE);
-        }
+        let card = source.unique_card(state)?;
+        let normalized = checked(&card.output, guard)?;
         let mut body = Zeroizing::new(String::new());
         for (i, line) in normalized.split('\n').enumerate() {
             if i != 0 {
                 body.push('\n');
             }
-            if super::editor::sensitive_line(line)
-                || line
-                    .chars()
-                    .any(|ch| ch != '\t' && !find::safe_character(ch))
-            {
+            if private_line(line) {
                 body.push_str("[private line omitted]");
             } else {
                 for ch in line.chars() {
