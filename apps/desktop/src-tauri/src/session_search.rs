@@ -214,6 +214,14 @@ fn check(cancelled: &AtomicBool) -> Result<(), String> {
 }
 
 impl SearchTask {
+    /// For async-only operations. The signal retains a notification when
+    /// cancellation arrives before this task starts waiting.
+    pub(crate) async fn cancelled(&self) {
+        if self.check().is_ok() {
+            self.signal.notify.notified().await;
+        }
+    }
+
     pub(crate) fn check(&self) -> Result<(), String> {
         check(&self.signal.cancelled)
     }

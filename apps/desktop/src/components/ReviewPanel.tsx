@@ -93,6 +93,7 @@ import {
   GitBranch,
   Maximize2,
   MessageSquare,
+  MessageSquarePlus,
   Minimize2,
   Quote as QuoteIcon,
   RefreshCw,
@@ -143,8 +144,11 @@ import { copyToClipboard } from '../lib/clipboard';
 import { emitToast } from '../lib/toastBus';
 import { QUOTE_COPY, type QuoteDraft } from '../lib/messageQuotes';
 import {
+  canCommentOnSelection,
   clearTranscriptSelection,
+  commentOnSelection,
   resolveReviewQuoteSelection,
+  sameReviewActions,
   sameReviewSelection,
   type ReviewSelectionQuote,
 } from '../lib/messageQuotesDom';
@@ -184,7 +188,9 @@ import {
 } from '../lib/reviewComments';
 import { useReviewDraftUndo, type ReviewComposerState } from '../lib/reviewDraftUndo';
 import { indexReviewRanges } from '../lib/reviewRanges';
+import { registerCommentPane } from '../lib/reviewSelectionComment';
 import { useReviewCommentStorage } from '../lib/reviewCommentStorage';
+import { savedReviewBackup, unreadableReviewBackup } from '../lib/reviewRecovery';
 import { resolveToolChange, type ToolChangeRequest } from '../lib/toolChange';
 import { exactFileReview, matchesFilesRequest, unavailableFileReview, type FilesReviewRequest } from '../lib/reviewFile';
 import {
@@ -334,7 +340,7 @@ export function ReviewPanel({
       composer, confirmDeleteId]);
   const {
     comments: allComments, current: allCommentsRef, write: writeComments, busy: savingComment,
-    warning: storageWarning, repair: repairComments,
+    warning: storageWarning, repair: repairComments, recovery, recovered, hasBackup,
   } = useReviewCommentStorage(commentScope, composer, confirmDeleteId);
   const workspaceComments = useMemo(
     () => commentsForWorkspace(allComments, workspace),
@@ -370,6 +376,7 @@ export function ReviewPanel({
     | null
   >(null);
   const panelRef = useRef<HTMLElement | null>(null);
+  const recoveryToggle = useRef<HTMLButtonElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const cancelDeleteRef = useRef<HTMLButtonElement | null>(null);
   // T61: Review can temporarily take the full workbench width so long paths and
@@ -639,7 +646,7 @@ export function ReviewPanel({
       setSelectionQuote((previous) => {
         if (previous === null) return next;
         if (next === null) return null;
-        return sameReviewSelection(previous, next) ? previous : next;
+        return sameReviewActions(previous, next) ? previous : next;
       });
     };
     recompute();
@@ -852,6 +859,51 @@ export function ReviewPanel({
       review, workspace, sessionId, source, base, whitespaceActive, displayRefresh, refreshKey, reloadKey]);
   const discarded = useReviewDraftUndo(draftScope, composer, allComments, textareaRef);
 
+  const startLineDraft = useCallback((anchor: ReviewAnchorLine) => {
+    setShowComments(true);
+    setConfirmDeleteId(null);
+    setComposer({
+      mode: 'new',
+      anchor,
+      targetKey: anchor.key,
+      commentId: null,
+      replyToId: null,
+      parentId: null,
+      detailLabel: reviewCommentLineLabel(anchor),
+      body: '',
+      error: '',
+    });
+  }, []);
+
+  const fromSelection = useRef<ReviewAnchorLine | null>(null);
+  const allowSelectionComment = !!draftScope && !pinnedComment && !savingComment && !patchBusy &&
+    !context.pending && !selectedCollapsed && !selected?.truncated;
+  useLayoutEffect(() => {
+    const pane = diffRef.current;
+    if (!pane || !allowSelectionComment) return;
+    let index: ReturnType<typeof indexReviewRanges> | undefined;
+    return registerCommentPane(pane, {
+      owner: {},
+      select: (first, last) => {
+        index ??= indexReviewRanges(selectedAnchors);
+        return index(first, last);
+      },
+      open: anchor => {
+        if (getContextMenuRequest() || document.querySelector('[aria-modal="true"], dialog[open]')) return false;
+        fromSelection.current = anchor;
+        startLineDraft(anchor);
+        return true;
+      },
+    });
+  }, [allowSelectionComment, draftScope, selectedAnchors, layout.split, startLineDraft]);
+
+  useEffect(() => {
+    const anchor = fromSelection.current;
+    fromSelection.current = null;
+    if (!anchor || composer?.anchor !== anchor || document.activeElement !== textareaRef.current) return;
+    textareaRef.current?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  }, [composer]);
+
   function keepDraft() {
     if (!discarded.dirty) return false;
     emitToast('info', 'Save or cancel the comment first');
@@ -946,19 +998,7 @@ export function ReviewPanel({
       return;
     }
     if (keepDraft()) return;
-    setShowComments(true);
-    setConfirmDeleteId(null);
-    setComposer({
-      mode: 'new',
-      anchor,
-      targetKey: anchor.key,
-      commentId: null,
-      replyToId: null,
-      parentId: null,
-      detailLabel: reviewCommentLineLabel(anchor),
-      body: '',
-      error: '',
-    });
+    startLineDraft(anchor);
   };
 
   const startEditComment = (comment: ReviewComment, anchor: ReviewAnchorLine | null) => {
@@ -1289,7 +1329,10 @@ export function ReviewPanel({
     ) {
       event.preventDefault();
       event.stopPropagation();
-      if (!event.repeat) cancelComposer();
+      if (!event.repeat) {
+        if (recovery?.confirming) recovery.setConfirming(false);
+        else cancelComposer();
+      }
       return;
     }
     if (
@@ -1439,6 +1482,16 @@ export function ReviewPanel({
   };
 
   // --- T92: copy / export patch --------------------------------------------
+  const copyBackup = async (button: HTMLButtonElement, read: () => string | null) => {
+    const value = read();
+    const current = () => button.isConnected && value === read();
+    const copied = value && await copyToClipboard(value, current, button);
+    if (button.isConnected) {
+      if (copied) emitToast('success', 'Comment backup copied as JSON');
+      else emitToast('error', 'Could not copy the comment backup. Try again.');
+    }
+  };
+
   const copyPatchText = async (build: ReturnType<typeof buildReviewPatch>) => {
     if (!canOpenFile || native !== isTauri()) return;
     if (build.text.length === 0) {
@@ -1589,6 +1642,11 @@ export function ReviewPanel({
       // T77: Esc backs out of the innermost comment UI first (composer, then
       // delete confirmation), so it can never close the panel and lose a draft.
       if (event.repeat) return;
+      if (recovery?.confirming) {
+        recovery.setConfirming(false);
+        recoveryToggle.current?.focus();
+        return;
+      }
       if (composer !== null) {
         cancelComposer();
         return;
@@ -2342,6 +2400,18 @@ export function ReviewPanel({
               <button
                 type="button"
                 className="icon-button review-action"
+                aria-label="Comment on selected lines"
+                title="Comment on selected lines on one side of the diff"
+                data-testid="review-comment-selection"
+                disabled={!allowSelectionComment || !canCommentOnSelection(selectionQuote)}
+                onMouseDown={event => event.preventDefault()}
+                onClick={() => commentOnSelection(selectionQuote)}
+              >
+                <MessageSquarePlus size={14} strokeWidth={1.9} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className="icon-button review-action"
                 aria-label="Refresh changes"
                 title="Refresh changes"
                 onClick={() => { if (canReplaceEditor()) refresh(); }}
@@ -2489,15 +2559,59 @@ export function ReviewPanel({
           </div>
         )}
         {storageWarning && (
-          <div className="review-storage-warning" role="alert" data-review-storage-warning>
-            <AlertTriangle size={12} aria-hidden="true" />
+          <div className="review-storage-warning" role={recovered ? 'status' : 'alert'} data-review-storage-warning>
+            {recovered ? <CheckCheck size={12} aria-hidden="true" /> : <AlertTriangle size={12} aria-hidden="true" />}
             <span>{storageWarning}</span>
+            {recovery?.allowed && (
+              <button type="button" className="button button-quiet" disabled={savingComment} ref={recoveryToggle}
+                aria-expanded={recovery.confirming}
+                onClick={() => recovery.setConfirming(!recovery.confirming)}>
+                {recovery.confirming ? 'Cancel recovery' : 'Recover comments…'}
+              </button>
+            )}
+            {recovery && (recovery.confirming || !recovery.allowed) && (
+              <div className="review-recovery" data-review-comment-ui>
+                <span>
+                  {recovery.allowed
+                    ? <>Back up unreadable data here and {recovery.count === 0 ? 'start with no saved comments'
+                        : `restore all ${recovery.count} readable ${recovery.count === 1 ? 'comment' : 'comments'} from this window`}
+                        {' '}across all projects? Anything else stays only in the backup. Retry your change afterwards.</>
+                    : <>Other saved comments could not be verified. Recovery is blocked to protect your data.</>}
+                  {' '}The backup may contain private code and comments from all projects.
+                </span>
+                <button type="button" className="button button-quiet" disabled={savingComment}
+                  onClick={event => void copyBackup(event.currentTarget, () => unreadableReviewBackup(recovery.source))}>
+                  Copy unreadable data as JSON
+                </button>
+                {recovery.allowed && (
+                  <button type="button" className="button button-primary" disabled={savingComment}
+                    onKeyDown={event => { if (event.repeat) event.preventDefault(); }}
+                    onClick={() => {
+                      recovery.recover();
+                      textareaRef.current?.focus();
+                    }}>Back up and recover</button>
+                )}
+              </div>
+            )}
             {repairComments && (
               <button type="button" className="button button-quiet"
                 title="Use the current saved revision in this browser. No comments will be changed or sent."
                 disabled={savingComment} onClick={repairComments}>Use saved comments</button>
             )}
           </div>
+        )}
+
+        {hasBackup && (
+          <details className="review-backup" data-review-comment-ui>
+            <summary>Saved comment backup</summary>
+            <div className="review-recovery">
+              <span>This local JSON backup may contain private code and comments from all projects.</span>
+              <button type="button" className="button button-quiet" disabled={savingComment}
+                onClick={event => void copyBackup(event.currentTarget, savedReviewBackup)}>
+                Copy backup
+              </button>
+            </div>
+          </details>
         )}
 
         {loading ? (

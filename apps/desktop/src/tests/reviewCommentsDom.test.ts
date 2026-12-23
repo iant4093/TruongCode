@@ -19,6 +19,7 @@ import {
   REVIEW_COMMENT_ERRORS,
 } from '../lib/reviewComments';
 import type { QuoteDraft } from '../lib/messageQuotes';
+import { REVIEW_BACKUP_KEY } from '../lib/reviewRecovery';
 
 vi.mock('../contract', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../contract')>();
@@ -235,6 +236,14 @@ function toggleButton(): HTMLButtonElement {
   const node = container.querySelector<HTMLButtonElement>('[data-testid="review-comments-toggle"]');
   if (node === null) throw new Error('Missing comments toggle');
   return node;
+}
+
+function recoveryButton(label: string): HTMLButtonElement {
+  const action = Array.from(container.querySelectorAll<HTMLButtonElement>(
+    '[data-review-storage-warning] button, .review-backup button',
+  )).find(button => button.textContent?.trim() === label);
+  if (!action) throw new Error(`Missing recovery button ${label}`);
+  return action;
 }
 
 function sourceTab(source: 'session' | 'uncommitted' | 'branch'): HTMLButtonElement {
@@ -941,12 +950,43 @@ describe('ReviewPanel — comments toggle, persistence, scoping (T77)', () => {
     expect(row('src/other.ts').querySelector('[data-review-file-comment-count]')).toBeNull();
   });
 
-  it('recovers from corrupt storage silently and overwrites it with a clean record on save', async () => {
+  it('blocks a corrupt save, backs up with consent, then saves the original draft', async () => {
     localStorage.setItem(REVIEW_COMMENTS_STORAGE_KEY, '{broken json');
     await renderPanel();
     expect(articles()).toHaveLength(0);
     expect(toggleButton().getAttribute('data-review-comment-total')).toBe('0');
-    await addComment('new:2', 'fresh after corruption');
+    await openComposer('new:2');
+    typeInto(textarea(), 'fresh after corruption');
+    click(composerAction('save-comment'));
+    await settle();
+    const draft = textarea();
+    expect(draft.value).toBe('fresh after corruption');
+    expect(localStorage.getItem(REVIEW_COMMENTS_STORAGE_KEY)).toBe('{broken json');
+    expect(localStorage.getItem(REVIEW_BACKUP_KEY)).toBeNull();
+    const warning = container.querySelector('[data-review-storage-warning]')!;
+    expect(warning.textContent).toContain('unreadable');
+    expect(warning.getAttribute('role')).toBe('alert');
+    expect(articles()).toHaveLength(0);
+    click(recoveryButton('Recover comments…'));
+    expect(warning.textContent).toContain('all projects');
+    expect(warning.textContent).toContain('start with no saved comments');
+    expect(warning.textContent).not.toContain('{broken json');
+    click(recoveryButton('Cancel recovery'));
+    expect(localStorage.getItem(REVIEW_COMMENTS_STORAGE_KEY)).toBe('{broken json');
+    expect(localStorage.getItem(REVIEW_BACKUP_KEY)).toBeNull();
+    click(recoveryButton('Recover comments…'));
+    click(recoveryButton('Back up and recover'));
+    await settle();
+    expect(textarea()).toBe(draft);
+    expect(draft.value).toBe('fresh after corruption');
+    expect(stored()).toEqual([]);
+    expect(warning.getAttribute('role')).toBe('status');
+    expect(warning.textContent).toContain('Retry your change');
+    expect(JSON.parse(localStorage.getItem(REVIEW_BACKUP_KEY)!)).toEqual({
+      version: 1, records: [{ key: REVIEW_COMMENTS_STORAGE_KEY, raw: '{broken json' }],
+    });
+    click(composerAction('save-comment'));
+    await settle();
     expect(articles()).toHaveLength(1);
     expect(stored()).toHaveLength(1);
     expect(stored()[0].body).toBe('fresh after corruption');
@@ -1648,5 +1688,257 @@ describe('ReviewPanel range comments', () => {
     expect(composerEl()?.querySelector('.review-comment-range-hint')?.textContent).toContain(warning);
     expect(textarea().getAttribute('aria-label')).toBe('Comment on src/app.ts:2');
     expect(stored()).toEqual([]);
+  });
+});
+
+describe('Review recovery safeguards', () => {
+  const warning = () => container.querySelector<HTMLElement>('[data-review-storage-warning]')!;
+  const corrupt = '{broken again\r\n\0👋\ud800';
+  async function pending() {
+    localStorage.setItem(REVIEW_COMMENTS_STORAGE_KEY, corrupt);
+    await renderPanel();
+    await openComposer('new:2');
+    pressKey(lineButton('new:3'), 'Enter', { shiftKey: true });
+    typeInto(textarea(), 'preserve my range');
+    textarea().setSelectionRange(1, 4, 'backward');
+    click(composerAction('save-comment'));
+    click(recoveryButton('Recover comments…'));
+    await settle();
+    return textarea();
+  }
+
+  it('keeps the same editor through cancellation, blocked backups and manual retry', async () => {
+    const input = await pending();
+    const confirm = recoveryButton('Back up and recover');
+    pressKey(confirm, 'Escape');
+    expect(document.activeElement).toBe(recoveryButton('Recover comments…'));
+    expect(textarea()).toBe(input);
+    expect(localStorage.getItem(REVIEW_BACKUP_KEY)).toBeNull();
+    click(recoveryButton('Recover comments…'));
+    const deny = vi.spyOn(Storage.prototype, 'setItem').mockImplementationOnce(() => {
+      throw new Error('quota');
+    });
+    try {
+      click(recoveryButton('Back up and recover'));
+      await settle();
+      expect(warning().textContent).toContain('Could not verify');
+      expect(localStorage.getItem(REVIEW_COMMENTS_STORAGE_KEY)).toBe(corrupt);
+      expect(localStorage.getItem(REVIEW_BACKUP_KEY)).toBeNull();
+      expect(textarea()).toBe(input);
+      expect([input.value, input.selectionStart, input.selectionEnd, input.selectionDirection])
+        .toEqual(['preserve my range', 1, 4, 'backward']);
+    } finally {
+      deny.mockRestore();
+    }
+    click(recoveryButton('Recover comments…'));
+    click(recoveryButton('Back up and recover'));
+    click(composerAction('save-comment'));
+    await settle();
+    expect(stored()[0]).toMatchObject({ line: 2, endLine: 3, body: 'preserve my range' });
+    await remount();
+    expect(container.textContent).not.toContain('broken again');
+    expect(container.querySelector('.review-backup summary')?.textContent).toContain('Saved comment backup');
+    expect(container.querySelector('.review-backup')?.textContent).toContain('private code');
+    expect(JSON.parse(localStorage.getItem(REVIEW_BACKUP_KEY)!).records[0].raw).toBe(corrupt);
+  });
+
+  it('refuses a late confirmation after a different writer saves even without a storage event', async () => {
+    const input = await pending();
+    const raw = '{"version":2,"comments":[],"revision":"rc-other"}';
+    localStorage.setItem(REVIEW_COMMENTS_STORAGE_KEY, raw);
+    click(recoveryButton('Back up and recover'));
+    await settle();
+    expect(warning().textContent).toContain('changed in another window');
+    expect(localStorage.getItem(REVIEW_COMMENTS_STORAGE_KEY)).toBe(raw);
+    expect(localStorage.getItem(REVIEW_BACKUP_KEY)).toBeNull();
+    expect(textarea()).toBe(input);
+    expect(input.value).toBe('preserve my range');
+  });
+
+  it.each(['storage', 'edit', 'project'])('invalidates confirmation after a %s change', async kind => {
+    const input = await pending();
+    const stale = recoveryButton('Back up and recover');
+    if (kind === 'storage') {
+      act(() => { window.dispatchEvent(new StorageEvent('storage', { key: REVIEW_COMMENTS_STORAGE_KEY })); });
+    } else if (kind === 'edit') {
+      typeInto(input, 'newer draft');
+    } else {
+      await rerender({ workspacePath: WORKSPACE_B });
+    }
+    expect(stale.isConnected).toBe(false);
+    click(stale);
+    expect(localStorage.getItem(REVIEW_COMMENTS_STORAGE_KEY)).toBe(corrupt);
+    expect(localStorage.getItem(REVIEW_BACKUP_KEY)).toBeNull();
+    if (kind !== 'project') expect(textarea().value).toBe(kind === 'edit' ? 'newer draft' : 'preserve my range');
+  });
+
+  it('preserves all projects and uses the last durable collection without committing pending edits', async () => {
+    await renderPanel();
+    const id = await addComment('new:2', 'readable');
+    const here = stored()[0];
+    const elsewhere = { ...here, id: 'second', workspacePath: WORKSPACE_B, body: 'private elsewhere' };
+    localStorage.setItem(REVIEW_COMMENTS_STORAGE_KEY, JSON.stringify({ version: 2, comments: [here, elsewhere] }));
+    await remount();
+    click(commentAction(id, 'edit'));
+    typeInto(textarea(), 'pending edit');
+    localStorage.setItem(REVIEW_COMMENTS_STORAGE_KEY, corrupt);
+    click(composerAction('save-comment'));
+    click(recoveryButton('Recover comments…'));
+    expect(warning().textContent).toContain('2 readable comments');
+    expect(container.textContent).not.toContain('private elsewhere');
+    click(recoveryButton('Back up and recover'));
+    expect(stored()).toEqual([here, elsewhere]);
+    expect(textarea().value).toBe('pending edit');
+    click(composerAction('save-comment'));
+    await settle();
+    expect(stored()).toContainEqual(elsewhere);
+    expect(stored().find(row => row.id === id)?.body).toBe('pending edit');
+  });
+
+  it('offers only backup access when readable legacy comments changed during an edit', async () => {
+    await renderPanel();
+    const id = await addComment('new:2', 'visible');
+    const legacy = JSON.stringify({ version: 1, comments: [{ ...stored()[0], body: 'other edits' }] });
+    click(commentAction(id, 'edit'));
+    typeInto(textarea(), 'my version');
+    localStorage.setItem(REVIEW_COMMENTS_STORAGE_KEY, corrupt);
+    localStorage.setItem('truongcode.ui.reviewComments.v1', legacy);
+    click(composerAction('save-comment'));
+    await settle();
+    expect(warning().textContent).toContain('Recovery is blocked');
+    expect(warning().textContent).not.toContain('Back up and recover');
+    expect(recoveryButton('Copy unreadable data as JSON').disabled).toBe(false);
+    expect(localStorage.getItem(REVIEW_COMMENTS_STORAGE_KEY)).toBe(corrupt);
+    expect(localStorage.getItem('truongcode.ui.reviewComments.v1')).toBe(legacy);
+    expect(textarea().value).toBe('my version');
+  });
+});
+
+describe('ReviewPanel Comment on selected lines', () => {
+  const control = () => container.querySelector<HTMLButtonElement>('[data-testid="review-comment-selection"]')!;
+  const quote = () => container.querySelector<HTMLButtonElement>('[data-testid="review-quote-action"]')!;
+  const code = (key: string) => container.querySelector<HTMLElement>(`[data-review-anchor="${key}"] .diff-text`)!;
+  function select(from: string, to: string) {
+    const first = code(from);
+    const last = code(to);
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.setBaseAndExtent(last, last.childNodes.length, first, 0);
+    act(() => { document.dispatchEvent(new Event('selectionchange')); });
+  }
+
+  it('offers an accessible header action, opens a blank composer and keeps saving explicit', async () => {
+    await renderPanel();
+    expect(control().disabled).toBe(true);
+    expect(control().getAttribute('aria-label')).toBe('Comment on selected lines');
+    select('new:2', 'new:4');
+    expect(control().disabled).toBe(false);
+    expect(quote().disabled).toBe(false);
+    // jsdom collapses document selections onto focused buttons. Require
+    // this stale invocation to do nothing, then restore the live range.
+    control().focus();
+    expect(window.getSelection()?.isCollapsed).toBe(true);
+    click(control());
+    expect(composerEl()).toBeNull();
+    select('new:2', 'new:4');
+    expect(document.activeElement).toBe(control());
+    click(control());
+    await settle();
+    expect(onQuote).not.toHaveBeenCalled();
+    expect(stored()).toEqual([]);
+    expect(document.activeElement).toBe(textarea());
+    expect(textarea().value).toBe('');
+    expect(textarea().getAttribute('aria-label')).toBe('Comment on src/app.ts:2–4');
+    // Focusing the editor creates an empty caret range in jsdom.
+    expect(window.getSelection()?.isCollapsed).toBe(true);
+    expect(window.getSelection()?.toString()).toBe('');
+    expect(code('new:2').contains(window.getSelection()!.anchorNode)).toBe(false);
+    expect(container.querySelectorAll('[data-review-range="active"]')).toHaveLength(3);
+    expect(control().disabled).toBe(true);
+    typeInto(textarea(), 'selected block');
+    click(composerAction('save-comment'));
+    await settle();
+    expect(stored()).toHaveLength(1);
+    expect(stored()[0]).toMatchObject({
+      line: 2, endLine: 4, side: 'new', body: 'selected block',
+      lineText: APP_DIFF.split('\n').slice(5, 8).map(line => line.slice(1)).join('\n'),
+    });
+  });
+
+  it('does not replace pending text or a deletion, and keeps ordinary Quote available', async () => {
+    await renderPanel();
+    const id = await addComment('new:2', 'saved comment');
+    click(commentAction(id, 'delete'));
+    select('new:3', 'new:4');
+    expect(control().disabled).toBe(true);
+    expect(quote().disabled).toBe(false);
+    click(commentAction(id, 'cancel-delete'));
+    click(commentAction(id, 'edit'));
+    const input = textarea();
+    typeInto(input, 'my pending edit');
+    select('new:3', 'new:4');
+    expect(control().disabled).toBe(true);
+    click(control());
+    expect(input.value).toBe('my pending edit');
+    expect(textarea()).toBe(input);
+    expect(stored()[0].body).toBe('saved comment');
+    click(quote());
+    expect(onQuote).toHaveBeenCalledWith(expect.objectContaining({ role: 'review', detail: PATH + ':3-4 (new)' }));
+    expect(textarea().value).toBe('my pending edit');
+  });
+
+  it('binds the literal file and the old side without parsing a clipped quote label', async () => {
+    const name = 'src/' + 'long_'.repeat(25) + 'unit (old) - 13.ts';
+    vi.mocked(reviewChanges).mockResolvedValue(makeReview([{
+      ...GONE_FILE, path: name, diff: GONE_DIFF.replace(GONE_FILE.path, name),
+    }]));
+    await renderPanel();
+    select('old:1', 'old:2');
+    click(control());
+    await settle();
+    expect(textarea().getAttribute('aria-label')).toBe('Comment on ' + name + ':1–2 (old)');
+    typeInto(textarea(), 'selected removal');
+    click(composerAction('save-comment'));
+    expect(stored()[0]).toMatchObject({ path: name, side: 'old', line: 1, endLine: 2 });
+  });
+
+  it('does not activate after a changed selection, modal, hidden panel or replaced project', async () => {
+    await renderPanel();
+    select('new:3', 'new:4');
+    const stale = control();
+    const modal = document.createElement('div');
+    modal.setAttribute('aria-modal', 'true');
+    document.body.append(modal);
+    try {
+      click(stale);
+      expect(composerEl()).toBeNull();
+    } finally { modal.remove(); }
+    window.getSelection()!.removeAllRanges();
+    click(stale);
+    expect(composerEl()).toBeNull();
+    select('new:3', 'new:4');
+    await rerender({ open: false });
+    click(stale);
+    await rerender({ open: true, workspacePath: WORKSPACE_B });
+    expect(composerEl()).toBeNull();
+    expect(control().disabled).toBe(true);
+    expect(stored()).toEqual([]);
+    expect(onQuote).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['truncated', { ...APP_FILE, truncated: true }],
+    ['clipped', { ...APP_FILE, diff: APP_DIFF.replace('const prefix', 'x'.repeat(520)) }],
+    ['mismatched header', { ...APP_FILE, diff: APP_DIFF.replace('b/src/app.ts', 'b/other.ts') }],
+    ['incomplete', { ...APP_FILE, diff: APP_DIFF.replace('+1,5', '+1,6') }],
+  ] as const)('does not offer a comment on a %s source, but retains Quote', async (_, file) => {
+    vi.mocked(reviewChanges).mockResolvedValue(makeReview([file]));
+    await renderPanel();
+    selectDiffLine(code('new:2'));
+    expect(control().disabled).toBe(true);
+    expect(quote().disabled).toBe(false);
+    click(quote());
+    expect(onQuote).toHaveBeenCalledTimes(1);
+    expect(composerEl()).toBeNull();
   });
 });

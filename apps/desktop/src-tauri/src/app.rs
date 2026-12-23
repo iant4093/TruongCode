@@ -59,7 +59,7 @@ use opencode_core::permission::{
     PermissionScope,
 };
 use opencode_core::provider::ReasoningEffort;
-use opencode_core::{normalize_path, FileTracker, SnapshotManager};
+use opencode_core::{normalize_path, FileTracker};
 use opencode_integrations::config::{
     apply_websearch_provider, catalog_for, delete_custom_agent as delete_custom_agent_file,
     delete_custom_skill as delete_custom_skill_file, load_config, load_custom_agent_manager,
@@ -97,6 +97,7 @@ pub(crate) mod aside;
 pub(crate) mod chat_window;
 mod compaction;
 mod draft_picks;
+mod file_outline;
 mod file_search;
 pub(crate) mod goal;
 pub(crate) mod jobs;
@@ -747,6 +748,7 @@ struct Inner {
     after_turn_build: Option<Box<dyn FnOnce() + Send + Sync>>,
     review_export: review_export::Slot,
     tree_owner: Option<FilesScope>,
+    outlines: file_outline::Tickets,
     tree_inventory: Option<Arc<crate::workspace_files::Inventory>>,
     tree_inventory_request: Uuid,
     context_picker: std::sync::Weak<local_context::Owner>,
@@ -858,6 +860,7 @@ impl Inner {
             after_turn_build: None,
             review_export: Default::default(),
             tree_owner: None,
+            outlines: Default::default(),
             tree_inventory: None,
             tree_inventory_request: Uuid::nil(),
             context_picker: std::sync::Weak::new(),
@@ -946,6 +949,9 @@ impl Inner {
     /// the per-session registry and the displayed session. Call after any
     /// change to `running`, `pending_turns`, `pending_new_session` or `session`.
     fn sync_running_summary(&mut self) {
+        if !self.outlines.current(self) {
+            self.outlines = Default::default();
+        }
         if self
             .tree_owner
             .as_ref()
@@ -1384,6 +1390,7 @@ pub struct AppRuntime {
     recording_save: Mutex<()>,
     pub(crate) searches: crate::session_search::SearchGate,
     pub(crate) file_searches: crate::session_search::SearchGate,
+    pub(crate) outline_requests: crate::session_search::SearchGate,
     file_search_epoch: tokio::sync::watch::Sender<()>,
     handle: std::sync::Weak<Self>,
     options: DesktopOptions,
@@ -2371,6 +2378,7 @@ impl AppRuntime {
             recording_save: Mutex::new(()),
             searches: crate::session_search::SearchGate::default(),
             file_searches: crate::session_search::SearchGate::default(),
+            outline_requests: crate::session_search::SearchGate::default(),
             file_search_epoch: tokio::sync::watch::channel(()).0,
             handle: handle.clone(),
             options,
@@ -5876,14 +5884,10 @@ impl AppRuntime {
     /// `message_id`.
     ///
     /// Removes the selected message's turn and every later message, and
-    /// restores the workspace to the state at the start of that turn — the
-    /// earliest snapshot (in transcript order of its `message_id`) owned by a
-    /// removed message. Snapshot rows of the removed span are deleted so
-    /// Review and `/undo` only cover what remains; when the removed span has
-    /// no snapshot the workspace is left untouched. The file tracker is cleared
-    /// and the transcript rows are removed in one transaction *after* a
-    /// successful workspace restore, so a restore failure leaves the session
-    /// unchanged.
+    /// restores each affected file from its own first pre-edit snapshot
+    /// across the removed span. The checked transaction prunes that span's
+    /// history only after all files are restored. Without snapshots the
+    /// workspace remains untouched.
     ///
     /// The target must be the active session (otherwise the shared workspace
     /// could be restored underneath a different thread). T78 policy: rewind
@@ -5930,10 +5934,10 @@ impl AppRuntime {
                 ));
             }
             let owner = SessionOwner::capture(&active);
-            owner.read(&runtime)?;
-            let plan = runtime
+            let source = owner.read(&runtime)?;
+            let review = runtime
                 .repository
-                .plan_rewind_to_message(target_id, target_message_id)
+                .review_rewind(&source, target_message_id)
                 .map_err(|error| match error {
                     HistoryError::MessageNotInSession { .. } => format!(
                         "message `{target_message_id}` was not found in the active session"
@@ -5941,23 +5945,17 @@ impl AppRuntime {
                     other => format!("failed to prepare the rewind: {other}"),
                 })?;
             owner.read(&runtime)?;
-            if let Some(snapshot) = &plan.restore_snapshot {
-                runtime
-                    .snapshot_manager
-                    .restore(snapshot.id)
-                    .await
-                    .map_err(|error| {
-                        format!(
-                            "Could not restore the workspace snapshot; the transcript was not changed: {error}"
-                        )
-                    })?;
-            }
-            // The workspace may now match an older tree: drop file-freshness
-            // records and any live diagnostics derived from the newer files.
+            let rewind = runtime
+                .snapshot_manager
+                .rewind(&runtime.repository, review)
+                .await;
+            // Any attempted restore invalidates prior file-freshness records,
+            // including an interrupted install that had to be rolled back.
             runtime.file_tracker.clear();
-            owner.read(&runtime)?;
-            let outcome = runtime.repository.apply_rewind(&plan).map_err(|error| {
-                format!("the workspace was restored, but the transcript could not be rewound: {error}")
+            let outcome = rewind.map_err(|error| {
+                format!(
+                    "Could not restore the workspace snapshot; the transcript was not changed: {error}"
+                )
             })?;
             self.sink.refresh_session(target_id);
             // T58: snapshot rows of the removed span are gone and the workspace
@@ -6108,7 +6106,11 @@ impl AppRuntime {
         &self,
         path: &str,
         workspace: &str,
+        main_window: bool,
     ) -> Result<crate::workspace_files::WorkspaceFileContent, String> {
+        if main_window {
+            return self.preview_with_outline(path, workspace).await;
+        }
         self.read_preview(path, Some(workspace), crate::workspace_files::read_file)
             .await
     }

@@ -513,18 +513,21 @@ export const MAX_REVIEW_RECORD_CHARS = 5 * 1024 * 1024;
 export function decodeReviewComments(raw: string | null): {
   comments: ReviewComment[] | null;
   blocked: boolean;
+  malformed?: true;
   revision?: string;
 } {
   const empty = { comments: null, blocked: false };
   const blocked = { comments: null, blocked: true };
   if (typeof raw !== 'string') return empty;
   if (raw.length > MAX_REVIEW_RECORD_CHARS) return blocked;
-  if (!raw.trim()) return empty;
+  if (!raw.length) return empty;
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
-  } catch {
-    return empty;
+  } catch (error) {
+    // Only syntax errors permit explicit recovery. A byte-order mark may
+    // precede a valid but newer document, so treat that as unsupported.
+    return error instanceof SyntaxError && !/^\s*\ufeff/u.test(raw) ? { ...blocked, malformed: true } : blocked;
   }
   // T77 also accepted a bare array (hand-written/older payloads).
   const bare = Array.isArray(parsed);
@@ -592,6 +595,12 @@ export function saveReviewComments(
   if (target === null) return false;
   const clean = validatedList(comments);
   try {
+    // This direct helper cannot resolve a damaged or coordinated store.
+    // The panel owns the explicit recovery and revision transaction.
+    for (const key of [REVIEW_COMMENTS_STORAGE_KEY, REVIEW_COMMENTS_LEGACY_STORAGE_KEY]) {
+      const saved = decodeReviewComments(target.getItem(key));
+      if ((saved.blocked && !saved.comments) || saved.revision !== undefined) return false;
+    }
     target.setItem(
       REVIEW_COMMENTS_STORAGE_KEY,
       JSON.stringify({ version: REVIEW_COMMENTS_VERSION, comments: clean }),

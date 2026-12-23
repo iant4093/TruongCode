@@ -8,6 +8,7 @@ import { HighlightedLine, useCodeHighlight } from './CodeTokens';
 import { fileQuoteDetail, MAX_FILE_CONTEXT_CHARS, type QuoteDraft } from '../lib/messageQuotes';
 import { currentSourceComment, type SourceCommentActions } from '../lib/sourceComments';
 import { SourceComments, useSourceFingerprint } from './SourceComments';
+import type { OutlineJump } from './FileOutline';
 import { getContextMenuRequest } from './ContextMenu';
 
 export interface FileContextActions {
@@ -221,10 +222,12 @@ function selectedRange(root: HTMLElement): SourceRange | null {
 
 export function FileSource({
   file, context, initialLine, initialColumn, initialEndLine, suspended, find, wrapLines = false, commentsReady,
-  onSelectionCommands,
+  onSelectionCommands, symbolJump, onCommentOpen,
 }: {
   file: WorkspaceFileContent;
   context?: FileContextActions;
+  symbolJump?: OutlineJump;
+  onCommentOpen?: (open: boolean) => void;
   onSelectionCommands?: (command: FileSelectionCommand | null) => void;
   commentsReady?: () => boolean;
   initialLine?: number;
@@ -250,10 +253,16 @@ export function FileSource({
   );
   const [selection, setSelection] = useState<SourceRange | null>(null);
   const [editingComment, setEditingComment] = useState(false);
+  useLayoutEffect(() => {
+    if (!editingComment) return;
+    onCommentOpen?.(true);
+    return () => onCommentOpen?.(false);
+  }, [editingComment, onCommentOpen]);
+  const [fromOutline, setFromOutline] = useState(false);
   const [jump, setJump] = useState(suspended ? undefined : initialLine);
   const [cursor, setCursor] = useState(jump && jump <= lines.length ? jump : 1);
   const complete = file.truncated && !file.content.endsWith('\n') ? lines.length - 1 : lines.length;
-  const referenceEnd = !selection && jump && jump <= complete && initialEndLine &&
+  const referenceEnd = !fromOutline && !selection && jump && jump <= complete && initialEndLine &&
     Number.isSafeInteger(initialEndLine) && initialEndLine > jump && initialEndLine <= 0xffff_ffff
     ? Math.min(initialEndLine, complete, jump + MAX_REFERENCE_LINES - 1) : undefined;
   const [column, setColumn] = useState(initialColumn);
@@ -279,6 +288,21 @@ export function FileSource({
     row.scrollIntoView?.({ block: 'center', inline: 'nearest' });
     (row.querySelector('button') ?? row).focus({ preventScroll: true });
   }, []);
+  // A symbol is a visual destination in this snapshot, never a quote,
+  // comment selection, path to follow or reason to re-read the file.
+  useLayoutEffect(() => {
+    if (!symbolJump || symbolJump.file !== file || suspended || editingComment || !symbolJump.current()) return;
+    const row = root.current?.children.item(symbolJump.line - 1);
+    if (!(row instanceof HTMLElement) || row.dataset.line !== String(symbolJump.line)) return;
+    setFromOutline(true);
+    setJump(symbolJump.line);
+    setCursor(symbolJump.line);
+    setColumn(symbolJump.column <= (lines[symbolJump.line - 1]?.length ?? 0) ? symbolJump.column : undefined);
+    row.scrollIntoView?.({ block: 'center', inline: 'nearest' });
+    const button = row.querySelector('button');
+    if (!button) row.tabIndex = -1;
+    (button ?? row).focus({ preventScroll: true });
+  }, [symbolJump]);
   const start = selection ? Math.min(selection.anchor, selection.focus) : 0;
   const end = selection ? Math.max(selection.anchor, selection.focus) : 0;
   const label = start === end ? String(start) : start + '–' + end;
@@ -319,6 +343,11 @@ export function FileSource({
   useLayoutEffect(() => {
     const previous = previousFile.current;
     previousFile.current = file;
+    if (fromOutline && previous !== file) {
+      setJump(undefined);
+      setColumn(undefined);
+      setFromOutline(false);
+    }
     if (previous.path === file.path && previous.content === file.content &&
         previous.truncated === file.truncated && previous.size === file.size) return;
     setJump(undefined);
@@ -356,7 +385,7 @@ export function FileSource({
       return (
         <div className="file-viewer-line" key={number} data-line={number} data-selected={selected || undefined}
           data-jump-range={referenceEnd !== undefined && jump !== undefined && number >= jump && number <= referenceEnd || undefined}
-          data-jump={jump === number && !selection || undefined} tabIndex={jump === number && !interactive ? -1 : undefined}>
+          data-jump={jump === number && (fromOutline || !selection) || undefined} tabIndex={jump === number && !interactive ? -1 : undefined}>
           {interactive ? (
             <button
               type="button"
@@ -389,7 +418,7 @@ export function FileSource({
         </div>
       );
     });
-  }, [lines, tokens, interactive, cursor, selection, start, end, jump, referenceEnd, reference, markers]);
+  }, [lines, tokens, interactive, cursor, selection, start, end, jump, fromOutline, referenceEnd, reference, markers]);
 
   function add() {
     if (!canAdd || !context) return;
@@ -402,8 +431,8 @@ export function FileSource({
       const code = root.current;
       if (!code || code.closest('[inert]') || event.isComposing || event.keyCode === 229 ||
           event.defaultPrevented || event.repeat ||
-          (event.target instanceof Element && event.target.closest('.file-find-bar')) ||
-          document.activeElement?.closest('.file-find-bar, .source-comments') ||
+          (event.target instanceof Element && event.target.closest('.file-find-bar, .file-outline')) ||
+          document.activeElement?.closest('.file-find-bar, .file-outline, .source-comments') ||
           getContextMenuRequest()) return;
       const commands = context?.commands;
       if (commands && onSelectionCommands && commands.matches(event)) {

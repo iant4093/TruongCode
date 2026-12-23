@@ -477,6 +477,29 @@ impl LspManager {
     /// The caller is responsible for permission and cancellation. No file
     /// outside this manager's physical workspace can be synchronized.
     pub async fn document_symbols(&self, path: &Path) -> Result<DocumentOutline, NavigationError> {
+        self.lookup_symbols(path, None).await
+    }
+
+    /// Look up an already authorized preview, refusing to synchronize a
+    /// different revision even if it changed during server initialization.
+    /// The path must be canonical. Preview text is only a comparison target,
+    /// never a replacement for the bytes read from the guarded file.
+    pub async fn preview_symbols(
+        &self,
+        path: &Path,
+        expected: &str,
+    ) -> Result<DocumentOutline, NavigationError> {
+        if !self.config.navigation_enabled {
+            return Err(NavigationError::Unsupported);
+        }
+        self.lookup_symbols(path, Some(expected)).await
+    }
+
+    async fn lookup_symbols(
+        &self,
+        path: &Path,
+        expected: Option<&str>,
+    ) -> Result<DocumentOutline, NavigationError> {
         if self.is_closed() {
             return Err(NavigationError::Unavailable);
         }
@@ -495,11 +518,18 @@ impl LspManager {
             // An authorized name might now point at another workspace file.
             return Err(NavigationError::Changed);
         }
+        if let Some(text) = expected {
+            if document.read().await.as_deref() != Some(text) {
+                return Err(NavigationError::Changed);
+            }
+        }
         let session = self
             .session(language, &document)
             .await
             .ok_or(NavigationError::Unavailable)?;
-        let result = session.document_symbols(&document, language_id).await;
+        let result = session
+            .document_symbols(&document, language_id, expected)
+            .await;
         if !session.is_alive() {
             self.retire(language, &session).await;
         }

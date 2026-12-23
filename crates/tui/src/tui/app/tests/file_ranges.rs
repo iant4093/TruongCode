@@ -265,3 +265,72 @@ async fn literal_hash_paths_and_fresh_rows_survive_range_reranking_without_impli
     assert!(endpoint.turn_requests().is_empty());
     endpoint.shutdown();
 }
+
+#[tokio::test]
+async fn typing_an_excerpt_suffix_reuses_the_walk_and_ranks_the_latest_literal_file() {
+    let endpoint = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        fixture.write_global_config("[permissions]\nread='ask'\n");
+        let mut host = test_host(&fixture).await;
+        if mini {
+            host.state.mini_replay = Some(10);
+            host.options.mini_replay = Some(10);
+            host.options.mini_scrollback = true;
+        }
+        for name in ["notes.txt", "notes.txt#1", "notes.txt#12", "q/notes.txt"] {
+            fixture.write_workspace_file(name, "not read");
+        }
+        // On this current-thread executor the worker can't start until we
+        // actually yield, regardless of how slowly this test types.
+        let id = query(&mut host, "Check @notes.txt#1");
+        let (_, access) = host.file_index.active().unwrap();
+        for code in [KeyCode::Char('2'), KeyCode::Char('-'), KeyCode::Backspace] {
+            let _ = press_key(&mut host.state, code);
+            host.sync_file_search();
+            assert_eq!(host.file_index.active().unwrap().0, id);
+            assert!(!access.cancelled());
+        }
+        finish(&mut host).await;
+        assert_eq!(selected_path(&host), "notes.txt#12");
+        assert!(!paths(&host).contains(&"notes.txt#1"));
+        draw(&mut host, 100, 20);
+        key(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.composer.text(), "Check notes.txt#12 ");
+        assert!(host.state.pending_permission.is_none());
+
+        let first = query(&mut host, "Read @notes.txt#3");
+        for ch in "-14".chars() {
+            let _ = press_key(&mut host.state, KeyCode::Char(ch));
+            host.sync_file_search();
+            assert_eq!(host.file_index.active().unwrap().0, first);
+        }
+        finish(&mut host).await;
+        draw(&mut host, 100, 20);
+        key(&mut host, KeyCode::Enter).await;
+        assert_lines(&host, "notes.txt#3-14");
+    }
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn range_walk_never_survives_a_new_base_or_programmatic_replacement() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    query(&mut host, "@file#");
+    let (first, old) = host.file_index.active().unwrap();
+    let _ = press_key(&mut host.state, KeyCode::Char('x'));
+    host.sync_file_search();
+    let (second, next) = host.file_index.active().unwrap();
+    assert_ne!(first, second);
+    assert!(old.cancelled());
+    assert_ne!(second, query(&mut host, "@file#3"));
+    assert!(next.cancelled());
+    let (third, latest) = host.file_index.active().unwrap();
+    assert_ne!(third, query(&mut host, "@file#39"));
+    assert!(latest.cancelled());
+    host.file_index.cancel();
+    endpoint.shutdown();
+}

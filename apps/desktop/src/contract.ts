@@ -4411,6 +4411,32 @@ export interface WorkspaceFileContent {
   content: string;
   /** Bounded display-only extraction from a supported Office package. */
   office?: OfficePreview;
+  /** Present only for an eligible normal viewer read. Never persist or reuse on another snapshot. */
+  outline_ticket?: string;
+}
+
+export interface FileSymbol {
+  name: string;
+  kind: string;
+  depth: number;
+  line: number;
+  column: number;
+  end_line: number;
+}
+
+export interface FileSymbols {
+  symbols: FileSymbol[];
+  truncated: boolean;
+}
+
+export function workspaceFileSymbols(
+  ticket: string, path: string, expectedWorkspace: string, request: FileSearchRequest,
+): Promise<FileSymbols> {
+  return invoke<FileSymbols>('workspace_file_symbols', { ticket, path, expectedWorkspace, request });
+}
+
+export function cancelWorkspaceFileSymbols(request: FileSearchRequest): Promise<void> {
+  return invoke<void>('cancel_workspace_file_symbols', { request });
 }
 
 /** Quick Open (⌘P): bounded, .gitignore-aware workspace file search. */

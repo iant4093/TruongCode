@@ -19524,11 +19524,15 @@ export function App() {
   }, [state.phase, state.view]);
 
   // While a modal is open the app frame is inert, so the browser blurs the
-  // previously focused control. When the permission dialog closes, put focus
-  // back in the composer (the natural next action).
+  // previously focused control. A reader behind the approval remains modal
+  // and can restore its own active control when the dialog closes.
   useEffect(() => {
     if (lastPermissionIdRef.current !== null && permissionId === null && !ref.current.sessionJobs) {
-      update((s) => ({ ...s, focusSignal: s.focusSignal + 1 }));
+      if (!ref.current.fileViewerOpen) update((s) => ({ ...s, focusSignal: s.focusSignal + 1 }));
+      else if (document.activeElement === document.body) {
+        document.querySelector<HTMLElement>('.file-viewer-layer:not([inert]) .file-viewer-close')
+          ?.focus({ preventScroll: true });
+      }
     }
     lastPermissionIdRef.current = permissionId;
   }, [permissionId, update]);
@@ -21407,6 +21411,9 @@ export function App() {
               initialEndLine={state.fileViewerEndLine}
               initialHeading={state.fileViewerHeading?.file ? state.fileViewerHeading.heading : undefined}
               currentFile={currentFileLink}
+              outlineSession={board.activeSession?.parent_id === null && board.activeSession.id === board.activeSessionId
+                ? board.activeSession.id : undefined}
+              outlinePermission={!activeSecretRequest && board.permissions.length === 1 ? permissionRequest : null}
               onOpenPreviewLink={openPreviewLink}
               onHeadingHandled={() => update((s) => s.fileViewerHeading === state.fileViewerHeading
                 ? { ...s, fileViewerHeading: undefined } : s)}

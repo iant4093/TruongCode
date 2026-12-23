@@ -1,5 +1,34 @@
 import { expect, it } from 'vitest';
-import { filePaths, matchesFileLabel } from '../lib/filePathCopy';
+import type { WorkspaceFileContent } from '../contract';
+import { completeFileText, filePaths, matchesFileLabel } from '../lib/filePathCopy';
+
+const documentFile = (content: string): WorkspaceFileContent => ({
+  path: 'src/test.ts', dir: 'src', name: 'test.ts', language: 'TypeScript', extension: 'ts',
+  content, binary: false, truncated: false, size: new TextEncoder().encode(content).length, mtime_ms: 0,
+});
+
+it('uses the byte-checked snapshot, retaining raw source, Unicode, a BOM and line endings', () => {
+  for (const content of ['\ufeff<script>🌒</script>  \r\n', '  \r\t', '👋'.repeat(128 * 1024)]) {
+    const file = documentFile(content);
+    for (const kind of ['none', 'markdown', 'mermaid', 'html', 'table'] as const) {
+      expect(completeFileText(file, kind)).toBe(content);
+    }
+    expect(completeFileText({ ...file, size: file.size - 1 }, 'none')).toBeNull();
+  }
+});
+
+it('withholds partial, empty, malformed, binary, Office and media content', () => {
+  const file = documentFile('abc');
+  for (const kind of ['office', 'image', 'audio', 'video', 'pdf'] as const) {
+    expect(completeFileText(file, kind)).toBeNull();
+  }
+  for (const changes of [
+    documentFile(''), documentFile('\ud800'), documentFile('a'.repeat(9000) + '\0'),
+    documentFile('x'.repeat(512 * 1024 + 1)), { size: 3.5 }, { size: NaN }, { size: 4 },
+    { size: 2 }, { truncated: true }, { binary: true },
+    { office: { kind: 'document' as const, sections: [], truncated: false } },
+  ]) expect(completeFileText({ ...file, ...changes }, 'none')).toBeNull();
+});
 
 it.each([
   ['/', '/src/工具 box.ts'],

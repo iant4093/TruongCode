@@ -378,6 +378,7 @@ impl AppRuntime {
     pub(crate) fn disconnect_reviews(&self, closing: bool) {
         let previous = self.review_window.fetch_add(1, Ordering::AcqRel);
         let clear = move |state: &mut Inner| {
+            state.outlines.disconnect(previous);
             if state
                 .pending_import
                 .as_ref()

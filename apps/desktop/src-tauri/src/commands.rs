@@ -2087,10 +2087,41 @@ pub(crate) fn cancel_workspace_file_search<R: tauri::Runtime>(
     state.file_searches.cancel(webview.label(), request)
 }
 
+/// Only a user-requested outline can start the trusted language server.
+#[tauri::command]
+pub(crate) async fn workspace_file_symbols<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    ticket: uuid::Uuid,
+    path: String,
+    expected_workspace: String,
+    request: crate::session_search::SearchRequest,
+) -> Result<opencode_integrations::lsp::DocumentOutline, String> {
+    if webview.label() != "main" {
+        return Err("Open the file in the main window.".into());
+    }
+    state
+        .viewer_symbols(ticket, &path, &expected_workspace, request)
+        .await
+}
+
+#[tauri::command]
+pub(crate) fn cancel_workspace_file_symbols<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    request: crate::session_search::SearchRequest,
+) -> Result<(), String> {
+    if webview.label() != "main" {
+        return Err("Use the main window to cancel a lookup.".into());
+    }
+    state.outline_requests.cancel(webview.label(), request)
+}
+
 /// T17 read-only file viewer: read a workspace-relative file (path-guarded,
 /// size-capped, binary-safe).
 #[tauri::command]
 pub async fn read_workspace_file<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
     state: State<'_, Arc<AppRuntime>>,
     path: String,
@@ -2102,7 +2133,9 @@ pub async fn read_workspace_file<R: tauri::Runtime>(
         if terminal.is_some() || expected_workspace.is_some() {
             return Err("Choose a single file source.".into());
         }
-        return state.read_viewer_file(&path, &workspace).await;
+        return state
+            .read_viewer_file(&path, &workspace, webview.label() == "main")
+            .await;
     }
     let Some(link) = terminal else {
         return state

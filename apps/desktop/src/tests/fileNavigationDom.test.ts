@@ -140,6 +140,79 @@ async function pickerKey(key: string, init: KeyboardEventInit = {}) {
   await act(async () => { await vi.dynamicImportSettled(); });
 }
 
+it.each(['allow', 'deny', 'unrelated'])(
+  'keeps an idle viewer lookup alive only for its own read approval (%s)', async mode => {
+    const ticket = '33333333-3333-4333-8333-333333333333';
+    const path = 'src/lines.rs';
+    const request = {
+      id: 'outline-read', action: 'read', session_id: SESSION_ID,
+      target: '/work/demo/' + (mode === 'unrelated' ? 'other.rs' : path),
+      description: 'Send the displayed source to its configured local language server to list symbols.',
+    } as const;
+    const decision = mode === 'allow' ? 'allow' : 'deny';
+    let complete!: () => void;
+    let acknowledge!: () => void;
+    const normal = bridge.invoke.getMockImplementation()!;
+    bridge.invoke.mockImplementation((name, args) => {
+      if (name === 'workspace_file_symbols') return new Promise((resolve, reject) => {
+        complete = () => mode === 'deny'
+          ? reject('Reading this file for a symbol lookup was not approved.')
+          : resolve({ symbols: [{ name: 'three', line: 3, column: 1, end_line: 3, depth: 0, kind: 'method' }], truncated: false });
+      });
+      if (name === 'cancel_workspace_file_symbols') return Promise.resolve();
+      if (name === 'reply_permission') return new Promise(resolve => {
+        acknowledge = () => {
+          bridge.agent?.({ payload: { type: 'permission_resolved', request_id: request.id, decision } });
+          resolve(true);
+        };
+      });
+      return normal(name, args);
+    });
+    bridge.read.mockImplementation(async (name: string) => ({ ...source(name), outline_ticket: ticket }));
+    const lookups = () => bridge.invoke.mock.calls.filter(([name]) => name === 'workspace_file_symbols');
+    const cancels = () => bridge.invoke.mock.calls.filter(([name]) => name === 'cancel_workspace_file_symbols');
+    const replies = () => bridge.invoke.mock.calls.filter(([name]) => name === 'reply_permission');
+    await mount('[Source](src/lines.rs)');
+    await activate(link);
+    expect(lookups()).toHaveLength(0);
+    await activate('.file-outline-toggle');
+    expect(lookups()).toHaveLength(0);
+    expect(container.querySelector('.file-outline')?.textContent).toContain('local language server');
+    await activate('.file-outline button.button');
+    expect(lookups()).toEqual([['workspace_file_symbols', {
+      path, expectedWorkspace: '/work/demo', ticket, request: { consumer: expect.any(String), sequence: 1 },
+    }]]);
+    await act(async () => bridge.agent?.({ payload: { type: 'permission_requested', request } }));
+    expect(container.querySelector('.permission-dialog')).not.toBeNull();
+    expect(container.querySelector('.file-viewer-layer[inert]')).not.toBeNull();
+    expect(replies()).toHaveLength(0);
+    if (mode === 'unrelated') {
+      expect(cancels()).toEqual([['cancel_workspace_file_symbols', { request: lookups()[0]![1].request }]]);
+    } else expect(cancels()).toHaveLength(0);
+    await activate('[data-decision="' + decision + '"]');
+    expect(replies()).toEqual([['reply_permission', { requestId: request.id, decision }]]);
+    // The native reply may settle before permission_resolved reaches React.
+    await act(async () => complete());
+    expect(container.querySelector('.file-outline [role="option"]')).toBeNull();
+    await act(async () => acknowledge());
+    expect(container.querySelector('.permission-dialog')).toBeNull();
+    expect(container.querySelector('.file-viewer-layer')?.contains(document.activeElement)).toBe(true);
+    if (mode === 'allow') {
+      expect(document.activeElement?.getAttribute('aria-label')).toBe('Filter file symbols');
+      await activate('.file-outline [role="option"]');
+      expect(document.activeElement?.getAttribute('aria-label')).toBe('Select line 3');
+      expect(container.querySelector('[data-selected].file-viewer-line')).toBeNull();
+    } else if (mode === 'deny') {
+      expect(container.querySelector('.file-outline [role="alert"]')?.textContent).toContain('not approved');
+    } else expect(container.querySelector('.file-outline')).toBeNull();
+    expect(bridge.read).toHaveBeenCalledExactlyOnceWith(path);
+    expect(lookups()).toHaveLength(1);
+    expect(cancels()).toHaveLength(mode === 'unrelated' ? 1 : 0);
+    expect(JSON.stringify(localStorage)).not.toContain(ticket);
+    expect(bridge.invoke.mock.calls.some(([cmd]) => cmd === 'send_prompt')).toBe(false);
+  },
+);
+
 it('scopes the rebound command palette to the selected source lines and stages one quote without sending', async () => {
   localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ keymapOverrides: { commandPalette: ['F2'] } }));
   await mount('[Source](src/lines.rs#L2-L3)');

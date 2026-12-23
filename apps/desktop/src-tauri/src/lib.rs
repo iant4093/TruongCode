@@ -617,6 +617,8 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             commands::cancel_session_search,
             search_workspace_files,
             commands::cancel_workspace_file_search,
+            commands::workspace_file_symbols,
+            commands::cancel_workspace_file_symbols,
             read_workspace_file,
             read_workspace_media,
             workspace_file_stat,

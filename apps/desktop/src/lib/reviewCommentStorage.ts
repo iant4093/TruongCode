@@ -5,10 +5,16 @@ import {
   REVIEW_COMMENTS_VERSION, nextReviewCommentId, reviewThreadRootId, type ReviewComment, type ReviewCommentStorage,
 } from './reviewComments';
 import { withReviewRevision, type ReviewRevision } from './reviewCommentRevision';
+import {
+  recoverReviewComments, REVIEW_BACKUP_KEY, reviewRecovery, savedReviewBackup, type ReviewRecovery,
+} from './reviewRecovery';
 
 const messages = {
   conflict: 'This thread changed in another window. Your changes were not saved. Cancel any open edit and review the latest comments.',
   damaged: 'Some saved comments could not be read. No changes were written.',
+  unreadable: 'Saved comments are unreadable. Your change has not been saved.',
+  backup: 'Could not verify the backup or restore saved comments. Your change is still pending.',
+  recovered: 'Backup saved on this device. Retry your change to save it.',
   receipt: 'Comments changed in another window or the saved revision is missing. Review the saved comments before trying again.',
   busy: 'Could not lock saved comments. Try again.',
   full: REVIEW_COMMENT_ERRORS.limit,
@@ -17,7 +23,7 @@ const messages = {
 type Problem = keyof typeof messages;
 type Mismatch = { observed?: string; revision?: string };
 type WriteResult =
-  | { ok: false; problem: Problem; mismatch?: Mismatch }
+  | { ok: false; problem: Problem; mismatch?: Mismatch; recovery?: ReviewRecovery }
   | { ok: true; comments: ReviewComment[]; durable: ReviewComment[] };
 type Commit = (comments: ReviewComment[]) => boolean;
 
@@ -72,6 +78,10 @@ export function writeReviewChanges(
   try {
     storage = target ?? window.localStorage;
     latest = readLocal(storage);
+    if (latest.malformed) {
+      const recovery = reviewRecovery(storage, latest, receipt?.observed);
+      if (recovery) return { ok: false, problem: 'unreadable', recovery };
+    }
     if (latest.blocked) return damaged;
   } catch {
     return { ok: true, comments: desired, durable: base };
@@ -136,18 +146,36 @@ export function useReviewCommentStorage(scope: object | null, editor: Editor | n
   const pending = useRef<AbortController | null>(null);
   const [problem, warn] = useState<Problem | null>(null);
   const [mismatch, setMismatch] = useState<Mismatch | null>(null);
+  const [recovery, setRecovery] = useState<ReviewRecovery | null>(null);
+  const [confirming, setConfirming] = useState(false);
+  const [hasBackup, setHasBackup] = useState(() => savedReviewBackup() !== null);
   const [busy, setBusy] = useState(false);
   const editing = !!editor || !!deletion;
 
   useLayoutEffect(() => {
     owner.current = scope;
     setBusy(false);
+    setRecovery(null);
+    setConfirming(false);
+    warn(previous => previous === 'unreadable' || previous === 'recovered' || previous === 'backup' ? null : previous);
     return () => {
       owner.current = null;
       pending.current?.abort();
       pending.current = null;
     };
   }, [scope]);
+
+  useEffect(() => {
+    const changed = (event: StorageEvent) => {
+      if (event.key === null || event.key === REVIEW_BACKUP_KEY) setHasBackup(savedReviewBackup() !== null);
+      if (event.key === null || event.key === KEY || event.key === LEGACY) {
+        setRecovery(null);
+        setConfirming(false);
+      }
+    };
+    window.addEventListener('storage', changed);
+    return () => window.removeEventListener('storage', changed);
+  }, []);
 
   useEffect(() => {
     if (editing || busy || current.current !== durable.current) return;
@@ -214,7 +242,9 @@ export function useReviewCommentStorage(scope: object | null, editor: Editor | n
     serialize(receipt => action(next => {
       const result = writeReviewChanges(durable.current, next, editor?.commentId ?? editor?.parentId ?? deletion,
         undefined, receipt);
+      setConfirming(false);
       if (!result.ok) {
+        setRecovery(result.recovery ?? null);
         setMismatch(result.mismatch ?? null);
         warn(result.problem);
         return false;
@@ -222,10 +252,22 @@ export function useReviewCommentStorage(scope: object | null, editor: Editor | n
       current.current = result.comments;
       durable.current = result.durable;
       show(result.comments);
+      setRecovery(null);
       setMismatch(null);
       warn(result.comments === result.durable ? null : 'storage');
       return true;
     }));
+  }
+
+  function recover() {
+    if (!recovery || !confirming) return;
+    serialize(receipt => {
+      const result = recoverReviewComments(recovery, durable.current, receipt);
+      setHasBackup(savedReviewBackup() !== null);
+      setConfirming(false);
+      if (result !== 'backup') setRecovery(null);
+      warn(result);
+    });
   }
 
   function repair() {
@@ -243,5 +285,10 @@ export function useReviewCommentStorage(scope: object | null, editor: Editor | n
   return {
     comments, current, write, busy, warning: problem && messages[problem],
     repair: mismatch && !editing ? repair : null,
+    recovery: recovery && {
+      source: recovery, count: durable.current.length, confirming, setConfirming, recover,
+      allowed: !recovery.fallbackBlocked && (!recovery.fallback || sameCommentRows(recovery.fallback, durable.current)),
+    },
+    hasBackup, recovered: problem === 'recovered',
   };
 }

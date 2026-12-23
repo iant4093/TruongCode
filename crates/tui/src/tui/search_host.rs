@@ -5,7 +5,7 @@ use std::{
     cmp::Reverse,
     collections::VecDeque,
     hash::{BuildHasher, RandomState},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -19,7 +19,7 @@ use super::{
 };
 use crate::tui::{
     completions::{
-        included_now, initial_files, search_files, FileMatch, MAX_COMPLETION_ITEMS,
+        included_now, initial_files, search_files_with_range, FileMatch, MAX_COMPLETION_ITEMS,
         MAX_WORKSPACE_FILES, METADATA_CHECK_BUDGET,
     },
     editor,
@@ -125,9 +125,37 @@ pub(super) struct Index {
     pub(super) directories: super::directory::Directories,
 }
 
+/// The worker takes the query exactly once, after walking and before
+/// ranking. From then on a new edit must start a new lookup. No lock is
+/// held during a walk, ranking, policy check, event send or await.
+#[derive(Clone)]
+struct PendingRange(Arc<Mutex<Option<String>>>);
+
+impl PendingRange {
+    fn new(query: &str) -> Self {
+        Self(Arc::new(Mutex::new(Some(query.to_owned()))))
+    }
+
+    fn revise(&self, query: &str) -> bool {
+        let Ok(mut pending) = self.0.lock() else {
+            return false;
+        };
+        let Some(current) = pending.as_mut() else {
+            return false;
+        };
+        query.clone_into(current);
+        true
+    }
+
+    fn take(&self) -> Option<String> {
+        self.0.lock().ok()?.take()
+    }
+}
+
 struct Search {
     id: Uuid,
     target: Target,
+    latest: PendingRange,
     access: Access,
     task: AbortHandle,
 }
@@ -437,6 +465,17 @@ impl Host {
             if active.target == target {
                 return;
             }
+            if target.continues_walk(&active.target, &self.state.file_menu)
+                && !active.access.cancelled()
+                && self.file_owner(&target)
+                && active.latest.revise(&target.query)
+            {
+                if let Some(search) = self.file_index.active.as_mut() {
+                    search.target = target;
+                    self.state.file_menu.status = Status::Searching;
+                    return;
+                }
+            }
             self.file_index.cancel();
             self.state.file_menu.status = Status::Idle;
         }
@@ -498,6 +537,8 @@ impl Host {
         let sender = self.bg_tx.clone();
         let worker = access.clone();
         let query = target.query.clone();
+        let latest = PendingRange::new(&query);
+        let final_query = latest.clone();
         let folder = target.folder.clone();
         let listing = self.file_index.directories.listing.clone();
         let policy = listing.as_ref().map(|_| self.directory_policy());
@@ -518,7 +559,13 @@ impl Host {
                     files.truncate(MAX_COMPLETION_ITEMS);
                     Some((files, false))
                 } else {
-                    Some(search_files(&scoped, &query, folder.as_deref(), &seeds))
+                    Some(search_files_with_range(
+                        &scoped,
+                        &query,
+                        folder.as_deref(),
+                        &seeds,
+                        || final_query.take(),
+                    ))
                 }
             })
             .await
@@ -532,6 +579,7 @@ impl Host {
         self.file_index.active = Some(Search {
             id,
             target,
+            latest,
             access,
             task: task.abort_handle(),
         });
@@ -834,6 +882,17 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suffix_can_change_right_until_ranking_freezes_the_final_query() {
+        let pending = PendingRange::new("a.txt#3");
+        let worker = pending.clone();
+        assert!(pending.revise("a.txt#3-"));
+        assert!(pending.revise("a.txt#3-9"));
+        assert_eq!(worker.take().as_deref(), Some("a.txt#3-9"));
+        assert!(!pending.revise("a.txt#3-91"));
+        assert!(worker.take().is_none());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn metadata_deadline_rejects_blocked_and_already_completed_late_results() {

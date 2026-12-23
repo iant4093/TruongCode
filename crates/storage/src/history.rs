@@ -19,17 +19,11 @@
 //!   stay paired because the whole turn is copied. The source session is never
 //!   modified; snapshots and subagent children are not copied (same as the
 //!   whole-session fork).
-//! * **Rewind** ([`SqliteRepository::plan_rewind_to_message`] +
-//!   [`SqliteRepository::apply_rewind`]) removes the selected message's turn
-//!   and everything after it, and restores the workspace to the state at the
-//!   **start** of that turn: the earliest snapshot row (by transcript position
-//!   of its `message_id`, ties broken by insertion order) that belongs to the
-//!   removed span. Snapshot rows owned by removed messages are deleted so the
-//!   review baseline and undo history only cover what remains; hidden Git
-//!   objects are left in place (no migration, no gc). When the removed span has
-//!   no snapshot the workspace is left untouched. The database rewrite is one
-//!   transaction applied only after a successful workspace restore, and a plan
-//!   whose transcript tail changed in the meantime is refused as stale.
+//! * **Rewind** ([`SqliteRepository::review_rewind`] +
+//!   [`crate::snapshots::GitSnapshotManager::rewind`]) removes the selected
+//!   turn and every later turn. Every affected file uses its own earliest
+//!   pre-edit tree in that span. Unrelated paths and hidden Git objects are
+//!   retained. The checked transcript rewrite and file changes succeed together.
 
 use std::collections::HashMap;
 
@@ -107,6 +101,13 @@ fn review_messages(
     if parts > 100_000 || bytes > 128 * 1024 * 1024 {
         return Err(HistoryError::ForkTooLarge);
     }
+    history_revision(db, session)
+}
+
+fn history_revision(
+    db: &rusqlite::Connection,
+    session: Uuid,
+) -> Result<(blake3::Hash, Vec<Message>), HistoryError> {
     let messages = load_messages_on(db, session)?;
     let mut digest = blake3::Hasher::new();
     // A message can be rewritten under the same id, even within the same
@@ -185,7 +186,7 @@ pub struct RewindOutcome {
     pub removed_snapshots: usize,
     /// Restored snapshot id, when the removed span had one.
     pub restored_snapshot_id: Option<Uuid>,
-    /// Workspace-relative files recorded by that snapshot.
+    /// Workspace-relative files, in first-touch order for a checked rewind.
     pub restored_files: Vec<String>,
 }
 
@@ -533,6 +534,20 @@ impl SqliteRepository {
         ))
     }
 
+    /// Bind a rewind to the exact primary chat, its ordered history and its
+    /// snapshots. Hand the opaque result to [`crate::snapshots::GitSnapshotManager::rewind`].
+    pub fn review_rewind(
+        &self,
+        expected: &SessionRecord,
+        message_id: Uuid,
+    ) -> Result<RewindReview, HistoryError> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        let review = RewindReview::read(&transaction, expected, message_id)?;
+        transaction.commit()?;
+        Ok(review)
+    }
+
     /// Plan a rewind to the start of the turn that contains `message_id`.
     ///
     /// Read-only. Resolves the turn boundary, lists the messages and snapshot
@@ -540,9 +555,9 @@ impl SqliteRepository {
     /// earliest snapshot (in transcript order of its `message_id`) owned by a
     /// removed message, with ties broken by insertion order. Snapshots whose
     /// `message_id` is not part of the transcript at all are treated as
-    /// removed-span leftovers: they are pruned but never restored. The caller
-    /// restores [`RewindPlan::restore_snapshot`] (when present) and then calls
-    /// [`SqliteRepository::apply_rewind`].
+    /// removed-span leftovers: they are pruned but never restored. This
+    /// metadata-only plan lists just the first snapshot. For a workspace
+    /// restore use [`SqliteRepository::review_rewind`] instead.
     pub fn plan_rewind_to_message(
         &self,
         session_id: Uuid,
@@ -551,48 +566,9 @@ impl SqliteRepository {
         let connection = self.lock()?;
         ensure_session_exists(&connection, session_id)?;
         let messages = load_messages_on(&connection, session_id)?;
-        let turn = locate_turn(&messages, message_id).ok_or(HistoryError::MessageNotInSession {
-            session_id,
-            message_id,
-        })?;
-        let removed_message_ids: Vec<Uuid> = messages[turn.start..]
-            .iter()
-            .map(|message| message.id)
-            .collect();
-        let index_by_id: HashMap<Uuid, usize> = messages
-            .iter()
-            .enumerate()
-            .map(|(index, message)| (message.id, index))
-            .collect();
         let snapshots = load_snapshots_oldest_first_on(&connection, session_id)?;
-
-        let mut removed_snapshots = Vec::new();
-        let mut restore_snapshot: Option<SnapshotRecord> = None;
-        let mut restore_index: Option<usize> = None;
-        for snapshot in snapshots {
-            let index = index_by_id.get(&snapshot.message_id).copied();
-            let removed = match index {
-                Some(index) => index >= turn.start,
-                None => true,
-            };
-            if !removed {
-                continue;
-            }
-            if let Some(index) = index {
-                if restore_index.is_none_or(|current| index < current) {
-                    restore_index = Some(index);
-                    restore_snapshot = Some(snapshot.clone());
-                }
-            }
-            removed_snapshots.push(snapshot.id);
-        }
-        Ok(RewindPlan {
-            session_id,
-            turn,
-            removed_message_ids,
-            removed_snapshots,
-            restore_snapshot,
-        })
+        let (plan, _) = rewind_span(session_id, message_id, &messages, snapshots)?;
+        Ok(plan)
     }
 
     /// Apply a planned rewind to the database in one transaction.
@@ -620,39 +596,186 @@ impl SqliteRepository {
             return Err(HistoryError::StalePlan);
         }
 
-        for snapshot_id in &plan.removed_snapshots {
-            transaction.execute(
-                "DELETE FROM snapshots WHERE id = ?1 AND session_id = ?2",
-                params![snapshot_id.to_string(), plan.session_id.to_string()],
-            )?;
-        }
-        for message_id in &plan.removed_message_ids {
-            transaction.execute(
-                "DELETE FROM messages WHERE id = ?1 AND session_id = ?2",
-                params![message_id.to_string(), plan.session_id.to_string()],
-            )?;
-        }
-        let updated_at = now_millis().max(session.updated_at.saturating_add(1));
-        transaction.execute(
-            "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
-            params![updated_at, plan.session_id.to_string()],
-        )?;
+        let outcome = remove_span(&transaction, plan, session)?;
         transaction.commit()?;
+        Ok(outcome)
+    }
+}
 
-        let mut updated = session;
-        updated.updated_at = updated_at;
-        Ok(RewindOutcome {
-            session: updated,
-            removed_messages: plan.removed_message_ids.len(),
-            removed_snapshots: plan.removed_snapshots.len(),
-            restored_snapshot_id: plan.restore_snapshot.as_ref().map(|snapshot| snapshot.id),
-            restored_files: plan
-                .restore_snapshot
-                .as_ref()
-                .map(|snapshot| snapshot.files.clone())
-                .unwrap_or_default(),
+/// A checked, one-use rewind. Only matching snapshots in the discarded
+/// transcript are eligible to restore files. No message bodies are retained.
+#[derive(PartialEq)]
+pub struct RewindReview {
+    pub(crate) source: SessionRecord,
+    pub(crate) records: Vec<SnapshotRecord>,
+    message: Uuid,
+    plan: RewindPlan,
+    revision: blake3::Hash,
+}
+
+impl RewindReview {
+    fn read(
+        db: &rusqlite::Connection,
+        expected: &SessionRecord,
+        message: Uuid,
+    ) -> Result<Self, HistoryError> {
+        if expected.parent_id.is_some()
+            || select_session(db, expected.id)?.as_ref() != Some(expected)
+        {
+            return Err(HistoryError::StalePlan);
+        }
+        let (history, messages) = history_revision(db, expected.id)?;
+        let snapshots = load_snapshots_oldest_first_on(db, expected.id)?;
+        let mut digest = blake3::Hasher::new();
+        digest.update(history.as_bytes());
+        let archived: bool = db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM session_archives WHERE session_id=?1 AND archived=1)",
+            [expected.id.to_string()],
+            |row| row.get(0),
+        )?;
+        digest.update(&[u8::from(archived)]);
+        serde_json::to_writer(
+            &mut digest,
+            &crate::session_agents::get_agent(db, expected.id)?,
+        )
+        .map_err(StorageError::from)?;
+        serde_json::to_writer(&mut digest, &snapshots).map_err(StorageError::from)?;
+        let (plan, records) = rewind_span(expected.id, message, &messages, snapshots)?;
+        // A worker can contribute an edit only to its original primary
+        // chat. Bind the link and child identity, never its private transcript.
+        if !records.is_empty() && db.table_exists(None, "worker_edits")? {
+            let owner = expected.id.to_string();
+            let mut links = db.prepare(
+                "SELECT e.child,c.parent_id,c.workspace_path,c.created_at FROM worker_edits e
+             LEFT JOIN sessions c ON c.id=e.child WHERE e.snapshot_id=?1",
+            )?;
+            for record in &records {
+                if let Some(row) = links.query([record.id.to_string()])?.next()? {
+                    let child: String = row.get(0)?;
+                    if row.get::<_, Option<String>>(1)?.as_deref() != Some(owner.as_str())
+                        || row.get::<_, String>(2)? != expected.workspace_path
+                    {
+                        return Err(HistoryError::StalePlan);
+                    }
+                    serde_json::to_writer(&mut digest, &(record.id, child, row.get::<_, i64>(3)?))
+                        .map_err(StorageError::from)?;
+                }
+            }
+        }
+        Ok(Self {
+            source: expected.clone(),
+            message,
+            records,
+            plan,
+            revision: digest.finalize(),
         })
     }
+
+    pub(crate) fn stage(
+        &self,
+        transaction: &rusqlite::Transaction<'_>,
+    ) -> Result<RewindOutcome, HistoryError> {
+        if &Self::read(transaction, &self.source, self.message)? != self {
+            return Err(HistoryError::StalePlan);
+        }
+        remove_span(transaction, &self.plan, self.source.clone())
+    }
+}
+
+fn rewind_span(
+    session_id: Uuid,
+    message_id: Uuid,
+    messages: &[Message],
+    snapshots: Vec<SnapshotRecord>,
+) -> Result<(RewindPlan, Vec<SnapshotRecord>), HistoryError> {
+    let turn = locate_turn(messages, message_id).ok_or(HistoryError::MessageNotInSession {
+        session_id,
+        message_id,
+    })?;
+    let removed_message_ids: Vec<Uuid> = messages[turn.start..]
+        .iter()
+        .map(|message| message.id)
+        .collect();
+    let index_by_id: HashMap<Uuid, usize> = messages
+        .iter()
+        .enumerate()
+        .map(|(index, message)| (message.id, index))
+        .collect();
+
+    let mut removed_snapshots = Vec::new();
+    let mut ordered = Vec::new();
+    for snapshot in snapshots {
+        if let Some(&index) = index_by_id.get(&snapshot.message_id) {
+            if index < turn.start {
+                continue;
+            }
+            removed_snapshots.push(snapshot.id);
+            ordered.push((index, snapshot));
+        } else {
+            // Orphans still leave the undo stack, but their paths must
+            // never influence the workspace.
+            removed_snapshots.push(snapshot.id);
+        }
+    }
+    // Stable sort retains capture order (including same-ms ties) within
+    // a message while giving transcript chronology precedence over clocks.
+    ordered.sort_by_key(|(index, _)| *index);
+    let records: Vec<_> = ordered.into_iter().map(|(_, record)| record).collect();
+    let plan = RewindPlan {
+        session_id,
+        turn,
+        removed_message_ids,
+        removed_snapshots,
+        restore_snapshot: records.first().cloned(),
+    };
+    Ok((plan, records))
+}
+
+fn remove_span(
+    transaction: &rusqlite::Transaction<'_>,
+    plan: &RewindPlan,
+    session: SessionRecord,
+) -> Result<RewindOutcome, HistoryError> {
+    for snapshot_id in &plan.removed_snapshots {
+        if transaction.execute(
+            "DELETE FROM snapshots WHERE id = ?1 AND session_id = ?2",
+            params![snapshot_id.to_string(), plan.session_id.to_string()],
+        )? != 1
+        {
+            return Err(HistoryError::StalePlan);
+        }
+    }
+    for message_id in &plan.removed_message_ids {
+        if transaction.execute(
+            "DELETE FROM messages WHERE id = ?1 AND session_id = ?2",
+            params![message_id.to_string(), plan.session_id.to_string()],
+        )? != 1
+        {
+            return Err(HistoryError::StalePlan);
+        }
+    }
+    let updated_at = now_millis().max(session.updated_at.saturating_add(1));
+    if transaction.execute(
+        "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
+        params![updated_at, plan.session_id.to_string()],
+    )? != 1
+    {
+        return Err(HistoryError::StalePlan);
+    }
+
+    let mut updated = session;
+    updated.updated_at = updated_at;
+    Ok(RewindOutcome {
+        session: updated,
+        removed_messages: plan.removed_message_ids.len(),
+        removed_snapshots: plan.removed_snapshots.len(),
+        restored_snapshot_id: plan.restore_snapshot.as_ref().map(|snapshot| snapshot.id),
+        restored_files: plan
+            .restore_snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.files.clone())
+            .unwrap_or_default(),
+    })
 }
 
 #[cfg(test)]

@@ -125,6 +125,51 @@ describe('copyToClipboard', () => {
     expect(area.remove).toHaveBeenCalled();
   });
 
+  it('passes exact text to the async API but never copies a normalized fallback value', async () => {
+    const text = 'x\r\ny  \r';
+    const writeText = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('blocked'));
+    const area = {
+      get value() { return text.replace(/\r\n?/g, '\n'); },
+      set value(_value: string) { /* A browser textarea normalizes newlines. */ },
+      remove: vi.fn(), focus: vi.fn(),
+    };
+    const page = { createElement: vi.fn(() => area), body: { appendChild: vi.fn() }, execCommand: vi.fn() };
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    vi.stubGlobal('document', page);
+    await expect(copyToClipboard(text, undefined, undefined, { exact: true })).resolves.toBe(true);
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(text);
+    expect(page.createElement).not.toHaveBeenCalled();
+    await expect(copyToClipboard(text, undefined, undefined, { exact: true })).resolves.toBe(false);
+    expect(area.focus).not.toHaveBeenCalled();
+    expect(page.body.appendChild).not.toHaveBeenCalled();
+    expect(page.execCommand).not.toHaveBeenCalled();
+    expect(area.remove).toHaveBeenCalledOnce();
+  });
+
+  it.each(['exact', 'truncated', 'modified', 'blur'])(
+    'checks that the fallback still selects the complete original value (%s)', async (mode) => {
+      const text = 'one\n🌒\n';
+      const page = { activeElement: null as unknown, body: { appendChild: vi.fn() } };
+      const area = {
+        value: '', selectionStart: 0, selectionEnd: 0, style: {}, setAttribute: vi.fn(), remove: vi.fn(),
+        focus: () => { page.activeElement = area; },
+        select: () => {
+          area.selectionEnd = mode === 'truncated' ? 2 : text.length;
+          if (mode === 'modified') area.value = 'two\n🌒\n';
+          if (mode === 'blur') page.activeElement = {};
+        },
+      };
+      const execCommand = vi.fn(() => true);
+      vi.stubGlobal('navigator', {});
+      vi.stubGlobal('document', Object.assign(page, { createElement: () => area, execCommand }));
+      const source = Object.assign(new EventTarget(), { ownerDocument: { defaultView: null } });
+      await expect(copyToClipboard(text, undefined, source as unknown as HTMLElement, { exact: true }))
+        .resolves.toBe(mode === 'exact');
+      expect(execCommand).toHaveBeenCalledTimes(mode === 'exact' ? 1 : 0);
+      expect(area.remove).toHaveBeenCalledOnce();
+    },
+  );
+
   it('reports failure when both the Clipboard API and the DOM fallback fail', async () => {
     vi.stubGlobal('navigator', {
       clipboard: { writeText: vi.fn().mockRejectedValue(new Error('denied')) },

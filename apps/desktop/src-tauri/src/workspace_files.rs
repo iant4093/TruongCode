@@ -115,6 +115,9 @@ pub struct WorkspaceTreeListing {
 /// Read-only file viewer payload. `content` is empty when `binary` is true.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceFileContent {
+    /// Issued only to the main viewer for an eligible source revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outline_ticket: Option<uuid::Uuid>,
     pub path: String,
     pub name: String,
     pub dir: String,
@@ -699,6 +702,7 @@ pub fn read_file(root: &Path, raw: &str) -> Result<WorkspaceFileContent, String>
         .and_then(language_for_extension)
         .map(str::to_owned);
     Ok(WorkspaceFileContent {
+        outline_ticket: None,
         path,
         name,
         dir,

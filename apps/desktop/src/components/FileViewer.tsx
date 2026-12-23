@@ -95,7 +95,7 @@ import {
   WrapText,
   X,
 } from 'lucide-react';
-import type { OpenInEditor, WorkspaceFileContent, WorkspaceMedia } from '../contract';
+import type { OpenInEditor, PermissionRequest, WorkspaceFileContent, WorkspaceMedia } from '../contract';
 import { readWorkspaceMedia, workspaceFileStat } from '../contract';
 import { copyFilePath, filePathMenu, filePaths, matchesFileLabel } from '../lib/filePathCopy';
 import { describeError } from '../lib/format';
@@ -189,6 +189,7 @@ import { CommandPalette } from './CommandPalette';
 import { FileSource, type FileContextActions, type FileSelectionCommand } from './FileSource';
 import { indexOffice } from '../lib/officeFind';
 import { OfficeReader } from './OfficeReader';
+import { useFileOutline, type OutlineJump } from './FileOutline';
 import { FileFindBar, FileFindButton, useFileFind } from './FileFindBar';
 import { useFileViewerKeys } from '../lib/fileViewerKeys';
 import { FileTabsBar, type FileTabControls } from './FileTabsBar';
@@ -229,6 +230,8 @@ export function FileViewer({
   initialEndLine,
   initialHeading,
   currentFile,
+  outlineSession,
+  outlinePermission,
   onOpenPreviewLink,
   onHeadingHandled,
   position,
@@ -259,6 +262,8 @@ export function FileViewer({
   /** One destination from the winning read of a linked Markdown document. */
   initialHeading?: string;
   currentFile?: () => boolean;
+  outlineSession?: string;
+  outlinePermission?: PermissionRequest | null;
   onOpenPreviewLink?: (url: string, current: () => boolean) => Promise<boolean>;
   onHeadingHandled?: () => void;
   position?: FilePosition;
@@ -303,6 +308,7 @@ export function FileViewer({
   const panelRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
   const moreRef = useRef<HTMLButtonElement>(null);
+  const menuRevision = useRef(0);
   const [copied, setCopied] = useState(false);
   const displayPath = file?.path ?? path;
   const displayName = file?.name ?? (path.split('/').pop() || path);
@@ -516,11 +522,13 @@ export function FileViewer({
   const previewReady = ready && mode === 'preview' && !suspended &&
     !refreshing && !checkingPreview && freshness === 'current' && file.path === path &&
     (!tabs || tabs.tabs.active === path);
-  const copyReady = ready && !suspended && !refreshing && !checkingPreview && freshness === 'current' &&
-    file.path === path && tabs?.tabs.active === path;
+  const sourceReady = ready && !refreshing && !checkingPreview && freshness === 'current' &&
+    file.path === path && tabs?.tabs.active === path && tabs.tabs.paths.includes(path) &&
+    (expectedWorkspace === undefined || tabs.tabs.workspace === expectedWorkspace);
+  const copyReady = sourceReady && !suspended;
   const paths = useMemo(() => copyReady && file && matchesFileLabel(file)
     ? filePaths(tabs?.tabs.workspace, file.path) : null,
-  [copyReady, file, tabs?.tabs.workspace, tabs?.tabs.root, watchEvent?.seq]);
+  [copyReady, file, mode, tabs?.tabs.workspace, tabs?.tabs.root, watchEvent?.seq]);
   const copySource = useRef(paths);
   useLayoutEffect(() => {
     copySource.current = paths;
@@ -893,9 +901,28 @@ export function FileViewer({
     return () => window.removeEventListener('keydown', toggle, true);
   });
 
+  const [commentOpen, setCommentOpen] = useState(false);
+  const [symbolJump, setSymbolJump] = useState<OutlineJump>();
+  // FileSource consumes the jump in its layout effect. Never replay it
+  // when toggling back to Source, refreshing or reopening the tab.
+  useLayoutEffect(() => { if (symbolJump) setSymbolJump(undefined); }, [symbolJump]);
+  const outline = useFileOutline({
+    file: sourceReady && currentFile ? file : null, kind: previewKind,
+    workspace: expectedWorkspace, session: outlineSession, watch: watchEvent?.seq,
+    permission: outlinePermission,
+    suspended: suspended || commentOpen || !!command || find.open || !!request || headingTarget,
+    current: () => !refreshInFlightRef.current && activePathRef.current === path && !!currentFile?.(),
+    onJump: (jump) => {
+      setLine(undefined);
+      setModeChoice('source');
+      setSymbolJump(jump);
+    },
+  });
+
   useFileViewerKeys({
     tabs, suspended: suspended || !!command, onClose, panel: panelRef,
     handleFind: event => {
+      if (outline.escape(event)) return true;
       if (event.key !== 'Escape' || !request) return find.handleKey(event);
       event.preventDefault();
       event.stopPropagation();
@@ -905,12 +932,34 @@ export function FileViewer({
     fullscreen: imageFullscreen, exitFullscreen: () => setImageFullscreen(false),
   });
 
+  function bodySelection() {
+    const body = panelRef.current?.querySelector('.file-viewer-body');
+    const selection = document.getSelection();
+    if (!body || !selection || selection.isCollapsed || !selection.anchorNode || !selection.focusNode ||
+        !body.contains(selection.anchorNode) || !body.contains(selection.focusNode)) return;
+    const { anchorNode, anchorOffset, focusNode, focusOffset } = selection;
+    return () => {
+      if (!selection.isCollapsed || !body.isConnected ||
+          !body.contains(anchorNode) || !body.contains(focusNode)) return;
+      try { selection.setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset); }
+      catch { /* A late syntax pass may have replaced the selected text. */ }
+    };
+  }
+
   function openMoreOptions() {
     const anchor = moreRef.current;
     if (!anchor || !targetReady) return;
     const rect = anchor.getBoundingClientRect();
     const specs = openInMenuSections({ editors, defaultEditorId, revealLabel });
-    const copy = filePathMenu(paths, copyCurrent, anchor);
+    const revision = ++menuRevision.current;
+    const restore = bodySelection();
+    const current = () => revision === menuRevision.current && copyCurrent();
+    const copy = filePathMenu(paths, current, anchor, file && currentFile ? {
+      file, kind: previewKind, preview: mode === 'preview',
+      dispatch: () => !getContextMenuRequest() &&
+        document.activeElement?.closest('[data-context-menu]')?.id === 'file-viewer-open-in-menu',
+      restoreSelection: () => restore?.(),
+    } : undefined);
     const icons: Record<string, ContextMenuIcon> = {
       reveal: FolderOpen,
     };
@@ -940,11 +989,12 @@ export function FileViewer({
     showContextMenu({
       x: Math.round(rect.right - 220),
       y: Math.round(rect.bottom + 4),
-      label: 'Open in options',
+      label: copy.length ? 'File actions' : 'Open in options',
       menuId: 'file-viewer-open-in-menu',
       testId: 'context-menu-open-in',
       width: 236,
-      estimatedHeight: 220 + copy.length * 82 + (specs.find((s) => s.id === 'terminals')?.items.length ?? 0) * 36,
+      estimatedHeight: 220 + (copy[0]?.items.length ?? 0) * 38 +
+        (specs.find((s) => s.id === 'terminals')?.items.length ?? 0) * 36,
       anchor,
       fallbackFocus: closeRef.current,
       sections: [...toContextSections(specs, icons, handlers), ...copy],
@@ -1672,6 +1722,7 @@ export function FileViewer({
           </div>
           <div className="file-viewer-actions">
             <FileFindButton find={find} />
+            {outline.button}
             {mode === 'source' && find.available && onWrapLinesChange && (
               <button type="button" className="icon-button file-wrap-toggle" aria-label="Wrap file lines"
                 aria-pressed={wrapLines} title={wrapLines ? 'Stop wrapping file lines' : 'Wrap file lines'}
@@ -1737,11 +1788,12 @@ export function FileViewer({
               ref={moreRef}
               type="button"
               className="icon-button file-viewer-open-more"
+              onMouseDown={(event) => { if (event.button === 0 && bodySelection()) event.preventDefault(); }}
               onClick={openMoreOptions}
               disabled={!targetReady}
-              aria-label="More open-in options"
+              aria-label={paths ? 'More file actions' : 'More open-in options'}
               aria-haspopup="menu"
-              title="More open-in options"
+              title={paths ? 'More file actions' : 'More open-in options'}
               data-open-in-menu
             >
               <ChevronDown size={14} aria-hidden="true" />
@@ -1816,6 +1868,7 @@ export function FileViewer({
 
         <div className="file-viewer-body" id={tabs ? 'file-tab-body' : undefined}
           role={tabs ? 'tabpanel' : undefined} aria-label={tabs ? displayPath : undefined}>
+          {outline.panel}
           {loading ? (
             <div className="file-viewer-message" role="status">
               <Loader2 size={18} className="spin" aria-hidden="true" />
@@ -1871,6 +1924,7 @@ export function FileViewer({
                 </div>
               )}
               <FileSource file={file} context={fileContext} suspended={suspended} initialLine={line}
+                symbolJump={symbolJump} onCommentOpen={setCommentOpen}
                 onSelectionCommands={(request) => request ? openCommands(request) : finishCommands(false)}
                 initialColumn={initialColumn} initialEndLine={initialEndLine}
                 commentsReady={() => !refreshInFlightRef.current && activePathRef.current === file.path &&

@@ -2405,3 +2405,64 @@ async fn navigation_refuses_a_replaced_canonical_path_before_server_start() {
     assert!(server.transport.calls.lock().unwrap().is_empty());
     manager.shutdown().await;
 }
+
+#[tokio::test]
+async fn only_the_approved_preview_may_be_sent_even_during_initialization() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().canonicalize().unwrap().join("preview.rs");
+    let original = "pub fn foo() {}\r\n";
+    let changed = "pub fn bar() {}\r\n";
+    std::fs::write(&file, original).unwrap();
+    let edited = file.clone();
+    let server = fake_server(move |mut io| async move {
+        let req = io.expect_recv("initialize").await;
+        assert_eq!(req["method"], "initialize");
+        std::fs::write(&edited, changed).unwrap();
+        io.send(&json!({"jsonrpc":"2.0","id":req["id"],"result":{"capabilities":{"textDocumentSync":1,"documentSymbolProvider":true}}})).await;
+        assert_eq!(io.expect_recv("initialized").await["method"], "initialized");
+        let open = io.expect_recv("only after refreshing").await;
+        assert_eq!(open["method"], "textDocument/didOpen");
+        assert_eq!(open["params"]["textDocument"]["text"], changed);
+        let request = io.expect_recv("outline").await;
+        assert_eq!(request["method"], "textDocument/documentSymbol");
+        io.send(&json!({"jsonrpc":"2.0","id":request["id"],"result":[]}))
+            .await;
+        serve_until_shutdown(&mut io).await;
+    });
+    let mut config = base_config(dir.path());
+    let off = server.manager(config.clone());
+    assert_eq!(
+        off.preview_symbols(&file, original).await,
+        Err(NavigationError::Unsupported)
+    );
+    config.navigation_enabled = true;
+    let manager = server.manager(config);
+    assert_eq!(
+        manager.preview_symbols(&file, changed).await,
+        Err(NavigationError::Changed)
+    );
+    assert!(server.transport.calls().is_empty());
+    assert_eq!(
+        manager.preview_symbols(&file, original).await,
+        Err(NavigationError::Changed)
+    );
+    assert!(!server
+        .methods()
+        .iter()
+        .any(|name| name.starts_with("textDocument/")));
+    assert!(manager
+        .preview_symbols(&file, changed)
+        .await
+        .unwrap()
+        .symbols
+        .is_empty());
+    manager.shutdown().await;
+    assert_eq!(
+        server
+            .methods()
+            .iter()
+            .filter(|name| name.as_str() == "textDocument/didOpen")
+            .count(),
+        1
+    );
+}

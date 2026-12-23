@@ -2,7 +2,7 @@
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { getContextMenuRequest, hideContextMenu } from '../components/ContextMenu';
+import { ContextMenuHost, getContextMenuRequest, hideContextMenu } from '../components/ContextMenu';
 import { FilesPanel } from '../components/FilesPanel';
 import { QuickOpen } from '../components/QuickOpen';
 import { FileViewer } from '../components/FileViewer';
@@ -26,6 +26,8 @@ const notify = vi.fn();
 const writeText = vi.fn();
 const execCommand = vi.fn();
 let root: Root;
+let menuRoot: Root | undefined;
+let menuHost: HTMLElement | undefined;
 let host: HTMLElement;
 let current: boolean;
 let unsubscribe: () => void;
@@ -77,7 +79,9 @@ beforeEach(() => {
 });
 afterEach(() => {
   unsubscribe();
-  act(() => { hideContextMenu(); root.unmount(); });
+  act(() => { hideContextMenu(); menuRoot?.unmount(); root.unmount(); });
+  menuHost?.remove();
+  menuHost = menuRoot = undefined;
   host.remove();
   Element.prototype.scrollIntoView = scroll;
   if (clipboard) Object.defineProperty(navigator, 'clipboard', clipboard);
@@ -102,13 +106,125 @@ const quick = (watchTick = 0, workspacePath = workspace) => act(async () => {
     recentFiles: [{ path: 'stale', name: 'stale', dir: '' }], onChoose: unexpected, canCopyPath: () => current,
   }));
 });
-const viewer = (file = source, suspended = false) => act(async () => {
+const viewer = (file = source, suspended = false, expectedWorkspace = workspace) => act(async () => {
   root.render(createElement(FileViewer, {
-    ...shared, path: row.path, file, suspended, loading: false, error: null,
+    ...shared, path: file.path, file, suspended, expectedWorkspace, loading: false, error: null,
     currentFile: () => current, onClose: unexpected, onRetry: unexpected,
     onRefresh: unexpected, onOpenFile: unexpected,
-    tabs: { tabs, isMac: false, overrides: {}, onAction: unexpected, onNew: unexpected },
+    tabs: { tabs: { ...tabs, paths: [file.path], active: file.path }, isMac: false, overrides: {}, onAction: unexpected, onNew: unexpected },
   }));
+});
+
+const more = () => element('[data-open-in-menu]');
+const contentItem = () => document.querySelector<HTMLElement>('#file-viewer-open-in-menu [data-menu-item=copy-file-contents]');
+const contentMenu = async () => {
+  if (!menuRoot) {
+    menuHost = document.createElement('div');
+    document.body.appendChild(menuHost);
+    menuRoot = createRoot(menuHost);
+    act(() => { menuRoot?.render(createElement(ContextMenuHost, {})); });
+  }
+  await click(more());
+};
+const withText = (content: string) => ({ ...source, content, size: new TextEncoder().encode(content).length });
+
+it('copies the full loaded text exactly once, preserving a backwards selection and the path actions', async () => {
+  const text = 'sample 🌒\r\nsecond line  \r\n';
+  await viewer(withText(text));
+  const line = element('[data-line="1"] .file-viewer-text').firstChild!;
+  const selection = document.getSelection()!;
+  selection.setBaseAndExtent(line, 4, line, 1);
+  const before = selection.toString();
+  expect(before).toBe('amp');
+  expect(more().getAttribute('aria-label')).toBe('More file actions');
+  await contentMenu();
+  expect(contentItem()?.textContent).toContain('Copy file contents');
+  expect(document.querySelector('[data-context-menu]')?.textContent).not.toContain('sample');
+  expect(pathAction('relative')).toBeDefined();
+  expect(pathAction('full')).toBeDefined();
+  const saved = actions().find(item => item.id === 'copy-file-contents')!;
+  selection.removeAllRanges();
+  await click(contentItem()!);
+  await invoke(saved);
+  expect(writeText).toHaveBeenCalledExactlyOnceWith(text);
+  expect(execCommand).not.toHaveBeenCalled();
+  expect(notify.mock.calls).toEqual([['success', 'File contents copied.']]);
+  expect(document.activeElement).toBe(more());
+  expect(selection.toString()).toBe(before);
+  expect([selection.anchorOffset, selection.focusOffset]).toEqual([4, 1]);
+  expect(listWorkspaceTree).not.toHaveBeenCalled();
+  expect(searchWorkspaceFiles).not.toHaveBeenCalled();
+});
+
+it('copies raw Markdown source via keyboard from preview mode', async () => {
+  const text = '# Hello\n\n**visible** <!-- comment -->\n';
+  await viewer({ ...withText(text), path: 'src/readme.md', name: 'readme.md', extension: 'md' });
+  await contentMenu();
+  expect(contentItem()?.textContent).toContain('Copy source text');
+  expect(await menuKey(document.activeElement as HTMLElement, { key: 'End' })).toBe(true);
+  expect(document.activeElement).toBe(contentItem());
+  // jsdom does not synthesize a button click from Enter.
+  await click(contentItem()!);
+  expect(writeText).toHaveBeenCalledExactlyOnceWith(text);
+  expect(document.activeElement).toBe(more());
+});
+
+it.each(['binary', 'truncated', 'size', 'suspended', 'owner', 'workspace', 'empty'])(
+  'never offers source from an incomplete or unavailable file (%s)', async mode => {
+    const file = mode === 'empty' ? withText('') : {
+      ...source, binary: mode === 'binary', truncated: mode === 'truncated', size: mode === 'size' ? 4 : 3,
+    };
+    if (mode === 'owner') current = false;
+    await viewer(file, mode === 'suspended', mode === 'workspace' ? 'D:/else' : workspace);
+    if (more()) await contentMenu();
+    expect(contentItem()).toBeNull();
+    expect(writeText).not.toHaveBeenCalled();
+    expect(execCommand).not.toHaveBeenCalled();
+  },
+);
+
+it('withholds a dismissed menu and a menu for an older text snapshot with the same metadata', async () => {
+  await viewer();
+  await contentMenu();
+  const old = actions().find(item => item.id === 'copy-file-contents')!;
+  await menuKey(contentItem()!, { key: 'Escape' });
+  await invoke(old);
+  await contentMenu();
+  const oldItem = contentItem()!;
+  await viewer(withText('two'));
+  await click(oldItem);
+  expect(writeText).not.toHaveBeenCalled();
+  expect(execCommand).not.toHaveBeenCalled();
+  expect(notify).not.toHaveBeenCalled();
+});
+
+it.each(['owner', 'focus', 'refresh'])('cancels a late fallback when the viewer changes (%s)', async mode => {
+  let reject!: () => void;
+  writeText.mockReturnValueOnce(new Promise((_, fail) => { reject = fail; }));
+  await viewer();
+  await contentMenu();
+  await click(contentItem()!);
+  expect(writeText).toHaveBeenCalledExactlyOnceWith('one');
+  if (mode === 'owner') current = false;
+  if (mode === 'focus') element('.file-viewer-copy').focus();
+  if (mode === 'refresh') await viewer(withText('two'));
+  const active = document.activeElement;
+  await act(async () => { reject(); });
+  expect(document.activeElement).toBe(active);
+  expect(execCommand).not.toHaveBeenCalled();
+  expect(notify).not.toHaveBeenCalled();
+});
+
+it('keeps the source and all failure details private if a fallback would rewrite CRLF', async () => {
+  const text = 'private text\r\n';
+  writeText.mockRejectedValue(new Error('C:/Private/dir/secret'));
+  await viewer(withText(text));
+  await contentMenu();
+  await click(contentItem()!);
+  expect(writeText).toHaveBeenCalledExactlyOnceWith(text);
+  expect(execCommand).not.toHaveBeenCalled();
+  expect(document.activeElement).toBe(more());
+  expect(notify.mock.calls).toEqual([['error', 'Could not copy the full file contents.']]);
 });
 
 it('offers both actions on directories, real rows and filtered files with no extra listing or read', async () => {

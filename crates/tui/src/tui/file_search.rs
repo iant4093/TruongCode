@@ -215,6 +215,9 @@ pub(super) struct Menu {
     pub(super) needs_frame: bool,
     pub(super) preview: Option<PathPage>,
     generation: u64,
+    /// Set only for the immediate keyboard edit of an unclaimed lookup.
+    /// A pick, cursor move, owner reset or programmatic refresh disarms it.
+    range_edit: bool,
     /// The exact lookup behind a verified row. A pending line edit can
     /// retain that one row, never the rest of a previous search.
     pub(super) row_owner: Option<Box<Target>>,
@@ -280,6 +283,7 @@ impl Menu {
     pub(super) fn reset(&mut self) {
         self.row_owner = None;
         self.generation = self.generation.wrapping_add(1);
+        self.range_edit = false;
         self.recents = Default::default();
         self.pick = None;
         self.folder = None;
@@ -318,6 +322,31 @@ pub(super) struct Target {
     model: String,
     cursor: usize,
     generation: u64,
+}
+
+impl Target {
+    /// Both searches walk exactly the same folder. Only the final ranking
+    /// (including collisions with literal # filenames) can depend on a range.
+    pub(super) fn continues_walk(&self, previous: &Self, menu: &Menu) -> bool {
+        if !menu.range_edit || self.directory || previous.directory || self.query == previous.query
+        {
+            return false;
+        }
+        let (before, old_range) = mention_query(&previous.query);
+        let (after, new_range) = mention_query(&self.query);
+        if before.is_empty()
+            || before != after
+            || before.ends_with('/')
+            || !(old_range || new_range)
+        {
+            return false;
+        }
+        let mut next = previous.clone();
+        next.cursor = self.cursor;
+        next.query.clone_from(&self.query);
+        next.generation = next.generation.wrapping_add(1);
+        &next == self
+    }
 }
 
 impl AppState {
@@ -424,8 +453,13 @@ impl AppState {
 
     /// Called only after typing or erasing characters in the composer.
     /// Keep a verified choice through changes to the line suffix alone.
-    /// Normal refresh still invalidates pending picks and lookup IDs.
+    /// Pending picks always expire. The host may reuse a still-running walk
+    /// if it can install the final query before any ranking starts.
     pub(super) fn refresh_after_file_edit(&mut self) {
+        let may_continue = self.file_menu.guarded
+            && !self.file_menu.directory
+            && self.file_menu.status == Status::Searching
+            && self.file_menu.pick.is_none();
         let previous = match &self.overlay {
             Overlay::Files {
                 query,
@@ -443,6 +477,7 @@ impl AppState {
         let verified = self.file_menu.row_owner.take();
         let unseen = self.file_menu.needs_frame;
         self.refresh_completion_overlay();
+        self.file_menu.range_edit = may_continue;
         let Some((start, query, row)) = previous else {
             return;
         };

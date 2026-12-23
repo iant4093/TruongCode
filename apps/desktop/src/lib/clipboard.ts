@@ -14,6 +14,7 @@ export async function copyToClipboard(
   value: string,
   stillCurrent?: (fallback?: HTMLTextAreaElement) => boolean,
   source?: HTMLElement,
+  options?: { exact: boolean },
 ): Promise<boolean> {
   if (stillCurrent && !stillCurrent()) return false;
   // A failed write can complete after the user has already moved away
@@ -40,6 +41,9 @@ export async function copyToClipboard(
   try {
     area = document.createElement('textarea');
     area.value = value;
+    // A textarea normalizes CRLF and bare CR. A complete source copy
+    // must fail before changing focus if it cannot preserve the text.
+    if (options?.exact && area.value !== value) return false;
     area.setAttribute('readonly', '');
     area.style.position = 'fixed';
     area.style.top = '-1000px';
@@ -50,6 +54,8 @@ export async function copyToClipboard(
     // Selecting the fallback can move focus. Let the guard recognize this
     // exact temporary textarea, then restore only if no one else took focus.
     try {
+      if (options?.exact && (area.value !== value || area.selectionStart !== 0 ||
+          area.selectionEnd !== value.length || document.activeElement !== area)) return false;
       return (!stillCurrent || stillCurrent(area)) && document.execCommand('copy');
     } finally {
       if (source?.isConnected && document.activeElement === area && stillCurrent?.(area)) {

@@ -8,6 +8,9 @@
 
 import { reviewRangeDetail, type ReviewChunk } from './reviewQuoteRange';
 import {
+  activateCommentOffer, liveCommentOffer, selectionComment, type CommentOffer,
+} from './reviewSelectionComment';
+import {
   normalizeQuoteText,
   normalizeQuotePassage,
   reviewQuoteDraft,
@@ -274,6 +277,7 @@ function reviewSelectionAnchorForNode(node: Node | null): ReviewSelectionAnchor 
 // composer contains plain text and a short label, never a DOM reference.
 const reviewOrigins = new WeakMap<QuoteDraft, {
   start: Node; end: Node; from: number; to: number; path: string; column: string | null;
+  comment?: CommentOffer;
 }>();
 
 export function sameReviewSelection(previous: QuoteDraft, current: QuoteDraft): boolean {
@@ -281,6 +285,24 @@ export function sameReviewSelection(previous: QuoteDraft, current: QuoteDraft): 
   const b = reviewOrigins.get(current);
   return !!a && !!b && a.start === b.start && a.end === b.end && a.from === b.from && a.to === b.to &&
     a.path === b.path && a.column === b.column && previous.text === current.text && previous.detail === current.detail;
+}
+
+export function canCommentOnSelection(quote: QuoteDraft | null): boolean {
+  return !!quote && liveCommentOffer(reviewOrigins.get(quote)?.comment);
+}
+
+export function sameReviewActions(previous: QuoteDraft, current: QuoteDraft) {
+  return sameReviewSelection(previous, current) &&
+    reviewOrigins.get(previous)?.comment?.owner === reviewOrigins.get(current)?.comment?.owner;
+}
+
+export function commentOnSelection(captured: QuoteDraft | null): boolean {
+  if (!captured) return false;
+  const current = resolveReviewQuoteSelection();
+  if (!current || !sameReviewSelection(captured, current)) return false;
+  const opened = activateCommentOffer(reviewOrigins.get(captured)?.comment, reviewOrigins.get(current)?.comment);
+  if (opened) clearTranscriptSelection();
+  return opened;
 }
 
 /** A split selection can cross the other column in DOM order. Resolve it
@@ -380,11 +402,13 @@ export function resolveReviewQuoteSelection(
   let range: Range;
   let text: string;
   let detail: string | undefined;
+  let chunks: ReviewChunk[];
   try {
     range = selection.getRangeAt(0);
     const passage = reviewPassage(range);
     text = passage.text;
-    detail = reviewRangeDetail(anchor.pane, anchor.body, range, passage.chunks, text);
+    chunks = passage.chunks;
+    detail = reviewRangeDetail(anchor.pane, anchor.body, range, chunks, text);
   } catch {
     return null;
   }
@@ -402,6 +426,7 @@ export function resolveReviewQuoteSelection(
   reviewOrigins.set(quote, {
     start: range.startContainer, end: range.endContainer, from: range.startOffset, to: range.endOffset,
     path, column: anchor.chunk.getAttribute('data-review-column'),
+    comment: selectionComment(anchor.pane, anchor.body, range, chunks),
   });
   return quote;
 }

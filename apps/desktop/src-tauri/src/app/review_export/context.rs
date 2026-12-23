@@ -28,7 +28,7 @@ pub(crate) struct ContextReply {
     diff: Option<String>,
 }
 
-fn visible_path(path: &str) -> bool {
+pub(in crate::app) fn visible_path(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= 4096
         && !path.contains(['\\', ':', '\u{fffd}'])
@@ -93,7 +93,7 @@ struct Image {
 
 // A non-dot name can still be hidden by Finder or Explorer. Reject links
 // and alternate spellings before opening any part of the requested path.
-fn visible_file(root: &Path, path: &str) -> Option<String> {
+pub(in crate::app) fn visible_file(root: &Path, path: &str) -> Option<String> {
     let mut current = root.to_owned();
     for part in path.split('/') {
         current.push(part);

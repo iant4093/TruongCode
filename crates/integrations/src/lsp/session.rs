@@ -439,7 +439,7 @@ impl ServerSession {
         // Keep the document lock until the final content check.
         let mut documents = self.documents.lock().await;
         let Some(sync) = self
-            .synchronize(&mut documents, document, language_id)
+            .synchronize(&mut documents, document, language_id, None)
             .await
         else {
             return Vec::new();
@@ -458,15 +458,20 @@ impl ServerSession {
         &self,
         document: &Document,
         language_id: &str,
+        expected: Option<&str>,
     ) -> Result<DocumentOutline, NavigationError> {
         if !self.symbol_provider.load(Ordering::Acquire) {
             return Err(NavigationError::Unsupported);
         }
         let mut documents = self.documents.lock().await;
         let sync = self
-            .synchronize(&mut documents, document, language_id)
+            .synchronize(&mut documents, document, language_id, expected)
             .await
-            .ok_or(NavigationError::Document)?;
+            .ok_or(if expected.is_some() {
+                NavigationError::Changed
+            } else {
+                NavigationError::Document
+            })?;
         let result = self
             .inner
             .request(
@@ -494,6 +499,7 @@ impl ServerSession {
         documents: &mut Documents,
         document: &Document,
         language_id: &str,
+        expected: Option<&str>,
     ) -> Option<Synced> {
         if !self.is_alive() || *lock_unpoisoned(&self.sync_kind) == TextDocumentSyncKind::NONE {
             return None;
@@ -501,6 +507,9 @@ impl ServerSession {
         let key = &document.key;
         let uri = canonical_file_uri(key)?.as_str().to_owned();
         let content = document.read().await?;
+        if expected.is_some_and(|text| text != content) {
+            return None;
+        }
         let Some(sync) = documents.record(key, &content) else {
             // The signed version space is exhausted. Never reuse a version
             // in this process, even when a file is closed and reopened.

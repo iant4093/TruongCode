@@ -1,0 +1,581 @@
+//! Real file, SQLite and hidden-Git history tests. No user Git checkout.
+use opencode_core::snapshot::{SnapshotManager, SnapshotRecord};
+use opencode_core::{normalize_path, Message, Role};
+use opencode_storage::{
+    history::{RewindOutcome, RewindReview},
+    repository::{NewSession, SessionRecord, SqliteRepository},
+    snapshots::GitSnapshotManager,
+};
+use std::{fs, path::PathBuf};
+use tempfile::TempDir;
+use uuid::Uuid;
+
+struct Case {
+    _temp: TempDir,
+    project: PathBuf,
+    repo: SqliteRepository,
+    session: SessionRecord,
+    manager: GitSnapshotManager,
+}
+
+impl Case {
+    fn new() -> Self {
+        Self::with_storage_inside(false)
+    }
+    fn with_storage_inside(inside: bool) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("plain project");
+        fs::create_dir(&project).unwrap();
+        let project = fs::canonicalize(project).unwrap();
+        let db = if inside {
+            fs::write(project.join(".gitignore"), "/.runtime.db*\n").unwrap();
+            project.join(".runtime.db")
+        } else {
+            temp.path().join("test.db")
+        };
+        let repo = SqliteRepository::open(&db).unwrap();
+        let session = repo
+            .create_session(&NewSession::new(normalize_path(&project), "test"))
+            .unwrap();
+        let manager =
+            GitSnapshotManager::new(project.clone(), temp.path().join("state"), db).unwrap();
+        Self {
+            _temp: temp,
+            project,
+            repo,
+            session,
+            manager,
+        }
+    }
+    fn message(&self, role: Role, text: &str) -> Uuid {
+        let row = Message::text(self.session.id, role, text, 12);
+        self.repo.append_message(&row).unwrap();
+        row.id
+    }
+    async fn snapshot(&self, message: Uuid, files: &[&str]) -> SnapshotRecord {
+        let paths = files
+            .iter()
+            .map(|f| self.project.join(f))
+            .collect::<Vec<_>>();
+        self.manager
+            .snapshot(self.session.id, message, &paths)
+            .await
+            .unwrap()
+    }
+    fn write(&self, name: &str, value: &str) {
+        fs::write(self.project.join(name), value).unwrap();
+    }
+    fn read(&self, name: &str) -> String {
+        fs::read_to_string(self.project.join(name)).unwrap()
+    }
+
+    fn sql(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(self.manager.db_path()).unwrap()
+    }
+
+    fn assert_clean(&self) {
+        assert!(fs::read_dir(&self.project).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".truongcode-rewind-")));
+    }
+
+    async fn assert_refused(&self, review: RewindReview) {
+        let id = self.session.id;
+        let session = self.repo.get_session(id).unwrap();
+        let messages = self.repo.load_messages(id).unwrap();
+        let records = self.repo.list_snapshots(id).unwrap();
+        assert!(self.manager.rewind(&self.repo, review).await.is_err());
+        assert_eq!(self.repo.get_session(id).unwrap(), session);
+        assert_eq!(self.repo.load_messages(id).unwrap(), messages);
+        assert_eq!(self.repo.list_snapshots(id).unwrap(), records);
+        self.assert_clean();
+    }
+
+    fn review(&self, selected: Uuid) -> RewindReview {
+        let row = self.repo.get_session(self.session.id).unwrap().unwrap();
+        self.repo.review_rewind(&row, selected).unwrap()
+    }
+
+    async fn restore(&self, selected: Uuid) -> RewindOutcome {
+        self.manager
+            .rewind(&self.repo, self.review(selected))
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn rewind_spans_distinct_files_repeated_names_deletions_and_multiple_turns() {
+    let case = Case::new();
+    case.write("first.txt", "before first");
+    case.write("second.txt", "unrelated old seed");
+    case.write("deleted.txt", "before deletion");
+    case.write("outside.txt", "untouched");
+    let prior = case.message(Role::User, "keep this turn");
+    let kept = case.snapshot(prior, &["outside.txt"]).await;
+    let selected = case.message(Role::User, "edit the files");
+    let edit = case.message(Role::Assistant, "first changes");
+    let first = case.snapshot(edit, &["first.txt"]).await;
+    case.write("second.txt", "before second");
+    case.write("first.txt", "intermediate");
+    case.snapshot(edit, &["second.txt", "deleted.txt"]).await;
+    case.write("second.txt", "new value");
+    fs::remove_file(case.project.join("deleted.txt")).unwrap();
+    case.message(Role::User, "edit again");
+    let later = case.message(Role::Assistant, "later changes");
+    let last = case.snapshot(later, &["first.txt", "added.txt"]).await;
+    // A wall clock adjustment must not let a later turn win.
+    case.sql()
+        .execute(
+            "UPDATE snapshots SET created_at=1 WHERE id=?1",
+            [last.id.to_string()],
+        )
+        .unwrap();
+    case.write("first.txt", "final");
+    case.write("added.txt", "new file");
+    case.write("outside.txt", "unrelated later change");
+    let outcome = case.restore(selected).await;
+    assert_eq!(
+        outcome.restored_files,
+        ["first.txt", "second.txt", "deleted.txt", "added.txt"]
+    );
+    assert_eq!(outcome.removed_snapshots, 3);
+    assert_eq!(outcome.restored_snapshot_id, Some(first.id));
+    case.assert_clean();
+    assert_eq!(
+        case.repo
+            .load_messages(case.session.id)
+            .unwrap()
+            .iter()
+            .map(|m| m.id)
+            .collect::<Vec<_>>(),
+        [prior]
+    );
+    assert_eq!(case.repo.list_snapshots(case.session.id).unwrap(), [kept]);
+    assert_eq!(case.read("outside.txt"), "unrelated later change");
+    assert_eq!(case.read("first.txt"), "before first");
+    assert_eq!(case.read("second.txt"), "before second");
+    assert_eq!(case.read("deleted.txt"), "before deletion");
+    assert!(!case.project.join("added.txt").exists());
+    assert!(!case.project.join(".git").exists());
+}
+
+#[tokio::test]
+async fn rewind_prunes_an_orphan_only_on_success_and_never_applies_its_files() {
+    let case = Case::new();
+    case.write("orphan.txt", "must not come back");
+    case.write("linked.txt", "initial");
+    case.snapshot(Uuid::new_v4(), &["orphan.txt"]).await;
+    case.write("orphan.txt", "manual change");
+    let selected = case.message(Role::User, "turn");
+    let edit = case.message(Role::Assistant, "action");
+    case.snapshot(edit, &["linked.txt"]).await;
+    case.write("linked.txt", "intermediate");
+    case.snapshot(edit, &["linked.txt"]).await;
+    case.write("linked.txt", "current");
+    // All records tie within the same millisecond. The first insertion wins.
+    case.sql()
+        .execute("UPDATE snapshots SET created_at=1", [])
+        .unwrap();
+    let result = case.restore(selected).await;
+    assert_eq!(result.removed_snapshots, 3);
+    assert_eq!(result.restored_files, ["linked.txt"]);
+    assert_eq!(case.read("linked.txt"), "initial");
+    assert_eq!(case.read("orphan.txt"), "manual change");
+    assert!(case
+        .repo
+        .list_snapshots(case.session.id)
+        .unwrap()
+        .is_empty());
+    case.assert_clean();
+}
+
+#[tokio::test]
+async fn rewind_rolls_back_replacements_deletions_and_parent_creation_on_sql_commit_error() {
+    let case = Case::new();
+    case.write("first.txt", "original");
+    case.write("orphan.txt", "previous");
+    fs::create_dir_all(case.project.join("gone/sub")).unwrap();
+    case.write("gone/sub/leaf", "recreated by rewind");
+    let selected = case.message(Role::User, "turn");
+    case.snapshot(Uuid::new_v4(), &["orphan.txt"]).await;
+    case.snapshot(selected, &["first.txt", "gone/sub/leaf", "created.txt"])
+        .await;
+    case.write("orphan.txt", "do not touch");
+    case.write("first.txt", "current");
+    case.write("created.txt", "new file");
+    fs::remove_dir_all(case.project.join("gone")).unwrap();
+
+    // A deferred foreign-key violation fails COMMIT after every install,
+    // unlike a rejection from a BEFORE DELETE trigger.
+    case.sql()
+        .execute_batch(
+            "
+        CREATE TABLE force_abort(id TEXT REFERENCES sessions(id) DEFERRABLE INITIALLY DEFERRED);
+        CREATE TRIGGER fail_rewind AFTER DELETE ON messages BEGIN
+            INSERT INTO force_abort VALUES ('no such session');
+        END;
+    ",
+        )
+        .unwrap();
+    let review = case.review(selected);
+    let history = case.repo.load_messages(case.session.id).unwrap();
+    let records = case.repo.list_snapshots(case.session.id).unwrap();
+    let row = case.repo.get_session(case.session.id).unwrap();
+    let err = case.manager.rewind(&case.repo, review).await.unwrap_err();
+    assert!(
+        err.to_string().contains("FOREIGN KEY constraint failed"),
+        "{err}"
+    );
+    assert_eq!(case.repo.load_messages(case.session.id).unwrap(), history);
+    assert_eq!(case.repo.list_snapshots(case.session.id).unwrap(), records);
+    assert_eq!(case.repo.get_session(case.session.id).unwrap(), row);
+    assert_eq!(case.read("first.txt"), "current");
+    assert_eq!(case.read("created.txt"), "new file");
+    assert_eq!(case.read("orphan.txt"), "do not touch");
+    assert!(!case.project.join("gone").exists());
+    case.assert_clean();
+
+    // A retry can still use every snapshot and remove only linked paths.
+    case.sql()
+        .execute_batch("DROP TRIGGER fail_rewind;")
+        .unwrap();
+    case.restore(selected).await;
+    assert_eq!(case.read("first.txt"), "original");
+    assert_eq!(case.read("gone/sub/leaf"), "recreated by rewind");
+    assert!(!case.project.join("created.txt").exists());
+    assert_eq!(case.read("orphan.txt"), "do not touch");
+    case.assert_clean();
+}
+
+#[tokio::test]
+async fn rewind_binds_retained_and_discarded_message_bodies_even_when_ids_and_clocks_match() {
+    let case = Case::new();
+    case.write("edit.txt", "old");
+    let kept = case.message(Role::User, "earlier");
+    let retained = case.snapshot(kept, &["edit.txt"]).await;
+    let selected = case.message(Role::User, "selected");
+    case.snapshot(selected, &["edit.txt"]).await;
+    case.write("edit.txt", "current");
+    let row = case.repo.get_session(case.session.id).unwrap().unwrap();
+    for id in [kept, selected] {
+        let review = case.review(selected);
+        let mut edited = Message::text(case.session.id, Role::User, "different body", 12);
+        edited.id = id;
+        case.repo.save_message(&edited).unwrap();
+        assert_eq!(
+            case.repo.get_session(case.session.id).unwrap().unwrap(),
+            row
+        );
+        case.assert_refused(review).await;
+    }
+    let review = case.review(selected);
+    case.sql()
+        .execute(
+            "UPDATE snapshots SET files_json='[\"other.txt\"]' WHERE id=?1",
+            [retained.id.to_string()],
+        )
+        .unwrap();
+    case.assert_refused(review).await;
+    let review = case.review(selected);
+    case.snapshot(selected, &["edit.txt"]).await;
+    case.assert_refused(review).await;
+    let review = case.review(selected);
+    case.repo
+        .set_session_agent(case.session.id, Some("planner"))
+        .unwrap();
+    case.assert_refused(review).await;
+    let review = case.review(selected);
+    assert!(case
+        .repo
+        .set_workspace_session_archived(case.session.id, &case.session.workspace_path, true)
+        .unwrap());
+    case.assert_refused(review).await;
+    assert_eq!(case.read("edit.txt"), "current");
+}
+
+#[tokio::test]
+async fn rewind_needs_the_reviewed_database_primary_session_and_checkout() {
+    let case = Case::new();
+    case.write("edit.txt", "original");
+    let selected = case.message(Role::User, "turn");
+    case.snapshot(selected, &["edit.txt"]).await;
+    case.write("edit.txt", "manual change");
+    let other = Case::new();
+    assert!(other
+        .manager
+        .rewind(&case.repo, case.review(selected))
+        .await
+        .is_err());
+    let foreign = GitSnapshotManager::new(
+        case.project.clone(),
+        case._temp.path().join("state"),
+        other.manager.db_path().to_owned(),
+    )
+    .unwrap();
+    assert!(foreign
+        .rewind(&case.repo, case.review(selected))
+        .await
+        .is_err());
+
+    let review = case.review(selected);
+    let moved = case._temp.path().join("previous workspace");
+    fs::rename(&case.project, &moved).unwrap();
+    fs::create_dir(&case.project).unwrap();
+    case.write("edit.txt", "replacement checkout");
+    case.assert_refused(review).await;
+    assert_eq!(case.read("edit.txt"), "replacement checkout");
+    assert_eq!(
+        fs::read_to_string(moved.join("edit.txt")).unwrap(),
+        "manual change"
+    );
+    fs::remove_file(case.project.join("edit.txt")).unwrap();
+    fs::remove_dir(&case.project).unwrap();
+    fs::rename(moved, &case.project).unwrap();
+
+    let review = case.review(selected);
+    let new_parent = case
+        .repo
+        .create_session(&NewSession::new(&case.session.workspace_path, "test"))
+        .unwrap();
+    case.sql()
+        .execute(
+            "UPDATE sessions SET parent_id=?1 WHERE id=?2",
+            [new_parent.id.to_string(), case.session.id.to_string()],
+        )
+        .unwrap();
+    case.assert_refused(review).await;
+    let child = case.repo.get_session(case.session.id).unwrap().unwrap();
+    assert!(case.repo.review_rewind(&child, selected).is_err());
+    assert_eq!(case.read("edit.txt"), "manual change");
+}
+
+#[tokio::test]
+async fn rewind_rechecks_a_delegated_edit_without_changing_the_worker_transcript() {
+    use opencode_core::agent::WorkerSnapshots;
+    let case = Case::new();
+    let selected = case.message(Role::User, "delegate");
+    let caller = case.message(Role::Assistant, "worker");
+    let worker = case
+        .repo
+        .create_session(
+            &NewSession::new(&case.session.workspace_path, "worker")
+                .with_parent_id(case.session.id),
+        )
+        .unwrap();
+    let message = Message::text(worker.id, Role::User, "delegated edit", 9);
+    case.repo.append_message(&message).unwrap();
+    case.write("worker.txt", "old");
+    let manager = WorkerSnapshots::new(
+        std::sync::Arc::new(case.manager.clone()),
+        case.session.id,
+        caller,
+    );
+    manager
+        .snapshot(worker.id, message.id, &[case.project.join("worker.txt")])
+        .await
+        .unwrap();
+    case.write("worker.txt", "changed");
+    let stale = case.review(selected);
+    case.sql()
+        .execute(
+            "UPDATE sessions SET parent_id=NULL WHERE id=?1",
+            [worker.id.to_string()],
+        )
+        .unwrap();
+    case.assert_refused(stale).await;
+    assert_eq!(case.read("worker.txt"), "changed");
+    case.sql()
+        .execute(
+            "UPDATE sessions SET parent_id=?1 WHERE id=?2",
+            [case.session.id.to_string(), worker.id.to_string()],
+        )
+        .unwrap();
+    let stale = case.review(selected);
+    case.sql()
+        .execute(
+            "UPDATE sessions SET created_at=created_at+1 WHERE id=?1",
+            [worker.id.to_string()],
+        )
+        .unwrap();
+    case.assert_refused(stale).await;
+    let outcome = case.restore(selected).await;
+    assert_eq!(outcome.restored_files, ["worker.txt"]);
+    assert_eq!(case.read("worker.txt"), "old");
+    assert_eq!(case.repo.load_messages(worker.id).unwrap(), [message]);
+}
+
+#[tokio::test]
+async fn rewind_preflights_broken_and_protected_late_records_before_touching_the_first() {
+    let case = Case::new();
+    let selected = case.message(Role::User, "turn");
+    case.write("first.txt", "original");
+    case.snapshot(selected, &["first.txt"]).await;
+    case.write("first.txt", "current");
+    let later = case.message(Role::Assistant, "later");
+    let point = case.snapshot(later, &["other.txt"]).await;
+    fs::create_dir(case.project.join(".git")).unwrap();
+    case.write(".git/HEAD", "unrelated checkout");
+    for path in [
+        ".git/HEAD",
+        "../escape",
+        "other//duplicate",
+        "first.txt/sub",
+        "sub/../other",
+    ] {
+        case.sql()
+            .execute(
+                "UPDATE snapshots SET files_json=?1 WHERE id=?2",
+                [
+                    serde_json::to_string(&[path]).unwrap(),
+                    point.id.to_string(),
+                ],
+            )
+            .unwrap();
+        case.assert_refused(case.review(selected)).await;
+        assert_eq!(case.read("first.txt"), "current");
+        assert_eq!(case.read(".git/HEAD"), "unrelated checkout");
+    }
+    case.sql()
+        .execute(
+            "UPDATE snapshots SET files_json='[\"other.txt\"]',git_tree_oid=?1 WHERE id=?2",
+            ["0".repeat(40), point.id.to_string()],
+        )
+        .unwrap();
+    case.assert_refused(case.review(selected)).await;
+    assert_eq!(case.read("first.txt"), "current");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rewind_refuses_parent_and_leaf_symlinks_even_with_inside_destinations() {
+    use std::os::unix::fs::symlink;
+    let case = Case::new();
+    let selected = case.message(Role::User, "turn");
+    fs::create_dir(case.project.join("nested")).unwrap();
+    case.write("first.txt", "original");
+    case.write("nested/file", "old");
+    case.snapshot(selected, &["first.txt"]).await;
+    case.snapshot(selected, &["nested/file"]).await;
+    case.write("first.txt", "current");
+    case.write("target", "manual contents");
+    fs::remove_file(case.project.join("nested/file")).unwrap();
+    symlink("../target", case.project.join("nested/file")).unwrap();
+    case.assert_refused(case.review(selected)).await;
+    assert_eq!(case.read("target"), "manual contents");
+    fs::remove_file(case.project.join("nested/file")).unwrap();
+    fs::remove_dir(case.project.join("nested")).unwrap();
+    let outside = case._temp.path().join("elsewhere");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("file"), "outside").unwrap();
+    symlink(&outside, case.project.join("nested")).unwrap();
+    case.assert_refused(case.review(selected)).await;
+    assert_eq!(fs::read_to_string(outside.join("file")).unwrap(), "outside");
+    assert_eq!(case.read("first.txt"), "current");
+}
+
+#[tokio::test]
+async fn rewind_combines_verified_case_aliases_but_preserves_distinct_files() {
+    let case = Case::new();
+    let selected = case.message(Role::User, "turn");
+    case.write("Alpha.txt", "before");
+    let same = case.project.join("alpha.txt").exists();
+    if !same {
+        case.write("alpha.txt", "independent");
+    }
+    case.snapshot(selected, &["Alpha.txt"]).await;
+    case.write("Alpha.txt", "middle");
+    let later = case.message(Role::Assistant, "later");
+    let point = case.snapshot(later, &["alpha.txt"]).await;
+    // Simulate an older database which retained the supplied spelling.
+    case.sql()
+        .execute(
+            "UPDATE snapshots SET files_json='[\"alpha.txt\"]' WHERE id=?1",
+            [point.id.to_string()],
+        )
+        .unwrap();
+    case.write("alpha.txt", "last");
+    let result = case.restore(selected).await;
+    assert_eq!(case.read("Alpha.txt"), "before");
+    assert_eq!(
+        case.read("alpha.txt"),
+        if same { "before" } else { "independent" }
+    );
+    assert_eq!(result.restored_files.len(), if same { 1 } else { 2 });
+}
+
+#[tokio::test]
+async fn rewind_protects_in_workspace_storage_and_keeps_a_skipped_delete_recoverable() {
+    let case = Case::with_storage_inside(true);
+    let selected = case.message(Role::User, "turn");
+    case.write("note.txt", "before");
+    let point = case.snapshot(selected, &["note.txt"]).await;
+    case.write("note.txt", "edited");
+    for path in [
+        ".runtime.db",
+        ".runtime.db-wal",
+        ".runtime.db-shm",
+        ".runtime.db-journal",
+    ] {
+        case.sql()
+            .execute(
+                "UPDATE snapshots SET files_json=?1 WHERE id=?2",
+                [
+                    serde_json::to_string(&[path]).unwrap(),
+                    point.id.to_string(),
+                ],
+            )
+            .unwrap();
+        case.assert_refused(case.review(selected)).await;
+        assert_eq!(case.read("note.txt"), "edited");
+    }
+    case.sql()
+        .execute_batch(
+            "UPDATE snapshots SET files_json='[\"note.txt\"]';
+        CREATE TRIGGER skip_delete BEFORE DELETE ON snapshots BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap();
+    case.assert_refused(case.review(selected)).await;
+    assert_eq!(case.read("note.txt"), "edited");
+    case.sql()
+        .execute_batch("DROP TRIGGER skip_delete;")
+        .unwrap();
+    case.restore(selected).await;
+    assert_eq!(case.read("note.txt"), "before");
+}
+
+#[tokio::test]
+async fn rewind_with_only_orphans_never_resolves_their_git_trees_or_paths() {
+    let case = Case::new();
+    let selected = case.message(Role::User, "text only");
+    case.write("manual.txt", "manual");
+    case.snapshot(Uuid::new_v4(), &["manual.txt"]).await;
+    case.sql()
+        .execute_batch(
+            "UPDATE snapshots SET git_tree_oid='unavailable', files_json='[\"../unused\"]';",
+        )
+        .unwrap();
+    let outcome = case.restore(selected).await;
+    assert!(outcome.restored_files.is_empty());
+    assert_eq!(outcome.restored_snapshot_id, None);
+    assert_eq!(outcome.removed_snapshots, 1);
+    assert_eq!(case.read("manual.txt"), "manual");
+    case.assert_clean();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rewind_never_turns_historical_symlink_text_into_file_contents() {
+    let case = Case::new();
+    let selected = case.message(Role::User, "turn");
+    case.write("original.txt", "private");
+    std::os::unix::fs::symlink("original.txt", case.project.join("alias")).unwrap();
+    case.snapshot(selected, &["alias"]).await;
+    fs::remove_file(case.project.join("alias")).unwrap();
+    case.write("alias", "plain file");
+    case.assert_refused(case.review(selected)).await;
+    assert_eq!(case.read("alias"), "plain file");
+    assert_eq!(case.read("original.txt"), "private");
+}

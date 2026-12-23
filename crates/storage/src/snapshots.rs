@@ -58,6 +58,8 @@ use opencode_core::snapshot::{SnapshotError, SnapshotManager, SnapshotRecord};
 
 use crate::migrations::{LATEST_SCHEMA_VERSION, MIGRATIONS};
 
+mod rewind;
+mod rewind_io;
 pub(crate) mod staging;
 
 /// Columns selected when loading a `snapshots` row, in [`decode_record`] order.
@@ -77,6 +79,8 @@ struct Inner {
     workspace_root: PathBuf,
     /// Canonical workspace root used for containment checks and Git commands.
     canonical_workspace_root: PathBuf,
+    /// Identity used only by checked multi-record rewinds.
+    rewind_root: Option<rewind_io::Identity>,
     /// Workspace root handed to Git (`canonical_workspace_root` without a
     /// Windows verbatim `\\?\` prefix, which external Git builds reject).
     git_work_tree: PathBuf,
@@ -109,9 +113,17 @@ impl fmt::Debug for GitSnapshotManager {
 }
 
 /// One entry of a captured Git tree.
+#[derive(Clone)]
 struct TreeEntry {
+    regular: bool,
     kind: String,
     oid: String,
+}
+
+struct RestoreTarget {
+    name: String,
+    path: PathBuf,
+    entry: Option<TreeEntry>,
 }
 
 impl GitSnapshotManager {
@@ -151,6 +163,9 @@ impl GitSnapshotManager {
         Ok(Self {
             inner: Arc::new(Inner {
                 workspace_root,
+                rewind_root: rewind_io::Directory::at(&canonical_workspace_root)
+                    .and_then(|root| root.identity())
+                    .ok(),
                 canonical_workspace_root,
                 git_work_tree,
                 db_path,
@@ -524,6 +539,76 @@ impl Inner {
                 }
             }
         };
+        let plan = self.restore_targets(&record)?;
+        for RestoreTarget {
+            name: relative,
+            path: absolute,
+            entry,
+        } in plan
+        {
+            match entry {
+                Some(entry) => {
+                    let content = self.run_git(&["cat-file", "blob", &entry.oid])?;
+                    let Some(parent) = absolute.parent() else {
+                        return Err(SnapshotError::Io(format!(
+                            "snapshot path `{relative}` has no parent directory"
+                        )));
+                    };
+                    // The parent chain may contain a workspace symlink that
+                    // resolves outside. Check the nearest existing ancestor
+                    // BEFORE creating directories (create_dir_all would follow
+                    // a symlinked parent and create directories outside the
+                    // workspace), then verify again after creation.
+                    ensure_restore_parent_inside(parent, &self.canonical_workspace_root)?;
+                    std::fs::create_dir_all(parent).map_err(|error| {
+                        SnapshotError::Io(format!("create directory {}: {error}", parent.display()))
+                    })?;
+                    let canonical_parent = std::fs::canonicalize(parent).map_err(|error| {
+                        SnapshotError::Io(format!(
+                            "resolve parent directory {}: {error}",
+                            parent.display()
+                        ))
+                    })?;
+                    if !canonical_parent.starts_with(&self.canonical_workspace_root) {
+                        return Err(SnapshotError::Other(format!(
+                            "refusing to restore `{relative}`: its parent {} resolves outside the workspace {}",
+                            canonical_parent.display(),
+                            self.canonical_workspace_root.display()
+                        )));
+                    }
+                    write_restored_file(&absolute, &content, &relative)?;
+                }
+                None => {
+                    // A recorded path missing from the tree is removed. If its
+                    // parent resolves outside the workspace (for example via a
+                    // symlinked directory inside the workspace), refuse instead
+                    // of letting remove_file follow the symlink and delete an
+                    // outside file.
+                    if let Some(parent) = absolute.parent() {
+                        ensure_restore_parent_inside(parent, &self.canonical_workspace_root)?;
+                    }
+                    match std::fs::remove_file(&absolute) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => {
+                            return Err(SnapshotError::Io(format!(
+                                "remove {}: {error}",
+                                absolute.display()
+                            )))
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve a complete, unambiguous set of tree entries before either
+    /// ordinary undo or a checked multi-snapshot rewind changes any file.
+    fn restore_targets(
+        &self,
+        record: &SnapshotRecord,
+    ) -> Result<Vec<RestoreTarget>, SnapshotError> {
         if !self.canonical_workspace_root.is_dir() {
             return Err(SnapshotError::Io(format!(
                 "workspace root {} is not a directory",
@@ -616,62 +701,14 @@ impl Inner {
                 }
             }
         }
-        for (relative, absolute, entry) in plan {
-            match entry {
-                Some(entry) => {
-                    let content = self.run_git(&["cat-file", "blob", &entry.oid])?;
-                    let Some(parent) = absolute.parent() else {
-                        return Err(SnapshotError::Io(format!(
-                            "snapshot path `{relative}` has no parent directory"
-                        )));
-                    };
-                    // The parent chain may contain a workspace symlink that
-                    // resolves outside. Check the nearest existing ancestor
-                    // BEFORE creating directories (create_dir_all would follow
-                    // a symlinked parent and create directories outside the
-                    // workspace), then verify again after creation.
-                    ensure_restore_parent_inside(parent, &self.canonical_workspace_root)?;
-                    std::fs::create_dir_all(parent).map_err(|error| {
-                        SnapshotError::Io(format!("create directory {}: {error}", parent.display()))
-                    })?;
-                    let canonical_parent = std::fs::canonicalize(parent).map_err(|error| {
-                        SnapshotError::Io(format!(
-                            "resolve parent directory {}: {error}",
-                            parent.display()
-                        ))
-                    })?;
-                    if !canonical_parent.starts_with(&self.canonical_workspace_root) {
-                        return Err(SnapshotError::Other(format!(
-                            "refusing to restore `{relative}`: its parent {} resolves outside the workspace {}",
-                            canonical_parent.display(),
-                            self.canonical_workspace_root.display()
-                        )));
-                    }
-                    write_restored_file(&absolute, &content, relative)?;
-                }
-                None => {
-                    // A recorded path missing from the tree is removed. If its
-                    // parent resolves outside the workspace (for example via a
-                    // symlinked directory inside the workspace), refuse instead
-                    // of letting remove_file follow the symlink and delete an
-                    // outside file.
-                    if let Some(parent) = absolute.parent() {
-                        ensure_restore_parent_inside(parent, &self.canonical_workspace_root)?;
-                    }
-                    match std::fs::remove_file(&absolute) {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => {
-                            return Err(SnapshotError::Io(format!(
-                                "remove {}: {error}",
-                                absolute.display()
-                            )))
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
+        Ok(plan
+            .into_iter()
+            .map(|(name, path, entry)| RestoreTarget {
+                name: name.clone(),
+                path,
+                entry: entry.cloned(),
+            })
+            .collect())
     }
 
     /// T30: build a bounded session review (earliest tree → worktree) under the
@@ -865,6 +902,15 @@ impl Inner {
         args: &[&str],
         files: Option<&[String]>,
     ) -> Result<Vec<u8>, SnapshotError> {
+        self.git_output(args, files, None)
+    }
+
+    fn git_output(
+        &self,
+        args: &[&str],
+        files: Option<&[String]>,
+        target: Option<&std::fs::File>,
+    ) -> Result<Vec<u8>, SnapshotError> {
         let staging = staging::prepare(&self.git_work_tree, &self.git_dir, files)?;
         let work_tree = staging
             .as_ref()
@@ -872,6 +918,13 @@ impl Inner {
         let run = |dry_run: bool| -> Result<Vec<u8>, SnapshotError> {
             let mut command = git_command(&self.git_dir, Some(work_tree));
             command.args(args);
+            if let Some(target) = target {
+                // A checked rewind can contain many large blobs. Stream each
+                // one straight to its private, unopened-by-name staging file.
+                command.stdout(target.try_clone().map_err(|error| {
+                    SnapshotError::Io(format!("prepare snapshot output: {error}"))
+                })?);
+            }
             if let Some(names) = files.filter(|names| !names.is_empty()) {
                 if dry_run {
                     command.arg("--dry-run").stdout(std::process::Stdio::null());
@@ -921,7 +974,7 @@ impl Inner {
             };
             let header = String::from_utf8_lossy(&raw_entry[..tab]);
             let mut fields = header.split_whitespace();
-            let _mode = fields.next();
+            let regular = matches!(fields.next(), Some("100644" | "100755"));
             let Some(kind) = fields.next() else {
                 return Err(SnapshotError::Git(format!(
                     "unexpected `git ls-tree` entry for tree {tree_oid}"
@@ -935,6 +988,7 @@ impl Inner {
             entries.insert(
                 raw_entry[tab + 1..].to_vec(),
                 TreeEntry {
+                    regular,
                     kind: kind.to_owned(),
                     oid: oid.to_owned(),
                 },

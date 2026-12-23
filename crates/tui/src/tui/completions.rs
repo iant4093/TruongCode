@@ -1075,13 +1075,25 @@ pub(super) fn directory_candidates(
     )
 }
 
-/// A deep lookup uses the existing bounded index and fuzzy ordering. Keep
-/// ranking cancellable and avoid materializing every match in a large tree.
+#[cfg(test)]
 pub(super) fn search_files(
     access: &Access,
     query: &str,
     folder: Option<&str>,
     seeds: &[String],
+) -> (Vec<String>, bool) {
+    search_files_with_range(access, query, folder, seeds, || None)
+}
+
+/// A deep lookup uses the existing bounded index and fuzzy ordering. Keep
+/// ranking cancellable and avoid materializing every match in a large tree.
+/// Freeze the latest range only after the query-independent directory walk.
+pub(super) fn search_files_with_range(
+    access: &Access,
+    query: &str,
+    folder: Option<&str>,
+    seeds: &[String],
+    finish_range: impl FnOnce() -> Option<String>,
 ) -> (Vec<String>, bool) {
     const CHECKS: usize = 512;
     let root = &access.ctx.workspace_root;
@@ -1101,6 +1113,8 @@ pub(super) fn search_files(
         None,
         None,
     );
+    let latest = finish_range();
+    let query = latest.as_deref().unwrap_or(query);
     let (base, ranged) = super::file_search::mention_query(query);
     let mut best = Vec::new();
     let mut files = Vec::new();

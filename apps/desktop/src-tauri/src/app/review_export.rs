@@ -18,7 +18,7 @@ use crate::{
 };
 use opencode_storage::review::ReviewSource;
 
-mod context;
+pub(super) mod context;
 pub(crate) use context::ContextReply;
 
 const CHANGED: &str = "The review changed. Refresh Review and try again.";

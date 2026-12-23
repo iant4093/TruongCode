@@ -17,7 +17,7 @@
 //  - hidden entirely when the workbench is not active or a modal is open.
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Quote as QuoteIcon } from 'lucide-react';
+import { MessageSquarePlus, Quote as QuoteIcon } from 'lucide-react';
 import {
   QUOTE_COPY,
   normalizeQuoteText,
@@ -25,8 +25,11 @@ import {
   type QuoteDraft,
 } from '../lib/messageQuotes';
 import {
+  canCommentOnSelection,
+  commentOnSelection,
   resolveQuoteSelection,
   resolveReviewQuoteSelection,
+  sameReviewActions,
   sameReviewSelection,
   type ReviewSelectionQuote,
   type SelectionQuote,
@@ -50,7 +53,7 @@ function samePlacement(
     current.left === next.left &&
     current.top === next.top &&
     current.quote.role === next.quote.role &&
-    (next.quote.role !== 'review' || sameReviewSelection(current.quote, next.quote)) &&
+    (next.quote.role !== 'review' || sameReviewActions(current.quote, next.quote)) &&
     current.quote.text === next.quote.text &&
     current.quote.turnId === next.quote.turnId &&
     current.quote.messageId === next.quote.messageId &&
@@ -95,7 +98,7 @@ export function QuoteSelectionPopover({
     const placed = placeQuoteButton(quote.rect, {
       width: typeof window !== 'undefined' ? window.innerWidth : 0,
       height: typeof window !== 'undefined' ? window.innerHeight : 0,
-    });
+    }, canCommentOnSelection(quote) ? { width: 192 } : undefined);
     const next: QuoteButtonState = { quote, left: placed.left, top: placed.top };
     setButton((current) => (samePlacement(current, next) ? current : next));
   }, [enabled]);
@@ -179,12 +182,15 @@ export function QuoteSelectionPopover({
   if (!enabled || menuOpen || button === null) return null;
 
   const captured = button.quote;
+  const comment = canCommentOnSelection(captured);
   const fromTranscript = captured.role === 'user' || captured.role === 'assistant';
   return createPortal(
     <div
       className="quote-selection-popover"
       data-testid="quote-selection-popover"
       data-quote-source={captured.role}
+      role={comment ? 'group' : undefined}
+      aria-label={comment ? 'Selected diff text' : undefined}
       style={{ left: button.left, top: button.top }}
     >
       <button
@@ -223,6 +229,24 @@ export function QuoteSelectionPopover({
         <QuoteIcon size={13} strokeWidth={1.9} aria-hidden="true" />
         <span>{QUOTE_COPY.action}</span>
       </button>
+      {comment && (
+        <button
+          type="button"
+          className="quote-selection-button"
+          aria-label="Comment on selected lines"
+          title="Add a local comment on these lines"
+          onMouseDown={event => event.preventDefault()}
+          onClick={event => {
+            event.preventDefault();
+            event.stopPropagation();
+            setButton(null);
+            commentOnSelection(captured);
+          }}
+        >
+          <MessageSquarePlus size={13} strokeWidth={1.9} aria-hidden="true" />
+          <span>Comment</span>
+        </button>
+      )}
     </div>,
     document.body,
   );
