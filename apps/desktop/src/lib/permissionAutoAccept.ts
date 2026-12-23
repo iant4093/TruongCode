@@ -18,7 +18,7 @@
 // Pure/DI so Vitest can prove the silence without React or Tauri.
 
 import type { PermissionDecision, PermissionRequest } from '../contract';
-import { requiresOneTimeConsent } from './accessMode';
+import { permissionAutoApproved } from './accessMode';
 import type { ToastKind } from './toastBus';
 
 type AutoAcceptRequest = Pick<PermissionRequest, 'id' | 'action' | 'target'>;
@@ -54,7 +54,7 @@ export function createAutoAcceptController(runtime: AutoAcceptRuntime): AutoAcce
   let failureReported = false;
   return {
     async accept(request: AutoAcceptRequest): Promise<boolean> {
-      if (requiresOneTimeConsent(request)) return false;
+      if (!permissionAutoApproved('acceptAll', request)) return false;
       inFlight += 1;
       try {
         return await runtime.reply(request.id, 'allow');

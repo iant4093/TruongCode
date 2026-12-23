@@ -108,6 +108,7 @@ impl Host {
                     identity,
                     session: Some(destination.id),
                     repository: None,
+                    project: None,
                     chat: Some(Arc::new(ChatSelection {
                         source: source.clone(),
                         directory: source_dir,

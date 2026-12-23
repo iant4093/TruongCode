@@ -12,7 +12,7 @@ import type { ProjectNames } from '../lib/projectNames';
 import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { SettingsSearch } from './SettingsSearch';
 import type { SettingHit } from '../lib/settingsSearch';
-import type { LocalFeatureControls } from '../lib/localFeatures';
+import type { GoogleDecisionControls, LocalFeatureControls } from '../lib/localFeatures';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
   ArrowLeft,
@@ -134,8 +134,10 @@ export function SettingsView({
   artifactsPending,
   artifactsError,
   decisionsPending,
+  openaiDecisionsCurrent,
   decisionsError,
   onSetOpenaiDecisions,
+  googleDecisions,
   localFeatures,
   sessionControlPending,
   sessionControlError,
@@ -264,8 +266,10 @@ export function SettingsView({
   artifactsPending?: boolean;
   artifactsError?: string | null;
   decisionsPending?: boolean;
+  openaiDecisionsCurrent?: boolean;
   decisionsError?: string | null;
   onSetOpenaiDecisions?: (enabled: boolean) => void;
+  googleDecisions?: GoogleDecisionControls;
   localFeatures?: Omit<LocalFeatureControls, 'overview'>;
   sessionControlPending?: boolean;
   sessionControlError?: string | null;
@@ -642,11 +646,12 @@ export function SettingsView({
               formatterCount={overview?.formatter_count}
               formatPending={formatPending}
               onSetFormatOnEdit={onSetFormatOnEdit}
-              openaiDecisions={overview?.openai_decisions}
+              openaiDecisions={openaiDecisionsCurrent === false ? undefined : overview?.openai_decisions}
               decisionsBlocked={overview?.decisions_blocked}
               decisionsPending={decisionsPending || overviewLoading}
               decisionsError={decisionsError}
               onSetOpenaiDecisions={onSetOpenaiDecisions}
+              googleDecisions={googleDecisions}
               localFeatures={localFeatures && {
                 ...localFeatures, overview, pending: localFeatures.pending || overviewLoading,
               }}

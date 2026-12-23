@@ -15,6 +15,7 @@ use std::{
     process::Command,
 };
 
+pub(super) mod browse;
 mod remove;
 pub use remove::{review_worktree_remove, ReviewedWorktreeRemove};
 

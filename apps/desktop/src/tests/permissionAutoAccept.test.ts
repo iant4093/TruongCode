@@ -72,6 +72,22 @@ describe('quiet auto-accept sender (T74)', () => {
     expect(toast).not.toHaveBeenCalled();
   });
 
+  it('never spends a classification grant via chat preferences or the quiet sender', async () => {
+    const { reply, toast, runtime } = harness();
+    const controller = createAutoAcceptController(runtime);
+    for (const route of ['openai/gpt-6-luna', 'google/gemini-decision-1', 'google/gemini-decision-2']) {
+      const request = permission(route, 'subagent', 'classify:' + route);
+      for (const mode of ['acceptEdits', 'acceptAll', 'ask'] as const) {
+        expect(permissionAutoApproved(mode, request)).toBe(false);
+      }
+      await expect(controller.accept(request)).resolves.toBe(false);
+    }
+    expect(controller.inFlight()).toBe(0);
+    expect(reply).not.toHaveBeenCalled();
+    expect(toast).not.toHaveBeenCalled();
+    expect(permissionAutoApproved('acceptAll', permission('worker', 'subagent', 'explore'))).toBe(true);
+  });
+
   it('skips one-time consent even in a mixed batch sent directly to Accept all', async () => {
     const { reply, toast, runtime } = harness();
     const controller = createAutoAcceptController(runtime);

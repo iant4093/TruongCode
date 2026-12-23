@@ -192,6 +192,10 @@ transport = "invalid"
         "global_opt_in_project_veto"
     );
     assert_eq!(effective["compatible_skills"], false);
+    for setting in ["google_decisions", "openai_decisions"] {
+        assert_eq!(report["trust"][setting], "global_opt_in_project_veto");
+        assert_eq!(effective[setting], false);
+    }
     assert_eq!(effective["max_steps_per_turn"], 7);
     assert_eq!(effective["auto_compaction"], false);
     assert_eq!(effective["background_compaction"], false);

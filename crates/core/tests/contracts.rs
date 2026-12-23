@@ -148,6 +148,9 @@ fn stream_chunks_round_trip_with_type_and_data_tags() {
         StreamChunk::Done {
             stop_reason: "end_turn".to_owned(),
         },
+        StreamChunk::ToolCallDiscarded {
+            call_id: "call-1".to_owned(),
+        },
     ];
     for chunk in &chunks {
         let encoded = serde_json::to_string(chunk).expect("serialize chunk");

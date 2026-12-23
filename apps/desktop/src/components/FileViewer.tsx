@@ -1431,7 +1431,7 @@ export function FileViewer({
         aria-modal="true"
         aria-labelledby="file-viewer-title"
       >
-        {tabs && <FileTabsBar {...tabs} />}
+        {tabs && <FileTabsBar {...tabs} suspended={suspended} />}
         <header className="file-viewer-head">
           <span className="file-viewer-icon" aria-hidden="true">
             <HeaderIcon size={17} strokeWidth={1.7} />

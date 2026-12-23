@@ -232,6 +232,9 @@ impl Capture {
                 self.visible
                     .push(MessagePart::tool_call(call_id, name, Value::Null));
             }
+            // The provisional call contributed to visible positions and its
+            // arguments may be incomplete. Never authenticate that replay.
+            StreamChunk::ToolCallDiscarded { .. } => return None,
             StreamChunk::ToolCallArgsDelta { call_id, delta } => {
                 self.remaining = self.remaining.checked_sub(delta.len())?;
                 self.calls.get_mut(call_id)?.1.push_str(delta);

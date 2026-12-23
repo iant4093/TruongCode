@@ -146,6 +146,11 @@ pub enum StreamChunk {
         call_id: String,
         delta: String,
     },
+    /// Withdraw a provisional call before Done. Discard its arguments without
+    /// dispatching a tool or saving an unpaired call in the transcript.
+    ToolCallDiscarded {
+        call_id: String,
+    },
     Usage(TokenUsage),
     /// Cumulative USD billed for this step, including an explicit zero. Only
     /// adapters with a verified billing route may emit this. Estimates and

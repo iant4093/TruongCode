@@ -626,6 +626,20 @@ pub struct SettingsOverview {
     pub openai_decisions: bool,
     #[serde(default)]
     pub decisions_blocked: bool,
+    /// Emit null when the overview has no live owner. Omitting the key
+    /// would incorrectly signal an older host without a scoped command.
+    #[serde(default)]
+    pub openai_decisions_workspace: Option<String>,
+    /// Global opt-in for separate paid Google classifications. Independent
+    /// of the OpenAI setting and the selected chat model.
+    #[serde(default)]
+    pub google_decisions: bool,
+    /// Global consent is on but this workspace cannot apply it.
+    #[serde(default)]
+    pub google_decisions_blocked: bool,
+    /// Only a live overview may identify the project for a settings edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_decisions_workspace: Option<String>,
     /// Global setting for supplemental skill discovery in each workspace.
     #[serde(default)]
     pub compatible_skills: bool,

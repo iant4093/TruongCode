@@ -3,6 +3,7 @@ import {
   ACCEPT_ALL_IN_CHAT_HINT,
   PERMISSION_CHOICES,
   choiceForKey,
+  classificationRoute,
   isAcceptAllInChatKey,
   permissionActionLabel,
   permissionDecisionLabel,
@@ -75,6 +76,22 @@ describe('permission choices', () => {
     expect(permissionActionLabel('webfetch')).toBe('Web fetch');
     expect(permissionActionLabel('subagent')).toBe('Subagent');
     expect(permissionActionLabel('mcp')).toBe('MCP');
+  });
+
+  it('identifies a paid route only by the exact permission action and native target', () => {
+    for (const target of ['classify:openai/gpt-6-luna', 'classify:google/gemini-decision-1',
+      'classify:google/gemini-decision-2']) {
+      expect(classificationRoute('subagent', target)).not.toBeNull();
+      for (const action of ['edit', 'shell', 'mcp', 'browser'] as const) {
+        expect(classificationRoute(action, target)).toBeNull();
+      }
+      for (const other of [target.toUpperCase(), target + ' ', target + '\n', ' ' + target,
+        target.replace('/', '\\'), target.replace(':', '：'), target + '/extra', target + '?model=other']) {
+        expect(classificationRoute('subagent', other)).toBeNull();
+      }
+    }
+    expect(classificationRoute('subagent', 'classify:google/gemini-decision-3')).toBeNull();
+    expect(classificationRoute('subagent', 'classify:openai/gemini-decision-2')).toBeNull();
   });
 
   it('maps decisions to tones', () => {

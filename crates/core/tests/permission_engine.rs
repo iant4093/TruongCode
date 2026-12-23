@@ -1421,3 +1421,174 @@ async fn chat_control_never_inherits_a_saved_allow_and_preserves_exact_review_de
         assert_eq!(engine.evaluate(action, target), PermissionEffect::Ask);
     }
 }
+
+const CLASSIFIERS: [(&str, &str); 3] = [
+    ("classify:openai/gpt-6-luna", "OpenAI GPT-6 Luna"),
+    (
+        "classify:google/gemini-decision-1",
+        "Google Gemini Decision 1",
+    ),
+    (
+        "classify:google/gemini-decision-2",
+        "Google Gemini Decision 2",
+    ),
+];
+
+#[tokio::test]
+async fn billing_consent_names_only_the_requested_route_and_persists_for_just_that_model() {
+    use PermissionEffect::{Allow, Ask, Deny};
+    use PermissionScope::{Global, Project};
+    let action = PermissionAction::Subagent;
+    for (target, label) in CLASSIFIERS {
+        let (engine, mut events) = interactive(vec![
+            rule(action, "*", Allow, Global),
+            rule(action, "classify:*", Allow, Global),
+        ]);
+        assert_eq!(engine.evaluate(action, "explore"), Allow);
+        assert_eq!(engine.evaluate(action, target), Ask);
+        let mut req = request(action, target);
+        req.description = Some("Untrusted input".into());
+        let mut result = Box::pin(engine.request(req));
+        assert!(futures::poll!(result.as_mut()).is_pending());
+        let AgentEvent::PermissionRequested { request: prompt } = next_event(&mut events).await
+        else {
+            panic!("Expected a paid classification prompt")
+        };
+        let description = prompt.description.as_deref().expect("billing warning");
+        assert!(description.contains("separately billed") && description.contains(label));
+        assert!(description.contains("this model in this project"));
+        assert!(!description.contains("Untrusted input"));
+        assert_eq!(prompt.target, target);
+        assert!(
+            engine
+                .respond(prompt.id, PermissionDecision::AllowAlways)
+                .await
+        );
+        assert_eq!(
+            result.await.expect("decision"),
+            PermissionDecision::AllowAlways
+        );
+        for (route, _) in CLASSIFIERS {
+            assert_eq!(
+                engine.evaluate(action, route),
+                if target == route { Allow } else { Ask }
+            );
+        }
+        for scope in [Global, Project] {
+            let (narrowed, _) = interactive(vec![
+                rule(action, "classify:*", Deny, scope),
+                rule(action, target, Allow, Project),
+            ]);
+            assert_eq!(narrowed.evaluate(action, target), Deny);
+        }
+    }
+}
+
+#[tokio::test]
+async fn automatic_modes_and_agent_policies_cannot_grant_an_unapproved_paid_route() {
+    use opencode_core::permission::engine::{AgentPermissionPolicy, AgentPermissionRequester};
+    use PermissionEffect::{Allow, Deny};
+    use PermissionScope::{Global, Project};
+    let action = PermissionAction::Subagent;
+    for mode in [PermissionMode::AutoApprove, PermissionMode::NonInteractive] {
+        for (target, _) in CLASSIFIERS {
+            for rules in [
+                vec![],
+                vec![rule(action, "**", Allow, Global)],
+                vec![rule(action, "classify:*", Allow, Project)],
+                vec![rule(action, "classify:google/*", Allow, Global)],
+                vec![rule(action, "*", Deny, Global)],
+            ] {
+                let engine = Arc::new(
+                    PermissionEngine::new(EventBus::default(), rules, mode).expect("engine"),
+                );
+                assert_eq!(
+                    engine
+                        .request(request(action, target))
+                        .await
+                        .expect("denied"),
+                    PermissionDecision::Deny
+                );
+                let policy =
+                    AgentPermissionPolicy::new(Global, [rule(action, target, Allow, Global)])
+                        .expect("trusted agent");
+                let agent = AgentPermissionRequester::new(engine, policy);
+                assert_eq!(
+                    agent
+                        .request(request(action, target))
+                        .await
+                        .expect("agent denied"),
+                    PermissionDecision::Deny
+                );
+            }
+            for scope in [Global, Project] {
+                let engine = PermissionEngine::new(
+                    EventBus::default(),
+                    [rule(action, target, Allow, scope)],
+                    mode,
+                )
+                .expect("engine");
+                for (other, _) in CLASSIFIERS {
+                    let decision = engine
+                        .request(request(action, other))
+                        .await
+                        .expect("decision");
+                    assert_eq!(
+                        decision,
+                        if target == other {
+                            PermissionDecision::Allow
+                        } else {
+                            PermissionDecision::Deny
+                        }
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn quiet_replies_cannot_consume_billing_or_one_time_prompts_or_save_a_rule() {
+    let (engine, mut events) = interactive(vec![]);
+    let mut requests: Vec<_> = CLASSIFIERS
+        .into_iter()
+        .map(|(target, _)| request(PermissionAction::Subagent, target))
+        .collect();
+    requests.push(request(PermissionAction::Read, "history://calls/opaque"));
+    let mut handoff = request(PermissionAction::Subagent, "session://rename/opaque");
+    handoff.description = Some("Review the title".into());
+    requests.push(handoff);
+    requests.push(request(PermissionAction::Edit, "file.txt"));
+    for req in requests {
+        let id = req.id;
+        let ordinary = req.action == PermissionAction::Edit;
+        let mut task = Box::pin(engine.request(req));
+        assert!(futures::poll!(task.as_mut()).is_pending());
+        assert!(
+            matches!(next_event(&mut events).await,AgentEvent::PermissionRequested{request} if request.id==id)
+        );
+        for decision in [PermissionDecision::Deny, PermissionDecision::AllowAlways] {
+            assert!(!engine.respond_checked(id, decision, true).await);
+        }
+        assert_eq!(
+            engine
+                .respond_checked(id, PermissionDecision::Allow, true)
+                .await,
+            ordinary
+        );
+        if !ordinary {
+            assert_no_event(&mut events);
+            assert!(futures::poll!(task.as_mut()).is_pending());
+            assert!(engine.respond(id, PermissionDecision::Allow).await);
+        }
+        assert_eq!(
+            task.await.expect("manual or eligible quiet decision"),
+            PermissionDecision::Allow
+        );
+        assert!(
+            matches!(next_event(&mut events).await,AgentEvent::PermissionResolved{request_id,..} if request_id==id)
+        );
+        assert!(engine.rules().is_empty());
+        assert_no_event(&mut events);
+    }
+}

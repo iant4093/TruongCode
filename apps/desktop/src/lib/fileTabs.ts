@@ -20,7 +20,7 @@ export interface FileTabs {
 }
 
 export type FileTabAction =
-  | { type: 'open' | 'close' | 'keep'; path: string }
+  | { type: 'open' | 'close' | 'keep' | 'closeRight'; path: string }
   | { type: 'move'; path: string; to: number }
   | { type: 'step'; delta: -1 | 1 }
   | { type: 'reopen' };
@@ -55,6 +55,16 @@ export function validTabPath(path: unknown): path is string {
     !/[\u0000-\u001f\u007f\ud800-\udfff]|^[a-z]:/iu.test(path) && normalizeRelativeWatchPath(path) === path;
 }
 
+/** Translate a gap in the on-screen strip to an index after removing the source. */
+export function fileTabDropIndex(
+  items: readonly { left: number; width: number }[], x: number, source: number,
+): number | null {
+  if (!Number.isFinite(x) || !Number.isInteger(source) || source < 0 || source >= items.length) return null;
+  const gap = items.findIndex((item) => x < item.left + item.width / 2);
+  const to = gap < 0 ? items.length - 1 : gap > source ? gap - 1 : gap;
+  return to === source ? null : to;
+}
+
 export function changeFileTabs(tabs: FileTabs, action: FileTabAction): FileTabs {
   const { paths, active, closed } = tabs;
   switch (action.type) {
@@ -85,6 +95,15 @@ export function changeFileTabs(tabs: FileTabs, action: FileTabAction): FileTabs 
         history.unshift(evicted!);
       }
       return { ...tabs, paths: next, active: path, closed: history.slice(0, CLOSED_LIMIT) };
+    }
+    case 'closeRight': {
+      const index = paths.indexOf(action.path);
+      if (index < 0 || index === paths.length - 1) return tabs;
+      const removed = paths.slice(index + 1);
+      return {
+        ...tabs, active: active && removed.includes(active) ? action.path : active,
+        paths: paths.slice(0, index + 1), closed: [...removed, ...closed].slice(0, CLOSED_LIMIT),
+      };
     }
     case 'keep':
     case 'close': {

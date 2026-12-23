@@ -26,7 +26,7 @@ fn tokens(field: &Value) -> Result<u64> {
 }
 
 // Counts for cached or reasoning tokens are subsets, not additional tokens.
-fn usage(value: &Value) -> Result<Value> {
+pub(super) fn usage(value: &Value) -> Result<Value> {
     let input = tokens(&value["input_tokens"])?;
     let output = tokens(&value["output_tokens"])?;
     let mut usage = json!({"input_tokens":input,"output_tokens":output});
@@ -181,6 +181,19 @@ pub(super) fn read(bytes: &[u8], questions: &[Expected]) -> Result<ToolOutput> {
     if body["model"] != MODEL || answers.len() != questions.len() {
         return Err(invalid());
     }
+    let token_usage = body.get("usage").map(usage).transpose()?;
+    render(answers, questions, REFERENCE, token_usage)
+}
+
+pub(super) fn render(
+    answers: &[Value],
+    questions: &[Expected],
+    model: &str,
+    token_usage: Option<Value>,
+) -> Result<ToolOutput> {
+    if answers.len() != questions.len() {
+        return Err(invalid());
+    }
     let mut short = Vec::new();
     let mut full = Vec::new();
     for (question, answer) in questions.iter().zip(answers) {
@@ -204,9 +217,9 @@ pub(super) fn read(bytes: &[u8], questions: &[Expected]) -> Result<ToolOutput> {
         return Err(invalid());
     }
     let mut output = ToolOutput::text(content);
-    output.metadata = json!({"model":REFERENCE,"questions":questions.len(),"compact":compact});
-    if let Some(raw) = body.get("usage") {
-        output.metadata["tokens"] = usage(raw)?;
+    output.metadata = json!({"model":model,"questions":questions.len(),"compact":compact});
+    if let Some(tokens) = token_usage {
+        output.metadata["tokens"] = tokens;
     }
     Ok(output)
 }

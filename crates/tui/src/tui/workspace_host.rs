@@ -9,6 +9,10 @@ mod checkout;
 mod launch;
 #[path = "workspace_host/move_session.rs"]
 mod move_session;
+#[path = "workspace_host/projects.rs"]
+mod projects;
+pub(super) use projects::ProjectReply;
+pub(in crate::tui) use projects::ProjectSelection;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -356,12 +360,19 @@ impl Host {
     }
 
     async fn try_workspace_action(&mut self, session: Uuid, action: WorkspaceAction) -> Result<()> {
-        // The checkout form must stay present until its one-use ticket is
-        // consumed. Its handler checks ownership after taking that form.
-        if !matches!(action, WorkspaceAction::Checkout(_)) {
+        // The action's owner checks need the displayed form or project row
+        // and its one-use ticket to stay present until consumption.
+        if !matches!(
+            action,
+            WorkspaceAction::Checkout(_) | WorkspaceAction::ProjectWorktrees(_)
+        ) {
             self.check_workspace_owner(session)?;
         }
         match action {
+            WorkspaceAction::ProjectWorktrees(ticket) => {
+                self.inspect_project_worktrees(session, ticket);
+                Ok(())
+            }
             WorkspaceAction::Checkout(ticket) => self.checkout_action(session, ticket).await,
             WorkspaceAction::Browse {
                 list,
@@ -386,11 +397,18 @@ impl Host {
                     Overlay::Workspaces(WorkspaceMenu::new(session, list, rows, &query, selected));
                 Ok(())
             }
-            WorkspaceAction::ReviewMove(target) if target.chat.is_some() => Err(STALE),
+            WorkspaceAction::ReviewMove(target)
+                if target.chat.is_some() || target.project.is_some() =>
+            {
+                Err(STALE)
+            }
             WorkspaceAction::ReviewMove(target) => self.review_move(session, target).await,
             WorkspaceAction::Move(review) => Box::pin(self.commit_move(session, *review)).await,
             WorkspaceAction::Switch(target) => {
                 if self.runtime.workspace_root == target.path {
+                    if target.project.is_some() {
+                        self.validate_target(&target).await?;
+                    }
                     if target.chat.is_some() {
                         return self.open_local_chat(target).await;
                     }
@@ -409,6 +427,7 @@ impl Host {
                     session: Some(self.session_id),
                     repository: None,
                     chat: None,
+                    project: None,
                 };
                 self.replace_workspace(target, true).await
             }
@@ -491,6 +510,55 @@ impl Host {
         Ok(chats)
     }
 
+    fn workspace_row(
+        &self,
+        path: &Path,
+        identity: DirectoryId,
+        session: Option<&SessionRecord>,
+        branch: Option<String>,
+        repository: Option<String>,
+    ) -> Result<WorkspaceRow> {
+        if let Some(saved) = self.workspaces.parked.get(path) {
+            if saved.directory != identity
+                || saved.session.is_some() && saved.session != session.map(|s| s.id)
+            {
+                return Err(STALE);
+            }
+        }
+        let mut label = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        if let Some(branch) = branch {
+            label.push_str(&format!(" · {}", one_line(&branch)));
+        }
+        let resume = session
+            .map(|s| {
+                let title = one_line(&s.title);
+                let title = if title.is_empty() {
+                    "Untitled chat"
+                } else {
+                    &title
+                };
+                format!("{} · {title}", s.mode.as_str().to_ascii_uppercase())
+            })
+            .unwrap_or_else(|| "New chat".to_owned());
+        Ok(WorkspaceRow {
+            target: WorkspaceTarget {
+                path: path.to_path_buf(),
+                identity,
+                session: session.map(|s| s.id),
+                repository,
+                chat: None,
+                project: None,
+            },
+            current: path == self.runtime.workspace_root,
+            label,
+            resume,
+        })
+    }
+
     async fn workspace_rows(&self, list: &WorkspaceList) -> Result<Vec<WorkspaceRow>> {
         let chats = if list.is_chats() {
             Vec::new()
@@ -501,50 +569,14 @@ impl Host {
             .iter()
             .map(|row| (Path::new(&row.workspace_path), row))
             .collect();
-        let row = |path: &Path,
-                   branch: Option<String>,
-                   repository: Option<String>|
-         -> Result<WorkspaceRow> {
-            let identity = directory_id(path)?;
-            let session = by_workspace.get(path).copied();
-            if let Some(saved) = self.workspaces.parked.get(path) {
-                if saved.directory != identity
-                    || saved.session.is_some() && saved.session != session.map(|s| s.id)
-                {
-                    return Err(STALE);
-                }
-            }
-            let mut label = path
-                .file_name()
-                .unwrap_or(path.as_os_str())
-                .to_string_lossy()
-                .into_owned();
-            if let Some(branch) = branch {
-                label.push_str(&format!(" · {}", one_line(&branch)));
-            }
-            let resume = session
-                .map(|s| {
-                    let title = one_line(&s.title);
-                    let title = if title.is_empty() {
-                        "Untitled chat"
-                    } else {
-                        &title
-                    };
-                    format!("{} · {title}", s.mode.as_str().to_ascii_uppercase())
-                })
-                .unwrap_or_else(|| "New chat".to_owned());
-            Ok(WorkspaceRow {
-                target: WorkspaceTarget {
-                    path: path.to_path_buf(),
-                    identity,
-                    session: session.map(|s| s.id),
-                    repository,
-                    chat: None,
-                },
-                current: path == self.runtime.workspace_root,
-                label,
-                resume,
-            })
+        let row = |path: &Path, branch, repository| {
+            self.workspace_row(
+                path,
+                directory_id(path)?,
+                by_workspace.get(path).copied(),
+                branch,
+                repository,
+            )
         };
         match list {
             WorkspaceList::Chats { .. } => self.chat_rows(),
@@ -631,7 +663,9 @@ impl Host {
     }
 
     async fn validate_target(&self, target: &WorkspaceTarget) -> Result<Option<SessionRecord>> {
-        if let Some(repo) = &target.repository {
+        if let Some(project) = &target.project {
+            self.validate_project_tree(project, target).await?;
+        } else if let Some(repo) = &target.repository {
             let inventory = self.worktree_inventory().await?;
             if &inventory.repo_root != repo
                 || !inventory
@@ -663,7 +697,12 @@ impl Host {
             .recent_workspace_chats()?
             .into_iter()
             .find(|row| row.workspace_path == normalize_path(&target.path));
-        if session.as_ref().map(|s| s.id) != target.session {
+        if session.as_ref().map(|s| s.id) != target.session
+            || target
+                .project
+                .as_ref()
+                .is_some_and(|project| project.destination != session)
+        {
             return Err(STALE);
         }
         Ok(session)
@@ -700,8 +739,13 @@ impl Host {
             }
         };
         let current = || {
-            checkout
-                .is_none_or(|pin| pin.is_current() && Path::new(pin.destination()) == target.path)
+            target
+                .project
+                .as_ref()
+                .is_none_or(|project| project.current())
+                && checkout.is_none_or(|pin| {
+                    pin.is_current() && Path::new(pin.destination()) == target.path
+                })
         };
         // Hold both physical directories through configuration and replay.
         let pins = chats::pin_pair(self, &target)?;

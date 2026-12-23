@@ -267,6 +267,7 @@ impl Host {
             session: None,
             repository: Some(pin.repo_root().to_owned()),
             chat: None,
+            project: None,
         };
         self.replace_workspace_checked(target, false, Some(&pin))
             .await

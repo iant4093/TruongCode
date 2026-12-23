@@ -173,6 +173,7 @@ struct SubtaskOutcome {
 enum Background {
     SessionControl(Box<session_control::Request>),
     GitDiff(Box<git_diff_host::Reply>),
+    ProjectWorktrees(Box<workspace_host::ProjectReply>),
     Aside(aside_host::Reply),
     McpPrompt {
         ticket: Uuid,
@@ -1125,6 +1126,9 @@ impl Host {
             Event::Resize(_, _) | Event::FocusLost | Event::Paste(_)
         ) {
             self.state.invalidate_local_scope();
+            if let Overlay::Mcp(menu) = &mut self.state.overlay {
+                menu.disarm_help();
+            }
             if let Some(menu) = &mut self.state.skill_menu {
                 menu.painted = None;
             }
@@ -1480,7 +1484,10 @@ impl Host {
             return;
         }
         if matches!(self.state.overlay, Overlay::Mcp(_))
-            && !matches!(effect, Effect::ToggleMcp(_) | Effect::Quit)
+            && !matches!(
+                effect,
+                Effect::ToggleMcp(_) | Effect::McpHelp(_) | Effect::Quit
+            )
         {
             return;
         }
@@ -1648,6 +1655,7 @@ impl Host {
                     | Effect::FetchMcpPrompt(_)
                     | Effect::SendMcpPrompt(_)
                     | Effect::ToggleMcp(_)
+                    | Effect::McpHelp(_)
                     | Effect::Workspace { .. }
                     | Effect::RunShell { .. }
                     | Effect::ChangeDirectory { .. }
@@ -1705,6 +1713,7 @@ impl Host {
             Effect::SendMcpPrompt(ticket) => self.send_mcp_prompt(ticket),
             Effect::OpenMcp { session, query } => self.show_mcp(session, query),
             Effect::ToggleMcp(ticket) => self.toggle_mcp(ticket),
+            Effect::McpHelp(ticket) => self.mcp_help(ticket).await,
             Effect::SavedDraft(ticket) => self.saved_draft(ticket),
             Effect::Workspace { session, action } => {
                 Box::pin(self.workspace_action(session, action)).await;
@@ -3914,6 +3923,9 @@ impl Host {
             Background::Files { id, result } => self.file_results(id, result),
             Background::SessionControl(request) => request.handle(self),
             Background::GitDiff(reply) => self.finish_git_diff(*reply),
+            Background::ProjectWorktrees(reply) => {
+                Box::pin(self.finish_project_worktrees(*reply)).await
+            }
             Background::Aside(reply) => self.finish_aside(reply),
             Background::Stats { id, report } => {
                 self.state
@@ -4312,6 +4324,7 @@ mod tests {
     mod todos;
     mod usage;
     mod workers;
+    mod workspace_projects;
 
     use super::*;
     use std::collections::VecDeque;
@@ -6623,6 +6636,7 @@ mod tests {
             }
             Background::SessionControl(_) => panic!("unexpected terminal session control"),
             Background::GitDiff(_) => panic!("unexpected Git review"),
+            Background::ProjectWorktrees(_) => panic!("unexpected worktree list"),
             Background::Aside(_) => panic!("unexpected side answer"),
             Background::Stats { .. } => panic!("expected a turn result, got statistics"),
             Background::Files { .. } => panic!("expected a turn result, got file names"),
@@ -6658,6 +6672,7 @@ mod tests {
             }
             Background::SessionControl(_) => panic!("unexpected terminal session control"),
             Background::GitDiff(_) => panic!("unexpected Git review"),
+            Background::ProjectWorktrees(_) => panic!("unexpected worktree list"),
             Background::Aside(_) => panic!("unexpected side answer"),
             Background::Stats { .. } => panic!("expected a subtask result, got statistics"),
             Background::Files { .. } => panic!("expected a subtask result, got file names"),

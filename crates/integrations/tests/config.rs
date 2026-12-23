@@ -3069,3 +3069,42 @@ fn provider_native_compaction_is_opt_in_and_can_only_be_selected_globally() {
     f.write_global("[compaction]\nnative_models=[]");
     assert!(f.load().config.native_compaction_models.is_empty());
 }
+
+#[test]
+fn paid_google_decisions_require_independent_explicit_global_consent() {
+    for (global, project, enabled) in [
+        ("", "", false),
+        ("", "true", false),
+        ("false", "true", false),
+        ("'yes'", "true", false),
+        ("1", "", false),
+        ("true", "", true),
+        ("true", "true", true),
+        ("true", "false", false),
+        ("true", "'true'", false),
+        ("true", "{}", false),
+    ] {
+        for openai in [true, false] {
+            let f = Fixture::new();
+            let mut config = format!("openai_decisions = {openai}\n");
+            if !global.is_empty() {
+                config.push_str(&format!("google_decisions = {global}\n"));
+            }
+            f.write_global(&config);
+            if !project.is_empty() {
+                f.write_project(&format!("google_decisions = {project}\n"));
+            }
+            let loaded = load_config(&f.paths).unwrap();
+            assert_eq!(
+                loaded.google_decisions, enabled,
+                "google global {global:?} project {project:?}"
+            );
+            assert_eq!(loaded.openai_decisions, openai);
+        }
+    }
+    let f = Fixture::new();
+    f.write_global("google_decisions = true\nopenai_decisions = true\n");
+    f.write_project("openai_decisions = false\n");
+    let loaded = load_config(&f.paths).unwrap();
+    assert!(loaded.google_decisions && !loaded.openai_decisions);
+}

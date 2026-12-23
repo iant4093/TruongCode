@@ -303,6 +303,11 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
         mcp_prompt::prepare(frame.area(), menu, prompt_idle);
     }
     if let Overlay::Mcp(menu) = &mut state.overlay {
+        mcp::prepare(
+            frame.area(),
+            menu,
+            prompt_idle && state.session_id == Some(menu.session),
+        );
         menu.visible = menu.ticket.is_some()
             && mcp::fits(frame.area(), menu)
             && state.pending_permission.is_none()
@@ -2423,6 +2428,20 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
         Overlay::Fast(_) => {
             add_key_hint(&mut spans, "Esc", "keep draft", theme);
         }
+        Overlay::Mcp(menu) if menu.diagnosis.is_some() => {
+            if menu
+                .diagnosis
+                .as_ref()
+                .is_some_and(crate::tui::mcp::Diagnosis::ready)
+            {
+                add_key_hint(&mut spans, "C", "copy summary", theme);
+                if state.empty_help_draft() {
+                    add_key_hint(&mut spans, "I", "prepare draft", theme);
+                }
+            }
+            add_key_hint(&mut spans, "PgUp/Dn", "pages", theme);
+            add_key_hint(&mut spans, "Esc", "back", theme);
+        }
         Overlay::Mcp(menu) if menu.working => {}
         Overlay::Mcp(menu) if menu.ticket.is_some() => {
             if menu.visible {
@@ -2435,7 +2454,12 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             add_key_hint(&mut spans, "Esc", "cancel", theme);
         }
         Overlay::Mcp(menu) => {
-            add_key_hint(&mut spans, "Enter", "review", theme);
+            if menu.painted.is_some() {
+                add_key_hint(&mut spans, "Ctrl+D", "troubleshoot", theme);
+            }
+            if menu.selection().is_some_and(|row| !row.ambiguous) {
+                add_key_hint(&mut spans, "Enter", "review", theme);
+            }
             if menu
                 .selection()
                 .is_some_and(|row| row.connected && !row.ambiguous)
@@ -2482,7 +2506,22 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             add_key_hint(&mut spans, "F5", "refresh", theme);
             add_key_hint(&mut spans, "Esc", "close", theme);
         }
+        Overlay::Workspaces(menu) if menu.loading() => {
+            add_key_hint(&mut spans, "Esc", "cancel", theme);
+        }
+        Overlay::Workspaces(menu) if menu.projects.is_some() => {
+            add_key_hint(&mut spans, "← / Esc", "projects", theme);
+            if menu.visible_folder.is_some() {
+                add_key_hint(&mut spans, "Enter", "open", theme);
+            }
+            add_key_hint(&mut spans, "↑↓", "choose", theme);
+            add_key_hint(&mut spans, "F5", "refresh", theme);
+            add_key_hint(&mut spans, "Tab", "current project", theme);
+        }
         Overlay::Workspaces(menu) => {
+            if menu.project().is_some() {
+                add_key_hint(&mut spans, "→", "project worktrees", theme);
+            }
             if menu.visible_folder.is_some() {
                 add_key_hint(&mut spans, "Enter", "open", theme);
             }
@@ -3201,7 +3240,7 @@ fn render_modal_overlays(
             credentials::draw(frame, area, form, theme)
         }
         Overlay::McpPrompt(menu) => mcp_prompt::draw(frame, area, menu, theme),
-        Overlay::Mcp(menu) => mcp::draw(frame, area, menu, theme),
+        Overlay::Mcp(menu) => mcp::draw(frame, area, menu, theme, state.empty_help_draft()),
         Overlay::Workspaces(menu) => render_workspaces(frame, area, menu, theme),
         Overlay::Tabs { .. } => render_tab_picker(frame, area, state, theme),
         Overlay::Debug(_)

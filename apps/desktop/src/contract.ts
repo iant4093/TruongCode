@@ -2259,7 +2259,13 @@ export interface SettingsOverview {
   local_artifacts?: boolean;
   /** User opt-in and project veto, respectively. Absent on older hosts. */
   openai_decisions?: boolean;
+  /** New hosts return null without a runtime. Only older hosts omit this key. */
+  openai_decisions_workspace?: string | null;
   decisions_blocked?: boolean;
+  /** Independent direct Google consent. Older hosts omit this entire group. */
+  google_decisions?: boolean;
+  google_decisions_blocked?: boolean;
+  google_decisions_workspace?: string;
   /** Explicit global preferences and the active project's restrictions. */
   anthropic_thinking_titles?: boolean;
   thinking_titles_blocked?: boolean;
@@ -2815,6 +2821,15 @@ export function setCloseToTray(enabled: boolean): Promise<void> {
   return invoke<void>('set_close_to_tray', { enabled });
 }
 
+export function setGoogleDecisions(workspacePath: string, enabled: boolean): Promise<SettingsOverview> {
+  return invoke<SettingsOverview>('set_google_decisions', { workspacePath, enabled });
+}
+
+export function setOpenaiDecisionsHere(workspacePath: string, enabled: boolean): Promise<SettingsOverview> {
+  return invoke<SettingsOverview>('set_openai_decisions_here', { workspacePath, enabled });
+}
+
+/** Compatibility for desktop hosts predating workspace-bound consent. */
 export function setOpenaiDecisions(enabled: boolean): Promise<SettingsOverview> {
   return invoke<SettingsOverview>('set_openai_decisions', { enabled });
 }

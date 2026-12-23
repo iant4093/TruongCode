@@ -280,7 +280,8 @@ export const PERMISSION_ACTION_META: readonly PermissionActionMeta[] = [
     action: 'subagent',
     label: 'Subagents',
     description:
-      'Spawn read-only Explore subagents for research or write-capable General subagents for multi-step tasks.',
+      'Spawn read-only Explore subagents for research or write-capable General subagents for multi-step tasks. ' +
+      'This permission also covers paid classifications when enabled.',
   },
   {
     action: 'mcp',

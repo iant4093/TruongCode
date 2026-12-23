@@ -12925,7 +12925,7 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
     let overview = invoke_ipc(&webview, "get_settings_overview", json!({}))
         .expect("get_settings_overview IPC ok");
     let object = overview.as_object().expect("overview object");
-    assert_eq!(object.len(), 33, "exact overview keys: {object:?}");
+    assert_eq!(object.len(), 37, "exact overview keys: {object:?}");
     assert_eq!(overview["compatible_skills"], false);
     assert_eq!(overview["compatible_skills_blocked"], false);
     assert_eq!(
@@ -12952,6 +12952,16 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
     assert_eq!(overview["local_artifacts"], false);
     assert_eq!(overview["openai_decisions"], false);
     assert_eq!(overview["decisions_blocked"], false);
+    assert_eq!(
+        overview["openai_decisions_workspace"],
+        workspace_key(&fixture.workspace)
+    );
+    assert_eq!(overview["google_decisions"], false);
+    assert_eq!(overview["google_decisions_blocked"], false);
+    assert_eq!(
+        overview["google_decisions_workspace"],
+        workspace_key(&fixture.workspace)
+    );
     assert_eq!(overview["session_control"], false);
     assert_eq!(overview["session_control_blocked"], false);
     assert_eq!(overview["format_on_edit"], false);

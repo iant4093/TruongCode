@@ -16,6 +16,7 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
     ['Spellcheck', 'spelling editor'],
     ['Format on edit', 'formatter auto format after changes rustfmt prettier gofmt ruff'],
     ['OpenAI classifications', 'decisions gpt-6 luna classify tool billed permission'],
+    ['Google classifications', 'google_decisions Gemini Decision 2 1 classify tool billed permission subagent'],
     ['Anthropic thinking titles', 'adaptive thinking progress summaries reasoning effort beta messages'],
     ['MCP App previews', 'mcp apps app views trusted server desktop resources sandbox tools network'],
     ['Chat handoffs', 'session control desktop agent chats workspace prompt steer interrupt rename move chat worker history reset title changes confirmation managed worktrees list create creation remove removal checkout branch Git'],

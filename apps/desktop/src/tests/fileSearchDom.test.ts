@@ -265,6 +265,28 @@ it('finds through inline emphasis, links and folded accents while skipping contr
   expect(close).not.toHaveBeenCalled();
 });
 
+it('keeps preview Find across sibling tab edits but clears it when a different owner takes over', () => {
+  const first = previewTabs.tabs;
+  const show = (paths: string[], root = first.root) =>
+    renderMarkdown({ tabs: { ...previewTabs, tabs: { ...first, paths, root } } });
+  show([notes.path, 'src/app.rs']);
+  find();
+  type('across');
+  key('Enter');
+  expect(status()).toBe('2 of 2');
+  const focused = input();
+  for (const paths of [['src/app.rs', notes.path], [notes.path]]) {
+    show(paths);
+    expect(document.activeElement).toBe(focused);
+    expect(input().value).toBe('across');
+    expect(status()).toBe('2 of 2');
+  }
+  show([notes.path], 'another');
+  expect(input()).toBeNull();
+  find();
+  expect(input().value).toBe('');
+});
+
 it('keeps Markdown nodes, links, user selection and quote text intact during preview search', () => {
   renderMarkdown();
   const target = get('[data-markdown-preview] strong');

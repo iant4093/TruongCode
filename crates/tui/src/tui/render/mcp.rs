@@ -1,7 +1,7 @@
 //! Show only metadata from the trusted registration, never the launch command
 //! or remote endpoint. A clipped review cannot arm the confirmation shortcut.
 use super::{centered_rect, modal_block, truncate_display, Frame, Rect, Theme};
-use crate::tui::mcp::{Picker, Row};
+use crate::tui::mcp::{Diagnosis, Issue, Picker, Row, QUESTION};
 use ratatui::{
     style::{Modifier, Style},
     text::Line,
@@ -40,7 +40,128 @@ pub(super) fn fits(area: Rect, menu: &Picker) -> bool {
         })
 }
 
-pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Picker, theme: &Theme) {
+fn issue_layout(area: Rect, issue: Issue, style: Style) -> (Rect, Vec<Line<'static>>, usize) {
+    let rect = centered_rect(
+        area,
+        82.min(area.width.saturating_sub(2)),
+        19.min(area.height.saturating_sub(2)),
+    );
+    let w = rect.width.saturating_sub(2);
+    if w < 30 || rect.height < 7 {
+        return (rect, vec![], 0);
+    }
+    let text = format!(
+        "Copy summary\n{}\n\nNext checks\n{}\n\nDraft question + summary\n{QUESTION}",
+        issue.summary(),
+        issue.steps()
+    );
+    let lines = crate::tui::markdown::render_text_block(&text, usize::from(w), style, &[]);
+    (rect, lines, usize::from(rect.height - 4))
+}
+
+fn list_width(menu: &Picker) -> u16 {
+    let needed = menu
+        .selection()
+        .filter(|row| row.issue.is_some())
+        .map(|row| Line::raw(format!("› {} · {}", row.label(), row.transport)).width() + 2)
+        .unwrap_or_default();
+    u16::try_from(needed).unwrap_or(u16::MAX).max(82)
+}
+
+pub(super) fn prepare(area: Rect, menu: &mut Picker, idle: bool) {
+    menu.painted = None;
+    let Some(index) = menu.index() else {
+        menu.disarm_help();
+        return;
+    };
+    let Some(row) = menu
+        .rows
+        .get(index)
+        .filter(|row| idle && row.issue.is_some() && menu.ticket.is_none() && !menu.working)
+    else {
+        menu.disarm_help();
+        return;
+    };
+    if let Some(view) = &mut menu.diagnosis {
+        if view.row != index || Some(view.issue) != row.issue {
+            menu.diagnosis = None;
+            menu.pending = None;
+            return;
+        }
+        let (rect, lines, cap) = issue_layout(area, view.issue, Style::new());
+        if cap == 0 {
+            menu.disarm_help();
+            return;
+        }
+        let size = Some((rect.width, rect.height));
+        if view.size != size {
+            menu.pending = None;
+            *view = Diagnosis::new(index, view.issue);
+            view.size = size;
+        }
+        view.pages = lines.len().div_ceil(cap);
+        view.visible = view.page < view.pages;
+        if view.visible && view.page <= view.seen {
+            view.seen = view.seen.max(view.page + 1);
+        }
+        return;
+    }
+    let width = usize::from(
+        list_width(menu)
+            .min(area.width.saturating_sub(2))
+            .saturating_sub(2),
+    );
+    if area.height >= 7
+        && Line::raw(format!("› {} · {}", row.label(), row.transport)).width() <= width
+        && Line::raw(&row.status).width() + 2 <= width
+    {
+        menu.painted = Some(index);
+    }
+}
+
+fn draw_issue(frame: &mut Frame, area: Rect, view: &Diagnosis, theme: &Theme, draft: bool) {
+    let (rect, lines, cap) = issue_layout(area, view.issue, Style::new().fg(theme.text));
+    let block = modal_block("MCP troubleshooting".to_owned(), theme.accent, theme);
+    let inner = block.inner(rect);
+    frame.render_widget(Clear, rect);
+    frame.render_widget(block, rect);
+    if cap == 0 {
+        frame.render_widget(Paragraph::new("Enlarge to review · Esc back"), inner);
+        return;
+    }
+    let pages = lines.len().div_ceil(cap);
+    let mut page: Vec<_> = lines.into_iter().skip(view.page * cap).take(cap).collect();
+    page.resize_with(cap, Line::default);
+    let notice = view.notice.unwrap_or(if view.ready() {
+        "Reviewed"
+    } else {
+        "↑↓ review"
+    });
+    page.push(Line::styled(
+        format!("{}/{} · {notice}", view.page + 1, pages),
+        if view.notice.is_some() {
+            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)
+        } else {
+            theme.muted_style()
+        },
+    ));
+    page.push(Line::styled(
+        if view.ready() && draft {
+            "C copy · I draft · Esc back"
+        } else if view.ready() {
+            "C copy · Esc back"
+        } else {
+            "PgUp/Dn pages · Esc back"
+        },
+        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+    ));
+    frame.render_widget(Paragraph::new(page), inner);
+}
+
+pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Picker, theme: &Theme, draft: bool) {
+    if let Some(view) = &menu.diagnosis {
+        return draw_issue(frame, area, view, theme, draft);
+    }
     let review_open = menu.ticket.is_some();
     let width = if review_open {
         let max = menu
@@ -51,7 +172,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Picker, theme: &Theme) 
             .unwrap_or(u16::MAX)
             .max(54)
     } else {
-        82
+        list_width(menu)
     };
     let height = if review_open {
         7
@@ -161,7 +282,13 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Picker, theme: &Theme) 
             ));
         }
         lines.push(Line::styled(
-            "Global settings · changes last until reload or workspace switch",
+            if menu.painted.is_some() {
+                "Ctrl+D Troubleshoot · changes last until reload or workspace switch"
+            } else if menu.selection().is_some_and(|row| row.issue.is_some()) {
+                "Enlarge to review server details"
+            } else {
+                "Global settings · changes last until reload or workspace switch"
+            },
             theme.muted_style(),
         ));
     }

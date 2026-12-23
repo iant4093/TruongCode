@@ -16,6 +16,7 @@ import {
   ACCEPT_ALL_IN_CHAT_HINT,
   PERMISSION_CHOICES,
   choiceForKey,
+  classificationRoute,
   isAcceptAllInChatKey,
   permissionActionLabel,
   type PermissionTone,
@@ -61,13 +62,14 @@ export function PermissionModal({
 }) {
   const handoff = isChatHandoff(request);
   const mcp = request.action === 'mcp';
+  const classification = classificationRoute(request.action, request.target);
   const proposal = request.action === 'edit' && request.description?.startsWith('Proposed file change · ')
     ? request.description.split('\n') : null;
   const reviewFile = proposal !== null;
   const review = sessionReview(request);
   const approvalDisabled = !!approvalBlocked || !!review?.missingPreview;
   const onceOnly = explicitOnceOnly || requiresOneTimeConsent(request);
-  const onAcceptAllInChat = onceOnly ? undefined : acceptAll;
+  const onAcceptAllInChat = onceOnly || classification ? undefined : acceptAll;
   const [sending, setSubmitting] = useState(false);
   const submitting = sending || !!progress;
   const claimed = useRef(false);
@@ -204,7 +206,8 @@ export function PermissionModal({
     <div className="modal-backdrop">
       <div
         ref={panelRef}
-        className={reviewFile ? "panel confirm-dialog permission-dialog permission-file" : "panel confirm-dialog permission-dialog"}
+        className={'panel confirm-dialog permission-dialog' +
+          (reviewFile ? ' permission-file' : classification ? ' permission-classification' : '')}
         role="alertdialog"
         aria-modal="true"
         aria-labelledby="permission-title"
@@ -216,9 +219,15 @@ export function PermissionModal({
             <ShieldAlert size={18} />
           </span>
           <div>
-            <h3 id="permission-title">{review?.title ?? (reviewFile ? 'Review file change' : mcp ? 'Allow this MCP action?' : 'Permission required')}</h3>
+            <h3 id="permission-title">
+              {review?.title ?? (classification ? 'Allow a paid classification?' :
+                reviewFile ? 'Review file change' : mcp ? 'Allow this MCP action?' : 'Permission required')}
+            </h3>
             <p id="permission-desc">
-              {approvalBlocked ?? review?.description ?? (reviewFile ? 'The proposal shows submitted text before matching and formatting.' : mcp ? 'MCP tools can read data or make changes using the server’s permissions.' :
+              {approvalBlocked ?? review?.description ?? (classification ?
+                `${classification.provider} will receive the agent’s text or JSON for ${classification.model} and may bill separately.` :
+                reviewFile ? 'The proposal shows submitted text before matching and formatting.' :
+                mcp ? 'MCP tools can read data or make changes using the server’s permissions.' :
                 handoff ? 'Review the destination and action before allowing this handoff.' :
                 'Paused before the action below. Choose how to continue.')}
             </p>
@@ -257,13 +266,13 @@ export function PermissionModal({
               </pre>
             </div>
           )}
-          {!proposal && request.description && (
+          {!proposal && !classification && request.description && (
             <div className="permission-row">
               <span className="permission-label">Details</span>
               <span className="permission-desc" id="permission-preview">{request.description}</span>
             </div>
           )}
-          {!onceOnly && accessMode !== undefined && (
+          {!onceOnly && !classification && accessMode !== undefined && (
             <div className="permission-row">
               <span className="permission-label">Access</span>
               <span className="permission-value" data-testid="permission-chat-access">
@@ -301,8 +310,8 @@ export function PermissionModal({
                         Accept all in this chat
                       </span>
                       <span className="choice-desc">
-                        Allow once and auto-allow every permission request in this chat. Deny
-                        rules still apply.
+                        Allow once and auto-approve eligible actions in this chat. Paid classifications and
+                        one-time requests still ask. Deny rules still apply.
                       </span>
                     </span>
                     {chosen === 'accept-all' && (submitting || awaiting) && (
@@ -325,7 +334,11 @@ export function PermissionModal({
                     <kbd className="keycap choice-key">{choice.hint}</kbd>}
                   <span className="choice-body">
                     <span className="choice-label">{choice.label}</span>
-                    <span className="choice-desc">{choice.description}</span>
+                    <span className="choice-desc">
+                      {classification && choice.decision === 'allow_always'
+                        ? 'Save approval for future paid classifications with this model in this project.'
+                        : choice.description}
+                    </span>
                   </span>
                   {pendingChoice && (
                     <span className="choice-state">{awaiting ? 'Confirming…' : 'Sending…'}</span>

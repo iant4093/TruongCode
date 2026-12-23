@@ -25,6 +25,9 @@
 //! 5. Targets requiring [one-time consent](requires_one_time_consent) accept
 //!    only an exact global grant or a single interactive approval. Any deny
 //!    takes precedence. Neither project grants nor automatic modes suffice.
+//! 6. Separately billed classifications require an exact grant for that
+//!    provider and model. Any deny takes precedence. Interactive users can
+//!    remember that grant for the project. Automatic approval cannot buy it.
 //!
 //! [`PermissionRule::pattern`] is compiled with `globset` (default options, so
 //! `*` and `?` also match `/`; use `**` for recursive path patterns) and is
@@ -63,7 +66,7 @@
 //!     prompt events because no prompt is shown.
 //!   * [`PermissionMode::AutoApprove`] (`--yes`): resolves
 //!     `Ok(PermissionDecision::Allow)` without waiting, except that
-//!     requests requiring one-time consent are denied.
+//!     one-time and separately billed classification prompts are denied.
 //!   * [`PermissionMode::NonInteractive`]: resolves `Ok(PermissionDecision::Deny)`
 //!     without waiting, so an unattended run never hangs.
 //!
@@ -443,11 +446,13 @@ impl PermissionEngine {
     /// without prompting), and `AllowAlways` installs its project allow rule
     /// and calls the approval hook as usual. Requests requiring one-time
     /// consent cannot be answered automatically or saved as a project rule.
+    /// Paid classifications can be saved but never answered automatically.
     pub async fn prompt(
         &self,
         request: PermissionRequest,
     ) -> Result<PermissionDecision, PermissionError> {
         let consent = one_time_consent_description(request.action, &request.target);
+        let classifier = paid_classification(request.action, &request.target);
         match self.mode {
             PermissionMode::Interactive => {
                 let mut request = request;
@@ -466,12 +471,16 @@ impl PermissionEngine {
                         request.description = Some(description.into());
                     }
                 }
-                if is_paid_classification(request.action, &request.target) {
-                    request.description = Some("Send text or JSON to OpenAI GPT-6 Luna for a separately billed classification. Always allow covers future classifications in this project.".into());
+                if let Some(model) = classifier {
+                    request.description = Some(format!(
+                        "Send text or JSON to {model} for a separately billed classification. Always allow covers this model in this project."
+                    ));
                 }
                 self.enqueue_and_wait(request).await
             }
-            PermissionMode::AutoApprove if consent.is_some() => Ok(PermissionDecision::Deny),
+            PermissionMode::AutoApprove if consent.is_some() || classifier.is_some() => {
+                Ok(PermissionDecision::Deny)
+            }
             PermissionMode::AutoApprove => Ok(PermissionDecision::Allow),
             PermissionMode::NonInteractive => Ok(PermissionDecision::Deny),
         }
@@ -493,12 +502,31 @@ impl PermissionEngine {
     /// returning. `AllowAlways` rules are therefore in force before
     /// `PermissionResolved` is published.
     pub async fn respond(&self, request_id: Uuid, decision: PermissionDecision) -> bool {
+        self.respond_checked(request_id, decision, false).await
+    }
+
+    /// As for `respond`, but validate a client's automatic reply against
+    /// the original request under the same lock that claims the prompt.
+    /// Automatic replies may grant a single ordinary action only.
+    pub async fn respond_checked(
+        &self,
+        request_id: Uuid,
+        decision: PermissionDecision,
+        automatic: bool,
+    ) -> bool {
         let claimed = {
             let mut queue = self.state.lock_queue();
             match queue.active.as_mut() {
                 Some(active) if active.request.id == request_id && !active.claimed => {
-                    if decision == PermissionDecision::AllowAlways
-                        && requires_one_time_consent(active.request.action, &active.request.target)
+                    let request = &active.request;
+                    if automatic
+                        && (decision != PermissionDecision::Allow
+                            || paid_classification(request.action, &request.target).is_some())
+                    {
+                        return false;
+                    }
+                    if (automatic || decision == PermissionDecision::AllowAlways)
+                        && requires_one_time_consent(request.action, &request.target)
                     {
                         return false;
                     }
@@ -732,8 +760,23 @@ fn one_time_consent_description(action: PermissionAction, target: &str) -> Optio
 
 // A local worker and a separate, paid request are different grants even
 // though both use the delegation permission channel.
-fn is_paid_classification(action: PermissionAction, target: &str) -> bool {
-    action == PermissionAction::Subagent && target == "classify:openai/gpt-6-luna"
+fn paid_classification(action: PermissionAction, target: &str) -> Option<&'static str> {
+    if action != PermissionAction::Subagent {
+        return None;
+    }
+    let normalized;
+    let target = if target.contains('\\') {
+        normalized = normalize_target(target);
+        &normalized
+    } else {
+        target
+    };
+    match target {
+        "classify:openai/gpt-6-luna" => Some("OpenAI GPT-6 Luna"),
+        "classify:google/gemini-decision-1" => Some("Google Gemini Decision 1"),
+        "classify:google/gemini-decision-2" => Some("Google Gemini Decision 2"),
+        _ => None,
+    }
 }
 
 /// Evaluate already-compiled rules against a normalized target.
@@ -743,13 +786,14 @@ fn evaluate_rules(
     normalized_target: &str,
 ) -> PermissionEffect {
     let once_only = requires_one_time_consent(action, normalized_target);
+    let paid = paid_classification(action, normalized_target).is_some();
     let mut last_match: Option<PermissionEffect> = None;
     let mut last_allow_pattern: Option<&str> = None;
     for compiled in rules {
         if compiled.rule.action != action || !compiled.matcher.is_match(normalized_target) {
             continue;
         }
-        if (once_only || compiled.rule.scope == PermissionScope::Global)
+        if (once_only || paid || compiled.rule.scope == PermissionScope::Global)
             && compiled.rule.effect == PermissionEffect::Deny
         {
             return PermissionEffect::Deny;
@@ -772,7 +816,7 @@ fn evaluate_rules(
     }
     let requires_exact_allow = once_only
         || (action == PermissionAction::Read && normalized_target.starts_with("history://"))
-        || is_paid_classification(action, normalized_target);
+        || paid;
     if requires_exact_allow
         && last_match == Some(PermissionEffect::Allow)
         && last_allow_pattern != Some(normalized_target)

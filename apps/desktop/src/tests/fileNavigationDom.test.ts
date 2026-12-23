@@ -184,6 +184,37 @@ it('reopens an older scoped file by path and keeps the most recent file and its 
   expect(bridge.invoke.mock.calls.some(([name]) => name === 'send_prompt')).toBe(false);
 });
 
+it('closes files to the right in one owner and reopens the nearest file through the normal reader', async () => {
+  const current = await mountFileHistory();
+  await pickerKey('Tab');
+  await activate('[data-path="src/first.rs"]');
+  const right = () => document.querySelector<HTMLButtonElement>('[data-menu-item="close-right"]')!;
+  const menu = () => activate('.file-tab-label[aria-label="3"]', 'contextmenu');
+  await menu();
+  expect(right().disabled).toBe(false);
+  await act(async () => right().click());
+  const paths = ['src/first.rs', '2', '3'];
+  const closed = ['4', '5', '6', 'lib/older.rs', ...current.closed];
+  expect(loadFileTabs()[0]).toEqual({ ...current, paths, closed });
+  expect(document.activeElement).toBe(container.querySelector('.file-tab-label[aria-selected=true]'));
+  expect(bridge.read).toHaveBeenCalledExactlyOnceWith('src/first.rs');
+  await menu();
+  expect(right().disabled).toBe(true);
+  await act(async () => {
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  });
+  expect(right()).toBeNull();
+  await pickerKey('T', { shiftKey: true, code: 'KeyT' });
+  expect(bridge.read).toHaveBeenLastCalledWith('4');
+  expect(loadFileTabs()[0]).toEqual({ ...current, active: '4', paths: [...paths, '4'], closed: closed.slice(1) });
+  await menu();
+  await act(async () => right().click());
+  expect(bridge.read.mock.calls).toEqual([['src/first.rs'], ['4'], ['3']]);
+  expect(loadFileTabs()[0]).toEqual({ ...current, active: '3', paths, closed });
+  expect(loadFileTabs().slice(1).map((row) => row.closed)).toEqual([['foreign.rs'], ['other.rs']]);
+  expect(bridge.invoke.mock.calls.some(([name]) => name === 'send_prompt')).toBe(false);
+});
+
 it('does not replace the newer open file when a selected history entry finishes reading late', async () => {
   await mountFileHistory();
   await pickerKey('Tab', { shiftKey: true });

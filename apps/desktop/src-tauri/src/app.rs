@@ -91,6 +91,8 @@ use opencode_tui::tui::completions::{collect_commands, list_workspace_files, MAX
 use opencode_tui::tui::{redo_last_snapshot, undo_last_snapshot, UndoError};
 use tokio::sync::Mutex;
 
+#[cfg(test)]
+mod approval_tests;
 pub(crate) mod aside;
 pub(crate) mod chat_window;
 mod compaction;
@@ -1444,8 +1446,17 @@ fn overview_with_custom_agents(runtime: &Runtime, raw: &toml::Table) -> Settings
     attach_websearch_key_status(runtime, &mut overview);
     overview.formatter_count = runtime.loaded.config.formatters.len();
     overview.compaction = crate::settings::compaction::overview(runtime, raw);
-    overview.decisions_blocked =
-        overview.openai_decisions && !runtime.loaded.config.openai_decisions;
+    // Future turns load policy afresh. Resolve both project vetoes from the
+    // same guarded read, including any edits since the display was loaded.
+    overview.openai_decisions_workspace = Some(runtime.workspace_key.clone());
+    overview.google_decisions_workspace = Some(runtime.workspace_key.clone());
+    if overview.openai_decisions || overview.google_decisions {
+        let policy = load_config(&runtime.loaded.paths).ok();
+        overview.decisions_blocked =
+            overview.openai_decisions && !policy.as_ref().is_some_and(|c| c.openai_decisions);
+        overview.google_decisions_blocked =
+            overview.google_decisions && !policy.as_ref().is_some_and(|c| c.google_decisions);
+    }
     overview.thinking_titles_blocked =
         overview.anthropic_thinking_titles && !runtime.loaded.config.anthropic_thinking_titles;
     overview.mcp_app_views_blocked = overview.mcp_app_views && !runtime.loaded.config.mcp_app_views;
@@ -4041,7 +4052,11 @@ impl AppRuntime {
             if decision != PermissionDecision::Deny && owner.read(&runtime).is_err() {
                 continue;
             }
-            if runtime.permission_engine.respond(id, decision).await {
+            if runtime
+                .permission_engine
+                .respond_checked(id, decision, automatic)
+                .await
+            {
                 return Ok(true);
             }
         }
@@ -4051,6 +4066,9 @@ impl AppRuntime {
         };
         // Local commands never create a durable permission containing the
         // command text. Concurrent model turns above use their own engines.
+        if local_shell && automatic {
+            return Ok(false);
+        }
         if local_shell && decision == PermissionDecision::AllowAlways {
             return Err("Local shell commands require a one-time decision.".to_owned());
         }
@@ -4066,7 +4084,10 @@ impl AppRuntime {
             }
             return Ok(false);
         }
-        Ok(runtime.permission_engine.respond(id, decision).await)
+        Ok(runtime
+            .permission_engine
+            .respond_checked(id, decision, automatic)
+            .await)
     }
 
     /// Switch the live agent mode (UI exposes `build` and `plan`).
@@ -6324,6 +6345,8 @@ impl AppRuntime {
             .is_some_and(|active| std::ptr::eq(active, runtime))
         {
             overview.compaction = None;
+            overview.openai_decisions_workspace = None;
+            overview.google_decisions_workspace = None;
             return;
         }
         if let (Some(summary), Some(policy)) = (&mut overview.compaction, context_policy(&state)) {
@@ -6899,23 +6922,17 @@ impl AppRuntime {
         .await
     }
 
-    /// A project may disable this setting but cannot enable paid classifications.
+    /// Legacy clients have no workspace argument. Capture the current project
+    /// before entering the same scoped edit used by the workbench.
     pub async fn set_openai_decisions(&self, enabled: bool) -> Result<SettingsOverview, String> {
-        self.mutate_live_config(
-            "Finish the current turn before changing OpenAI classifications.",
-            "OpenAI classification preference",
-            |_, table| {
-                if table
-                    .get("openai_decisions")
-                    .and_then(toml::Value::as_bool)
-                    .unwrap_or(false)
-                    == enabled
-                {
-                    return Ok(false);
-                }
-                table.insert("openai_decisions".to_owned(), toml::Value::Boolean(enabled));
-                Ok(true)
-            },
+        let runtime = self
+            .require_runtime()
+            .await
+            .map_err(|_| "The project changed. Reopen Settings and try again.".to_owned())?;
+        self.set_local_feature(
+            &runtime.workspace_key,
+            LocalFeature::OpenAiDecisions,
+            enabled,
         )
         .await
     }
@@ -6935,10 +6952,7 @@ impl AppRuntime {
             if !state.idle_for_maintenance() || state.aside.is_some() {
                 return Err(BUSY.to_owned());
             }
-            let runtime = state
-                .runtime
-                .clone()
-                .ok_or_else(|| state.unavailable_error())?;
+            let runtime = state.runtime.clone().ok_or_else(|| FAILED.to_owned())?;
             if workspace_path != runtime.workspace_key {
                 return Err("The project changed. Reopen Settings and try again.".to_owned());
             }
@@ -6953,15 +6967,21 @@ impl AppRuntime {
                 Err(_) => return Err(FAILED.to_owned()),
             };
             let next = feature.edit(previous.as_deref().unwrap_or_default(), enabled)?;
-            let effective = match feature {
-                LocalFeature::AnthropicThinkingTitles => {
-                    runtime.loaded.config.anthropic_thinking_titles
+            if next.is_none() {
+                let loaded = &runtime.loaded.config;
+                let current = if feature.is_classification() {
+                    // Both choices came from one policy snapshot. An unchanged
+                    // switch must still retire a stale consent or project veto.
+                    let fresh =
+                        load_config(&runtime.loaded.paths).map_err(|_| FAILED.to_owned())?;
+                    fresh.openai_decisions == loaded.openai_decisions
+                        && fresh.google_decisions == loaded.google_decisions
+                } else {
+                    feature.effective(loaded) == enabled
+                };
+                if current {
+                    return Ok(());
                 }
-                LocalFeature::McpAppViews => runtime.loaded.config.mcp_app_views,
-                LocalFeature::CompatibleSkills => runtime.loaded.config.compatible_skills,
-            };
-            if next.is_none() && effective == enabled {
-                return Ok(());
             }
             // Reload a stale runtime even if an external edit already saved
             // the requested value. Do not surface config text in IPC errors.
@@ -6977,9 +6997,27 @@ impl AppRuntime {
         .await;
         self.end_transition().await;
         result?;
-        self.settings_overview()
+        let overview = self
+            .settings_overview()
             .await
-            .map_err(|_| FAILED.to_owned())
+            .map_err(|_| FAILED.to_owned())?;
+        if feature.is_classification() {
+            if overview.openai_decisions_workspace.as_deref() != Some(workspace_path)
+                || overview.google_decisions_workspace.as_deref() != Some(workspace_path)
+            {
+                return Err("The project changed. Reopen Settings and try again.".to_owned());
+            }
+            let saved = match feature {
+                LocalFeature::OpenAiDecisions => overview.openai_decisions,
+                _ => overview.google_decisions,
+            };
+            if saved != enabled {
+                return Err(
+                    "The classification setting changed. Reopen Settings and try again.".to_owned(),
+                );
+            }
+        }
+        Ok(overview)
     }
 
     /// A global opt-in only enables requests. Each action still needs consent.
@@ -10656,6 +10694,15 @@ impl AppRuntime {
             .live_tools()
             .into_iter()
             .find(|tool| tool.name() == name)
+    }
+
+    /// The runtime's effective paid classifications, independent of the
+    /// persisted preferences and the current project's freshly read policy.
+    #[cfg(test)]
+    pub(crate) async fn classification_consent(&self) -> Option<(bool, bool)> {
+        let state = self.inner.lock().await;
+        let config = &state.runtime.as_ref()?.loaded.config;
+        Some((config.openai_decisions, config.google_decisions))
     }
 
     /// Test-only (T107): the displayed runtime's canonical workspace root.

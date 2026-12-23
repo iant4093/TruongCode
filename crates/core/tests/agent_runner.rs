@@ -1649,6 +1649,44 @@ async fn unsupported_fast_mode_rejects_before_history_or_provider_access() {
 }
 
 #[tokio::test]
+async fn withdrawn_calls_never_dispatch_or_persist_and_keep_text_and_accounting() {
+    for input in [r#"{"path":"private.txt"}"#, r#"{"path":"private"#] {
+        let (read, calls) = mock_read_tool("read", "unexpected");
+        let mut h = harness(
+            Options::new(vec![Script::ok(vec![
+                call_start("held", "read"),
+                call_args("held", input),
+                StreamChunk::ToolCallDiscarded {
+                    call_id: "held".into(),
+                },
+                text("Cannot run that."),
+                usage(9, 12),
+                done(),
+            ])])
+            .with_tools(vec![read]),
+        );
+        let outcome = h.run("Go").await.expect("fallback answer");
+        assert_eq!(outcome.reason, TurnStopReason::Completed);
+        assert_eq!(outcome.final_text.as_deref(), Some("Cannot run that."));
+        assert_eq!(outcome.steps, 1);
+        assert!(calls.lock().expect("calls lock").is_empty());
+        assert!(tool_started(h.events()).is_empty());
+        assert!(tool_completed(h.events()).is_empty());
+        assert!(errors(h.events()).is_empty());
+        let steps = step_finished(h.events());
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].usage.output_tokens, 12);
+        let messages = h.messages();
+        assert_eq!(messages.len(), 2);
+        assert!(matches!(
+            &messages[1].parts[..],
+            [MessagePart::Text { .. }, MessagePart::StepMeta { .. }]
+        ));
+        assert!(!format!("{messages:?}").contains("private"));
+    }
+}
+
+#[tokio::test]
 async fn adjacent_signed_blocks_keep_separate_signatures_without_extra_live_events() {
     let mut h = harness(Options::new(vec![Script::ok(vec![
         reasoning("first"),

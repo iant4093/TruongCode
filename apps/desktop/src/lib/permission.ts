@@ -88,6 +88,23 @@ export function permissionDecisionLabel(decision: PermissionDecision): string {
   }
 }
 
+/** Only exact native classifier targets identify a paid request. */
+export function classificationRoute(
+  action: PermissionAction, target: string,
+): { provider: string; model: string } | null {
+  if (action !== 'subagent') return null;
+  switch (target) {
+    case 'classify:openai/gpt-6-luna':
+      return { provider: 'OpenAI', model: 'GPT-6 Luna' };
+    case 'classify:google/gemini-decision-1':
+      return { provider: 'Google', model: 'Gemini Decision 1' };
+    case 'classify:google/gemini-decision-2':
+      return { provider: 'Google', model: 'Gemini Decision 2' };
+    default:
+      return null;
+  }
+}
+
 /** Human action label (`Edit`, `Shell`, `Web fetch`, …). */
 export function permissionActionLabel(action: PermissionAction): string {
   switch (action) {

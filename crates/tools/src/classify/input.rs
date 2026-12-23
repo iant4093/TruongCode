@@ -1,7 +1,7 @@
 //! Strict local subset of the Decisions API. Build a fresh request so no
 //! caller-controlled network option, message role or media part can escape.
 
-use super::{MODEL, REFERENCE};
+use super::{google, MODEL, REFERENCE};
 use opencode_core::{agent::MAX_TOOL_OUTPUT_BYTES, ToolError};
 use serde_json::{json, Map, Value};
 use std::{
@@ -20,6 +20,7 @@ type Object = Map<String, Value>;
 type Result<T> = std::result::Result<T, ToolError>;
 
 pub(super) struct Request {
+    pub google: Option<google::Model>,
     pub body: Vec<u8>,
     pub questions: Vec<Expected>,
 }
@@ -335,10 +336,14 @@ fn question(value: &Value) -> Result<(Value, Expected)> {
 }
 
 pub(super) fn prepare(args: Value) -> Result<Request> {
+    prepare_on(args, None)
+}
+
+pub(super) fn prepare_on(args: Value, google: Option<google::Model>) -> Result<Request> {
     shape(&args, 40, &mut 50_000)?;
     validate_size(&args, MAX_BODY)?;
     let fields = object(&args, &["input", "questions", "model"])?;
-    if fields.get("model").is_some_and(|model| model != REFERENCE) {
+    if google.is_none() && fields.get("model").is_some_and(|model| model != REFERENCE) {
         return Err(invalid(
             "Only openai/gpt-6-luna is available for classification.",
         ));
@@ -374,11 +379,15 @@ pub(super) fn prepare(args: Value) -> Result<Request> {
             "Question labels are too long for a single classification result.",
         ));
     }
-    let body = json!({"model":MODEL,"input":[{"role":"user","content":parts}],"questions":wire});
+    let body = match google {
+        Some(model) => google::body(model, parts, questions, &expected)?,
+        None => json!({"model":MODEL,"input":[{"role":"user","content":parts}],"questions":wire}),
+    };
     validate_size(&body, MAX_BODY)?;
     let body = serde_json::to_vec(&body)
         .map_err(|_| invalid("Could not encode the classification request."))?;
     Ok(Request {
+        google,
         body,
         questions: expected,
     })

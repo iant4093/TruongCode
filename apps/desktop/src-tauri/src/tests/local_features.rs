@@ -140,9 +140,39 @@ async fn local_features_refuse_even_hidden_work_and_restore_failed_rebuild_witho
     assert!(before.busy);
     let toggle = || app.set_local_feature(&here, LocalFeature::McpAppViews, false);
     assert!(toggle().await.unwrap_err().contains("Finish running chats"));
+    assert!(app
+        .set_local_feature(&here, LocalFeature::GoogleDecisions, true)
+        .await
+        .unwrap_err()
+        .contains("Finish running chats"));
+    assert!(app
+        .set_local_feature(&here, LocalFeature::OpenAiDecisions, true)
+        .await
+        .unwrap_err()
+        .contains("Finish running chats"));
+    assert!(app
+        .set_openai_decisions(true)
+        .await
+        .unwrap_err()
+        .contains("Finish running chats"));
     app.load_session(&visible.to_string()).await.unwrap();
     assert!(!app.bootstrap().await.unwrap().busy);
     assert!(toggle().await.unwrap_err().contains("Finish running chats"));
+    assert!(app
+        .set_local_feature(&here, LocalFeature::GoogleDecisions, true)
+        .await
+        .unwrap_err()
+        .contains("Finish running chats"));
+    assert!(app
+        .set_local_feature(&here, LocalFeature::OpenAiDecisions, true)
+        .await
+        .unwrap_err()
+        .contains("Finish running chats"));
+    assert!(app
+        .set_openai_decisions(true)
+        .await
+        .unwrap_err()
+        .contains("Finish running chats"));
     assert_eq!(std::fs::read_to_string(path).unwrap(), original);
     app.load_session(&background.to_string()).await.unwrap();
     assert!(app.bootstrap().await.unwrap().busy);
@@ -374,5 +404,396 @@ async fn project_skill_path_denials_survive_workspace_alias_and_reload() {
     }
     assert_eq!(provider.request_count(), 0);
     runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[test]
+fn google_decisions_preserve_other_provider_keys_and_reject_non_boolean_consent() {
+    let setting = LocalFeature::GoogleDecisions;
+    let body = "\u{feff}# Keep 世界\r\nopenai_decisions = true\r\n'google_decisions'\t= false # note\r\n[other]\r\ngoogle_decisions = false\r\n";
+    let enabled = setting.edit(body, true).unwrap().unwrap();
+    assert_eq!(enabled, body.replace("\t= false", "\t= true"));
+    assert_eq!(
+        setting.edit(&enabled, false).unwrap().as_deref(),
+        Some(body)
+    );
+    assert!(setting.edit(body, false).unwrap().is_none());
+    assert!(setting.edit("", false).unwrap().is_none());
+    assert_eq!(
+        setting
+            .edit("openai_decisions = true\n", true)
+            .unwrap()
+            .unwrap(),
+        "google_decisions = true\nopenai_decisions = true\n"
+    );
+    for invalid in [
+        "google_decisions = 'private value'",
+        "google_decisions = [true]",
+        "google_decisions.enabled = true",
+        "google_decisions = 1",
+    ] {
+        for requested in [false, true] {
+            assert_eq!(
+                setting.edit(invalid, requested).unwrap_err(),
+                "Check your global config before changing this setting."
+            );
+        }
+    }
+    let offline =
+        crate::settings::build_settings_overview(Path::new("offline"), &toml::Table::new());
+    assert!(!offline.google_decisions && !offline.google_decisions_blocked);
+    assert!(offline.google_decisions_workspace.is_none());
+    let mut legacy = serde_json::to_value(offline).unwrap();
+    let fields = legacy.as_object_mut().unwrap();
+    assert_eq!(
+        fields.remove("openai_decisions_workspace"),
+        Some(Value::Null)
+    );
+    fields.remove("google_decisions");
+    fields.remove("google_decisions_blocked");
+    let old: crate::dto::SettingsOverview = serde_json::from_value(legacy).unwrap();
+    assert!(!old.google_decisions && !old.google_decisions_blocked);
+    assert!(old.google_decisions_workspace.is_none());
+    assert!(old.openai_decisions_workspace.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn google_decisions_accept_only_the_exact_main_window_request_for_the_current_project() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let here = workspace_key(&fixture.workspace);
+    let other = fixture.add_workspace("elsewhere");
+    let cmd = "set_google_decisions";
+    let args = |enabled: bool| json!({"workspacePath":here,"enabled":enabled});
+    let (host, _) = start_runtime(&fixture).await;
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    app.manage(Arc::clone(&host));
+    let main = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let path = &fixture.paths.global_config;
+    assert!(!path.exists());
+    for label in ["settings", "browser-untrusted"] {
+        let view = WebviewWindowBuilder::new(&app, label, Default::default())
+            .build()
+            .unwrap();
+        assert_eq!(
+            invoke_ipc(&view, cmd, args(true)).unwrap_err(),
+            "This command is unavailable from this window."
+        );
+    }
+    for invalid in [
+        json!({}),
+        json!({"enabled":true}),
+        json!({"workspacePath":here}),
+        json!({"workspacePath":"", "enabled":true}),
+        json!({"workspacePath":null, "enabled":true}),
+        json!({"workspace_path":here, "enabled":true}),
+        json!({"workspacePath":here,"enabled":"private value"}),
+        json!({"workspacePath":here,"enabled":1}),
+        json!({"workspacePath":here,"enabled":null}),
+        json!({"workspacePath":here,"enabled":true,"model":"private value"}),
+        json!({"workspacePath":workspace_key(&other),"enabled":true}),
+    ] {
+        let error = invoke_ipc(&main, cmd, invalid).unwrap_err().to_string();
+        assert!(!error.contains("private") && !error.contains(&here));
+    }
+    assert!(invoke_ipc(
+        &main,
+        "set_local_feature",
+        json!({
+            "workspacePath":here,"enabled":true,"feature":"google_decisions"
+        })
+    )
+    .is_err());
+    let off = invoke_ipc(&main, cmd, args(false)).unwrap();
+    assert_eq!(off["google_decisions"], false);
+    assert_eq!(off["google_decisions_workspace"], here);
+    assert!(!path.exists());
+    host.open_workspace(&other.to_string_lossy()).await.unwrap();
+    assert!(invoke_ipc(&main, cmd, args(true))
+        .unwrap_err()
+        .to_string()
+        .contains("project changed"));
+    assert!(!path.exists());
+    let result = invoke_ipc(
+        &main,
+        cmd,
+        json!({"workspacePath":workspace_key(&other),"enabled":true}),
+    )
+    .unwrap();
+    assert_eq!(result["google_decisions"], true);
+    assert_eq!(result["google_decisions_workspace"], workspace_key(&other));
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        "google_decisions = true\n"
+    );
+    assert_eq!(provider.request_count(), 0);
+    host.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn google_decisions_track_independent_live_vetoes_and_reload_only_the_saved_preference() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let here = workspace_key(&fixture.workspace);
+    let project = fixture.read_workspace_file("opencode.toml");
+    let project_config = |choice: &str| format!("google_decisions = {choice}\n{project}");
+    fixture.write_workspace_file("opencode.toml", &project_config("true"));
+    let original =
+        "openai_decisions = true\r\n'google_decisions'  = false # keep\r\nauto_resume = false\r\n";
+    let path = &fixture.paths.global_config;
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, original).unwrap();
+    let (host, _) = start_runtime(&fixture).await;
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    app.manage(Arc::clone(&host));
+    let main = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let id = host.new_session().await.unwrap().session.id;
+    let before = host.bootstrap().await.unwrap();
+    let request = |enabled: bool| {
+        invoke_ipc(
+            &main,
+            "set_google_decisions",
+            json!({"workspacePath":here,"enabled":enabled}),
+        )
+    };
+    let read = || invoke_ipc(&main, "get_settings_overview", json!({})).unwrap();
+    // A project cannot opt in. A veto or malformed local setting must take
+    // effect on the next settings read, even without a runtime reload.
+    assert_eq!(read()["google_decisions"], false);
+    assert_eq!(host.classification_consent().await, Some((true, false)));
+    let enabled = original.replace("false # keep", "true # keep");
+    for (choice, blocked) in [
+        ("true", false),
+        ("false", true),
+        ("'not consent'", true),
+        ("true", false),
+    ] {
+        let local = project_config(choice);
+        fixture.write_workspace_file("opencode.toml", &local);
+        assert_eq!(read()["google_decisions_blocked"], blocked);
+        for _ in 0..2 {
+            let saved = request(true).unwrap();
+            assert_eq!(saved["google_decisions"], true);
+            assert_eq!(saved["google_decisions_blocked"], blocked);
+            assert_eq!(saved["google_decisions_workspace"], here);
+            assert_eq!(saved["openai_decisions"], true);
+            assert_eq!(saved["decisions_blocked"], false);
+            assert_eq!(saved["auto_resume"], false);
+            assert!(!saved.to_string().contains("not consent"));
+            assert_eq!(host.classification_consent().await, Some((true, !blocked)));
+            assert_eq!(std::fs::read_to_string(path).unwrap(), enabled);
+            assert_eq!(fixture.read_workspace_file("opencode.toml"), local);
+        }
+    }
+    std::fs::write(path, original).unwrap();
+    // An external save already disabled the switch. An explicit opt-out
+    // still has to retire the runtime which was enabled before that save.
+    assert_eq!(request(false).unwrap()["google_decisions"], false);
+    assert_eq!(host.classification_consent().await, Some((true, false)));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+    request(true).unwrap();
+    let result = host.set_openai_decisions(false).await.unwrap();
+    assert!(!result.openai_decisions && result.google_decisions);
+    assert_eq!(host.classification_consent().await, Some((false, true)));
+    assert_eq!(request(false).unwrap()["openai_decisions"], false);
+    assert_eq!(host.classification_consent().await, Some((false, false)));
+    let after = host.bootstrap().await.unwrap();
+    assert_eq!(after.session.unwrap().id, id);
+    assert_eq!(after.agent, before.agent);
+    assert_eq!(after.model_id, before.model_id);
+    assert_eq!(after.mode, before.mode);
+    for broken in [
+        "google_decisions = false\nreasoning_effort = 'private bogus'\n",
+        "google_decisions = 'private bogus'\n",
+        "[private bogus",
+    ] {
+        std::fs::write(path, broken).unwrap();
+        assert!(!request(true).unwrap_err().to_string().contains("private"));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), broken);
+        assert_eq!(host.classification_consent().await, Some((false, false)));
+    }
+    assert_eq!(provider.request_count(), 0);
+    host.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn openai_decisions_reject_unknown_fields_stale_projects_and_untrusted_windows() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let here = workspace_key(&fixture.workspace);
+    let other = fixture.add_workspace("next");
+    let (host, _) = start_runtime(&fixture).await;
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    app.manage(Arc::clone(&host));
+    let main = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let legacy = "set_openai_decisions";
+    let bound = "set_openai_decisions_here";
+    let choice = json!({"enabled":true});
+    let current = json!({"workspacePath":here,"enabled":true});
+    for label in ["settings", "browser-untrusted"] {
+        let view = WebviewWindowBuilder::new(&app, label, Default::default())
+            .build()
+            .unwrap();
+        for (cmd, args) in [(legacy, &choice), (bound, &current)] {
+            assert_eq!(
+                invoke_ipc(&view, cmd, args.clone()).unwrap_err(),
+                "This command is unavailable from this window."
+            );
+        }
+    }
+    for cmd in [legacy, bound] {
+        for invalid in [
+            json!({}),
+            json!({"workspacePath":here}),
+            json!({"workspacePath":"","enabled":true}),
+            json!({"workspacePath":here,"enabled":"private value"}),
+            json!({"workspacePath":here,"enabled":true,"route":"private value"}),
+            json!({"enabled":"private value"}),
+            json!({"enabled":1}),
+            json!({"enabled":null}),
+            json!({"enabled":true,"workspace_path":here}),
+        ] {
+            let error = invoke_ipc(&main, cmd, invalid).unwrap_err().to_string();
+            assert!(!error.contains("private") && !error.contains(&here));
+        }
+    }
+    assert!(invoke_ipc(&main, bound, choice.clone()).is_err());
+    assert!(invoke_ipc(&main, legacy, current.clone()).is_err());
+    assert!(invoke_ipc(
+        &main,
+        "set_local_feature",
+        json!({
+            "workspacePath":here,"feature":"openai_decisions","enabled":true
+        })
+    )
+    .is_err());
+    assert!(invoke_ipc(&main, "set_classification_here", current.clone()).is_err());
+    host.open_workspace(&other.to_string_lossy()).await.unwrap();
+    assert!(invoke_ipc(&main, bound, current.clone())
+        .unwrap_err()
+        .to_string()
+        .contains("project changed"));
+    assert!(invoke_ipc(&main, legacy, current).is_err());
+    let path = &fixture.paths.global_config;
+    assert!(!path.exists());
+    let saved = invoke_ipc(&main, legacy, choice).unwrap();
+    assert_eq!(saved["openai_decisions_workspace"], workspace_key(&other));
+    assert_eq!(saved["openai_decisions"], true);
+    assert_eq!(saved["google_decisions"], false);
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        "openai_decisions = true\n"
+    );
+    assert_eq!(provider.request_count(), 0);
+    host.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn openai_decisions_preserve_exact_global_bytes_and_refresh_both_project_vetoes() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let here = workspace_key(&fixture.workspace);
+    let project = fixture.read_workspace_file("opencode.toml");
+    let path = &fixture.paths.global_config;
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let preserved = "# Keep 世界\r\n'openai_decisions'  = false # saved\r\ngoogle_decisions = true\r\n[permissions]\r\nshell = 'ask'\r\n";
+    let enabled = preserved.replace("false # saved", "true # saved");
+    std::fs::write(path, preserved).unwrap();
+    let (host, _) = start_runtime(&fixture).await;
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    app.manage(Arc::clone(&host));
+    let main = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let id = host.new_session().await.unwrap().session.id;
+    let before = host.bootstrap().await.unwrap();
+    let read = || invoke_ipc(&main, "get_settings_overview", json!({})).unwrap();
+    let request = |enabled: bool| {
+        invoke_ipc(
+            &main,
+            "set_openai_decisions_here",
+            json!({"workspacePath":here,"enabled":enabled}),
+        )
+    };
+    let legacy =
+        |enabled: bool| invoke_ipc(&main, "set_openai_decisions", json!({"enabled":enabled}));
+    assert_eq!(request(true).unwrap()["openai_decisions"], true);
+    assert_eq!(host.classification_consent().await, Some((true, true)));
+    for (openai, google, allowed) in [
+        ("false", true, false),
+        ("true", false, true),
+        ("true", true, true),
+        ("'private malformed'", false, false),
+        ("true", true, true),
+    ] {
+        let local = format!("openai_decisions = {openai}\ngoogle_decisions = {google}\n{project}");
+        fixture.write_workspace_file("opencode.toml", &local);
+        let live = read();
+        assert_eq!(live["decisions_blocked"], !allowed);
+        assert_eq!(live["google_decisions_blocked"], !google);
+        for use_legacy in [false, true] {
+            let saved = if use_legacy {
+                legacy(true)
+            } else {
+                request(true)
+            }
+            .unwrap();
+            assert_eq!(saved["openai_decisions_workspace"], here);
+            assert_eq!(saved["google_decisions_workspace"], here);
+            assert_eq!(saved["openai_decisions"], true);
+            assert_eq!(saved["google_decisions"], true);
+            assert_eq!(saved["decisions_blocked"], !allowed);
+            assert_eq!(saved["google_decisions_blocked"], !google);
+            assert!(!saved.to_string().contains("private malformed"));
+            assert_eq!(host.classification_consent().await, Some((allowed, google)));
+            assert_eq!(std::fs::read_to_string(path).unwrap(), enabled);
+            assert_eq!(fixture.read_workspace_file("opencode.toml"), local);
+        }
+    }
+    legacy(false).unwrap();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), preserved);
+    assert_eq!(host.classification_consent().await, Some((false, true)));
+    request(true).unwrap();
+    std::fs::write(path, preserved).unwrap();
+    // An earlier external opt-out must retire the stale loaded choice.
+    legacy(false).unwrap();
+    assert_eq!(host.classification_consent().await, Some((false, true)));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), preserved);
+    let after = host.bootstrap().await.unwrap();
+    assert_eq!(after.session.unwrap().id, id);
+    assert_eq!(after.agent, before.agent);
+    assert_eq!(after.model_id, before.model_id);
+    assert_eq!(after.mode, before.mode);
+    for broken in [
+        "openai_decisions = false\nreasoning_effort = 'private bogus'\n",
+        "openai_decisions = 'private bogus'\n",
+        "[private bogus",
+    ] {
+        std::fs::write(path, broken).unwrap();
+        for error in [request(true), legacy(true)] {
+            assert!(!error.unwrap_err().to_string().contains("private"));
+            assert_eq!(std::fs::read_to_string(path).unwrap(), broken);
+            assert_eq!(host.classification_consent().await, Some((false, true)));
+        }
+    }
+    assert_eq!(provider.request_count(), 0);
+    host.shutdown().await;
     provider.shutdown().await;
 }

@@ -6,6 +6,8 @@
 //! mid-fragment, and it races every stream poll against the turn's
 //! cancellation token so cancellation stops consumption promptly.
 
+use std::collections::HashSet;
+
 use futures::StreamExt;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -41,6 +43,9 @@ pub(crate) struct StepAccumulator {
     // The first header fixes each tool's position, even when argument deltas
     // arrive interleaved with other calls or the next signed thinking block.
     pending: Vec<(usize, PendingCall)>,
+    // Withdrawals are final for the step. A repeated header must never
+    // resurrect arguments the model has already abandoned.
+    discarded: HashSet<String>,
     separate_reasoning: bool,
     pub(crate) service_tier: Option<crate::ServiceTier>,
     pub(crate) usage: TokenUsage,
@@ -113,6 +118,20 @@ impl StepAccumulator {
                 self.parts.push(MessagePart::ProviderReplay(replay));
             }
             StreamChunk::ToolCallStart { call_id, name } => self.start_call(call_id, name)?,
+            StreamChunk::ToolCallDiscarded { call_id } => {
+                let position = self
+                    .pending
+                    .iter()
+                    .position(|(_, c)| c.call_id == call_id)
+                    .ok_or_else(|| ProviderError::Stream {
+                        message: "withdrawal did not match a pending tool call".into(),
+                    })?;
+                self.pending.remove(position);
+                self.discarded.insert(call_id);
+                // A provisional call may have separated two independently
+                // signed blocks, even though it no longer occupies a part.
+                self.separate_reasoning = true;
+            }
             StreamChunk::ToolCallArgsDelta { call_id, delta } => {
                 let (_, call) = self
                     .pending
@@ -141,6 +160,11 @@ impl StepAccumulator {
     }
 
     fn start_call(&mut self, call_id: String, name: String) -> Result<(), ProviderError> {
+        if self.discarded.contains(&call_id) {
+            return Err(ProviderError::Stream {
+                message: "tool call reused a withdrawn id in the same step".into(),
+            });
+        }
         if call_id.trim().is_empty() {
             return Err(ProviderError::Stream {
                 message: "tool call is missing an id".into(),
@@ -179,7 +203,7 @@ impl StepAccumulator {
     /// Insert the completed calls at their original stream positions.
     ///
     /// Used both for completed steps and for interrupted (cancelled / failed)
-    /// partial messages, so every emitted call ends up in the persisted
+    /// partial messages, so every remaining call ends up in the persisted
     /// assistant message and can receive a matching tool result.
     #[cfg(test)]
     fn finish_pending(&mut self) -> Vec<ParsedCall> {
@@ -309,6 +333,82 @@ mod tests {
             accumulator.apply(chunk, Uuid::nil(), Uuid::nil(), &EventBus::new(16)),
             Err(ProviderError::Stream { .. })
         ));
+    }
+
+    #[test]
+    fn withdrawal_never_splices_adjacent_signatures() {
+        let mut step = StepAccumulator::new();
+        apply(&mut step, StreamChunk::ReasoningSignature("first".into()));
+        apply(
+            &mut step,
+            StreamChunk::ToolCallStart {
+                call_id: "held".into(),
+                name: "read".into(),
+            },
+        );
+        apply(
+            &mut step,
+            StreamChunk::ToolCallDiscarded {
+                call_id: "held".into(),
+            },
+        );
+        apply(&mut step, StreamChunk::ReasoningSignature("second".into()));
+        assert!(!step.has_tool_calls());
+        assert_eq!(
+            step.parts,
+            [
+                MessagePart::reasoning("", Some("first".into())),
+                MessagePart::reasoning("", Some("second".into())),
+            ]
+        );
+    }
+
+    #[test]
+    fn withdrawing_an_interleaved_call_preserves_positions_and_rejects_id_reuse() {
+        let mut step = StepAccumulator::new();
+        let start = |id: &str| StreamChunk::ToolCallStart {
+            call_id: id.into(),
+            name: "read".into(),
+        };
+        let withdraw = || StreamChunk::ToolCallDiscarded {
+            call_id: "partial".into(),
+        };
+        let late = || StreamChunk::ToolCallArgsDelta {
+            call_id: "partial".into(),
+            delta: "{".into(),
+        };
+        reject(&mut step, withdraw());
+        apply(&mut step, start("first"));
+        apply(&mut step, start("partial"));
+        apply(&mut step, late());
+        apply(&mut step, StreamChunk::TextDelta("between".into()));
+        apply(&mut step, start("last"));
+        apply(&mut step, withdraw());
+        reject(&mut step, withdraw());
+        reject(&mut step, start("partial"));
+        reject(&mut step, late());
+        for id in ["last", "first"] {
+            apply(
+                &mut step,
+                StreamChunk::ToolCallArgsDelta {
+                    call_id: id.into(),
+                    delta: "{}".into(),
+                },
+            );
+        }
+        let calls = step.finish_pending();
+        assert_eq!(
+            calls.iter().map(|c| c.call_id.as_str()).collect::<Vec<_>>(),
+            ["first", "last"]
+        );
+        assert_eq!(
+            step.parts,
+            [
+                MessagePart::tool_call("first", "read", serde_json::json!({})),
+                MessagePart::text("between"),
+                MessagePart::tool_call("last", "read", serde_json::json!({})),
+            ]
+        );
     }
 
     #[test]

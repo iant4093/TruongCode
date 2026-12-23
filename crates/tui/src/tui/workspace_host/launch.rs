@@ -61,6 +61,7 @@ impl Host {
             session: None,
             repository: None,
             chat: None,
+            project: None,
         };
         Box::pin(self.stage_workspace(target, false, None, Some(request))).await?;
         Ok(true)

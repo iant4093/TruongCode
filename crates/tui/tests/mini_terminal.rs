@@ -3677,6 +3677,236 @@ fn mini_pty_folder_selection_requires_the_complete_path_before_enter() {
 }
 
 #[test]
+fn terminal_project_worktrees_require_visible_selection_and_return_to_the_same_project() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let foreign = tempfile::tempdir().unwrap();
+        let project = foreign.path().join("project");
+        fs::create_dir(&project).unwrap();
+        fs::write(
+            project.join("opencode.toml"),
+            "default_model='fixture'\n[worktree]\nstartup='echo bad > startup-sentinel'\n",
+        )
+        .unwrap();
+        fs::write(project.join("greeting.txt"), "PRIVATE_FOREIGN_BODY").unwrap();
+        let main = canonicalize_workspace(&review_repository(foreign.path())).unwrap();
+        let branch = main.with_file_name("PRIVATE_LINKED_FOLDER");
+        let added = Command::new("git")
+            .current_dir(&main)
+            .env_clear()
+            .env("HOME", foreign.path())
+            .env("PATH", "/usr/bin:/bin")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "worktree",
+                "add",
+                "-qb",
+                "PRIVATE_LINKED_BRANCH",
+                &normalize_path(&branch),
+                "HEAD",
+            ])
+            .status()
+            .unwrap();
+        assert!(added.success());
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        db.create_session(
+            &NewSession::new(normalize_path(&main), "fixture").with_title("ORBIT_FOREIGN_PROJECT"),
+        )
+        .unwrap();
+        let sessions = db.list_sessions().unwrap();
+        term.send(b"\x18p");
+        term.wait("Recent projects");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[200~oRbIt_\x1b[201~");
+        term.wait("oRbIt_");
+        term.wait("\x1b[?25l");
+        term.resize(11, 24);
+        term.wait("Enlarge terminal");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[C");
+        term.wait("\x1b[?25l");
+        term.resize(25, 116);
+        term.wait("Recent projects");
+        term.wait("oRbIt_");
+        term.wait("ORBIT_FOREIGN_PROJECT");
+        term.wait("→ project worktrees");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[C");
+        term.wait("PRIVATE_LINKED_BRANCH");
+        term.wait("\x1b[?25l");
+        term.resize(27, 112);
+        term.wait("Project worktrees");
+        term.wait("PRIVATE_LINKED_FOLDER");
+        term.wait("← or Esc returns to projects");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[D");
+        term.wait("\x1b[?25l");
+        term.resize(24, 118);
+        term.wait("Recent projects");
+        term.wait("oRbIt_");
+        term.wait("ORBIT_FOREIGN_PROJECT");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b");
+        if mini {
+            term.wait("Scrollback on");
+        } else {
+            term.wait("\x1b[?25h");
+        }
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for hidden in [
+            "ORBIT_FOREIGN_PROJECT",
+            "PRIVATE_LINKED_FOLDER",
+            "PRIVATE_LINKED_BRANCH",
+            "oRbIt_",
+            "Project worktrees",
+        ] {
+            assert!(!public.contains(hidden), "shown in scrollback {hidden}");
+        }
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("PRIVATE_FOREIGN_BODY"));
+        assert!(
+            !branch.join("startup-sentinel").exists() && !main.join("startup-sentinel").exists()
+        );
+        assert_eq!(db.list_sessions().unwrap(), sessions);
+        assert!(branch.join("greeting.txt").is_file());
+    }
+}
+
+#[test]
+fn terminal_mcp_troubleshooting_stays_private_and_drafts_only_after_review() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = export_workspace(root.path());
+        fs::write(&paths.project_config, "default_model=\"fixture\"\n").unwrap();
+        let catalog = root.path().join("models.toml");
+        fs::write(
+            &catalog,
+            r#"
+[[providers]]
+id="anthropic"
+kind="anthropic"
+base_url="http://127.0.0.1:1"
+api_key_env="PICKER_TEST_API_KEY"
+[[models]]
+id="fixture"
+provider="anthropic"
+context_window=12000
+max_output=2048
+"#,
+        )
+        .unwrap();
+        fs::create_dir_all(paths.global_config.parent().unwrap()).unwrap();
+        let settings=["PRIVATE_MCP_NAME"," PRIVATE_MCP_NAME"].into_iter().map(|name|format!("[mcp.servers.'{name}']\ntransport='stdio'\nenabled=false\ncommand='PRIVATE_MCP_COMMAND'\n")).collect::<String>();
+        fs::write(&paths.global_config, &settings).unwrap();
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let row = db
+            .create_session(&NewSession::new(
+                normalize_path(&paths.workspace_root),
+                "fixture",
+            ))
+            .unwrap();
+        db.append_message(&Message::text(
+            row.id,
+            Role::Assistant,
+            "RECENT_REPLY",
+            row.created_at,
+        ))
+        .unwrap();
+        let flags = if mini {
+            vec!["mini", "--scrollback", "--replay-limit", "1"]
+        } else {
+            vec!["tui"]
+        };
+        let mut cmd = export_command(root.path(), &paths.workspace_root, &flags);
+        // Use the PTY as a remote terminal. Never touch the host clipboard.
+        cmd.env("OPENCODE_RS_MODELS", catalog)
+            .env("SSH_CONNECTION", "fixture")
+            .args(["-s", &row.id.to_string()]);
+        let mut term = Pty::attach(cmd, false);
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        term.send(b"/mcps\r");
+        term.wait("MCP servers");
+        term.wait("Ambiguous server name");
+        term.wait("Ctrl+D Troubleshoot");
+        term.wait("\x1b[?25l");
+        term.send(b"\x04");
+        term.wait("\x1b[?25l");
+        term.resize(23, 98);
+        term.wait("MCP troubleshooting");
+        term.wait("Give each global registration");
+        term.wait("C copy · I draft");
+        term.wait("\x1b[?25l");
+        term.send(b"c");
+        let payload =
+            opencode_core::encode_base64("MCP setup\nProblem · Ambiguous server name".as_bytes());
+        term.wait(&format!("\x1b]52;c;{payload}\x07"));
+        term.wait("Copy requested");
+        term.wait("\x1b[?25l");
+        term.resize(11, 28);
+        term.wait("Enlarge to review");
+        term.wait("\x1b[?25l");
+        // Synchronize each suppressed key with its own narrow repaint so
+        // neither input is queued behind the resize to a reviewable size.
+        term.send(b"c");
+        term.wait("\x1b[?25l");
+        term.send(b"i");
+        term.wait("\x1b[?25l");
+        term.resize(25, 102);
+        term.wait("MCP troubleshooting");
+        term.wait("C copy · I draft");
+        term.wait("\x1b[?25l");
+        term.send(b"i");
+        term.wait("\x1b[?25h");
+        term.resize(34, 146);
+        term.wait("Help me troubleshoot");
+        term.wait("Do not use tools");
+        term.wait_for_draft_frame("Problem · Ambiguous server name");
+        term.send(b"\x1b[200~_EDITABLE\x1b[201~");
+        term.wait_for_draft_frame("_EDITABLE");
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for hidden in [
+            "MCP troubleshooting",
+            "PRIVATE_MCP_NAME",
+            "Give each global registration",
+            "C copy · I draft",
+        ] {
+            assert!(!public.contains(hidden), "exposed {hidden}");
+        }
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("PRIVATE_MCP_COMMAND"));
+        assert_eq!(
+            String::from_utf8_lossy(&term.bytes)
+                .matches("\x1b]52;c;")
+                .count(),
+            1
+        );
+        assert!(!public.contains(&payload));
+        assert_eq!(db.load_messages(row.id).unwrap().len(), 1);
+        assert_eq!(fs::read_to_string(&paths.global_config).unwrap(), settings);
+    }
+}
+
+#[test]
 fn terminal_session_scope_keeps_the_filter_and_requires_a_fresh_visible_local_choice() {
     for mini in [true, false] {
         let root = tempfile::tempdir().unwrap();

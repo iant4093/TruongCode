@@ -1166,7 +1166,7 @@ impl Runtime {
 
     fn tool_inventory(
         &self,
-        active: Option<&ModelSpec>,
+        classifier: Option<Arc<opencode_tools::classify::ClassifyTool>>,
         skills: Arc<LiveSkillTool>,
         policy: &dyn PermissionRequester,
     ) -> Vec<Arc<dyn Tool>> {
@@ -1201,7 +1201,7 @@ impl Runtime {
         // Classifications are optional paid requests. Resolve the actual
         // foreground model before registering a tool, never a default model
         // chosen for a title, another chat, or a worker.
-        if let Some(tool) = active.and_then(|model| decisions::tool(&self.loaded, model)) {
+        if let Some(tool) = classifier {
             tools.push(tool);
         }
         // T107: scrub configured env-secret values from **every** tool result
@@ -1616,8 +1616,10 @@ impl Runtime {
             .filter(|row| session.parent_id.is_none() && row.parent_id.is_none())
             .map(|row| row.mode);
         let skills = self.turn_skills();
+        let classifier = root_mode
+            .and_then(|_| decisions::tool(&self.loaded, active, &self.repository, session));
         let mut live_tools = self.tool_inventory(
-            root_mode.map(|_| active),
+            classifier.clone(),
             Arc::clone(&skills),
             permission_requester.as_ref(),
         );
@@ -1816,7 +1818,8 @@ impl Runtime {
                 .iter()
                 .any(|t| t.name() == model_directory::NAME)
         {
-            let classify = config.tools.iter().any(|t| t.name() == "classify");
+            let classify =
+                classifier.filter(|_| config.tools.iter().any(|t| t.name() == "classify"));
             let lookup = model_directory::tool(Arc::clone(&models), classify);
             if primary.is_none_or(|p| {
                 !filter_primary_tools(std::slice::from_ref(&lookup), &p.definition.tools).is_empty()

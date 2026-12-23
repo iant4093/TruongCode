@@ -18,7 +18,7 @@ import type {
   WebsearchProviderId,
 } from '../contract';
 import { WebSearchSettings } from './WebSearchSettings';
-import { TOOL_OPT_INS, hasOptInState, type LocalFeatureControls } from '../lib/localFeatures';
+import { TOOL_OPT_INS, hasOptInState, type GoogleDecisionControls, type LocalFeatureControls } from '../lib/localFeatures';
 import type { ContextMenuPoint } from '../lib/contextMenu';
 import { pointFromElement } from '../lib/fieldEdit';
 import type { WorkbenchState } from '../lib/workbench';
@@ -766,6 +766,7 @@ export function PreferencesPanel({
   decisionsPending,
   decisionsError,
   onSetOpenaiDecisions,
+  googleDecisions,
   localFeatures,
   sessionControl,
   sessionControlBlocked,
@@ -811,6 +812,7 @@ export function PreferencesPanel({
   decisionsPending?: boolean;
   decisionsError?: string | null;
   onSetOpenaiDecisions?: (enabled: boolean) => void;
+  googleDecisions?: GoogleDecisionControls;
   localFeatures?: LocalFeatureControls;
   sessionControl?: boolean;
   sessionControlBlocked?: boolean;
@@ -830,6 +832,7 @@ export function PreferencesPanel({
   exaKeySet?: boolean;
   onSetWebsearchProvider?: (provider: WebsearchProviderId) => void;
 }) {
+  const rememberClassification = useSwitchFocusRestore(!!decisionsPending, locked || board.busy);
   const activeModel = board.models.find((model) => model.id === board.modelId) ?? null;
   const provider = activeModel === null ? null : providerLabel(activeModel.provider);
   const modelLabel = board.modelId ? modelDisplayLabel(board.models, board.modelId) : null;
@@ -925,22 +928,60 @@ export function PreferencesPanel({
           />
         </Row>
         <Row
+          className="settings-classification"
           title="OpenAI classifications"
+          descriptionId="openai-classifications-note"
           description={
-            'Let direct OpenAI chats send text or JSON to GPT-6 Luna for separately billed classifications. ' +
-            'Accept all can approve these requests automatically.' +
-            (openaiDecisions && decisionsBlocked ? ' This project has disabled classifications.' : '')
+            'Let direct OpenAI chats use their OpenAI key to send text or JSON to GPT-6 Luna for separately billed classifications. ' +
+            'Off by default across projects. Subagents permission applies. Accept all can approve these requests automatically.' +
+            (openaiDecisions === undefined ? ' Unavailable until this project’s settings load.'
+              : openaiDecisions && decisionsBlocked ? ' This project has disabled classifications.' : '')
           }
         >
           <ToggleSwitch
             checked={openaiDecisions === true}
             label="OpenAI classifications"
-            disabled={locked || board.busy || decisionsPending || openaiDecisions === undefined || !onSetOpenaiDecisions}
-            onChange={(enabled) => onSetOpenaiDecisions?.(enabled)}
+            descriptionId="openai-classifications-note"
+            disabled={locked || board.busy || decisionsPending || typeof openaiDecisions !== 'boolean' || !onSetOpenaiDecisions}
+            onChange={(enabled) => {
+              rememberClassification('openai-classifications-note');
+              onSetOpenaiDecisions?.(enabled);
+            }}
           />
         </Row>
         {decisionsError && (
           <div className="error-banner settings-error-row" role="alert"><span>{decisionsError}</span></div>
+        )}
+        {googleDecisions && (
+          <Row
+            className="settings-classification"
+            title={TOOL_OPT_INS.google_decisions.label}
+            descriptionId="google-classifications-note"
+            description={
+              'Let direct Google chats use their Google key for separately billed classifications of text or JSON only. ' +
+              'Gemini Decision 2 is the default. Gemini Decision 1 is optional. Requests never fall back to another provider. ' +
+              'Off by default across projects. Subagents permission applies. Accept all can approve these requests automatically.' +
+              (googleDecisions.unsupported ? ' Update the desktop app to use Google classifications.'
+                : googleDecisions.enabled === undefined ? ' Unavailable until this project’s settings load.'
+                : googleDecisions.blocked ? ' Enabled globally but disabled in this project.' : '') +
+              (googleDecisions.busy ? ' Finish running chats before changing this setting.' : '')
+            }
+          >
+            <ToggleSwitch
+              label={TOOL_OPT_INS.google_decisions.label}
+              descriptionId="google-classifications-note"
+              checked={googleDecisions.enabled === true}
+              disabled={locked || board.busy || decisionsPending || googleDecisions.busy || googleDecisions.locked ||
+                googleDecisions.unsupported || typeof googleDecisions.enabled !== 'boolean'}
+              onChange={(enabled) => {
+                rememberClassification('google-classifications-note');
+                googleDecisions.onSet(enabled);
+              }}
+            />
+          </Row>
+        )}
+        {googleDecisions?.error && (
+          <div className="error-banner settings-error-row" role="alert"><span>{googleDecisions.error}</span></div>
         )}
         {localFeatures && <LocalFeatureRows controls={localFeatures} locked={locked || board.busy} />}
         <Row

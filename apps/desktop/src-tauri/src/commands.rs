@@ -693,13 +693,80 @@ pub async fn set_auto_resume(
     state.inner().set_auto_resume(enabled).await
 }
 
-/// Opt in to separate, paid classification requests on direct OpenAI routes.
+const INVALID_CLASSIFICATION: &str = "Review the classification setting and try again.";
+
+/// Exact request shapes prevent the old command from silently ignoring a
+/// workspace guard and the new commands from accepting an unbound request.
+fn classification_choice(
+    body: &tauri::ipc::InvokeBody,
+) -> Result<(Option<&str>, bool), &'static str> {
+    let tauri::ipc::InvokeBody::Json(serde_json::Value::Object(fields)) = body else {
+        return Err(INVALID_CLASSIFICATION);
+    };
+    let enabled = fields
+        .get("enabled")
+        .and_then(|value| value.as_bool())
+        .ok_or(INVALID_CLASSIFICATION)?;
+    if fields.len() == 1 {
+        return Ok((None, enabled));
+    }
+    let workspace = fields
+        .get("workspacePath")
+        .and_then(|value| value.as_str())
+        .ok_or(INVALID_CLASSIFICATION)?;
+    if fields.len() != 2 || workspace.is_empty() {
+        return Err(INVALID_CLASSIFICATION);
+    }
+    Ok((Some(workspace), enabled))
+}
+
+/// Compatibility for clients that only supply an explicit boolean.
 #[tauri::command]
 pub async fn set_openai_decisions(
     state: State<'_, Arc<AppRuntime>>,
-    enabled: bool,
+    request: tauri::ipc::Request<'_>,
 ) -> Result<SettingsOverview, String> {
+    let (None, enabled) = classification_choice(request.body())? else {
+        return Err(INVALID_CLASSIFICATION.into());
+    };
     state.inner().set_openai_decisions(enabled).await
+}
+
+async fn set_classification_here(
+    host: &AppRuntime,
+    request: tauri::ipc::Request<'_>,
+    feature: crate::settings::LocalFeature,
+) -> Result<SettingsOverview, String> {
+    let (Some(workspace), enabled) = classification_choice(request.body())? else {
+        return Err(INVALID_CLASSIFICATION.into());
+    };
+    host.set_local_feature(workspace, feature, enabled).await
+}
+
+#[tauri::command]
+pub(crate) async fn set_openai_decisions_here(
+    state: State<'_, Arc<AppRuntime>>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<SettingsOverview, String> {
+    set_classification_here(
+        state.inner(),
+        request,
+        crate::settings::LocalFeature::OpenAiDecisions,
+    )
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn set_google_decisions(
+    state: State<'_, Arc<AppRuntime>>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<SettingsOverview, String> {
+    set_classification_here(
+        state.inner(),
+        request,
+        crate::settings::LocalFeature::GoogleDecisions,
+    )
+    .await
 }
 
 /// Review only recognized preferences in one manually chosen config file.

@@ -359,7 +359,8 @@ pub struct RunArgs {
     /// `model` override wins over `--model`, matching desktop semantics.
     #[arg(long, value_name = "NAME")]
     pub agent: Option<String>,
-    /// Auto-approve `ask` permission requests (explicit `deny` rules still win).
+    /// Auto-approve eligible `ask` requests. Denials still apply. Separately billed
+    /// classifications require an exact approval and one-time prompts stay blocked.
     #[arg(long, visible_alias = "auto", aliases = ["yolo", "dangerously-skip-permissions"])]
     pub yes: bool,
     /// Select human-readable output (default) or newline-delimited JSON events.
@@ -1476,10 +1477,10 @@ async fn execute_run(
     }
     if code == EXIT_PERMISSION_DENIED {
         if auto_approve {
-            eprintln!("error: permission denied: an explicit \"deny\" rule blocked a tool action");
+            eprintln!("error: permission denied. An explicit deny rule or a required approval blocked the action despite --yes.");
         } else {
             eprintln!(
-                "error: permission denied; re-run with --yes to auto-approve \"ask\" rules (explicit \"deny\" rules still apply)"
+                "error: permission denied. Review permissions interactively. --yes only approves eligible requests and respects explicit deny rules."
             );
         }
     }

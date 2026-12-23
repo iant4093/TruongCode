@@ -29,6 +29,7 @@
 // Everything here is pure (no React/Tauri) so Vitest can lock the behavior.
 
 import type { PermissionRequest, SessionDto } from '../contract';
+import { classificationRoute } from './permission';
 import { sessionRoots } from './sessionTree';
 import { completeRemoval, readMoveReview } from './moveReview';
 import type { PreferenceStorage } from './preferences';
@@ -63,7 +64,7 @@ export const ACCESS_MODE_OPTIONS: readonly AccessModeOption[] = [
   {
     value: 'acceptAll',
     label: 'Accept all',
-    description: 'Auto-allow requests except those requiring one-time consent. Deny rules still apply.',
+    description: 'Auto-allow eligible actions. Paid classifications and one-time requests still ask. Deny rules still apply.',
   },
 ] as const;
 
@@ -361,7 +362,9 @@ export function requiresOneTimeConsent({ action, target }: PermissionTarget): bo
  * otherwise show the permission modal. Explicit `deny` rules never get here.
  */
 export function permissionAutoApproved(mode: AccessMode, request: PermissionTarget): boolean {
-  if (requiresOneTimeConsent(request)) return false;
+  // A separate provider bill always needs its own approval. An exact
+  // remembered grant would already have been resolved by the host.
+  if (requiresOneTimeConsent(request) || classificationRoute(request.action, request.target)) return false;
   switch (mode) {
     case 'acceptAll':
       return true;

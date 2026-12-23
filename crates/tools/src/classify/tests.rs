@@ -2,6 +2,8 @@ use super::*;
 use opencode_core::agent::{MAX_TOOL_OUTPUT_BYTES, MAX_TOOL_OUTPUT_LINES};
 use serde_json::json;
 
+#[path = "tests/google.rs"]
+mod gemini;
 mod http;
 
 const KEY: &str = "sk-test-only-classify";

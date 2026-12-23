@@ -180,7 +180,7 @@ impl AgentPermissionRequester {
         let effective = if self.policy.is_narrowing_only()
             || history
             || super::requires_one_time_consent(action, target)
-            || super::is_paid_classification(action, target)
+            || super::paid_classification(action, target).is_some()
         {
             // Project agent: narrowing only. Even if a caller constructed a
             // project policy that still contained an `allow` (the constructor

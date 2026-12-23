@@ -44,6 +44,8 @@ pub enum WorkspaceAction {
     },
     /// Preview or create only the worktree named by this visible form.
     Checkout(Uuid),
+    /// Inspect the selected project's registered checkouts on a worker.
+    ProjectWorktrees(Uuid),
     /// Revalidate the chosen destination before staging its runtime.
     Switch(WorkspaceTarget),
     /// Review changes to the current chat without altering either workspace.
@@ -73,6 +75,7 @@ pub struct WorkspaceTarget {
     pub(super) session: Option<Uuid>,
     pub(super) repository: Option<String>,
     pub(super) chat: Option<std::sync::Arc<ChatSelection>>,
+    pub(super) project: Option<std::sync::Arc<super::app::workspace_host::ProjectSelection>>,
 }
 
 /// Bind the exact pair of records rendered in the cross-project chat picker.
@@ -113,6 +116,11 @@ pub struct WorkspaceMenu {
     pub(super) scope_error: Option<&'static str>,
     // Captures the exact destination and its displayed session metadata.
     pub(super) visible_folder: Option<Box<WorkspaceRow>>,
+    // The original picker is restored intact. No history, disk or Git
+    // lookup is needed to return to the chosen project.
+    pub(super) projects: Option<Box<WorkspaceMenu>>,
+    pub(super) inspecting: Option<std::sync::Arc<Uuid>>,
+    pub(super) requested: Option<Uuid>,
 }
 
 impl std::fmt::Debug for WorkspaceMenu {
@@ -145,6 +153,9 @@ impl WorkspaceMenu {
             visible_chat: None,
             scope_error: None,
             visible_folder: None,
+            projects: None,
+            inspecting: None,
+            requested: None,
         };
         menu.edit(Some(query));
         if let Some(path) = selected {
@@ -169,6 +180,7 @@ impl WorkspaceMenu {
             WorkspaceList::Projects => "Recent projects",
             WorkspaceList::Chats { .. } => "Chats across projects",
             WorkspaceList::Move => "Move chat to",
+            WorkspaceList::Worktrees if self.projects.is_some() => "Project worktrees",
             WorkspaceList::Worktrees => "Git worktrees",
             WorkspaceList::Folder(_) => "Open folder",
         }
@@ -184,12 +196,29 @@ impl WorkspaceMenu {
         self.visible_chat = None;
         self.scope_error = None;
         self.visible_folder = None;
+        self.inspecting = None;
+        self.requested = None;
         if let Some(review) = self.review.as_mut() {
             review.visible = false;
         }
         if let Some(checkout) = self.checkout.as_mut() {
             checkout.disarm();
         }
+    }
+
+    pub(super) fn loading(&self) -> bool {
+        self.inspecting.is_some() || self.requested.is_some()
+    }
+
+    pub(super) fn project(&self) -> Option<&WorkspaceRow> {
+        let menu = self.projects.as_deref().unwrap_or(self);
+        let row = menu.selection()?;
+        (menu.list == WorkspaceList::Projects
+            && menu.session == self.session
+            && row.target.session.is_some()
+            && row.target.project.is_none()
+            && (self.projects.is_some() || self.visible_folder.as_deref() == Some(row)))
+        .then_some(row)
     }
 
     pub(super) fn edit(&mut self, text: Option<&str>) {
@@ -305,6 +334,8 @@ impl AppState {
         };
         if menu.review.is_some()
             || menu.checkout.is_some()
+            || menu.loading()
+            || (menu.projects.is_some() && (move_requested || row.target.project.is_none()))
             || !self.tab_idle()
             || self.worker_parent.is_some()
             || self.session_id != Some(menu.session)
@@ -413,10 +444,56 @@ impl AppState {
         self.browse_workspace_list(list, false)
     }
 
+    pub(super) fn inspect_project(&mut self) -> Vec<Effect> {
+        if !self.tab_idle() || self.worker_parent.is_some() {
+            return vec![];
+        }
+        let Overlay::Workspaces(menu) = &mut self.overlay else {
+            return vec![];
+        };
+        if menu.checkout.is_some()
+            || menu.review.is_some()
+            || self.session_id != Some(menu.session)
+            || menu.loading()
+            || menu.project().is_none()
+        {
+            return vec![];
+        }
+        let ticket = Uuid::new_v4();
+        menu.requested = Some(ticket);
+        menu.scope_error = None;
+        self.suppress_repeat = true;
+        vec![Effect::Workspace {
+            session: menu.session,
+            action: WorkspaceAction::ProjectWorktrees(ticket),
+        }]
+    }
+
+    pub(super) fn leave_project(&mut self) -> bool {
+        let Overlay::Workspaces(menu) = &mut self.overlay else {
+            return false;
+        };
+        if let Some(previous) = menu.projects.take() {
+            *menu = *previous;
+        } else if !menu.loading() {
+            return false;
+        }
+        menu.invalidate();
+        self.suppress_repeat = true;
+        true
+    }
+
     pub(super) fn refresh_workspaces(&mut self, toggle: bool) -> Vec<Effect> {
         let Overlay::Workspaces(menu) = &self.overlay else {
             return Vec::new();
         };
+        if menu.projects.is_some() {
+            return if toggle {
+                self.browse_workspace_list(WorkspaceList::Worktrees, true)
+            } else {
+                self.inspect_project()
+            };
+        }
         let list = match (&menu.list, toggle) {
             (WorkspaceList::Move, _) => WorkspaceList::Move,
             (WorkspaceList::Worktrees | WorkspaceList::Chats { .. }, true) => {

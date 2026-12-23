@@ -156,7 +156,9 @@ import {
   setAutoResume,
   setFormatOnEdit,
   setLocalArtifacts,
+  setGoogleDecisions,
   setOpenaiDecisions,
+  setOpenaiDecisionsHere,
   setCompatibleSkills,
   setLocalFeature,
   setSessionControl,
@@ -328,7 +330,9 @@ import {
   sameWorkerChoice, workerFamily, workerParentId, type WorkerChoice,
 } from './lib/workerTranscript';
 import { DeleteSessionModal } from './components/DeleteSessionModal';
-import { TOOL_OPT_INS, hasOptInState, type ToolOptIn } from './lib/localFeatures';
+import {
+  TOOL_OPT_INS, hasOptInState, scopedOptInMatches, usesDecisionWorkspaces, type ScopedOptIn, type ToolOptIn,
+} from './lib/localFeatures';
 import {
   adoptSourceComments, commentsForSource, loadSourceComments, replaceSourceComments,
   saveSourceComments, type SourceComment, type StoredSourceComment,
@@ -1090,7 +1094,9 @@ interface AppState {
   formatPending: boolean;
   artifactsPending: boolean;
   toolOptInPending: boolean;
+  requireDecisionWorkspace: boolean;
   decisionsError: string | null;
+  googleDecisionsError: string | null;
   localFeatureError: string | null;
   compatibleSkillsError: string | null;
   sessionControlError: string | null;
@@ -1950,7 +1956,9 @@ function initialAppState(): AppState {
     formatPending: false,
     artifactsPending: false,
     toolOptInPending: false,
+    requireDecisionWorkspace: false,
     decisionsError: null,
+    googleDecisionsError: null,
     localFeatureError: null,
     compatibleSkillsError: null,
     sessionControlError: null,
@@ -2229,6 +2237,12 @@ export function App() {
     // requested. The panel disposes that project's PTYs on a workspace switch.
     if (next.terminalOpen && prior.board.workspacePath !== next.board.workspacePath) {
       next = { ...next, terminalOpen: false };
+    }
+    // Keep the host capability across every settings replacement, including
+    // partial replies from other preferences and switches between projects.
+    if (!next.requireDecisionWorkspace && (prior.requireDecisionWorkspace ||
+        (prior.settingsOverview !== next.settingsOverview && usesDecisionWorkspaces(next.settingsOverview)))) {
+      next = { ...next, requireDecisionWorkspace: true };
     }
     if (next.openCodeImport && (importBlocked(next) || prior.settingsOverview !== next.settingsOverview ||
         prior.preferences.activeTabId !== next.preferences.activeTabId || !sameComposerOrigin(prior.board, next.board) ||
@@ -5008,12 +5022,19 @@ export function App() {
     update((s) => (s.phase === 'ready' ? { ...s, settingsLoading: true } : s));
     try {
       const overview = await getSettingsOverview();
-      if (seq !== settingsSeqRef.current) return;
+      if (seq !== settingsSeqRef.current || ref.current.board.workspacePath !== workspace) {
+        // Discard all setting values. The host capability still rules out
+        // future use of a command that cannot verify the project.
+        if (!ref.current.requireDecisionWorkspace && usesDecisionWorkspaces(overview)) {
+          update((s) => ({ ...s, requireDecisionWorkspace: true }));
+        }
+        return;
+      }
       update((s) =>
         s.phase === 'ready' && s.board.workspacePath === workspace
           ? {
             ...s, settingsWorkspace: workspace, settingsOverview: overview, settingsLoading: false,
-            settingsError: null, compatibleSkillsError: null,
+            settingsError: null, compatibleSkillsError: null, decisionsError: null, googleDecisionsError: null,
           }
           : s,
       );
@@ -5412,22 +5433,37 @@ export function App() {
         cur.board.busy || runningSessionIdsOf(cur.board).length ||
         !hasOptInState(cur.settingsOverview, key) || cur.settingsOverview?.[key] === enabled) return;
 
-    const skills = key === 'compatible_skills';
-    if (skills && (!review || review.workspace !== cur.board.workspacePath ||
-        review.overview !== cur.settingsOverview || compatibleSkillsLocked(cur))) return;
+    const scoped = key === 'compatible_skills' || key === 'google_decisions' || key === 'openai_decisions';
+    if (scoped && (!review || review.workspace !== cur.board.workspacePath ||
+        review.overview !== cur.settingsOverview || scopedOptInLocked(cur, key))) return;
     const { veto, error, label } = TOOL_OPT_INS[key];
     if (error === 'localFeatureError' && (cur.settingsError || !cur.board.workspacePath)) return;
     const sequence = ++settingsSeqRef.current;
     update((s) => ({ ...s, toolOptInPending: true, [error]: null }));
     try {
       const saved = await (key === 'session_control' ? setSessionControl(enabled)
-        : key === 'openai_decisions' ? setOpenaiDecisions(enabled)
+        : key === 'openai_decisions' && !cur.requireDecisionWorkspace ? setOpenaiDecisions(enabled)
+        : key === 'openai_decisions' ? setOpenaiDecisionsHere(cur.board.workspacePath, enabled)
+        : key === 'google_decisions' ? setGoogleDecisions(cur.board.workspacePath, enabled)
         : key === 'compatible_skills' ? setCompatibleSkills(cur.board.workspacePath, enabled)
         : setLocalFeature(cur.board.workspacePath, key, enabled));
-      if (!hasOptInState(saved, key) || saved[key] !== enabled ||
-          (skills && saved.compatible_skills_workspace !== cur.board.workspacePath)) throw new Error();
-      if (skills) refreshSkillChoices(cur.board.workspacePath);
-      if (settingsSeqRef.current !== sequence || ref.current.board.workspacePath !== cur.board.workspacePath) {
+      if (!cur.requireDecisionWorkspace && usesDecisionWorkspaces(saved)) {
+        update((s) => ({ ...s, requireDecisionWorkspace: true }));
+        if (key === 'openai_decisions') {
+          void refreshSettingsOverview();
+          return;
+        }
+      }
+      const valid = scoped
+        ? scopedOptInMatches(saved, key, cur.board.workspacePath, cur.requireDecisionWorkspace)
+        : hasOptInState(saved, key);
+      if (!valid || saved[key] !== enabled ||
+          (key === 'openai_decisions' && cur.settingsOverview?.decisions_blocked !== undefined &&
+            saved.decisions_blocked === undefined)) throw new Error();
+      if (key === 'compatible_skills') refreshSkillChoices(cur.board.workspacePath);
+      if (settingsSeqRef.current !== sequence || ref.current.board.workspacePath !== cur.board.workspacePath ||
+          (key === 'openai_decisions' && ref.current.requireDecisionWorkspace !== cur.requireDecisionWorkspace) ||
+          (scoped && ref.current.settingsOverview !== review?.overview)) {
         // A project's veto must never appear in another workspace.
         void refreshSettingsOverview();
         return;
@@ -5437,14 +5473,15 @@ export function App() {
         settingsOverview: s.settingsOverview && {
           ...s.settingsOverview,
           [key]: enabled,
-          [veto]: saved[veto],
-          ...(skills ? { compatible_skill_rows: enabled && !saved[veto] ? saved.compatible_skill_rows : [] } : {}),
+          ...(saved[veto] === undefined ? {} : { [veto]: saved[veto] }),
+          ...(key === 'compatible_skills'
+            ? { compatible_skill_rows: enabled && !saved[veto] ? saved.compatible_skill_rows : [] } : {}),
         },
       }));
     } catch {
       if (ref.current.board.workspacePath === cur.board.workspacePath &&
-          (!skills || settingsSeqRef.current === sequence)) {
-        const hint = error === 'localFeatureError' || skills
+          (!scoped || settingsSeqRef.current === sequence)) {
+        const hint = error === 'localFeatureError' || key === 'compatible_skills'
           ? 'Finish any running chats and check your global config before trying again.'
           : 'Finish any running turns and try again.';
         update((s) => ({ ...s, [error]: 'Could not save ' + label + '. ' + hint }));
@@ -5454,12 +5491,13 @@ export function App() {
     }
   }
 
-  function compatibleSkillsLocked(s: AppState): boolean {
-    return s.view !== 'settings' || s.settingsTab !== 'skills' || compactionLocked(s) ||
+  function scopedOptInLocked(s: AppState, key: ScopedOptIn): boolean {
+    const tab = key === 'compatible_skills' ? 'skills' : 'preferences';
+    return s.view !== 'settings' || s.settingsTab !== tab || compactionLocked(s) ||
       s.compactionPending || s.autoResumePending || s.websearchProviderPending || s.board.busy ||
       runningSessionIdsOf(s.board).length > 0 || s.settingsLoading || s.settingsError !== null ||
       s.settingsWorkspace !== s.board.workspacePath ||
-      s.settingsOverview?.compatible_skills_workspace !== s.board.workspacePath;
+      !scopedOptInMatches(s.settingsOverview, key, s.board.workspacePath, s.requireDecisionWorkspace);
   }
 
   // A failed menu refresh must never keep a disabled or removed skill
@@ -14610,7 +14648,8 @@ export function App() {
     const localShell = origin.shellMode && request.action === 'shell' &&
       request.session_id === origin.board.activeSessionId;
     if ((choice === 'allow_always' || choice === 'accept-all') &&
-        (!owner || requiresOneTimeConsent(request) || localShell)) {
+        (!owner || requiresOneTimeConsent(request) || localShell ||
+          (choice === 'accept-all' && !permissionAutoApproved('acceptAll', request)))) {
       return { ok: false, message: 'Allow this request once instead.' };
     }
     const decision = choice === 'accept-all' ? 'allow' : choice;
@@ -19536,6 +19575,10 @@ export function App() {
 
   const toolOptInLocked = state.toolOptInPending || state.artifactsPending || state.formatPending ||
     runningSessionIds.length > 0 || settingsActionLocked(state);
+  const openaiCurrent = state.settingsWorkspace === board.workspacePath &&
+    scopedOptInMatches(state.settingsOverview, 'openai_decisions', board.workspacePath, state.requireDecisionWorkspace);
+  const googleCurrent = state.settingsWorkspace === board.workspacePath &&
+    scopedOptInMatches(state.settingsOverview, 'google_decisions', board.workspacePath);
   const settingsView = (
     <div className="content-viewport">
       <SettingsView
@@ -19581,7 +19624,7 @@ export function App() {
           current: state.settingsWorkspace === board.workspacePath &&
             (state.settingsOverview?.compatible_skills_workspace === undefined ||
               state.settingsOverview.compatible_skills_workspace === board.workspacePath),
-          locked: compatibleSkillsLocked(state),
+          locked: scopedOptInLocked(state, 'compatible_skills'),
           pending: state.toolOptInPending,
           busy: board.busy || runningSessionIds.length > 0,
           error: state.compatibleSkillsError,
@@ -19595,8 +19638,23 @@ export function App() {
           onSet: (key, enabled) => void saveToolOptIn(key, enabled),
         }}
         decisionsPending={toolOptInLocked}
-        decisionsError={state.decisionsError}
-        onSetOpenaiDecisions={(enabled) => void saveToolOptIn('openai_decisions', enabled)}
+        openaiDecisionsCurrent={openaiCurrent}
+        decisionsError={openaiCurrent ? state.decisionsError : null}
+        onSetOpenaiDecisions={scopedOptInLocked(state, 'openai_decisions') ? undefined :
+          (enabled) => void saveToolOptIn('openai_decisions', enabled, {
+            workspace: board.workspacePath, overview: state.settingsOverview,
+          })}
+        googleDecisions={{
+          enabled: googleCurrent ? state.settingsOverview?.google_decisions : undefined,
+          blocked: googleCurrent && state.settingsOverview?.google_decisions_blocked === true,
+          unsupported: !!state.settingsOverview && state.settingsOverview.google_decisions === undefined,
+          locked: scopedOptInLocked(state, 'google_decisions'),
+          busy: board.busy || runningSessionIds.length > 0,
+          error: googleCurrent ? state.googleDecisionsError : null,
+          onSet: (enabled) => void saveToolOptIn('google_decisions', enabled, {
+            workspace: board.workspacePath, overview: state.settingsOverview,
+          }),
+        }}
         sessionControlPending={toolOptInLocked}
         sessionControlError={state.sessionControlError}
         onSetSessionControl={(enabled) => void saveToolOptIn('session_control', enabled)}

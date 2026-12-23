@@ -223,7 +223,7 @@ impl Access {
 }
 
 impl Host {
-    fn git_owner(&self) -> Option<SessionRecord> {
+    pub(super) fn git_owner(&self) -> Option<SessionRecord> {
         let row = self.prompt_owner(self.session_id)?;
         let config = self.runner.config();
         if self.active_job.is_some()

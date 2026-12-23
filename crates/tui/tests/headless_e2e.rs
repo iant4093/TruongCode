@@ -1305,3 +1305,121 @@ async fn phase1_headless_gate_read_edit_bash_undo_compact() {
 
     server.shutdown().await;
 }
+
+/// Two syntactically valid writes arrive in one response. Only the first is
+/// confirmed. Exercise the HTTP decoder, accumulator, file tool and saved
+/// history together, including the second request back to the provider.
+#[tokio::test]
+async fn an_abandoned_anthropic_write_never_reaches_disk_or_provider_history() {
+    use opencode_tools::write::WriteTool;
+    for boundary in ["incomplete", "fallback", "pause_turn"] {
+        let work = TempDir::new().expect("workspace");
+        let root = canonical_workspace_root(work.path());
+        let state = TempDir::new().expect("state");
+        let store = SqliteRepository::open(state.path().join("test.db")).expect("database");
+        let session = store
+            .create_session(
+                &NewSession::new(normalize_path(&root), MODEL_ID)
+                    .with_title("Provisional writes")
+                    .with_mode(AgentMode::Build),
+            )
+            .expect("session");
+
+        let frame = |kind: &str, data: Value| format!("event: {kind}\ndata: {data}\n\n");
+        let write = |index: usize, id: &str| {
+            frame(
+                "content_block_start",
+                json!({"index":index, "content_block":{
+                    "type":"tool_use","id":id,"name":"write","input":{"path":format!("{id}.txt"), "content":"ok"}
+                }}),
+            )
+        };
+        let mut frames = vec![
+            write(0, "approved"),
+            frame("content_block_stop", json!({"index":0})),
+            write(1, "abandoned"),
+            frame(
+                "content_block_stop",
+                json!({"index":1,"incomplete":boundary=="incomplete"}),
+            ),
+        ];
+        if boundary == "fallback" {
+            frames.push(frame(
+                "content_block_start",
+                json!({"index":2,"content_block":{"type":"fallback"}}),
+            ));
+            frames.push(frame("content_block_stop", json!({"index":2})));
+        }
+        let reason = if boundary == "pause_turn" {
+            "pause_turn"
+        } else {
+            "tool_use"
+        };
+        frames.push(frame(
+            "message_delta",
+            json!({"delta":{"stop_reason":reason},"usage":{"output_tokens":17}}),
+        ));
+        frames.push(frame("message_stop", json!({})));
+        let last = vec![
+            frame(
+                "content_block_start",
+                json!({"index":0,"content_block":{"type":"text","text":"Done"}}),
+            ),
+            frame("content_block_stop", json!({"index":0})),
+            frame("message_stop", json!({"stop_reason":"end_turn"})),
+        ];
+        let cassette = state.path().join("turns.jsonl");
+        let turns = [frames, last].map(|sse| json!({"status":200,"sse_frames":sse}).to_string());
+        std::fs::write(&cassette, turns.join("\n")).expect("write local responses");
+        let server = MockCassetteServer::start(cassette).await;
+        let provider = Arc::new(AnthropicProvider::new(AnthropicConfig::new(
+            server.base_url(),
+            API_KEY,
+        )));
+        let events = EventBus::new(128);
+        let mut rx = events.subscribe();
+        let permissions = PermissionEngine::new(events.clone(), [], PermissionMode::AutoApprove)
+            .expect("permission engine");
+        let runner = AgentRunner::new(
+            AgentRunnerConfig::new(
+                session.id,
+                provider,
+                shipped_model(),
+                "local test",
+                Arc::new(store.clone()),
+            )
+            .with_tools(vec![Arc::new(WriteTool::new())])
+            .with_workspace(root.clone(), root.clone())
+            .with_mode(AgentMode::Build)
+            .with_events(events)
+            .with_file_tracker(Arc::new(InMemoryFileTracker::new()))
+            .with_permission_requester(Arc::new(permissions)),
+        );
+        let outcome = runner
+            .run_turn("Create a file")
+            .await
+            .expect("complete turn");
+        assert_eq!(outcome.final_text.as_deref(), Some("Done"));
+        assert_eq!(outcome.steps, 2);
+        assert_eq!(
+            std::fs::read_to_string(root.join("approved.txt")).expect("confirmed write"),
+            "ok"
+        );
+        assert!(!root.join("abandoned.txt").try_exists().expect("stat"));
+        let calls: Vec<_> = drain_events(&mut rx)
+            .into_iter()
+            .filter_map(|e| match e {
+                AgentEvent::ToolCallStarted { call_id, .. } => Some(call_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls, ["approved"]);
+        let history = store.load_messages(session.id).expect("history");
+        assert!(!format!("{history:?}").contains("abandoned"));
+        assert_eq!(server.request_count(), 2);
+        let next = server.recorded_requests()[1].json().to_string();
+        assert!(next.contains("approved"));
+        assert!(!next.contains("abandoned"));
+        server.shutdown().await;
+    }
+}

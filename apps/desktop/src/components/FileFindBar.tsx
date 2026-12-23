@@ -26,7 +26,10 @@ export function useFileFind(
   const input = useRef<HTMLInputElement>(null);
   const restore = useRef<HTMLElement | null>(null);
   const rendered = !!preview;
-  const owner = useMemo(() => rendered && file ? { file, tabs: tabs?.tabs } : null, [rendered, file, tabs?.tabs]);
+  // Moving a neighboring tab must not dismiss Find in the same preview.
+  const { workspace, root, active } = tabs?.tabs ?? {};
+  const owner = useMemo(() => rendered && file ? { file, workspace, root, active } : null,
+    [rendered, file, workspace, root, active]);
   const [search, setSearch] = useState<{ path: string; query: string; owner: typeof owner } | null>(null);
   const open = !!file && search?.path === file.path && search.owner === owner;
   const query = open ? search.query : '';

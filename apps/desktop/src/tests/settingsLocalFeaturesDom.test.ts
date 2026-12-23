@@ -92,7 +92,8 @@ afterEach(() => {
   vi.unstubAllGlobals();
   expect(host.invoke.mock.calls.some(([name]) =>
     ['new_session', 'load_session', 'send_prompt', 'steer_prompt', 'cancel_turn', 'reply_permission',
-      'set_openai_decisions', 'set_session_control', 'set_format_on_edit', 'set_local_artifacts', 'reload_workspace'].includes(name)
+      'set_openai_decisions', 'set_openai_decisions_here', 'set_google_decisions', 'set_session_control',
+      'set_format_on_edit', 'set_local_artifacts', 'reload_workspace'].includes(name)
   )).toBe(false);
 });
 

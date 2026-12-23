@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import type { SettingsOverview, WorkspaceSnapshot } from '../contract';
-import { paletteSettings, searchSettings } from '../lib/settingsSearch';
+import { paletteSettings, searchSettings, settingsTarget } from '../lib/settingsSearch';
 import { session, snapshot, SESSION_ID_2 } from './fixtures';
 
 const host = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -28,6 +28,10 @@ let container: HTMLElement;
 let settings: SettingsOverview;
 const originalScroll = Element.prototype.scrollIntoView;
 const save = vi.fn();
+const saveGoogle = vi.fn();
+const saveOpenai = vi.fn();
+const saveLegacy = vi.fn();
+const getOverview = vi.fn();
 const toggle = (label = 'Chat handoffs') =>
   container.querySelector<HTMLButtonElement>('button[aria-label="' + label + '"]')!;
 const checked = () => toggle().getAttribute('aria-checked');
@@ -45,6 +49,12 @@ beforeEach(() => {
   root = createRoot(container);
   settings = { ...overview };
   save.mockReset();
+  saveGoogle.mockReset();
+  saveOpenai.mockReset().mockImplementation(({ enabled }) => ({
+    ...settings, openai_decisions: enabled, decisions_blocked: false,
+  }));
+  saveLegacy.mockReset().mockImplementation(({ enabled }) => ({ ...settings, openai_decisions: enabled }));
+  getOverview.mockReset().mockImplementation(() => settings);
   host.invoke.mockReset();
 });
 
@@ -53,9 +63,11 @@ async function mount(overrides: Partial<WorkspaceSnapshot> = {}) {
   host.invoke.mockImplementation(async (name: string, args?: { enabled: boolean }) => {
     switch (name) {
       case 'bootstrap': return displayed;
-      case 'get_settings_overview': return settings;
+      case 'get_settings_overview': return getOverview();
       case 'set_session_control': return save(args);
-      case 'set_openai_decisions': return { ...settings, openai_decisions: args?.enabled };
+      case 'set_openai_decisions': return saveLegacy(args);
+      case 'set_openai_decisions_here': return saveOpenai(args);
+      case 'set_google_decisions': return saveGoogle(args);
       case 'get_home_overview': return { workspace_path: displayed.workspace_path, projects: [], sessions: [] };
       case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
       case 'list_empty_sessions':
@@ -79,6 +91,297 @@ afterEach(() => {
   expect(host.invoke.mock.calls.some(([name]) =>
     ['new_session', 'load_session', 'send_prompt', 'steer_prompt', 'cancel_turn', 'reply_permission'].includes(name)
   )).toBe(false);
+});
+
+const google = 'Google classifications';
+const openai = 'OpenAI classifications';
+const project = snapshot().workspace_path;
+const supported = {
+  openai_decisions_workspace: project,
+  google_decisions: false, google_decisions_blocked: false, google_decisions_workspace: project,
+};
+const enabled = (name: string) => toggle(name).getAttribute('aria-checked');
+const note = (name: string) => document.getElementById(toggle(name).getAttribute('aria-describedby')!)!.textContent!;
+
+it('makes the Google billing, credential and delegation boundary searchable before consent', async () => {
+  settings = { ...settings, ...supported };
+  await mount();
+  for (const term of ['Gemini Decision 2', 'google_decisions', 'decision 1', 'google classify']) {
+    expect(searchSettings(term).flat()[0]).toMatchObject({ label: google, tab: 'preferences' });
+  }
+  expect(paletteSettings('settings Gemini')[0]).toMatchObject({ label: google, tab: 'preferences' });
+  expect(settingsTarget(container, google)).toBe(toggle(google).closest('.settings-pref-row'));
+  for (const name of [openai, google]) {
+    expect(enabled(name)).toBe('false');
+    expect(toggle(name).disabled).toBe(false);
+    for (const text of ['separately billed', 'text or JSON', 'Accept all', 'Subagents permission', 'Off by default']) {
+      expect(note(name)).toContain(text);
+    }
+  }
+  for (const text of ['direct Google', 'Google key', 'Gemini Decision 2', 'Gemini Decision 1', 'never fall back']) {
+    expect(note(google)).toContain(text);
+  }
+  expect(note(openai)).toContain('OpenAI key');
+  expect(saveGoogle).not.toHaveBeenCalled();
+  expect(saveOpenai).not.toHaveBeenCalled();
+  expect(host.invoke.mock.calls.some(([name]) => name === 'set_openai_decisions')).toBe(false);
+});
+
+it('serializes both paid controls and updates only the chosen switch and its own veto', async () => {
+  settings = { ...settings, ...supported };
+  await mount();
+  let finish!: (reply: SettingsOverview) => void;
+  saveGoogle.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; })).mockResolvedValueOnce(settings);
+  const button = toggle(google);
+  button.focus();
+  await click(google);
+  button.blur();
+  for (const option of [google, openai, 'Chat handoffs', 'Format on edit', 'Local artifacts']) {
+    expect(toggle(option).disabled).toBe(true);
+    await click(option);
+  }
+  expect(saveGoogle).toHaveBeenCalledExactlyOnceWith({ workspacePath: project, enabled: true });
+  expect(enabled(google)).toBe('false');
+  expect(host.invoke.mock.calls.some(([name]) => name === 'set_openai_decisions')).toBe(false);
+  await act(async () => finish({
+    ...settings, google_decisions: true, google_decisions_blocked: true,
+    openai_decisions: true, decisions_blocked: true, local_artifacts: true,
+  }));
+  expect(document.activeElement).toBe(button);
+  expect(enabled(google)).toBe('true');
+  expect(note(google)).toContain('disabled in this project');
+  expect(enabled(openai)).toBe('false');
+  expect(enabled('Local artifacts')).toBe('false');
+  await click(openai);
+  expect(host.invoke).toHaveBeenCalledWith('set_openai_decisions_here', { workspacePath: project, enabled: true });
+  expect(saveOpenai).toHaveBeenCalledExactlyOnceWith({ workspacePath: project, enabled: true });
+  expect(saveLegacy).not.toHaveBeenCalled();
+  expect(enabled(openai)).toBe('true');
+  expect(enabled(google)).toBe('true');
+  expect(note(google)).toContain('disabled in this project');
+  await click(google);
+  expect(saveGoogle).toHaveBeenLastCalledWith({ workspacePath: project, enabled: false });
+  expect(enabled(google)).toBe('false');
+  expect(enabled(openai)).toBe('true');
+  expect(note(google)).not.toContain('disabled in this project');
+  expect(JSON.stringify(localStorage)).not.toContain('google_decisions');
+});
+
+it('rejects malformed or stale Google saves without exposing native errors or changing OpenAI', async () => {
+  settings = { ...settings, ...supported, openai_decisions: true };
+  const saved = { ...settings, google_decisions: true };
+  await mount();
+  const invalid = [
+    { ...saved, google_decisions_workspace: '/elsewhere' },
+    { ...saved, google_decisions_workspace: undefined },
+    { ...saved, google_decisions_blocked: undefined },
+    { ...saved, google_decisions: 1 },
+    settings,
+  ];
+  saveGoogle.mockRejectedValueOnce(new Error('private config data'));
+  for (const value of invalid) saveGoogle.mockResolvedValueOnce(value);
+  for (let attempt = 0; attempt <= invalid.length; attempt++) {
+    await click(google);
+    expect(container.textContent).toContain('Could not save Google classifications.');
+    expect(container.textContent).not.toMatch(/private config data|elsewhere/);
+    expect(enabled(google)).toBe('false');
+    expect(enabled(openai)).toBe('true');
+  }
+  saveGoogle.mockResolvedValueOnce(saved);
+  await click(google);
+  expect(enabled(google)).toBe('true');
+  expect(container.textContent).not.toContain('Could not save Google classifications.');
+});
+
+it('drops an obsolete Google veto on refresh and respects a newer focus destination', async () => {
+  settings = { ...settings, ...supported };
+  await mount();
+  let finish!: (reply: SettingsOverview) => void;
+  saveGoogle.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+  toggle(google).focus();
+  await click(google);
+  const search = container.querySelector<HTMLInputElement>('#settings-search-input')!;
+  search.focus();
+  settings = { ...settings, google_decisions: true };
+  await open();
+  await act(async () => finish({ ...settings, google_decisions_blocked: true }));
+  expect(document.activeElement).toBe(search);
+  expect(enabled(google)).toBe('true');
+  expect(note(google)).not.toContain('disabled in this project');
+});
+
+it.each(['legacy', 'wrong owner', 'malformed', 'partial', 'busy', 'background'])(
+  'refuses a Google opt-in in %s state without borrowing OpenAI permission', async (mode) => {
+    settings = { ...settings, openai_decisions: true };
+    if (mode !== 'legacy') Object.assign(settings, supported);
+    if (mode === 'wrong owner') Object.assign(settings, { google_decisions: true, google_decisions_workspace: '/other' });
+    if (mode === 'malformed') settings.google_decisions_blocked = true;
+    if (mode === 'partial') delete settings.google_decisions_blocked;
+    await mount(mode === 'background' ? {
+      sessions: [session(), session({ id: SESSION_ID_2 })],
+      running_session_ids: [SESSION_ID_2], running_session_id: SESSION_ID_2,
+    } : { busy: mode === 'busy' });
+    expect(enabled(openai)).toBe('true');
+    expect(enabled(google)).toBe('false');
+    expect(toggle(google).disabled).toBe(true);
+    if (mode === 'legacy') expect(note(google)).toContain('Update the desktop app');
+    if (mode === 'busy' || mode === 'background') expect(note(google)).toContain('Finish running chats');
+    await click(google);
+    expect(saveGoogle).not.toHaveBeenCalled();
+  },
+);
+
+it.each([true, false])('keeps a legacy host usable with veto metadata present = %s', async (veto) => {
+  if (!veto) delete settings.decisions_blocked;
+  await mount();
+  expect(toggle(openai).disabled).toBe(false);
+  await click(openai);
+  expect(host.invoke).toHaveBeenCalledWith('set_openai_decisions', { enabled: true });
+  expect(enabled(openai)).toBe('true');
+  await click(openai);
+  expect(enabled(openai)).toBe('false');
+  expect(saveLegacy.mock.calls).toEqual([[{ enabled: true }], [{ enabled: false }]]);
+  expect(saveOpenai).not.toHaveBeenCalled();
+  expect(saveGoogle).not.toHaveBeenCalled();
+});
+
+it('does not lose a known legacy project veto on a partial save', async () => {
+  settings = { ...settings, openai_decisions: true, decisions_blocked: true };
+  await mount();
+  const incomplete = { ...settings, openai_decisions: false };
+  delete incomplete.decisions_blocked;
+  saveLegacy.mockResolvedValueOnce(incomplete);
+  await click(openai);
+  expect(saveLegacy).toHaveBeenCalledExactlyOnceWith({ enabled: false });
+  expect(enabled(openai)).toBe('true');
+  expect(note(openai)).toContain('This project has disabled classifications.');
+  expect(container.textContent).toContain('Could not save OpenAI classifications.');
+});
+
+it.each(['foreign', 'null', 'missing', 'invalid veto', 'partial', 'busy', 'background'])(
+  'refuses a current host OpenAI request in %s state without trying an older endpoint', async (mode) => {
+    settings = { ...settings, ...supported, openai_decisions: true };
+    if (mode === 'foreign') settings.openai_decisions_workspace = '/wrong';
+    if (mode === 'null') settings = { ...overview, openai_decisions_workspace: null };
+    if (mode === 'missing') delete settings.openai_decisions_workspace;
+    if (mode === 'invalid veto') Object.assign(settings, { openai_decisions: false, decisions_blocked: true });
+    if (mode === 'partial') delete settings.decisions_blocked;
+    await mount(mode === 'background' ? {
+      sessions: [session(), session({ id: SESSION_ID_2 })],
+      running_session_ids: [SESSION_ID_2], running_session_id: SESSION_ID_2,
+    } : { busy: mode === 'busy' });
+    expect(toggle(openai).disabled).toBe(true);
+    if (mode !== 'busy' && mode !== 'background') {
+      expect(enabled(openai)).toBe('false');
+      expect(note(openai)).toContain('Unavailable');
+    }
+    await click(openai);
+    expect(saveOpenai).not.toHaveBeenCalled();
+    expect(saveLegacy).not.toHaveBeenCalled();
+  },
+);
+
+it('keeps workspace protection across incomplete refreshes and recovers on a matching overview', async () => {
+  settings = { ...settings, ...supported };
+  await mount();
+  expect(toggle(openai).disabled).toBe(false);
+  settings = { ...overview, openai_decisions: true };
+  await open();
+  expect(enabled(openai)).toBe('false');
+  expect(toggle(openai).disabled).toBe(true);
+  await click(openai);
+  expect(saveOpenai).not.toHaveBeenCalled();
+  settings = { ...settings, ...supported, decisions_blocked: true };
+  await open();
+  expect(enabled(openai)).toBe('true');
+  expect(note(openai)).toContain('This project has disabled classifications.');
+  await click(openai);
+  expect(saveOpenai).toHaveBeenCalledExactlyOnceWith({ workspacePath: project, enabled: false });
+  expect(enabled(openai)).toBe('false');
+  expect(note(openai)).not.toContain('This project has disabled classifications.');
+  expect(saveLegacy).not.toHaveBeenCalled();
+});
+
+it('remembers workspace support without applying values from an out-of-order response', async () => {
+  await mount();
+  let done!: (reply: SettingsOverview) => void;
+  getOverview.mockReturnValueOnce(new Promise((resolve) => { done = resolve; }));
+  await open();
+  await open();
+  expect(toggle(openai).disabled).toBe(false);
+  await act(async () => done({ ...settings, ...supported, openai_decisions: true, google_decisions: true }));
+  expect(enabled(openai)).toBe('false');
+  expect(enabled(google)).toBe('false');
+  expect(toggle(openai).disabled).toBe(true);
+  await click(openai);
+  expect(saveLegacy).not.toHaveBeenCalled();
+});
+
+it('never retries a legacy endpoint after receiving workspace metadata on a save', async () => {
+  await mount();
+  saveLegacy.mockResolvedValueOnce({ ...settings, openai_decisions_workspace: null, openai_decisions: true });
+  await click(openai);
+  expect(enabled(openai)).toBe('false');
+  expect(toggle(openai).disabled).toBe(true);
+  await click(openai);
+  expect(saveLegacy).toHaveBeenCalledTimes(1);
+  expect(saveOpenai).not.toHaveBeenCalled();
+});
+
+it('rejects failed or mismatched OpenAI replies without changing Google, leaking errors or retrying', async () => {
+  settings = { ...settings, ...supported, google_decisions: true };
+  const saved = { ...settings, openai_decisions: true, decisions_blocked: true, google_decisions: false };
+  await mount();
+  const invalid = [
+    { ...saved, openai_decisions_workspace: '/other' },
+    { ...saved, openai_decisions_workspace: null },
+    { ...overview, openai_decisions: true },
+    { ...saved, decisions_blocked: undefined },
+    { ...saved, openai_decisions: 'yes' },
+    settings,
+  ];
+  saveOpenai.mockRejectedValueOnce(new Error('Private billing account'));
+  for (const reply of invalid) saveOpenai.mockResolvedValueOnce(reply);
+  for (let i = 0; i <= invalid.length; i++) {
+    await click(openai);
+    expect(saveOpenai).toHaveBeenCalledTimes(i + 1);
+    expect(container.textContent).toContain('Could not save OpenAI classifications.');
+    expect(container.textContent).not.toMatch(/Private billing account|\/other/);
+    expect(enabled(openai)).toBe('false');
+    expect(enabled(google)).toBe('true');
+  }
+  saveOpenai.mockResolvedValueOnce(saved);
+  await click(openai);
+  expect(enabled(openai)).toBe('true');
+  expect(enabled(google)).toBe('true');
+  expect(note(openai)).toContain('This project has disabled classifications.');
+  expect(container.textContent).not.toContain('Could not save OpenAI classifications.');
+  expect(saveLegacy).not.toHaveBeenCalled();
+});
+
+it('discards an older OpenAI veto after refresh and preserves later keyboard focus', async () => {
+  settings = { ...settings, ...supported };
+  await mount();
+  let finish!: (reply: SettingsOverview) => void;
+  saveOpenai.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+  toggle(openai).focus();
+  await click(openai);
+  expect(toggle(openai).disabled).toBe(true);
+  expect(toggle(google).disabled).toBe(true);
+  await click(openai);
+  await click(google);
+  expect(saveOpenai).toHaveBeenCalledExactlyOnceWith({ workspacePath: project, enabled: true });
+  expect(saveGoogle).not.toHaveBeenCalled();
+  const search = container.querySelector<HTMLInputElement>('#settings-search-input')!;
+  search.focus();
+  settings = { ...settings, openai_decisions: true, google_decisions: true };
+  await open();
+  await act(async () => finish({ ...settings, decisions_blocked: true }));
+  expect(document.activeElement).toBe(search);
+  expect(enabled(openai)).toBe('true');
+  expect(enabled(google)).toBe('true');
+  expect(note(openai)).not.toContain('This project has disabled classifications.');
+  expect(saveLegacy).not.toHaveBeenCalled();
 });
 
 it('makes the global opt-in and per-action consequences discoverable before saving', async () => {

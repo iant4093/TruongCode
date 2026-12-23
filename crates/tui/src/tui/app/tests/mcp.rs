@@ -324,3 +324,234 @@ async fn mcp_tool_change_updates_next_turn_even_if_input_precedes_picker_refresh
     host.runtime.mcp.shutdown().await;
     provider.shutdown();
 }
+
+use crate::tui::mcp::{Issue, QUESTION};
+use opencode_integrations::mcp::{McpAuthState, McpServerOutcome};
+
+const TEST_ID: &str = "SERVER_NOT_FOR_EXPORT";
+
+async fn failed_mcp(fixture: &TuiFixture) -> Host {
+    fixture.write_global_config(&entry(TEST_ID, false));
+    let mut host = test_host(fixture).await;
+    host.runtime
+        .update_mcp_connection(McpServerOutcome::Failed {
+            name: TEST_ID.into(),
+            error: format!("https://unsafe.invalid/{PRIVATE}\x1b]52;opaque\x07"),
+        });
+    submit_draft(&mut host, "/mcps").await;
+    host
+}
+
+fn help_ticket(host: &mut Host, code: char) -> Uuid {
+    let effects = host.state.handle_key(
+        KeyEvent::new(KeyCode::Char(code), KeyModifiers::NONE),
+        Instant::now(),
+    );
+    let [Effect::McpHelp(ticket)] = effects.as_slice() else {
+        panic!("missing troubleshooting effect")
+    };
+    *ticket
+}
+
+async fn details(host: &mut Host) {
+    let rows = draw(host);
+    assert!(rows.contains("Ctrl+D Troubleshoot"));
+    host_key(host, KeyCode::Char('d'), KeyModifiers::CONTROL).await;
+    assert!(menu(host).diagnosis.is_some());
+}
+
+#[tokio::test]
+async fn mcp_help_exports_a_fixed_summary_and_prepares_an_unsent_editable_draft() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = failed_mcp(&fixture).await;
+    host_key(&mut host, KeyCode::Char('d'), KeyModifiers::CONTROL).await;
+    assert!(menu(&host).diagnosis.is_none());
+    details(&mut host).await;
+    host_key_plain(&mut host, KeyCode::Char('i')).await;
+    assert!(host.state.composer.is_empty());
+    let view = draw(&mut host);
+    for part in [
+        "MCP troubleshooting",
+        "Copy summary",
+        "Local stdio",
+        "Process connection failed",
+        "Standard output",
+        "Help me troubleshoot",
+        "C copy · I draft",
+    ] {
+        assert!(view.contains(part), "missing {part}");
+    }
+    for part in [
+        PRIVATE,
+        TEST_ID,
+        "unsafe.invalid",
+        "opaque",
+        "picker_stdio_peer",
+    ] {
+        assert!(!view.contains(part));
+        assert!(!format!("{:?}", host.state.overlay).contains(part));
+    }
+    let ticket = help_ticket(&mut host, 'c');
+    assert_eq!(host.take_mcp_help(Uuid::new_v4()), None);
+    let summary = host.take_mcp_help(ticket).unwrap();
+    assert_eq!(
+        summary,
+        "MCP connection\nTransport · Local stdio\nProblem · Process connection failed"
+    );
+    assert_eq!(host.take_mcp_help(ticket), None);
+    draw(&mut host);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    host_key(&mut host, KeyCode::Char('y'), KeyModifiers::CONTROL).await;
+    assert!(menu(&host).ticket.is_none());
+    host_key_plain(&mut host, KeyCode::Char('I')).await;
+    assert!(matches!(host.state.overlay, Overlay::None));
+    assert_eq!(
+        host.state.composer.text(),
+        format!("{QUESTION}\n\n{summary}")
+    );
+    assert!(!host.state.busy && host.runtime.mcp.servers().is_empty());
+    host_key_plain(&mut host, KeyCode::Char('!')).await;
+    assert!(host.state.composer.text().ends_with("failed!"));
+    assert!(host.state.composer.history().is_empty());
+    assert!(provider.turn_requests().is_empty());
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.global_config).unwrap(),
+        entry(TEST_ID, false)
+    );
+}
+
+#[tokio::test]
+async fn mcp_help_requires_all_pages_and_preserves_the_picker_and_draft_on_escape() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = failed_mcp(&fixture).await;
+    host.state.composer.set_text("unchanged");
+    host_type(&mut host, "SERVER").await;
+    details(&mut host).await;
+    let first = fork_picker::draw(&mut host, 41, 11);
+    assert!(first.contains("Copy summary") && !first.contains("I draft"));
+    assert!(menu(&host).diagnosis.as_ref().unwrap().pages > 2);
+    host_key_plain(&mut host, KeyCode::End).await;
+    fork_picker::draw(&mut host, 41, 11);
+    assert!(!menu(&host).diagnosis.as_ref().unwrap().ready());
+    host_key_plain(&mut host, KeyCode::Home).await;
+    for _ in 0..20 {
+        fork_picker::draw(&mut host, 41, 11);
+        if menu(&host).diagnosis.as_ref().unwrap().ready() {
+            break;
+        }
+        host_key_plain(&mut host, KeyCode::PageDown).await;
+    }
+    assert!(menu(&host).diagnosis.as_ref().unwrap().ready());
+    let ticket = help_ticket(&mut host, 'c');
+    let tiny = fork_picker::draw(&mut host, 24, 8);
+    assert!(tiny.contains("Enlarge"));
+    assert!(host.take_mcp_help(ticket).is_none());
+    assert!(!menu(&host).diagnosis.as_ref().unwrap().ready());
+    draw(&mut host);
+    host.state.handle_paste("ic\ny");
+    assert_eq!(menu(&host).query, "SERVER");
+    assert!(!menu(&host).diagnosis.as_ref().unwrap().ready());
+    draw(&mut host);
+    let repeated =
+        KeyEvent::new_with_kind(KeyCode::Char('i'), KeyModifiers::NONE, KeyEventKind::Repeat);
+    assert!(host.state.handle_key(repeated, Instant::now()).is_empty());
+    host_key_plain(&mut host, KeyCode::Char('i')).await;
+    assert!(draw(&mut host).contains("Keep draft"));
+    let stale = help_ticket(&mut host, 'c');
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert!(host.take_mcp_help(stale).is_none());
+    assert!(menu(&host).diagnosis.is_none());
+    assert_eq!(menu(&host).query, "SERVER");
+    assert_eq!(menu(&host).selection().unwrap().name, TEST_ID);
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert_eq!(host.state.composer.text(), "unchanged");
+    assert!(provider.turn_requests().is_empty());
+}
+
+#[tokio::test]
+async fn mcp_help_rejects_stale_session_model_row_auth_and_permissions() {
+    let provider = MockAnthropic::start().await;
+    for case in 0..9 {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = failed_mcp(&fixture).await;
+        details(&mut host).await;
+        draw(&mut host);
+        let ticket = help_ticket(&mut host, if case % 2 == 0 { 'i' } else { 'c' });
+        match case {
+            0 => host.state.session_id = Some(Uuid::new_v4()),
+            1 => host.state.model_id = "stale".to_owned(),
+            2 => host
+                .runtime
+                .update_mcp_connection(McpServerOutcome::Disabled {
+                    name: TEST_ID.into(),
+                }),
+            3 => {
+                if let Overlay::Mcp(p) = &mut host.state.overlay {
+                    p.rows[0].auth = McpAuthState::Error
+                }
+            }
+            4 => fixture.write_global_config(&entry("replacement", false)),
+            5 => host.state.mode = opencode_core::AgentMode::Plan,
+            6 => host.state.transcript_epoch += 1,
+            7 => fixture.write_workspace_file("opencode.toml", "[permissions]\nread='deny'\n"),
+            _ => {
+                host.state
+                    .present_permission(opencode_core::PermissionRequest {
+                        id: Uuid::new_v4(),
+                        session_id: host.session_id,
+                        action: opencode_core::PermissionAction::Read,
+                        target: "private".into(),
+                        description: None,
+                    });
+                assert!(host
+                    .state
+                    .handle_key(
+                        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+                        Instant::now()
+                    )
+                    .is_empty());
+            }
+        }
+        assert!(host.take_mcp_help(ticket).is_none(), "case {case}");
+        assert!(host.state.composer.is_empty(), "case {case}");
+        assert!(
+            !matches!(&host.state.overlay,Overlay::Mcp(p) if p.diagnosis.is_some()||p.pending.is_some())
+        );
+    }
+    assert!(provider.turn_requests().is_empty());
+}
+
+#[test]
+fn mcp_help_splits_remote_failures_and_auth_without_exporting_actions() {
+    use opencode_integrations::mcp::McpTransport;
+    for (auth, failed, expected) in [
+        (McpAuthState::NeedsAuth, false, Some(Issue::SignIn)),
+        (McpAuthState::Error, true, Some(Issue::Authorization)),
+        (McpAuthState::Pending, true, None),
+        (McpAuthState::None, false, None),
+        (McpAuthState::Authorized, true, Some(Issue::Http)),
+    ] {
+        assert!(Issue::failed(McpTransport::StreamableHttp, auth, failed) == expected);
+    }
+    for (issue, problem, action) in [
+        (Issue::Http, "Remote connection failed", "proxy"),
+        (
+            Issue::Authorization,
+            "Authorization failed",
+            "Renew sign-in",
+        ),
+        (Issue::SignIn, "Sign-in required", "trusted sign-in flow"),
+    ] {
+        assert_eq!(
+            issue.summary(),
+            format!("MCP connection\nTransport · Streamable HTTP\nProblem · {problem}")
+        );
+        assert!(issue.steps().contains(action));
+    }
+    assert_eq!(
+        Issue::Ambiguous.summary(),
+        "MCP setup\nProblem · Ambiguous server name"
+    );
+}

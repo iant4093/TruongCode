@@ -1501,9 +1501,13 @@ fn apply_mcp_oauth(
 pub(crate) enum LocalFeature {
     AnthropicThinkingTitles,
     McpAppViews,
-    // Requires the dedicated workspace-bound command.
+    // Only dedicated commands may toggle these preferences.
     #[serde(skip_deserializing)]
     CompatibleSkills,
+    #[serde(skip_deserializing)]
+    GoogleDecisions,
+    #[serde(skip_deserializing)]
+    OpenAiDecisions,
 }
 
 impl LocalFeature {
@@ -1512,6 +1516,22 @@ impl LocalFeature {
             Self::AnthropicThinkingTitles => "anthropic_thinking_titles",
             Self::McpAppViews => "mcp_app_views",
             Self::CompatibleSkills => "compatible_skills",
+            Self::GoogleDecisions => "google_decisions",
+            Self::OpenAiDecisions => "openai_decisions",
+        }
+    }
+
+    pub(crate) fn is_classification(self) -> bool {
+        matches!(self, Self::OpenAiDecisions | Self::GoogleDecisions)
+    }
+
+    pub(crate) fn effective(self, config: &opencode_integrations::config::Config) -> bool {
+        match self {
+            Self::AnthropicThinkingTitles => config.anthropic_thinking_titles,
+            Self::McpAppViews => config.mcp_app_views,
+            Self::CompatibleSkills => config.compatible_skills,
+            Self::OpenAiDecisions => config.openai_decisions,
+            Self::GoogleDecisions => config.google_decisions,
         }
     }
 
@@ -1562,9 +1582,12 @@ pub fn build_settings_overview(config_path: &Path, table: &toml::Table) -> Setti
         auto_resume: auto_resume_setting(table),
         format_on_edit: opencode_integrations::config::format_on_edit_setting(table),
         local_artifacts: table.get("local_artifacts").and_then(toml::Value::as_bool) == Some(true),
-        openai_decisions: table.get("openai_decisions").and_then(toml::Value::as_bool)
-            == Some(true),
+        openai_decisions: LocalFeature::OpenAiDecisions.saved(table),
         decisions_blocked: false,
+        openai_decisions_workspace: None,
+        google_decisions: LocalFeature::GoogleDecisions.saved(table),
+        google_decisions_blocked: false,
+        google_decisions_workspace: None,
         compatible_skills: LocalFeature::CompatibleSkills.saved(table),
         compatible_skills_blocked: false,
         compatible_skills_workspace: None,

@@ -2,7 +2,7 @@
 //! background task receives only the reviewed entry from the global layer.
 use super::{Background, Host};
 use crate::tui::{
-    mcp::{Picker, Row},
+    mcp::{Diagnosis, HelpAction, Issue, Picker, Route, Row, QUESTION},
     state::{NoticeKind, Overlay},
 };
 use opencode_integrations::mcp::{McpAuthState, McpServerOutcome, McpTransport};
@@ -35,7 +35,7 @@ impl Host {
             return changed;
         }
         let mut next = self.mcp_picker(menu.session, &menu.query);
-        if menu.rows == next.rows {
+        if menu.rows == next.rows && menu.route == next.route {
             return changed;
         }
         if let Some(row) = menu.selection() {
@@ -72,6 +72,14 @@ impl Host {
                 let failed = self.runtime.mcp_outcomes.iter().any(|outcome| {
                 matches!(outcome, McpServerOutcome::Failed { name: failed, .. } if failed == name)
             });
+                let auth = self.runtime.mcp.auth_status(name).state;
+                let issue = if ambiguous {
+                    Some(Issue::Ambiguous)
+                } else if active.is_some() {
+                    None
+                } else {
+                    Issue::failed(entry.transport, auth, failed)
+                };
                 let status = if ambiguous {
                     "Ambiguous server name. Check global settings.".to_owned()
                 } else if let Some(info) = active {
@@ -81,10 +89,7 @@ impl Host {
                         count(info.prompt_count, "prompt"),
                         count(info.resource_count, "resource")
                     )
-                } else if matches!(
-                    self.runtime.mcp.auth_status(name).state,
-                    McpAuthState::NeedsAuth | McpAuthState::Error
-                ) {
+                } else if matches!(auth, McpAuthState::NeedsAuth | McpAuthState::Error) {
                     "Sign in with opencode-rs mcp auth <server>".to_owned()
                 } else if failed {
                     "Connection failed · Enter to retry".to_owned()
@@ -104,10 +109,17 @@ impl Host {
                     connected: active.is_some(),
                     ambiguous,
                     status,
+                    auth,
+                    issue,
                 }
             })
             .collect();
-        Picker::new(session, rows, query)
+        Picker::new(
+            session,
+            rows,
+            query,
+            Route::new(&self.state, self.runtime.mcp.tool_generation()),
+        )
     }
 
     pub(super) fn show_mcp(&mut self, session: Uuid, query: String) {
@@ -115,7 +127,104 @@ impl Host {
             self.state.push_notice(NoticeKind::Warning, reason);
             return;
         }
+        if self.runner.is_cancelled() || self.mcp_runner_stale() {
+            self.rebuild_runner();
+        }
         self.state.overlay = Overlay::Mcp(Box::new(self.mcp_picker(session, &query)));
+    }
+
+    fn live_mcp_help(&self, menu: &Picker, index: usize) -> bool {
+        if self.session_id != menu.session
+            || self.state.workspace_root != self.runtime.workspace_root
+            || !self.state.tab_idle()
+            || self.active_job.is_some()
+            || !self.primary_route_current()
+            || self.active_clipboard.is_some()
+            || menu.working
+            || menu.ticket.is_some()
+            || menu.index() != Some(index)
+            || menu.selection().is_none_or(|row| row.issue.is_none())
+        {
+            return false;
+        }
+        let fresh = self.mcp_picker(menu.session, &menu.query);
+        if fresh.route != menu.route || fresh.rows != menu.rows {
+            return false;
+        }
+        // Only explicit troubleshooting actions check that the trusted
+        // registration is unchanged. Do not connect, resolve auth or retry.
+        opencode_integrations::config::load_config(&self.runtime.loaded.paths).is_ok_and(
+            |current| {
+                current.mcp_servers == self.runtime.loaded.config.mcp_servers
+                    && current.permission_rules() == self.runtime.loaded.config.permission_rules()
+            },
+        )
+    }
+
+    /// Return only an explicitly requested, reviewed safe clipboard summary.
+    /// No server string or failure text is part of the action payload.
+    pub(super) fn take_mcp_help(&mut self, ticket: Uuid) -> Option<&'static str> {
+        let Overlay::Mcp(menu) = &self.state.overlay else {
+            return None;
+        };
+        let (requested, index, action) = menu.pending?;
+        if requested != ticket {
+            return None;
+        }
+        if !self.live_mcp_help(menu, index) {
+            self.state.close_overlay();
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "MCP state changed. Reopen the server list.",
+            );
+            return None;
+        }
+        let empty = self.state.empty_help_draft();
+        let Overlay::Mcp(menu) = &mut self.state.overlay else {
+            return None;
+        };
+        menu.pending = None;
+        let issue = menu.selection()?.issue?;
+        if action == HelpAction::Inspect {
+            if menu.diagnosis.is_none() && menu.painted == Some(index) {
+                menu.diagnosis = Some(Diagnosis::new(index, issue));
+                menu.painted = None;
+            }
+            return None;
+        }
+        let view = menu
+            .diagnosis
+            .as_mut()
+            .filter(|v| v.row == index && v.issue == issue && v.ready())?;
+        view.visible = false;
+        match action {
+            HelpAction::Copy => return Some(issue.summary()),
+            HelpAction::Draft if empty => {
+                let text = format!("{QUESTION}\n\n{}", issue.summary());
+                self.state.close_overlay();
+                self.state.suppress_repeat = true;
+                self.state.composer.insert_str(&text);
+            }
+            HelpAction::Draft => view.notice = Some("Keep draft · clear first"),
+            HelpAction::Inspect => {}
+        }
+        None
+    }
+
+    pub(super) async fn mcp_help(&mut self, ticket: Uuid) {
+        let Some(text) = self.take_mcp_help(ticket) else {
+            return;
+        };
+        let result = crate::tui::clipboard::send_reviewed(text).await;
+        if let Overlay::Mcp(menu) = &mut self.state.overlay {
+            if let Some(view) = &mut menu.diagnosis {
+                view.notice = Some(if result.is_ok() {
+                    "Copy requested"
+                } else {
+                    "Clipboard unavailable"
+                });
+            }
+        }
     }
 
     pub(super) fn toggle_mcp(&mut self, ticket: Uuid) {

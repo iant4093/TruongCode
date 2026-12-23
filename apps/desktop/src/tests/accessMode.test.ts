@@ -74,7 +74,7 @@ describe('access mode options + labels', () => {
       'Auto-allow file edits; still ask for shell and other actions.',
     );
     expect(accessModeDescription('acceptAll')).toBe(
-      'Auto-allow requests except those requiring one-time consent. Deny rules still apply.',
+      'Auto-allow eligible actions. Paid classifications and one-time requests still ask. Deny rules still apply.',
     );
     for (const mode of ['ask', 'acceptEdits', 'acceptAll'] as const) {
       expect(accessModeLabel(mode)).toBe(

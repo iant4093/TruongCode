@@ -51,6 +51,7 @@ describe('PermissionModal — T60 accept all in this chat', () => {
   function render(options: {
     request?: PermissionRequest;
     accessMode?: 'ask' | 'acceptEdits' | 'acceptAll';
+    onceOnly?: boolean;
     onDecide?: (decision: string) => Promise<DecisionResult>;
     onAcceptAllInChat?: (() => Promise<DecisionResult>) | null;
   } = {}): Harness {
@@ -61,6 +62,7 @@ describe('PermissionModal — T60 accept all in this chat', () => {
         createElement(PermissionModal, {
           request: options.request ?? REQUEST,
           accessMode: options.accessMode,
+          onceOnly: options.onceOnly,
           onAcceptAllInChat:
             options.onAcceptAllInChat === null ? undefined : onAcceptAllInChat,
           onDecide: (decision) => onDecide(decision),
@@ -121,6 +123,84 @@ describe('PermissionModal — T60 accept all in this chat', () => {
     expect(container.querySelector('.permission-target')?.textContent).toBe(request.target);
     expect(decisionButtons().map((row) => row.dataset.decision)).toEqual(['allow', 'allow_always', 'accept-all', 'deny']);
     expect(onDecide).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['classify:openai/gpt-6-luna', 'OpenAI', 'GPT-6 Luna'],
+    ['classify:google/gemini-decision-1', 'Google', 'Gemini Decision 1'],
+    ['classify:google/gemini-decision-2', 'Google', 'Gemini Decision 2'],
+  ])('explains billing and repeat approvals without showing supplied data for %s', (target, provider, model) => {
+    const request: PermissionRequest = {
+      ...REQUEST, action: 'subagent', target, description: 'Synthetic private details <img src=x>',
+    };
+    const { onDecide, onAcceptAllInChat } = render({ request, accessMode: 'ask' });
+    expect(container.querySelector('[role="alertdialog"]')?.getAttribute('aria-describedby')).toBe('permission-desc');
+    expect(container.querySelector('#permission-title')?.textContent).toBe('Allow a paid classification?');
+    const summary = container.querySelector('#permission-desc')?.textContent;
+    for (const part of [provider, model, 'text or JSON', 'bill separately']) expect(summary).toContain(part);
+    expect(container.textContent).not.toContain('Synthetic private details');
+    expect(container.querySelector('#permission-preview')).toBeNull();
+    expect(container.querySelector('.permission-target')?.textContent).toBe(target);
+    expect(container.querySelector('.permission-value')?.textContent).toContain('Subagent');
+    const choices = decisionButtons();
+    expect(choices.map((item) => item.dataset.decision)).toEqual(['allow', 'allow_always', 'deny']);
+    expect(document.activeElement).toBe(choices[0]);
+    expect(choices[1]?.textContent).toContain('Save approval for future paid classifications');
+    expect(choices[1]?.textContent).toContain('this model in this project');
+    expect(choices[2]?.textContent).toContain('Deny');
+    expect(container.querySelector('[data-decision="accept-all"]')).toBeNull();
+    expect(container.querySelector('.permission-foot')?.textContent).not.toContain('accept all in chat');
+    expect(onDecide).not.toHaveBeenCalled();
+    expect(onAcceptAllInChat).not.toHaveBeenCalled();
+  });
+
+  it.each([['y', 'allow'], ['a', 'allow_always'], ['n', 'deny'], ['Escape', 'deny']])(
+    'keeps the classification keyboard action %s single-use while waiting for confirmation', async (pressed, result) => {
+      const request: PermissionRequest = {
+        ...REQUEST, action: 'subagent', target: 'classify:google/gemini-decision-2',
+      };
+      const { onDecide, onAcceptAllInChat } = render({ request, accessMode: 'ask' });
+      await act(async () => { key(pressed); key('a'); });
+      expect(onDecide).toHaveBeenCalledExactlyOnceWith(result);
+      expect(onAcceptAllInChat).not.toHaveBeenCalled();
+    },
+  );
+
+  it('ignores the chat-wide shortcut even when Accept all is already active for a paid route', async () => {
+    const request: PermissionRequest = {
+      ...REQUEST, action: 'subagent', target: 'classify:google/gemini-decision-1',
+    };
+    const { onDecide, onAcceptAllInChat } = render({ request, accessMode: 'acceptAll' });
+    expect(container.querySelector('[data-testid="permission-chat-access"]')).toBeNull();
+    await act(async () => { key('c'); });
+    expect(onAcceptAllInChat).not.toHaveBeenCalled();
+    expect(onDecide).not.toHaveBeenCalled();
+    await act(async () => { key('a'); });
+    expect(onDecide).toHaveBeenCalledExactlyOnceWith('allow_always');
+  });
+
+  it('keeps only immediate choices when the host requires one-time consent', async () => {
+    const request: PermissionRequest = {
+      ...REQUEST, action: 'subagent', target: 'classify:openai/gpt-6-luna',
+    };
+    const { onDecide, onAcceptAllInChat } = render({ request, onceOnly: true });
+    expect(decisionButtons().map((item) => item.dataset.decision)).toEqual(['allow', 'deny']);
+    expect(container.textContent).toContain('bill separately');
+    expect(container.textContent).not.toContain('Save approval');
+    await act(async () => { key('a'); key('c'); key('Escape'); });
+    expect(onDecide).toHaveBeenCalledExactlyOnceWith('deny');
+    expect(onAcceptAllInChat).not.toHaveBeenCalled();
+  });
+
+  it('keeps ordinary permission details intact for similarly named targets', () => {
+    const request: PermissionRequest = {
+      ...REQUEST, action: 'subagent', target: 'classify:google/gemini-decision-2/test', description: 'Ordinary details',
+    };
+    render({ request });
+    expect(container.querySelector('#permission-title')?.textContent).toBe('Permission required');
+    expect(container.querySelector('#permission-preview')?.textContent).toBe('Ordinary details');
+    expect(container.textContent).not.toContain('bill separately');
+    expect(container.textContent).toContain('Always allow for this target.');
   });
 
   it('renders Deny / Allow once / Always allow / Accept all in a sensible order with access context', () => {

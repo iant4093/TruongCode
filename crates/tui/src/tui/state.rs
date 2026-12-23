@@ -216,6 +216,8 @@ pub enum Effect {
     SendMcpPrompt(Uuid),
     /// Apply only the currently armed, displayed review.
     ToggleMcp(Uuid),
+    /// Inspect a failed connection or act on a fully reviewed summary.
+    McpHelp(Uuid),
     /// Confirm or perform a workspace operation scoped to the displayed root.
     Workspace {
         session: Uuid,
@@ -4021,6 +4023,10 @@ impl AppState {
         self.selection.clear();
         self.variant_request = None;
         self.interrupt_queue();
+        if let Overlay::Mcp(menu) = &mut self.overlay {
+            menu.disarm_help();
+            menu.diagnosis = None;
+        }
         self.invalidate_local_scope();
         if let Some(menu) = &mut self.agent_menu {
             menu.painted = false;
@@ -4075,6 +4081,9 @@ impl AppState {
     /// reducer because that event carries no session id.
     pub fn present_permission(&mut self, request: PermissionRequest) {
         let interrupted_review = matches!(
+            &self.overlay,
+            Overlay::Mcp(menu) if menu.diagnosis.is_some() || menu.pending.is_some()
+        ) || matches!(
             self.overlay,
             Overlay::Aside(_)
                 | Overlay::Goal(_)

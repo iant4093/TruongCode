@@ -5,6 +5,161 @@ use std::fmt;
 use uuid::Uuid;
 
 use super::state::{AppState, Effect, NoticeKind, Overlay};
+use opencode_integrations::mcp::{McpAuthState, McpTransport};
+
+/// A lossy status code. The panel, clipboard and draft can only display
+/// these fixed descriptions, never an endpoint, server name or raw error.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Issue {
+    Ambiguous,
+    Local,
+    Http,
+    SignIn,
+    Authorization,
+}
+
+pub(super) const QUESTION: &str = concat!(
+    "Help me troubleshoot this MCP issue. Suggest checks I can do myself. ",
+    "Do not use tools or ask for private data.",
+);
+
+impl Issue {
+    pub(super) fn failed(
+        transport: McpTransport,
+        auth: McpAuthState,
+        failed: bool,
+    ) -> Option<Self> {
+        match (transport, auth) {
+            (McpTransport::StreamableHttp, McpAuthState::NeedsAuth) => Some(Self::SignIn),
+            (McpTransport::StreamableHttp, McpAuthState::Error) => Some(Self::Authorization),
+            (_, McpAuthState::Pending) => None,
+            (McpTransport::StreamableHttp, _) if failed => Some(Self::Http),
+            (McpTransport::Stdio, _) if failed => Some(Self::Local),
+            _ => None,
+        }
+    }
+
+    pub(super) fn summary(self) -> &'static str {
+        match self {
+            Self::Ambiguous => "MCP setup\nProblem · Ambiguous server name",
+            Self::Local => {
+                "MCP connection\nTransport · Local stdio\nProblem · Process connection failed"
+            }
+            Self::Http => {
+                "MCP connection\nTransport · Streamable HTTP\nProblem · Remote connection failed"
+            }
+            Self::SignIn => {
+                "MCP connection\nTransport · Streamable HTTP\nProblem · Sign-in required"
+            }
+            Self::Authorization => {
+                "MCP connection\nTransport · Streamable HTTP\nProblem · Authorization failed"
+            }
+        }
+    }
+
+    pub(super) fn steps(self) -> &'static str {
+        match self {
+            Self::Ambiguous => concat!(
+                "Give each global registration a unique name without leading or trailing ",
+                "spaces. Reload settings before connecting.",
+            ),
+            Self::Local => concat!(
+                "Verify that the local program is installed and executable. Check its ",
+                "startup arguments and working directory. Standard output must contain only ",
+                "MCP messages. Review the entry before retrying.",
+            ),
+            Self::Http => concat!(
+                "Verify the remote service is running and accepts Streamable HTTP. Check ",
+                "proxy and certificate trust settings. Retry only after confirming the ",
+                "destination.",
+            ),
+            Self::SignIn => concat!(
+                "Use the trusted sign-in flow for this remote service. Verify the account ",
+                "and requested access before approving, then refresh the server list.",
+            ),
+            Self::Authorization => concat!(
+                "Check whether your account can still access this remote service. Renew ",
+                "sign-in through its trusted flow and review the requested access. Never ",
+                "paste a token into chat.",
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum HelpAction {
+    Inspect,
+    Copy,
+    Draft,
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct Diagnosis {
+    pub(super) row: usize,
+    pub(super) issue: Issue,
+    pub(super) page: usize,
+    pub(super) pages: usize,
+    pub(super) seen: usize,
+    pub(super) size: Option<(u16, u16)>,
+    pub(super) visible: bool,
+    pub(super) notice: Option<&'static str>,
+}
+
+impl Diagnosis {
+    pub(super) fn new(row: usize, issue: Issue) -> Self {
+        Self {
+            row,
+            issue,
+            page: 0,
+            pages: 0,
+            seen: 0,
+            size: None,
+            visible: false,
+            notice: None,
+        }
+    }
+
+    pub(super) fn ready(&self) -> bool {
+        self.visible && self.pages > 0 && self.seen == self.pages
+    }
+
+    fn navigate(&mut self, key: KeyCode) {
+        let last = self.pages.saturating_sub(1);
+        let page = match key {
+            KeyCode::Home => 0,
+            KeyCode::End => last,
+            KeyCode::Up | KeyCode::PageUp => self.page.saturating_sub(1),
+            KeyCode::Down | KeyCode::PageDown => self.page.saturating_add(1).min(last),
+            _ => return,
+        };
+        if page != self.page {
+            self.visible = false;
+            self.page = page;
+            self.notice = None;
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct Route {
+    agent: Option<String>,
+    model: String,
+    mode: opencode_core::AgentMode,
+    epoch: u64,
+    generation: u64,
+}
+
+impl Route {
+    pub(super) fn new(state: &AppState, generation: u64) -> Self {
+        Self {
+            agent: state.active_agent.clone(),
+            model: state.displayed_model().to_owned(),
+            mode: state.mode,
+            epoch: state.transcript_epoch,
+            generation,
+        }
+    }
+}
 
 #[derive(Clone, PartialEq)]
 pub(super) struct Row {
@@ -14,6 +169,8 @@ pub(super) struct Row {
     pub enabled: bool,
     pub connected: bool,
     pub ambiguous: bool,
+    pub auth: McpAuthState,
+    pub issue: Option<Issue>,
 }
 
 impl Row {
@@ -40,6 +197,10 @@ pub struct Picker {
     pub(super) ticket: Option<Uuid>,
     pub(super) visible: bool,
     pub(super) working: bool,
+    pub(super) route: Route,
+    pub(super) painted: Option<usize>,
+    pub(super) pending: Option<(Uuid, usize, HelpAction)>,
+    pub(super) diagnosis: Option<Diagnosis>,
 }
 
 impl fmt::Debug for Picker {
@@ -52,7 +213,7 @@ impl fmt::Debug for Picker {
 }
 
 impl Picker {
-    pub(super) fn new(session: Uuid, rows: Vec<Row>, query: &str) -> Self {
+    pub(super) fn new(session: Uuid, rows: Vec<Row>, query: &str, route: Route) -> Self {
         let mut menu = Self {
             session,
             rows,
@@ -62,6 +223,10 @@ impl Picker {
             ticket: None,
             visible: false,
             working: false,
+            route,
+            painted: None,
+            pending: None,
+            diagnosis: None,
         };
         menu.edit(Some(query));
         menu
@@ -73,14 +238,40 @@ impl Picker {
             .and_then(|&i| self.rows.get(i))
     }
 
+    pub(super) fn index(&self) -> Option<usize> {
+        self.matches.get(self.selected).copied()
+    }
+
+    pub(super) fn disarm_help(&mut self) {
+        self.pending = None;
+        self.painted = None;
+        if let Some(review) = &mut self.diagnosis {
+            *review = Diagnosis::new(review.row, review.issue);
+        }
+    }
+
+    fn help_request(&mut self, action: HelpAction) -> Vec<Effect> {
+        let Some(row) = self.index() else {
+            return vec![];
+        };
+        if self.pending.is_some() {
+            return vec![];
+        }
+        let ticket = Uuid::new_v4();
+        self.pending = Some((ticket, row, action));
+        vec![Effect::McpHelp(ticket)]
+    }
+
     pub(super) fn select(&mut self, index: usize) {
-        if self.ticket.is_none() {
+        if self.ticket.is_none() && self.diagnosis.is_none() {
+            self.disarm_help();
             self.selected = index;
         }
     }
 
     pub(super) fn edit(&mut self, text: Option<&str>) {
-        if self.ticket.is_some() {
+        self.disarm_help();
+        if self.ticket.is_some() || self.diagnosis.is_some() {
             return;
         }
         if let Some(text) = text {
@@ -108,6 +299,14 @@ impl Picker {
 }
 
 impl AppState {
+    pub(super) fn empty_help_draft(&self) -> bool {
+        self.composer.is_empty()
+            && !self.has_files()
+            && !self.composer.has_recall_draft()
+            && self.composer.reference_origin()
+            && self.queued().is_none()
+    }
+
     pub(super) fn request_mcp(&mut self, query: &str, slash: bool) -> Vec<Effect> {
         let Some(session) = self.session_id else {
             return vec![];
@@ -162,6 +361,41 @@ impl AppState {
             }
             return vec![];
         }
+
+        if let Some(review) = &mut menu.diagnosis {
+            self.suppress_repeat = true;
+            if !press || !plain {
+                return vec![];
+            }
+            match key.code {
+                KeyCode::Esc => {
+                    menu.diagnosis = None;
+                    menu.disarm_help();
+                }
+                KeyCode::Char('c' | 'C') if review.ready() => {
+                    return menu.help_request(HelpAction::Copy)
+                }
+                KeyCode::Char('i' | 'I') if review.ready() => {
+                    return menu.help_request(HelpAction::Draft)
+                }
+                code => {
+                    menu.pending = None;
+                    review.navigate(code);
+                }
+            }
+            return vec![];
+        }
+        if press && ctrl && matches!(key.code, KeyCode::Char('d' | 'D')) {
+            self.suppress_repeat = true;
+            if menu.painted.is_some()
+                && menu.painted == menu.index()
+                && menu.selection().is_some_and(|row| row.issue.is_some())
+            {
+                return menu.help_request(HelpAction::Inspect);
+            }
+            return vec![];
+        }
+
         match key.code {
             KeyCode::Esc if plain && press => {
                 self.close_overlay();
@@ -180,6 +414,7 @@ impl AppState {
             KeyCode::Down if plain => self.move_overlay_selection(1),
             KeyCode::Enter if plain && press => {
                 if menu.selection().is_some_and(|row| !row.ambiguous) {
+                    menu.disarm_help();
                     menu.ticket = Some(Uuid::new_v4());
                     menu.visible = false;
                     self.suppress_repeat = true;

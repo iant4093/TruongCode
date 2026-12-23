@@ -150,7 +150,7 @@ describe('Composer — per-chat access control (T60)', () => {
     expect(options.map((option) => option.textContent)).toEqual([
       'AskPrompt before edits, shell and other actions.',
       'Accept editsAuto-allow file edits; still ask for shell and other actions.',
-      'Accept allAuto-allow requests except those requiring one-time consent. Deny rules still apply.',
+      'Accept allAuto-allow eligible actions. Paid classifications and one-time requests still ask. Deny rules still apply.',
     ]);
     act(() => {
       options[1]?.click();
@@ -178,7 +178,7 @@ describe('Composer — per-chat access control (T60)', () => {
       'false',
       'true',
     ]);
-    expect(trigger()?.getAttribute('title')).toContain('Auto-allow requests except those requiring one-time consent. Deny rules still apply.');
+    expect(trigger()?.getAttribute('title')).toContain('Auto-allow eligible actions. Paid classifications and one-time requests still ask. Deny rules still apply.');
   });
 
   it('keeps Accept edits as a quiet badge (label + shield-check icon, no warning tint/dot) (T74)', () => {

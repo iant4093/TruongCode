@@ -114,7 +114,10 @@ impl AppState {
         let Overlay::Workspaces(menu) = &mut self.overlay else {
             return;
         };
-        if menu.list != WorkspaceList::Worktrees || menu.review.is_some() || menu.checkout.is_some()
+        if menu.list != WorkspaceList::Worktrees
+            || menu.projects.is_some()
+            || menu.review.is_some()
+            || menu.checkout.is_some()
         {
             return;
         }

@@ -207,6 +207,9 @@ pub struct Config {
     /// Explicit opt-in to separately billed classifications on the native
     /// OpenAI route. A workspace can veto but cannot turn this on.
     pub openai_decisions: bool,
+    /// Independent global consent for paid Gemini Decisions on direct Google
+    /// chats. A project can turn it off but cannot grant paid access.
+    pub google_decisions: bool,
     /// Discover additional project skill files under .agents, .claude and
     /// .opencode. This requires an explicit global choice and respects a veto.
     pub compatible_skills: bool,
@@ -259,6 +262,7 @@ impl Default for Config {
             lsp: crate::lsp::LspConfig::default().without_root(),
             local_artifacts: false,
             openai_decisions: false,
+            google_decisions: false,
             compatible_skills: false,
             anthropic_thinking_titles: false,
             mcp_app_views: false,
@@ -425,6 +429,7 @@ struct RawConfig {
     format_on_edit: Option<toml::Value>,
     local_artifacts: Option<toml::Value>,
     openai_decisions: Option<toml::Value>,
+    google_decisions: Option<toml::Value>,
     compatible_skills: Option<toml::Value>,
     anthropic_thinking_titles: Option<toml::Value>,
     mcp_app_views: Option<toml::Value>,
@@ -564,6 +569,7 @@ struct ConfigLayer {
     mcp_servers: BTreeMap<String, RawMcpServer>,
     local_artifacts: bool,
     openai_decisions: Option<bool>,
+    google_decisions: Option<bool>,
     compatible_skills: Option<bool>,
     anthropic_thinking_titles: Option<bool>,
     mcp_app_views: Option<bool>,
@@ -601,6 +607,7 @@ fn load_layer(
             lsp: None,
             local_artifacts: false,
             openai_decisions: None,
+            google_decisions: None,
             compatible_skills: None,
             anthropic_thinking_titles: None,
             mcp_app_views: None,
@@ -764,6 +771,10 @@ fn parse_layer(
         // Missing inherits global. Malformed values cannot grant the paid tool.
         openai_decisions: raw
             .openai_decisions
+            .as_ref()
+            .map(|value| value.as_bool() == Some(true)),
+        google_decisions: raw
+            .google_decisions
             .as_ref()
             .map(|value| value.as_bool() == Some(true)),
         compatible_skills: raw.compatible_skills.map(|v| v.as_bool() == Some(true)),
@@ -1017,6 +1028,8 @@ fn merge_layers(
         local_artifacts: global.local_artifacts,
         openai_decisions: global.openai_decisions == Some(true)
             && project.openai_decisions != Some(false),
+        google_decisions: global.google_decisions == Some(true)
+            && project.google_decisions != Some(false),
         compatible_skills: global.compatible_skills == Some(true)
             && project.compatible_skills != Some(false),
         anthropic_thinking_titles: global.anthropic_thinking_titles == Some(true)

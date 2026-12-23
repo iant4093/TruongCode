@@ -597,3 +597,170 @@ async fn direct_tool_fragments_stay_distinct_and_compatible_routes_keep_their_be
         ));
     }
 }
+
+fn incomplete(index: usize) -> Event {
+    event(
+        "content_block_stop",
+        json!({"index":index,"incomplete":true}),
+    )
+}
+
+#[tokio::test]
+async fn incomplete_calls_are_withdrawn_without_parsing_and_complete_neighbors_survive() {
+    let req = request(MODEL);
+    for provider in [
+        client("anthropic", BASE, KEY),
+        client("alias", "https://example.invalid", KEY),
+    ] {
+        for input in [r#"{"path":"x"}"#, r#"{"path":"#, "{}"] {
+            let mut frames = Vec::from(hidden(0, SECRET));
+            frames.extend([
+                tool(1, "first"),
+                end(1),
+                tool(2, "partial"),
+                args(2, input),
+                incomplete(2),
+                tool(3, "last"),
+                end(3),
+            ]);
+            frames.extend(stop("tool_use"));
+            let chunks = decode(&provider, &req, frames)
+                .await
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert!(matches!(&chunks[..], [
+                StreamChunk::ToolCallStart { call_id:first, .. },
+                StreamChunk::ToolCallStart { call_id:second, .. },
+                StreamChunk::ToolCallArgsDelta { call_id:delta, .. },
+                StreamChunk::ToolCallDiscarded { call_id },
+                StreamChunk::ToolCallStart { call_id:last, .. },
+                StreamChunk::Usage(usage), StreamChunk::Done { stop_reason }
+            ] if first == "first" && second == "partial" && delta == second && call_id == second
+                && last == "last" && usage.output_tokens == 12 && stop_reason == "tool_use"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn fallback_or_pause_withdraws_only_the_last_unconfirmed_call() {
+    let req = request(MODEL);
+    let provider = client("anthropic", BASE, KEY);
+    for (reason, fallback, discarded) in [
+        ("end_turn", true, true),
+        ("pause_turn", false, true),
+        (" PAUSE_TURN ", false, true),
+        ("end_turn", false, false),
+        ("tool_use", false, false),
+    ] {
+        let mut frames = Vec::from(hidden(0, SECRET));
+        frames.extend([
+            tool(1, "first"),
+            end(1),
+            tool(2, "held"),
+            args(2, r#"{"path":"x"}"#),
+            end(2),
+        ]);
+        if fallback {
+            frames.extend([
+                start(3, json!({"type":"fallback"})),
+                end(3),
+                start(4, json!({"type":"text","text":"Cannot run that."})),
+                end(4),
+            ]);
+        }
+        frames.extend(stop(reason));
+        let chunks = decode(&provider, &req, frames)
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let withdrawals: Vec<_> = chunks
+            .iter()
+            .filter_map(|chunk| match chunk {
+                StreamChunk::ToolCallDiscarded { call_id } => Some(call_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(withdrawals, if discarded { vec!["held"] } else { vec![] });
+        assert_eq!(
+            chunks
+                .iter()
+                .any(|c| matches!(c,StreamChunk::TextDelta(text) if text=="Cannot run that.")),
+            fallback
+        );
+        if discarded {
+            assert!(!chunks
+                .iter()
+                .any(|c| matches!(c, StreamChunk::ProviderReplay(_))));
+        }
+        assert!(
+            matches!(chunks.last(),Some(StreamChunk::Done { stop_reason }) if stop_reason == reason)
+        );
+    }
+}
+
+#[tokio::test]
+async fn incomplete_thinking_keeps_visible_deltas_but_never_signatures_or_private_replay() {
+    let req = request(MODEL);
+    let provider = client("anthropic", BASE, KEY);
+    let mut frames = Vec::from(hidden(0, SECRET));
+    frames.extend([
+        start(
+            1,
+            json!({"type":"thinking","thinking":"plan","signature":SIGNATURE}),
+        ),
+        event(
+            "content_block_delta",
+            json!({"index":1,"delta":{"type":"signature_delta","signature":SECRET}}),
+        ),
+        incomplete(1),
+        start(
+            2,
+            json!({"type":"thinking","thinking":"second","signature":"verified"}),
+        ),
+        end(2),
+        start(3, json!({"type":"text","text":"partial answer"})),
+        incomplete(3),
+    ]);
+    frames.extend(stop("end_turn"));
+    let chunks = decode(&provider, &req, frames)
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(matches!(&chunks[..], [
+        StreamChunk::ReasoningDelta(first), StreamChunk::ReasoningBoundary, StreamChunk::ReasoningDelta(second),
+        StreamChunk::ReasoningSignature(signature), StreamChunk::TextDelta(text),
+        StreamChunk::Usage(_), StreamChunk::Done { .. }
+    ] if first == "plan" && second == "second" && signature == "verified" && text == "partial answer"));
+}
+
+#[tokio::test]
+async fn ambiguous_withdrawals_invalidate_the_batch_and_never_echo_input() {
+    let req = request(MODEL);
+    let provider = client("anthropic", BASE, KEY);
+    for tail in [
+        vec![end(1), incomplete(1)],
+        vec![start(2, json!({"type":"fallback"})), end(1)],
+        vec![
+            event("content_block_stop", json!({"incomplete":true})),
+            end(1),
+        ],
+    ] {
+        let mut frames = vec![tool(1, "call-1")];
+        frames.extend(tail);
+        frames.extend(stop("end_turn"));
+        assert_rejected_batch(&decode(&provider, &req, frames).await);
+    }
+    let malformed = vec![
+        tool(1, "call-1"),
+        event("content_block_stop", json!({"index":1,"incomplete":SECRET})),
+    ];
+    let chunks = decode(&client("alias", BASE, KEY), &req, malformed).await;
+    assert!(matches!(
+        chunks.last(),
+        Some(Err(ProviderError::Decode { .. }))
+    ));
+    assert!(!format!("{chunks:?}").contains(SECRET));
+}

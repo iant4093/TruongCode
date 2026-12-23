@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   adoptDraftFiles, changeFileTabs, FILE_TAB_LIMIT, FILE_TABS_KEY, filesForBoard,
-  loadFileTabs, putFileTabs, recentFileMatches, saveFileTabs, type FileTabs,
+  fileTabDropIndex, loadFileTabs, putFileTabs, recentFileMatches, saveFileTabs, type FileTabs,
 } from '../lib/fileTabs';
 import { fileQueryTarget } from '../lib/files';
 import * as keymaps from '../lib/keymap';
@@ -61,6 +61,39 @@ describe('Workspace file tabs', () => {
     expect(changeFileTabs(moved, { type: 'keep', path: 'a' })).toMatchObject({
       active: 'a', paths: ['a'], closed: ['b', 'c'],
     });
+  });
+
+  it('drops between variable width tabs without counting the source twice', () => {
+    const tabs = [{ left: 15, width: 40 }, { left: 60, width: 120 }, { left: 185, width: 50 }];
+    expect(fileTabDropIndex(tabs, 34, 2)).toBe(0);
+    expect(fileTabDropIndex(tabs, 35, 2)).toBe(1);
+    expect(fileTabDropIndex(tabs, 119, 0)).toBeNull();
+    expect(fileTabDropIndex(tabs, 120, 0)).toBe(1);
+    expect(fileTabDropIndex(tabs, 205, 1)).toBeNull();
+    expect(fileTabDropIndex(tabs, 214, 1)).toBe(2);
+    expect(fileTabDropIndex(tabs, Number.NaN, 0)).toBeNull();
+    expect(fileTabDropIndex(tabs, 20, 3)).toBeNull();
+  });
+
+  it('closes only files on the right, keeps a surviving selection and reopens the closest first', () => {
+    const tabs = ['left', 'src/lib.rs', 'test/lib.rs', 'last', 'past'].reduce(open, empty);
+    const anchor = close(tabs, 'past');
+    const action = { type: 'closeRight', path: 'src/lib.rs' } as const;
+    const closed = changeFileTabs(anchor, action);
+    expect(closed).toEqual({
+      ...anchor, paths: ['left', 'src/lib.rs'], active: 'src/lib.rs', closed: ['test/lib.rs', 'last', 'past'],
+    });
+    expect(changeFileTabs(closed, { type: 'reopen' })).toEqual({
+      ...anchor, paths: ['left', 'src/lib.rs', 'test/lib.rs'], active: 'test/lib.rs', closed: ['last', 'past'],
+    });
+    expect(changeFileTabs(open(anchor, 'left'), action)).toEqual({ ...closed, active: 'left' });
+    expect(changeFileTabs(closed, action)).toBe(closed);
+    expect(changeFileTabs(anchor, { ...action, path: '../src/lib.rs' })).toBe(anchor);
+    const many = Array.from({ length: FILE_TAB_LIMIT }, (_, i) => String(i)).reduce(open, empty);
+    const trimmed = changeFileTabs(many, { type: 'closeRight', path: '0' });
+    expect(trimmed.paths).toEqual(['0']);
+    expect(trimmed.closed).toEqual(many.paths.slice(1, 13));
+    expect(many.paths.length).toBe(FILE_TAB_LIMIT);
   });
 
   it('bounds tabs and active-first recents without evicting the current file', () => {

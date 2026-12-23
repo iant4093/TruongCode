@@ -199,7 +199,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+Home / End", "First message or follow latest"),
     ("?", "Open this help (empty composer)"),
     ("F1", "Open offline help · /help or /docs"),
-    ("/mcps", "Tab browses connected prompts · /server:prompt [arguments]"),
+    ("/mcps", "Tab prompts · Ctrl+D diagnose · /server:prompt [arguments]"),
     ("/todos", "Review the working plan and task progress"),
     ("/review [worktree|branch]", "Inspect Git changes · m mark one file · A draft a review"),
     ("/init [focus]", "Prepare an editable AGENTS.md prompt · Enter again to send"),
@@ -2002,7 +2002,20 @@ impl AppState {
             Overlay::Workspaces(_) if !alt => {
                 let press = key.kind == KeyEventKind::Press;
                 match key.code {
-                    KeyCode::Esc => self.close_overlay(),
+                    KeyCode::Right if press && key.modifiers.is_empty() => {
+                        if matches!(&self.overlay,Overlay::Workspaces(menu) if menu.list==super::workspace::WorkspaceList::Projects)
+                        {
+                            return self.inspect_project();
+                        }
+                    }
+                    KeyCode::Left if press && key.modifiers.is_empty() => {
+                        self.leave_project();
+                    }
+                    KeyCode::Esc if press => {
+                        if !self.leave_project() {
+                            self.close_overlay();
+                        }
+                    }
                     KeyCode::Up if !ctrl => self.move_overlay_selection(-1),
                     KeyCode::Down if !ctrl => self.move_overlay_selection(1),
                     KeyCode::Enter if key.modifiers.is_empty() && press => {

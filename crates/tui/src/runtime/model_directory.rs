@@ -8,18 +8,22 @@ use opencode_core::{
     ToolError, ToolOutput,
 };
 use opencode_integrations::config::model_pricing_known;
+use opencode_tools::classify::{ClassifyTool, GeminiDecision};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Arc};
 
 pub(super) const NAME: &str = "models";
 
-pub(super) fn tool(routes: Arc<CatalogModels>, classify: bool) -> Arc<dyn Tool> {
+pub(super) fn tool(
+    routes: Arc<CatalogModels>,
+    classify: Option<Arc<ClassifyTool>>,
+) -> Arc<dyn Tool> {
     Arc::new(Directory { routes, classify })
 }
 struct Directory {
     routes: Arc<CatalogModels>,
-    classify: bool,
+    classify: Option<Arc<ClassifyTool>>,
 }
 
 #[derive(Deserialize, Default, Clone, Copy, PartialEq)]
@@ -106,6 +110,14 @@ impl Search {
         catalog: &'a ModelCatalog,
         own: &str,
     ) -> Result<ToolOutput, ToolError> {
+        let terms = self.query.to_lowercase();
+        let terms = terms.split_whitespace().collect::<Vec<_>>();
+        if self.kind == Kind::Decision && own == decisions::GOOGLE {
+            return self.google_decisions(
+                classify && routes.iter().any(|(_, m)| m.provider == own),
+                &terms,
+            );
+        }
         // Only exact local provider + ID pairs carry metadata. Do not
         // borrow the upstream model's label for an alias or a gateway.
         let releases: HashMap<_, _> = catalog
@@ -113,13 +125,12 @@ impl Search {
             .iter()
             .filter_map(|m| Some(((m.provider.as_str(), m.id.as_str()), m.release.as_ref()?)))
             .collect();
-        let terms = self.query.to_lowercase();
-        let terms = terms.split_whitespace().collect::<Vec<_>>();
         let mut matches = routes
             .into_iter()
             .filter(|(_, model)| {
                 if self.kind == Kind::Decision
                     && (!classify
+                        || own != decisions::PROVIDER
                         || model.provider != decisions::PROVIDER
                         || model.id != decisions::DECISION_MODEL)
                 {
@@ -184,28 +195,75 @@ impl Search {
                     == day
             });
         }
+        self.encode(&matches, |item| {
+            let model = item.model;
+            let entry = match self.kind {
+                Kind::Chat => chat(item, catalog),
+                // Decision fees and capabilities are not chat pricing.
+                Kind::Decision => {
+                    json!({"id":item.reference,"name":model.id,"variants":[],"cost":null})
+                }
+            };
+            (model.provider.as_str(), entry)
+        })
+    }
+
+    // These classifiers are not chat models. In particular never expose
+    // them to the chat picker, saved defaults or worker routing.
+    fn google_decisions(&self, available: bool, terms: &[&str]) -> Result<ToolOutput, ToolError> {
+        let mut matches = Vec::new();
+        if available
+            && self
+                .provider
+                .as_ref()
+                .is_none_or(|p| p.eq_ignore_ascii_case(decisions::GOOGLE))
+        {
+            for version in GeminiDecision::ALL {
+                let (name, day) = match version {
+                    GeminiDecision::Two => ("Gemini Decision 2", "2026-12-15"),
+                    GeminiDecision::One => ("Gemini Decision 1", "2026-11-11"),
+                };
+                let label = format!("{} {}", version.reference(), name).to_lowercase();
+                if !terms.iter().all(|term| label.contains(term)) {
+                    continue;
+                }
+                matches.push((version, name, day));
+                if terms.is_empty() && !self.all {
+                    break;
+                }
+            }
+        }
+        self.encode(&matches,|(version,name,released)|{
+            // Standard text price: https://aistudio.google.com/docs/pricing#gemini-decision-2
+            (decisions::GOOGLE,json!({
+                "id":version.reference(),"name":name,"variants":[],"released":released,"family":"gemini-decision",
+                "context_window":262144,"cost":{"input":0.1,"output":0.0}
+            }))
+        })
+    }
+
+    fn encode<T>(
+        &self,
+        matches: &[T],
+        entry_for: impl Fn(&T) -> (&str, Value),
+    ) -> Result<ToolOutput, ToolError> {
         let total = matches.len();
         let offset = self.offset.min(total);
         let mut count = self.limit.unwrap_or(20).min(total - offset);
         loop {
             let mut providers: Vec<Value> = Vec::new();
             for item in &matches[offset..offset + count] {
-                let model = item.model;
-                let entry = match self.kind {
-                    Kind::Chat => chat(item, catalog),
-                    // Decision fees and capabilities are not chat pricing.
-                    Kind::Decision => {
-                        json!({"id":item.reference,"name":model.id,"variants":[],"cost":null})
-                    }
-                };
+                let (provider, entry) = entry_for(item);
                 if let Some(Value::Array(existing)) = providers
                     .iter_mut()
-                    .find(|group| group["id"] == model.provider)
+                    .find(|group| group["id"] == provider)
                     .and_then(|p| p.get_mut("models"))
                 {
                     existing.push(entry);
                 } else {
-                    providers.push(json!({"id":model.provider,"name":provider_name(&model.provider),"models":[entry]}));
+                    providers.push(
+                        json!({"id":provider,"name":provider_name(provider),"models":[entry]}),
+                    );
                 }
             }
             let next = (offset + count < total).then_some(offset + count);
@@ -286,7 +344,11 @@ impl Tool for Directory {
             return Err(ToolError::Cancelled);
         }
         let (catalog, own) = self.routes.directory_catalog();
-        let page = search.page(self.routes.chat_routes(), self.classify, catalog, own)?;
+        let classify = match (&self.classify, search.kind) {
+            (Some(tool), Kind::Decision) => tool.available().await,
+            _ => false,
+        };
+        let page = search.page(self.routes.chat_routes(), classify, catalog, own)?;
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }

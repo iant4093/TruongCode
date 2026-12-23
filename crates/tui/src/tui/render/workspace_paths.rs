@@ -156,7 +156,11 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &WorkspaceMenu, theme: &
             lines.push(Line::styled(tail_display(text, width), theme.muted_style()));
         }
     }
-    let hint = if menu.matches.is_empty() {
+    let hint = if menu.loading() {
+        "Checking project worktrees · Esc cancels"
+    } else if let Some(error) = menu.scope_error {
+        error
+    } else if menu.matches.is_empty() {
         "No matching folders"
     } else if menu.selection().and_then(path_text).is_none() {
         "Cannot safely show this folder path"
@@ -165,7 +169,9 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &WorkspaceMenu, theme: &
     } else if menu.list == WorkspaceList::Move {
         "Enter to review the move. Files stay in place."
     } else if menu.list == WorkspaceList::Projects {
-        "Ctrl+F searches chats across projects · /open <folder> opens another project"
+        "→ project worktrees · Ctrl+F searches chats across projects · /open <folder> opens another project"
+    } else if menu.projects.is_some() {
+        "← or Esc returns to projects · Enter opens the selected checkout"
     } else if menu.list == WorkspaceList::Worktrees {
         "Ctrl+N creates a worktree from the current project in an idle Build chat"
     } else {

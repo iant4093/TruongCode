@@ -227,3 +227,61 @@ fn known_free_pricing_and_tool_support_are_not_inferred_for_an_alias() {
     );
     assert!(!alias.to_string().contains("private/id"));
 }
+
+#[test]
+fn google_decisions_list_only_the_current_family_and_search_prior_versions() {
+    let catalog = load_model_catalog(None).unwrap();
+    let model = catalog.model("gemini-4-neon").unwrap();
+    let routes = vec![(format!("google/{}", model.id), model)];
+    let results = |search: Value, enabled: bool, connected: bool| {
+        let input = Search::parse(search).unwrap();
+        let output = input
+            .page(
+                if connected { routes.clone() } else { vec![] },
+                enabled,
+                &catalog,
+                "google",
+            )
+            .unwrap();
+        let page: Value = serde_json::from_str(&output.content).unwrap();
+        assert_eq!(output.metadata["total"], page["total"]);
+        assert_eq!(output.metadata["next"], page["next"]);
+        page
+    };
+    let search = json!({"type":"decision"});
+    assert_eq!(results(search.clone(), false, true)["total"], 0);
+    assert_eq!(results(search.clone(), true, false)["total"], 0);
+    let current = results(search, true, true);
+    assert_eq!(current["total"], 1);
+    assert_eq!(current["providers"][0]["id"], "google");
+    let row = &current["providers"][0]["models"][0];
+    assert_eq!(row["id"], "google/gemini-decision-2");
+    assert_eq!(row["family"], "gemini-decision");
+    assert_eq!(row["released"], "2026-12-15");
+    assert_eq!(row["cost"], json!({"input":0.1,"output":0.0}));
+    assert_eq!(row["variants"], json!([]));
+    let page = results(json!({"type":"decision","all":true,"limit":1}), true, true);
+    assert_eq!(page["total"], 2);
+    assert_eq!(page["next"], 1);
+    for query in [
+        json!({"type":"decision","offset":1,"all":true,"limit":1}),
+        json!({"type":"decision","query":"decision-1","provider":"GooGle"}),
+        json!({"type":"decision","query":"GEMINI 1"}),
+    ] {
+        let page = results(query, true, true);
+        assert_eq!(
+            page["providers"][0]["models"][0]["id"],
+            "google/gemini-decision-1"
+        );
+        assert!(page["next"].is_null());
+    }
+    assert_eq!(
+        results(json!({"type":"decision","provider":"openai"}), true, true)["total"],
+        0
+    );
+    assert_eq!(
+        results(json!({"type":"chat","query":"gemini-decision"}), true, true)["total"],
+        0
+    );
+    assert_eq!(results(json!({"all":true}), true, true)["total"], 1);
+}

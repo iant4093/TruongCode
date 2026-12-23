@@ -1052,11 +1052,46 @@ impl DirectBlocks {
     }
 }
 
+// Signature deltas are private replay metadata. Publish them only after a
+// complete block stop. Keep the original split and byte order for replay.
+#[derive(Default)]
+struct PendingSignature {
+    active: bool,
+    index: Option<usize>,
+    bytes: usize,
+    fragments: Vec<String>,
+    invalid: bool,
+}
+
+impl PendingSignature {
+    fn push(&mut self, index: Option<usize>, signature: String) {
+        const MAX_BYTES: usize = 4 * 1024 * 1024;
+        const MAX_PARTS: usize = 8192;
+        if self.invalid {
+            return;
+        }
+        if !self.active
+            || index != self.index
+            || self.fragments.len() >= MAX_PARTS
+            || signature.len() > MAX_BYTES - self.bytes
+        {
+            self.invalid = true;
+            self.fragments.clear();
+            return;
+        }
+        self.bytes += signature.len();
+        self.fragments.push(signature);
+    }
+}
+
 struct StreamState {
     events: BoxedEventStream,
     api_key: String,
     pending: VecDeque<Result<StreamChunk, ProviderError>>,
     active_tools: HashMap<usize, String>,
+    // A following fallback or pause can withdraw the latest closed call.
+    held_tool: Option<(usize, String)>,
+    signature: PendingSignature,
     direct_blocks: Option<DirectBlocks>,
     invalid_tool: bool,
     capture: Option<redacted::Capture>,
@@ -1073,6 +1108,30 @@ struct StreamState {
 }
 
 impl StreamState {
+    fn withdraw(&mut self, call_id: String) {
+        // Even syntactically valid arguments are provisional until the
+        // provider confirms the call. Omit any associated private replay.
+        self.capture = None;
+        self.pending
+            .push_back(Ok(StreamChunk::ToolCallDiscarded { call_id }));
+    }
+
+    fn close_signature(&mut self, index: Option<usize>, incomplete: bool) {
+        let signature = std::mem::take(&mut self.signature);
+        if signature.invalid || incomplete || signature.index != index {
+            if signature.invalid || !signature.fragments.is_empty() {
+                self.capture = None;
+            }
+            return;
+        }
+        self.pending.extend(
+            signature
+                .fragments
+                .into_iter()
+                .map(|s| Ok(StreamChunk::ReasoningSignature(s))),
+        );
+    }
+
     fn invalidate_tools(&mut self) {
         // Drain only accounting and terminal events. Never authorize earlier
         // calls or publish private replay from a partially malformed batch.
@@ -1137,6 +1196,8 @@ fn scoped_stream(
         api_key: api_key.to_owned(),
         pending: VecDeque::new(),
         active_tools: HashMap::new(),
+        held_tool: None,
+        signature: PendingSignature::default(),
         direct_blocks: direct.then(DirectBlocks::default),
         invalid_tool: false,
         capture,
@@ -1233,7 +1294,9 @@ fn process_known_event(state: &mut StreamState, kind: &str, data: &str) {
     }
     // Mark privacy before deserializing: an invalid payload can make
     // serde's type error include a literal string from the event body.
-    state.private |= data.contains("redacted_thinking");
+    state.private |= data.contains("redacted_thinking")
+        || (kind == "content_block_start" && data.contains("fallback"))
+        || (kind == "content_block_stop" && data.contains("incomplete"));
     if state.redacted_index.is_some() && !matches!(kind, "content_block_stop" | "ping" | "error") {
         // A redacted block is complete at start. Never interpret a delta
         // inside it as user-visible text, reasoning or tool arguments.
@@ -1261,6 +1324,11 @@ fn process_known_event(state: &mut StreamState, kind: &str, data: &str) {
         }
         "content_block_stop" => {
             if let Some(event) = parse_event::<ContentBlockStopEvent>(state, kind, data) {
+                let incomplete = event.incomplete.unwrap_or(false);
+                if incomplete {
+                    state.capture = None;
+                }
+                state.close_signature(event.index, incomplete);
                 if let Some(index) = state.redacted_index.take() {
                     if event.index != Some(index) {
                         state.invalid_redaction();
@@ -1268,7 +1336,29 @@ fn process_known_event(state: &mut StreamState, kind: &str, data: &str) {
                     return;
                 }
                 if let Some(index) = event.index {
-                    state.active_tools.remove(&index);
+                    if let Some(id) = state.active_tools.remove(&index) {
+                        if incomplete {
+                            state.withdraw(id);
+                        } else {
+                            state.held_tool = Some((index, id));
+                        }
+                    } else if incomplete
+                        && (state
+                            .held_tool
+                            .as_ref()
+                            .is_some_and(|(held, _)| *held == index)
+                            || state
+                                .direct_blocks
+                                .as_ref()
+                                .is_some_and(|blocks| blocks.is_tool.get(&index) == Some(&true)))
+                    {
+                        // A second stop cannot override an earlier confirmation.
+                        state.invalidate_tools();
+                    }
+                } else if incomplete
+                    && (!state.active_tools.is_empty() || state.held_tool.is_some())
+                {
+                    state.invalidate_tools();
                 }
             }
         }
@@ -1312,6 +1402,16 @@ fn process_known_event(state: &mut StreamState, kind: &str, data: &str) {
             }
             if kind != "message_stop" {
                 return;
+            }
+            state.close_signature(None, true);
+            if state
+                .stop_reason
+                .as_deref()
+                .is_some_and(|r| r.trim().eq_ignore_ascii_case("pause_turn"))
+            {
+                if let Some((_, id)) = state.held_tool.take() {
+                    state.withdraw(id);
+                }
             }
             let terminal = state
                 .terminal_chunk()
@@ -1390,6 +1490,18 @@ fn handle_block_start(state: &mut StreamState, event: ContentBlockStartEvent) {
         state.invalidate_tools();
         return;
     }
+    state.close_signature(None, true);
+    if block.block_type == "fallback" {
+        state.capture = None;
+        if !state.active_tools.is_empty() {
+            state.invalidate_tools();
+        } else if let Some((_, id)) = state.held_tool.take() {
+            state.withdraw(id);
+        }
+        return;
+    }
+    // A new non-fallback block confirms the previous complete call.
+    state.held_tool = None;
     match block.block_type.as_str() {
         "redacted_thinking" => {
             state.private = true;
@@ -1421,15 +1533,15 @@ fn handle_block_start(state: &mut StreamState, event: ContentBlockStartEvent) {
                 state.pending.push_back(Ok(StreamChunk::ReasoningBoundary));
             }
             state.adjacent_thinking = true;
+            state.signature.active = true;
+            state.signature.index = event.index;
             if let Some(thinking) = block.thinking.filter(|thinking| !thinking.is_empty()) {
                 state
                     .pending
                     .push_back(Ok(StreamChunk::ReasoningDelta(thinking)));
             }
             if let Some(signature) = block.signature.filter(|signature| !signature.is_empty()) {
-                state
-                    .pending
-                    .push_back(Ok(StreamChunk::ReasoningSignature(signature)));
+                state.signature.push(event.index, signature);
             }
         }
         "tool_use" => {
@@ -1478,11 +1590,8 @@ fn handle_block_delta(state: &mut StreamState, event: ContentBlockDeltaEvent) {
             }
         }
         "signature_delta" => {
-            // Each fragment is forwarded verbatim; callers concatenate the signature fragments.
             if let Some(signature) = delta.signature.filter(|signature| !signature.is_empty()) {
-                state
-                    .pending
-                    .push_back(Ok(StreamChunk::ReasoningSignature(signature)));
+                state.signature.push(event.index, signature);
             }
         }
         "input_json_delta" => {
@@ -1660,6 +1769,8 @@ struct DeltaPayload {
 struct ContentBlockStopEvent {
     #[serde(default)]
     index: Option<usize>,
+    #[serde(default)]
+    incomplete: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
