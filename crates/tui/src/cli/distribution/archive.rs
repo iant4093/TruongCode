@@ -18,7 +18,11 @@ pub(super) enum Platform {
 
 impl Platform {
     pub(super) fn current() -> Result<Self, CliError> {
-        match (std::env::consts::OS, std::env::consts::ARCH) {
+        Self::for_target(std::env::consts::OS, std::env::consts::ARCH)
+    }
+
+    fn for_target(os: &str, arch: &str) -> Result<Self, CliError> {
+        match (os,arch) {
             ("macos", "aarch64") => Ok(Self::Mac),
             ("windows", "x86_64") => Ok(Self::Windows),
             ("windows", "aarch64") => Ok(Self::WindowsArm),
@@ -232,6 +236,24 @@ mod tests {
             .unwrap();
         assert!(extract(win, &archive.finish().unwrap().into_inner()).is_err());
         assert!(extract(win, &valid[..10]).is_err());
+    }
+
+    #[test]
+    fn signed_cli_platforms_resolve_by_os_and_executable_architecture() {
+        for (os, arch, expected) in [
+            ("macos", "aarch64", Platform::Mac),
+            ("windows", "x86_64", Platform::Windows),
+            ("windows", "aarch64", Platform::WindowsArm),
+        ] {
+            assert_eq!(Platform::for_target(os, arch).unwrap(), expected);
+        }
+        for (os, arch) in [
+            ("macos", "x86_64"),
+            ("linux", "aarch64"),
+            ("windows", "x86"),
+        ] {
+            assert!(Platform::for_target(os, arch).is_err());
+        }
     }
 
     #[test]
