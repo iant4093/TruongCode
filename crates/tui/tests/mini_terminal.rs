@@ -7454,6 +7454,110 @@ async fn terminal_question_shortcuts_keep_the_custom_answer_and_require_a_separa
 }
 
 #[test]
+fn terminal_tool_output_shows_and_finds_the_private_failure_past_the_inline_cap() {
+    use opencode_core::MessagePart;
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--replay-limit", "20"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let local = canonicalize_workspace(&paths.workspace_root).unwrap();
+        let session = db
+            .create_session(
+                &NewSession::new(normalize_path(&local), "fixture").with_title("BUILD_REPORT"),
+            )
+            .unwrap();
+        let output = format!(
+            "FIRST_WARNING\n{}LAST_COMPILER_ERROR",
+            "building step\n".repeat(92)
+        );
+        for (role, part) in [
+            (
+                Role::Assistant,
+                MessagePart::ToolCall {
+                    call_id: "build".into(),
+                    name: "bash".into(),
+                    arguments: serde_json::json!({"command":"PRIVATE_ARGS"}),
+                },
+            ),
+            (
+                Role::Tool,
+                MessagePart::ToolResult {
+                    call_id: "build".into(),
+                    name: "bash".into(),
+                    output,
+                    is_error: true,
+                    truncated: true,
+                    images: Vec::new(),
+                },
+            ),
+        ] {
+            let mut message = Message::text(session.id, role, "", session.created_at);
+            message.parts = vec![part];
+            db.append_message(&message).unwrap();
+        }
+        let original = db.load_messages(session.id).unwrap();
+        term.send(if mini { b"\x12" } else { b"\x0c" });
+        term.wait("sessions ·");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[200~BUILD_REPORT\x1b[201~");
+        term.wait("BUILD_REPORT");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        term.wait("\x1b[?25h");
+        term.resize(28, 112);
+        term.wait_for_draft_frame("Ctrl+X O inspect");
+        assert!(!String::from_utf8_lossy(&term.bytes[..term.mark]).contains("LAST_COMPILER_ERROR"));
+        term.send(b"\x18");
+        term.wait_for_draft_frame("guide");
+        let start = term.mark;
+        term.send(b"o");
+        term.wait("Tool output");
+        term.wait("Truncated by tool");
+        term.wait("FIRST_WARNING");
+        term.wait("\x1b[?25l");
+        term.send(b"/\x1b[200~last_compiler_error\x1b[201~");
+        term.wait("LAST_COMPILER_ERROR");
+        term.wait("1/1");
+        term.wait("\x1b[?25l");
+        term.resize(19, 70);
+        term.wait("Truncated by tool");
+        term.wait("LAST_COMPILER_ERROR");
+        term.wait("1/1");
+        term.wait("\x1b[?25l");
+        assert!(!String::from_utf8_lossy(&term.bytes[start..term.mark]).contains("PRIVATE_ARGS"));
+        term.send(b"\x1b");
+        term.wait("/ Find");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b");
+        term.wait_for_draft_frame("Ctrl+X O inspect");
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for text in [
+            "BUILD_REPORT",
+            "FIRST_WARNING",
+            "LAST_COMPILER_ERROR",
+            "last_compiler_error",
+            "PRIVATE_ARGS",
+        ] {
+            assert!(!public.contains(text), "{public}");
+        }
+        assert_eq!(db.load_messages(session.id).unwrap(), original);
+    }
+}
+
+#[test]
 fn terminal_utf8_and_enhanced_ctrl_alt_remain_distinct_outside_windows() {
     for mini in [true, false] {
         let root = tempfile::tempdir().unwrap();

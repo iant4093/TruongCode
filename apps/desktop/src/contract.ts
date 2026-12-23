@@ -1354,6 +1354,13 @@ export type AgentEvent =
       text: string;
     }
   | {
+      type: 'tool_input_progress';
+      session_id: string;
+      message_id: string;
+      pending_calls: number;
+      argument_bytes: number;
+    }
+  | {
       type: 'provider_retry';
       session_id: string;
       message_id: string;

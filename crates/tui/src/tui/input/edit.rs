@@ -66,6 +66,7 @@ impl AppState {
                 }
                 | Overlay::Settings(_)
                 | Overlay::Skills { .. }
+                | Overlay::ToolOutput(_)
                 | Overlay::Tabs { .. }
                 | Overlay::Workspaces(_) => self.handle_paste(text),
                 _ => {}

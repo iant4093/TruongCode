@@ -1403,6 +1403,58 @@ impl Host {
             })
     }
 
+    fn owns_tool_output(&self) -> bool {
+        if self.quitting
+            || self.terminal_action.is_some()
+            || self.active_clipboard.is_some()
+            || self.active_job.is_some()
+            || self.turn_runner.is_some()
+            || self.state.session_id != Some(self.session_id)
+            || self.state.workspace_root != self.runtime.workspace_root
+            || !self.workspace_identity_matches()
+            || !self.state.tab_idle()
+            || self.state.worker_parent.is_some()
+        {
+            return false;
+        }
+        let access = super::saved_search::scan::Access {
+            base: self.runtime.permission_requester.clone(),
+            agent: self.runner.config().permission_requester.clone(),
+        };
+        access.permits(self.session_id)
+            && self
+                .runtime
+                .repository
+                .get_session(self.session_id)
+                .ok()
+                .flatten()
+                .is_some_and(|owner| {
+                    owner.workspace_path == self.runtime.workspace_key
+                        && owner.parent_id.is_none()
+                        && self.visible_copy_owner(&owner)
+                })
+    }
+
+    fn inspect_tool_output(&mut self, source: super::tool_output::Source) {
+        use super::tool_output::{Menu, STALE};
+        let review = (|| {
+            if !self.state.overlay.is_none()
+                || self.state.output_target.take().as_deref() != Some(&source)
+                || !self.owns_tool_output()
+            {
+                return Err(STALE);
+            }
+            let guard = Guard::new(&self.runtime, &self.secret_store)
+                .map_err(|_| "Could not check protected values. Output withheld.")?;
+            Menu::prepare(&self.state, source, &guard)
+        })();
+        match review {
+            Ok(menu) => self.state.overlay = Overlay::ToolOutput(Box::new(menu)),
+            Err(error) => self.state.push_notice(NoticeKind::Warning, error),
+        }
+        self.state.suppress_repeat = true;
+    }
+
     // The event loop can skip transcript layout for hover, release and
     // repeated drag reports that leave the viewport unchanged.
     fn handle_terminal_event(
@@ -1414,6 +1466,20 @@ impl Host {
 
     async fn handle_platform_event(&mut self, event: Event, windows: bool) -> bool {
         use crossterm::event::MouseEventKind;
+        if matches!(event, Event::Resize(_, _) | Event::FocusLost) {
+            self.state.output_target = None;
+        }
+        if matches!(self.state.overlay, Overlay::ToolOutput(_))
+            && (matches!(event, Event::FocusLost)
+                || self.state.displayed_tool_output().is_none()
+                || !self.owns_tool_output())
+        {
+            self.state.close_overlay();
+            self.state.suppress_repeat = true;
+            if !matches!(event, Event::Resize(_, _) | Event::FocusLost) {
+                return true;
+            }
+        }
         let reviewing = matches!(self.state.overlay, Overlay::TurnRedo(_));
         self.expire_turn_redo();
         if reviewing && !matches!(self.state.overlay, Overlay::TurnRedo(_)) {
@@ -1959,6 +2025,7 @@ impl Host {
                 | Overlay::TurnRedo(_)
                 | Overlay::PendingSteers(_)
                 | Overlay::DirectoryCopy(_)
+                | Overlay::ToolOutput(_)
         ) && !matches!(effect, Effect::Quit | Effect::CancelTurn)
         {
             return;
@@ -2226,6 +2293,7 @@ impl Host {
                 .push_notice(NoticeKind::Warning, super::clipboard::DIRECT),
             Effect::Media { session, action } => self.media_action(session, action),
             Effect::Jobs(id) => self.authorize_jobs(id),
+            Effect::InspectToolOutput(source) => self.inspect_tool_output(*source),
             Effect::Workers(id) => self.workers_action(id).await,
             Effect::DraftGitReview(ticket) => self.draft_git_review(ticket),
             Effect::Diff(ticket) => self.open_diff(ticket),
@@ -3201,6 +3269,7 @@ impl Host {
                     | Overlay::Aside(_)
                     | Overlay::Goal(_)
                     | Overlay::DirectoryCopy(_)
+                    | Overlay::ToolOutput(_)
                     | Overlay::Diagnostics(_)
                     | Overlay::Todos(_)
                     | Overlay::Stats(_)
@@ -4777,6 +4846,7 @@ impl Host {
                         | Overlay::TurnRedo(_)
                         | Overlay::PendingSteers(_)
                         | Overlay::DirectoryCopy(_)
+                        | Overlay::ToolOutput(_)
                 ) {
                     self.deferred_shell = Some(session_id);
                     return;
@@ -5163,6 +5233,7 @@ mod tests {
     mod tabs;
     mod timeline_rewind;
     mod todos;
+    mod tool_output;
     mod usage;
     mod user_shell;
     mod workers;

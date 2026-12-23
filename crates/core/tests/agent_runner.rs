@@ -938,6 +938,7 @@ fn event_tag(event: &AgentEvent) -> &'static str {
         AgentEvent::SessionUpdated { .. } => "session_updated",
         AgentEvent::TextDelta { .. } => "text_delta",
         AgentEvent::ReasoningDelta { .. } => "reasoning_delta",
+        AgentEvent::ToolInputProgress { .. } => "tool_input_progress",
         AgentEvent::ToolCallStarted { .. } => "tool_call_started",
         AgentEvent::ToolCallProgress { .. } => "tool_call_progress",
         AgentEvent::ToolCallCompleted { .. } => "tool_call_completed",
@@ -2834,6 +2835,73 @@ async fn tool_output_truncated_flag_is_preserved_without_spillover() {
 // ---------------------------------------------------------------------------
 // 6. Cancellation mid-stream
 // ---------------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn stalled_tool_input_reports_only_counts_then_cancels_without_dispatch() {
+    let (read, calls) = mock_read_tool("read_a", "must not run");
+    let fragment = r#"{"path":"private-猫"#;
+    let mut h = harness(
+        Options::new(vec![Script::stall(vec![
+            call_start("secret-call", "read_a"),
+            call_args("secret-call", fragment),
+        ])])
+        .with_tools(vec![read]),
+    );
+    let runner = h.runner.clone();
+    let task = tokio::spawn(async move { runner.run_turn("check").await });
+    let AgentEvent::ToolInputProgress {
+        session_id,
+        message_id,
+        argument_bytes,
+        ..
+    } = h
+        .wait_for(|event| {
+            matches!(
+                event,
+                AgentEvent::ToolInputProgress {
+                    pending_calls: 1,
+                    ..
+                }
+            )
+        })
+        .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(session_id, h.session_id);
+    assert_eq!(argument_bytes, fragment.len() as u64);
+    assert!(calls.lock().unwrap().is_empty());
+    assert_eq!(h.messages().len(), 1);
+    assert_eq!(h.requests().len(), 1);
+    h.cancel.cancel();
+    let outcome = task.await.unwrap().unwrap();
+    h.drain_events();
+    assert_eq!(outcome.reason, TurnStopReason::Cancelled);
+    assert_eq!(outcome.final_message_id, Some(message_id));
+    assert_tool_calls_paired(&h.messages());
+    assert!(calls.lock().unwrap().is_empty());
+    assert_eq!(
+        event_tags(h.events()),
+        [
+            "tool_input_progress",
+            "tool_input_progress",
+            "turn_finished"
+        ]
+    );
+    assert_eq!(
+        h.events()[1],
+        AgentEvent::ToolInputProgress {
+            session_id,
+            message_id,
+            pending_calls: 0,
+            argument_bytes: 0
+        }
+    );
+    let wire = serde_json::to_string(h.events()).unwrap();
+    for fragment in ["read_a", "secret-call", "private", "猫"] {
+        assert!(!wire.contains(fragment));
+    }
+}
 
 #[tokio::test]
 async fn cancelled_mid_stream_persists_partial_message_synthetic_result_and_keeps_history_valid() {

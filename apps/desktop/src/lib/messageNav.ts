@@ -11,6 +11,12 @@ export interface PromptRow {
   createdAt: number | null;
 }
 
+export interface PromptMatch {
+  row: PromptRow;
+  numbered: boolean;
+  readonly snippet: ReturnType<typeof findSnippet>;
+}
+
 export interface PromptCursor {
   sessionId: string;
   turnId: string;
@@ -85,7 +91,7 @@ export function preparePromptSearch(rows: readonly PromptRow[]) {
   }).reverse();
   return (query: string) => {
     const needle = query.trim().replace(/\s+/g, ' ').toLowerCase();
-    const matches = [];
+    const matches: PromptMatch[] = [];
     for (const { row, folded, offsets, ascii } of entries) {
       const index = needle ? folded.indexOf(needle) : -1;
       const numbered = `#${row.number}` === needle;
@@ -96,8 +102,12 @@ export function preparePromptSearch(rows: readonly PromptRow[]) {
         start = sourceUnit(offsets, start);
         end = sourceUnit(offsets, end - 1) + 1;
       }
-      const snippet = findSnippet(row.label, start, end, ascii ? 'ascii' : 'grapheme');
-      matches.push({ row, numbered, snippet });
+      // Filtering needs only the match bounds. Defer the grapheme-aware
+      // excerpt until this option actually enters the visible list.
+      matches.push({
+        row, numbered,
+        get snippet() { return findSnippet(row.label, start, end, ascii ? 'ascii' : 'grapheme'); },
+      });
     }
     return matches;
   };

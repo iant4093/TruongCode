@@ -343,6 +343,12 @@ fn agent_event_wire_tags_and_round_trips_cover_every_variant() {
             message_id,
             delta: "thinking".to_owned(),
         },
+        AgentEvent::ToolInputProgress {
+            session_id,
+            message_id,
+            pending_calls: 2,
+            argument_bytes: 1536,
+        },
         AgentEvent::ToolCallStarted {
             session_id,
             message_id,
@@ -439,6 +445,7 @@ fn agent_event_wire_tags_and_round_trips_cover_every_variant() {
             "session_updated",
             "text_delta",
             "reasoning_delta",
+            "tool_input_progress",
             "tool_call_started",
             "tool_call_progress",
             "tool_call_completed",

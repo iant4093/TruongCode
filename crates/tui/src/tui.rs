@@ -117,6 +117,7 @@ mod stats;
 mod tabs;
 mod thumbnail;
 mod todos;
+mod tool_output;
 mod usage;
 
 /// Create an inert Markdown transcript of the saved user and assistant text.

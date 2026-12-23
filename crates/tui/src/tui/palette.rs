@@ -36,6 +36,7 @@ enum Action {
     Stash,
     StashPrompt,
     RestorePrompt,
+    Output,
     Latest,
     Previous,
     Next,
@@ -223,6 +224,9 @@ impl Row {
         if !state.prompt_available() {
             return Some("Finish the pending decision first.");
         }
+        if self.action == Action::Output && !state.can_inspect_output() {
+            return Some("Select a visible, completed tool first.");
+        }
         if self.action == Action::Native(Approvals) && !state.allow_approvals() {
             return Some(super::app::approvals::IDLE);
         }
@@ -360,6 +364,7 @@ impl Row {
             }
             Action::UndoTurn => "Tab previews a saved prompt. U reviews undo of the prompt and all later changes.",
             Action::RedoTurn(_) => "Review the last undone turn before restoring its chat and file changes.",
+            Action::Output => "Page through the visible tool result. Press / to find text.",
             Action::StashPrompt => "Keep this prompt and staged files in memory for this workspace.",
             Action::RestorePrompt => "Move the latest stash to the empty composer for editing.",
             Action::Setting(_) => "Open the setting without changing it.",
@@ -605,6 +610,14 @@ impl AppState {
             ),
         ] {
             add(Row::new(action, title, "Prompt", key));
+        }
+        if self.output_target.is_some() {
+            add(Row::new(
+                Action::Output,
+                "Inspect tool output",
+                "Session",
+                "Ctrl+X O",
+            ));
         }
         for (action, title, key) in [
             (Action::Latest, "Follow latest message", "Ctrl+End"),
@@ -897,6 +910,7 @@ impl AppState {
             Action::StashPrompt => self.stash_draft(),
             Action::RestorePrompt => self.restore_stash(0),
             Action::Stash => self.open_stash(),
+            Action::Output => return self.request_tool_output(),
             Action::Latest => {
                 self.selected_tool = None;
                 self.follow_latest();

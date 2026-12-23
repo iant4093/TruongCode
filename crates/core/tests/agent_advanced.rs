@@ -1683,6 +1683,7 @@ fn event_tag(event: &AgentEvent) -> &'static str {
         AgentEvent::SessionUpdated { .. } => "session_updated",
         AgentEvent::TextDelta { .. } => "text_delta",
         AgentEvent::ReasoningDelta { .. } => "reasoning_delta",
+        AgentEvent::ToolInputProgress { .. } => "tool_input_progress",
         AgentEvent::ToolCallStarted { .. } => "tool_call_started",
         AgentEvent::ToolCallProgress { .. } => "tool_call_progress",
         AgentEvent::ToolCallCompleted { .. } => "tool_call_completed",

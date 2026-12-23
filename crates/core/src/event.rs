@@ -76,6 +76,16 @@ pub enum AgentEvent {
         message_id: Uuid,
         delta: String,
     },
+    /// A slow response is still generating provisional tool input. This
+    /// aggregate contains no argument text, tool names or provider call IDs.
+    /// Zero pending calls clears this message's transient status. Never use
+    /// it to infer permission, execution, success or billable token counts.
+    ToolInputProgress {
+        session_id: Uuid,
+        message_id: Uuid,
+        pending_calls: u32,
+        argument_bytes: u64,
+    },
     ToolCallStarted {
         session_id: Uuid,
         message_id: Uuid,

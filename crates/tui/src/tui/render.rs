@@ -81,6 +81,7 @@ mod steers;
 pub(super) mod tab_strip;
 mod timeline;
 mod todos;
+mod tool_output;
 mod usage;
 mod workers;
 mod workspace_chats;
@@ -92,7 +93,9 @@ const MAX_COMPACTION_LINES: usize = 16;
 
 /// Render one complete frame of the TUI.
 pub fn draw(frame: &mut Frame, state: &AppState) {
-    if let Some(menu) = state.visible_turn_redo() {
+    if let Some(menu) = state.displayed_tool_output() {
+        tool_output::draw(frame, &mut menu.clone());
+    } else if let Some(menu) = state.visible_turn_redo() {
         timeline::draw_redo(frame, menu);
     } else if matches!(state.overlay, Overlay::PendingSteers(_)) && state.prompt_available() {
         steers::draw(frame, state);
@@ -149,6 +152,22 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     }
     if !state.accepts_scrollbar() {
         state.scrollbar_input = None;
+    }
+    // A palette keeps the invoking frame's target, never a row newly
+    // exposed behind the palette. Every other screen revokes it.
+    if !matches!(state.overlay, Overlay::Palette(_)) {
+        state.output_target = None;
+    }
+    if matches!(state.overlay, Overlay::ToolOutput(_)) {
+        if state.displayed_tool_output().is_none() {
+            state.close_overlay();
+            state.suppress_repeat = true;
+        } else if let Overlay::ToolOutput(menu) = &mut state.overlay {
+            tool_output::draw(frame, menu);
+            super::theme::colors::finish(frame, state.monochrome());
+            state.debug.painted(start.elapsed());
+            return;
+        }
     }
     if let Some(menu) = state.visible_turn_redo() {
         let page = timeline::draw_redo(frame, menu);
@@ -616,10 +635,16 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState, prior_question: Option<Que
         }
         state.pending_jump = None;
         state.scroll_back = viewport.offset;
+        if state.overlay.is_none() {
+            state.output_target = viewport.output.and_then(|(entry, ordinal)| {
+                super::tool_output::Source::painted(state, entry, ordinal).map(Box::new)
+            });
+        }
     }
 }
 
 struct Viewport {
+    output: Option<(usize, usize)>,
     selection: Option<TextProjection>,
     images: Vec<super::media::Source>,
     image_hits: Vec<super::thumbnail::session::Painted>,
@@ -1038,6 +1063,12 @@ fn status_glyph(state: &AppState, theme: &Theme) -> (String, String, Style) {
                 label.clone(),
                 Style::new().fg(theme.warning),
             )
+        } else if let Some((_, label)) = &state.tool_input {
+            (
+                glyph.to_owned(),
+                label.clone(),
+                Style::new().fg(theme.accent),
+            )
         } else {
             (
                 glyph.to_owned(),
@@ -1100,7 +1131,9 @@ fn render_transcript(
     let height = usize::from(area.height);
     let mut starts = Vec::with_capacity(state.transcript.len());
     let mut images = session_images::Layout::default();
-    let (mut lines, card_ranges) = transcript_layout(state, width, theme, &mut starts, &mut images);
+    let mut outputs = Vec::new();
+    let (mut lines, card_ranges) =
+        transcript_layout(state, width, theme, &mut starts, &mut images, &mut outputs);
     let total = lines.len();
     let focused = if preview.is_none() {
         state
@@ -1215,7 +1248,16 @@ fn render_transcript(
         .partition_point(|&start| start <= top)
         .checked_sub(1)
         .filter(|_| top < total);
+    let output = outputs.into_iter().rev().find(|&(_, ordinal)| {
+        let (start, end) = card_ranges[ordinal];
+        state
+            .selected_tool
+            .is_none_or(|selected| selected == ordinal)
+            && start < top.saturating_add(height)
+            && end > top
+    });
     Some(Viewport {
+        output,
         selection,
         images: visible_images,
         image_hits,
@@ -1244,6 +1286,7 @@ pub fn transcript_lines(
         theme,
         &mut Vec::new(),
         &mut session_images::Layout::default(),
+        &mut Vec::new(),
     )
 }
 
@@ -1312,6 +1355,7 @@ fn transcript_layout(
     theme: &Theme,
     starts: &mut Vec<usize>,
     images: &mut session_images::Layout,
+    outputs: &mut Vec<(usize, usize)>,
 ) -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
     let width = width.max(1);
     if state.transcript.is_empty() {
@@ -1482,7 +1526,13 @@ fn transcript_layout(
                     || card.status == ToolStatus::Error
                     || card.message_id.is_none()
                 {
-                    render_tool_card(&mut out, card, state, selected, width, theme);
+                    let paired = card
+                        .message_id
+                        .is_some_and(|id| state.paired_outputs.get(&entry_index) == Some(&id));
+                    render_tool_card(&mut out, card, state, selected, paired, width, theme);
+                    if card.status != ToolStatus::Running && !card.output.is_empty() {
+                        outputs.push((entry_index, ordinal));
+                    }
                     images.reserve(state, entry_index, width, &mut out);
                 }
                 card_ranges.push((start, out.len()));
@@ -1592,6 +1642,7 @@ fn render_tool_card(
     card: &ToolCard,
     state: &AppState,
     selected: bool,
+    paired: bool,
     width: usize,
     theme: &Theme,
 ) {
@@ -1732,7 +1783,23 @@ fn render_tool_card(
             let hidden = lines.len() - MAX_TOOL_OUTPUT_LINES;
             lines.truncate(MAX_TOOL_OUTPUT_LINES);
             lines.push(Line::from(Span::styled(
-                format!("    … {hidden} more output lines (view capped)"),
+                if state.tab_idle()
+                    && !state.quiet_mini()
+                    && state.worker_parent.is_none()
+                    && paired
+                    && card.name != "request_secret"
+                {
+                    let shortcut = state.view.leader_label();
+                    if width < 65 {
+                        format!("  … {shortcut} O inspect · {hidden} more output lines")
+                    } else {
+                        format!(
+                            "    … {hidden} more output lines (view capped) · {shortcut} O inspect"
+                        )
+                    }
+                } else {
+                    format!("    … {hidden} more output lines (view capped)")
+                },
                 Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
             )));
         }
@@ -2560,7 +2627,7 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             add_key_hint(&mut spans, "Enter", "open chat", theme);
             add_key_hint(&mut spans, "Esc", "back", theme);
         }
-        Overlay::UsageHistory(_) => {
+        Overlay::ToolOutput(_) | Overlay::UsageHistory(_) => {
             add_key_hint(&mut spans, "↑↓", "step", theme);
             add_key_hint(&mut spans, "Enter", "jump", theme);
             add_key_hint(&mut spans, "Esc", "close", theme);
@@ -3539,6 +3606,7 @@ fn render_modal_overlays(
         Overlay::Media(menu) => media::render_browser(frame, area, menu, theme),
         Overlay::Jobs(menu) => jobs::draw(frame, area, menu, theme),
         Overlay::Workers(menu) => workers::draw(frame, area, menu, theme),
+        Overlay::ToolOutput(_) => {}
         Overlay::UsageHistory(menu) => usage::draw(frame, area, menu, state, theme),
         Overlay::Stats(menu) => {
             stats::draw(frame, menu, theme);

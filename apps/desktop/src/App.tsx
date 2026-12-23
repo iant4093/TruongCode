@@ -419,6 +419,7 @@ import { RewindConfirmModal } from './components/RewindConfirmModal';
 import { TurnUndoBar } from './components/TurnUndoBar';
 import { TodoIndicator } from './components/TodoIndicator';
 import { FilesPanel, FileViewer, Inspector, ReviewPanel, SettingsView, SetupView, TerminalPanel } from './components/DeferredPanels';
+import type { InspectorFindHandle } from './components/InspectorFind';
 import { PinFolderDialog, type PinControls, type PinDialog } from './components/PinFolders';
 import { movePin, type PinDestination, type PinGesture, type PinTarget } from './lib/pinOrder';
 import { editPinFolders, samePin, type PinEdit, type PinFolder, type PinOwner } from './lib/pinFolders';
@@ -3501,6 +3502,7 @@ export function App() {
   const scrollContentRef = useRef<HTMLDivElement>(null);
   // T17 find / Quick Open / file viewer focus + request bookkeeping.
   const findInputRef = useRef<HTMLInputElement>(null);
+  const inspectorFind = useRef<InspectorFindHandle | null>(null);
   const focusReturnTicket = useRef(0);
   useLayoutEffect(() => () => { focusReturnTicket.current += 1; }, []);
   const findReturnFocusRef = useRef<HTMLElement | null>(null);
@@ -17731,6 +17733,27 @@ export function App() {
       return;
     }
 
+    // A docked tool has its own visible text, including lines omitted from
+    // transcript previews. Never open a hidden session search behind it.
+    if (dockTabOpen(cur.workspaceDock, 'inspector') && event.target instanceof HTMLElement &&
+        event.target.closest('[data-dock-panel="inspector"], [data-dock-tab-button="inspector"]')) {
+      const local = event.target.closest('.inspector-tool, [data-dock-tab-button="inspector"]')
+        ? inspectorFind.current : null;
+      if (action === 'findInSession' && (coveredWorkbench || local)) {
+        event.preventDefault();
+        if (!event.repeat && document.activeElement === event.target) local?.focus(event.target);
+        return;
+      }
+      // Reaching the dock tab via Shift+Tab must not turn Find Next into
+      // Stop turn (Ctrl+G on Windows) while that search is still open.
+      if (local?.step && (matchesFixedFindNext(event, IS_MAC_PLATFORM) ||
+          matchesFixedFindPrevious(event, IS_MAC_PLATFORM))) {
+        event.preventDefault();
+        if (document.activeElement === event.target) local.step(event.shiftKey ? -1 : 1);
+        return;
+      }
+    }
+
     // T17 in-session find: while the find bar is open it owns Esc (close before
     // it can stop a turn), the effective find action (re-focus/select the
     // query) and the fixed mod+g / shift+mod+g find next/previous chords
@@ -20339,6 +20362,25 @@ export function App() {
   const browserDockActive = dockTabOpen(state.workspaceDock, 'browser');
   const inspectorDockActive = dockTabOpen(state.workspaceDock, 'inspector');
   const panelScope = workspacePanelOwner(state);
+  const inspectorText = useMemo(() => ({
+    scope: panelScope,
+    workspace: board.workspacePath,
+    keymap: currentKeymap,
+    find: inspectorFind,
+    current(tool: NonNullable<typeof toolSelected>) {
+      const cur = ref.current;
+      return workspacePanelOwner(cur) === panelScope && canInspectToolText(cur) &&
+        !getContextMenuRequest() && selectedTool(cur.board) === tool;
+    },
+  }), [panelScope, board.workspacePath, currentKeymap]);
+
+  function canInspectToolText(cur: AppState) {
+    // A previously open transcript search can coexist with the dock's search.
+    return !!cur.board.activeSessionId && cur.board.activeSession?.id === cur.board.activeSessionId &&
+      !selectionTransition(cur) && dockTabOpen(cur.workspaceDock, 'inspector') &&
+      workbenchInputAvailable(cur.findOpen ? { ...cur, findOpen: false } : cur);
+  }
+
   const diagnosticActions = useMemo(() => ({
     scope: panelScope,
     workspace: board.workspacePath,
@@ -22143,6 +22185,7 @@ export function App() {
         <Inspector
           open={inspectorDockActive}
           tool={toolSelected}
+          textActions={toolSelected && canInspectToolText(state) ? inspectorText : undefined}
           todos={board.todos}
           todoSummary={board.todoInfo}
           revealPlan={state.planJump?.reveal}
@@ -22929,6 +22972,7 @@ export function App() {
         <ForkPicker
           key={state.messageNavSession.id}
           menu={state.messageNavSession.fork}
+          readingKeys={readingKeys}
           pickerKeymap={currentKeymap}
           current={() => !!state.messageNavSession?.fork && ownsForkMenu(state.messageNavSession.fork)}
           onDismiss={() => closeMessageNav()}
@@ -22940,6 +22984,7 @@ export function App() {
       ) : state.messageNavSession && (
         <MessageNav
           key={state.messageNavSession.id}
+          readingKeys={readingKeys}
           pickerKeymap={currentKeymap}
           rows={state.messageNavSession.rows}
           onDismiss={() => closeMessageNav()}

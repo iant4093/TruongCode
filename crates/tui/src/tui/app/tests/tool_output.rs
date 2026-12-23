@@ -1,0 +1,495 @@
+use super::*;
+
+fn lines() -> String {
+    let mut output = String::from("COMPILER_START\n");
+    for n in 0..92 {
+        output.push_str(&format!("step {n:03} • łąka\n"));
+    }
+    output.push_str("LAST_DIAGNOSTIC ∑");
+    output
+}
+
+fn append(host: &Host, call: &str, output: String, failed: bool) {
+    let at = opencode_core::now_millis();
+    for (role, part) in [
+        (
+            Role::Assistant,
+            MessagePart::ToolCall {
+                call_id: call.into(),
+                name: "bash".into(),
+                arguments: serde_json::json!({"command":"SYNTHETIC_ARGUMENT_NOT_OUTPUT"}),
+            },
+        ),
+        (
+            Role::Tool,
+            MessagePart::ToolResult {
+                call_id: call.into(),
+                name: "bash".into(),
+                output,
+                is_error: failed,
+                truncated: false,
+                images: vec![],
+            },
+        ),
+    ] {
+        let mut message = Message::text(host.session_id, role, "", at);
+        message.parts = vec![part];
+        host.runtime.repository.append_message(&message).unwrap();
+    }
+}
+
+async fn setup(host: &mut Host) {
+    append(host, "build", lines(), true);
+    host.load_session(host.session_id).await;
+    assert_eq!(host.state.tool_count(), 1);
+    if !host.state.tool_card(0).unwrap().expanded {
+        host_key(host, KeyCode::Char('o'), KeyModifiers::CONTROL).await;
+    }
+    host.state.composer.set_text("Unsent, stay here");
+}
+
+async fn open(host: &mut Host) {
+    host_key(host, KeyCode::Char('x'), KeyModifiers::CONTROL).await;
+    host_key_plain(host, KeyCode::Char('o')).await;
+}
+
+#[tokio::test]
+async fn a_failed_builds_last_diagnostic_is_reachable_without_changing_the_draft_or_chat() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    setup(&mut host).await;
+    let source = host.session_id;
+    let saved = host.runtime.repository.load_messages(source).unwrap();
+    let inline = fork_picker::draw(&mut host, 95, 22);
+    assert!(
+        inline.contains("more output lines") && !inline.contains("LAST_DIAGNOSTIC"),
+        "{inline}"
+    );
+    let scroll = (
+        host.state.follow_latest,
+        host.state.scroll_back,
+        host.state.selected_tool,
+    );
+    open(&mut host).await;
+    let first = fork_picker::draw(&mut host, 95, 22);
+    assert!(
+        first.contains("Tool output") && first.contains("COMPILER_START"),
+        "{first}"
+    );
+    assert!(!first.contains("SYNTHETIC_ARGUMENT_NOT_OUTPUT"));
+    host_key_plain(&mut host, KeyCode::End).await;
+    let last = fork_picker::draw(&mut host, 95, 22);
+    assert!(
+        last.contains("LAST_DIAGNOSTIC") && !last.contains("COMPILER_START"),
+        "{last}"
+    );
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert!(host.state.overlay.is_none());
+    assert_eq!(host.state.composer.text(), "Unsent, stay here");
+    assert_eq!(
+        scroll,
+        (
+            host.state.follow_latest,
+            host.state.scroll_back,
+            host.state.selected_tool
+        )
+    );
+    assert_eq!(
+        host.runtime.repository.load_messages(source).unwrap(),
+        saved
+    );
+    assert!(provider.turn_requests().is_empty());
+}
+
+fn draw(host: &mut Host) -> String {
+    fork_picker::draw(host, 95, 22)
+}
+
+async fn key(host: &mut Host, code: KeyCode) {
+    assert!(
+        host.handle_terminal_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
+            .await
+    );
+}
+
+fn current(host: &Host) -> &crate::tui::tool_output::Menu {
+    host.state.displayed_tool_output().expect("visible output")
+}
+
+#[tokio::test]
+async fn literal_find_wraps_in_both_directions_and_keeps_the_same_hit_after_reflow() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    setup(&mut host).await;
+    let inline = draw(&mut host);
+    assert!(inline.contains("Ctrl+X O inspect"), "{inline}");
+    open(&mut host).await;
+    assert!(draw(&mut host).contains("/ Find"));
+    key(&mut host, KeyCode::PageDown).await;
+    assert!(draw(&mut host).contains("step 018"));
+    key(&mut host, KeyCode::PageUp).await;
+    assert!(draw(&mut host).contains("COMPILER_START"));
+    let altgr = |ch| {
+        Event::Key(KeyEvent::new(
+            KeyCode::Char(ch),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ))
+    };
+    host.handle_platform_event(altgr('/'), true).await;
+    assert!(!current(&host).finding);
+    key(&mut host, KeyCode::Char('/')).await;
+    for ch in "łą".chars() {
+        host.handle_platform_event(altgr(ch), true).await;
+    }
+    // Ordinary ASCII letter shortcuts stay distinct from AltGr text.
+    host.handle_platform_event(altgr('k'), true).await;
+    assert_eq!(current(&host).query.as_str(), "łą");
+    for ch in "ka".chars() {
+        key(&mut host, KeyCode::Char(ch)).await;
+    }
+    assert_eq!(current(&host).query.as_str(), "łąka");
+    assert_eq!(current(&host).count, 92);
+    key(&mut host, KeyCode::Esc).await;
+    key(&mut host, KeyCode::Char('/')).await;
+    host.handle_terminal_event(Event::Paste("ŁĄKA".into()))
+        .await;
+    assert_eq!(current(&host).count, 92);
+    assert!(draw(&mut host).contains("1/92"));
+    host.handle_terminal_event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::SHIFT,
+    )))
+    .await;
+    let last = fork_picker::draw(&mut host, 31, 10);
+    assert!(
+        last.contains("92/92") && last.contains("step 091"),
+        "{last}"
+    );
+    key(&mut host, KeyCode::Enter).await;
+    assert!(draw(&mut host).contains("1/92"));
+    host.handle_terminal_event(Event::Paste("\n!bad".into()))
+        .await;
+    assert!(current(&host).invalid);
+    assert_eq!(current(&host).query.as_str(), "ŁĄKA");
+    key(&mut host, KeyCode::Esc).await;
+    assert!(!current(&host).finding);
+    host.handle_terminal_event(Event::Paste("q/exit\n".into()))
+        .await;
+    assert!(current(&host).query.is_empty());
+    key(&mut host, KeyCode::Char('/')).await;
+    host.handle_terminal_event(Event::Paste("last_diagnostic".into()))
+        .await;
+    assert!(draw(&mut host).contains("LAST_DIAGNOSTIC"));
+    let private = format!("{:?}", host.state.overlay);
+    assert!(!private.contains("last_diagnostic") && !private.contains("COMPILER_START"));
+    let tiny = fork_picker::draw(&mut host, 15, 5);
+    assert!(tiny.contains("Resize") && !tiny.contains("LAST_DIAGNOSTIC"));
+    let restored = fork_picker::draw(&mut host, 43, 15);
+    assert!(restored.contains("LAST_DIAGNOSTIC"), "{restored}");
+    key(&mut host, KeyCode::Esc).await;
+    key(&mut host, KeyCode::Esc).await;
+    assert_eq!(host.state.composer.text(), "Unsent, stay here");
+    assert!(host.state.overlay.is_none() && provider.turn_requests().is_empty());
+}
+
+#[tokio::test]
+async fn palette_uses_the_last_painted_tool_and_explicit_selection_wins_even_with_reused_call_ids()
+{
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    append(&host, "repeat", "first result".into(), true);
+    append(&host, "repeat", "second result".into(), true);
+    host.load_session(host.session_id).await;
+    host.state.composer.set_text("stay here");
+    draw(&mut host);
+    host_key(&mut host, KeyCode::Char('p'), KeyModifiers::CONTROL).await;
+    host.handle_terminal_event(Event::Paste("inspect tool output".into()))
+        .await;
+    let palette = draw(&mut host);
+    assert!(palette.contains("Inspect tool output"), "{palette}");
+    key(&mut host, KeyCode::Enter).await;
+    let latest = draw(&mut host);
+    assert!(
+        latest.contains("second result") && !latest.contains("first result"),
+        "{latest}"
+    );
+    key(&mut host, KeyCode::Esc).await;
+    host.state.select_next_tool();
+    assert_eq!(host.state.selected_tool, Some(1));
+    host.state.select_prev_tool();
+    assert_eq!(host.state.selected_tool, Some(0));
+    host.state.view.f11_leader = true;
+    draw(&mut host);
+    key(&mut host, KeyCode::F(11)).await;
+    key(&mut host, KeyCode::Char('o')).await;
+    let first = draw(&mut host);
+    assert!(
+        first.contains("first result") && !first.contains("second result"),
+        "{first}"
+    );
+    key(&mut host, KeyCode::Esc).await;
+    assert_eq!(host.state.composer.text(), "stay here");
+    assert_eq!(host.state.selected_tool, Some(0));
+    assert!(provider.turn_requests().is_empty());
+}
+
+#[tokio::test]
+async fn quiet_hidden_incomplete_or_stale_frames_cannot_open_or_retarget_a_viewer() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    setup(&mut host).await;
+    assert!(!host.state.can_inspect_output());
+    draw(&mut host);
+    assert!(host.state.can_inspect_output());
+    host.handle_terminal_event(Event::Resize(66, 15)).await;
+    assert!(!host.state.can_inspect_output());
+    draw(&mut host);
+    assert!(host.state.can_inspect_output());
+    host.state.view.hide_tool_details = true;
+    open(&mut host).await;
+    assert!(host.state.overlay.is_none());
+    draw(&mut host);
+    assert!(!host.state.can_inspect_output());
+    host.state.view.hide_tool_details = false;
+    host.state.mini_replay = Some(8);
+    host.state.mini_quiet = true;
+    draw(&mut host);
+    assert!(!host.state.can_inspect_output());
+    host.state.mini_inspect = true;
+    draw(&mut host);
+    assert!(host.state.can_inspect_output());
+    let effect = host.state.request_tool_output().pop().unwrap();
+    let TranscriptEntry::Tool(card) = &mut host.state.transcript[0] else {
+        panic!("tool")
+    };
+    card.output.push_str("\nreplaced");
+    host.execute_effect(effect).await;
+    assert!(host.state.overlay.is_none());
+    draw(&mut host);
+    open(&mut host).await;
+    assert!(host.state.displayed_tool_output().is_some());
+    let TranscriptEntry::Tool(card) = &mut host.state.transcript[0] else {
+        panic!("tool")
+    };
+    card.call_id = "other".into();
+    assert!(host.state.displayed_tool_output().is_none());
+    key(&mut host, KeyCode::Enter).await;
+    assert!(host.state.overlay.is_none());
+    let TranscriptEntry::Tool(card) = &mut host.state.transcript[0] else {
+        panic!("tool")
+    };
+    card.status = crate::tui::state::ToolStatus::Running;
+    draw(&mut host);
+    assert!(!host.state.can_inspect_output());
+    assert_eq!(host.state.composer.text(), "Unsent, stay here");
+    assert!(provider.turn_requests().is_empty());
+}
+
+#[tokio::test]
+async fn owner_history_policy_limits_and_protected_text_are_rechecked_before_display() {
+    let provider = MockAnthropic::start().await;
+    for scenario in [
+        "denied",
+        "archived",
+        "unsafe",
+        "protected",
+        "oversized",
+        "too_many_lines",
+        "invisible",
+        "joined",
+        "filtered",
+    ] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        if scenario == "denied" {
+            fixture.write_global_config("[permissions.read]\n'history://search'='deny'\n");
+        }
+        let mut host = test_host(&fixture).await;
+        let output = match scenario {
+            "unsafe" => "start\nbad\u{202e}line".to_owned(),
+            "protected" => "special\ntui-test-key".to_owned(),
+            "oversized" => "x".repeat(128 * 1024 + 1),
+            "too_many_lines" => "x\n".repeat(8192),
+            "invisible" => "first\u{200b}last".to_owned(),
+            "joined" => "tui-test\n-key".to_owned(),
+            "filtered" => "start\nAuthorization: PRIVATE_SENTINEL\nend".to_owned(),
+            _ => lines(),
+        };
+        append(&host, "build", output, false);
+        let source = host.session_id;
+        host.load_session(source).await;
+        host.state.composer.set_text("private draft");
+        draw(&mut host);
+        if scenario == "archived" {
+            host.runtime
+                .repository
+                .set_session_archived(source, true)
+                .unwrap();
+        }
+        open(&mut host).await;
+        if scenario == "filtered" {
+            let screen = draw(&mut host);
+            assert!(
+                screen.contains("[private line omitted]") && !screen.contains("PRIVATE_SENTINEL"),
+                "{screen}"
+            );
+            key(&mut host, KeyCode::Char('/')).await;
+            host.state.handle_paste("PRIVATE_SENTINEL");
+            assert_eq!(current(&host).count, 0);
+            host.runtime
+                .repository
+                .set_session_archived(source, true)
+                .unwrap();
+            key(&mut host, KeyCode::PageDown).await;
+        }
+        assert!(host.state.overlay.is_none(), "{scenario}");
+        assert_eq!(host.state.composer.text(), "private draft");
+    }
+    assert!(provider.turn_requests().is_empty());
+}
+
+#[tokio::test]
+async fn wide_graphemes_wrap_losslessly_and_manual_scrolling_survives_resizing_a_search() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let text = format!("{}début ŁĄKA{}", "画".repeat(5009), "界".repeat(121));
+    append(&host, "build", text.clone(), true);
+    host.load_session(host.session_id).await;
+    draw(&mut host);
+    open(&mut host).await;
+    key(&mut host, KeyCode::Char('/')).await;
+    host.handle_terminal_event(Event::Paste("DÉBUT łąka".into()))
+        .await;
+    let screen = fork_picker::draw(&mut host, 22, 10);
+    assert!(
+        screen.contains("1/1") && screen.contains("ŁĄKA"),
+        "{screen}"
+    );
+    let menu = current(&host);
+    let hit = menu.hit.as_ref().unwrap();
+    assert_eq!(&text[hit.clone()], "début ŁĄKA");
+    assert_eq!(
+        menu.rows
+            .iter()
+            .filter(|row| row.start < hit.end && row.end > hit.start)
+            .count(),
+        2
+    );
+    assert_eq!(
+        menu.rows
+            .iter()
+            .map(|row| &menu.body[row.clone()])
+            .collect::<String>(),
+        text
+    );
+    key(&mut host, KeyCode::Home).await;
+    let start = fork_picker::draw(&mut host, 28, 12);
+    assert_eq!(current(&host).top, 0);
+    // The backend includes a continuation cell for each wide grapheme.
+    let menu = current(&host);
+    assert_eq!(&menu.body[menu.rows[0].clone()], "画".repeat(13));
+    assert!(
+        start.contains("画 画") && !start.contains("ŁĄKA"),
+        "{start}"
+    );
+    host.handle_terminal_event(Event::Paste("\u{200b}".into()))
+        .await;
+    assert!(current(&host).invalid);
+    assert_eq!(current(&host).query.as_str(), "DÉBUT łąka");
+    key(&mut host, KeyCode::Enter).await;
+    assert!(draw(&mut host).contains("ŁĄKA"));
+    host.handle_terminal_event(Event::FocusLost).await;
+    assert!(host.state.overlay.is_none());
+    assert!(provider.turn_requests().is_empty());
+}
+
+#[tokio::test]
+async fn only_an_exact_live_pair_can_authorize_full_output() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let session_id = host.session_id;
+    for case in ["missing", "owner", "name", "duplicate", "late", "exact"] {
+        let message_id = Uuid::new_v4();
+        let start = AgentEvent::ToolCallStarted {
+            session_id,
+            message_id,
+            call_id: case.into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({}),
+        };
+        if case == "duplicate" {
+            host.handle_agent_event(start.clone());
+        }
+        if case != "missing" {
+            host.handle_agent_event(start);
+        }
+        let finish = AgentEvent::ToolCallCompleted {
+            session_id,
+            message_id: if case == "owner" {
+                Uuid::new_v4()
+            } else {
+                message_id
+            },
+            call_id: case.into(),
+            name: if case == "name" { "other" } else { "bash" }.into(),
+            output: lines(),
+            is_error: true,
+            truncated: false,
+            diff: None,
+            images: vec![],
+        };
+        if case == "late" {
+            host.handle_agent_event(finish.clone());
+        }
+        host.handle_agent_event(finish);
+        assert!(draw(&mut host).contains("more output lines"));
+        open(&mut host).await;
+        if case == "exact" {
+            assert!(host.state.displayed_tool_output().is_some());
+            assert!(draw(&mut host).contains("COMPILER_START"));
+            key(&mut host, KeyCode::End).await;
+            assert!(draw(&mut host).contains("LAST_DIAGNOSTIC"));
+            key(&mut host, KeyCode::Esc).await;
+        } else {
+            assert!(host.state.overlay.is_none(), "{case}");
+        }
+    }
+    assert!(provider.turn_requests().is_empty());
+}
+
+#[tokio::test]
+async fn unpaired_legacy_inline_results_remain_inline_only() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let mut message = Message::text(
+        host.session_id,
+        Role::Assistant,
+        "",
+        opencode_core::now_millis(),
+    );
+    message.parts = vec![MessagePart::ToolResult {
+        call_id: "legacy".into(),
+        name: "bash".into(),
+        output: lines(),
+        is_error: true,
+        truncated: false,
+        images: vec![],
+    }];
+    host.runtime.repository.append_message(&message).unwrap();
+    host.load_session(host.session_id).await;
+    let inline = draw(&mut host);
+    assert!(
+        inline.contains("more output lines") && !inline.contains("Ctrl+X O inspect"),
+        "{inline}"
+    );
+    assert!(!host.state.can_inspect_output());
+    open(&mut host).await;
+    assert!(host.state.overlay.is_none());
+    assert!(provider.turn_requests().is_empty());
+}

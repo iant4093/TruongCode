@@ -119,6 +119,12 @@ impl AppState {
             }
             return;
         }
+        if let super::state::Overlay::ToolOutput(menu) = &mut self.overlay {
+            if self.pending_permission.is_none() {
+                menu.append(text);
+            }
+            return;
+        }
         if let super::state::Overlay::Export(menu) = &mut self.overlay {
             if self.pending_permission.is_none() {
                 menu.paste(text);

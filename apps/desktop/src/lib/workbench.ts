@@ -91,6 +91,8 @@ export interface WorkbenchState extends TodoView {
   cancelling: boolean;
   /** Pre-stream backoff for the displayed session, never a transcript entry. */
   retryStatus: string | null;
+  /** Transient preparation only. Never append provisional calls to the ledger. */
+  toolInput?: { messageId: string; label: string } | null;
   /**
    * T56/T70: legacy single running id — the displayed session's id when `busy`,
    * otherwise the first running session (stable order), else null. New code
@@ -211,6 +213,7 @@ export function initialState(): WorkbenchState {
     busy: false,
     cancelling: false,
     retryStatus: null,
+    toolInput: null,
     runningSessionId: null,
     runningSessionIds: [],
     activeSessionId: null,
@@ -324,6 +327,7 @@ function ensureStreamingTurn(
       steering: state.steering === undefined || state.busy ? state.steering : { kind: 'recover' },
       cancelling: false,
       retryStatus: null,
+      toolInput: null,
     },
     turnId,
   };
@@ -657,6 +661,7 @@ function beginRequest(
     steering: state.steering === undefined ? undefined : { kind: origin === 'optimistic' ? 'sending' : 'recover' },
     cancelling: false,
     retryStatus: null,
+    toolInput: null,
     runningSessionIds,
     runningSessionId: state.activeSessionId ?? legacyRunningId(runningSessionIds, null, false),
     streamingTurnId: id,
@@ -679,6 +684,7 @@ export function rollbackOptimisticTurn(state: WorkbenchState, turnId: string): W
     steering: state.steering === undefined ? undefined : null,
     cancelling: false,
     retryStatus: null,
+    toolInput: null,
     runningSessionIds,
     runningSessionId: legacyRunningId(runningSessionIds, state.activeSessionId, false),
     streamingTurnId: state.streamingTurnId === turnId ? null : state.streamingTurnId,
@@ -973,6 +979,7 @@ export function stateFromSnapshot(
     busy: snapshot.busy,
     cancelling: false,
     retryStatus: null,
+    toolInput: null,
     runningSessionId,
     runningSessionIds,
     activeSessionId: snapshot.session?.id ?? null,
@@ -1073,6 +1080,7 @@ export function stateFromSessionDetail(
     busy,
     cancelling: false,
     retryStatus: null,
+    toolInput: null,
     runningSessionId,
     runningSessionIds,
     turns,
@@ -1294,6 +1302,7 @@ function applyErrorEvent(
   return {
     ...next,
     retryStatus: null,
+    toolInput: null,
     announcement: `${event.fatal ? 'Error' : 'Warning'}: ${event.message}`,
   };
 }
@@ -1324,6 +1333,7 @@ function applyTurnFinished(
     steering: state.steering === undefined ? undefined : null,
     cancelling: false,
     retryStatus: null,
+    toolInput: null,
     runningSessionIds,
     runningSessionId: legacyRunningId(runningSessionIds, state.activeSessionId, false),
     streamingTurnId: null,
@@ -1393,6 +1403,7 @@ function applyBackgroundTurnFinished(
     busy: activeStillRunning,
     cancelling: activeStillRunning ? state.cancelling : false,
     retryStatus: activeStillRunning ? state.retryStatus : null,
+    toolInput: activeStillRunning ? state.toolInput : null,
     runningSessionIds,
     runningSessionId: legacyRunningId(runningSessionIds, state.activeSessionId, activeStillRunning),
     permissions: state.permissions.filter((request) => !finishedTree.has(request.session_id)),
@@ -1511,6 +1522,28 @@ export function applyAgentEvent(
   }
   let scoped: WorkbenchState =
     state.activeSessionId === null ? { ...state, activeSessionId: sessionId } : state;
+  if (event.type === 'tool_input_progress') {
+    const { pending_calls: calls, argument_bytes: bytes, message_id: id } = event;
+    const { restored, recent } = state.contextHistory;
+    // A count can never attach an empty draft to a thread or revive a
+    // persisted response. A late clear belongs to its own message only.
+    if (state.activeSessionId !== sessionId || !state.busy ||
+        typeof id !== 'string' || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id) ||
+        id === '00000000-0000-0000-0000-000000000000' ||
+        !Number.isSafeInteger(calls) || calls < 0 || calls > 0xffff_ffff ||
+        !Number.isSafeInteger(bytes) || bytes < 0 || (calls === 0 && bytes !== 0) ||
+        (state.toolInput && state.toolInput.messageId !== id)) return state;
+    if (calls === 0) return state.toolInput ? { ...state, toolInput: null } : state;
+    if (state.cancelling || restored?.has(id) || recent?.message === id) return state;
+    const action = calls === 1 ? 'Preparing tool call' : 'Preparing ' + calls + ' tool calls';
+    const size = bytes === 0 ? '' : ' · ' + (bytes < 1024 ? bytes + ' B' : Math.floor(bytes / 1024) + ' KiB');
+    const label = action + size;
+    if (state.toolInput?.label === label) return state;
+    return {
+      ...state, toolInput: { messageId: id, label }, retryStatus: null,
+      announcement: state.announcement === state.retryStatus ? '' : state.announcement,
+    };
+  }
   if (event.type === 'provider_retry') {
     if (!state.busy || state.cancelling || !Number.isSafeInteger(event.attempt) || event.attempt < 1 ||
         !Number.isSafeInteger(event.delay_ms) || event.delay_ms < 0 ||
@@ -1522,12 +1555,12 @@ export function applyAgentEvent(
       : delay > 0 ? ' after ' + delay + ' ms' : '';
     const reason = event.status === null ? 'network' : 'HTTP ' + event.status;
     const label = 'Retry ' + event.attempt + wait + ' · ' + reason;
-    return { ...scoped, retryStatus: label, announcement: label };
+    return { ...scoped, retryStatus: label, toolInput: null, announcement: label };
   }
-  if (scoped.retryStatus &&
+  if ((scoped.retryStatus || scoped.toolInput) &&
       (event.type === 'text_delta' || event.type === 'reasoning_delta' || event.type === 'tool_call_started' ||
        event.type === 'step_finished' || event.type === 'context_compacted' || event.type === 'steer_injected')) {
-    scoped = { ...scoped, retryStatus: null,
+    scoped = { ...scoped, retryStatus: null, toolInput: null,
       announcement: scoped.announcement === scoped.retryStatus ? '' : scoped.announcement };
   }
 
@@ -1642,6 +1675,7 @@ export function streamingLabel(state: WorkbenchState, activeWorkers = 0): string
   }
   if (state.cancelling) return 'Stopping…';
   if (state.retryStatus) return state.retryStatus;
+  if (state.toolInput) return state.toolInput.label;
   const turn =
     (state.streamingTurnId !== null
       ? state.turns.find((entry) => entry.id === state.streamingTurnId)

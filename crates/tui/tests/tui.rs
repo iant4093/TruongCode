@@ -538,6 +538,35 @@ fn busy_scrolled_and_quit_states_render_indicators() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn preparing_tool_input_is_visible_only_before_executing_the_call() {
+    let mut state = dashboard_state();
+    let session_id = Uuid::new_v4();
+    let message_id = Uuid::new_v4();
+    state.session_id = Some(session_id);
+    state.busy = true;
+    state.apply_event(&AgentEvent::ToolInputProgress {
+        session_id,
+        message_id,
+        pending_calls: 1,
+        argument_bytes: 55,
+    });
+    let screen = |state: &AppState| buffer_text(&render_at(state, 155, 32));
+    assert!(screen(&state).contains("Preparing tool call · 55 B"));
+    state.cancelling = true;
+    assert!(!screen(&state).contains("Preparing"));
+    state.cancelling = false;
+    state.apply_event(&AgentEvent::ToolCallStarted {
+        session_id,
+        message_id,
+        call_id: "read-1".into(),
+        name: "read".into(),
+        arguments: serde_json::json!({"file_path":"demo.rs"}),
+    });
+    assert!(!screen(&state).contains("Preparing"));
+    assert!(screen(&state).contains("demo.rs"));
+}
+
+#[test]
 fn event_reducer_streams_text_reasoning_tools_usage_and_turn_end() {
     let mut state = AppState::new("/tmp/opencode-workbench").with_model("test-model");
     let session = Uuid::new_v4();

@@ -164,6 +164,12 @@ impl Preview {
         let compact = state.view.mini_footer == MiniFooter::Compact;
         let status = if state.cancelling {
             "Stopping"
+        } else if let Some((_, label)) = state.tool_input.as_ref().filter(|_| state.busy) {
+            if state.mini_quiet {
+                "Working"
+            } else {
+                label.as_str()
+            }
         } else if state.goal_active() {
             if state.retrying.is_some() {
                 "Goal retrying"

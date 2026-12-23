@@ -185,6 +185,8 @@ pub enum PinSource {
 /// One user-visible action the async host must perform against the runtime.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
+    /// Review one completed tool result identified in a painted viewport.
+    InspectToolOutput(Box<super::tool_output::Source>),
     /// Revalidate both sides before switching or closing an open session.
     Tab { session: Uuid, action: TabAction },
     /// Browse this chat's fork links or visit the last displayed selection.
@@ -1598,6 +1600,8 @@ pub enum Overlay {
     Stats(Box<super::stats::View>),
     /// Usage for the assistant steps shown in this transcript.
     UsageHistory(Box<super::usage::history::History>),
+    /// Read-only inspection of the current card's already loaded text.
+    ToolOutput(Box<super::tool_output::Menu>),
     /// In-memory system diagnostics for the current chat.
     Debug(Box<super::debug::View>),
     /// Independent top-level branches of the current chat.
@@ -1751,6 +1755,7 @@ impl Overlay {
                 | Overlay::Goal(_)
                 | Overlay::DirectoryCopy(_)
                 | Overlay::Diagnostics(_)
+                | Overlay::ToolOutput(_)
                 | Overlay::UsageHistory(_)
                 | Overlay::Stats(_)
                 | Overlay::Todos(_)
@@ -2044,6 +2049,8 @@ pub struct AppState {
     pub busy: bool,
     /// The current foreground step's transient pre-stream retry notice.
     pub(super) retrying: Option<String>,
+    /// Visible only while the provider is preparing a call. Never a tool card.
+    pub(super) tool_input: Option<(Uuid, String)>,
     pub(crate) user_shell: UserShell,
     /// Whether cancellation was requested for the running turn.
     pub cancelling: bool,
@@ -2062,6 +2069,9 @@ pub struct AppState {
     /// Durable row identities whose text must not be re-applied by a
     /// delayed event after a switch, restore, or lost-event repair.
     restored_rows: HashSet<Uuid>,
+    // Transcript indices are append-only until reset. Inline results may
+    // outlive a duplicate completion, but inspection needs an exact pair.
+    pub(super) paired_outputs: HashMap<usize, Uuid>,
     /// A replay may merge text from adjacent parts before drawing. Reject
     /// ambiguous source identities before rebinding a reading position.
     pub(super) bookmark_rows_valid: bool,
@@ -2100,6 +2110,7 @@ pub struct AppState {
     pub(super) interrupted_leader: Option<Instant>,
     /// Selected tool-card ordinal, if any.
     pub selected_tool: Option<usize>,
+    pub(super) output_target: Option<Box<super::tool_output::Source>>,
     /// Active popup/overlay.
     pub overlay: Overlay,
     /// Permission modal currently shown.
@@ -2268,6 +2279,7 @@ impl AppState {
             usage: Default::default(),
             busy: false,
             retrying: None,
+            tool_input: None,
             user_shell: UserShell::Off,
             cancelling: false,
             tick: 0,
@@ -2277,6 +2289,7 @@ impl AppState {
             turn_finished_seen: true,
             transcript: Vec::new(),
             restored_rows: HashSet::new(),
+            paired_outputs: HashMap::new(),
             bookmark_rows_valid: true,
             rewind_window: Default::default(),
             turn_redo: None,
@@ -2298,6 +2311,7 @@ impl AppState {
             leader_at: None,
             interrupted_leader: None,
             selected_tool: None,
+            output_target: None,
             overlay: Overlay::None,
             pending_permission: None,
             permission_view: None,
@@ -2660,6 +2674,8 @@ impl AppState {
         self.tab_pointer.clear();
         self.selection.clear();
         self.transcript.clear();
+        self.paired_outputs.clear();
+        self.output_target = None;
         self.restored_rows.clear();
         self.bookmark_rows_valid = true;
         self.rewind_window = Default::default();
@@ -2675,6 +2691,7 @@ impl AppState {
         self.expanded_prompt = None;
         self.tokens = TokenTotals::default();
         self.usage.reset();
+        self.tool_input = None;
         self.retrying = None;
         self.busy = false;
         self.cancelling = false;
@@ -2920,6 +2937,9 @@ impl AppState {
                             card.finish(output, *is_error, *truncated, images, None, elapsed);
                             if first_seen {
                                 if let Some(id) = card.message_id {
+                                    if slot.is_some() {
+                                        self.paired_outputs.insert(index, id);
+                                    }
                                     let pair = (id, message.id, call_id.as_str(), name.as_str());
                                     card.saved_change =
                                         saved.remove(&pair).map(|key| Box::new(key.clone()));
@@ -3022,9 +3042,44 @@ impl AppState {
                 | AgentEvent::ContextCompacted { .. }
                 | AgentEvent::Error { .. }
         ) {
+            self.tool_input = None;
             self.retrying = None;
         }
         match event {
+            AgentEvent::ToolInputProgress {
+                session_id,
+                message_id,
+                pending_calls,
+                argument_bytes,
+            } => {
+                if self.session_id != Some(*session_id)
+                    || message_id.is_nil()
+                    || self
+                        .tool_input
+                        .as_ref()
+                        .is_some_and(|(owner, _)| owner != message_id)
+                {
+                    return;
+                }
+                if *pending_calls == 0 {
+                    self.tool_input = None;
+                } else if self.busy && !self.cancelling && !self.usage.has_report(*message_id) {
+                    self.retrying = None;
+                    let mut label = if *pending_calls == 1 {
+                        String::from("Preparing tool call")
+                    } else {
+                        format!("Preparing {pending_calls} tool calls")
+                    };
+                    if *argument_bytes > 0 {
+                        if *argument_bytes < 1024 {
+                            label.push_str(&format!(" · {argument_bytes} B"));
+                        } else {
+                            label.push_str(&format!(" · {} KiB", argument_bytes / 1024));
+                        }
+                    }
+                    self.tool_input = Some((*message_id, label));
+                }
+            }
             AgentEvent::ProviderRetry {
                 session_id,
                 attempt,
@@ -3033,6 +3088,7 @@ impl AppState {
                 ..
             } => {
                 if self.busy && !self.cancelling && self.session_id == Some(*session_id) {
+                    self.tool_input = None;
                     self.retrying = Some(retry_label(*attempt, *delay_ms, *status));
                 }
             }
@@ -3140,6 +3196,11 @@ impl AppState {
                     {
                         card.diff_origin = None;
                         card.saved_change = None;
+                        self.paired_outputs.remove(&index);
+                    } else if self.session_id == Some(*session_id)
+                        && card.status == ToolStatus::Running
+                    {
+                        self.paired_outputs.insert(index, *message_id);
                     }
                     if card.status == ToolStatus::Running {
                         let duration = card.elapsed_ms(Instant::now());
@@ -3228,6 +3289,7 @@ impl AppState {
                 if let Some(id) = self.stream_assistant.or(self.stream_reasoning) {
                     self.usage.finish_stream(id);
                 }
+                self.tool_input = None;
                 self.retrying = None;
                 self.busy = false;
                 self.cancelling = false;
@@ -3373,6 +3435,7 @@ impl AppState {
     /// the runner without a `TurnFinished` event.
     pub fn finish_turn_with_error(&mut self, message: &str) {
         self.usage.clear_rate();
+        self.tool_input = None;
         self.retrying = None;
         self.busy = false;
         self.cancelling = false;
@@ -3401,6 +3464,7 @@ impl AppState {
             );
             return false;
         }
+        self.tool_input = None;
         self.retrying = None;
         self.busy = true;
         self.cancelling = false;
@@ -4518,6 +4582,7 @@ impl AppState {
     /// and keep the TUI busy until the child finishes.
     pub fn begin_subtask(&mut self, call_id: &str, arguments: Value) {
         self.overlay = Overlay::None;
+        self.tool_input = None;
         self.retrying = None;
         self.busy = true;
         self.cancelling = false;
@@ -4569,6 +4634,7 @@ impl AppState {
                     .unwrap_or(u64::MAX)
             });
         }
+        self.tool_input = None;
         self.retrying = None;
         self.busy = false;
         self.cancelling = false;
@@ -4644,6 +4710,7 @@ impl AppState {
                 | Overlay::Settings(_)
                 | Overlay::Export(_)
                 | Overlay::Fork(_)
+                | Overlay::ToolOutput(_)
                 | Overlay::UsageHistory(_)
                 | Overlay::Stats(_)
                 | Overlay::Todos(_)
@@ -4944,6 +5011,7 @@ impl AppState {
                 menu.select(wrap_index(menu.selected, menu.rows.len(), delta));
             }
             Overlay::Todos(menu) => menu.scroll(delta),
+            Overlay::ToolOutput(menu) => menu.scroll(delta),
             Overlay::UsageHistory(menu) => menu.scroll(delta),
             Overlay::Stats(menu) => menu.scroll(delta),
             Overlay::Debug(menu) => menu.scroll(delta),
@@ -5151,6 +5219,7 @@ impl AppState {
             | Overlay::DirectoryCopy(_)
             | Overlay::Diagnostics(_)
             | Overlay::Todos(_)
+            | Overlay::ToolOutput(_)
             | Overlay::UsageHistory(_)
             | Overlay::Stats(_)
             | Overlay::Lineage(_)
@@ -5739,6 +5808,7 @@ fn event_session(event: &AgentEvent) -> Option<Uuid> {
         | AgentEvent::ContextCompacted { session_id, .. }
         | AgentEvent::TodoListUpdated { session_id, .. }
         | AgentEvent::SteerInjected { session_id, .. }
+        | AgentEvent::ToolInputProgress { session_id, .. }
         | AgentEvent::ProviderRetry { session_id, .. }
         | AgentEvent::StepFinished { session_id, .. }
         | AgentEvent::TurnFinished { session_id, .. } => Some(*session_id),
@@ -5763,6 +5833,82 @@ pub(crate) fn retry_label(attempt: u32, ms: u64, status: Option<u16>) -> String 
 mod tests {
     use super::*;
     use opencode_core::permission::PermissionAction;
+
+    #[test]
+    fn provisional_tool_input_stays_scoped_transient_and_independent_of_usage() {
+        let session = Uuid::new_v4();
+        let mut state = state_for(session);
+        let message = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let event =
+            |session_id, message_id, pending_calls, argument_bytes| AgentEvent::ToolInputProgress {
+                session_id,
+                message_id,
+                pending_calls,
+                argument_bytes,
+            };
+        let current = event(session, message, 1, 0);
+        state.apply_event(&current);
+        assert!(state.tool_input.is_none());
+        state.busy = true;
+        state.restored_rows.insert(other);
+        for bad in [
+            event(session, Uuid::nil(), 2, 3),
+            event(other, message, 2, 3),
+            event(session, other, 1, 500),
+        ] {
+            state.apply_event(&bad);
+            assert!(state.tool_input.is_none());
+        }
+        let count = state.transcript.len();
+        let tokens = state.tokens;
+        state.retrying = Some("Retry".to_owned());
+        state.apply_event(&current);
+        assert!(state.retrying.is_none());
+        assert_eq!(
+            state.tool_input,
+            Some((message, "Preparing tool call".to_owned()))
+        );
+        state.apply_event(&event(session, message, 2, 3072));
+        state.apply_event(&event(session, Uuid::new_v4(), 1, 4096));
+        state.apply_event(&event(session, Uuid::new_v4(), 0, 0));
+        assert_eq!(
+            state.tool_input,
+            Some((message, "Preparing 2 tool calls · 3 KiB".to_owned()))
+        );
+        state.apply_event(&event(session, message, 0, 0));
+        assert!(state.tool_input.is_none());
+        assert_eq!(state.transcript.len(), count);
+        assert_eq!(state.tokens, tokens);
+        state.cancelling = true;
+        state.apply_event(&current);
+        assert!(state.tool_input.is_none());
+        state.cancelling = false;
+        state.apply_event(&current);
+        state.apply_event(&AgentEvent::ProviderRetry {
+            session_id: session,
+            message_id: message,
+            attempt: 1,
+            delay_ms: 0,
+            status: None,
+        });
+        assert!(state.tool_input.is_none());
+        state.apply_event(&current);
+        state.apply_event(&AgentEvent::StepFinished {
+            session_id: session,
+            message_id: message,
+            model_id: state.model_id.clone(),
+            step: 1,
+            usage: Default::default(),
+            cost_usd: 0.0,
+        });
+        state.apply_event(&current);
+        assert!(state.tool_input.is_none());
+        state.apply_event(&event(session, Uuid::new_v4(), 1, 35));
+        assert!(state.tool_input.is_some());
+        state.finish_turn_with_error("stream failed");
+        assert!(state.tool_input.is_none());
+    }
 
     #[test]
     fn retries_only_update_a_busy_foreground_session_until_work_resumes() {

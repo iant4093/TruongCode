@@ -492,6 +492,7 @@ fn event_session_id(event: &AgentEvent) -> Option<Uuid> {
         | AgentEvent::ContextCompacted { session_id, .. }
         | AgentEvent::TodoListUpdated { session_id, .. }
         | AgentEvent::SteerInjected { session_id, .. }
+        | AgentEvent::ToolInputProgress { session_id, .. }
         | AgentEvent::ProviderRetry { session_id, .. }
         | AgentEvent::StepFinished { session_id, .. }
         | AgentEvent::TurnFinished { session_id, .. } => Some(*session_id),

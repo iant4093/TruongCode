@@ -1,14 +1,18 @@
-import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { GitFork, Search, X } from 'lucide-react';
 import { focusFilterField } from '../lib/filterField';
 import type { EffectiveKeymap } from '../lib/keymap';
 import { pickerAliases, pickerStep } from '../lib/pickerNavigation';
 import { formatRelativeTime } from '../lib/format';
-import { preparePromptSearch, type PromptRow } from '../lib/messageNav';
+import { preparePromptSearch, type PromptRow, type PromptMatch } from '../lib/messageNav';
+import {
+  PROMPT_HEIGHT, PROMPT_WINDOW_THRESHOLD, promptIndices, promptPage, promptTop, promptViewport,
+} from '../lib/messageNavWindow';
 import { loadedLabel } from '../lib/transcript';
 
 interface Props {
   pickerKeymap?: EffectiveKeymap;
+  readingKeys?: boolean;
   rows: readonly PromptRow[];
   fork?: { total: number; reviewing: boolean; onFull: () => void };
   onPick: (turnId: string) => void;
@@ -27,7 +31,22 @@ const SentTime = memo(function SentTime({ timestamp }: { timestamp: number | nul
   );
 });
 
-export function MessageNav({ pickerKeymap, rows, onPick, onDismiss, fork }: Props) {
+const Excerpt = memo(function Excerpt({ match }: { match: PromptMatch }) {
+  const { snippet } = match;
+  return (
+    <span className="palette-row-label message-excerpt" dir="auto">
+      {snippet.before && (
+        <span className={`message-before${snippet.before.startsWith('…') ? ' is-clipped' : ''}`}>
+          <bdi>{snippet.before}</bdi>
+        </span>
+      )}
+      {snippet.match && <mark>{snippet.match}</mark>}
+      {snippet.after && <span className="message-after">{snippet.after}</span>}
+    </span>
+  );
+});
+
+export function MessageNav({ pickerKeymap, readingKeys, rows, onPick, onDismiss, fork }: Props) {
   const id = useId();
   const input = useRef<HTMLInputElement>(null);
   const composing = useRef(false);
@@ -50,10 +69,84 @@ export function MessageNav({ pickerKeymap, rows, onPick, onDismiss, fork }: Prop
     if (id !== selected) setSelected(id);
   }, [current?.turnId, selected]);
   useEffect(() => { if (!reviewing) input.current?.focus(); }, [reviewing]);
-  useEffect(() => {
-    if (reviewing) return;
-    document.getElementById(`${id}-${index}`)?.scrollIntoView?.({ block: 'nearest' });
-  }, [id, index, query, current?.turnId, reviewing]);
+
+  const list = useRef<HTMLDivElement>(null);
+  const windowed = !readingKeys && count > PROMPT_WINDOW_THRESHOLD;
+  const [viewport, setViewport] = useState(() => promptViewport(0, 400));
+  const measure = useCallback(() => {
+    const el = list.current;
+    if (!windowed || reviewing || !el) return;
+    const next = promptViewport(el.scrollTop, el.clientHeight);
+    setViewport(prior => prior.first === next.first && prior.end === next.end ? prior : next);
+  }, [windowed, reviewing]);
+
+  const previous = useRef<{
+    matches: PromptMatch[]; query: string; active?: string;
+  } | null>(null);
+  useLayoutEffect(() => {
+    const el = list.current;
+    const prior = previous.current;
+    const active = current?.turnId;
+    previous.current = windowed && !reviewing ? { matches, query, active } : null;
+    if (reviewing || !el) return;
+    if (windowed && prior && prior.active === active && prior.query === query) {
+      // A live prompt can arrive while browsing away from the active
+      // option. Keep the same row at the top of the viewport.
+      const top = promptTop(el.scrollTop);
+      const anchor = prior.matches[top - offset]?.row.turnId;
+      if (top && anchor && prior.matches !== matches) {
+        const next = matches.findIndex(item => item.row.turnId === anchor);
+        if (next !== -1) el.scrollTop += (next + offset - top) * PROMPT_HEIGHT;
+      }
+    } else {
+      document.getElementById(`${id}-${index}`)?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    }
+    measure();
+  }, [windowed, reviewing, matches, query, offset, current?.turnId, id, index, measure]);
+  useLayoutEffect(() => {
+    const el = list.current;
+    if (!windowed || reviewing || !el || typeof ResizeObserver === 'undefined') return;
+    let mounted = true;
+    const observer = new ResizeObserver(() => { if (mounted) measure(); });
+    observer.observe(el);
+    return () => { mounted = false; observer.disconnect(); };
+  }, [windowed, reviewing, measure]);
+
+  const options = promptIndices(count, index, windowed ? viewport : null).map(i => {
+    const props = {
+      id: `${id}-${i}`,
+      role: 'option',
+      'aria-selected': i === index,
+      'aria-posinset': windowed ? i + 1 : undefined,
+      'aria-setsize': windowed ? count : undefined,
+      className: `palette-row${i === index ? ' is-active' : ''}`,
+      style: windowed ? { top: i * PROMPT_HEIGHT, height: PROMPT_HEIGHT } : undefined,
+    };
+    if (full && i === 0) return (
+      <div key="full" {...props} onMouseDown={e => e.preventDefault()} onClick={() => {
+        setSelected(null);
+        fork.onFull();
+      }}>
+        <GitFork size={14} aria-hidden="true" />
+        <span className="palette-row-label">Full session</span>
+      </div>
+    );
+    const match = matches[i - offset];
+    const { row, numbered } = match;
+    return (
+      <div key={'prompt-' + row.turnId} {...props} onMouseDown={e => e.preventDefault()} onClick={() => {
+        if (fork) setSelected(row.turnId);
+        onPick(row.turnId);
+      }}>
+        <span aria-hidden="true" className="message-number">
+          {numbered ? <mark>#{row.number}</mark> : `#${row.number}`}
+        </span>
+        <span className="sr-only">{loadedLabel('Prompt', row.number, fork?.total ?? rows.length)}</span>
+        <Excerpt match={match} />
+        <SentTime timestamp={row.createdAt} />
+      </div>
+    );
+  });
 
   return (
     <div className="palette-backdrop" onMouseDown={(e) => {
@@ -63,7 +156,7 @@ export function MessageNav({ pickerKeymap, rows, onPick, onDismiss, fork }: Prop
         aria-label={fork ? 'Fork before prompt' : 'Jump to message'}
         aria-describedby={fork ? id + '-guide' : undefined}
         onKeyDown={(e) => {
-          if (composing.current) {
+          if (reviewing || composing.current) {
             e.stopPropagation();
             return;
           }
@@ -82,6 +175,15 @@ export function MessageNav({ pickerKeymap, rows, onPick, onDismiss, fork }: Prop
               if (fork && (!plain || e.repeat)) return;
               if (current) onPick(current.turnId);
               else if (full) fork.onFull();
+            } else if (plain && (e.key === 'PageDown' || e.key === 'PageUp')) {
+              e.preventDefault();
+              const next = promptPage(index, count, list.current?.clientHeight ?? 0, e.key === 'PageDown' ? 1 : -1);
+              if (next === index) {
+                // The pinned option can be offscreen after a wheel gesture.
+                document.getElementById(`${id}-${index}`)?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+              } else {
+                setSelected(matches[next - offset]?.row.turnId ?? null);
+              }
             } else if (alias || (plain && (e.key === 'ArrowUp' || e.key === 'ArrowDown'))) {
               e.preventDefault();
               if (alias) e.stopPropagation();
@@ -110,41 +212,13 @@ export function MessageNav({ pickerKeymap, rows, onPick, onDismiss, fork }: Prop
             <X size={15} aria-hidden="true" />
           </button>
         </div>
-        <div className="palette-list" id={id} role="listbox" aria-label={fork ? 'Fork options' : 'User messages'}>
-          {full && (
-            <div role="option" aria-selected={index === 0} id={`${id}-0`}
-              className={`palette-row${index === 0 ? ' is-active' : ''}`}
-              onMouseDown={e => e.preventDefault()} onClick={() => {
-                setSelected(null);
-                fork.onFull();
-              }}>
-              <GitFork size={14} aria-hidden="true" />
-              <span className="palette-row-label">Full session</span>
+        <div className="palette-list" id={id} role="listbox" aria-label={fork ? 'Fork options' : 'User messages'}
+          ref={list} onScroll={windowed ? measure : undefined}>
+          {windowed ? (
+            <div className="message-window" role="presentation" style={{ height: count * PROMPT_HEIGHT }}>
+              {options}
             </div>
-          )}
-          {matches.map(({ row, numbered, snippet }, i) => (
-            <div key={row.turnId} role="option" aria-selected={i + offset === index} id={`${id}-${i + offset}`}
-              className={`palette-row${i + offset === index ? ' is-active' : ''}`}
-              onMouseDown={(e) => e.preventDefault()} onClick={() => {
-                if (fork) setSelected(row.turnId);
-                onPick(row.turnId);
-              }}>
-              <span aria-hidden="true" className="message-number">
-                {numbered ? <mark>#{row.number}</mark> : `#${row.number}`}
-              </span>
-              <span className="sr-only">{loadedLabel('Prompt', row.number, fork?.total ?? rows.length)}</span>
-              <span className="palette-row-label message-excerpt" dir="auto">
-                {snippet.before && (
-                  <span className={`message-before${snippet.before.startsWith('…') ? ' is-clipped' : ''}`}>
-                    <bdi>{snippet.before}</bdi>
-                  </span>
-                )}
-                {snippet.match && <mark>{snippet.match}</mark>}
-                {snippet.after && <span className="message-after">{snippet.after}</span>}
-              </span>
-              <SentTime timestamp={row.createdAt} />
-            </div>
-          ))}
+          ) : options}
         </div>
         {!count && <div className="palette-empty" role="status">No matching messages.</div>}
         {fork && rows.length > 0 && fork.total > rows.length && (

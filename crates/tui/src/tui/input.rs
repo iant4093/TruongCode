@@ -144,6 +144,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+L / Ctrl+R", "Sessions · Ctrl+F pin · Alt+1…9 open a pinned chat"),
     ("Ctrl+U", "Undo the latest snapshot for this session"),
     ("Ctrl+O", "Toggle the selected (or latest) tool card"),
+    ("Ctrl+X O", "Inspect visible tool output · / find"),
     (
         "Up / Down",
         "Move by row, recall at edges or select tools",
@@ -1155,6 +1156,7 @@ impl AppState {
         match key.code {
             KeyCode::Char('f' | 'F') => return self.review_fast(false),
             KeyCode::Char('i' | 'I') => return self.request_media(false),
+            KeyCode::Char('o' | 'O') => return self.request_tool_output(),
             KeyCode::Char('y' | 'Y') => return self.request_paste_image(false),
             KeyCode::Char(ch @ ('a' | 'A' | 'n' | 'N' | 'h' | 'H'))
                 if key.kind == KeyEventKind::Press =>
@@ -1407,6 +1409,7 @@ impl AppState {
                 | Overlay::Settings(_)
                 | Overlay::Model { .. }
                 | Overlay::Palette(_)
+                | Overlay::ToolOutput(_)
                 | Overlay::UsageHistory(_)
                 | Overlay::Stats(_)
                 | Overlay::Todos(_)
@@ -1986,6 +1989,10 @@ impl AppState {
         }
         if matches!(self.overlay, Overlay::Todos(_)) {
             self.handle_todo_key(key);
+            return Vec::new();
+        }
+        if matches!(self.overlay, Overlay::ToolOutput(_)) {
+            self.tool_output_key(key);
             return Vec::new();
         }
         if matches!(self.overlay, Overlay::UsageHistory(_)) {

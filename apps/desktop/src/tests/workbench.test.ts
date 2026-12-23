@@ -1373,6 +1373,76 @@ describe('T71 ephemeral new-thread draft vs a background turn (T64)', () => {
   });
 });
 
+describe('provisional tool input', () => {
+  const start = () => beginOptimisticTurn(baseState(), 'read this', NOW);
+  const tick = { type: 'tool_input_progress', session_id: SESSION_ID, message_id: MESSAGE_ID,
+    pending_calls: 1, argument_bytes: 0 } as const;
+  const clear = { ...tick, pending_calls: 0 };
+  const retry = { type: 'provider_retry', session_id: SESSION_ID, message_id: MESSAGE_ID,
+    attempt: 1, delay_ms: 500, status: null } as const;
+
+  it('updates only the status while waiting for a complete request', () => {
+    const active = apply(start(), retry);
+    const shown = apply(active, tick);
+    expect(shown.retryStatus).toBeNull();
+    expect(shown.announcement).toBe('');
+    expect(streamingLabel(shown)).toBe('Preparing tool call');
+    expect(streamingLabel(apply(shown, { ...tick, argument_bytes: 1023 }))).toBe('Preparing tool call · 1023 B');
+    const next = apply(shown, { ...tick, pending_calls: 2, argument_bytes: 3073 });
+    expect(streamingLabel(next)).toBe('Preparing 2 tool calls · 3 KiB');
+    expect(apply(next, { ...tick, pending_calls: 2, argument_bytes: 3074 })).toBe(next);
+    expect(next.turns).toBe(active.turns);
+    expect(next.contextHistory).toBe(active.contextHistory);
+    expect(next.permissions).toBe(active.permissions);
+    const withdrawn = apply(next, clear);
+    expect(withdrawn.toolInput).toBeNull();
+    expect(streamingLabel(withdrawn)).toBe(streamingLabel(start()));
+    expect(apply(withdrawn, clear)).toBe(withdrawn);
+    const running = apply(next, started('one', 'read', {}));
+    expect(streamingLabel(running)).toBe('Running read…');
+    expect(running.turns.at(-1)?.tools).toHaveLength(1);
+    expect(running.toolInput).toBeNull();
+  });
+
+  it('ignores stray, replayed, malformed and late updates', () => {
+    const idle = baseState();
+    expect(apply(idle, tick)).toBe(idle);
+    const active = start();
+    const seen = { ...active, contextHistory: { ...active.contextHistory, restored: new Set([MESSAGE_ID]) } };
+    const draft = { ...active, activeSessionId: null };
+    expect(apply(seen, tick)).toBe(seen);
+    expect(apply(draft, tick)).toBe(draft);
+    const shown = apply(active, tick);
+    for (const event of [
+      { ...tick, session_id: SESSION_ID_2 }, { ...tick, message_id: MESSAGE_ID_2 },
+      { ...clear, message_id: MESSAGE_ID_2 }, { ...clear, argument_bytes: 1 },
+      { ...tick, message_id: '' }, { ...tick, message_id: '00000000-0000-0000-0000-000000000000' },
+      ...[-1, NaN, 1.5, Infinity, 2 ** 53].map((argument_bytes) => ({ ...tick, argument_bytes })),
+      ...[-1, NaN, 1.5, Infinity, 2 ** 32].map((pending_calls) => ({ ...tick, pending_calls })),
+    ]) expect(apply(shown, event)).toBe(shown);
+    const step = apply(shown, stepFinished(1));
+    expect(step.toolInput).toBeNull();
+    expect(apply(step, tick)).toBe(step);
+    const next = apply(step, { ...tick, message_id: MESSAGE_ID_2 });
+    expect(next.toolInput?.messageId).toBe(MESSAGE_ID_2);
+    expect(apply(next, clear)).toBe(next);
+  });
+
+  it('yields to cancellation and clears on resumption, error, finish or resync', () => {
+    const shown = apply(start(), tick);
+    const stopping = setCancelling(shown, true);
+    expect(streamingLabel(stopping)).toBe('Stopping…');
+    expect(apply(stopping, { ...tick, argument_bytes: 52 })).toBe(stopping);
+    expect(apply(stopping, clear).toolInput).toBeNull();
+    for (const event of [textDelta('text'), reasoningDelta('reasoning'), retry,
+      { type: 'turn_finished', session_id: SESSION_ID, steps: 0, reason: 'cancelled' },
+      { type: 'error', session_id: SESSION_ID, fatal: true, message: 'failure' }] satisfies AgentEvent[]) {
+      expect(apply(shown, event).toolInput).toBeNull();
+    }
+    expect(stateFromSnapshot(snapshot(), shown).toolInput).toBeNull();
+  });
+});
+
 describe('provider retry progress', () => {
   const retry = { type: 'provider_retry', session_id: SESSION_ID, message_id: MESSAGE_ID,
     attempt: 2, delay_ms: 2300, status: 429 } as const;

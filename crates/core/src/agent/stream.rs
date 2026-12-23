@@ -6,7 +6,8 @@
 //! mid-fragment, and it races every stream poll against the turn's
 //! cancellation token so cancellation stops consumption promptly.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, time::Duration};
+use tokio::time::Instant;
 
 use futures::StreamExt;
 use tokio_util::sync::CancellationToken;
@@ -274,6 +275,65 @@ fn append_reasoning_signature(parts: &mut Vec<MessagePart>, signature: String) {
     }
 }
 
+/// Announce only prolonged argument generation. One timer for the entire
+/// assistant message, no tasks or buffers per call. A fast response, even
+/// one containing many calls, leaves the public event sequence unchanged.
+struct InputProgress<'a> {
+    events: &'a EventBus,
+    session_id: Uuid,
+    message_id: Uuid,
+    previous: (u32, u64),
+    deadline: Option<Instant>,
+    next_update: Option<Instant>,
+}
+
+impl InputProgress<'_> {
+    fn publish(&mut self, counts: (u32, u64)) {
+        if self.previous == counts {
+            return;
+        }
+        self.previous = counts;
+        self.events.publish(AgentEvent::ToolInputProgress {
+            session_id: self.session_id,
+            message_id: self.message_id,
+            pending_calls: counts.0,
+            argument_bytes: counts.1,
+        });
+    }
+
+    fn changed(&mut self, active: bool) {
+        if !active {
+            self.deadline = None;
+            self.next_update = None;
+            self.publish((0, 0));
+        } else if self.deadline.is_none() {
+            let now = Instant::now();
+            self.deadline = Some(
+                self.next_update
+                    .unwrap_or(now + Duration::from_millis(600))
+                    .max(now),
+            );
+        }
+    }
+
+    fn report(&mut self, step: &StepAccumulator) {
+        let calls = u32::try_from(step.pending.len()).unwrap_or(u32::MAX);
+        let bytes = step.pending.iter().fold(0u64, |sum, (_, call)| {
+            sum.saturating_add(call.raw_arguments.len() as u64)
+        });
+        self.publish((calls, bytes));
+        self.deadline = None;
+        self.next_update = Some(Instant::now() + Duration::from_millis(300));
+    }
+}
+
+impl Drop for InputProgress<'_> {
+    fn drop(&mut self) {
+        // Includes cancellation, a dropped future and malformed input.
+        self.publish((0, 0));
+    }
+}
+
 /// Consume a provider stream until `Done`, cancellation, or failure.
 ///
 /// Every poll races the stream against `cancel`: when the token fires, the
@@ -289,10 +349,21 @@ pub(crate) async fn consume_provider_stream(
     message_id: Uuid,
     events: &EventBus,
 ) -> StreamStop {
+    let mut progress = InputProgress {
+        events,
+        session_id,
+        message_id,
+        previous: (0, 0),
+        deadline: None,
+        next_update: None,
+    };
+    let timer = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(timer);
     loop {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => return StreamStop::Cancelled,
+            _ = &mut timer, if progress.deadline.is_some()=> progress.report(accumulator),
             item = stream.next() => match item {
                 Some(Ok(StreamChunk::Done { stop_reason })) => {
                     // A compatible provider may forward the raw terminal marker.
@@ -302,8 +373,19 @@ pub(crate) async fn consume_provider_stream(
                     return StreamStop::Done(super::continuation::Finish::classify(&stop_reason));
                 }
                 Some(Ok(chunk)) => {
+                    let changed=matches!(chunk, StreamChunk::ToolCallStart{..}|StreamChunk::ToolCallArgsDelta{..}|StreamChunk::ToolCallDiscarded{..});
+                    let speaking=matches!(&chunk,StreamChunk::TextDelta(s)|StreamChunk::ReasoningDelta(s) if !s.is_empty());
                     if let Err(error) = accumulator.apply(chunk, session_id, message_id, events) {
                         return StreamStop::Failed(error);
+                    }
+                    if changed || speaking {
+                        let previous=progress.deadline;
+                        progress.changed(!speaking && accumulator.has_tool_calls());
+                        if previous.is_none(){
+                            if let Some(deadline)=progress.deadline {
+                                timer.as_mut().reset(deadline);
+                            }
+                        }
                     }
                 }
                 Some(Err(error)) => return StreamStop::Failed(error),
@@ -333,6 +415,162 @@ mod tests {
             accumulator.apply(chunk, Uuid::nil(), Uuid::nil(), &EventBus::new(16)),
             Err(ProviderError::Stream { .. })
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tool_input_progress_counts_only_live_utf8_bytes_and_coalesces_then_clears() {
+        use tokio::time::advance;
+        let session_id = Uuid::new_v4();
+        let message_id = Uuid::new_v4();
+        let events = EventBus::new(16);
+        let mut rx = events.subscribe();
+        let (send, receive) = futures::channel::mpsc::unbounded();
+        let mut stream: ProviderStream = Box::pin(receive);
+        let consumer = tokio::spawn(async move {
+            let mut step = StepAccumulator::new();
+            let stop = consume_provider_stream(
+                &mut stream,
+                &CancellationToken::new(),
+                &mut step,
+                session_id,
+                message_id,
+                &events,
+            )
+            .await;
+            (stop, step)
+        });
+        let start = |id: &str| StreamChunk::ToolCallStart {
+            call_id: id.to_owned(),
+            name: "private-name".into(),
+        };
+        let delta = |id: &str, piece: &str| StreamChunk::ToolCallArgsDelta {
+            call_id: id.to_owned(),
+            delta: piece.to_owned(),
+        };
+        let withdraw = |id: &str| StreamChunk::ToolCallDiscarded {
+            call_id: id.to_owned(),
+        };
+        let tick = |pending_calls, argument_bytes| AgentEvent::ToolInputProgress {
+            session_id,
+            message_id,
+            pending_calls,
+            argument_bytes,
+        };
+        let emit = |chunk| send.unbounded_send(Ok(chunk)).unwrap();
+        emit(start("first"));
+        emit(delta("first", "secret"));
+        emit(start("other"));
+        emit(delta("other", "猫"));
+        tokio::task::yield_now().await;
+        advance(Duration::from_millis(599)).await;
+        tokio::task::yield_now().await;
+        assert!(rx.try_recv().is_err());
+        let first = rx.recv().await.unwrap();
+        assert_eq!(first, tick(2, 9));
+        let public = serde_json::to_string(&first).unwrap();
+        for private in ["secret", "猫", "private-name", "first", "other"] {
+            assert!(!public.contains(private));
+        }
+        for _ in 0..128 {
+            emit(delta("other", "🎯"));
+        }
+        emit(withdraw("first"));
+        tokio::task::yield_now().await;
+        advance(Duration::from_millis(290)).await;
+        tokio::task::yield_now().await;
+        assert!(rx.try_recv().is_err());
+        assert_eq!(rx.recv().await.unwrap(), tick(1, 515));
+        advance(Duration::from_secs(5)).await;
+        assert!(rx.try_recv().is_err());
+        emit(withdraw("other"));
+        assert_eq!(rx.recv().await.unwrap(), tick(0, 0));
+        emit(start("short"));
+        emit(delta("short", "{}"));
+        emit(StreamChunk::Done {
+            stop_reason: "tool_use".into(),
+        });
+        let (stop, step) = consumer.await.unwrap();
+        assert!(matches!(stop, StreamStop::Done(_)));
+        assert_eq!(step.pending.len(), 1);
+        assert_eq!(step.pending[0].1.call_id, "short");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn input_progress_never_claims_execution_and_clears_on_every_exit() {
+        for outcome in ["done", "cancel", "abort", "broken", "eof", "response"] {
+            let events = EventBus::new(8);
+            let mut rx = events.subscribe();
+            let (send, receive) = futures::channel::mpsc::unbounded();
+            let mut stream: ProviderStream = Box::pin(receive);
+            let token = CancellationToken::new();
+            let stop = token.clone();
+            let owner = tokio::spawn(async move {
+                consume_provider_stream(
+                    &mut stream,
+                    &stop,
+                    &mut StepAccumulator::new(),
+                    Uuid::new_v4(),
+                    Uuid::new_v4(),
+                    &events,
+                )
+                .await
+            });
+            let emit = |chunk| send.unbounded_send(Ok(chunk)).unwrap();
+            emit(StreamChunk::ToolCallStart {
+                call_id: "private-id".into(),
+                name: "write".into(),
+            });
+            let event = rx.recv().await.unwrap();
+            let AgentEvent::ToolInputProgress {
+                session_id,
+                message_id,
+                pending_calls: 1,
+                argument_bytes: 0,
+            } = event
+            else {
+                panic!("wrong first event")
+            };
+            match outcome {
+                "cancel" => token.cancel(),
+                "abort" => owner.abort(),
+                "eof" => send.close_channel(),
+                "broken" => emit(StreamChunk::ToolCallArgsDelta {
+                    call_id: "unknown".into(),
+                    delta: "secret".into(),
+                }),
+                "response" => {
+                    emit(StreamChunk::TextDelta("answer".into()));
+                    assert!(matches!(
+                        rx.recv().await.unwrap(),
+                        AgentEvent::TextDelta { .. }
+                    ));
+                    emit(StreamChunk::Done {
+                        stop_reason: "end_turn".into(),
+                    });
+                }
+                _ => emit(StreamChunk::Done {
+                    stop_reason: "tool_use".into(),
+                }),
+            }
+            let result = owner.await;
+            match outcome {
+                "cancel" => assert_eq!(result.unwrap(), StreamStop::Cancelled),
+                "abort" => assert!(result.unwrap_err().is_cancelled()),
+                "broken" | "eof" => assert!(matches!(result, Ok(StreamStop::Failed(_)))),
+                _ => assert!(matches!(result, Ok(StreamStop::Done(_)))),
+            }
+            assert_eq!(
+                rx.recv().await.unwrap(),
+                AgentEvent::ToolInputProgress {
+                    session_id,
+                    message_id,
+                    pending_calls: 0,
+                    argument_bytes: 0
+                }
+            );
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     #[test]

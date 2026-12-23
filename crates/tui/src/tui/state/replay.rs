@@ -9,6 +9,7 @@ impl AppState {
         match event {
             AgentEvent::TextDelta { message_id, .. }
             | AgentEvent::ReasoningDelta { message_id, .. }
+            | AgentEvent::ToolInputProgress { message_id, .. }
             | AgentEvent::ToolCallStarted { message_id, .. }
             | AgentEvent::ExternalPrompt { message_id, .. }
             | AgentEvent::SteerInjected { message_id, .. } => {

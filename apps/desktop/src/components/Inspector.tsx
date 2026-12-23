@@ -3,7 +3,7 @@
 // output and unified diff) followed by the working plan, LSP diagnostics and
 // workspace warnings. The dock owns the tab strip, close control and width;
 // this panel no longer renders its own heading/close button.
-import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -33,11 +33,11 @@ import type { TodoSummary } from '../lib/todos';
 import { formatDuration, summarizeToolCall } from '../lib/format';
 import { toolStatusLabel, toolStatusTone } from '../lib/view';
 import { DiffView } from './DiffView';
+import { InspectorFind, type InspectorTextActions } from './InspectorFind';
+import type { InspectorPane } from '../lib/inspectorText';
 import { ToolResultImageGrid } from './ToolResultImages';
 import { NoticeBanner } from './Notice';
 import { Badge, EmptyState, Spinner } from './ui';
-
-type InspectorTab = 'diff' | 'output' | 'arguments';
 
 function statusIcon(status: ToolStepView['status']) {
   switch (status) {
@@ -186,6 +186,7 @@ const DiagnosticSection = memo(function DiagnosticSection({
 export interface InspectorProps {
   open: boolean;
   tool: ToolStepView | null;
+  textActions?: InspectorTextActions;
   todos: readonly TodoItem[];
   todoSummary?: TodoSummary;
   revealPlan?: (target: HTMLElement) => void;
@@ -195,14 +196,16 @@ export interface InspectorProps {
 }
 
 function InspectorImpl({
-  open, tool, todos, todoSummary, revealPlan, warnings, diagnostics, diagnosticActions,
+  open, tool, textActions, todos, todoSummary, revealPlan, warnings, diagnostics, diagnosticActions,
 }: InspectorProps) {
   const planRef = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
     if (open && planRef.current) revealPlan?.(planRef.current);
   }, [open, revealPlan]);
 
-  const [tab, setTab] = useState<InspectorTab>('output');
+  const [tab, setTab] = useState<InspectorPane>('output');
+  const body = useRef<HTMLDivElement>(null);
+  const toolKeys = useRef<((event: KeyboardEvent) => void) | null>(null);
   const trackedCallId = useRef<string | null>(null);
   const trackedHadDiff = useRef(false);
 
@@ -218,7 +221,7 @@ function InspectorImpl({
     : '';
   const plan = todoSummary ?? todoProgress(todos);
   const planPercent = plan.total > 0 ? Math.round((plan.done / plan.total) * 100) : 0;
-  const effectiveTab: InspectorTab = tab === 'diff' && !hasDiff ? 'output' : tab;
+  const effectiveTab: InspectorPane = tab === 'diff' && !hasDiff ? 'output' : tab;
 
   // Pick a sensible default tab for the selected step; switch to Diff as soon
   // as a running edit reports one, and never leave a stale Diff tab open.
@@ -251,7 +254,8 @@ function InspectorImpl({
     >
         <div className="inspector-body">
           {tool ? (
-            <section className="inspector-tool" aria-label="Selected tool">
+            <section className="inspector-tool" aria-label="Selected tool"
+              onKeyDown={(event) => toolKeys.current?.(event)}>
               <div className="inspector-tool-head">
                 <div className="inspector-tool-title-row">
                   <div className="row inspector-tool-name-row">
@@ -313,7 +317,9 @@ function InspectorImpl({
                 </button>
               </div>
 
-              <div className="inspector-panel">
+              {open && textActions && <InspectorFind actions={textActions} tool={tool}
+                pane={effectiveTab} body={body} keys={toolKeys} />}
+              <div ref={body} className="inspector-panel">
                 {effectiveTab === 'diff' && hasDiff && tool.diff ? (
                   <DiffView diff={tool.diff} />
                 ) : effectiveTab === 'arguments' ? (
@@ -350,6 +356,8 @@ function InspectorImpl({
                     )}
                     {tool.output.length > 0 && (
                       <pre
+                        data-inspector-output
+                        tabIndex={0}
                         className={`inspector-code mono${tool.isError ? ' is-error' : ''}`}
                       >
                         {tool.output}

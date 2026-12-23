@@ -1,0 +1,191 @@
+// @vitest-environment jsdom
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { MessageNav } from '../components/MessageNav';
+import { setFieldValue } from '../lib/fieldEdit';
+import * as find from '../lib/find';
+import { type PromptRow } from '../lib/messageNav';
+import { PROMPT_HEIGHT, PROMPT_WINDOW_THRESHOLD } from '../lib/messageNavWindow';
+
+const source = Array.from({ length: 510 }, (_, i): PromptRow => ({
+  number: i + 1, turnId: 'row-' + (i + 1), createdAt: 1700000000000 + i,
+  label: 'Request ' + (i + 1) + (i % 2 ? ' Élan' : ' initial') + ' · ' + 'x'.repeat(200) + ' Ref-' + (i + 1) + '!',
+}));
+const onPick = vi.fn();
+const onFull = vi.fn();
+const onDismiss = vi.fn();
+let root: Root;
+let container: HTMLDivElement;
+let resize: (() => void) | undefined;
+let disconnected: ReturnType<typeof vi.fn>;
+let height: number;
+
+const list = () => container.querySelector<HTMLElement>('[role=listbox]')!;
+const field = () => container.querySelector<HTMLInputElement>('[role=combobox]')!;
+const options = () => [...list().querySelectorAll<HTMLElement>('[role=option]')];
+const selected = () => document.getElementById(field().getAttribute('aria-activedescendant') ?? '');
+const key = (key: string, extra: KeyboardEventInit = {}) => {
+  const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...extra });
+  act(() => { field().dispatchEvent(event); });
+  return event.defaultPrevented;
+};
+const query = (text: string) => act(() => setFieldValue(field(), text, text.length));
+const scroll = (to: number) => act(() => {
+  list().scrollTop = to;
+  list().dispatchEvent(new Event('scroll'));
+});
+
+function show(count: number, { readingKeys = false, fork = false, reviewing = false } = {}) {
+  act(() => root.render(createElement(MessageNav, {
+    rows: source.slice(0, count), onPick, onDismiss, readingKeys,
+    fork: fork ? { total: count, reviewing, onFull } : undefined,
+  })));
+}
+
+beforeEach(() => {
+  height = 408;
+  disconnected = vi.fn();
+  resize = undefined;
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(fn: () => void) { resize = fn; }
+    observe(target: HTMLElement) {
+      Object.defineProperty(target, 'clientHeight', { get: () => height, configurable: true });
+      resize!();
+    }
+    disconnect = disconnected;
+  });
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  vi.clearAllMocks();
+});
+
+it('retains the flat list for assistive navigation and small result sets', () => {
+  show(PROMPT_WINDOW_THRESHOLD);
+  expect(options()).toHaveLength(PROMPT_WINDOW_THRESHOLD);
+  show(300, { readingKeys: true });
+  expect(options()).toHaveLength(300);
+  expect(selected()?.getAttribute('aria-setsize')).toBeNull();
+  expect(resize).toBeUndefined();
+  show(300);
+  expect(options().length).toBeLessThan(30);
+  const oldObserver = resize!;
+  show(300, { readingKeys: true });
+  expect(disconnected).toHaveBeenCalledOnce();
+  act(() => oldObserver());
+  expect(options()).toHaveLength(300);
+  expect(selected()?.textContent).toContain('Request ' + PROMPT_WINDOW_THRESHOLD);
+});
+
+it('spends excerpt work only on mounted rows, including after filtering and changing the selection', () => {
+  const format = vi.spyOn(find, 'findSnippet');
+  show(510);
+  expect(options().length).toBeLessThan(30);
+  expect(format.mock.calls.length).toBeLessThan(30);
+  expect(selected()?.getAttribute('aria-posinset')).toBe('1');
+  expect(selected()?.getAttribute('aria-setsize')).toBe('510');
+  format.mockClear();
+  query('élan');
+  expect(selected()?.getAttribute('aria-setsize')).toBe('255');
+  expect(selected()?.querySelector('mark')?.textContent).toBe('Élan');
+  expect(format.mock.calls.length).toBeLessThan(30);
+  format.mockClear();
+  key('ArrowDown');
+  expect(selected()?.textContent).toContain('Prompt 508 of 510 loaded');
+  expect(format).not.toHaveBeenCalled();
+  query('ref-27!');
+  expect(options()).toHaveLength(1);
+  expect(selected()?.querySelector('mark')?.textContent).toBe('Ref-27!');
+  key('Enter');
+  expect(onPick).toHaveBeenCalledExactlyOnceWith('row-27');
+  query('no matches');
+  expect(selected()).toBeNull();
+  expect(key('PageDown')).toBe(false);
+});
+
+it('pins a distant selection, retains the browsed row through incoming prompts and resizes, and accepts the actual clicked row', () => {
+  show(300);
+  const top = 145 * PROMPT_HEIGHT + 12;
+  scroll(top);
+  const original = selected();
+  expect(original?.textContent).toContain('Request 300');
+  expect(options()[1].getAttribute('aria-posinset')).toBe('140');
+  expect(options().length).toBeLessThan(30);
+  expect(list().querySelectorAll('[aria-selected=true]')).toHaveLength(1);
+  show(301);
+  expect(list().scrollTop).toBe(top + PROMPT_HEIGHT);
+  expect(selected()).toBe(original);
+  expect(selected()?.getAttribute('aria-posinset')).toBe('2');
+  expect(selected()?.getAttribute('aria-setsize')).toBe('301');
+  height = 156;
+  act(() => resize!());
+  expect(options().length).toBeLessThan(21);
+  expect(document.activeElement).toBe(field());
+  key('Enter');
+  expect(onPick).toHaveBeenCalledExactlyOnceWith('row-300');
+  const other = options().find(row => row.textContent?.includes('Prompt 155 of'));
+  expect(other).toBeTruthy();
+  act(() => other!.click());
+  expect(onPick).toHaveBeenLastCalledWith('row-155');
+});
+
+it('pages by the viewport with clamped edges, wraps only arrows and leaves composition and editing chords alone', () => {
+  show(240);
+  for (const keys of [{ ctrlKey: true }, { metaKey: true }, { altKey: true }, { shiftKey: true },
+    { isComposing: true }, { keyCode: 229 }]) expect(key('PageDown', keys)).toBe(false);
+  expect(key('Home')).toBe(false);
+  expect(key('End')).toBe(false);
+  act(() => { field().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
+  expect(key('PageDown')).toBe(false);
+  act(() => { field().dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+  const reveal = vi.fn();
+  selected()!.scrollIntoView = reveal;
+  scroll(80 * PROMPT_HEIGHT);
+  expect(key('PageUp')).toBe(true);
+  expect(reveal).toHaveBeenCalledOnce();
+  expect(selected()?.textContent).toContain('#240');
+  expect(key('PageDown')).toBe(true);
+  expect(selected()?.textContent).toContain('#230');
+  key('PageUp');
+  key('ArrowUp');
+  expect(selected()?.getAttribute('aria-posinset')).toBe('240');
+  key('PageDown');
+  expect(selected()?.getAttribute('aria-posinset')).toBe('240');
+  key('Enter');
+  expect(onPick).toHaveBeenCalledExactlyOnceWith('row-1');
+  key('ArrowDown');
+  expect(selected()?.getAttribute('aria-posinset')).toBe('1');
+});
+
+it('counts the full-session option once, hides it on search and returns to the clicked fork boundary after review', () => {
+  show(240, { fork: true });
+  expect(selected()?.textContent).toBe('Full session');
+  expect(selected()?.getAttribute('aria-setsize')).toBe('241');
+  key('PageDown');
+  expect(selected()?.textContent).toContain('Prompt 231 of 240');
+  key('PageUp');
+  key('Enter');
+  expect(onFull).toHaveBeenCalledOnce();
+  query('Request');
+  expect(selected()?.getAttribute('aria-setsize')).toBe('240');
+  scroll(170 * PROMPT_HEIGHT);
+  const option = options().find(item => item.textContent?.includes('Prompt 70 of'))!;
+  act(() => option.click());
+  expect(onPick).toHaveBeenCalledExactlyOnceWith('row-70');
+  show(240, { fork: true, reviewing: true });
+  key('Enter');
+  show(240, { fork: true });
+  expect(field().value).toBe('Request');
+  expect(field().getAttribute('aria-activedescendant')).toBe(selected()?.id);
+  expect(selected()?.textContent).toContain('Prompt 70 of 240');
+  expect(onPick).toHaveBeenCalledTimes(1);
+});

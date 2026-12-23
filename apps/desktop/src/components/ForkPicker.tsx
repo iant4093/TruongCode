@@ -25,10 +25,11 @@ function discard(ticket: string) {
 }
 
 export function ForkPicker({
-  menu, pickerKeymap, current, onDismiss, onCreate,
+  menu, pickerKeymap, readingKeys, current, onDismiss, onCreate,
 }: {
   menu: ForkMenu;
   pickerKeymap: EffectiveKeymap;
+  readingKeys?: boolean;
   current: () => boolean;
   onDismiss: () => void;
   onCreate: (review: ReviewedFork) => void;
@@ -102,7 +103,7 @@ export function ForkPicker({
   return (
     <>
       <div hidden={!!stage}>
-        <MessageNav pickerKeymap={pickerKeymap} rows={menu.rows} onDismiss={onDismiss}
+        <MessageNav pickerKeymap={pickerKeymap} readingKeys={readingKeys} rows={menu.rows} onDismiss={onDismiss}
           fork={{ total: menu.total, reviewing: !!stage, onFull: () => void prepare(menu.full) }}
           onPick={turn => void prepare(menu.choices.get(turn))} />
       </div>
