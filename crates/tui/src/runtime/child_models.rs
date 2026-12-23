@@ -217,6 +217,9 @@ impl ChildModelResolver for CatalogModels {
             "{} context · {} max output",
             model.context_window, model.max_output
         );
+        if model.supports_tools == Some(false) {
+            description.insert_str(0, "chat only, no tools · ");
+        }
         let (input, output) = (model.input_cost_per_mtok, model.output_cost_per_mtok);
         // Zero is also the default for absent prices in the frozen catalog.
         if input.is_finite() && output.is_finite() && input > 0.0 && output > 0.0 {

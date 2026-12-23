@@ -1760,6 +1760,7 @@ impl Runtime {
             || Arc::new(InMemoryFileTracker::new()),
             self.compaction_options(),
         )
+        .with_primary_mode_hint(root_mode.is_some())
         .with_primary_effort(reasoning_effort)
         .with_background_compaction(self.loaded.config.background_compaction)
         .with_subagent_depth(depth)

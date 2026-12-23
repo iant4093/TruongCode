@@ -793,12 +793,16 @@ pub struct AgentRunner {
     /// One-shot guard: titling is attempted at most once per runner.
     pub(crate) title_attempted: Arc<AtomicBool>,
     one_shot_titles: bool,
+    primary_mode_hint: bool,
     background_compaction: bool,
     pub(super) compaction: super::CompactionOptions,
     /// T55: mid-turn steering channel shared by clones of this runner.
     pub(crate) steer: Arc<SteerChannel>,
     pub(super) active_children: super::threads::ActiveChildren,
     delegation: super::delegation::Delegation,
+    /// The same instance as the registered tool, for read-only checkpoint
+    /// lookups. Never infer ownership from a tool name or a transcript.
+    pub(super) checkpoint_workers: Option<Arc<SubagentTool>>,
     nested_explore_steps: u32,
     pub(super) reserve_final_step: bool,
     pub(super) explore_budget: Option<Arc<super::delegation::ExploreBudget>>,
@@ -1054,6 +1058,7 @@ impl AgentRunner {
         let locks = Arc::new(MutationLocks::new());
         let active_children = super::threads::ActiveChildren::default();
         let delegation = super::delegation::Delegation::default();
+        let mut checkpoint_workers = None;
         // The built-in `subagent` tool is registered when Explore, General or
         // any custom subagent wiring is present. Explore keeps its own
         // provider/model; General gets the full parent toolset minus
@@ -1214,12 +1219,14 @@ impl AgentRunner {
                     snapshots: Arc::clone(&config.snapshots),
                     lsp_client: config.lsp_client.clone(),
                 };
-                config.tools.push(Arc::new(SubagentTool::new(
+                let workers = Arc::new(SubagentTool::new(
                     runtime,
                     resolver,
                     active_children.clone(),
                     delegation.clone(),
-                )));
+                ));
+                checkpoint_workers = Some(Arc::clone(&workers));
+                config.tools.push(workers);
             }
         }
         let mode = config.mode;
@@ -1233,15 +1240,26 @@ impl AgentRunner {
             todos: Arc::new(std::sync::Mutex::new(None)),
             title_attempted: Arc::new(AtomicBool::new(false)),
             one_shot_titles: false,
+            primary_mode_hint: false,
             background_compaction: false,
             compaction,
             steer: Arc::new(SteerChannel::new()),
             active_children,
             delegation,
+            checkpoint_workers,
             nested_explore_steps: 0,
             reserve_final_step: false,
             explore_budget: None,
         }
+    }
+
+    /// Identify a verified primary chat for the live Explore mode reminder.
+    /// This changes only the provider prompt. Child runners retain their
+    /// separate prompts, and all mode and permission checks stay independent.
+    #[must_use]
+    pub fn with_primary_mode_hint(mut self, primary: bool) -> Self {
+        self.primary_mode_hint = primary;
+        self
     }
 
     /// Override only this primary chat's effort. Child tools have already
@@ -1848,6 +1866,7 @@ impl AgentRunner {
             let step_number = steps;
             let assistant_id = Uuid::new_v4();
             let mut request = build_completion_request(config, &tool_definitions, &history);
+            super::request::describe_mode(&mut request, step_mode, self.primary_mode_hint);
             if let Some(active) = &mut goal {
                 active.describe(&mut request);
             }
@@ -1878,6 +1897,9 @@ impl AgentRunner {
                 &config.workspace_root,
                 &config.working_dir,
             );
+            if !report_only {
+                self.describe_checkpoint_work(&mut request, step_mode, assistant_id, &directory);
+            }
             directory.describe(&config.workspace_root, &mut request.system_prompt);
 
             let responses_replay = |part: &MessagePart| matches!(part, MessagePart::ProviderReplay(record) if record.provider == "openai_responses");
@@ -2051,6 +2073,19 @@ impl AgentRunner {
             .await;
             // Dropping the stream ends the in-flight provider request.
             drop(stream);
+            // A chat-only route must never buy a second step to answer an
+            // unsolicited tool request. Use normal interrupted-call handling
+            // to account for this step and keep the saved history paired.
+            let stop = if config.model.supports_tools == Some(false)
+                && matches!(stop, StreamStop::Done(_))
+                && accumulator.has_tool_calls()
+            {
+                StreamStop::Failed(crate::ProviderError::Unsupported {
+                    message: "This chat-only model returned a tool call. No tools ran. Choose a model with tool support to perform actions.".into(),
+                })
+            } else {
+                stop
+            };
             // The adapter can emit its document cache entry just before
             // Done. Cancellation or failure in that gap must not authorize
             // a later replay. Keep display-only reasoning origin markers.
@@ -2534,6 +2569,9 @@ impl AgentRunner {
     /// and custom registries must retain their explicitly selected tools.
     pub(super) fn tools_for_mode(&self, mode: AgentMode) -> Vec<Arc<dyn Tool>> {
         use crate::EditTools;
+        if self.config.model.supports_tools == Some(false) {
+            return Vec::new();
+        }
         let mut tools: Vec<_> = self
             .config
             .tools

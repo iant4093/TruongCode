@@ -234,8 +234,8 @@ pub use instructions::{
 };
 pub use loader::{load, load_with_working_dir, ConfigLoader, LoadedConfig};
 pub use model::{
-    catalog_for, load_model_catalog, merge_model_catalogs, parse_model_catalog, resolve_model,
-    ResolvedModel, BUNDLED_MODELS_TOML,
+    catalog_for, load_model_catalog, merge_model_catalogs, model_pricing_known,
+    parse_model_catalog, resolve_model, ResolvedModel, BUNDLED_MODELS_TOML,
 };
 pub use opencode_import::{
     load_opencode_mcp_import, parse_opencode_mcp_import, sanitize_url_for_display, strip_jsonc,

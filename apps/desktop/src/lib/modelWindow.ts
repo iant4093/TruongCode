@@ -3,7 +3,7 @@ import { mediaConflict, mediaLabel, type StagedMedia } from './inputMedia';
 
 // Small catalogs, filtered results and screen-reader navigation keep every
 // option mounted. The scrollable picker uses two single-line text rows, with
-// a third line only when there is a media label or attachment conflict.
+// a third line for chat-only routes, media labels and attachment conflicts.
 export const MODEL_WINDOW_THRESHOLD = 128;
 const OVERSCAN = 240;
 export interface ModelWindow {
@@ -19,7 +19,7 @@ export function modelWindows(groups: readonly { models: readonly ModelPickerRow[
     if (!group.folded) {
       for (const row of group.models) {
         const media = row.input_media;
-        const extra = media && (mediaLabel(media) || (staged && mediaConflict(media, staged)));
+        const extra = row.chatOnly || (media && (mediaLabel(media) || (staged && mediaConflict(media, staged))));
         offsets.push(offsets[offsets.length - 1] + (extra ? 60 : 44));
       }
     }

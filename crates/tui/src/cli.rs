@@ -2017,6 +2017,9 @@ async fn models_command(args: ModelsArgs) -> Result<i32, CliError> {
                 .iter()
                 .map(|model| ModelJson {
                     is_default: default_model == Some(model.id.as_str()),
+                    pricing_unknown: !opencode_integrations::config::model_pricing_known(
+                        &catalog, model,
+                    ),
                     model,
                 })
                 .collect(),
@@ -2048,28 +2051,37 @@ struct ModelJson<'a> {
     #[serde(flatten)]
     model: &'a ModelSpec,
     is_default: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pricing_unknown: bool,
 }
 
 fn format_models_table(catalog: &ModelCatalog, default_model: Option<&str>) -> String {
     if catalog.models.is_empty() {
         return String::from("No models found in the model catalog.\n");
     }
-    let headers = [
-        "DEFAULT",
-        "MODEL",
-        "PROVIDER",
-        "CONTEXT",
-        "OUTPUT",
-        "THINKING",
-        "CACHING",
-        "INPUT $/MTOK",
-        "OUTPUT $/MTOK",
-    ];
+    // Keep the established layout for catalogs without tool overrides.
+    let show_tools = catalog
+        .models
+        .iter()
+        .any(|model| model.supports_tools.is_some());
+    let mut headers = vec!["DEFAULT", "MODEL", "PROVIDER", "CONTEXT", "OUTPUT"];
+    if show_tools {
+        headers.push("TOOLS");
+    }
+    headers.extend(["THINKING", "CACHING", "INPUT $/MTOK", "OUTPUT $/MTOK"]);
     let rows: Vec<Vec<String>> = catalog
         .models
         .iter()
         .map(|model| {
-            vec![
+            let known = opencode_integrations::config::model_pricing_known(catalog, model);
+            let rate = |value: f64| {
+                if known {
+                    format!("{value:.2}")
+                } else {
+                    "unknown".to_owned()
+                }
+            };
+            let mut row = vec![
                 if default_model == Some(model.id.as_str()) {
                     "*".to_owned()
                 } else {
@@ -2082,11 +2094,17 @@ fn format_models_table(catalog: &ModelCatalog, default_model: Option<&str>) -> S
                 model.provider.clone(),
                 model.context_window.to_string(),
                 model.max_output.to_string(),
+            ];
+            if show_tools {
+                row.push(model.supports_tools.map_or("default", yes_no).to_owned());
+            }
+            row.extend([
                 yes_no(model.supports_thinking).to_owned(),
                 yes_no(model.supports_caching).to_owned(),
-                format!("{:.2}", model.input_cost_per_mtok),
-                format!("{:.2}", model.output_cost_per_mtok),
-            ]
+                rate(model.input_cost_per_mtok),
+                rate(model.output_cost_per_mtok),
+            ]);
+            row
         })
         .collect();
     let mut output = render_table(&headers, &rows);

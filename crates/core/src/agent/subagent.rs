@@ -1394,6 +1394,61 @@ impl SubagentTool {
         })
     }
 
+    fn role_visible(&self, role: &str, mode: crate::AgentMode) -> bool {
+        match role {
+            EXPLORE_AGENT => true,
+            GENERAL_AGENT => self.runtime.general.is_some() && !mode.is_read_only(),
+            name => self
+                .runtime
+                .custom
+                .iter()
+                .any(|c| c.name == name && (c.read_only || !mode.is_read_only())),
+        }
+    }
+
+    /// Metadata only. Never wait for a worker, consume a result, or expose
+    /// user-chosen labels, prompts or routes to the system prompt.
+    pub(super) fn checkpoint_threads(&self, ctx: &ToolContext) -> Vec<(Uuid, &'static str)> {
+        use super::delegation::State;
+        let mut ready = self.completed(ctx).unwrap_or_default();
+        ready.sort_unstable_by_key(|row| row.session_id);
+        let mut rows = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut accept = |id: Uuid| !id.is_nil() && id != ctx.session_id && seen.insert(id);
+        let guard = self.delegation.lock();
+        let turn = guard
+            .as_ref()
+            .filter(|turn| turn.parent == ctx.session_id && turn.workspace == ctx.workspace_root);
+        if let Some(turn) = turn {
+            for job in turn.jobs.values() {
+                if (ctx.agent_mode.is_read_only() && job.write_capable)
+                    || !self.role_visible(&job.role, ctx.agent_mode)
+                {
+                    continue;
+                }
+                if let Some(id) = job.session_id().filter(|id| accept(*id)) {
+                    let status = match &*job.progress.borrow() {
+                        State::Starting | State::Running(_) => "running",
+                        State::Done(_) => "ready to collect",
+                    };
+                    rows.push((id, status));
+                }
+            }
+        }
+        // The durable binding may already be complete while the background
+        // result is waiting to be collected. The live entry takes precedence.
+        for row in ready {
+            if turn.is_some_and(|turn| turn.jobs.contains_key(&row.label))
+                || !self.role_visible(&row.agent, ctx.agent_mode)
+                || !accept(row.session_id)
+            {
+                continue;
+            }
+            rows.push((row.session_id, "resumable"));
+        }
+        rows
+    }
+
     fn inventory(&self, ctx: &ToolContext, include_ids: bool) -> Result<ToolOutput, ToolError> {
         let ready = self.completed(ctx)?;
         // A completion may have been persisted just before its result
@@ -1406,16 +1461,7 @@ impl SubagentTool {
             model,
         } in ready
         {
-            let allowed = match role.as_str() {
-                EXPLORE_AGENT => true,
-                GENERAL_AGENT => self.runtime.general.is_some() && !ctx.agent_mode.is_read_only(),
-                name => self
-                    .runtime
-                    .custom
-                    .iter()
-                    .any(|c| c.name == name && (c.read_only || !ctx.agent_mode.is_read_only())),
-            };
-            if allowed {
+            if self.role_visible(&role, ctx.agent_mode) {
                 let route = model.map_or_else(String::new, |name| format!(" · model={name}"));
                 let id = if include_ids {
                     format!(" · sessionID={session_id}")

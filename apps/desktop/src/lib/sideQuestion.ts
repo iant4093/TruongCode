@@ -42,6 +42,24 @@ export function safeAsideAnswer(value: unknown): value is string {
     encoder.encode(value).length <= 32768 && !unsafe.test(value);
 }
 
+type Rates = Pick<AsidePreview, 'input_cost_per_mtok' | 'output_cost_per_mtok' | 'provider' | 'pricing_unknown'>;
+
+export function validReviewRates(rates: Rates): boolean {
+  return (rates.pricing_unknown === undefined || typeof rates.pricing_unknown === 'boolean') &&
+    [rates.input_cost_per_mtok, rates.output_cost_per_mtok].every((n) => Number.isFinite(n) && n >= 0);
+}
+
+/** Both approval dialogs display native evidence only. Older hosts with two
+ * zero rates cannot distinguish a verified free route from missing pricing. */
+export function reviewRates(rates: Rates): string {
+  const { input_cost_per_mtok: input, output_cost_per_mtok: output, pricing_unknown } = rates;
+  if (!validReviewRates(rates) || pricing_unknown ||
+      (input === 0 && output === 0 && (pricing_unknown !== false || rates.provider !== 'openrouter'))) {
+    return 'Catalog pricing is unavailable. Provider charges or plan limits may apply.';
+  }
+  return `Catalog rates per million tokens · $${input} input · $${output} output. Provider charges may vary.`;
+}
+
 /** Display the exact native body. Reject incomplete, malformed or off-owner
  * replies before showing any text, especially if excerpts were disabled. */
 export function validAsidePreview(
@@ -52,7 +70,7 @@ export function validAsidePreview(
       typeof preview.review_id !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(preview.review_id) ||
       !Number.isInteger(preview.excerpts) || preview.excerpts < 0 || preview.excerpts > (include ? 6 : 0) ||
       !Number.isInteger(preview.output_limit) || preview.output_limit < 1 || preview.output_limit > 1024 ||
-      ![preview.input_cost_per_mtok, preview.output_cost_per_mtok].every((n) => Number.isFinite(n) && n >= 0) ||
+      !validReviewRates(preview) ||
       !safeAsideAnswer(preview.body) || encoder.encode(preview.body).length > 8192) return false;
   const head = 'Side question: ' + JSON.stringify(question);
   if (!preview.excerpts) return preview.body === head;

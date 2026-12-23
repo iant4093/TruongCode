@@ -73,6 +73,7 @@ async fn only_a_reviewed_foreground_goal_runs_and_clear_needs_a_separate_current
     assert_eq!(review["provider"], "anthropic");
     assert_eq!(review["input_cost_per_mtok"], 1.0);
     assert_eq!(review["output_cost_per_mtok"], 2.0);
+    assert_eq!(review["pricing_unknown"], false);
     assert!((1..=50).contains(&review["max_checks"].as_u64().unwrap()));
     let approval = approve(&request, &review);
     assert!(invoke_ipc(&other, "approve_goal", approval.clone()).is_err());
@@ -275,6 +276,47 @@ async fn review_rejects_foreign_targets_hidden_text_non_interactive_or_stale_act
     assert!(read(&view, &snapshot)["goal"].is_null());
     assert!(provider.requests().is_empty());
     assert_eq!(db.load_messages(row.id).unwrap().len(), 1);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_goal_prepared_without_known_rates_cannot_start_after_the_price_changes() {
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let path = fixture.paths.model_catalog.as_ref().unwrap();
+    let paid = std::fs::read_to_string(path).unwrap();
+    let unknown = paid
+        .replacen("input_cost_per_mtok = 1.0", "input_cost_per_mtok = 0.0", 1)
+        .replacen(
+            "output_cost_per_mtok = 2.0",
+            "output_cost_per_mtok = 0.0",
+            1,
+        );
+    std::fs::write(path, &unknown).unwrap();
+    let (runtime, _) = start_runtime(&fixture).await;
+    let row = runtime.new_session().await.unwrap().session;
+    let snapshot = runtime.bootstrap().await.unwrap();
+    let request = start(&snapshot);
+    let args = serde_json::from_value(request["request"].clone()).unwrap();
+    let preview = json!(runtime.prepare_goal(args).await.unwrap());
+    assert_eq!(preview["pricing_unknown"], true);
+    assert_eq!(preview["input_cost_per_mtok"], 0.0);
+    assert_eq!(preview["output_cost_per_mtok"], 0.0);
+    let approval = approve(&request, &preview)["approval"].clone();
+    std::fs::write(path, paid).unwrap();
+    assert!(runtime
+        .approve_goal(serde_json::from_value(approval.clone()).unwrap())
+        .await
+        .is_err());
+    std::fs::write(path, unknown).unwrap();
+    assert!(runtime
+        .approve_goal(serde_json::from_value(approval).unwrap())
+        .await
+        .is_err());
+    let db = SqliteRepository::open(import_file_path(&fixture)).unwrap();
+    assert!(db.load_messages(row.id).unwrap().is_empty());
+    assert!(provider.requests().is_empty());
     runtime.shutdown().await;
     provider.shutdown().await;
 }

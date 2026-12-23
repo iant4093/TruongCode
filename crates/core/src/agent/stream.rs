@@ -53,6 +53,10 @@ impl StepAccumulator {
         Self::default()
     }
 
+    pub(super) fn has_tool_calls(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     /// Apply one non-terminal stream chunk and publish live delta events.
     ///
     /// `Done` is handled by [`consume_provider_stream`]; if it reaches this

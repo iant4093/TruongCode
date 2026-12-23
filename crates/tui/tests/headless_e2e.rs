@@ -98,6 +98,7 @@ fn shipped_model() -> ModelSpec {
         reasoning_efforts: None,
         retired_replacement: None,
         input_media: None,
+        supports_tools: None,
         edit_tools: None,
         supports_caching: true,
         input_cost_per_mtok: 3.0,

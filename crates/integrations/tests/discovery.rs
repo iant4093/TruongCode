@@ -290,3 +290,28 @@ async fn configured_completion_paths_share_the_preview_and_keep_gateway_aliases(
         );
     }
 }
+
+#[tokio::test]
+async fn openai_reasoning_effort_parameter_counts_without_overriding_explicit_unsupported() {
+    let (base, task) = mock(vec![reply(
+        200,
+        json!({"data":[
+            {"id":"a","supported_parameters":["reasoning_effort"]},
+            {"id":"b","supported_parameters":["reasoning_effort"],"supports_reasoning":false},
+            {"id":"c","supported_parameters":[]},
+            {"id":"d"}
+        ]}),
+    )])
+    .await;
+    let result = discover(&base, Format::OpenAi, None).await.unwrap();
+    assert_eq!(task.await.unwrap().len(), 1);
+    assert_eq!(
+        result
+            .models
+            .iter()
+            .map(|m| m.reasoning)
+            .collect::<Vec<_>>(),
+        [Some(true), Some(false), Some(false), None]
+    );
+    assert!(result.models[0].efforts.is_none());
+}

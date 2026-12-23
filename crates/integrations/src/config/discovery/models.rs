@@ -138,9 +138,9 @@ fn project(id: &str, row: &Value, info: &Value, key: &str) -> DiscoveredModel {
             .as_array()
             .map(|m| m.iter().any(|v| v == feature))
     };
-    let reasoning = info["supports_reasoning"]
-        .as_bool()
-        .or_else(|| parameter("reasoning"));
+    let reasoning = info["supports_reasoning"].as_bool().or_else(|| {
+        parameter("reasoning").map(|flag| flag || parameter("reasoning_effort") == Some(true))
+    });
     DiscoveredModel {
         id: id.to_owned(),
         upstream,

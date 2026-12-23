@@ -17,6 +17,8 @@
 use std::collections::{HashMap, HashSet};
 
 mod gateway;
+mod model_settings;
+pub use model_settings::CustomModelSettings;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -95,6 +97,9 @@ pub struct SetupModel {
     /// Known file support at the active endpoint, omitted for custom routes without rules.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_media: Option<opencode_core::InputMedia>,
+    /// Whether the model accepts tool calls, if reported and approved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_tools: Option<bool>,
     /// Context window size in tokens.
     pub context_window: u32,
     /// Whether this model exposes reasoning variants (badge in the picker).
@@ -526,13 +531,14 @@ where
                 label: model_label(&model.id),
                 retired_replacement: model.retired_replacement.clone(),
                 input_media: model.input_media.clone(),
+                supports_tools: model.supports_tools,
                 context_window: model.context_window,
                 reasoning: model.supports_reasoning_effort(),
                 // OpenCode's zero-cost catalog entries are only free inside
                 // OpenCode; this app needs an OpenCode key/plan for them, so
                 // they must never carry the Free badge. OpenRouter free routes
                 // genuinely work with the user's own OpenRouter key.
-                free: provider.id != "opencode"
+                free: opencode_integrations::config::model_pricing_known(&catalog, model)
                     && model.input_cost_per_mtok == 0.0
                     && model.output_cost_per_mtok == 0.0,
             })
@@ -818,6 +824,10 @@ pub struct CustomProviderInput {
     /// Optional context window for every model (default 128000).
     #[serde(default)]
     pub context_window: Option<u32>,
+    /// Reviewed per-model limits for selected wire IDs. Every value is
+    /// validated independently from the provider's discovery response.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_settings: Vec<CustomModelSettings>,
 }
 
 /// Validated custom provider ready to write into the user catalog.
@@ -962,24 +972,13 @@ pub fn prepare_custom_provider(
         base_url: base_url.clone(),
         api_key_env: api_key_env.clone(),
     };
-    let max_output = (context_window / 4).clamp(1024, 32_768);
-    let specs: Vec<ModelSpec> = catalog_ids
-        .into_iter()
-        .map(|model_id| ModelSpec {
-            id: model_id,
-            provider: id.clone(),
-            context_window,
-            max_output,
-            supports_thinking: false,
-            reasoning_efforts: None,
-            retired_replacement: None,
-            input_media: None,
-            edit_tools: None,
-            supports_caching: false,
-            input_cost_per_mtok: 0.0,
-            output_cost_per_mtok: 0.0,
-        })
-        .collect();
+    let specs = model_settings::build_specs(
+        &id,
+        &model_ids,
+        catalog_ids,
+        context_window,
+        &input.model_settings,
+    )?;
 
     let new_endpoint = user.provider(&id).is_none_or(|previous| {
         previous.kind != spec.kind
@@ -1814,6 +1813,7 @@ shell = "deny"
             api_key: None,
             model_ids: model_ids.iter().map(|id| (*id).to_owned()).collect(),
             context_window: None,
+            model_settings: Vec::new(),
         }
     }
 
@@ -2019,6 +2019,146 @@ shell = "deny"
             prepare_custom_provider(&paths, &bundled, &bad_context).expect_err("bad context");
         assert!(error.contains("1,024"), "{error}");
         // Validation never writes the overlay.
+        assert!(!paths.user_model_catalog().exists());
+    }
+
+    #[test]
+    fn reviewed_gateway_constraints_are_bound_to_the_wire_id_across_aliases_and_reload() {
+        use opencode_core::{ImageInput, PdfInput};
+        use serde_json::json;
+        let (_root, workspace, paths) = workspace_fixture();
+        let bundled = load_model_catalog(None).unwrap();
+        let input = serde_json::from_value::<CustomProviderInput>(json!({
+            "id":"reviewed", "baseUrl":"https://example.test/v1","apiKey":"never-serialize",
+            "modelIds":["gpt-6.3-astra", "vendor/direct", "manual", "default-reasoning", "levels"],
+            "contextWindow": 40_000,
+            "modelSettings":[
+              {"id":"vendor/direct","contextWindow":8192,"tools":false,"vision":false,
+               "pdf":false,"reasoning":false},
+              {"id":"levels","efforts":["low","xhigh"]},
+              {"id":"default-reasoning","reasoning":true},
+              {"id":"gpt-6.3-astra","contextWindow":262144,"maxOutput":32768,
+               "tools":true,"vision":true,"pdf":true,"reasoning":true,"efforts":["high","minimal"]}
+            ]
+        }))
+        .unwrap();
+        let prepared = prepare_custom_provider(&paths, &bundled, &input).unwrap();
+        assert!(!prepared.serialized.contains("never-serialize"));
+        assert!(!paths.user_model_catalog().exists());
+        fs::create_dir_all(&paths.global_config_dir).unwrap();
+        fs::write(paths.user_model_catalog(), &prepared.serialized).unwrap();
+        let catalog = catalog_for(&paths).unwrap();
+        assert_eq!(
+            catalog.model("gpt-6.3-astra"),
+            bundled.model("gpt-6.3-astra")
+        );
+        let active = catalog.model("reviewed/gpt-6.3-astra").unwrap();
+        assert_eq!(
+            (active.context_window, active.max_output),
+            (262_144, 32_768)
+        );
+        assert_eq!(active.supports_tools, Some(true));
+        assert!(active.supports_thinking);
+        assert_eq!(
+            active.reasoning_efforts(),
+            [ReasoningEffort::Minimal, ReasoningEffort::High]
+        );
+        assert_eq!(
+            active.input_media.as_ref().unwrap().pdf,
+            Some(PdfInput::Gateway)
+        );
+        assert!(active
+            .input_media
+            .as_ref()
+            .unwrap()
+            .images
+            .as_ref()
+            .unwrap()
+            .contains(&ImageInput::Webp));
+        let direct = catalog.model("vendor/direct").unwrap();
+        assert_eq!((direct.context_window, direct.max_output), (8192, 2048));
+        assert_eq!(direct.supports_tools, Some(false));
+        assert!(!direct
+            .input_media
+            .as_ref()
+            .unwrap()
+            .permits_image("image/png"));
+        assert_eq!(
+            direct.input_media.as_ref().unwrap().pdf,
+            Some(PdfInput::Unsupported)
+        );
+        let dto = crate::dto::ModelDto::from(direct);
+        assert_eq!(dto.supports_tools, Some(false));
+        assert!(dto.pricing_unknown);
+        let manual = catalog.model("manual").unwrap();
+        assert_eq!((manual.context_window, manual.max_output), (40_000, 10_000));
+        assert_eq!(manual.supports_tools, None);
+        assert_eq!(manual.input_media, None);
+        assert_eq!(manual.reasoning_efforts, None);
+        let defaults = catalog.model("default-reasoning").unwrap();
+        assert!(defaults.supports_thinking);
+        assert!(defaults.reasoning_efforts().is_empty());
+        let levels = catalog.model("levels").unwrap();
+        assert!(levels.supports_thinking);
+        assert_eq!(
+            levels.reasoning_efforts(),
+            [ReasoningEffort::Low, ReasoningEffort::XHigh]
+        );
+        let info = build_setup_info(&paths, &workspace, |_| None).unwrap();
+        let provider = info
+            .providers
+            .iter()
+            .find(|item| item.id == "reviewed")
+            .unwrap();
+        assert!(!provider.models.iter().any(|item| item.free));
+        assert_eq!(
+            provider
+                .models
+                .iter()
+                .find(|item| item.id == "vendor/direct")
+                .unwrap()
+                .supports_tools,
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn reviewed_gateway_settings_reject_invalid_limits_unselected_ids_billing_and_routing() {
+        use serde_json::json;
+        let (_root, _workspace, paths) = workspace_fixture();
+        let bundled = load_model_catalog(None).unwrap();
+        let mut input = custom_input("mine", "https://example.test/v1", &["a", "b"]);
+        for value in [
+            json!([{"id":"b","tools":true},{"id":"b","tools":false}]),
+            json!([{"id":"unticked","tools":true}]),
+            json!([{"id":" a","tools":true}]),
+            json!([{"id":"mine/a","tools":true}]),
+            json!([{"id":"a","contextWindow":1023}]),
+            json!([{"id":"a","contextWindow":10_000_001}]),
+            json!([{"id":"a","maxOutput":0}]),
+            json!([{"id":"a","maxOutput":128_001}]),
+            json!([{"id":"a","contextWindow":10_000_000,"maxOutput":1_000_001}]),
+            json!([{"id":"a","contextWindow":4096,"maxOutput":4097}]),
+            json!([{"id":"a","reasoning":false,"efforts":["low"]}]),
+            json!([{"id":"a","efforts":["low","low"]}]),
+            json!([{"id":"a","efforts":["persistent"]}]),
+        ] {
+            input.model_settings = serde_json::from_value(value.clone()).unwrap();
+            assert!(
+                prepare_custom_provider(&paths, &bundled, &input).is_err(),
+                "{value}"
+            );
+        }
+        for value in [
+            json!({"id":"a","outputCostPerMtok":1}),
+            json!({"id":"a","baseUrl":"https://example.test"}),
+            json!({"id":"a","apiKey":"private"}),
+            json!({"id":"a","upstream":"unselected"}),
+            json!({"id":"a","efforts":["malformed"]}),
+            json!({"id":"a","maxOutput":1.5}),
+        ] {
+            assert!(serde_json::from_value::<CustomModelSettings>(value).is_err());
+        }
         assert!(!paths.user_model_catalog().exists());
     }
 

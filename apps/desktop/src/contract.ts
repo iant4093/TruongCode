@@ -678,6 +678,9 @@ export interface ContextPolicy {
 }
 
 export interface ModelDto {
+  supports_tools?: boolean | null;
+  /** A zero in a cost field may instead mean an unpublished price. */
+  pricing_unknown?: boolean;
   /** The provider counts cache tokens within its input total. */
   cache_in_input?: boolean;
   input_media?: InputMedia;
@@ -1069,6 +1072,7 @@ export type KeySource = 'environment' | 'stored' | 'missing';
 
 /** One model offered by a provider in the onboarding model picker. */
 export interface SetupModel {
+  supports_tools?: boolean | null;
   input_media?: InputMedia;
   id: string;
   label: string;
@@ -1113,6 +1117,18 @@ export interface SetupInfo {
   providers: SetupProvider[];
 }
 
+/** Explicitly reviewed gateway capabilities for one remote model ID. */
+export interface CustomModelSettings {
+  id: string;
+  contextWindow?: number | null;
+  maxOutput?: number | null;
+  tools?: boolean | null;
+  vision?: boolean | null;
+  pdf?: boolean | null;
+  reasoning?: boolean | null;
+  efforts?: ReasoningEffort[] | null;
+}
+
 /**
  * Custom OpenAI-compatible provider saved into the user model catalog (T7).
  * `id` is a lowercase slug that must not collide with a bundled provider; the
@@ -1127,6 +1143,7 @@ export interface CustomProviderInput {
   modelIds: string[];
   /** Default 128000 tokens when omitted. */
   contextWindow?: number | null;
+  modelSettings?: CustomModelSettings[];
 }
 
 /** One read-only gateway lookup. The host only uses a key supplied here. */
@@ -1582,6 +1599,7 @@ export interface GoalPreview {
   provider: string;
   model: string;
   max_checks: number;
+  pricing_unknown?: boolean;
   input_cost_per_mtok: number;
   output_cost_per_mtok: number;
 }
@@ -1628,6 +1646,7 @@ export interface AsidePreview {
   body: string;
   excerpts: number;
   output_limit: number;
+  pricing_unknown?: boolean;
   input_cost_per_mtok: number;
   output_cost_per_mtok: number;
 }

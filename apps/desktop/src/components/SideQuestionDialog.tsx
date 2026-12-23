@@ -4,7 +4,7 @@ import { askAside, cancelAside, prepareAside, type AsidePreview } from '../contr
 import { copyToClipboard } from '../lib/clipboard';
 import { useDialogKeyboard } from '../lib/dialogKeyboard';
 import {
-  asideFailure, questionError, safeAsideAnswer, validAsidePreview, type SideQuestion,
+  asideFailure, questionError, reviewRates, safeAsideAnswer, validAsidePreview, type SideQuestion,
 } from '../lib/sideQuestion';
 import { getContextMenuRequest } from './ContextMenu';
 
@@ -174,8 +174,7 @@ export function SideQuestionDialog({ session, current, onClose }: Props) {
             <>
               <strong>{preview.provider} · {preview.model}</strong>
               <p>Standard request · up to {preview.output_limit.toLocaleString()} output tokens</p>
-              <p>Catalog rates per million tokens · &#36;{preview.input_cost_per_mtok} input · &#36;{preview.output_cost_per_mtok} output.
-                Provider charges may vary.</p>
+              <p>{reviewRates(preview)}</p>
               <p>{preview.excerpts ? preview.excerpts + (preview.excerpts === 1 ? ' chat excerpt' : ' chat excerpts')
                 : include ? 'No eligible excerpts. Only your question will be sent.' : 'Question only'}</p>
               <pre aria-label="Exact text to send">{preview.body}</pre>

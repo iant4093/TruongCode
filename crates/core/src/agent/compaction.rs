@@ -38,6 +38,7 @@ mod early;
 mod native;
 mod reduce;
 mod retention;
+mod work;
 pub use budget::CompactionBuffer;
 
 use std::sync::Arc;
@@ -176,6 +177,7 @@ pub const COMPACTION_SYSTEM_PROMPT: &str = "You summarize a coding assistant's c
 the work without the full transcript. Write a concise Markdown summary with the sections: Goal and \
 requirements, Decisions and findings, Files read or changed (with paths), Commands run and their outcomes, \
 Open tasks and next steps. Preserve exact file paths, identifiers, error messages and user constraints. \
+Summarize delegated findings, but omit live job status and worker handles. The host supplies them separately. \
 Do not call tools. Return only the summary text, with no preamble or commentary.";
 
 /// Final user instruction appended to the conversation shown to the summarizer.

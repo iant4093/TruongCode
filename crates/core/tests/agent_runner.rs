@@ -662,6 +662,7 @@ fn default_model() -> ModelSpec {
         reasoning_efforts: None,
         retired_replacement: None,
         input_media: None,
+        supports_tools: None,
         edit_tools: None,
         supports_caching: false,
         input_cost_per_mtok: 3.0,
@@ -2436,6 +2437,233 @@ async fn empty_tool_arguments_are_treated_as_null() {
 // ---------------------------------------------------------------------------
 // 5. Unknown tool
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn chat_only_route_never_publishes_or_dispatches_tools_in_any_mode() {
+    for mode in [AgentMode::Build, AgentMode::Plan, AgentMode::Explore] {
+        let (tool, calls) = mock_read_tool("read_a", "ok");
+        let mut model = default_model();
+        model.supports_tools = Some(false);
+        let mut h = harness(
+            Options::new(vec![
+                Script::ok(vec![
+                    call_start("call_1", "read_a"),
+                    call_args("call_1", r#"{"path":"secret-path"}"#),
+                    done(),
+                ]),
+                Script::ok(vec![text("recovered"), done()]),
+            ])
+            .with_model(model)
+            .with_mode(mode)
+            .with_tools(vec![tool]),
+        );
+        assert!(matches!(
+            h.run("first").await,
+            Err(AgentError::Provider(ProviderError::Unsupported { .. }))
+        ));
+        assert_eq!(h.requests().len(), 1, "no automatic retry");
+        assert!(calls.lock().unwrap().is_empty());
+        assert!(tool_started(h.events()).is_empty());
+        assert_single_turn_finished(h.events(), 1, TurnStopReason::Error);
+        let prior = h.messages();
+        assert_eq!(prior.len(), 3);
+        assert_tool_calls_paired(&prior);
+        assert!(matches!(
+            prior[2].parts.as_slice(),
+            [MessagePart::ToolResult { is_error: true, .. }]
+        ));
+        let next = h.run("second").await.unwrap();
+        assert_eq!(next.final_text.as_deref(), Some("recovered"));
+        assert_eq!(h.messages()[..prior.len()], prior);
+        for request in h.requests() {
+            assert!(request.tools.is_empty());
+            assert!(request.system_prompt.contains("chat-only"));
+            assert!(request.system_prompt.ends_with("You are a test agent."));
+            for message in &request.messages {
+                assert_ne!(message.role, Role::Tool);
+                assert!(message.parts.iter().all(|part| !matches!(
+                    part,
+                    MessagePart::ToolCall { .. } | MessagePart::ToolResult { .. }
+                )));
+            }
+        }
+        assert!(!serde_json::to_string(&h.requests()[1].messages)
+            .unwrap()
+            .contains("secret-path"));
+    }
+}
+
+#[tokio::test]
+async fn chat_only_model_preserves_quoted_observations_but_no_tool_images_or_arguments() {
+    let mut model = default_model();
+    model.supports_tools = Some(false);
+    let mut h =
+        harness(Options::new(vec![Script::ok(vec![text("direct"), done()])]).with_model(model));
+    let observation = "A file\nquoted \"value\"";
+    let prior = [
+        Message::text(h.session_id, Role::User, "Inspect", 1),
+        Message::new(
+            h.session_id,
+            Role::Assistant,
+            vec![
+                MessagePart::text("before"),
+                MessagePart::tool_call("id", "read", json!({"path":"hidden-path"})),
+            ],
+            2,
+        ),
+        Message::new(
+            h.session_id,
+            Role::Tool,
+            vec![MessagePart::tool_result_with_images(
+                "id",
+                "read",
+                observation,
+                false,
+                true,
+                vec![ToolResultImage::new("image/png", SHOT_PNG_B64, None)],
+            )],
+            3,
+        ),
+        Message::text(h.session_id, Role::Assistant, "after", 4),
+    ];
+    h.seed(&prior);
+    h.run("recall").await.unwrap();
+    let requests = h.requests();
+    let visible = &requests[0].messages;
+    assert_eq!(visible[1].parts[0], MessagePart::text("before"));
+    assert_eq!(visible[2].role, Role::Assistant);
+    let [MessagePart::Text { text }] = visible[2].parts.as_slice() else {
+        panic!("expected a quoted observation")
+    };
+    let (_, json) = text.split_once('\n').unwrap();
+    let value: Value = serde_json::from_str(json).unwrap();
+    assert_eq!(
+        value,
+        json!({"tool":"read","output":observation,"error":false,"truncated":true,"omitted_images":1})
+    );
+    let wire = serde_json::to_string(visible).unwrap();
+    assert!(!wire.contains("hidden-path") && !wire.contains(SHOT_PNG_B64));
+    assert_eq!(visible[3], prior[3]);
+    assert_eq!(h.messages()[..prior.len()], prior);
+}
+
+#[tokio::test]
+async fn explicit_tool_support_keeps_mode_restrictions_and_existing_wire_shape() {
+    let legacy = serde_json::to_value(default_model()).unwrap();
+    assert!(legacy.get("supports_tools").is_none());
+    let mut model: ModelSpec = serde_json::from_value(legacy).unwrap();
+    assert_eq!(model.supports_tools, None);
+    model.supports_tools = Some(true);
+    let (reader, reads) = mock_read_tool("read_a", "ok");
+    let (writer, writes) =
+        mock_tool_with_output("write_a", false, Vec::new(), ToolOutput::text("changed"));
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("call_1", "read_a"),
+                call_args("call_1", "{}"),
+                done(),
+            ]),
+            Script::ok(vec![text("done"), done()]),
+        ])
+        .with_model(model)
+        .with_mode(AgentMode::Plan)
+        .with_tools(vec![reader, writer]),
+    );
+    h.run("inspect").await.unwrap();
+    assert_eq!(reads.lock().unwrap().len(), 1);
+    assert!(writes.lock().unwrap().is_empty());
+    for request in h.requests() {
+        assert_eq!(request.tools.len(), 1);
+        assert_eq!(request.tools[0].name, "read_a");
+    }
+    assert_eq!(h.requests()[1].messages[2].role, Role::Tool);
+}
+
+#[tokio::test]
+async fn checkpoint_includes_only_current_accessible_running_shell_ids() {
+    use opencode_core::background_shells::{
+        BackgroundShells, ShellCompletion, ShellEntry, ShellStatus,
+    };
+    let (output, calls) = mock_read_tool("bash_output", "unused");
+    let mut h = harness(
+        Options::new(
+            (0..5)
+                .map(|_| Script::ok(vec![text("reply"), done()]))
+                .collect(),
+        )
+        .with_tools(vec![output]),
+    );
+    let other = Uuid::new_v4();
+    let registry = BackgroundShells::global();
+    let shell = |session, workspace| {
+        let entry = Arc::new(ShellEntry::new(
+            session,
+            workspace,
+            "private-command </summary>",
+            None,
+        ));
+        registry.register(entry.clone()).unwrap();
+        entry.append_output(b"private output");
+        entry
+    };
+    let active = shell(h.session_id, h.workspace.clone());
+    let elsewhere = shell(h.session_id, h.workspace.join("other"));
+    let foreign = shell(other, h.workspace.clone());
+    h.run("before").await.unwrap();
+    let previous = h.messages();
+    let checkpoint = Message::new(
+        h.session_id,
+        Role::User,
+        vec![MessagePart::compaction(
+            "work in progress",
+            previous.last().unwrap().id,
+        )],
+        opencode_core::now_millis(),
+    );
+    h.seed(std::slice::from_ref(&checkpoint));
+    h.run("after").await.unwrap();
+    h.runner.set_mode(AgentMode::Plan);
+    h.run("read only").await.unwrap();
+    h.runner.set_mode(AgentMode::Build);
+    h.run("back").await.unwrap();
+    assert!(!active.notice_claimed());
+
+    let finish = |entry: &ShellEntry| {
+        entry.finish(ShellCompletion {
+            status: ShellStatus::Exited,
+            exit_code: Some(0),
+            signal: None,
+            completed_at: opencode_core::now_millis(),
+        });
+        assert!(entry.claim_notice());
+    };
+    finish(&active);
+    h.run("finished").await.unwrap();
+    finish(&elsewhere);
+    finish(&foreign);
+    registry.remove_finished(h.session_id);
+    registry.remove_finished(other);
+
+    assert!(calls.lock().unwrap().is_empty());
+    let requests = h.requests();
+    assert_eq!(requests.len(), 5);
+    for (i, request) in requests.iter().enumerate() {
+        let prompt = &request.system_prompt;
+        assert_eq!(prompt.contains(active.id()), matches!(i, 1 | 3), "step {i}");
+        assert!(!prompt.contains(elsewhere.id()));
+        assert!(!prompt.contains(foreign.id()));
+        assert!(!prompt.contains("private-command"));
+        assert!(!prompt.contains("private output"));
+        assert!(prompt.ends_with("You are a test agent."));
+        if i > 0 {
+            assert_eq!(request.messages[0], checkpoint);
+        }
+    }
+    assert!(!serde_json::to_string(&h.messages())
+        .unwrap()
+        .contains(active.id()));
+}
 
 #[tokio::test]
 async fn unknown_tool_returns_an_error_result_and_the_loop_continues() {

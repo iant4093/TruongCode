@@ -26,6 +26,17 @@ it('indexes compact and labelled rows in rendered order, omitting folded groups 
   expect(modelWindowIndices(layout[2], [0, 0], 2, 1)).toEqual([0]);
 });
 
+it('allocates one extra line for chat-only models even when media hints share it', () => {
+  const models = [
+    model({ id: 'first', provider: 'custom', supports_tools: false }),
+    model({ id: 'second', provider: 'custom', supports_tools: false, input_media: { pdf: 'gateway' } }),
+    model({ id: 'third', provider: 'custom', supports_tools: null }),
+  ];
+  const result = buildModelPicker(models, { currentModelId: 'first', favouriteIds: [], hiddenIds: [], query: '' });
+  const { groups } = browseModelGroups(result, new Set(), null);
+  expect(modelWindows(groups)).toEqual([{ first: 0, offsets: [0, 60, 120, 164] }]);
+});
+
 it('bounds visible work as the catalog grows and keeps disjoint focus pins in document order', () => {
   const offsets = Array.from({ length: 20_001 }, (_, i) => Math.floor(i / 2) * 104 + (i % 2 ? 44 : 0));
   const layout = { first: 40, offsets };

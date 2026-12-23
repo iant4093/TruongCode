@@ -4,10 +4,10 @@ use std::sync::{atomic::Ordering, Arc, Weak};
 
 use opencode_core::{
     agent::{AuxiliaryKind, AuxiliaryMeter},
-    Role,
+    ModelCatalog, ModelSpec, Role,
 };
 use opencode_integrations::{
-    config::{catalog_for, load_config, load_custom_agents, AuthRevision},
+    config::{catalog_for, load_config, load_custom_agents, model_pricing_known, AuthRevision},
     env_secrets::EnvSecretStore,
 };
 use opencode_storage::repository::ChatWindowMessage;
@@ -49,8 +49,27 @@ pub(crate) struct Preview {
     pub body: String,
     pub excerpts: usize,
     pub output_limit: u32,
-    pub input_cost_per_mtok: f64,
-    pub output_cost_per_mtok: f64,
+    #[serde(flatten)]
+    rates: ReviewedRates,
+}
+
+/// Bind the displayed rates and their provenance to the one-use review.
+/// A zero can mean an unpriced gateway or a plan, even for a familiar ID.
+#[derive(Clone, Copy, PartialEq, Serialize)]
+pub(super) struct ReviewedRates {
+    input_cost_per_mtok: f64,
+    output_cost_per_mtok: f64,
+    pricing_unknown: bool,
+}
+
+impl ReviewedRates {
+    pub(super) fn new(catalog: &ModelCatalog, model: &ModelSpec) -> Self {
+        Self {
+            input_cost_per_mtok: model.input_cost_per_mtok,
+            output_cost_per_mtok: model.output_cost_per_mtok,
+            pricing_unknown: !model_pricing_known(catalog, model),
+        }
+    }
 }
 
 struct Question {
@@ -194,6 +213,7 @@ impl Target {
 #[derive(PartialEq)]
 struct Stamp {
     directory: WorkspaceDirectory,
+    rates: ReviewedRates,
     route: Route,
     auth: Option<AuthRevision>,
     rules: Vec<PermissionRule>,
@@ -335,6 +355,7 @@ impl Read {
         Ok((
             Stamp {
                 directory,
+                rates: ReviewedRates::new(&loaded.catalog, &self.runner.config().model),
                 route,
                 auth,
                 rules,
@@ -560,8 +581,7 @@ impl AppRuntime {
             body: stamp.body.to_string(),
             excerpts: stamp.excerpts,
             output_limit: limits(model).1,
-            input_cost_per_mtok: model.input_cost_per_mtok,
-            output_cost_per_mtok: model.output_cost_per_mtok,
+            rates: stamp.rates,
         };
         state.aside.as_mut().ok_or(STALE)?.phase =
             Phase::Reviewed(Box::new(Review { question, stamp }));
@@ -658,5 +678,36 @@ impl AppRuntime {
             return true;
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod pricing_tests {
+    use super::*;
+    use opencode_integrations::config::load_model_catalog;
+    use serde_json::json;
+
+    #[test]
+    fn reviewed_zero_prices_bind_the_exact_route_without_exposing_its_endpoint() {
+        let mut catalog = load_model_catalog(None).unwrap();
+        let model = catalog.model("openrouter/free").unwrap().clone();
+        let verified = ReviewedRates::new(&catalog, &model);
+        let wire =
+            json!({"input_cost_per_mtok":0.0, "output_cost_per_mtok":0.0, "pricing_unknown":false});
+        assert_eq!(json!(verified), wire);
+        let provider = catalog
+            .providers
+            .iter_mut()
+            .find(|p| p.id == "openrouter")
+            .unwrap();
+        provider.base_url = "https://private.test/v1".into();
+        let unverified = ReviewedRates::new(&catalog, &model);
+        assert!(unverified != verified);
+        assert_eq!(
+            json!(unverified),
+            json!({
+                "input_cost_per_mtok":0.0, "output_cost_per_mtok":0.0, "pricing_unknown":true,
+            })
+        );
     }
 }

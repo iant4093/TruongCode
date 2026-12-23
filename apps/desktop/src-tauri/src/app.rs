@@ -11180,6 +11180,10 @@ fn models(runtime: &Runtime) -> Vec<ModelDto> {
         .catalog
         .selectable_models()
         .map(|model| ModelDto {
+            pricing_unknown: !opencode_integrations::config::model_pricing_known(
+                &runtime.loaded.catalog,
+                model,
+            ),
             supports_fast: runtime.supports_fast_model(model),
             cache_in_input: runtime
                 .loaded

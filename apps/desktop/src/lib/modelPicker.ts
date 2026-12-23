@@ -22,6 +22,7 @@ export const MODEL_PICKER_FAVOURITES_TITLE = 'Favourites';
 
 export interface ModelPickerRow {
   input_media?: ModelDto['input_media'];
+  chatOnly?: boolean;
   /** Raw catalog id (`set_model` value). */
   id: string;
   /** Friendly display name (`OpenRouter / Muse Ember 1.1 Free` row → `Muse Ember 1.1 Free`). */
@@ -79,9 +80,11 @@ export interface ModelPickerInput {
 export function isFreeModel(
   model: Pick<ModelDto, 'input_cost_per_mtok' | 'output_cost_per_mtok'> & {
     provider?: string;
+    pricing_unknown?: boolean;
   },
 ): boolean {
-  return model.provider !== 'opencode' && model.input_cost_per_mtok === 0 && model.output_cost_per_mtok === 0;
+  return !model.pricing_unknown && model.provider !== 'opencode' &&
+    model.input_cost_per_mtok === 0 && model.output_cost_per_mtok === 0;
 }
 
 /** Search terms: whitespace-separated, lower-cased tokens (all must match). */
@@ -141,6 +144,7 @@ export function buildModelPicker(
   const makeRow = (model: ModelDto): ModelPickerRow => ({
     id: model.id,
     ...(model.input_media && { input_media: model.input_media }),
+    ...(model.supports_tools === false && { chatOnly: true }),
     name: modelDisplayName(model.id),
     provider: model.provider,
     contextLabel: formatContextWindow(model.context_window),

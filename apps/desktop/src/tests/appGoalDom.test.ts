@@ -34,6 +34,7 @@ let active: string | null;
 let hold: boolean;
 let deferred: (() => void) | null;
 let malformed: boolean;
+let unpriced = false;
 const mount = () => act(async () => root.render(createElement(StrictMode, {}, createElement(App))));
 const find = (selector: string) => host.querySelector<HTMLElement>(selector)!;
 const modal = () => find('.goal-dialog');
@@ -76,6 +77,7 @@ beforeEach(() => {
   deferred = null;
   hold = false;
   malformed = false;
+  unpriced = false;
   native.invoke.mockReset().mockImplementation(async (command, args) => {
     switch (command) {
       case 'bootstrap': case 'load_session': return instance;
@@ -97,6 +99,7 @@ beforeEach(() => {
           session_id: SESSION_ID, review_id: nonce, provider: model().provider, model: model().id,
           ...(!instance.session ? { created_at: session().created_at } : {}),
           max_checks: action.kind === 'clear' ? 0 : 43, input_cost_per_mtok: 3, output_cost_per_mtok: 15,
+          ...(unpriced && { pricing_unknown: true, input_cost_per_mtok: 0, output_cost_per_mtok: 0 }),
           objective: malformed ? 'PRIVATE unapproved' : action.objective ?? saved?.objective,
           action: action.kind === 'set' ? (saved ? 'replace' : 'start') : action.kind,
         };
@@ -120,6 +123,23 @@ afterEach(() => {
 
 const goalField = () => host.querySelector<HTMLTextAreaElement>('#goal-text')!;
 const progress = { revision: nonce, rounds: 3, stalls: 1, objective, reason: 'Review evidence.', complete: false };
+
+it('warns about unpriced goal checks without changing the approval or consuming the draft', async () => {
+  unpriced = true;
+  await mount();
+  await type(field(), parked);
+  await type(field(), '/goal ' + objective);
+  await key(field(), 'Enter');
+  await click('Review goal');
+  expect(modal().textContent).toContain('43 extra checks');
+  expect(modal().textContent).toContain('Catalog pricing is unavailable');
+  expect(modal().textContent).not.toMatch(/\$0|free/i);
+  await click('Back');
+  expect(goalField().value).toBe(objective);
+  expect(calls('prepare_goal')).toHaveLength(1);
+  expect(calls('approve_goal')).toEqual([]);
+  checkPrivate();
+});
 
 it('parks the draft until an exact, painted, explicit approval and never records the slash text', async () => {
   await mount();

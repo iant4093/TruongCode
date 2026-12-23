@@ -686,7 +686,9 @@ export function ModelPickerDialog({
                         const optionId = optionDomId(index);
                         const conflict = staged ? mediaConflict(row.input_media, staged) : null;
                         const media = mediaLabel(row.input_media);
-                        const description = conflict ? 'Incompatible files · ' + conflict : media;
+                        const description = [
+                          row.chatOnly && 'Chat only', conflict ? 'Incompatible files · ' + conflict : media,
+                        ].filter(Boolean).join(' · ');
                         return (
                           <div
                             key={JSON.stringify([row.provider, row.id])}
@@ -720,7 +722,7 @@ export function ModelPickerDialog({
                                 {row.id}
                               </span>
                               {description && <span className="model-media-label" data-conflict={!!conflict || undefined}
-                                title={conflict ? description + ' ' + media : media}>{description}</span>}
+                                title={conflict ? description + ' ' + media : description}>{description}</span>}
                             </span>
                             <span className="model-picker-row-meta">
                               {row.free && (

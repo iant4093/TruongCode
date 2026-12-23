@@ -7,7 +7,7 @@ import { parseDrafts, parsePromptHistory, recordPrompt, setDraftEntry } from '..
 import { enqueuePrompt, parseQueueStore } from '../lib/followups';
 import { isPrivateCommand, isPrivatePrefix, setupCommand, sideCommand } from '../lib/secretCommands';
 import {
-  asideFailure, asideTarget, questionError, safeAsideAnswer, sameAsideTarget, validAsidePreview,
+  asideFailure, asideTarget, questionError, reviewRates, safeAsideAnswer, sameAsideTarget, validAsidePreview,
 } from '../lib/sideQuestion';
 import { stateFromSnapshot } from '../lib/workbench';
 import { patchDraft } from '../lib/workspaceDrafts';
@@ -66,6 +66,26 @@ describe('side question ownership and exact review', () => {
       { body: context.body + '\n' }, { body: context.body + ' hidden' },
     ]) {
       expect(validAsidePreview({ ...context, ...changed }, target, question, true)).toBe(false);
+    }
+  });
+
+  it('distinguishes verified free and mixed rates from unknown, plan and legacy zeros', () => {
+    const zero = { ...plain, input_cost_per_mtok: 0, output_cost_per_mtok: 0 };
+    for (const charges of [
+      zero, { ...zero, provider: 'openrouter' }, { ...zero, pricing_unknown: true },
+      { ...zero, provider: 'opencode', pricing_unknown: false },
+      { ...zero, provider: 'openrouter', pricing_unknown: true }, { ...plain, pricing_unknown: true },
+    ]) {
+      expect(reviewRates(charges)).toContain('plan limits may apply');
+      expect(reviewRates(charges)).not.toMatch(/\$|free/i);
+    }
+    expect(reviewRates({ ...zero, provider: 'openrouter', pricing_unknown: false })).toContain('$0 input · $0 output');
+    expect(reviewRates({ ...plain, input_cost_per_mtok: 0, pricing_unknown: false })).toContain('$0 input · $15 output');
+    expect(reviewRates(plain)).toContain('$3 input · $15 output');
+    for (const pricing_unknown of [null, 'false', 0]) {
+      const malformed = { ...plain, pricing_unknown } as unknown as AsidePreview;
+      expect(validAsidePreview(malformed, target, question, false)).toBe(false);
+      expect(reviewRates(malformed)).not.toContain('$');
     }
   });
 

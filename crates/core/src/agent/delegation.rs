@@ -629,7 +629,7 @@ impl Delegation {
 }
 
 impl Job {
-    fn session_id(&self) -> Option<Uuid> {
+    pub(super) fn session_id(&self) -> Option<Uuid> {
         self.session.borrow().as_ref().map(|s| s.id)
     }
     pub(super) fn matches_model(&self, id: &str) -> bool {

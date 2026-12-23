@@ -22,7 +22,7 @@ export function ModelDetails({ model, effort, staged, unavailable }: {
   const conflict = model && staged && mediaConflict(model.input_media, staged);
   const features = [model?.supports_thinking && 'Thinking', model?.supports_caching && 'Prompt caching',
     model?.supports_fast && 'Fast mode'].filter(Boolean);
-  const prices = model &&
+  const prices = model && !model.pricing_unknown &&
     [model.input_cost_per_mtok, model.output_cost_per_mtok].every((n) => Number.isFinite(n) && n >= 0) &&
     (model.provider !== 'opencode' || model.input_cost_per_mtok > 0 || model.output_cost_per_mtok > 0);
   return (
@@ -42,6 +42,8 @@ export function ModelDetails({ model, effort, staged, unavailable }: {
             <div className="model-details-id mono">{model.id}</div>
             <dl>
               <div><dt>Served by</dt><dd>{providerLabel(model.provider)}</dd></div>
+              {model.supports_tools === false && <div><dt>Tools</dt><dd>Chat only</dd></div>}
+              {model.pricing_unknown && <div><dt>Pricing</dt><dd>Unknown</dd></div>}
               {model.context_window > 0 && Number.isFinite(model.context_window) && (
                 <div><dt>Context</dt><dd>{decimals.format(model.context_window)} tokens</dd></div>
               )}

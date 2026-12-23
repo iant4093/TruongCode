@@ -9,9 +9,11 @@
 // Custom providers open their own short form and then continue to the
 // workspace step; `complete_setup` saves the user catalog + key + global config
 // and opens the workspace in one call, without a restart.
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { GatewayModels } from './GatewayModels';
+import { CustomModelReview, CustomModelSummary } from './CustomModelReview';
+import { editGatewayReview, gatewayRows, type GatewayReview } from '../lib/gatewayDiscovery';
 import { mediaLabel } from '../lib/inputMedia';
 import {
   ArrowLeft,
@@ -274,6 +276,7 @@ function ModelOption({
         {media && <span className="model-media-label" title={media}>{media}</span>}
       </span>
       <span className="onboarding-model-badges">
+        {model.supports_tools === false && <span className="badge provider-badge">Chat only</span>}
         {recommended && <span className="badge provider-badge">Recommended</span>}
         {model.free && (
           <span className="badge onboarding-free-badge" data-free="true">
@@ -335,6 +338,7 @@ export function SetupView({
   const [customInput, setCustomInput] = useState<CustomProviderInput | null>(null);
   const [customActive, setCustomActive] = useState(false);
   const [customKeyCleared, setCustomKeyCleared] = useState(false);
+  const [review, setReview] = useState<GatewayReview | null>(null);
 
   const [keyError, setKeyError] = useState<string | null>(null);
   const [modelError, setModelError] = useState<string | null>(null);
@@ -349,16 +353,29 @@ export function SetupView({
   const customModelsRef = useRef<HTMLTextAreaElement>(null);
   const customContextRef = useRef<HTMLInputElement>(null);
   const providerSearchRef = useRef<HTMLInputElement>(null);
+  const owner = useRef<symbol | null>(null);
 
   // Initial load: fetch setup info, prefill the workspace and preselect the
   // backend-preferred provider. Retry bumps `attempt` and re-runs this effect.
-  useEffect(() => {
-    let cancelled = false;
+  useLayoutEffect(() => {
+    // Retire credentials and staged settings before the next lookup, even
+    // when the native request is delayed or the same project reopens.
+    const ticket = Symbol();
+    owner.current = ticket;
+    setInfo(null);
+    setReview(null);
+    setCustomDraft(EMPTY_CUSTOM_PROVIDER_DRAFT);
+    setCustomInput(null);
+    setApiKey('');
+    setShowKey(false);
+    setBusy(false);
+    setBrowsing(false);
+    setStep('provider');
     setLoading(true);
     setLoadError(null);
     getSetupInfo()
       .then((next) => {
-        if (cancelled) return;
+        if (owner.current !== ticket) return;
         const action = destination && resolveSetupDestination(next, destination);
         if (action === null) {
           setInfo(null);
@@ -371,9 +388,7 @@ export function SetupView({
         setWorkspace(fromProject ?? next.workspace_path);
         setProviderId(selected?.id ?? initialProviderId(next));
         setModelId(selected ? initialModelFor(selected, next.configured_model) : '');
-        setApiKey('');
         setChanging(false);
-        setShowKey(false);
         setKeyError(null);
         setModelError(null);
         setWorkspaceError(null);
@@ -382,22 +397,18 @@ export function SetupView({
         setProviderQuery('');
         setShowAllProviders(false);
         setModelQuery('');
-        setCustomDraft(EMPTY_CUSTOM_PROVIDER_DRAFT);
         setCustomKeyCleared(false);
         setCustomErrors({});
-        setCustomInput(null);
         setCustomActive(false);
         setLoading(false);
       })
       .catch((reason: unknown) => {
-        if (cancelled) return;
+        if (owner.current !== ticket) return;
         setInfo(null);
         setLoadError(destination ? 'Could not verify this provider. Retry or return to Settings.' : describeError(reason));
         setLoading(false);
       });
-    return () => {
-      cancelled = true;
-    };
+    return () => { owner.current = null; };
   }, [attempt, fromProject, reconfigure, destination]);
 
   const provider = info === null ? null : providerById(info, providerId);
@@ -416,8 +427,10 @@ export function SetupView({
   // provider must lead to recovery, never a workspace page with no selection.
   async function refreshInfo() {
     if (!info || !provider) return;
+    const ticket = owner.current;
     try {
       const next = await getSetupInfo();
+      if (owner.current !== ticket) return;
       const updated = providerById(next, provider.id);
       if (updated?.models.some((model) => model.id === modelId) &&
           (!destination || resolveSetupDestination(next, { action: provider, workspace: info.workspace_path }))) {
@@ -430,7 +443,7 @@ export function SetupView({
         return;
       }
     } catch {
-      if (!destination) return;
+      if (owner.current !== ticket || !destination) return;
     }
     setInfo(null);
     setApiKey('');
@@ -472,6 +485,7 @@ export function SetupView({
   function backToProviders() {
     if (busy) return;
     setCustomInput(null);
+    setReview(null);
     if (customDraft.apiKey) {
       setCustomKeyCleared(true);
       setCustomDraft((draft) => ({ ...draft, apiKey: '' }));
@@ -501,15 +515,17 @@ export function SetupView({
 
   async function browse() {
     if (busy || browsing) return;
+    const ticket = owner.current;
     setBrowsing(true);
     try {
       const picked = await onPickDirectory();
+      if (owner.current !== ticket) return;
       if (picked !== null && picked.trim().length > 0) {
         setWorkspace(picked);
         setWorkspaceError(null);
       }
     } finally {
-      setBrowsing(false);
+      if (owner.current === ticket) setBrowsing(false);
     }
   }
 
@@ -550,7 +566,10 @@ export function SetupView({
       else if (result.errors.contextWindow) customContextRef.current?.focus();
       return;
     }
-    setCustomInput(result.input);
+    const { input } = result;
+    const modelSettings = gatewayRows(review, input.modelIds, input.contextWindow)
+      .filter((row) => review?.selected.includes(row.id));
+    setCustomInput(modelSettings.length ? { ...input, modelSettings } : input);
     setCustomActive(true);
     setWorkspaceError(null);
     setStep('workspace');
@@ -560,6 +579,7 @@ export function SetupView({
     if (busy) return;
     setSubmitError(null);
     setWorkspaceError(null);
+    if (customActive) setCustomInput(null);
     setStep(customActive ? 'custom' : 'connect');
   }
 
@@ -574,6 +594,7 @@ export function SetupView({
       setCustomKeyCleared(false);
     }
     setCustomInput(null);
+    setReview((current) => editGatewayReview(current, field, value));
     setCustomDraft((draft) => ({ ...draft, ...(clearKey ? { apiKey: '' } : {}), [field]: value }));
     const errorField: keyof CustomProviderErrors | null =
       field === 'id'
@@ -618,17 +639,19 @@ export function SetupView({
         changing,
       });
     }
+    const ticket = owner.current;
     setBusy(true);
     try {
       const snapshot = await completeSetup(request);
       onReady(snapshot);
     } catch (reason) {
+      if (owner.current !== ticket) return;
       const message = describeError(reason);
       setSubmitError(request.apiKey && message.includes(request.apiKey)
         ? 'Setup failed. Check the provider details and try again.'
         : message);
       if (!customActive) await refreshInfo();
-      setBusy(false);
+      if (owner.current === ticket) setBusy(false);
     }
   }
 
@@ -883,9 +906,11 @@ export function SetupView({
   // --- Custom provider form -------------------------------------------------
   if (step === 'custom') {
     const bundledIds = info.providers.filter((entry) => !entry.custom).map((entry) => entry.id);
-    const normalizedId = customDraft.id.trim()
-      ? validateCustomProvider(customDraft, bundledIds).normalizedId
-      : '';
+    const validation = validateCustomProvider(customDraft, bundledIds);
+    const normalizedId = validation.normalizedId;
+    const reviewRows = validation.errors.contextWindow ? [] : gatewayRows(
+      review, validation.modelIds, Number(customDraft.contextWindowText.trim() || '128000'),
+    );
     const existingCustom = info.providers.some(
       (entry) => entry.custom && entry.id === normalizedId,
     );
@@ -1057,8 +1082,11 @@ export function SetupView({
                 key={JSON.stringify([fromProject, reconfigure])}
                 draft={customDraft}
                 disabled={busy}
-                onAdd={(text) => {
+                source={review?.source}
+                onReset={() => setReview(null)}
+                onAdd={(text, nextReview) => {
                   patchCustom('modelIdsText', text);
+                  setReview(nextReview);
                   customModelsRef.current?.focus();
                 }}
               />
@@ -1091,6 +1119,11 @@ export function SetupView({
                 </p>
               )}
             </section>
+
+            {review && reviewRows.length > 0 && (
+              <CustomModelReview review={review} rows={reviewRows}
+                onChoose={(selected) => setReview({ ...review, selected })} />
+            )}
 
             <div className="onboarding-actions">
               <span className="onboarding-actions-spacer" />
@@ -1406,8 +1439,10 @@ export function SetupView({
     : info.providers.some((entry) => entry.id !== workspaceProvider!.id && entry.label === workspaceProvider!.label)
       ? `${workspaceProvider!.label} (${workspaceProvider!.id})`
       : workspaceProvider!.label;
+  const firstReport = customInput?.modelSettings?.find((row) => row.id === customInput.modelIds[0]);
+  const firstContext = firstReport?.contextWindow ?? customInput?.contextWindow ?? 128_000;
   const summaryModelMeta = customActive
-    ? `${customInput?.modelIds[0] ?? ''} · ${formatContextWindow(customInput?.contextWindow ?? 128_000)} context · Custom`
+    ? `${customInput?.modelIds[0] ?? ''} · ${firstContext.toLocaleString()} context · ${firstReport?.tools === false ? 'Chat only' : 'Custom'}`
     : (() => {
         const found = workspaceProvider!.models.find((model) => model.id === modelId);
         if (found === null || found === undefined) return modelId;
@@ -1459,13 +1494,16 @@ export function SetupView({
                 </span>
               )}
             </div>
-            <div className="onboarding-summary-model">{summaryModelMeta}</div>
+            <div className="onboarding-summary-model" data-custom={customActive || undefined}>{summaryModelMeta}</div>
           </div>
           <span className="onboarding-summary-key muted">
             <KeyRound size={12} aria-hidden="true" />
             {summaryKey}
           </span>
         </div>
+        {customActive && review && customInput?.modelSettings && (
+          <CustomModelSummary source={review.source} rows={customInput.modelSettings} />
+        )}
       </div>
 
       <form

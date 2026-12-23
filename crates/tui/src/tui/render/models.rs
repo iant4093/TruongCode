@@ -133,6 +133,9 @@ pub(super) fn render_picker(
             "{} · {} ctx · {} output",
             model.provider, model.context_window, model.max_output
         );
+        if model.supports_tools == Some(false) {
+            detail.insert_str(0, "Chat only · ");
+        }
         if model.input_cost_per_mtok > 0.0 || model.output_cost_per_mtok > 0.0 {
             detail.push_str(&format!(
                 " · ${:.2} in / ${:.2} out per 1M tokens",

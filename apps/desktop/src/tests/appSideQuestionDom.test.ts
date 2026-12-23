@@ -28,6 +28,7 @@ const nonce = 'aaaaaaaa-bbbb-4444-8ddd-111111111111';
 let host: HTMLDivElement;
 let root: Root;
 let instance = snapshot();
+let unpriced = false;
 let finish: ((answer: string) => void) | null;
 const mount = () => act(async () => root.render(createElement(StrictMode, {}, createElement(App))));
 const find = (selector: string) => host.querySelector<HTMLElement>(selector)!;
@@ -66,6 +67,7 @@ beforeEach(() => {
   Element.prototype.scrollIntoView = vi.fn();
   localStorage.clear();
   instance = snapshot();
+  unpriced = false;
   finish = null;
   native.invoke.mockReset().mockImplementation(async (command, args) => {
     switch (command) {
@@ -80,6 +82,7 @@ beforeEach(() => {
       case 'prepare_aside': return {
         session_id: SESSION_ID, review_id: nonce, provider: model().provider, model: model().id,
         output_limit: 128, input_cost_per_mtok: 3, output_cost_per_mtok: 15,
+        ...(unpriced && { pricing_unknown: true, input_cost_per_mtok: 0, output_cost_per_mtok: 0 }),
         body: 'Side question: ' + JSON.stringify(args.question), excerpts: 0,
       };
       case 'ask_aside': return new Promise<string>((resolve) => { finish = resolve; });
@@ -98,6 +101,23 @@ afterEach(() => {
   localStorage.clear();
   Element.prototype.scrollIntoView = oldScroll;
   vi.unstubAllGlobals();
+});
+
+it('shows an unpublished side question rate before asking for consent and sends nothing on dismissal', async () => {
+  unpriced = true;
+  await mount();
+  await type(field(), parked);
+  await type(field(), '/btw ' + question);
+  await key(field(), 'Enter');
+  await click('Review request');
+  expect(modal().textContent).toContain('Catalog pricing is unavailable');
+  expect(modal().textContent).toContain('128 output tokens');
+  expect(modal().textContent).not.toMatch(/\$0|free/i);
+  await key(window, 'Escape');
+  expect(calls('prepare_aside')).toHaveLength(1);
+  expect(calls('ask_aside')).toHaveLength(0);
+  expect(field().value).toBe(parked);
+  checkPrivate();
 });
 
 it.each([false, true])('opens /btw without sending, steering, cancelling or recording a prompt (busy %s)', async (busy) => {

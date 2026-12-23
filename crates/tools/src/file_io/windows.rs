@@ -26,7 +26,16 @@ fn pin(path: &Path) -> io::Result<File> {
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?;
     let metadata = handle.metadata()?;
-    if !metadata.is_dir() || linked(&metadata) {
+    // Like openat(O_DIRECTORY), distinguish a regular file in the
+    // ancestor chain from an unsafe target. A child below that file is
+    // absent during preview, but creation must still fail and roll back.
+    if linked(&metadata) {
+        return Err(io::Error::from(io::ErrorKind::InvalidData));
+    }
+    if metadata.is_file() {
+        return Err(io::Error::from(io::ErrorKind::NotADirectory));
+    }
+    if !metadata.is_dir() {
         return Err(io::Error::from(io::ErrorKind::InvalidData));
     }
     Ok(handle)

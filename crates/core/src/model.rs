@@ -132,6 +132,10 @@ pub struct ModelSpec {
     /// File support at the configured provider endpoint, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_media: Option<InputMedia>,
+    /// Explicit support for tool calls on this route. False disables all
+    /// tools. Omission keeps the existing agent and mode defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_tools: Option<bool>,
     /// Omission keeps the full registered tool set for custom model routes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_tools: Option<EditTools>,

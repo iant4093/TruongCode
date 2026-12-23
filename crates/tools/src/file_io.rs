@@ -229,3 +229,39 @@ pub(crate) async fn read(
     .await
     .map_err(|e| ToolError::Other(format!("file read task failed: {e}")))?
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regular_file_ancestor_is_absent_for_preview_but_cannot_be_created_under() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let parent = root.join("blocked");
+        let target = parent.join("child");
+        fs::write(&parent, b"ordinary file").unwrap();
+
+        let Err(error) = Entry::resolve(&root, &target, false) else {
+            panic!("a regular file is not a directory");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::NotADirectory);
+        assert!(load(&root, &target, FILE_LIMIT).unwrap().is_none());
+        assert!(Entry::resolve(&root, &target, true).is_err());
+        assert_eq!(fs::read(&parent).unwrap(), b"ordinary file");
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn unsafe_leaf_is_never_mistaken_for_an_absent_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let leaf = root.join("directory");
+        fs::create_dir(&leaf).unwrap();
+        let Err(error) = load(&root, &leaf, FILE_LIMIT) else {
+            panic!("an existing directory cannot be an absent file");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(!absent(&error));
+    }
+}

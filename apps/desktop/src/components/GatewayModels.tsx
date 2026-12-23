@@ -8,20 +8,18 @@ import {
   gatewayFailure,
   gatewayList,
   gatewayOrigin,
+  gatewayReview,
+  gatewaySources,
   type GatewayList,
+  type GatewayReview,
 } from '../lib/gatewayDiscovery';
 
 const pageSize = 30;
-const sources = {
-  models: 'OpenAI-compatible list',
-  model_info: 'LiteLLM model info',
-  fallback: 'LiteLLM returned a basic list instead of deployment info',
-};
 
 function GatewaySelection({ list, text, onAdd }: {
   list: GatewayList;
   text: string;
-  onAdd: (value: string) => void;
+  onAdd: (value: string, review: GatewayReview | null) => void;
 }) {
   const [query, setQuery] = useState('');
   const [page, setPage] = useState(0);
@@ -33,6 +31,13 @@ function GatewaySelection({ list, text, onAdd }: {
   const start = page * pageSize;
   const end = Math.min(start + pageSize, models.length);
   const full = entered.size + picked.length >= CUSTOM_MODEL_LIMIT;
+  // A fresh lookup can recover a review for IDs that are already entered.
+  // No settings are checked until the user chooses them again.
+  const existing = useMemo(() => {
+    if (!entered.size || entered.size > CUSTOM_MODEL_LIMIT) return null;
+    const known = list.models.filter(({ id, settings }) => settings && entered.has(id));
+    return gatewayReview(list, known.map(({ id }) => id));
+  }, [list, entered]);
   useLayoutEffect(() => {
     if (rows.current) rows.current.scrollTop = 0;
   }, [query, page]);
@@ -49,10 +54,10 @@ function GatewaySelection({ list, text, onAdd }: {
       }}
     >
       <p className="muted onboarding-hint" role="status">
-        {sources[list.source]} · {list.models.length} {list.models.length === 1 ? 'model' : 'models'}
+        {gatewaySources[list.source]} · {list.models.length} {list.models.length === 1 ? 'model' : 'models'}
         {list.omitted > 0 && <> · {list.omitted} entries skipped or merged</>}.
         {list.models.length === 0 ? ' Enter model IDs manually.' :
-          ' Limits and features are reported by the gateway. Only the IDs you choose are added.'}
+          ' Add IDs first, then choose which reported limits and features to use.'}
       </p>
       {list.models.length > 0 && <>
         <input
@@ -115,9 +120,14 @@ function GatewaySelection({ list, text, onAdd }: {
               <button type="button" className="button button-quiet"
                 onClick={() => { setPicked([]); search.current?.focus(); }}>Clear selection</button>
             )}
+            {existing && !query.trim() && !picked.length && (
+              <button type="button" className="button button-quiet" onClick={() => onAdd(text, existing)}>
+                Review entered IDs
+              </button>
+            )}
             <button type="button" className="button" disabled={!picked.length} onClick={() => {
               const updated = addGatewayModels(text, list, picked);
-              if (updated !== null) onAdd(updated);
+              if (updated !== null) onAdd(updated, gatewayReview(list, picked));
             }}>Add selected</button>
           </div>
         </div>
@@ -126,12 +136,16 @@ function GatewaySelection({ list, text, onAdd }: {
   );
 }
 
-export function GatewayModels({ draft, disabled, onAdd }: {
+export function GatewayModels({ draft, disabled, onAdd, source, onReset }: {
   draft: CustomProviderDraft;
+  source?: GatewayList['source'];
+  onReset: () => void;
   disabled: boolean;
-  onAdd: (value: string) => void;
+  onAdd: (value: string, review: GatewayReview | null) => void;
 }) {
-  const [format, setFormat] = useState<DiscoveryRequest['format']>('openai');
+  const [format, setFormat] = useState<DiscoveryRequest['format']>(
+    source && source !== 'models' ? 'litellm' : 'openai',
+  );
   const [pending, setPending] = useState(false);
   const [list, setList] = useState<GatewayList | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -158,6 +172,7 @@ export function GatewayModels({ draft, disabled, onAdd }: {
     const ticket = Symbol();
     const request = { baseUrl: draft.baseUrl.trim(), apiKey, format };
     active.current = ticket;
+    onReset();
     setPending(true);
     setError(null);
     try {
@@ -182,7 +197,10 @@ export function GatewayModels({ draft, disabled, onAdd }: {
         <div className="segmented-control" role="group" aria-label="Model list type">
           {(['openai', 'litellm'] as const).map((type) => (
             <button key={type} type="button" className="button" aria-pressed={format === type}
-              disabled={disabled} onClick={() => setFormat(type)}>
+              disabled={disabled} onClick={() => {
+                if (type !== format) onReset();
+                setFormat(type);
+              }}>
               {type === 'openai' ? 'OpenAI-compatible' : 'LiteLLM'}
             </button>
           ))}
@@ -200,6 +218,7 @@ export function GatewayModels({ draft, disabled, onAdd }: {
           {apiKey ? '.' : ' without a key.'} Saved and environment keys are never used here.
         </>}
       </p>
+      {source && <p className="muted onboarding-hint">Changing the list type or starting a new lookup clears the current review.</p>}
       {pending && <p className="muted onboarding-hint" role="status">Requesting the model list…</p>}
       {error && <p className="onboarding-field-error" role="alert">{error}</p>}
       {list && <GatewaySelection list={list} text={draft.modelIdsText} onAdd={onAdd} />}

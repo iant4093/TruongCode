@@ -5,6 +5,7 @@ import {
   type AsideTarget, type GoalAction, type GoalApproval, type GoalPreview, type GoalView,
 } from '../contract';
 import { useDialogKeyboard } from '../lib/dialogKeyboard';
+import { reviewRates } from '../lib/sideQuestion';
 import {
   goalApprovalTarget, goalContext, goalError, goalFailure, goalLabel, validGoalView, type GoalSession,
 } from '../lib/goal';
@@ -292,8 +293,7 @@ export function GoalDialog({ session, busy, blocked, current, canReview, onEdit,
                   <p>The objective will be added to this chat. The model may continue working and run up to{' '}
                     <strong>{preview.max_checks} extra checks</strong> on the objective and final answers without tools.
                     Normal permission prompts still apply. The goal won’t resume on its own.</p>
-                  <p>Extra calls can cost more. Catalog rates per million tokens are &#36;{preview.input_cost_per_mtok} input
-                    and &#36;{preview.output_cost_per_mtok} output.</p>
+                  <p>Extra calls can cost more. {reviewRates(preview)}</p>
                 </>
               )}
             </>

@@ -276,6 +276,7 @@ fn cheap_model() -> ModelSpec {
         reasoning_efforts: None,
         retired_replacement: None,
         input_media: None,
+        supports_tools: None,
         edit_tools: None,
         supports_caching: false,
         input_cost_per_mtok: 0.5,
@@ -293,6 +294,7 @@ fn general_model() -> ModelSpec {
         reasoning_efforts: None,
         retired_replacement: None,
         input_media: None,
+        supports_tools: None,
         edit_tools: None,
         supports_caching: false,
         input_cost_per_mtok: 1.0,
@@ -310,6 +312,7 @@ fn custom_model() -> ModelSpec {
         reasoning_efforts: None,
         retired_replacement: None,
         input_media: None,
+        supports_tools: None,
         edit_tools: None,
         supports_caching: false,
         input_cost_per_mtok: 2.0,
@@ -327,6 +330,7 @@ fn default_model() -> ModelSpec {
         reasoning_efforts: None,
         retired_replacement: None,
         input_media: None,
+        supports_tools: None,
         edit_tools: None,
         supports_caching: false,
         input_cost_per_mtok: 3.0,
@@ -1872,6 +1876,60 @@ fn direct_context(
 // ===========================================================================
 
 #[tokio::test]
+async fn live_mode_guidance_is_scoped_to_the_current_request_and_cancel_keeps_history_unchanged() {
+    let mut options = Options::new(
+        (0..4)
+            .map(|_| Script::ok(vec![text("answer"), done()]))
+            .collect(),
+    );
+    let base = "Custom prompt\n\nInstructions from: AGENTS.md\nKeep this last.";
+    options.system_prompt = base.into();
+    let mut h = harness(options);
+    h.runner = h.runner.clone().with_primary_mode_hint(true);
+    for (mode, question) in [
+        (AgentMode::Plan, "propose a change"),
+        (AgentMode::Build, "implement"),
+        (AgentMode::Explore, "investigate"),
+        (AgentMode::Build, "finish"),
+    ] {
+        h.runner.set_mode(mode);
+        assert_eq!(
+            h.run(question).await.unwrap().reason,
+            TurnStopReason::Completed
+        );
+    }
+    let requests = h.requests();
+    assert_eq!(requests.len(), 4);
+    let plan = &requests[0].system_prompt;
+    assert!(plan.starts_with("You are in Plan mode."));
+    assert!(plan.contains("read-only tools") && plan.contains("ask the user"));
+    assert!(plan.contains("Build mode") && plan.contains("delegate changes"));
+    assert!(plan.ends_with(base));
+    assert_eq!(requests[1].system_prompt, base);
+    let explore = &requests[2].system_prompt;
+    assert!(explore.starts_with("You are in Explore mode."));
+    assert!(explore.ends_with(base) && !explore.contains("Plan mode"));
+    assert_eq!(requests[3].system_prompt, base);
+    assert_eq!(h.runner.config().system_prompt, base);
+    let history = h.messages(h.session_id);
+    assert_eq!(history.len(), 8);
+    for m in history
+        .iter()
+        .chain(requests.iter().flat_map(|r| &r.messages))
+    {
+        assert!(!text_of(m).contains("You are in "));
+    }
+    h.runner.set_mode(AgentMode::Plan);
+    h.cancel.cancel();
+    assert_eq!(
+        h.run("cancelled").await.unwrap().reason,
+        TurnStopReason::Cancelled
+    );
+    assert_eq!(h.requests().len(), 4);
+    assert_eq!(h.messages(h.session_id), history);
+}
+
+#[tokio::test]
 async fn build_plan_and_explore_advertise_mode_appropriate_tools() {
     let probe = ProbeTool::new("probe");
     let write = WriteTool::new("write");
@@ -2039,6 +2097,19 @@ async fn runtime_mode_switch_takes_effect_on_the_next_step() {
 
     let requests = h.requests();
     assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].system_prompt, h.runner.config().system_prompt);
+    for request in &requests[1..] {
+        assert_eq!(
+            request
+                .system_prompt
+                .matches("You are in Plan mode.")
+                .count(),
+            1
+        );
+        assert!(request
+            .system_prompt
+            .ends_with(&h.runner.config().system_prompt));
+    }
     // Build advertised the mutating tool; after the switch Plan did not.
     assert!(tool_names(&requests[0]).contains(&"write".to_owned()));
     assert_eq!(
@@ -2952,6 +3023,7 @@ async fn subagent_general_is_refused_from_plan_while_explore_stays_allowed() {
         .with_permission_requester(Arc::clone(&requester) as Arc<dyn PermissionRequester>),
     );
 
+    h.runner = h.runner.clone().with_primary_mode_hint(true);
     let outcome = h.run("try a general child from plan").await.expect("turn");
     assert_eq!(outcome.reason, TurnStopReason::Completed);
     assert_eq!(
@@ -2993,6 +3065,14 @@ async fn subagent_general_is_refused_from_plan_while_explore_stays_allowed() {
     assert_eq!(requests[0].action, PermissionAction::Subagent);
     assert_eq!(requests[0].target, "explore: read the codebase");
     assert_eq!(cheap.requests().len(), 1);
+    assert!(h
+        .requests()
+        .iter()
+        .all(|r| r.system_prompt.starts_with("You are in Plan mode.")));
+    assert_eq!(
+        cheap.requests()[0].system_prompt,
+        DEFAULT_EXPLORE_SYSTEM_PROMPT
+    );
     assert!(general.requests().is_empty());
     let parent_results = collect_tool_results(&h.messages(h.session_id));
     let explore_result = parent_results
@@ -5901,6 +5981,123 @@ mod background_explore {
         assert_eq!(outcome.reason, TurnStopReason::Completed);
         assert_eq!(outcome.final_text.as_deref(), Some("parent answer"));
         collect_tool_results(&h.messages(h.session_id))
+    }
+
+    #[tokio::test]
+    async fn checkpoint_reflects_running_then_resumable_child_without_saving_private_state() {
+        let gate = Arc::new(Gate::default());
+        let permissions = Arc::new(Permissions::default());
+        let child = Arc::new(ScriptedProvider::new(vec![
+            call("hold", "gate", json!({})),
+            answer("private finding"),
+        ]));
+        let mut h = harness(
+            Options::new(vec![
+                start("private_label"),
+                call("sync", "gate", json!({})),
+                call("go", "gate", json!({"release":true})),
+                action("collect", "private_label", "wait"),
+                answer("parent answer"),
+                answer("read only"),
+            ])
+            .with_tools(vec![gate.clone()])
+            .with_subagent(SubagentConfig::new(child.clone(), cheap_model()))
+            .with_permission_requester(permissions.clone()),
+        );
+        let question = Message::text(h.session_id, Role::User, "old question", 1);
+        let checkpoint = Message::new(
+            h.session_id,
+            Role::User,
+            vec![MessagePart::compaction("prior findings", question.id)],
+            2,
+        );
+        h.store.save_message(&question).unwrap();
+        h.store.save_message(&checkpoint).unwrap();
+
+        let results = finish(&mut h).await;
+        assert!(results
+            .iter()
+            .any(|row| row.output.contains("private finding")));
+        let sessions = h.store.created_sessions();
+        assert_eq!(sessions.len(), 1);
+        let id = sessions[0].id;
+        let calls = h.requests();
+        assert_eq!(calls.len(), 5);
+        assert!(!calls[0]
+            .system_prompt
+            .contains("Current work after compaction"));
+        assert!(calls[2]
+            .system_prompt
+            .contains(&format!("Worker sessionID={id} (running)")));
+        let last = &calls[4].system_prompt;
+        assert!(last.contains(&format!("Worker sessionID={id} (resumable)")));
+        assert_eq!(last.matches("sessionID=").count(), 1);
+        assert!(last.ends_with(&h.runner.config().system_prompt));
+        for call in &calls {
+            assert!(!call.system_prompt.contains("private_label"));
+            assert!(!call.system_prompt.contains("private finding"));
+            assert_eq!(call.messages[0], checkpoint);
+        }
+        for request in child.requests() {
+            assert!(!request
+                .system_prompt
+                .contains("Current work after compaction"));
+        }
+        assert_eq!(permissions.0.lock().unwrap().len(), 1);
+        h.runner.set_mode(AgentMode::Explore);
+        h.run("no worker access").await.unwrap();
+        assert!(!h
+            .requests()
+            .last()
+            .unwrap()
+            .system_prompt
+            .contains(&id.to_string()));
+        assert!(!h
+            .messages(h.session_id)
+            .iter()
+            .any(|m| text_of(m).contains("Current work after compaction")));
+    }
+
+    #[tokio::test]
+    async fn manual_checkpoint_recovers_completed_workers_without_leaking_to_the_summarizer() {
+        let child = Arc::new(ScriptedProvider::new(vec![
+            answer("worker result"),
+            answer("compact findings"),
+        ]));
+        let mut h = harness(
+            Options::new(vec![
+                call(
+                    "inspect",
+                    "subagent",
+                    json!({"thread":"private_label","prompt":"investigate"}),
+                ),
+                answer("parent answer"),
+                answer("continue"),
+            ])
+            .with_subagent(SubagentConfig::new(child.clone(), cheap_model()))
+            .with_permission_requester(Arc::new(Permissions::default())),
+        );
+        finish(&mut h).await;
+        let id = h.store.created_sessions()[0].id;
+        assert!(!h.requests()[1].system_prompt.contains(&id.to_string()));
+        let result = h.runner.compact_now().await.unwrap().unwrap();
+        assert_eq!(result.summary, "compact findings");
+        assert_eq!(child.requests().len(), 2);
+        assert!(!child.requests()[1].system_prompt.contains(&id.to_string()));
+        h.run("continue").await.unwrap();
+        let next = h.requests().pop().unwrap();
+        assert!(next
+            .system_prompt
+            .contains(&format!("Worker sessionID={id} (resumable)")));
+        assert!(!next.system_prompt.contains("private_label"));
+        assert_eq!(next.messages[0].id, result.message_id);
+        assert_eq!(
+            next.messages[0].parts,
+            [MessagePart::compaction(
+                "compact findings",
+                result.compacted_up_to_message_id
+            )]
+        );
     }
 
     #[tokio::test]

@@ -28,6 +28,41 @@ pub struct ResolvedModel<'a> {
     pub provider: &'a ProviderSpec,
 }
 
+/// Zero is also the default for unknown prices. Recognize a genuinely
+/// free model only at its bundled OpenRouter endpoint and wire ID. In
+/// particular, do not advertise gateway estimates or plans as free.
+pub fn model_pricing_known(catalog: &ModelCatalog, model: &ModelSpec) -> bool {
+    let prices = [model.input_cost_per_mtok, model.output_cost_per_mtok];
+    if prices
+        .iter()
+        .any(|price| !price.is_finite() || *price < 0.0)
+    {
+        return false;
+    }
+    if prices != [0.0, 0.0] {
+        return true;
+    }
+    if model.provider != "openrouter" {
+        return false;
+    }
+    static BUNDLED: std::sync::OnceLock<Option<ModelCatalog>> = std::sync::OnceLock::new();
+    let Some(bundled) = BUNDLED.get_or_init(|| load_model_catalog(None).ok()) else {
+        return false;
+    };
+    let Some(provider) = catalog.provider(&model.provider) else {
+        return false;
+    };
+    bundled.provider(&model.provider).is_some_and(|original| {
+        provider.kind == original.kind
+            && provider.base_url.trim_end_matches('/') == original.base_url.trim_end_matches('/')
+            && !provider.model_aliases.contains_key(&model.id)
+    }) && bundled.model(&model.id).is_some_and(|row| {
+        row.provider == model.provider
+            && row.input_cost_per_mtok == 0.0
+            && row.output_cost_per_mtok == 0.0
+    })
+}
+
 /// Parse a model catalog from TOML text.
 ///
 /// Errors are reported as [`ConfigError::Parse`] with the placeholder path
@@ -356,5 +391,39 @@ mod media_tests {
             gateway_pdf_notice(&mut catalog);
             assert_eq!(catalog.models[0], model);
         }
+    }
+}
+
+#[cfg(test)]
+mod price_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_known_free_route_can_inherit_a_zero_price() {
+        let mut catalog = load_model_catalog(None).unwrap();
+        let free = catalog.model("openrouter/free").unwrap().clone();
+        assert!(model_pricing_known(&catalog, &free));
+        let mut other = free.clone();
+        other.provider = "my-gateway".into();
+        assert!(!model_pricing_known(&catalog, &other));
+        other.input_cost_per_mtok = 2.5;
+        assert!(model_pricing_known(&catalog, &other));
+        other.output_cost_per_mtok = f64::INFINITY;
+        assert!(!model_pricing_known(&catalog, &other));
+        other = free.clone();
+        other.id = "unknown".into();
+        assert!(!model_pricing_known(&catalog, &other));
+        let index = catalog
+            .providers
+            .iter()
+            .position(|p| p.id == "openrouter")
+            .unwrap();
+        catalog.providers[index]
+            .model_aliases
+            .insert(free.id.clone(), "paid".into());
+        assert!(!model_pricing_known(&catalog, &free));
+        catalog.providers[index].model_aliases.clear();
+        catalog.providers[index].base_url = "https://example.test".into();
+        assert!(!model_pricing_known(&catalog, &free));
     }
 }

@@ -455,6 +455,25 @@ it('skips disabled presets, compares their real routes and restores the model se
   expect(host.querySelector('.model-picker-empty')).not.toBeNull();
 });
 
+it('describes chat-only aliases without pricing claims or lost media labels', () => {
+  const gateway = { ...alias, supports_tools: false, pricing_unknown: true,
+    input_cost_per_mtok: 0, output_cost_per_mtok: 0 };
+  show({ models: [gateway] });
+  const row = host.querySelector('[role="option"]')!;
+  expect(row.getAttribute('aria-description')).toContain('Chat only');
+  expect(row.textContent).toContain('Chat only');
+  expect(row.textContent).toContain('PDF');
+  expect(row.querySelector('[data-free]')).toBeNull();
+  expect(details().textContent).toContain('Chat only');
+  expect(details().textContent).toContain('PricingUnknown');
+  expect(details().textContent).not.toContain('$0');
+  expect(details().textContent).not.toContain('/ 1M');
+  show({ models: [{ ...gateway, supports_tools: null, pricing_unknown: undefined }] });
+  expect(host.querySelector('[role="option"]')?.textContent).not.toContain('Chat only');
+  expect(host.querySelector('[data-free]')).not.toBeNull();
+  expect(details().textContent).toContain('/ 1M');
+});
+
 it('distinguishes no results from hidden or missing models without inventing plan prices', () => {
   const plan = model({ id: 'big-pickle', provider: 'opencode', input_cost_per_mtok: 0, output_cost_per_mtok: 0,
     reasoning_variants: [], supports_caching: false, supports_thinking: false });

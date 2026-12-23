@@ -1,5 +1,5 @@
-import type { DiscoveredModel, DiscoveryPreview, DiscoveryRequest } from '../contract';
-import { CUSTOM_MODEL_LIMIT, customBaseUrl, parseModelIds } from './onboarding';
+import type { CustomModelSettings, DiscoveryPreview, DiscoveryRequest, ReasoningEffort } from '../contract';
+import { CUSTOM_MODEL_LIMIT, customBaseUrl, parseModelIds, type CustomProviderDraft } from './onboarding';
 
 const bytes = new TextEncoder();
 const number = new Intl.NumberFormat();
@@ -15,10 +15,17 @@ export function gatewayOrigin(value: string): string | null {
   return url.protocol === 'https:' || loopback ? url.origin : null;
 }
 
+export const gatewaySources = {
+  models: 'OpenAI-compatible list',
+  model_info: 'LiteLLM model info',
+  fallback: 'LiteLLM returned a basic list instead of deployment info',
+};
+
 export interface GatewayModel {
   id: string;
   upstream: string | null;
   evidence: string;
+  settings?: CustomModelSettings;
 }
 
 export interface GatewayList {
@@ -34,10 +41,35 @@ function identifier(value: unknown, key: string | null): value is string {
     (!key || !value.includes(key));
 }
 
-function evidence(row: DiscoveredModel): string {
+const allowedEfforts = new Set<ReasoningEffort>(['minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+
+/** Build a fresh projection rather than forwarding the discovery payload.
+ * Costs, endpoints and upstream names are never provider settings. */
+function projectSettings(row: CustomModelSettings, fallbackContext = 10_000_000): CustomModelSettings | undefined {
+  const result: CustomModelSettings = { id: row.id };
+  const { contextWindow, maxOutput } = row;
+  if (typeof contextWindow === 'number' && Number.isInteger(contextWindow) &&
+      contextWindow >= 1024 && contextWindow <= 10_000_000) {
+    result.contextWindow = contextWindow;
+  }
+  if (typeof maxOutput === 'number' && Number.isInteger(maxOutput) && maxOutput > 0 &&
+      maxOutput <= Math.min(1_000_000, result.contextWindow ?? fallbackContext)) {
+    result.maxOutput = maxOutput;
+  }
+  for (const field of ['tools', 'vision', 'pdf', 'reasoning'] as const) {
+    if (typeof row[field] === 'boolean') result[field] = row[field];
+  }
+  if (result.reasoning !== false && Array.isArray(row.efforts) && row.efforts.length <= 64) {
+    const levels = [...new Set(row.efforts.filter((effort) => allowedEfforts.has(effort)))];
+    if (levels.length) result.efforts = levels;
+  }
+  return Object.keys(result).length > 1 ? result : undefined;
+}
+
+export function gatewayEvidence(row: CustomModelSettings): string {
   const details: string[] = [];
   for (const [count, label] of [[row.contextWindow, 'context'], [row.maxOutput, 'output']] as const) {
-    if (count !== null && Number.isInteger(count) && count > 0 && count <= 0xffff_ffff) {
+    if (count != null) {
       details.push(number.format(count) + ' ' + label);
     }
   }
@@ -46,13 +78,13 @@ function evidence(row: DiscoveredModel): string {
   ] as const;
   for (const [flag, label] of features) {
     if (flag === true) details.push(label);
-    if (flag === false) details.push('no ' + label);
+    if (flag === false) details.push(label === 'tools' ? 'chat only' : 'no ' + label);
   }
+  if (row.efforts?.length) details.push('effort ' + row.efforts.join(', '));
   return details.join(' · ');
 }
 
-/** Keep only the visible projection. No endpoint, credentials, untrusted
- * deployment settings, cost or capabilities flow into the setup payload. */
+/** The list is preview-only. Adding IDs never opts into any settings. */
 export function gatewayList(preview: DiscoveryPreview, request: DiscoveryRequest): GatewayList | null {
   if (!preview || (request.format === 'openai' ? preview.source !== 'models'
     : preview.source !== 'model_info' && preview.source !== 'fallback') ||
@@ -64,7 +96,8 @@ export function gatewayList(preview: DiscoveryPreview, request: DiscoveryRequest
     if (!identifier(row?.id, request.apiKey) || ids.has(row.id) ||
         (row.upstream !== null && !identifier(row.upstream, request.apiKey))) return null;
     ids.add(row.id);
-    models.push({ id: row.id, upstream: row.upstream, evidence: evidence(row) });
+    const settings = projectSettings(row);
+    models.push({ id: row.id, upstream: row.upstream, evidence: settings ? gatewayEvidence(settings) : '', settings });
   }
   return { source: preview.source, models, omitted: preview.omitted };
 }
@@ -89,6 +122,57 @@ export function addGatewayModels(text: string, list: GatewayList, selected: stri
     ids.add(id);
   }
   return text + (text && !text.endsWith('\n') ? '\n' : '') + selected.join('\n');
+}
+
+/** In-memory evidence only for the selected IDs, in their displayed order.
+ * Neither the key nor the endpoint is retained in a review. */
+export interface GatewayReview {
+  source: GatewayList['source'];
+  models: CustomModelSettings[];
+  selected: string[];
+}
+
+export function gatewayReview(list: GatewayList, ids: string[]): GatewayReview | null {
+  if (!ids.length || ids.length > CUSTOM_MODEL_LIMIT || new Set(ids).size !== ids.length) return null;
+  const byId = new Map(list.models.map((model) => [model.id, model.settings]));
+  const models: CustomModelSettings[] = [];
+  for (const id of ids) {
+    if (!byId.has(id)) return null;
+    const settings = byId.get(id);
+    if (settings?.id === id) models.push(settings);
+  }
+  return models.length ? { source: list.source, models, selected: [] } : null;
+}
+
+/** Never transfer consent between routes, default contexts or ID edits.
+ * Once a model leaves the field, typing its ID again cannot restore its report. */
+export function editGatewayReview(
+  review: GatewayReview | null, field: keyof CustomProviderDraft, value: string,
+): GatewayReview | null {
+  if (!review || (field !== 'modelIdsText' && field !== 'contextWindowText')) return null;
+  if (field === 'contextWindowText') return { ...review, selected: [] };
+  const ids = new Set(parseModelIds(value));
+  const models = review.models.filter((model) => ids.has(model.id));
+  return models.length ? { ...review, models, selected: [] } : null;
+}
+
+/** The same projection feeds both the interactive review and complete_setup.
+ * Output limits without a model context must fit the current manual default. */
+export function gatewayRows(
+  review: GatewayReview | null, ids: string[], contextWindow?: number | null,
+): CustomModelSettings[] {
+  const context = contextWindow ?? 128_000;
+  if (!review || !Number.isInteger(context) || context < 1024 || context > 10_000_000 ||
+      ids.length > CUSTOM_MODEL_LIMIT || new Set(ids).size !== ids.length) return [];
+  const byId = new Map(review.models.map((model) => [model.id, model]));
+  if (byId.size !== review.models.length) return [];
+  const result: CustomModelSettings[] = [];
+  for (const id of ids) {
+    const row = byId.get(id);
+    const projected = row && projectSettings(row, context);
+    if (projected) result.push(projected);
+  }
+  return result;
 }
 
 /** Never render an arbitrary IPC error or include a provider response. */

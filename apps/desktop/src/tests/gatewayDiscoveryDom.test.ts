@@ -87,6 +87,203 @@ afterEach(() => {
   host.remove();
 });
 
+const setting = (index: number) => host.querySelectorAll<HTMLInputElement>('.gateway-setting input')[index];
+
+async function reviewPair() {
+  const result = preview('model_info', 3);
+  Object.assign(result.models[0], {
+    id: '~Team/x:free', contextWindow: 65_536, maxOutput: 8_192, tools: false,
+    pdf: true, reasoning: null, efforts: ['high', 'max', 'persistent', 'high'],
+  });
+  Object.assign(result.models[1], {
+    id: '@Team/other', contextWindow: null, maxOutput: 65_536, vision: true, pdf: false, efforts: ['high'],
+  });
+  discover.mockResolvedValueOnce(result);
+  await click('LiteLLM');
+  await click('Find models');
+  act(() => option(0).click());
+  act(() => option(1).click());
+  await click('Add selected');
+  expect(setting(0).checked).toBe(false);
+  expect(setting(1).checked).toBe(false);
+  expect(setting(2)).toBeUndefined();
+}
+
+it('distinguishes a chat-only setup model from an older model with no tool information', async () => {
+  const original = info.providers[0];
+  const first = original.models[0];
+  invoke.mockResolvedValueOnce({ ...info, providers: [{ ...original, models: [
+    { ...first, supports_tools: false }, { ...first, id: 'legacy', label: 'Legacy' },
+  ] }] });
+  await render('/updated-project');
+  await act(async () => host.querySelector<HTMLButtonElement>('.provider-row')!.click());
+  expect(host.querySelector('[data-model="built-in"]')?.textContent).toContain('Chat only');
+  expect(host.querySelector('[data-model="legacy"]')?.textContent).not.toContain('Chat only');
+  expect(lookups()).toEqual([]);
+  expect(calls('complete_setup')).toEqual([]);
+});
+
+it('reviews exact aliases including chat-only and PDF fees, then saves only checked safe evidence', async () => {
+  fill(field('key'), placeholder);
+  fill(field('context'), '4096');
+  await reviewPair();
+  const text = host.querySelector('.gateway-review')!.textContent!;
+  expect(text).toContain('LiteLLM model info');
+  expect(text).toContain('chat only');
+  expect(text).toContain('effort high, max');
+  expect(text).toContain('processing PDFs on every request');
+  expect(text).not.toContain('vendor/');
+  expect(text).not.toContain('persistent');
+  setting(0).focus();
+  const enter = new KeyboardEvent('keydown', { key: 'Enter', cancelable: true, bubbles: true });
+  act(() => { setting(0).dispatchEvent(enter); });
+  expect(enter.defaultPrevented).toBe(true);
+  expect(document.activeElement).toBe(setting(0));
+  expect(setting(0).checked).toBe(true);
+  expect(setting(1).checked).toBe(false);
+  await click('Continue to workspace');
+  expect(host.querySelector('.onboarding-summary-model')?.textContent).toBe(
+    '~Team/x:free · ' + (65536).toLocaleString() + ' context · Chat only',
+  );
+  expect(host.querySelector('.gateway-summary')?.textContent).toContain('1 model');
+  expect(host.querySelector('.gateway-summary')?.textContent).toContain('processing PDFs');
+  expect(host.textContent).not.toContain('@Team/other');
+  expect(host.textContent).not.toContain(placeholder);
+  await click('Custom provider');
+  expect(setting(0).checked).toBe(true);
+  expect(button('LiteLLM').getAttribute('aria-pressed')).toBe('true');
+  await click('Use all 2');
+  expect(setting(1).checked).toBe(true);
+  await click('Continue to workspace');
+  expect(calls('complete_setup')).toEqual([]);
+  await click('Start');
+  expect(lookups()).toHaveLength(1);
+  expect(calls('complete_setup')).toEqual([{
+    provider: 'my-gateway', model: '~Team/x:free', apiKey: placeholder, workspace: '/selected/project',
+    customProvider: {
+      id: 'my-gateway', baseUrl: url, apiKey: placeholder,
+      modelIds: ['~Team/x:free', '@Team/other'], contextWindow: 4096,
+      modelSettings: [
+        { id: '~Team/x:free', contextWindow: 65536, maxOutput: 8192, tools: false,
+          vision: false, pdf: true, efforts: ['high', 'max'] },
+        { id: '@Team/other', tools: true, vision: true, pdf: false, reasoning: false },
+      ],
+    },
+  }]);
+  expect(localStorage.length).toBe(0);
+  expect(sessionStorage.length).toBe(0);
+});
+
+it('resets choices on edits, displays the first model’s real context and preserves a manual default', async () => {
+  await reviewPair();
+  await click('Use all 2');
+  fill(field('context'), '64000');
+  expect(setting(0).checked).toBe(false);
+  expect(setting(1).checked).toBe(false);
+  expect(setting(1).parentElement?.textContent).not.toContain('output');
+  fill(field('context'), '65536');
+  expect(setting(1).parentElement?.textContent).toContain('output');
+  await click('Use all 2');
+  fill(field('models'), 'manual-first, @Team/other, ~Team/x:free');
+  expect(setting(0).parentElement?.textContent).toContain('@Team/other');
+  expect(setting(0).checked).toBe(false);
+  expect(setting(1).checked).toBe(false);
+  act(() => setting(0).click());
+  await click('Continue to workspace');
+  expect(host.querySelector('.onboarding-summary-model')?.textContent).toBe(
+    'manual-first · ' + (65536).toLocaleString() + ' context · Custom',
+  );
+  expect(host.querySelector('.gateway-summary')?.textContent).toContain('@Team/other');
+  expect(host.querySelector('.gateway-pdf-notice')).toBeNull();
+  await click('Start');
+  expect(calls('complete_setup')[0].customProvider.modelSettings).toEqual([
+    { id: '@Team/other', maxOutput: 65536, tools: true, vision: true, pdf: false, reasoning: false },
+  ]);
+});
+
+it('can recover a review after a new lookup without adopting manual aliases or rechecking prior choices', async () => {
+  fill(field('models'), 'manual, proxy/1');
+  await reviewPair();
+  await click('Use all 2');
+  const changed = preview('model_info', 3);
+  changed.models[0].id = '@Team/other';
+  changed.models[0].contextWindow = 3333;
+  discover.mockResolvedValueOnce(changed);
+  await click('Find models');
+  expect(setting(0)).toBeUndefined();
+  await click('Review entered IDs');
+  expect(field('models').value).toBe('manual, proxy/1\n~Team/x:free\n@Team/other');
+  expect(setting(0).checked).toBe(false);
+  expect(setting(0).parentElement?.textContent).toContain('@Team/other');
+  expect(setting(1)).toBeUndefined();
+  act(() => setting(0).click());
+  await click('Continue to workspace');
+  await click('Start');
+  expect(calls('complete_setup')[0].customProvider.modelSettings).toEqual([
+    { id: '@Team/other', tools: true, reasoning: false, vision: false, maxOutput: 1000, contextWindow: 3333 },
+  ]);
+  expect(lookups()).toHaveLength(2);
+});
+
+it('clears a reviewed form while a changed project is still resolving', async () => {
+  fill(field('key'), placeholder);
+  await reviewPair();
+  await click('Use all 2');
+  let loaded!: (value: SetupInfo) => void;
+  invoke.mockReturnValueOnce(new Promise<SetupInfo>((resolve) => { loaded = resolve; }));
+  await render('/other');
+  expect(field('key')).toBeNull();
+  expect(setting(0)).toBeUndefined();
+  expect(button('Continue to workspace')).toBeUndefined();
+  expect(host.querySelector('.onboarding-loading')).not.toBeNull();
+  await act(async () => loaded({ ...info, workspace_path: '/other' }));
+  open();
+  expect(field('key').value).toBe('');
+  expect(field('models').value).toBe('');
+  expect(setting(0)).toBeUndefined();
+  expect(calls('complete_setup')).toEqual([]);
+});
+
+it('opts out before saving and omits modelSettings entirely', async () => {
+  await reviewPair();
+  await click('Use all 2');
+  await click('Clear all');
+  await click('Continue to workspace');
+  expect(host.querySelector('.gateway-summary')).toBeNull();
+  expect(host.querySelector('.onboarding-summary-model')?.textContent).toContain((128000).toLocaleString());
+  await click('Start');
+  expect(calls('complete_setup')[0].customProvider).not.toHaveProperty('modelSettings');
+  expect(lookups()).toHaveLength(1);
+});
+
+it.each(['key', 'url', 'id', 'format', 'lookup', 'back', 'retype'])(
+  'never transfers a reviewed choice after a %s change',
+  async (kind) => {
+    await reviewPair();
+    await click('Use all 2');
+    if (kind === 'format') await click('OpenAI-compatible');
+    else if (kind === 'lookup') {
+      discover.mockResolvedValueOnce(preview('model_info'));
+      await click('Find models');
+      await click('Close list');
+    } else if (kind === 'back') {
+      await click('Providers');
+      open();
+    } else {
+      const input = field(kind === 'retype' ? 'models' : kind);
+      const original = input.value;
+      fill(input, kind === 'url' ? 'https://other.test' : 'other');
+      fill(input, original);
+    }
+    expect(host.querySelector('.gateway-review')).toBeNull();
+    expect(field('models').value).toBe('~Team/x:free\n@Team/other');
+    await click('Continue to workspace');
+    await click('Start');
+    expect(calls('complete_setup')[0].customProvider).not.toHaveProperty('modelSettings');
+    expect(lookups()).toHaveLength(kind === 'lookup' ? 2 : 1);
+  },
+);
+
 it('does not contact a provider automatically or use existing provider keys during anonymous discovery', async () => {
   fill(field('models'), 'manual');
   await click('LiteLLM');

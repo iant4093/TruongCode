@@ -631,6 +631,38 @@ fn help_and_parse_cover_every_new_subcommand() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn models_distinguishes_chat_only_routes_and_unspecified_gateway_prices() {
+    let env = CliEnv::new();
+    let mut catalog = std::fs::read_to_string(&env.models_path).unwrap();
+    catalog.push_str("\nsupports_tools = false\n");
+    std::fs::write(&env.models_path, catalog).unwrap();
+    let payload = env.run_json(&["models", "--json"], &[]).await;
+    let rows = payload["models"].as_array().unwrap();
+    let exported = rows
+        .iter()
+        .find(|model| model["id"] == "test-exported")
+        .unwrap();
+    assert_eq!(exported["supports_tools"], false);
+    assert_eq!(exported["pricing_unknown"], true);
+    assert!(rows[0].get("pricing_unknown").is_none());
+    assert!(rows[0].get("supports_tools").is_none());
+    let out = env.run(&["models"], &[]).await;
+    assert_success(&out, "models");
+    let table = stdout_of(&out);
+    let header = table.lines().find(|line| line.contains("MODEL")).unwrap();
+    let columns = header.split_whitespace().collect::<Vec<_>>();
+    let index = columns.iter().position(|item| *item == "TOOLS").unwrap();
+    let route = table
+        .lines()
+        .find(|line| line.contains("test-exported"))
+        .unwrap();
+    let fields = route.split_whitespace().collect::<Vec<_>>();
+    assert!(fields[index - 1].eq_ignore_ascii_case("no"));
+    assert!(route.contains("unknown"));
+    assert!(!route.contains("0.00"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn models_json_lists_catalog_costs_caps_default_and_providers() {
     let env = CliEnv::new();
     let payload = env

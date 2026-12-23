@@ -1047,6 +1047,12 @@ pub struct ModelDto {
     /// Verified input capabilities at this model's configured endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_media: Option<opencode_core::InputMedia>,
+    /// Only explicit tool support is sent. A missing field keeps legacy behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_tools: Option<bool>,
+    /// Rates are missing or unverified for this endpoint.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pricing_unknown: bool,
     /// True only when the registered native provider can opt in to Fast.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub supports_fast: bool,
@@ -1074,6 +1080,8 @@ impl From<&ModelSpec> for ModelDto {
     fn from(model: &ModelSpec) -> Self {
         Self {
             input_media: model.input_media.clone(),
+            supports_tools: model.supports_tools,
+            pricing_unknown: model.input_cost_per_mtok == 0.0 && model.output_cost_per_mtok == 0.0,
             cache_in_input: None,
             supports_fast: false,
             id: model.id.clone(),
@@ -1539,6 +1547,7 @@ mod tests {
             reasoning_efforts: None,
             retired_replacement: None,
             input_media: None,
+            supports_tools: None,
             edit_tools: None,
             supports_caching: true,
             input_cost_per_mtok: 0.5,
@@ -1603,6 +1612,7 @@ mod tests {
             reasoning_efforts: None,
             retired_replacement: None,
             input_media: None,
+            supports_tools: None,
             edit_tools: None,
             supports_caching: true,
             input_cost_per_mtok: 3.0,

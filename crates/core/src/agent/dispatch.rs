@@ -140,6 +140,29 @@ impl CallOutcome {
 }
 
 impl AgentRunner {
+    pub(super) fn step_context(
+        &self,
+        assistant_id: Uuid,
+        call_id: String,
+        mode: AgentMode,
+        directory: &super::cwd::StepDirectory,
+    ) -> ToolContext {
+        ToolContext {
+            session_id: self.config.session_id,
+            message_id: assistant_id,
+            call_id,
+            workspace_root: self.config.workspace_root.clone(),
+            working_dir: directory.path.clone(),
+            agent_mode: mode,
+            cancel: self.config.cancel.clone(),
+            file_tracker: Arc::clone(&self.config.file_tracker),
+            snapshots: Arc::clone(&self.config.snapshots),
+            lsp_client: self.config.lsp_client.clone(),
+            permission_requester: Arc::clone(&self.config.permission_requester),
+            events: self.config.events.clone(),
+        }
+    }
+
     /// Execute every tool call of one assistant message.
     ///
     /// `active_tools` is the tool list the step advertised (already filtered by
@@ -274,20 +297,7 @@ impl AgentRunner {
                 return self.error_outcome(call,"Saved working directory unavailable. Use cd with path=null or an absolute workspace directory.".into());
             }
         }
-        let context = ToolContext {
-            session_id: self.config.session_id,
-            message_id: assistant_id,
-            call_id: call.call_id.clone(),
-            workspace_root: self.config.workspace_root.clone(),
-            working_dir: directory.path.clone(),
-            agent_mode: mode,
-            cancel: self.config.cancel.clone(),
-            file_tracker: Arc::clone(&self.config.file_tracker),
-            snapshots: Arc::clone(&self.config.snapshots),
-            lsp_client: self.config.lsp_client.clone(),
-            permission_requester: Arc::clone(&self.config.permission_requester),
-            events: self.config.events.clone(),
-        };
+        let context = self.step_context(assistant_id, call.call_id.clone(), mode, directory);
 
         let execute = async {
             // A tool waiting on another call's mutation lock is not yet working.

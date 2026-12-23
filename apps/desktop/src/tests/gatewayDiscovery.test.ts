@@ -2,6 +2,9 @@ import { describe, expect, it } from 'vitest';
 import type { DiscoveredModel, DiscoveryPreview, DiscoveryRequest } from '../contract';
 import {
   addGatewayModels,
+  editGatewayReview,
+  gatewayReview,
+  gatewayRows,
   filterGatewayModels,
   gatewayFailure,
   gatewayList,
@@ -104,6 +107,54 @@ describe('explicit model discovery', () => {
     const list = gatewayList({ ...preview, models: [unsafe] }, request)!;
     expect(list.models[0].evidence).toBe('');
     expect(JSON.stringify(list)).not.toContain('sensitive-value');
+  });
+
+  it('keeps settings separate from IDs, prices and aliases, with strict effort and token bounds', () => {
+    const models = [
+      { ...row, reasoning: null, efforts: ['minimal', 'high', 'persistent', 'high', 'max', 'unknown'],
+        tools: false, contextWindow: 1024, maxOutput: 1024, raw: { secret: 'discard' } },
+      { ...alias, reasoning: false, efforts: ['medium'], maxOutput: 65536 },
+      { ...row, id: 'upper', contextWindow: 10_000_000, maxOutput: 1_000_000,
+        reasoning: true, efforts: ['persistent'], tools: null, vision: null },
+      { ...row, id: 'empty', contextWindow: 1023, maxOutput: 1_000_001, reasoning: 'false', tools: 'no',
+        vision: 1, pdf: '', efforts: ['persistent'] },
+      { ...row, id: 'fractional', contextWindow: 128000.3, maxOutput: 1.2, reasoning: null,
+        efforts: ['low', 'medium', 'xhigh'], vision: true },
+    ] as DiscoveredModel[];
+    const list = gatewayList({ ...preview, models }, request)!;
+    const ids = models.map(({ id }) => id);
+    const review = gatewayReview(list, ids)!;
+    expect(review.selected).toEqual([]);
+    const projected = gatewayRows(review, ids, 65536);
+    expect(projected).toEqual([
+      { id: row.id, contextWindow: 1024, maxOutput: 1024, tools: false, vision: false, efforts: ['minimal', 'high', 'max'] },
+      { id: alias.id, reasoning: false, pdf: true, maxOutput: 65536 },
+      { id: 'upper', contextWindow: 10_000_000, maxOutput: 1_000_000, reasoning: true },
+      { id: 'fractional', tools: true, vision: true, efforts: ['low', 'medium', 'xhigh'] },
+    ]);
+    expect(gatewayRows(review, [alias.id], 65535)).toEqual([{ id: alias.id, reasoning: false, pdf: true }]);
+    expect(gatewayRows(review, [alias.id, row.id])).toEqual([projected[1], projected[0]]);
+    expect(gatewayRows(review, [row.id, row.id])).toEqual([]);
+    expect(gatewayRows({ ...review, models: [...review.models, review.models[0]] }, ids)).toEqual([]);
+    expect(gatewayReview(list, ['unknown'])).toBeNull();
+    expect(gatewayReview(list, [row.id, row.id])).toBeNull();
+    expect(gatewayReview(list, ['empty'])).toBeNull();
+    expect(JSON.stringify(review)).not.toContain('discard');
+    expect(JSON.stringify(review)).not.toContain('meta/llama');
+  });
+
+  it('retires old selections on edits and never assigns settings to a retyped, hidden or manual ID', () => {
+    const list = gatewayList(preview, request)!;
+    const review = { ...gatewayReview(list, [alias.id, row.id])!, selected: [alias.id] };
+    for (const field of ['apiKey', 'baseUrl', 'id'] as const) expect(editGatewayReview(review, field, '')).toBeNull();
+    expect(editGatewayReview(review, 'contextWindowText', '3333')?.selected).toEqual([]);
+    const reordered = editGatewayReview(review, 'modelIdsText', row.id + ',' + alias.id)!;
+    expect(reordered.selected).toEqual([]);
+    const only = editGatewayReview(reordered, 'modelIdsText', 'manual,' + alias.id)!;
+    expect(gatewayRows(only, ['manual', row.id, alias.id]).map((item) => item.id)).toEqual([alias.id]);
+    expect(editGatewayReview(only, 'modelIdsText', '')).toBeNull();
+    expect(gatewayRows(null, [row.id])).toEqual([]);
+    expect(gatewayRows(only, [alias.id], 0)).toEqual([]);
   });
 
   it('only appends reviewed aliases in selection order while keeping manual text intact', () => {

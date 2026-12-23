@@ -114,6 +114,7 @@ async fn reviewed_aside_ipc_sends_only_the_displayed_body_once_and_records_no_ch
     assert_eq!(review["output_limit"], 1024);
     assert_eq!(review["input_cost_per_mtok"], 1.0);
     assert_eq!(review["output_cost_per_mtok"], 2.0);
+    assert_eq!(review["pricing_unknown"], false);
     let body="Side question: \"What about \\\"the parser\\\"?\"\n\nVisible chat excerpts, oldest first:\nuser: \"Visible prompt\"\nassistant: \"Visible reply\"";
     assert_eq!(review["body"], body);
     for text in ["desktop-test-key", "private", "127.0.0.1", "opencode.toml"] {
@@ -156,6 +157,43 @@ async fn reviewed_aside_ipc_sends_only_the_displayed_body_once_and_records_no_ch
     assert_eq!(report["usage"]["asides"], 1);
     assert!(!report.to_string().contains("A brief answer"));
     runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revised_or_unpublished_side_question_rates_require_a_fresh_review() {
+    let provider = MockProvider::start(vec![]).await;
+    for (output, unknown) in [(0.0, true), (2.0, false)] {
+        let fixture = WorkspaceFixture::new(&provider.base_url);
+        let path = fixture.paths.model_catalog.as_ref().unwrap();
+        let paid = std::fs::read_to_string(path).unwrap();
+        let rates = paid
+            .replacen("input_cost_per_mtok = 1.0", "input_cost_per_mtok = 0.0", 1)
+            .replacen(
+                "output_cost_per_mtok = 2.0",
+                &format!("output_cost_per_mtok = {output:.1}"),
+                1,
+            );
+        std::fs::write(path, &rates).unwrap();
+        let (runtime, _) = start_runtime(&fixture).await;
+        runtime.new_session().await.unwrap();
+        let snapshot = runtime.bootstrap().await.unwrap();
+        let request = Uuid::new_v4();
+        let review = runtime
+            .prepare_aside(request, owner(&snapshot), "Check this".into(), false)
+            .await
+            .unwrap();
+        let wire = json!(review);
+        assert_eq!(wire["pricing_unknown"], unknown);
+        assert_eq!(wire["input_cost_per_mtok"], 0.0);
+        assert_eq!(wire["output_cost_per_mtok"], output);
+        std::fs::write(path, paid).unwrap();
+        assert!(runtime.ask_aside(request, review.review_id).await.is_err());
+        std::fs::write(path, rates).unwrap();
+        assert!(runtime.ask_aside(request, review.review_id).await.is_err());
+        assert!(provider.requests().is_empty());
+        runtime.shutdown().await;
+    }
     provider.shutdown().await;
 }
 

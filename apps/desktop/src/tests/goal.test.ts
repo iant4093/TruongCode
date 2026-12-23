@@ -48,6 +48,11 @@ describe('reviewed foreground goals', () => {
 
   it('requires an exact objective, route, intent and bounds before confirmation', () => {
     expect(validGoalReview(start, target, empty, action)).toBe(true);
+    expect(validGoalReview({ ...start, pricing_unknown: true }, target, empty, action)).toBe(true);
+    for (const pricing_unknown of [null, 'false', 0]) {
+      const malformed = { ...start, pricing_unknown } as unknown as GoalPreview;
+      expect(validGoalReview(malformed, target, empty, action)).toBe(false);
+    }
     expect(validGoalReview(start, target, paused, action)).toBe(false);
     expect(validGoalReview({ ...start, action: 'replace' }, target, paused, action)).toBe(true);
     const resume = { ...start, action: 'resume' as const };

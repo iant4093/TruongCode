@@ -1,5 +1,5 @@
 import type { AsideTarget, GoalAction, GoalContext, GoalPreview, GoalTarget, GoalView } from '../contract';
-import { asideTarget, sameAsideTarget } from './sideQuestion';
+import { asideTarget, sameAsideTarget, validReviewRates } from './sideQuestion';
 import type { WorkbenchState } from './workbench';
 import { isPrivateCommand } from './secretCommands';
 
@@ -78,7 +78,7 @@ export function validGoalReview(
     review.model === target.chat.model && kind === review.action && uuid(review.review_id) &&
     !(kind === 'resume' && status.goal?.complete) && !!objective?.trim() &&
     !goalError(objective) && objective === review.objective &&
-    [review.input_cost_per_mtok, review.output_cost_per_mtok].every((n) => Number.isFinite(n) && n >= 0) &&
+    validReviewRates(review) &&
     (kind === 'clear' ? review.max_checks === 0 :
       Number.isInteger(review.max_checks) && review.max_checks >= 1 && review.max_checks <= 50);
 }

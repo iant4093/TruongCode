@@ -123,6 +123,7 @@ async fn chat_done_sentinel_cannot_authorize_a_fragmented_tool_without_finish_re
             reasoning_efforts: None,
             retired_replacement: None,
             input_media: None,
+            supports_tools: None,
             edit_tools: None,
             supports_caching: false,
             input_cost_per_mtok: 1.0,

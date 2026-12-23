@@ -16,7 +16,10 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use super::{
-    announce_external_prompt, aside::Target, chat_window::external_text, session_control::Route,
+    announce_external_prompt,
+    aside::{ReviewedRates, Target},
+    chat_window::external_text,
+    session_control::Route,
     AgentRunner, AppRuntime, DisplayedPrompt, Inner, PairedAction, PermissionRule, Runtime,
     SessionRecord,
 };
@@ -123,8 +126,8 @@ pub(crate) struct Preview {
     provider: String,
     objective: String,
     max_checks: u32,
-    input_cost_per_mtok: f64,
-    output_cost_per_mtok: f64,
+    #[serde(flatten)]
+    rates: ReviewedRates,
 }
 
 #[derive(Serialize)]
@@ -255,6 +258,7 @@ pub(super) struct Permit {
     owner: Arc<Owner>,
     pub(super) row: SessionRecord,
     review: GoalReview,
+    rates: ReviewedRates,
     directory: WorkspaceDirectory,
     route: Route,
     rules: Vec<PermissionRule>,
@@ -290,6 +294,7 @@ fn prepare(
         return Err(STALE);
     }
     let model = &runner.config().model;
+    let rates = ReviewedRates::new(&runtime.loaded.catalog, model);
     let preview = |action, objective: &str, max_checks| Preview {
         session_id: row.id,
         created_at: owner.first.as_ref().map(|_| row.created_at),
@@ -299,8 +304,7 @@ fn prepare(
         provider: model.provider.clone(),
         objective: objective.to_owned(),
         max_checks,
-        input_cost_per_mtok: model.input_cost_per_mtok,
-        output_cost_per_mtok: model.output_cost_per_mtok,
+        rates,
     };
     let objective = match &action {
         Action::Set { objective } => Some(objective.as_str()),
@@ -341,6 +345,7 @@ fn prepare(
             owner,
             row,
             review,
+            rates,
             directory,
             route,
             rules,
@@ -473,6 +478,7 @@ impl Permit {
                 owner,
                 row,
                 review,
+                rates,
                 directory,
                 route,
                 rules,
@@ -481,6 +487,7 @@ impl Permit {
             let target = &owner.target;
             if !directory.is_current()
                 || !target.runner_matches(&runtime, &runner)
+                || ReviewedRates::new(&runtime.loaded.catalog, &runner.config().model) != rates
                 || target.chat.agent != agent
                 || target
                     .permission_for(&runtime, AuxiliaryKind::Goal)

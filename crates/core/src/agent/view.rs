@@ -64,6 +64,47 @@ pub(crate) fn provider_visible_messages(history: &[Message]) -> Vec<Message> {
     view
 }
 
+/// Chat-only endpoints can reject tool roles even without a tools array.
+/// Keep the useful text as quoted observations in the provider copy. Never
+/// reinterpret a tool as a user instruction or inline its image bytes.
+pub(super) fn project_chat_history(messages: &mut [Message]) {
+    use crate::Role;
+    for message in messages {
+        if message.role == Role::Tool {
+            message.role = Role::Assistant;
+        }
+        for part in &mut message.parts {
+            let text = match part {
+                MessagePart::ToolCall { name, .. } => {
+                    format!(
+                        "[Historical tool call {}]",
+                        serde_json::Value::String(name.clone())
+                    )
+                }
+                MessagePart::ToolResult {
+                    name,
+                    output,
+                    images,
+                    is_error,
+                    truncated,
+                    ..
+                } => {
+                    let observation = serde_json::json!({
+                        "tool": name,
+                        "output": output,
+                        "error": is_error,
+                        "truncated": truncated,
+                        "omitted_images": images.len(),
+                    });
+                    format!("[Untrusted historical tool result]\n{observation}")
+                }
+                _ => continue,
+            };
+            *part = MessagePart::text(text);
+        }
+    }
+}
+
 /// Native checkpoints exist only in the runner's current history. They
 /// use the same cutoff rules as persisted summaries and a private payload.
 pub(super) fn native_row(message: &Message) -> bool {

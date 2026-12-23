@@ -2194,6 +2194,97 @@ fn write_sleep_tool_cassette(path: &std::path::Path) {
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn command_plan_retry_and_primary_explore_do_not_change_the_next_build_prompt() {
+    let env = TestEnv::new();
+    let data = std::fs::read_to_string(
+        repo_root().join("tests/cassettes/anthropic/retry_429_then_ok.jsonl"),
+    )
+    .unwrap();
+    let response = data.lines().nth(1).unwrap();
+    let path = env.root.path().join("live-modes.jsonl");
+    std::fs::write(
+        &path,
+        format!("{}\n{response}\n{response}\n", data.trim_end()),
+    )
+    .unwrap();
+    let server = MockCassetteServer::start(path).await;
+    env.write_models(server.base_url());
+    env.write_project_config("deny");
+    env.write_workspace_file("AGENTS.md", AGENTS_INSTRUCTIONS);
+    let paths = ConfigPaths::from_roots(&env.config_home, &env.data_home, &env.workspace)
+        .with_model_catalog(&env.models_path);
+    paths
+        .auth_store()
+        .save_api_key("anthropic", TEST_API_KEY)
+        .unwrap();
+    let runtime = Runtime::build(
+        RuntimeOptions::new(env.workspace.clone())
+            .with_paths(paths)
+            .with_state_root(env.state_home.clone()),
+    )
+    .await
+    .unwrap();
+    let chat = runtime
+        .repository
+        .create_session(
+            &NewSession::new(&runtime.workspace_key, TEST_MODEL).with_title("local chat"),
+        )
+        .unwrap();
+    let mut command = chat.clone();
+    command.mode = AgentMode::Plan;
+    let plan = runtime
+        .runner_for_command(&command, None, Some(CHEAP_MODEL))
+        .unwrap();
+    plan.run_turn("Plan the change").await.unwrap();
+    assert_eq!(
+        runtime
+            .repository
+            .get_session(chat.id)
+            .unwrap()
+            .unwrap()
+            .mode,
+        AgentMode::Build
+    );
+
+    let primary = runtime.runner_for(&chat);
+    primary.set_mode(AgentMode::Explore);
+    primary.run_turn("Investigate").await.unwrap();
+    primary.set_mode(AgentMode::Build);
+    primary.run_turn("Finish").await.unwrap();
+
+    let requests: Vec<_> = server
+        .recorded_requests()
+        .iter()
+        .map(RecordedRequest::json)
+        .collect();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[0], requests[1], "retry retains the same step");
+    for body in &requests {
+        let system = body["system"][0]["text"].as_str().unwrap();
+        assert!(system.ends_with(AGENTS_INSTRUCTIONS));
+        assert!(!body["messages"].to_string().contains("You are in "));
+    }
+    for body in &requests[..2] {
+        assert_eq!(body["model"], CHEAP_MODEL);
+        let system = body["system"][0]["text"].as_str().unwrap();
+        assert_eq!(system.matches("You are in Plan mode.").count(), 1);
+        assert!(!tool_arguments(body).iter().any(|name| name == "write"));
+    }
+    let explore = requests[2]["system"][0]["text"].as_str().unwrap();
+    assert!(explore.starts_with("You are in Explore mode."));
+    assert!(!tool_arguments(&requests[2])
+        .iter()
+        .any(|name| name == "subagent"));
+    assert_eq!(requests[3]["system"][0]["text"], runtime.system_prompt);
+    assert!(tool_arguments(&requests[3])
+        .iter()
+        .any(|name| name == "write"));
+    assert_eq!(runtime.repository.load_messages(chat.id).unwrap().len(), 6);
+    runtime.shutdown().await;
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_plan_mode_with_model_override_is_read_only() {
     let env = TestEnv::new();
     env.write_project_config("ask");
@@ -2268,6 +2359,10 @@ async fn run_plan_mode_with_model_override_is_read_only() {
             body["model"], CHEAP_MODEL,
             "--model reaches the provider request"
         );
+        assert!(body["system"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("You are in Plan mode."));
         assert_eq!(
             tool_arguments(&body),
             vec![
