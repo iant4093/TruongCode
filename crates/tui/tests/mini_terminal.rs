@@ -6105,6 +6105,53 @@ async fn terminal_question_requires_fresh_input_after_advancing_or_editing_a_hid
             term.wait("\x1b[32;1H");
             term.wait("\x1b[?25l");
             assert_eq!(server.request_count(), 1);
+            if !multiple {
+                // A two-question form must show a separate complete review.
+                // The extra Enter buffered after the last field is inert.
+                term.send(b"\r\r");
+                term.wait("Review answers");
+                term.wait("READ_FILES");
+                term.wait("EXPLICIT_DESTINATION");
+                term.wait("\x1b[?25l");
+                assert_eq!(server.request_count(), 1);
+                // Tab wraps from Submit to the first field. Shift+Tab
+                // twice revisits that same field from the other direction.
+                for (jump, movement, chosen) in [
+                    (b"\t".as_slice(), b"\x1b[B", "DESCRIBE_CHANGES"),
+                    (b"\x1b[Z\x1b[Z".as_slice(), b"\x1b[A", "READ_FILES"),
+                ] {
+                    term.send(jump);
+                    term.wait("Question 1 of 2");
+                    term.wait("\x1b[?25l");
+                    term.send(movement);
+                    term.wait(chosen);
+                    term.wait("\x1b[?25l");
+                    term.send(b"\r");
+                    term.wait("SHOULD_NOT_INFER");
+                    term.wait("\x1b[?25l");
+                    term.send(b"\t\r");
+                    term.wait("Review answers");
+                    term.wait(chosen);
+                    term.wait("EXPLICIT_DESTINATION");
+                    term.wait("\x1b[?25l");
+                    assert_eq!(server.request_count(), 1);
+                }
+                term.resize(10, 41);
+                term.wait("Review answers");
+                term.wait("PgDn to read");
+                term.wait("\x1b[?25l");
+                term.send(b"\x1b[6~\r");
+                term.wait("EXPLICIT_DESTINATION");
+                term.wait("Enter submit");
+                term.wait("\x1b[?25l");
+                term.resize(32, 112);
+                term.wait("Review answers");
+                term.wait("READ_FILES");
+                term.wait("EXPLICIT_DESTINATION");
+                term.wait("Enter submit");
+                term.wait("\x1b[?25l");
+                assert_eq!(server.request_count(), 1);
+            }
             term.send(b"\r");
             wait_for_approval_reply(&mut term, mini);
             term.shutdown();
@@ -6131,6 +6178,8 @@ async fn terminal_question_requires_fresh_input_after_advancing_or_editing_a_hid
             let primary = Pty::primary(&term.bytes);
             for marker in [
                 "READ_FILES",
+                "DESCRIBE_CHANGES",
+                "Review answers",
                 "SHOULD_NOT_INFER",
                 "EXPLICIT_DESTINATION",
                 "AUTH_FIRST",
@@ -6141,5 +6190,53 @@ async fn terminal_question_requires_fresh_input_after_advancing_or_editing_a_hid
             }
             server.shutdown().await;
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_question_review_skip_never_sends_a_partial_custom_answer() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let prompts = serde_json::json!({"questions":[
+            {"question":"Choose a workflow","options":[{"label":"READ_FILES"},{"label":"DESCRIBE_CHANGES"}]},
+            {"question":"Which destination?","options":[{"label":"SHOULD_NOT_INFER"},{"label":"EXPLICIT_DESTINATION"}]}
+        ]});
+        let cassette = root.path().join("questions.jsonl");
+        fs::write(&cassette, approval_cassette("question", prompts)).unwrap();
+        let server = MockCassetteServer::start(cassette).await;
+        let mut term = if mini {
+            Pty::launch(root.path(), server.base_url(), &["--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), server.base_url(), &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        term.send(b"test options\r");
+        term.wait("Question 1 of 2");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[A\x1b[200~PRIVATE_SKIP\x1b[201~\t\t");
+        term.wait("Review answers");
+        term.wait("\x1b[?25l");
+        term.resize(32, 112);
+        term.wait("Review answers");
+        term.wait("PRIVATE_SKIP");
+        term.wait("Not answered");
+        term.wait("Enter fill missing");
+        term.wait("\x1b[?25l");
+        assert_eq!(server.request_count(), 1);
+        term.send(b"\x1b");
+        wait_for_approval_reply(&mut term, mini);
+        term.shutdown();
+        assert_eq!(server.request_count(), 2);
+        let requests = server.recorded_requests();
+        assert!(requests[1].body.contains("The user declined to answer"));
+        assert!(!requests.iter().any(|r| r.body.contains("PRIVATE_SKIP")));
+        let primary = Pty::primary(&term.bytes);
+        for marker in ["Review answers", "PRIVATE_SKIP", "Enter fill missing"] {
+            assert!(!primary.contains(marker), "{primary}");
+        }
+        server.shutdown().await;
     }
 }

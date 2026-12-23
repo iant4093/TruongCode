@@ -205,7 +205,7 @@ export const BrowserPanel = memo(function BrowserPanel({
     canPollRef.current = canPoll;
     return () => { canPollRef.current = false; };
   }, [canPoll]);
-  const autoOpenRef = useRef(false);
+  const autoOpenRef = useRef<symbol | null>(null);
   const deferredForDownloads = useRef(false);
   const diagnosticsOpenRef = useRef(false);
   diagnosticsOpenRef.current = diagnosticsOpen;
@@ -262,7 +262,11 @@ export const BrowserPanel = memo(function BrowserPanel({
   const controlTicket = useRef(0);
   useLayoutEffect(() => {
     // Invalidate even if the old chat or overlay is back before IPC settles.
-    return () => { selectionTicket.current += 1; controlTicket.current += 1; };
+    return () => {
+      selectionTicket.current += 1;
+      controlTicket.current += 1;
+      autoOpenRef.current = null;
+    };
   }, [open, active, visible, domBlocked, quoteScope, !!onQuote]);
 
   // An IPC response may update the panel but must not move focus after
@@ -305,22 +309,29 @@ export const BrowserPanel = memo(function BrowserPanel({
     if (autoOpenRef.current) return;
     const focusAddress = !deferredForDownloads.current;
     deferredForDownloads.current = false;
-    autoOpenRef.current = true;
+    // The browser-state event for a successful link can still be in transit.
+    // Only the host can atomically check whether a blank tab is needed.
+    const request = Symbol();
+    autoOpenRef.current = request;
     const ticket = controlTicket.current;
-    openBrowserTab()
-      .then((next) => {
-        autoOpenRef.current = false;
+    openBrowserTab(null, undefined, { onlyIfEmpty: true })
+      .then(({ initial_tab, ...next }) => {
+        if (autoOpenRef.current !== request) return;
+        autoOpenRef.current = null;
         if (next.tabs.length > 0 && commit(next)) {
-          if (focusAddress && !downloadsOpenRef.current && ticket === controlTicket.current &&
-              !interrupted.current && !next.page_open && canPollRef.current && !editingRef.current &&
-              !domOverlayOpen(document)) inputRef.current?.focus();
+          if (initial_tab === true && focusAddress && !downloadsOpenRef.current && ticket === controlTicket.current &&
+              !interrupted.current && !next.page_open && !next.loading && canPollRef.current && !editingRef.current &&
+              windowVisible() && !domBlockedRef.current && !domOverlayOpen(document)) inputRef.current?.focus();
         }
       })
       .catch((reason: unknown) => {
-        autoOpenRef.current = false;
-        setError(describeBrowserError(reason));
+        if (autoOpenRef.current !== request) return;
+        autoOpenRef.current = null;
+        if (!browserRef.current.tabs.length && ticket === controlTicket.current && !domOverlayOpen(document)) {
+          setError(describeBrowserError(reason));
+        }
       });
-  }, [canPoll, domBlocked, tabsLoaded, browser.tabs.length, commit, downloadsOpen]);
+  }, [canPoll, domBlocked, tabsLoaded, browser.tabs.length, commit, downloadsOpen, quoteScope, !!onQuote]);
 
   const find = useBrowserFind({
     browser, current: browserRef, dockOpen: open, enabled: canPoll && !domBlocked, focusPage, notice: setNotice,

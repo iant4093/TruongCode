@@ -713,6 +713,10 @@ pub struct BrowserPanelState {
     state: BrowserState,
     sequence: u64,
     navigation: Option<u64>,
+    /// Present only on a panel startup reply. An existing tab, even a
+    /// still-blank one reserved by an opener, must keep its focus.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    initial_tab: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     viewport: Option<viewport::Dimensions>,
 }
@@ -860,6 +864,7 @@ impl BrowserInner {
             state,
             sequence: self.panel_sequence,
             navigation: self.active_tab().map(|tab| tab.nav_generation),
+            initial_tab: None,
             viewport: self.viewport_dimensions(),
         }
     }
@@ -1282,6 +1287,42 @@ impl BrowserManager {
         };
         let reserved = self.reserve_tab(owner, None)?;
         self.open_reserved(reserved, parsed)
+    }
+
+    fn open_panel_tab(
+        &self,
+        url: Option<&str>,
+        owner: Option<&BrowserControl>,
+        only_if_empty: bool,
+    ) -> Result<BrowserPanelState, String> {
+        if !only_if_empty {
+            self.open_tab_guarded(url, owner)?;
+            return Ok(self.panel_state());
+        }
+        if url.is_some() || owner.is_some() {
+            return Err("Only a blank tab can initialize the Browser panel.".to_owned());
+        }
+        // A page can have been reserved before its first browser-state
+        // event reaches the dock. Test and allocate under the same lock.
+        let created = {
+            let mut inner = lock_inner(&self.inner);
+            if inner.retired {
+                return Err("The browser is shutting down.".to_owned());
+            }
+            inner.tabs.is_empty().then(|| inner.new_tab())
+        };
+        if created.is_some() {
+            self.sync_webviews();
+            self.publish();
+        }
+        let mut panel = self.panel_state();
+        panel.initial_tab = Some(
+            created.is_some()
+                && created == panel.state.active_tab_id
+                && panel.state.tabs.len() == 1
+                && panel.navigation == Some(0),
+        );
+        Ok(panel)
     }
 
     fn reserve_tab(
@@ -2203,9 +2244,9 @@ pub async fn browser_tabs_open(
     manager: State<'_, Arc<BrowserManager>>,
     url: Option<String>,
     owner: Option<BrowserControl>,
+    only_if_empty: Option<bool>,
 ) -> Result<BrowserPanelState, String> {
-    manager.open_tab_guarded(url.as_deref(), owner.as_ref())?;
-    Ok(manager.panel_state())
+    manager.open_panel_tab(url.as_deref(), owner.as_ref(), only_if_empty == Some(true))
 }
 
 /// Make an existing tab active (its hidden webview is shown, the previous
@@ -4047,6 +4088,80 @@ mod tests {
             .expect_err("blocked url");
         assert!(invalid.contains("Only https://"), "{invalid}");
         assert_eq!(manager.state().tabs.len(), 1);
+    }
+
+    #[test]
+    fn automatic_blank_tab_keeps_a_reserved_link_and_manual_new_tabs_active() {
+        let manager = BrowserManager::detached();
+        let empty = manager.panel_state();
+        let (_, site) = terminal_link::destination("https://docs.example.org/reference").unwrap();
+        let (id, _) = manager.reserve_tab(None, Some(site)).unwrap();
+        let pending = manager.open_panel_tab(None, None, true).unwrap();
+        assert_eq!(pending.initial_tab, Some(false));
+        assert_eq!(pending.state.tabs.len(), 1);
+        assert_eq!(pending.state.active_tab_id.as_ref(), Some(&id));
+        assert!(pending.sequence > empty.sequence);
+        assert!(lock_inner(&manager.inner).tabs[0].terminal_site.is_some());
+        let manual = manager.open_panel_tab(None, None, false).unwrap();
+        assert_eq!(manual.state.tabs.len(), 2);
+        assert_ne!(manual.state.active_tab_id.as_ref(), Some(&id));
+        assert!(serde_json::to_value(&manual)
+            .unwrap()
+            .get("initial_tab")
+            .is_none());
+        let reused = manager.open_panel_tab(None, None, true).unwrap();
+        assert_eq!(reused.initial_tab, Some(false));
+        assert_eq!(reused.state, manual.state);
+        assert!(reused.sequence > manual.sequence);
+        for _ in 2..MAX_BROWSER_TABS {
+            manager.open_tab(None).unwrap();
+        }
+        let full = manager.state();
+        assert_eq!(
+            manager.open_panel_tab(None, None, true).unwrap().state,
+            full
+        );
+        assert!(manager.open_panel_tab(None, None, false).is_err());
+    }
+
+    #[test]
+    fn auto_open_is_atomic_and_reports_creation_only_to_the_winning_panel() {
+        let manager = Arc::new(BrowserManager::detached());
+        let gate = Arc::new(std::sync::Barrier::new(3));
+        let open = || {
+            let manager = manager.clone();
+            let gate = gate.clone();
+            std::thread::spawn(move || {
+                gate.wait();
+                manager.open_panel_tab(None, None, true).unwrap()
+            })
+        };
+        let first = open();
+        let second = open();
+        gate.wait();
+        let one = first.join().unwrap();
+        let two = second.join().unwrap();
+        assert_ne!(one.sequence, two.sequence);
+        assert_eq!(one.state, two.state);
+        assert_eq!(one.state.tabs.len(), 1);
+        assert_eq!(one.navigation, Some(0));
+        assert_eq!(one.initial_tab, Some(!two.initial_tab.unwrap()));
+        assert_eq!(
+            serde_json::to_value(&one).unwrap()["initial_tab"],
+            one.initial_tab.unwrap()
+        );
+        assert!(serde_json::to_value(manager.panel_state())
+            .unwrap()
+            .get("initial_tab")
+            .is_none());
+        manager.close_all();
+        assert!(manager
+            .open_panel_tab(Some("https://example.com/"), None, true)
+            .is_err());
+        assert!(manager.state().tabs.is_empty());
+        lock_inner(&manager.inner).retired = true;
+        assert!(manager.open_panel_tab(None, None, true).is_err());
+        assert!(manager.state().tabs.is_empty());
     }
 
     #[test]

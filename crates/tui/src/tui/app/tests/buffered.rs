@@ -406,8 +406,9 @@ fn ask_form(
     wait
 }
 
-async fn answers(wait: crate::questions::QuestionWait) -> Vec<crate::questions::AnswerValue> {
-    let crate::questions::QuestionOutcome::Answered(values) = wait.into_receiver().1.await.unwrap()
+fn answers(wait: crate::questions::QuestionWait) -> Vec<crate::questions::AnswerValue> {
+    let crate::questions::QuestionOutcome::Answered(values) =
+        wait.into_receiver().1.try_recv().unwrap()
     else {
         panic!("Expected answers")
     };
@@ -465,8 +466,25 @@ async fn question_submission_uses_a_fresh_frame_for_each_prompt_and_selection() 
     assert_eq!(host.questions.pending().len(), 1);
     paint(&mut host);
     terminal_key(&mut host, KeyCode::Enter).await;
+    assert!(host.state.reviewing_questions() && host.awaiting_confirmation_frame());
+    terminal_key(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.questions.pending().len(), 1);
+    let review = paint(&mut host);
+    for label in [
+        "Review answers",
+        "Svelte",
+        "Auth",
+        "Billing",
+        "Enter submit",
+        "Tab revise",
+    ] {
+        assert!(review.contains(label), "{label:?} missing in {review}");
+    }
+    host.handle_terminal_event(held(KeyCode::Enter)).await;
+    assert_eq!(host.questions.pending().len(), 1);
+    terminal_key(&mut host, KeyCode::Enter).await;
     assert!(host.questions.pending().is_empty());
-    let result = answers(wait).await;
+    let result = answers(wait);
     assert_eq!(result[0].labels, ["Svelte"]);
     assert_eq!(result[1].labels, ["Auth", "Billing"]);
     assert_eq!(host.state.composer.text(), "private draft");
@@ -535,7 +553,7 @@ async fn question_submission_disarms_for_other_edits_hidden_tabs_and_a_replaced_
     assert_eq!(host.questions.pending().len(), 2);
     paint(&mut host);
     terminal_key(&mut host, KeyCode::Enter).await;
-    let result = answers(wait).await;
+    let result = answers(wait);
     assert_eq!(result[0].custom.as_deref(), Some("雪答案"));
     pump_question_events(&mut host);
     assert!(host.awaiting_confirmation_frame());
@@ -629,9 +647,223 @@ async fn question_submission_waits_for_every_wrapped_answer_and_its_prompt_on_sm
     assert!(seen.contains("Full answer") && seen.contains("first") && seen.contains("last"));
     assert!(host.can_answer_question());
     terminal_key(&mut host, KeyCode::Enter).await;
-    let result = answers(wait).await;
+    let result = answers(wait);
     assert_eq!(result[0].labels, ["One", "Two"]);
     assert_eq!(result[0].custom.as_deref(), Some(value.as_str()));
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn question_tabs_preserve_custom_cursor_and_only_submit_revised_answers() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    let session = host.session_id;
+    let wait = ask_form(&mut host, session, question_args_two());
+    let first = paint(&mut host);
+    assert!(
+        first.contains("1. Framework") && first.contains("Submit") && first.contains("Shift+Tab")
+    );
+    terminal_key(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.question_tab(), Some(1));
+    for key in [
+        KeyCode::Char(' '),
+        KeyCode::Up,
+        KeyCode::Char('a'),
+        KeyCode::Char('b'),
+        KeyCode::Left,
+    ] {
+        terminal_key(&mut host, key).await;
+    }
+    assert_eq!(host.state.question_tab(), Some(1));
+    let editor = paint(&mut host);
+    assert!(
+        editor.contains("a▏b") && editor.contains("☑ Auth"),
+        "{editor}"
+    );
+    terminal_key(&mut host, KeyCode::Tab).await;
+    terminal_key(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.questions.pending().len(), 1);
+    assert!(host.state.reviewing_questions());
+    let review = paint(&mut host);
+    for label in [
+        "Review answers",
+        "✓ React",
+        "✓ Auth",
+        "Other",
+        "ab",
+        "Enter submit",
+    ] {
+        assert!(review.contains(label), "{label:?} missing in {review}");
+    }
+    host.handle_terminal_event(Event::Paste("not in a hidden field".into()))
+        .await;
+    terminal_key(&mut host, KeyCode::Char('x')).await;
+    terminal_key(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.questions.pending().len(), 1);
+    host.handle_terminal_event(Event::Key(KeyEvent::new(
+        KeyCode::BackTab,
+        KeyModifiers::SHIFT,
+    )))
+    .await;
+    let form = host.state.pending_question.as_ref().unwrap();
+    assert_eq!(form.index, 1);
+    assert_eq!(form.highlighted, 3);
+    assert!(form.editing_custom);
+    assert_eq!(form.drafts[1].custom_text(), "ab");
+    assert_eq!(form.drafts[1].cursor, 1);
+    terminal_key(&mut host, KeyCode::Char('雪')).await;
+    terminal_key(&mut host, KeyCode::Right).await;
+    assert_eq!(host.state.question_tab(), Some(1));
+    assert_eq!(
+        host.state.pending_question.as_ref().unwrap().drafts[1].cursor,
+        3
+    );
+    host.handle_terminal_event(Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT)))
+        .await;
+    assert_eq!(host.state.question_tab(), Some(0));
+    assert!(paint(&mut host).contains("◉ React"));
+    terminal_key(&mut host, KeyCode::Down).await;
+    assert!(paint(&mut host).contains("Svelte"));
+    terminal_key(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.question_tab(), Some(1));
+    let form = host.state.pending_question.as_ref().unwrap();
+    assert!(form.editing_custom);
+    assert_eq!(form.draft().unwrap().custom_text(), "a雪b");
+    assert_eq!(form.draft().unwrap().cursor, 3);
+    paint(&mut host);
+    terminal_key(&mut host, KeyCode::Enter).await;
+    let review = paint(&mut host);
+    assert!(review.contains("✓ Svelte") && !review.contains("React"));
+    assert!(review.contains("a雪 b") && !review.contains("hidden field"));
+    assert!(host.can_answer_question());
+    host.handle_terminal_event(Event::Resize(42, 10)).await;
+    terminal_key(&mut host, KeyCode::Enter).await;
+    let clipped = super::fork_picker::draw(&mut host, 42, 10);
+    assert!(
+        clipped.contains("PgDn to read") && !clipped.contains("Enter submit"),
+        "{clipped}"
+    );
+    terminal_key(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.questions.pending().len(), 1);
+    for _ in 0..5 {
+        terminal_key(&mut host, KeyCode::PageDown).await;
+        terminal_key(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.questions.pending().len(), 1);
+        let next = super::fork_picker::draw(&mut host, 42, 10);
+        if host.can_answer_question() {
+            assert!(next.contains("Enter submit"));
+            break;
+        }
+    }
+    assert!(host.can_answer_question());
+    host.state.transcript_epoch = host.state.transcript_epoch.wrapping_add(1);
+    terminal_key(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.questions.pending().len(), 1);
+    assert!(paint(&mut host).contains("Enter submit"));
+    terminal_key(&mut host, KeyCode::Enter).await;
+    assert!(host.questions.pending().is_empty());
+    let result = answers(wait);
+    assert_eq!(result[0].labels, ["Svelte"]);
+    assert_eq!(result[1].labels, ["Auth"]);
+    assert_eq!(result[1].custom.as_deref(), Some("a雪b"));
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn question_tabs_do_not_pick_unanswered_options_and_cancel_without_partial_submission() {
+    use crate::questions::QuestionOutcome;
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    let session = host.session_id;
+    let wait = ask_form(&mut host, session, question_args_two());
+    let next = ask_form(&mut host, session, question_args_two());
+    paint(&mut host);
+    terminal_key(&mut host, KeyCode::Right).await;
+    terminal_key(&mut host, KeyCode::Down).await;
+    terminal_key(&mut host, KeyCode::Char(' ')).await;
+    terminal_key(&mut host, KeyCode::Right).await;
+    let summary = paint(&mut host);
+    assert!(summary.contains("Not answered") && summary.contains("✓ Billing"));
+    assert!(summary.contains("Enter fill missing") && !summary.contains("Enter submit"));
+    terminal_key(&mut host, KeyCode::Enter).await;
+    terminal_key(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.question_tab(), Some(0));
+    let form = host.state.pending_question.as_ref().unwrap();
+    assert!(!form.drafts[0].has_answer());
+    assert_eq!(form.drafts[1].selected, [1]);
+    terminal_key(&mut host, KeyCode::Left).await;
+    assert!(host.state.reviewing_questions());
+    host.handle_terminal_event(held(KeyCode::BackTab)).await;
+    assert!(host.state.reviewing_questions());
+    terminal_key(&mut host, KeyCode::Esc).await;
+    assert!(matches!(
+        wait.into_receiver().1.try_recv().unwrap(),
+        QuestionOutcome::Skipped
+    ));
+    pump_question_events(&mut host);
+    let replacement = paint(&mut host);
+    assert!(replacement.contains("Question 1 of 2"));
+    assert_eq!(host.state.question_tab(), Some(0));
+    terminal_key(&mut host, KeyCode::Enter).await;
+    terminal_key(&mut host, KeyCode::Up).await;
+    terminal_key(&mut host, KeyCode::Char('A')).await;
+    terminal_key(&mut host, KeyCode::Tab).await;
+    assert!(host.state.reviewing_questions());
+    host.handle_terminal_event(Event::Key(KeyEvent::new(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL,
+    )))
+    .await;
+    assert!(matches!(
+        next.into_receiver().1.try_recv().unwrap(),
+        QuestionOutcome::Cancelled
+    ));
+    assert!(host.questions.pending().is_empty() && host.state.pending_question.is_none());
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+#[tokio::test]
+async fn question_review_retains_all_spaces_and_graphemes_at_narrow_wrapping_boundaries() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    let session = host.session_id;
+    let wait = ask_form(&mut host, session, question_args_two());
+    let answer = format!(
+        "{}   résumé   雪 👩‍💻   keep  all   separators",
+        "x".repeat(23)
+    );
+    terminal_key(&mut host, KeyCode::Up).await;
+    host.handle_terminal_event(Event::Paste(answer.clone()))
+        .await;
+    let form = host.state.pending_question.as_ref().unwrap();
+    for width in [22, 23, 24, 29, 37] {
+        let rows = render::question_modal_lines(form, width, &crate::tui::theme::Theme::default());
+        let start = rows
+            .iter()
+            .position(|line| line.to_string().trim() == "Full answer")
+            .unwrap()
+            + 1;
+        assert!(rows[start..].iter().all(|line| line.width() <= width));
+        assert_eq!(
+            rows[start..]
+                .iter()
+                .map(ToString::to_string)
+                .collect::<String>(),
+            answer
+        );
+    }
+    terminal_key(&mut host, KeyCode::Tab).await;
+    terminal_key(&mut host, KeyCode::Char(' ')).await;
+    terminal_key(&mut host, KeyCode::Tab).await;
+    assert!(paint(&mut host).contains("keep  all   separators"));
+    terminal_key(&mut host, KeyCode::Enter).await;
+    let result = answers(wait);
+    assert_eq!(result[0].custom.as_deref(), Some(answer.as_str()));
     assert!(endpoint.turn_requests().is_empty());
     endpoint.shutdown();
 }

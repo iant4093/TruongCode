@@ -53,6 +53,11 @@ impl AppState {
             secret.error = None;
             return;
         }
+        if self.reviewing_questions() {
+            // A hidden Other editor must never receive review-screen input.
+            self.question_page = None;
+            return;
+        }
         if let Some(form) = self.pending_question.as_mut() {
             self.question_page = None;
             if form.submitting

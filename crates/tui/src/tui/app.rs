@@ -1367,6 +1367,9 @@ impl Host {
         }
         match event {
             Event::Key(key) => {
+                // The user can navigate before the first draw, but only a
+                // visible field or a complete review can be confirmed.
+                self.state.enable_question_tabs();
                 if self.state.question_answer_key(key) && !self.can_answer_question() {
                     // Keep the read position if more of the form is hidden.
                     // A missing frame cannot be created by pressing Enter.

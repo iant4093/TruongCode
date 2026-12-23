@@ -224,7 +224,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ),
     (
         "Question: Enter",
-        "Next question or submit all answers",
+        "Next, review, submit · Tab fields",
     ),
     (
         "Question: Esc / Ctrl+C",
@@ -1556,7 +1556,8 @@ impl AppState {
             && key.kind == KeyEventKind::Press
             && key.modifiers.is_empty()
             && self.pending_question.as_ref().is_some_and(|form| {
-                form.editing_custom
+                self.reviewing_questions()
+                    || form.editing_custom
                     || form.other_row() != Some(form.highlighted)
                     || form.draft().is_some_and(|d| d.custom_answer().is_some())
             })
@@ -1582,7 +1583,8 @@ impl AppState {
             self.page_question(key.code == KeyCode::PageDown);
             return Vec::new();
         }
-        self.question_page = None;
+        let tab = self.question_tab();
+        let review = self.reviewing_questions();
         let Some(modal) = self.pending_question.as_mut() else {
             return Vec::new();
         };
@@ -1592,8 +1594,25 @@ impl AppState {
             return Vec::new();
         }
         let question_id = modal.question_id;
+        if let Some(tab) = tab {
+            if let Some(next) = question_tab_direction(key, review || !modal.editing_custom) {
+                if key.kind == KeyEventKind::Press {
+                    let count = modal.questions.len() + 1;
+                    self.show_question_tab(if next {
+                        (tab + 1) % count
+                    } else {
+                        (tab + count - 1) % count
+                    });
+                }
+                return Vec::new();
+            }
+        }
+        if review && !matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
+            return Vec::new();
+        }
+        self.question_page = None;
         if key.code == KeyCode::Esc {
-            if modal.editing_custom {
+            if !review && modal.editing_custom {
                 // First Esc leaves the Other… editor without discarding the
                 // typed text; a second Esc skips the form.
                 modal.editing_custom = false;
@@ -1604,15 +1623,27 @@ impl AppState {
             modal.error = None;
             return vec![Effect::SkipQuestion { question_id }];
         }
-        match apply_question_key(modal, &key) {
-            QuestionKeyStep::Consumed => Vec::new(),
-            QuestionKeyStep::Submit(answers) => {
-                vec![Effect::AnswerQuestion {
-                    question_id,
-                    answers,
-                }]
+        if review {
+            // A jump to Submit may have skipped fields. Return to the first
+            // missing answer without choosing a default or discarding edits.
+            if let Some(missing) = modal.drafts.iter().position(|d| !d.has_answer()) {
+                self.show_question_tab(missing);
+                return Vec::new();
+            }
+        } else {
+            if matches!(
+                apply_question_key(modal, &key, tab.is_some()),
+                QuestionKeyStep::Consumed
+            ) {
+                return Vec::new();
+            }
+            let next = modal.index + 1;
+            if next < modal.questions.len() || tab.is_some() {
+                self.show_question_tab(next);
+                return Vec::new();
             }
         }
+        finish_question_set(modal)
     }
 
     /// T111: key handling for the masked write-only secret prompt. Printable
@@ -2393,18 +2424,33 @@ impl AppState {
     }
 }
 
+/// Horizontal arrows belong to the inline editor. Tab is always available
+/// for moving fields, including terminals that encode Shift+Tab as BackTab.
+fn question_tab_direction(key: KeyEvent, arrows: bool) -> Option<bool> {
+    match key.code {
+        KeyCode::Tab if (key.modifiers - KeyModifiers::SHIFT).is_empty() => {
+            Some(key.modifiers.is_empty())
+        }
+        KeyCode::BackTab if (key.modifiers - KeyModifiers::SHIFT).is_empty() => Some(false),
+        KeyCode::Left | KeyCode::Right if arrows && key.modifiers.is_empty() => {
+            Some(key.code == KeyCode::Right)
+        }
+        _ => None,
+    }
+}
+
 /// Result of applying one non-Esc / non-Ctrl+C key to the active question form.
 enum QuestionKeyStep {
     /// The key was handled in place (or ignored).
     Consumed,
-    /// Every question is answered; the host must submit these to the broker.
-    Submit(Vec<QuestionAnswerInput>),
+    /// The current field is ready to advance.
+    Validated,
 }
 
 /// Pure question-form key handling: navigation, selection, custom text
 /// editing and answer validation/submission. Esc and Ctrl+C are handled by
 /// [`AppState::handle_question_key`] because they change form/session state.
-fn apply_question_key(modal: &mut QuestionModal, key: &KeyEvent) -> QuestionKeyStep {
+fn apply_question_key(modal: &mut QuestionModal, key: &KeyEvent, tabbed: bool) -> QuestionKeyStep {
     if key.modifiers.contains(KeyModifiers::ALT) || key.modifiers.contains(KeyModifiers::CONTROL) {
         return QuestionKeyStep::Consumed;
     }
@@ -2447,9 +2493,9 @@ fn apply_question_key(modal: &mut QuestionModal, key: &KeyEvent) -> QuestionKeyS
                 modal.error = None;
                 return QuestionKeyStep::Consumed;
             }
-            if !question.multiple && !draft.has_answer() {
-                // Enter on an unselected single-select option picks it and
-                // immediately submits (Space selects without submitting).
+            if !question.multiple && (!draft.has_answer() || (tabbed && !on_other)) {
+                // Revisiting an answered radio field and pressing Enter
+                // confirms the focused option, even after a previous choice.
                 if let Some(draft) = modal.drafts.get_mut(modal.index) {
                     draft.toggle_option(modal.highlighted, false);
                 }
@@ -2556,8 +2602,7 @@ fn apply_question_key(modal: &mut QuestionModal, key: &KeyEvent) -> QuestionKeyS
     QuestionKeyStep::Consumed
 }
 
-/// Validate the currently shown question and either advance to the next
-/// question or, on the last one, build the complete answer payload.
+/// Validate the currently shown question before leaving its editor.
 fn submit_current_question(modal: &mut QuestionModal) -> QuestionKeyStep {
     let Some(question) = modal.question().cloned() else {
         return QuestionKeyStep::Consumed;
@@ -2577,17 +2622,10 @@ fn submit_current_question(modal: &mut QuestionModal) -> QuestionKeyStep {
         modal.error = Some(format!("That answer is not valid: {error}"));
         return QuestionKeyStep::Consumed;
     }
-    if modal.index + 1 < modal.questions.len() {
-        let next = modal.index + 1;
-        modal.index = next;
-        modal.highlighted = 0;
-        modal.editing_custom = modal
-            .questions
-            .get(next)
-            .is_some_and(|question| question.options.is_empty() && question.custom);
-        modal.error = None;
-        return QuestionKeyStep::Consumed;
-    }
+    QuestionKeyStep::Validated
+}
+
+fn finish_question_set(modal: &mut QuestionModal) -> Vec<Effect> {
     let answers: Vec<QuestionAnswerInput> = modal
         .questions
         .iter()
@@ -2598,11 +2636,14 @@ fn submit_current_question(modal: &mut QuestionModal) -> QuestionKeyStep {
         Ok(_) => {
             modal.submitting = true;
             modal.error = None;
-            QuestionKeyStep::Submit(answers)
+            vec![Effect::AnswerQuestion {
+                question_id: modal.question_id,
+                answers,
+            }]
         }
         Err(error) => {
             modal.error = Some(format!("That answer is not valid: {error}"));
-            QuestionKeyStep::Consumed
+            Vec::new()
         }
     }
 }

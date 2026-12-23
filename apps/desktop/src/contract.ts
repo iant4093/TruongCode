@@ -4936,9 +4936,12 @@ export function focusBrowser(page: BrowserSelectionPage): Promise<void> {
   return invoke<void>('browser_focus', { page });
 }
 
-/** Open a new browser tab (blank when `url` is omitted) and make it active. */
-export function openBrowserTab(url?: string | null, owner?: BrowserControl): Promise<BrowserState> {
-  return invoke<BrowserState>('browser_tabs_open', { url: url ?? null, owner });
+/** Only panel startup requests an initial blank tab. The host may instead
+ * return the tab selected by another opener before its state event arrived. */
+export function openBrowserTab(url?: string | null, owner?: BrowserControl, startup?: { onlyIfEmpty: true }) {
+  return invoke<BrowserState & { initial_tab?: boolean }>('browser_tabs_open', {
+    url: url ?? null, owner, ...(startup?.onlyIfEmpty ? { onlyIfEmpty: true } : {}),
+  });
 }
 
 /** A reviewed terminal URL must never fall through to unrestricted tab IPC. */

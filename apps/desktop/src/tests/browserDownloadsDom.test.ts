@@ -1907,6 +1907,75 @@ describe('ordered native browser state and selection ownership', () => {
   });
 });
 
+describe('initial blank tab', () => {
+  const empty: BrowserState = {
+    ...STATE_ONE, tabs: [], page_open: false, active_tab_id: null, url: '', title: '', sequence: 1, navigation: null,
+  };
+  const blank = {
+    ...empty, sequence: 3, navigation: 0, active_tab_id: TAB_ONE,
+    tabs: [{ ...STATE_ONE.tabs[0]!, url: '', title: '', page_open: false }],
+  };
+  const page = { ...stateFor(TAB_TWO, 'https://docs.example.org/', 'Docs'), sequence: 4, navigation: 1 };
+  const address = () => q('[data-browser-url]') as HTMLInputElement;
+  type Reply = Awaited<ReturnType<typeof openBrowserTab>>;
+
+  it.each([true, false, undefined])('only focuses a blank created for this panel (creation %s)', async (created) => {
+    await renderPanel(empty, { configure: () => {
+      vi.mocked(openBrowserTab).mockResolvedValueOnce({ ...blank, initial_tab: created });
+    } });
+    expect(openBrowserTab).toHaveBeenCalledExactlyOnceWith(null, undefined, { onlyIfEmpty: true });
+    expect(q('[data-browser-tab="' + TAB_ONE + '"]')).not.toBeNull();
+    expect(document.activeElement === address()).toBe(created === true);
+  });
+
+  it('recovers a link whose tab event follows the automatic open response', async () => {
+    await renderPanel(empty, { configure: () => {
+      vi.mocked(openBrowserTab).mockResolvedValueOnce({ ...page, initial_tab: false });
+    } });
+    expect(address().value).toBe(page.url);
+    act(() => lastStateHandler?.(blank));
+    expect(address().value).toBe(page.url);
+    expect(q('[data-browser-tab="' + TAB_ONE + '"]')).toBeNull();
+    expect(document.activeElement).not.toBe(address());
+    expect(openBrowserTab).toHaveBeenCalledExactlyOnceWith(null, undefined, { onlyIfEmpty: true });
+  });
+
+  it.each(['delayed', 'error'])('keeps a newer manual tab after a %s startup response', async (kind) => {
+    let release!: () => void;
+    await renderPanel(empty, { configure: () => {
+      vi.mocked(openBrowserTab).mockReturnValueOnce(new Promise((resolve, reject) => {
+        release = () => kind === 'delayed' ? resolve({ ...blank, initial_tab: true }) : reject(new Error('Old startup'));
+      }));
+    } });
+    act(() => lastStateHandler?.(page));
+    await act(async () => release());
+    expect(address().value).toBe(page.url);
+    expect(openBrowserTab).toHaveBeenCalledOnce();
+    expect(container.textContent).not.toContain('Old startup');
+    expect(document.activeElement).not.toBe(address());
+  });
+
+  it.each(['reopened', 'owner changed'])('retires an old startup without stealing focus when %s', async (kind) => {
+    const pending: ((reply: Reply) => void)[] = [];
+    await renderPanel(empty, { quoteScope: 'A', configure: () => {
+      vi.mocked(openBrowserTab).mockImplementation(() => new Promise((resolve) => pending.push(resolve)));
+    } });
+    expect(pending).toHaveLength(1);
+    const move = (open: boolean, quoteScope: string) => act(() => {
+      root.render(createElement(BrowserPanel, { open, active: open, quoteScope, onClose: vi.fn() }));
+    });
+    if (kind === 'reopened') move(false, 'A');
+    move(true, kind === 'reopened' ? 'A' : 'B');
+    expect(pending).toHaveLength(2);
+    await act(async () => pending[0]!({ ...blank, initial_tab: true }));
+    expect(q('[data-browser-tab="' + TAB_ONE + '"]')).toBeNull();
+    expect(document.activeElement).not.toBe(address());
+    await act(async () => pending[1]!({ ...page, initial_tab: false }));
+    expect(address().value).toBe(page.url);
+    expect(document.activeElement).not.toBe(address());
+  });
+});
+
 it('a delayed address command never steals input focus or overwrites a new draft', async () => {
   await renderPanel({ ...STATE_ONE, navigation: 1, sequence: 2 });
   let release!: (snapshot: BrowserState) => void;

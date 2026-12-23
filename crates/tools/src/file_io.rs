@@ -89,6 +89,18 @@ impl<'a> Entry<'a> {
         let Some(Component::Normal(name)) = parts.next_back() else {
             return Err(invalid());
         };
+        // Check the whole suffix before opening (or creating) its first
+        // directory. A bad component must never leave a partial tree.
+        if !parts
+            .clone()
+            .all(|part| matches!(part, Component::Normal(_)))
+        {
+            return Err(invalid());
+        }
+        // On verbatim Windows paths a forward slash can be embedded in a
+        // Normal component and acquire separator semantics on a later push.
+        #[cfg(windows)]
+        crate::path_guard::validate_windows_input(path, root).map_err(|_| invalid())?;
         let mut parent = Directory::open(root)?;
         for part in parts {
             let Component::Normal(child) = part else {
@@ -300,7 +312,56 @@ mod tests {
         fs::remove_file(&second).unwrap();
         fs::write(&second, b"other").unwrap();
         assert!(!version.current(&root, &second));
-        assert!(open_source(&root, &root.join("legit/../source")).is_err());
+        // Appending a relative path to a verbatim Windows root with
+        // PathBuf::join removes ".." before the guard sees the input.
+        let mut traversal = root.join("legit");
+        for component in ["..", "source"] {
+            traversal
+                .as_mut_os_string()
+                .push(std::path::MAIN_SEPARATOR_STR);
+            traversal.as_mut_os_string().push(component);
+        }
+        assert!(traversal
+            .components()
+            .any(|part| part == Component::ParentDir));
+        assert!(open_source(&root, &traversal).is_err());
+        for create in [false, true] {
+            assert!(matches!(
+                Entry::resolve(&root, &traversal, create),
+                Err(error) if error.kind() == io::ErrorKind::InvalidInput
+            ));
+            assert!(!root.join("legit").exists());
+        }
+        fs::create_dir(root.join("legit")).unwrap();
+        assert!(matches!(open_source(&root, &traversal),
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput));
+        assert!(open_source(&root, &first).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn verbatim_child_names_cannot_be_reparsed_on_join() {
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path().canonicalize().unwrap();
+        fs::write(root.join("source"), b"ordinary").unwrap();
+        for suffix in [
+            r"\legit/../source",
+            r"\source:other",
+            r"\child\aux.txt",
+            r"\legit/..\source",
+        ] {
+            let mut raw = root.clone();
+            raw.as_mut_os_string().push(suffix);
+            for create in [false, true] {
+                assert!(
+                    matches!(Entry::resolve(&root, &raw, create),
+                    Err(error) if error.kind() == io::ErrorKind::InvalidInput),
+                    "{suffix}"
+                );
+            }
+        }
+        assert!(!root.join("child").exists());
+        assert!(open_source(&root, &root.join("source")).is_ok());
     }
 
     #[cfg(unix)]

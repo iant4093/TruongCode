@@ -770,6 +770,27 @@ mod tests {
     }
 
     #[test]
+    fn automatic_blank_tabs_cannot_consume_a_toolbar_owner_or_navigate() {
+        let manager = BrowserManager::detached();
+        manager.apply_frame(true, BrowserBounds::default()).unwrap();
+        manager.open_tab(None).unwrap();
+        let before = manager.panel_state();
+        let active = owner(&lock_inner(&manager.inner));
+        assert!(manager.open_panel_tab(None, Some(&active), true).is_err());
+        assert!(manager
+            .open_panel_tab(Some("https://example.org/"), None, true)
+            .is_err());
+        assert_eq!(manager.state(), before.state);
+        let manual = manager.open_panel_tab(None, Some(&active), false).unwrap();
+        assert_ne!(manual.state.active_tab_id, before.state.active_tab_id);
+        assert_eq!(manual.state.tabs.len(), 2);
+        assert!(manager.open_panel_tab(None, Some(&active), false).is_err());
+        let delayed = manager.open_panel_tab(None, None, true).unwrap();
+        assert_eq!(delayed.initial_tab, Some(false));
+        assert_eq!(delayed.state, manual.state);
+    }
+
+    #[test]
     fn delayed_tab_actions_cannot_change_focus_open_close_or_navigate_after_a_round_trip() {
         let manager = BrowserManager::detached();
         manager.apply_frame(true, BrowserBounds::default()).unwrap();

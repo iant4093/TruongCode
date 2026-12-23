@@ -119,6 +119,7 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
 pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     let start = Instant::now();
     // Early returns for other screens revoke the old question viewport.
+    state.enable_question_tabs();
     let prior_question = state.question_page.take();
     state.painted_tool = None;
     state.painted_delete = None;
@@ -2086,9 +2087,24 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
         return Line::from(spans);
     }
     if let Some(modal) = &state.pending_question {
+        if state.reviewing_questions() {
+            add_key_hint(&mut spans, "Tab / Shift+Tab", "revise", theme);
+            add_key_hint(&mut spans, "PgUp / PgDn", "read", theme);
+            add_key_hint(&mut spans, "Esc", "skip", theme);
+            add_key_hint(&mut spans, "Ctrl+C", "cancel", theme);
+            return Line::from(spans);
+        }
+        if state.question_tab().is_some() {
+            add_key_hint(&mut spans, "Tab / Shift+Tab", "fields", theme);
+        }
+        let action = match state.question_tab() {
+            Some(index) if index + 1 == modal.questions.len() => "review",
+            Some(_) => "next",
+            None => "submit",
+        };
         if modal.editing_custom {
             add_key_hint(&mut spans, "Type", "answer", theme);
-            add_key_hint(&mut spans, "Enter", "submit", theme);
+            add_key_hint(&mut spans, "Enter", action, theme);
             add_key_hint(&mut spans, "Esc", "back", theme);
             add_key_hint(&mut spans, "Ctrl+C", "cancel", theme);
         } else {
@@ -2100,7 +2116,7 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
                 if multiple { "toggle" } else { "select" },
                 theme,
             );
-            add_key_hint(&mut spans, "Enter", "submit", theme);
+            add_key_hint(&mut spans, "Enter", action, theme);
             add_key_hint(&mut spans, "Esc", "skip", theme);
             add_key_hint(&mut spans, "Ctrl+C", "cancel", theme);
         }
@@ -5252,7 +5268,7 @@ fn render_help(
             Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
         )));
         content.push(Line::from(Span::styled(
-        "Question form: ↑↓ highlight · Space select/toggle · Enter submit · Esc skip · Ctrl+C cancel turn (Esc in Other… goes back)",
+        "Question form: ↑↓ highlight · Space select/toggle · Enter submit · Esc skip · Ctrl+C cancel turn · Tab/Shift+Tab fields",
         Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
     )));
         content.push(Line::from(Span::styled(
@@ -5991,7 +6007,20 @@ fn render_question_modal(
     }
     let width = area.width.saturating_sub(4).clamp(24, 88).min(area.width);
     let inner_width = usize::from(width.saturating_sub(2)).max(1);
-    let (content, focus, required) = question_modal_layout(modal, inner_width, theme);
+    let review = state.reviewing_questions();
+    let (content, focus, required) = if review {
+        let rows = question_review_lines(modal, inner_width, theme);
+        let required = rows.len();
+        (rows, (0, 1), required)
+    } else {
+        let (mut rows, mut focus, mut required) = question_modal_layout(modal, inner_width, theme);
+        if let Some(tab) = state.question_tab() {
+            rows.insert(0, question_tabs_line(modal, tab, inner_width, theme));
+            focus = (focus.0 + 1, focus.1 + 1);
+            required += 1;
+        }
+        (rows, focus, required)
+    };
     let max_height = area.height.saturating_sub(2).max(4).min(area.height);
     let desired = u16::try_from(content.len() + 2).unwrap_or(u16::MAX);
     let height = desired.min(max_height).max(4.min(area.height));
@@ -6018,7 +6047,9 @@ fn render_question_modal(
     let offset = page.offset;
     let more_above = offset > 0;
     let more_below = offset + visible_height < content.len();
-    let mut title = if inner_width >= 32 {
+    let mut title = if review {
+        "Review answers".to_owned()
+    } else if inner_width >= 32 {
         format!("question · {}", modal.progress_label())
     } else {
         modal.progress_label()
@@ -6042,6 +6073,14 @@ fn render_question_modal(
         "PgUp to read"
     } else if !page.ready {
         "PgDn to read"
+    } else if review && modal.drafts.iter().any(|d| !d.has_answer()) {
+        "Enter fill missing"
+    } else if review {
+        if inner_width >= 36 {
+            "Enter submit · Tab revise · Esc skip"
+        } else {
+            "Enter submit"
+        }
     } else if more_above || more_below {
         "PgUp/PgDn · Enter"
     } else if !modal.editing_custom
@@ -6065,6 +6104,145 @@ fn render_question_modal(
         .collect();
     frame.render_widget(Paragraph::new(Text::from(visible)), inner);
     (fits && !modal.submitting).then_some(page)
+}
+
+/// Keep every field identifiable even when its header would not fit.
+fn question_tabs_line(
+    modal: &QuestionModal,
+    tab: usize,
+    width: usize,
+    theme: &Theme,
+) -> Line<'static> {
+    for labels in [true, false] {
+        let mut spans = Vec::new();
+        for (index, question) in modal.questions.iter().enumerate() {
+            let check = if modal.drafts.get(index).is_some_and(|d| d.has_answer()) {
+                "✓"
+            } else {
+                "○"
+            };
+            let number = (index + 1).to_string();
+            let name = if let Some(header) = question.header.as_deref().filter(|_| labels) {
+                format!("{number}. {header}")
+            } else {
+                number
+            };
+            let style = if tab == index {
+                theme.keycap()
+            } else {
+                theme.muted_style()
+            };
+            spans.push(Span::styled(format!(" {name} {check} "), style));
+        }
+        let style = if tab == modal.questions.len() {
+            theme.keycap()
+        } else {
+            theme.muted_style()
+        };
+        spans.push(Span::styled(" Submit ", style));
+        let row = Line::from(spans);
+        if row.width() <= width {
+            return row;
+        }
+    }
+    let complete = modal
+        .drafts
+        .iter()
+        .filter(|draft| draft.has_answer())
+        .count();
+    Line::styled(
+        format!("{complete}/{} done · Tab fields", modal.questions.len()),
+        theme.muted_style(),
+    )
+}
+
+/// The broker trims the outside of a label or custom answer only. Keep
+/// interior spaces and entire graphemes, including at visual row boundaries.
+fn exact_answer_rows(
+    text: &str,
+    width: usize,
+    style: Style,
+    prefix: &[Span<'static>],
+) -> Vec<Line<'static>> {
+    let safe = markdown::sanitize(text);
+    let indent = prefix.iter().map(Span::width).sum::<usize>();
+    markdown::wrap_ranges(&safe, width.saturating_sub(indent), WrapMode::Word)
+        .into_iter()
+        .map(|range| {
+            let mut spans = prefix.to_vec();
+            spans.push(Span::styled(safe[range].to_owned(), style));
+            Line::from(spans)
+        })
+        .collect()
+}
+
+/// The final page contains only the answers the tool will receive, with
+/// their prompts and any selected option descriptions. Wrapping never
+/// collapses the whitespace in a user's typed answer.
+fn question_review_lines(modal: &QuestionModal, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    let mut lines = vec![question_tabs_line(
+        modal,
+        modal.questions.len(),
+        width,
+        theme,
+    )];
+    if let Some(error) = modal.error.as_deref() {
+        lines.extend(render_text_block(
+            error,
+            width,
+            Style::new().fg(theme.error),
+            &[],
+        ));
+    }
+    for (index, (question, draft)) in modal.questions.iter().zip(&modal.drafts).enumerate() {
+        lines.push(Line::default());
+        let prefix = [Span::styled(
+            format!("{}. ", index + 1),
+            theme.muted_style(),
+        )];
+        lines.extend(render_text_block(
+            &question.question,
+            width,
+            Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
+            &prefix,
+        ));
+        if !draft.has_answer() {
+            lines.push(Line::styled(
+                "   Not answered",
+                Style::new().fg(theme.warning),
+            ));
+        }
+        for option in draft
+            .selected
+            .iter()
+            .filter_map(|&i| question.options.get(i))
+        {
+            lines.extend(exact_answer_rows(
+                &option.label,
+                width,
+                Style::new().fg(theme.accent_soft),
+                &[Span::styled("   ✓ ", Style::new().fg(theme.accent))],
+            ));
+            if let Some(detail) = option.description.as_deref() {
+                lines.extend(render_text_block(
+                    detail,
+                    width,
+                    theme.muted_style(),
+                    &[Span::raw("     ")],
+                ));
+            }
+        }
+        if let Some(answer) = draft.custom_answer() {
+            lines.push(Line::styled("   Other", theme.muted_style()));
+            lines.extend(exact_answer_rows(
+                &answer,
+                width,
+                Style::new().fg(theme.accent_soft),
+                &[],
+            ));
+        }
+    }
+    lines
 }
 
 /// Build the lines shown inside the ask-user modal. Exposed for state/render
@@ -6205,7 +6383,7 @@ fn question_modal_layout(
             ),
             Span::styled(" ", Style::new()),
         ];
-        let mut label_lines = render_text_block(&option.label, width, label_style, &prefix);
+        let mut label_lines = exact_answer_rows(&option.label, width, label_style, &prefix);
         for line in &mut label_lines {
             style_question_row(line, highlighted, width, theme);
         }
@@ -6346,7 +6524,7 @@ fn question_modal_layout(
             lines.extend(row_lines);
             if let Some(text) = custom_text {
                 let quoted = format!("“{text}”");
-                let mut preview = render_text_block(
+                let mut preview = exact_answer_rows(
                     &quoted,
                     width,
                     Style::new().fg(theme.accent_soft),
@@ -6399,10 +6577,10 @@ fn question_modal_layout(
             // Keep the horizontal caret window for editing. Review the exact
             // answer separately when that window needs ellipses.
             lines.push(Line::styled("  Full answer", Style::new().fg(theme.muted)));
-            lines.extend(markdown::wrap_line(
-                Line::styled(answer, Style::new().fg(theme.accent_soft)),
+            lines.extend(exact_answer_rows(
+                &answer,
                 width,
-                WrapMode::Hard,
+                Style::new().fg(theme.accent_soft),
                 &[],
             ));
             required = lines.len();

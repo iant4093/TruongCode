@@ -1130,6 +1130,90 @@ pub struct QuestionModal {
     pub error: Option<String>,
 }
 
+/// Only field focus is kept here. The existing form owns all answers,
+/// including the custom editor's cursor position for each field.
+#[derive(Debug)]
+struct QuestionTabs {
+    request: Uuid,
+    review: bool,
+    focus: [Option<(usize, bool)>; crate::questions::MAX_QUESTIONS],
+}
+
+impl AppState {
+    /// The interactive terminal provides a review page. Headless consumers
+    /// of the public key reducer still receive answers on the last item.
+    pub(super) fn enable_question_tabs(&mut self) {
+        let Some(modal) = self
+            .pending_question
+            .as_ref()
+            .filter(|m| m.questions.len() > 1)
+        else {
+            self.question_tabs = None;
+            return;
+        };
+        if self
+            .question_tabs
+            .as_ref()
+            .is_none_or(|tabs| tabs.request != modal.question_id)
+        {
+            self.question_tabs = Some(QuestionTabs {
+                request: modal.question_id,
+                review: false,
+                focus: [None; crate::questions::MAX_QUESTIONS],
+            });
+        }
+    }
+
+    pub(super) fn question_tab(&self) -> Option<usize> {
+        let modal = self.pending_question.as_ref()?;
+        let tabs = self
+            .question_tabs
+            .as_ref()
+            .filter(|t| t.request == modal.question_id)?;
+        Some(if tabs.review {
+            modal.questions.len()
+        } else {
+            modal.index
+        })
+    }
+
+    pub(super) fn reviewing_questions(&self) -> bool {
+        self.pending_question
+            .as_ref()
+            .is_some_and(|m| self.question_tab() == Some(m.questions.len()))
+    }
+
+    pub(super) fn show_question_tab(&mut self, index: usize) {
+        let Some(modal) = self.pending_question.as_mut() else {
+            return;
+        };
+        self.question_page = None;
+        modal.error = None;
+        let mut focus = None;
+        if let Some(tabs) = self
+            .question_tabs
+            .as_mut()
+            .filter(|t| t.request == modal.question_id)
+        {
+            if !tabs.review {
+                if let Some(slot) = tabs.focus.get_mut(modal.index) {
+                    *slot = Some((modal.highlighted, modal.editing_custom));
+                }
+            }
+            tabs.review = index == modal.questions.len();
+            if tabs.review {
+                return;
+            }
+            focus = tabs.focus.get(index).copied().flatten();
+        }
+        if let Some(question) = modal.questions.get(index) {
+            modal.index = index;
+            (modal.highlighted, modal.editing_custom) =
+                focus.unwrap_or((0, question.options.is_empty() && question.custom));
+        }
+    }
+}
+
 /// A viewport contains only row numbers and request identity. It never
 /// retains answers. Input invalidates the viewport on each edit or move.
 #[derive(Debug, Clone, Copy)]
@@ -1141,6 +1225,7 @@ pub(super) struct QuestionPage {
     index: usize,
     highlighted: usize,
     editing: bool,
+    review: bool,
     size: (usize, usize),
     total: usize,
     pub(super) offset: usize,
@@ -1162,6 +1247,7 @@ impl AppState {
                 && view.index == modal.index
                 && view.highlighted == modal.highlighted
                 && view.editing == modal.editing_custom
+                && view.review == self.reviewing_questions()
         })
     }
 
@@ -1207,6 +1293,7 @@ impl AppState {
                 index: modal.index,
                 highlighted: modal.highlighted,
                 editing: modal.editing_custom,
+                review: self.reviewing_questions(),
                 size,
                 total,
                 offset: focus,
@@ -1971,6 +2058,7 @@ pub struct AppState {
     /// T101: active ask-user question form, if the model is waiting for an answer.
     pub pending_question: Option<QuestionModal>,
     pub(super) question_page: Option<QuestionPage>,
+    question_tabs: Option<QuestionTabs>,
     /// T101: pending question sets queued behind the active form (several
     /// read-only `question` calls may wait in one batch; shown one at a time).
     pub question_backlog: VecDeque<PendingQuestion>,
@@ -2156,6 +2244,7 @@ impl AppState {
             permission_backlog: VecDeque::new(),
             pending_question: None,
             question_page: None,
+            question_tabs: None,
             question_backlog: VecDeque::new(),
             pending_secret: None,
             secret_backlog: VecDeque::new(),
