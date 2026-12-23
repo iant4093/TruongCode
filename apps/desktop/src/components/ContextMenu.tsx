@@ -124,6 +124,8 @@ export interface ContextMenuRequest {
   fallbackFocus?: HTMLElement | null;
   /** Read-only previews can preserve a selection during synchronous menu focus. */
   focusItem?: (item: HTMLElement, options?: FocusOptions) => void;
+  /** A Find jump can queue its scroll event until after a cell menu opens. */
+  sameTablePosition?: (scroller: HTMLElement, anchor: HTMLElement) => boolean;
   /** Custom focus restore (editable fields restore their selection range). */
   restoreFocus?: () => void;
   /** Extra data attribute for QA (`data-context-menu`). */
@@ -435,6 +437,10 @@ export function ContextMenu({
         if (!sameTranscriptPosition(start, request.anchor, menuRef.current)) dismiss(false);
         return;
       }
+      if (event.type === 'scroll' && request.sameTablePosition && request.anchor &&
+          event.target instanceof HTMLElement && event.target.classList.contains('file-preview-table-scroll') &&
+          menuRef.current?.contains(document.activeElement) &&
+          request.sameTablePosition(event.target, request.anchor)) return;
       if (dismissOnMenuScroll(event, menuRef.current, request.anchor)) dismiss(false);
     };
     const onBlur = () => dismiss(false);
@@ -454,7 +460,7 @@ export function ContextMenu({
       window.removeEventListener('wheel', onScroll, true);
       window.removeEventListener('blur', onBlur);
     };
-  }, [dismiss, request.id, request.anchor, request.applicationMenu]);
+  }, [dismiss, request.id, request.anchor, request.applicationMenu, request.sameTablePosition]);
 
   async function activate(item: ContextMenuItem) {
     if (item.enabled === false) return;
@@ -839,7 +845,7 @@ function openLinkContextMenu(
 
 export function openGenericContextMenu(
   point: ContextMenuPoint, target: Element, selectionAction?: ContextMenuItem,
-  focusItem?: ContextMenuRequest['focusItem'],
+  focusItem?: ContextMenuRequest['focusItem'], sameTablePosition?: ContextMenuRequest['sameTablePosition'],
 ): number {
   // Some WebViews expose a focused input's selection even when the user
   // opens the page menu elsewhere. Recheck its type again on activation.
@@ -869,7 +875,7 @@ export function openGenericContextMenu(
     y: point.y,
     label: 'Page actions',
     menuId: 'page-context-menu',
-    focusItem,
+    focusItem, sameTablePosition,
     testId: 'context-menu-page',
     width: selectionAction ? 250 : 190,
     estimatedHeight: selectionAction ? 132 : 88,

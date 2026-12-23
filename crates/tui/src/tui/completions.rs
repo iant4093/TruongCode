@@ -268,11 +268,13 @@ pub enum BuiltinCommand {
     Review,
     /// Review and forget saved allows for the current project.
     Approvals,
+    /// Check and confirm a signed standalone CLI update.
+    Update,
 }
 
 impl BuiltinCommand {
     /// Every built-in command in palette order.
-    pub const ALL: [BuiltinCommand; 55] = [
+    pub const ALL: [BuiltinCommand; 56] = [
         BuiltinCommand::Plan,
         BuiltinCommand::Build,
         BuiltinCommand::Compact,
@@ -328,6 +330,7 @@ impl BuiltinCommand {
         BuiltinCommand::Init,
         BuiltinCommand::Review,
         BuiltinCommand::Approvals,
+        BuiltinCommand::Update,
     ];
 
     pub(super) fn yields_to_custom(self) -> bool {
@@ -417,6 +420,7 @@ impl BuiltinCommand {
             BuiltinCommand::Todos => "todos",
             BuiltinCommand::Handoffs => "handoffs",
             BuiltinCommand::Approvals => "approvals",
+            BuiltinCommand::Update => "update",
             BuiltinCommand::Aside => "btw",
             BuiltinCommand::Goal => "goal",
             BuiltinCommand::Context => "context",
@@ -476,9 +480,8 @@ impl BuiltinCommand {
             BuiltinCommand::Diff => "Chat edits · /diff worktree or /diff branch for Git",
             BuiltinCommand::Todos => "Review tasks and progress in this chat",
             BuiltinCommand::Handoffs => "Review terminal chat actions across all projects",
-            BuiltinCommand::Approvals => {
-                "Review saved project approvals for tools and paid requests"
-            }
+            BuiltinCommand::Update => "Check for a signed CLI update",
+            BuiltinCommand::Approvals => "Review project approvals for tools and paid requests",
             BuiltinCommand::Aside => "Ask a side question · review context and cost first",
             BuiltinCommand::Context => {
                 "Preview local text · /context file PATH or /context dir PATH"
@@ -645,6 +648,7 @@ pub fn builtin_commands() -> Vec<SlashCommand> {
                         | BuiltinCommand::Secret
                         | BuiltinCommand::Handoffs
                         | BuiltinCommand::Approvals
+                        | BuiltinCommand::Update
                         | BuiltinCommand::Aside
                         | BuiltinCommand::Goal
                         | BuiltinCommand::Context
@@ -704,6 +708,7 @@ pub fn collect_tui_commands(commands: &BTreeMap<String, CommandDefinition>) -> V
                                     | BuiltinCommand::Secret
                                     | BuiltinCommand::Handoffs
                                     | BuiltinCommand::Approvals
+                                    | BuiltinCommand::Update
                                     | BuiltinCommand::Aside
                                     | BuiltinCommand::Goal
                                     | BuiltinCommand::Context
@@ -1808,7 +1813,8 @@ mod tests {
                 "context",
                 "reference",
                 "init",
-                "approvals"
+                "approvals",
+                "update"
             ]
         );
         assert!(palette.iter().all(SlashCommand::is_builtin));
@@ -1832,7 +1838,13 @@ mod tests {
         assert!(redo.contains(&4));
         let agent = filter_slash_commands(&palette, "agent");
         assert_eq!(agent, vec![8]);
-        assert_eq!(filter_slash_commands(&palette, "").len(), 54);
+        assert_eq!(filter_slash_commands(&palette, "").len(), 55);
+        assert_eq!(filter_slash_commands(&palette, "update").first(), Some(&54));
+        assert_eq!(
+            palette[54].kind,
+            SlashCommandKind::Builtin(BuiltinCommand::Update)
+        );
+        assert!(builtin_commands().iter().all(|cmd| cmd.name != "update"));
         assert_eq!(
             filter_slash_commands(&palette, "approvals").first(),
             Some(&53)

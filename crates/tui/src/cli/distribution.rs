@@ -12,6 +12,7 @@ use super::{display, CliError, CLI_VERSION, EXIT_SUCCESS};
 mod archive;
 mod feed;
 mod install;
+pub(crate) mod interactive;
 
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct UpgradeArgs {

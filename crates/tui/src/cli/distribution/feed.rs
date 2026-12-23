@@ -64,7 +64,7 @@ fn download_url(version: &str, name: &str) -> String {
     format!("{REPO}/download/v{version}/{name}")
 }
 
-fn release_for(
+pub(super) fn release_for(
     bytes: &[u8],
     requested: Option<&str>,
     platform: Platform,

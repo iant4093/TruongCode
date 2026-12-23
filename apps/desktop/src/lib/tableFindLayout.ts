@@ -4,13 +4,24 @@ import type { TableFindPosition } from './tableFind';
 /** Read ranges on the original text nodes. Resolve only the active hit,
  * sticky headers and a bounded window starting at the first visible row. */
 export function tableLayout(
-  viewport: HTMLElement, table: HTMLTableElement, find: TableFindPosition, reveal: boolean,
+  viewport: HTMLElement, table: HTMLTableElement, find: TableFindPosition | null, reveal: boolean,
 ): FindOverlayRect[] {
   const root = viewport.parentElement;
   const header = table.tHead?.rows[0];
   const rows = table.tBodies[0]?.rows;
   if (!root || !header || !rows || !viewport.isConnected || table.parentElement !== viewport ||
       viewport.closest('[hidden], [inert]')) return [];
+  // A sticky header can completely cover the body in a short window,
+  // even without a search. Leave enough room to select the first row.
+  const bounds = viewport.getBoundingClientRect();
+  const scale = findScale(viewport, bounds);
+  const height = header.getBoundingClientRect().height;
+  const bottom = bounds.top + viewport.clientHeight * scale;
+  const sticky = bounds.top + height + 36 * scale <= bottom;
+  viewport.toggleAttribute('data-scroll-header', !sticky);
+  if (!find) return [];
+  const left = bounds.left;
+  const right = left + viewport.clientWidth * scale;
   const { hits, current, index } = find;
   const firstBody = hits.firstOnOrAfter(index.firstBody);
 
@@ -40,16 +51,6 @@ export function tableLayout(
     }
   }
 
-  const bounds = viewport.getBoundingClientRect();
-  const scale = findScale(viewport, bounds);
-  const left = bounds.left;
-  const right = left + viewport.clientWidth * scale;
-  const bottom = bounds.top + viewport.clientHeight * scale;
-  const height = header.getBoundingClientRect().height;
-  // A multiline header can be taller than the entire viewport. Let it
-  // scroll in that case so it cannot hide the selected row or its own end.
-  const sticky = bounds.top + height + 36 * scale <= bottom;
-  viewport.toggleAttribute('data-scroll-header', !sticky);
   const top = (i: number) => bounds.top + (sticky && i >= firstBody ? height : 0);
   if (reveal) {
     const rect = match(current)?.[0];

@@ -266,6 +266,10 @@ pub enum Effect {
     SaveHandoffs(Uuid),
     /// Review saved groups in the current project.
     OpenApprovals(Uuid),
+    /// Check the official release feed from a local user action.
+    CheckUpdate(Uuid),
+    /// Confirm the visible version of a single reviewed release.
+    InstallUpdate(Uuid),
     /// Redeem one approval removal after its impact was shown.
     ForgetApprovals(Uuid),
     /// Review or send the approved, one-use side question.
@@ -1718,6 +1722,8 @@ pub enum Overlay {
     Handoffs(Box<super::app::session_settings::Review>),
     /// Grouped allow counts, kept private in both terminal layouts.
     Approvals(Box<super::app::approvals::Review>),
+    /// Version-only display state, never the installer or its file handle.
+    Update(Box<super::app::update::Menu>),
     /// A private, transient side question outside the transcript.
     Aside(Box<super::aside::Menu>),
     /// A foreground-only, billed session goal or its stored progress.
@@ -1885,6 +1891,7 @@ impl Overlay {
                 | Overlay::Diff(_)
                 | Overlay::Handoffs(_)
                 | Overlay::Approvals(_)
+                | Overlay::Update(_)
                 | Overlay::Aside(_)
                 | Overlay::Goal(_)
                 | Overlay::DirectoryCopy(_)
@@ -2670,6 +2677,9 @@ impl AppState {
             .any(|command| text.trim().eq_ignore_ascii_case(command))
         {
             return Some("Type /undo turn or /redo turn directly to review chat history.");
+        }
+        if super::app::update::command(text) {
+            return Some(super::app::update::DIRECT);
         }
         if super::app::approvals::command(text) {
             return Some(super::app::approvals::DIRECT);
@@ -4946,6 +4956,7 @@ impl AppState {
                 | Overlay::Diff(_)
                 | Overlay::Handoffs(_)
                 | Overlay::Approvals(_)
+                | Overlay::Update(_)
                 | Overlay::Aside(_)
                 | Overlay::Goal(_)
                 | Overlay::DirectoryCopy(_)
@@ -5244,6 +5255,7 @@ impl AppState {
             Overlay::Diff(menu) => menu.scroll(delta > 0, 1),
             Overlay::Handoffs(_)
             | Overlay::Approvals(_)
+            | Overlay::Update(_)
             | Overlay::Aside(_)
             | Overlay::Goal(_)
             | Overlay::DirectoryCopy(_)
@@ -5456,6 +5468,7 @@ impl AppState {
             | Overlay::Diff(_)
             | Overlay::Handoffs(_)
             | Overlay::Approvals(_)
+            | Overlay::Update(_)
             | Overlay::Aside(_)
             | Overlay::Goal(_)
             | Overlay::DirectoryCopy(_)
@@ -5640,6 +5653,7 @@ impl AppState {
                         | BuiltinCommand::Diff
                         | BuiltinCommand::Handoffs
                         | BuiltinCommand::Approvals
+                        | BuiltinCommand::Update
                         | BuiltinCommand::PasteImage
                         | BuiltinCommand::Aside
                         | BuiltinCommand::Goal
@@ -5711,7 +5725,11 @@ impl AppState {
                     BuiltinCommand::Diff => self.request_diff(true),
                     BuiltinCommand::Handoffs => self.request_handoffs(true),
                     BuiltinCommand::Approvals => {
-                        self.prepare_approvals();
+                        self.prepare_direct_choice("/approvals", super::app::approvals::DIRECT);
+                        Vec::new()
+                    }
+                    BuiltinCommand::Update => {
+                        self.prepare_direct_choice("/update", super::app::update::DIRECT);
                         Vec::new()
                     }
                     BuiltinCommand::Aside => self.request_aside(true),

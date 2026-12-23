@@ -70,11 +70,119 @@ fn open_target(path: &Path) -> Result<File, CliError> {
     Ok(file)
 }
 
+fn same_file(original: &File, current: &File) -> Result<(), CliError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (before, after) = (original.metadata()?, current.metadata()?);
+        if (before.dev(), before.ino()) != (after.dev(), after.ino()) {
+            return Err(invalid_target());
+        }
+    }
+    #[cfg(windows)]
+    if windows::identity(original)? != windows::identity(current)? {
+        return Err(invalid_target());
+    }
+    Ok(())
+}
+
+/// Hold the identity of the executable for the interactive process. A
+/// different terminal may already have upgraded this installation. Do
+/// not acquire a maintenance lock until this user confirms installation.
+pub(super) struct Launch {
+    path: PathBuf,
+    original: File,
+    size: u64,
+    modified: std::time::SystemTime,
+    #[cfg(windows)]
+    retired: std::sync::Mutex<Option<(PathBuf, File)>>,
+}
+
+impl Launch {
+    pub(super) fn capture(path: PathBuf) -> Result<Self, CliError> {
+        let original = open_target(&path)?;
+        let meta = original.metadata()?;
+        Ok(Self {
+            path,
+            original,
+            size: meta.len(),
+            modified: meta.modified()?,
+            #[cfg(windows)]
+            retired: std::sync::Mutex::new(None),
+        })
+    }
+
+    fn compare(&self, file: &File) -> Result<(), CliError> {
+        same_file(&self.original, file)?;
+        let meta = file.metadata()?;
+        if meta.len() != self.size || meta.modified()? != self.modified {
+            return Err(invalid_target());
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate(&self) -> Result<(), CliError> {
+        self.compare(&open_target(&self.path)?)
+    }
+
+    pub(super) fn lock(&self) -> Result<Installed<'_>, CliError> {
+        let selected = Installed::lock(&self.path)?;
+        self.compare(&selected.original)?;
+        #[cfg(windows)]
+        let selected = Installed {
+            interactive: Some(self),
+            ..selected
+        };
+        Ok(selected)
+    }
+
+    // The Windows helper retries for 30 seconds. An interactive CLI may
+    // stay open for hours after an upgrade. Retain this particular image
+    // until orderly shutdown so cleanup begins only when it can succeed.
+    #[cfg(windows)]
+    fn retain(&self, path: PathBuf) -> Option<PathBuf> {
+        let Ok(pin) = windows::pin_retired(&path) else {
+            return Some(path);
+        };
+        if self.compare(&pin).is_err() {
+            return Some(path);
+        }
+        let Ok(mut slot) = self.retired.lock() else {
+            return Some(path);
+        };
+        if slot.is_some() {
+            return Some(path);
+        }
+        *slot = Some((path, pin));
+        None
+    }
+
+    #[cfg(windows)]
+    pub(super) fn finish(&self) {
+        let Some((path, pin)) = self.retired.lock().ok().and_then(|mut slot| slot.take()) else {
+            return;
+        };
+        // A directory could have moved. Never remove an unrelated file at
+        // the old name. Keep the original handle until validation is done.
+        if self.compare(&pin).is_err()
+            || !windows::pin_retired(&path).is_ok_and(|file| self.compare(&file).is_ok())
+        {
+            return;
+        }
+        drop(pin);
+        if windows::cleanup(path).is_some() {
+            tracing::warn!("Could not retire the previous CLI image at shutdown");
+        }
+    }
+}
+
 /// Keep the original file handle across download. Concurrent self-updates
 /// cannot race to replace a binary that's already changed underneath them.
 pub(super) struct Installed<'a> {
     path: &'a Path,
     original: File,
+    #[cfg(windows)]
+    interactive: Option<&'a Launch>,
 }
 
 impl<'a> Installed<'a> {
@@ -83,24 +191,16 @@ impl<'a> Installed<'a> {
         original.try_lock().map_err(|_| {
             CliError::Message("Another process is updating or removing this CLI.".into())
         })?;
-        Ok(Self { path, original })
+        Ok(Self {
+            path,
+            original,
+            #[cfg(windows)]
+            interactive: None,
+        })
     }
 
     fn validate(&self) -> Result<(), CliError> {
-        let current = open_target(self.path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let (before, after) = (self.original.metadata()?, current.metadata()?);
-            if (before.dev(), before.ino()) != (after.dev(), after.ino()) {
-                return Err(invalid_target());
-            }
-        }
-        #[cfg(windows)]
-        if windows::identity(&self.original)? != windows::identity(&current)? {
-            return Err(invalid_target());
-        }
-        Ok(())
+        same_file(&self.original, &open_target(self.path)?)
     }
 
     pub(super) fn replace(self, bytes: &[u8]) -> Result<Option<PathBuf>, CliError> {
@@ -127,8 +227,12 @@ impl<'a> Installed<'a> {
                 windows::restore(&retired, self.path)?;
                 return Err(error.error.into());
             }
+            let interactive = self.interactive;
             drop(self);
-            Ok(windows::cleanup(retired))
+            Ok(match interactive {
+                Some(launch) => launch.retain(retired),
+                None => windows::cleanup(retired),
+            })
         }
         #[cfg(not(windows))]
         {
@@ -198,6 +302,18 @@ mod windows {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    pub(super) fn pin_retired(path: &Path) -> io::Result<File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        };
+        OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
     }
 
     pub(super) fn retire(path: &Path) -> Result<PathBuf, CliError> {
@@ -305,6 +421,115 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"different");
         assert_eq!(fs::read(&old).unwrap(), b"original");
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn interactive_snapshot_leaves_the_lock_free_and_rejects_a_changed_executable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = executable(tmp.path());
+        fs::write(&path, b"original").unwrap();
+        let launch = Launch::capture(path.clone()).unwrap();
+        launch.validate().unwrap();
+        let concurrent = Installed::lock(&path).unwrap();
+        assert!(launch.lock().is_err());
+        drop(concurrent);
+        assert!(launch.lock().is_ok());
+        // Same length and timestamp, different object at the same path.
+        let stamp = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::rename(&path, tmp.path().join("retired")).unwrap();
+        fs::write(&path, b"replaced").unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        assert!(launch.validate().is_err());
+        assert!(launch.lock().is_err());
+        let second = Launch::capture(path.clone()).unwrap();
+        fs::write(&path, b"changed in place").unwrap();
+        assert!(second.lock().is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"changed in place");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn interactive_install_pins_a_running_windows_image_until_shutdown() {
+        use std::io::{Read, Write};
+        use std::process::{Command, Stdio};
+        let image = std::env::current_exe().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = executable(tmp.path());
+        // The child is a copy of this test binary. It only holds the
+        // image open until the parent explicitly finishes the scenario.
+        if image.file_name() == path.file_name() {
+            let mut release = [0u8; 1];
+            std::io::stdin().read_exact(&mut release).unwrap();
+            assert_eq!(release, [1]);
+            return;
+        }
+        fs::copy(&image, &path).unwrap();
+        let test="cli::distribution::install::tests::interactive_install_pins_a_running_windows_image_until_shutdown";
+        let mut child = Command::new(&path)
+            .env_clear()
+            .env("SystemRoot", std::env::var_os("SystemRoot").unwrap())
+            .env("TEMP", tmp.path())
+            .env("TMP", tmp.path())
+            .current_dir(tmp.path())
+            .args(["--exact", test, "--nocapture"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let launch = Launch::capture(path.clone()).unwrap();
+        assert!(launch
+            .lock()
+            .unwrap()
+            .replace(b"replacement")
+            .unwrap()
+            .is_none());
+        assert!(child.try_wait().unwrap().is_none());
+        let previous = launch.retired.lock().unwrap().as_ref().unwrap().0.clone();
+        assert!(previous
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(".opencode-rs-"));
+        assert_eq!(
+            previous.metadata().unwrap().len(),
+            image.metadata().unwrap().len()
+        );
+        assert!(fs::rename(&previous, tmp.path().join("moved")).is_err());
+        assert!(launch.lock().is_err());
+        child.stdin.take().unwrap().write_all(&[1]).unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        assert!(previous.is_file());
+        launch.finish();
+        launch.finish();
+        drop(launch);
+        assert_eq!(fs::read(&path).unwrap(), b"replacement");
+        assert!(!previous.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_same_size_unrelated_retired_file_is_never_scheduled_or_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = executable(tmp.path());
+        let other = tmp.path().join(".opencode-rs-unrelated.old");
+        fs::write(&path, b"before").unwrap();
+        fs::write(&other, b"before").unwrap();
+        let launch = Launch::capture(path).unwrap();
+        assert_eq!(launch.retain(other.clone()), Some(other.clone()));
+        launch.finish();
+        assert_eq!(fs::read(other).unwrap(), b"before");
     }
 
     #[test]

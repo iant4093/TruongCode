@@ -178,18 +178,22 @@ impl AppState {
         }
     }
 
-    pub(in crate::tui) fn prepare_approvals(&mut self) {
+    pub(in crate::tui) fn prepare_direct_choice(
+        &mut self,
+        verb: &'static str,
+        warning: &'static str,
+    ) {
         self.suppress_repeat = true;
         let draft = self.composer.text();
         if self.direct_command_id().is_some()
-            && "/approvals"
+            && verb
                 .get(..draft.len())
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&draft))
         {
-            self.composer.set_text("/approvals");
+            self.composer.set_text(verb);
             self.mark_local_command(self.composer.text());
         } else {
-            self.push_notice(NoticeKind::Warning, crate::tui::app::approvals::DIRECT);
+            self.push_notice(NoticeKind::Warning, warning);
         }
     }
 
@@ -273,6 +277,7 @@ impl AppState {
             "/attach",
             "/paste-image",
             "/approvals",
+            "/update",
             "/undo turn",
             "/redo turn",
         ]

@@ -110,6 +110,7 @@ impl Row {
             Diff => ("Review live file changes and saved edits", "Session", ""),
             Todos => ("Review session tasks", "Session", ""),
             Handoffs => ("Manage terminal chat handoffs", "System", ""),
+            Update => ("Check for a signed CLI update", "System", ""),
             Approvals => ("Review saved project approvals", "System", ""),
             Aside => ("Ask a side question", "Session", ""),
             Goal => ("Manage goal", "Session", ""),
@@ -226,6 +227,9 @@ impl Row {
         }
         if self.action == Action::Output && !state.can_inspect_output() {
             return Some("Select a visible, completed tool first.");
+        }
+        if self.action == Action::Native(Update) && !state.allow_approvals() {
+            return Some(super::app::update::IDLE);
         }
         if self.action == Action::Native(Approvals) && !state.allow_approvals() {
             return Some(super::app::approvals::IDLE);
@@ -844,6 +848,7 @@ impl AppState {
                 Find | Timeline => self.open_navigation(native == Timeline, ""),
                 Diagnostics => self.open_diagnostics("", false),
                 Todos => self.open_todos(false),
+                Update => return self.request_update(false),
                 Approvals => return self.request_approvals(false),
                 Handoffs => return self.request_handoffs(false),
                 Aside => return self.request_aside(false),

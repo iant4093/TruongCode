@@ -584,3 +584,169 @@ fn win32_altgr_only_edits_the_visible_owner_and_never_answers_a_permission() {
     assert!(ctrl_alt(&mut state, 'ł', true).is_empty());
     assert_eq!(state.composer.text(), "{|}");
 }
+
+#[test]
+fn composer_newlines_keep_a_typed_goal_and_never_promote_control_or_pasted_input() {
+    use KeyCode::*;
+    for (code, mods) in [
+        (Char('j'), CTRL),
+        (Enter, CTRL),
+        (Enter, SHIFT),
+        (Enter, ALT),
+    ] {
+        let mut state = AppState::new(".");
+        state.session_id = Some(Uuid::new_v4());
+        for ch in "/goal first".chars() {
+            key(&mut state, Char(ch), NONE);
+        }
+        let id = state.composer.goal_id().unwrap();
+        key(&mut state, code, mods);
+        assert_eq!(state.composer.text(), "/goal first\n");
+        assert_ne!(state.composer.goal_id().unwrap(), id, "{code:?} {mods:?}");
+        assert!(!state.busy);
+        state.composer.clear();
+        state.composer.inherit_prompt("/goal recalled");
+        assert!(state.composer.history_prev());
+        key(&mut state, code, mods);
+        assert_eq!(state.composer.text(), "/goal recalled\n");
+        assert!(state.composer.goal_id().is_none());
+        let mut state = AppState::new(".");
+        state.session_id = Some(Uuid::new_v4());
+        for line in [
+            "/goal first",
+            "/copy dir",
+            "/paste-image",
+            "/context",
+            "/cd src",
+            "/init",
+            "/review",
+        ] {
+            state.composer.clear();
+            state.handle_paste(line);
+            key(&mut state, code, mods);
+            assert_eq!(state.composer.text(), format!("{line}\n"));
+            assert_eq!(state.composer.goal_id(), None);
+            assert!(state.composer.copy_intent.is_none());
+            assert!(state.direct_command_id().is_none());
+            assert!(state.composer.history().is_empty());
+        }
+    }
+}
+
+#[test]
+fn composer_newlines_preserve_command_marks_and_skip_selected_completions() {
+    use KeyCode::*;
+    for code in [Enter, Char('j')] {
+        let mut state = AppState::new(".");
+        state.session_id = Some(Uuid::new_v4());
+        key(&mut state, Char('/'), NONE);
+        key(&mut state, Down, NONE);
+        assert!(matches!(state.overlay,Overlay::Slash{selected,..} if selected>0));
+        key(&mut state, code, CTRL);
+        assert_eq!(state.composer.text(), "/\n");
+        assert!(state.composer.history().is_empty());
+        state.close_overlay();
+        state.composer.clear();
+        state.handle_paste("/new");
+        state.composer.mark_clipboard_command();
+        key(&mut state, code, CTRL);
+        assert_eq!(state.composer.text(), "/new\n");
+        assert!(state.composer.clipboard_command());
+        key(&mut state, Char('-'), CTRL);
+        assert_eq!(state.composer.text(), "/new");
+        key(&mut state, Enter, NONE);
+        assert_eq!(state.composer.text(), "/new");
+        assert!(state.composer.history().is_empty() && !state.busy);
+    }
+}
+
+#[test]
+fn composer_newlines_leave_higher_priority_shell_leader_and_modal_owners_in_charge() {
+    use KeyCode::*;
+    for code in [Char('j'), Enter] {
+        let mut state = AppState::new(".");
+        let session_id = Uuid::new_v4();
+        state.session_id = Some(session_id);
+        state.composer.set_text("original");
+        // Plain j belongs to the leader. Modified characters such as
+        // Ctrl+J cancel the leader and retain their normal editing action.
+        // Enter is the exception: the leader consumes a modified Enter.
+        key(&mut state, Char('x'), CTRL);
+        assert!(state.leader_pending());
+        key(&mut state, Char('j'), NONE);
+        assert!(!state.leader_pending());
+        assert_eq!(state.composer.text(), "original");
+        key(&mut state, Char('x'), CTRL);
+        assert!(state.leader_pending());
+        key(&mut state, code, CTRL);
+        assert!(!state.leader_pending());
+        if code == Char('j') {
+            assert_eq!(state.composer.text(), "original\n");
+            key(&mut state, Char('-'), CTRL);
+        }
+        assert_eq!(state.composer.text(), "original");
+        state.open_help();
+        key(&mut state, code, CTRL);
+        assert_eq!(state.composer.text(), "original");
+        state.close_overlay();
+        state.present_permission(PermissionRequest {
+            id: Uuid::new_v4(),
+            session_id,
+            action: PermissionAction::Read,
+            target: "test".into(),
+            description: None,
+        });
+        key(&mut state, code, CTRL);
+        assert!(state.pending_permission.is_some());
+        state.pending_permission = None;
+        state.present_question(crate::questions::PendingQuestion {
+            id: Uuid::new_v4(),
+            session_id,
+            call_id: "ask".into(),
+            created_at: 1,
+            questions: vec![crate::questions::QuestionPrompt {
+                question: "Which?".into(),
+                header: None,
+                options: Vec::new(),
+                multiple: false,
+                custom: true,
+            }],
+        });
+        key(&mut state, code, CTRL);
+        assert!(state.pending_question.is_some());
+        assert_eq!(state.composer.text(), "original");
+        state.pending_question = None;
+        state.composer.clear();
+        key(&mut state, Char('!'), NONE);
+        state.composer.insert_str("pwd");
+        key(&mut state, code, CTRL);
+        assert_eq!(state.composer.text(), "pwd");
+        assert_eq!(state.user_shell, UserShell::Editing);
+    }
+}
+
+#[test]
+fn narrow_prompt_help_shows_both_enhanced_and_raw_newline_keys() {
+    let mut state = AppState::new(".");
+    state.open_help();
+    let mut term = Terminal::new(TestBackend::new(60, 20)).unwrap();
+    let mut seen = String::new();
+    for _ in 0..10 {
+        term.draw(|frame| render::draw_interactive(frame, &mut state))
+            .unwrap();
+        seen.extend(
+            term.backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol()),
+        );
+        if seen.contains("Ctrl+Enter") {
+            break;
+        }
+        key(&mut state, KeyCode::PageDown, NONE);
+    }
+    for expected in ["Shift+Enter", "Alt+Enter", "Ctrl+J", "Ctrl+Enter"] {
+        assert!(seen.contains(expected), "missing {expected}");
+    }
+}

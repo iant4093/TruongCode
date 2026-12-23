@@ -91,6 +91,11 @@ it('reveals both axes under a sticky header, accounting for zoom without replaci
     header.getBoundingClientRect = () => new DOMRect(20, 110, 250, 175);
     expect(tableLayout(viewport, table, find, true)).toHaveLength(1);
     expect(viewport.hasAttribute('data-scroll-header')).toBe(true);
+    expect(tableLayout(viewport, table, null, false)).toEqual([]);
+    expect(viewport.hasAttribute('data-scroll-header')).toBe(true);
+    header.getBoundingClientRect = () => new DOMRect(20, 110, 250, 30);
+    expect(tableLayout(viewport, table, null, false)).toEqual([]);
+    expect(viewport.hasAttribute('data-scroll-header')).toBe(false);
     cell.textContent = 'stale content';
     expect(tableLayout(viewport, table, find, true)).toHaveLength(0);
     root.remove();

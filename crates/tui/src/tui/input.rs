@@ -13,7 +13,7 @@
 //! | :--- | :--- |
 //! | `Tab` | Toggle `BUILD` ↔ `PLAN` (or accept a completion popup) |
 //! | `Enter` | Send prompt; with an empty composer toggle the selected tool card |
-//! | `Shift+Enter` / `Alt+Enter` | Insert newline |
+//! | `Shift+Enter` / `Alt+Enter` / `Ctrl+J` / `Ctrl+Enter` | Insert newline |
 //! | `Esc` / `Ctrl+C` | Cancel the active turn; when idle double-tap to quit |
 //! | `Ctrl+N` | New session |
 //! | `Ctrl+L` / `Ctrl+R` | Session manager (filter · rename · delete · refresh) |
@@ -116,7 +116,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
         "Enter",
         "Send prompt or toggle selected tool in an empty prompt",
     ),
-    ("Shift+Enter / Alt+Enter", "Insert a newline"),
+    ("Shift+Enter / Alt+Enter", "Insert a newline · Ctrl+J / Ctrl+Enter"),
     (
         "Esc / Ctrl+C",
         "Cancel turn or press twice when idle to quit",
@@ -347,7 +347,7 @@ impl AppState {
 
         // Restoration cannot immediately turn into a send, another steer,
         // or automatic follow-up through typeahead or held shortcuts.
-        let submits = (key.code == KeyCode::Enter && !shift && !alt)
+        let submits = (key.code == KeyCode::Enter && !shift && !alt && !ctrl)
             || (key.code == KeyCode::F(8) && key.modifiers.is_empty())
             || (ctrl && !alt && matches!(key.code, KeyCode::Char('s' | 'S' | 'q' | 'Q')));
         if (submits || (key.code == KeyCode::Tab && self.overlay.is_completion()))
@@ -859,6 +859,12 @@ impl AppState {
                 }
                 return self.request_aside(true);
             }
+            if super::app::update::command(&self.composer.text()) {
+                if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
+                    return Vec::new();
+                }
+                return self.request_update(true);
+            }
             if super::app::approvals::command(&self.composer.text()) {
                 if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
                     return Vec::new();
@@ -882,6 +888,7 @@ impl AppState {
         if popup_open {
             if matches!(key.code, KeyCode::Enter | KeyCode::Tab)
                 && (self.init_selected()
+                    || self.command_selected(super::completions::BuiltinCommand::Update)
                     || self.command_selected(super::completions::BuiltinCommand::Approvals)
                     || self.command_selected(super::completions::BuiltinCommand::Review))
                 && (key.kind != KeyEventKind::Press || !key.modifiers.is_empty())
@@ -967,8 +974,7 @@ impl AppState {
         // 9. Enter sends, Shift/Alt+Enter inserts a newline.
         if key.code == KeyCode::Enter {
             if shift || alt {
-                self.composer.insert_char('\n');
-                self.note_direct_edit(key.kind);
+                self.insert_prompt_newline(key.kind);
                 self.refresh_completion_overlay();
                 return Vec::new();
             }
@@ -1125,6 +1131,22 @@ impl AppState {
             _ => {}
         }
         Vec::new()
+    }
+
+    // Keep multiline typing consistent across enhanced Enter events and
+    // raw Ctrl+J. A line break can continue an existing command, but
+    // cannot authorize an identical line from paste, recall or a template.
+    fn insert_prompt_newline(&mut self, kind: KeyEventKind) {
+        let goal = self.composer.goal_id();
+        let local = self.direct_command_id();
+        self.composer.insert_char('\n');
+        self.note_direct_edit(kind);
+        if goal.is_none() {
+            self.composer.typed_goal = None;
+        }
+        if local.is_none() {
+            self.composer.typed_context = None;
+        }
     }
 
     fn note_direct_edit(&mut self, kind: KeyEventKind) {
@@ -1347,7 +1369,10 @@ impl AppState {
         if !self.view.mouse_capture
             || matches!(
                 self.overlay,
-                Overlay::Credentials(_) | Overlay::Handoffs(_) | Overlay::Approvals(_)
+                Overlay::Credentials(_)
+                    | Overlay::Handoffs(_)
+                    | Overlay::Approvals(_)
+                    | Overlay::Update(_)
             )
         {
             return;
@@ -2078,6 +2103,9 @@ impl AppState {
         }
         if matches!(self.overlay, Overlay::Aside(_)) {
             return self.aside_key(key);
+        }
+        if matches!(self.overlay, Overlay::Update(_)) {
+            return self.update_key(key);
         }
         if matches!(self.overlay, Overlay::Approvals(_)) {
             return self.approval_key(key);

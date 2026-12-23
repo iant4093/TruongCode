@@ -7859,6 +7859,73 @@ fn terminal_short_message_jumps_repaint_each_target_and_return_to_the_live_promp
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_prompt_newlines_edit_one_private_prompt_and_only_plain_enter_submits() {
+    for mini in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let cassette = root.join("reply.jsonl");
+        let answer = include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+            .lines()
+            .nth(3)
+            .unwrap();
+        fs::write(&cassette, format!("{answer}\n")).unwrap();
+        let server = MockCassetteServer::start(cassette).await;
+        let mut term = if mini {
+            Pty::launch(root, server.base_url(), &["--quiet", "--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root, server.base_url(), &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let id = db.list_sessions().unwrap().pop().unwrap().id;
+        let before = db.load_messages(id).unwrap();
+        // Raw Ctrl+J and enhanced Ctrl+Enter are distinct from CR.
+        term.send(b"\x1b[200~PRIVATE_FIRST\x1b[201~");
+        if mini {
+            term.wait(ENTER);
+        }
+        term.wait_for_draft_frame("PRIVATE_FIRST");
+        term.send(b"\n\x1b[200~PRIVATE_SECOND\x1b[201~");
+        term.wait_for_draft_frame("PRIVATE_SECOND");
+        term.send(b"\x1b[13;5u\x1b[200~PRIVATE_THIRD\x1b[201~");
+        term.wait_for_draft_frame("PRIVATE_THIRD");
+        assert_eq!(server.request_count(), 0);
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        term.send(b"\r");
+        if mini {
+            term.wait("All done");
+            term.wait("Scrollback on");
+            term.wait("Type to edit");
+        } else {
+            term.wait_for_draft_frame("Turn complete");
+        }
+        let after = db.load_messages(id).unwrap();
+        assert_eq!(after.len(), before.len() + 2);
+        let prompt = &after[before.len()];
+        assert_eq!(prompt.role, Role::User);
+        assert_eq!(
+            prompt.parts,
+            [opencode_core::MessagePart::text(
+                "PRIVATE_FIRST\nPRIVATE_SECOND\nPRIVATE_THIRD"
+            )]
+        );
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for line in ["PRIVATE_FIRST", "PRIVATE_SECOND", "PRIVATE_THIRD"] {
+            assert!(
+                !public.contains(line),
+                "mini={mini} printed {line} in scrollback"
+            );
+        }
+        assert_eq!(server.request_count(), 1);
+        server.shutdown().await;
+    }
+}
+
 #[test]
 fn terminal_native_paste_refuses_ssh_and_keeps_pasted_image_commands_private() {
     for mini in [false, true] {
@@ -7906,6 +7973,57 @@ fn terminal_native_paste_refuses_ssh_and_keeps_pasted_image_commands_private() {
             "unavailable over SSH",
         ] {
             assert!(!public.contains(private), "mini={mini} leaked {private}");
+        }
+    }
+}
+
+#[test]
+fn terminal_update_is_local_explicit_and_private_in_both_surfaces() {
+    let dir = tempfile::tempdir().unwrap();
+    // An unrecognized executable name cannot query a release feed even if
+    // the test binary was built with a real release number.
+    let program = dir.path().join("offline-cli");
+    fs::copy(env!("CARGO_BIN_EXE_opencode-rs"), &program).unwrap();
+    for mini in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let args: &[&str] = if mini {
+            &["mini", "--scrollback", "--replay-limit", "1"]
+        } else {
+            &["tui"]
+        };
+        let original =
+            Pty::fixture_command(root, "http://127.0.0.1:1", args, None, None, None, None);
+        let mut cmd = Command::new(&program);
+        cmd.env_clear()
+            .envs(
+                original
+                    .get_envs()
+                    .filter_map(|(key, value)| value.map(|v| (key, v))),
+            )
+            .current_dir(original.get_current_dir().unwrap())
+            .args(original.get_args());
+        let mut term = Pty::attach(cmd, false);
+        term.wait("RECENT_REPLY");
+        term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let id = db.list_sessions().unwrap().pop().unwrap().id;
+        let before = db.load_messages(id).unwrap();
+        term.send(b"/update\r");
+        if mini {
+            term.wait(ENTER);
+        }
+        term.wait("CLI update");
+        term.wait("original installation method");
+        term.send(b"\r");
+        term.wait(if mini { LEAVE } else { "\x1b[?25h" });
+        term.shutdown();
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        let history = Pty::primary(&term.bytes);
+        for value in ["CLI update", "original installation method", "/update", KEY] {
+            assert!(!history.contains(value), "mini={mini} exposed {value}");
         }
     }
 }

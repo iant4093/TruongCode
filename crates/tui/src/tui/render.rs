@@ -82,6 +82,7 @@ pub(super) mod tab_strip;
 mod timeline;
 mod todos;
 mod tool_output;
+mod update;
 mod usage;
 mod workers;
 mod workspace_chats;
@@ -109,6 +110,8 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
         goal::draw(frame, menu);
     } else if let Some(menu) = state.displayed_aside() {
         aside::draw(frame, menu);
+    } else if let Overlay::Update(menu) = &state.overlay {
+        update::draw(frame, menu);
     } else if let Some(menu) = state.displayed_approvals() {
         approvals::draw(frame, menu);
     } else if let Some(menu) = state.displayed_handoffs() {
@@ -280,6 +283,13 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     }
     if let Overlay::Aside(menu) = &mut state.overlay {
         menu.invalidate();
+    }
+    if let Overlay::Update(menu) = &mut state.overlay {
+        let complete = update::draw(frame, menu);
+        menu.painted(frame.area().as_size(), complete);
+        super::theme::colors::finish(frame, state.monochrome());
+        state.debug.painted(start.elapsed());
+        return;
     }
     if matches!(state.overlay, Overlay::Approvals(_)) {
         let complete = state
@@ -2658,6 +2668,7 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
         | Overlay::Todos(_)
         | Overlay::Handoffs(_)
         | Overlay::Approvals(_)
+        | Overlay::Update(_)
         | Overlay::Aside(_)
         | Overlay::Goal(_)
         | Overlay::DirectoryCopy(_)
@@ -3638,6 +3649,7 @@ fn render_modal_overlays(
         | Overlay::Todos(_)
         | Overlay::Handoffs(_)
         | Overlay::Approvals(_)
+        | Overlay::Update(_)
         | Overlay::Aside(_)
         | Overlay::Goal(_)
         | Overlay::DirectoryCopy(_)

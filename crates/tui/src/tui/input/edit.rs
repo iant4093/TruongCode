@@ -156,7 +156,7 @@ impl AppState {
             }
             Char('d' | 'D') if alt && !extend => self.composer.delete_word(true),
             Delete if ctrl || alt => self.composer.delete_word(true),
-            Enter | Char('j' | 'J') if ctrl => self.composer.insert_char('\n'),
+            Enter | Char('j' | 'J') if ctrl => self.insert_prompt_newline(key.kind),
             _ => return false,
         }
         self.refresh_completion_overlay();

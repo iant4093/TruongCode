@@ -16791,11 +16791,27 @@ button.file-viewer-ln[aria-pressed="true"] {
   white-space: nowrap;
 }
 
-.file-viewer-panel[data-finding-table] { container: table-view / inline-size; }
+button.file-preview-table-location {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 4px;
+  background: var(--surface-input);
+  border: 0;
+  border-radius: 5px;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+button.file-preview-table-location:hover { color: var(--text-primary); }
+button.file-preview-table-location:focus-visible { outline: 1px solid var(--text-secondary); }
+#table-cell-confirm .context-menu-meta { white-space: normal; }
+
+.file-viewer-panel[data-viewing-table] { container: table-view / inline-size; }
 .file-preview-table-notices { display: contents; }
 
 @media (max-height: 480px) {
-  .file-viewer-panel[data-finding-table] .file-preview-table-notices {
+  .file-viewer-panel[data-viewing-table] .file-preview-table-notices {
     display: block;
     flex: none;
     max-height: 36px;
@@ -16805,7 +16821,7 @@ button.file-viewer-ln[aria-pressed="true"] {
 }
 
 @container table-view (max-width: 400px) {
-  .file-viewer-panel.has-tabs[data-finding-table]:has(.file-find-bar) {
+  .file-viewer-panel.has-tabs[data-viewing-table]:has(.file-find-bar) {
     .file-viewer-title-wrap, .file-viewer-icon {
       position: absolute;
       width: 1px;
@@ -16828,7 +16844,7 @@ button.file-viewer-ln[aria-pressed="true"] {
     .file-find-bar .find-input { grid-column: 2 / -1; }
     .file-find-bar .find-status { grid-column: 1 / 3; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   }
-  .file-viewer-panel[data-finding-table] {
+  .file-viewer-panel[data-viewing-table] {
     .file-preview-table-meta { padding: 3px 7px; gap: 4px; font-size: 11px; }
     .file-preview-table-tools { gap: 2px 6px; padding: 3px 7px; }
     .file-preview-table-filter { height: 26px; flex-basis: 144px; }
@@ -16854,7 +16870,17 @@ button.file-viewer-ln[aria-pressed="true"] {
   font-variant-numeric: tabular-nums;
 }
 
+.file-preview-table-copied {
+  display: inline-grid;
+  place-items: center;
+  width: 13px;
+  color: var(--text-primary);
+}
+
 .file-preview-table-kind {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   font-size: 10px;
   letter-spacing: 0.06em;
   text-transform: uppercase;

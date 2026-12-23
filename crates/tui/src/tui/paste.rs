@@ -182,6 +182,10 @@ impl AppState {
             }
             return;
         }
+        if let super::state::Overlay::Update(menu) = &mut self.overlay {
+            menu.disarm();
+            return;
+        }
         if let super::state::Overlay::Approvals(menu) = &mut self.overlay {
             menu.disarm();
             return;

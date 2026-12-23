@@ -41,7 +41,7 @@ TruongCode brings the [OpenCode](https://github.com/anomalyco/opencode) workflow
 - **Project files** open in tabs so you can select lines to send to the agent.
 - **Background jobs** let you keep working while a command runs, then inspect its output.
 - **Review** shows diffs and lets you undo edits using local Git snapshots.
-- **Updates** install from signed releases through **Settings › About**.
+- **Signed updates** are available in **Settings › About** on desktop and through `/update` in the terminal.
 
 ## Install
 

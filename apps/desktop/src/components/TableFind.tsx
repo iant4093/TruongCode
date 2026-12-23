@@ -48,7 +48,7 @@ export const TableBody = memo(function TableBody({ rows, indices, columnCount }:
 
 export function TableHighlights({ viewport, find }: {
   viewport: RefObject<HTMLDivElement | null>;
-  find: TableFindPosition;
+  find: TableFindPosition | null;
 }) {
   const [rects, setRects] = useState<FindOverlayRect[]>([]);
   useLayoutEffect(() => {
@@ -60,23 +60,29 @@ export function TableHighlights({ viewport, find }: {
     const table = region?.firstElementChild;
     if (!region || !(table instanceof HTMLTableElement)) return;
     let frame = 0;
+    const measure = (reveal: boolean) => {
+      const next = tableLayout(region, table, find, reveal);
+      if (find) setRects(next);
+    };
     const schedule = () => {
       if (!frame) frame = requestAnimationFrame(() => {
         frame = 0;
-        if (viewport.current === region) setRects(tableLayout(region, table, find, false));
+        if (viewport.current === region) measure(false);
       });
     };
-    setRects(tableLayout(region, table, find, true));
-    region.addEventListener('scroll', schedule);
+    measure(true);
+    if (find) region.addEventListener('scroll', schedule);
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(schedule);
     observer?.observe(region);
     observer?.observe(table);
+    if (table.tHead) observer?.observe(table.tHead);
     return () => {
       region.removeEventListener('scroll', schedule);
       observer?.disconnect();
       if (frame) cancelAnimationFrame(frame);
     };
   }, [viewport, find]);
+  if (!find) return null;
   return (
     <div className="file-find-highlights" aria-hidden="true">
       {rects.map(({ index, left, top, width, height }, part) => (

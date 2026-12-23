@@ -127,6 +127,7 @@ pub(in crate::tui) mod session_settings;
 mod stash_host;
 #[path = "tab_host.rs"]
 mod tab_host;
+pub(in crate::tui) mod update;
 #[path = "user_shell.rs"]
 mod user_shell;
 #[path = "workers_host.rs"]
@@ -359,6 +360,7 @@ pub(crate) struct Host {
     bg_rx: mpsc::UnboundedReceiver<Background>,
     active_preview: Option<Uuid>,
     active_clipboard: Option<clipboard::Active>,
+    update: Option<update::Work>,
     active_excerpt: Option<excerpt_host::Active>,
     saved_slot: Arc<tokio::sync::Semaphore>,
     git_reviews: Arc<tokio::sync::Semaphore>,
@@ -581,6 +583,7 @@ impl Host {
         existing: Option<SessionRecord>,
         agent: Option<String>,
     ) -> Result<Self, TuiError> {
+        crate::cli::distribution::interactive::remember_executable();
         // T101: only the interactive TUI host attaches the ask-user `question`
         // tool (headless `run` and plain `Runtime::build` never register it).
         // The broker's events feed a dedicated channel selected in the loop.
@@ -714,6 +717,7 @@ impl Host {
             bg_rx,
             active_preview: None,
             active_clipboard: None,
+            update: None,
             active_excerpt: None,
             saved_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             git_reviews: Arc::new(tokio::sync::Semaphore::new(2)),
@@ -915,6 +919,7 @@ impl Host {
     /// and return the exit code derived from the last turn.
     pub(crate) async fn run(mut self, mut terminal: TuiTerminal) -> Result<i32, TuiError> {
         let result = self.event_loop(&mut terminal).await;
+        self.finish_update_on_exit().await;
         self.cancel_live_tabs();
         self.file_index.cancel();
         self.active_excerpt = None;
@@ -929,6 +934,8 @@ impl Host {
         self.runtime.shutdown_background_shells().await;
         self.release_parked_shells();
         self.runtime.shutdown().await;
+        #[cfg(windows)]
+        crate::cli::distribution::interactive::finish();
         result
     }
 
@@ -975,7 +982,11 @@ impl Host {
                     )
             }
             _ if self.state.reviewing_delete() => !self.state.delete_frame_current(),
-            _ => self.state.awaiting_approval_frame() || self.state.awaiting_queue_frame(),
+            _ => {
+                self.state.awaiting_update_frame()
+                    || self.state.awaiting_approval_frame()
+                    || self.state.awaiting_queue_frame()
+            }
         }
     }
 
@@ -1008,6 +1019,7 @@ impl Host {
         );
         loop {
             self.expire_turn_redo();
+            self.retire_update();
             self.sync_workers();
             self.sync_jobs();
             if self.state.leader_at.is_some() && !self.state.leader_available() {
@@ -1133,11 +1145,13 @@ impl Host {
             let forget = self.state.file_menu.forget_deadline();
             let folder = self.state.status_deadline();
             let approvals = self.state.approval_deadline();
+            let release = self.state.update_deadline();
             let wake = leader
                 .into_iter()
                 .chain(forget)
                 .chain(folder)
                 .chain(approvals)
+                .chain(release)
                 .min();
             tokio::select! {
                 biased;
@@ -1149,16 +1163,27 @@ impl Host {
                     if wake == leader {self.state.leader_at = None;}
                     if wake == forget {self.state.file_menu.cancel_forget();}
                     if wake == folder {self.state.status_folder = None;}
+                    if wake == release {
+                        self.state.close_overlay();
+                        self.state.push_notice(NoticeKind::Warning, update::EXPIRED);
+                    }
                     if wake == approvals {
                         self.state.close_overlay();
                         self.state.push_notice(NoticeKind::Warning,"Approval review expired. Reopen /approvals.");
                     }
                     dirty = true;
                 }
+                result=update::next(&mut self.update) => {
+                    self.finish_update(result);
+                    dirty=true;
+                }
                 maybe_input = input.next() => {
                     match maybe_input {
                         Some(Ok(event)) => {
                             bell.input(&event);
+                            if let Overlay::Update(menu) = &mut self.state.overlay {
+                                menu.check_screen(terminal.size()?);
+                            }
                             if self.question_screen.drawn.is_some() {
                                 self.question_screen.verify(terminal.size()?, &mut self.state);
                             }
@@ -1531,6 +1556,9 @@ impl Host {
                 menu.cancel_remove();
             }
             self.state.invalidate_local_scope();
+            if let Overlay::Update(menu) = &mut self.state.overlay {
+                menu.disarm();
+            }
             if let Overlay::Approvals(menu) = &mut self.state.overlay {
                 menu.disarm();
             }
@@ -1674,6 +1702,7 @@ impl Host {
                             | Overlay::Agent { .. }
                             | Overlay::Handoffs(_)
                             | Overlay::Approvals(_)
+                            | Overlay::Update(_)
                             | Overlay::Aside(_)
                             | Overlay::Goal(_)
                             | Overlay::DirectoryCopy(_)
@@ -2049,6 +2078,14 @@ impl Host {
         {
             return;
         }
+        if matches!(self.state.overlay, Overlay::Update(_))
+            && !matches!(
+                effect,
+                Effect::InstallUpdate(_) | Effect::CancelTurn | Effect::Quit
+            )
+        {
+            return;
+        }
         if matches!(self.state.overlay, Overlay::Approvals(_))
             && !matches!(
                 effect,
@@ -2306,6 +2343,8 @@ impl Host {
             Effect::Workers(id) => self.workers_action(id).await,
             Effect::DraftGitReview(ticket) => self.draft_git_review(ticket),
             Effect::Diff(ticket) => self.open_diff(ticket),
+            Effect::CheckUpdate(session) => self.check_update(session),
+            Effect::InstallUpdate(receipt) => self.install_update(receipt),
             Effect::OpenApprovals(session) => self.open_approvals(session),
             Effect::ForgetApprovals(ticket) => self.forget_approvals(ticket),
             Effect::OpenHandoffs(session) => self.open_handoffs(session),
@@ -3319,6 +3358,7 @@ impl Host {
                     | Overlay::Diff(_)
                     | Overlay::Handoffs(_)
                     | Overlay::Approvals(_)
+                    | Overlay::Update(_)
                     | Overlay::Aside(_)
                     | Overlay::Goal(_)
                     | Overlay::DirectoryCopy(_)
@@ -4894,6 +4934,7 @@ impl Host {
                         | Overlay::Diff(_)
                         | Overlay::Handoffs(_)
                         | Overlay::Approvals(_)
+                        | Overlay::Update(_)
                         | Overlay::Aside(_)
                         | Overlay::Goal(_)
                         | Overlay::TurnRedo(_)
@@ -5287,6 +5328,7 @@ mod tests {
     mod timeline_rewind;
     mod todos;
     mod tool_output;
+    mod update;
     mod usage;
     mod user_shell;
     mod worker_activity;

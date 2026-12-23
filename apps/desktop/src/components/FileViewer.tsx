@@ -193,6 +193,7 @@ import { OfficeReader } from './OfficeReader';
 import { useFileOutline, type OutlineJump } from './FileOutline';
 import { useFileDefinition } from './FileDefinition';
 import { FileFindBar, FileFindButton, useFileFind } from './FileFindBar';
+import { useTableCellMenu } from './TableCellMenu';
 import { TableBody, TableHighlights, tableText } from './TableFind';
 import { useFileViewerKeys } from '../lib/fileViewerKeys';
 import { FileTabsBar, type FileTabControls } from './FileTabsBar';
@@ -576,6 +577,10 @@ export function FileViewer({
     tabs, markdownFind ? currentMarkdown : officeIndex ? currentOffice : tableFind ? currentTable : undefined,
     officeIndex, tableFind,
   );
+  const cellMenu = useTableCellMenu({
+    viewport: tableViewport, view: tableFind, match: find.tableMatch, file,
+    source: currentFile ? paths : null, current: copyCurrent, selection: bodySelection,
+  });
   useLayoutEffect(() => {
     if (!ready || !onRemember) return;
     const scroll = panelRef.current?.querySelector<HTMLElement>('.file-viewer-code-wrap, .file-preview-scroll');
@@ -1295,23 +1300,34 @@ export function FileViewer({
     const { selection } = tableView;
     const activeSort = selection.sort;
     return (
-      <div className="file-preview file-preview-table-wrap" data-preview-kind="table">
+      <div className="file-preview file-preview-table-wrap" data-preview-kind="table"
+        onContextMenu={cellMenu.onContextMenu} onKeyDown={cellMenu.onKeyDown}>
         <div className="file-preview-table-meta">
           <span className="file-preview-table-shape" data-table-shape>
             {tableShapeLabel(table)}
           </span>
-          {find.tableMatch && (
+          {find.tableMatch && (currentFile && paths && !loaded.truncated ? (
+            <button type="button" data-table-cell-actions className="file-preview-table-location"
+              title={find.tableMatch.label} aria-label={'Cell actions for ' + find.tableMatch.label}
+              aria-haspopup="menu" onPointerDown={cellMenu.onPointerDown} onClick={cellMenu.atMatch}>
+              {find.tableMatch.coordinate}<ChevronDown size={11} aria-hidden="true" />
+            </button>
+          ) : (
             <span className="file-preview-table-location" title={find.tableMatch.label}>
               {find.tableMatch.coordinate}
             </span>
-          )}
+          ))}
           <span className="file-preview-table-kind">
+            <span className="file-preview-table-copied" role="status" title={cellMenu.copied ? 'Cell copied' : undefined}>
+              {cellMenu.copied && <><Check size={13} aria-hidden="true" />
+                <span className="sr-only" key={cellMenu.copied}>Cell copied.</span></>}
+            </span>
             {table.delimiter === '\t' ? 'TSV' : 'CSV'}
           </span>
         </div>
         {notices.length > 0 && (
           <div className="file-preview-table-notices" role="region" aria-label="Table preview limits"
-            tabIndex={find.open ? 0 : undefined}>{notices}</div>
+            tabIndex={0}>{notices}</div>
         )}
         <div className="file-preview-table-tools" data-table-tools>
           <div className="file-preview-table-filter">
@@ -1368,6 +1384,8 @@ export function FileViewer({
             className="file-preview-scroll file-preview-table-scroll"
             role="region"
             aria-label={`Table preview of ${loaded.path}`}
+            aria-description={currentFile && paths && !loaded.truncated
+              ? "Right-click a cell or use Find in file and open the matching cell’s actions." : undefined}
             tabIndex={0}
           >
             <table className="file-preview-table" data-table-preview>
@@ -1409,7 +1427,7 @@ export function FileViewer({
             </table>
           </div>
         )}
-        {find.tableMatch && <TableHighlights viewport={tableViewport} find={find.tableMatch} />}
+        {!selection.noMatches && <TableHighlights viewport={tableViewport} find={find.tableMatch} />}
       </div>
     );
   }
@@ -1748,7 +1766,7 @@ export function FileViewer({
       <div
         ref={panelRef}
         className={tabs ? 'file-viewer-panel has-tabs' : 'file-viewer-panel'}
-        data-finding-table={find.open && tableFind ? '' : undefined}
+        data-viewing-table={mode === 'preview' && tableView ? '' : undefined}
         role="dialog"
         aria-modal="true"
         aria-labelledby="file-viewer-title"

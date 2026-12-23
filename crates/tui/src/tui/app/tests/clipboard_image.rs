@@ -697,3 +697,42 @@ async fn only_full_replacement_releases_a_native_command_and_undo_restores_its_g
     assert!(!draft.portable());
     assert!(provider.turn_requests().is_empty());
 }
+
+#[tokio::test]
+async fn newlines_and_leader_keys_cannot_activate_a_pasted_command() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    for code in [KeyCode::Enter, KeyCode::Char('j')] {
+        host.state.composer.clear();
+        let msg = native_text(&mut host, "/goal first").await;
+        host.handle_background(msg).await;
+        reveal(&mut host);
+        let key = KeyEvent::new(code, KeyModifiers::CONTROL);
+        assert!(host.state.handle_key(key, Instant::now()).is_empty());
+        assert_eq!(host.state.composer.text(), "/goal first\n");
+        assert!(host.state.composer.clipboard_command());
+        assert!(host.state.composer.goal_id().is_none());
+        assert!(host
+            .state
+            .handle_key(
+                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+                Instant::now()
+            )
+            .is_empty());
+        assert!(host.state.leader_pending() && host.state.composer.clipboard_command());
+        assert!(host.state.composer.goal_id().is_none());
+        assert!(host.state.handle_key(key, Instant::now()).is_empty());
+        let expected = if code == KeyCode::Enter {
+            "/goal first\n"
+        } else {
+            "/goal first\n\n"
+        };
+        assert_eq!(host.state.composer.text(), expected);
+        assert!(host.state.composer.clipboard_command());
+        assert!(host.state.composer.goal_id().is_none());
+        assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+        assert!(host.state.composer.history().is_empty() && host.state.overlay.is_none());
+    }
+    assert!(provider.turn_requests().is_empty());
+}
