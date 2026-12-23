@@ -2545,6 +2545,33 @@ pub(crate) async fn remove_global_reference(
         .await
 }
 
+/// Only the local main composer can request or consume a file preview.
+/// The host verifies the owner, path and policy on both calls.
+#[tauri::command]
+pub(crate) async fn preview_workspace_context(
+    state: State<'_, Arc<AppRuntime>>,
+    target: crate::app::mention_context::Target,
+) -> Result<crate::app::mention_context::Preview, String> {
+    state.inner().preview_workspace_context(target).await
+}
+
+#[tauri::command]
+pub(crate) async fn attach_workspace_context(
+    state: State<'_, Arc<AppRuntime>>,
+    ticket: uuid::Uuid,
+) -> Result<crate::app::local_context::PickedContext, String> {
+    state.inner().attach_workspace_context(ticket).await
+}
+
+#[tauri::command]
+pub(crate) async fn discard_workspace_context(
+    state: State<'_, Arc<AppRuntime>>,
+    ticket: uuid::Uuid,
+) -> Result<(), String> {
+    state.inner().discard_workspace_context(ticket).await;
+    Ok(())
+}
+
 /// List only public alias metadata for the live, primary composer.
 #[tauri::command]
 pub(crate) async fn list_local_references(

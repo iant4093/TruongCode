@@ -55,6 +55,18 @@ impl Guard {
         printable(text) && !self.0.contains_diff_value(text)
     }
 
+    /// Validate a user-selected source file before line numbering or
+    /// extraction can separate parts of a protected value. Keep CRLF in
+    /// the original attachment. Lone carriage returns are not source text.
+    pub fn allows_attachment(&self, text: &str) -> bool {
+        let clean = if text.contains('\r') {
+            std::borrow::Cow::Owned(text.replace("\r\n", "\n"))
+        } else {
+            std::borrow::Cow::Borrowed(text)
+        };
+        self.safe(&clean) && self.0.output_redactor().redact(text) == text
+    }
+
     /// Prepare the exact reviewed message. Only pass visible user and
     /// assistant text, newest first, stopping at a compaction boundary.
     /// Hosts filter out generated attachment labels and private activity.

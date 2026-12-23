@@ -840,6 +840,7 @@ import {
   changedInputs, composerEmpty, keepRejectedDraft, ownsRejectedDraft, rejectedDraft, sameSubmission,
   type AttachmentRead, type RejectedDraft,
 } from './lib/sendRecovery';
+import type { WorkspaceContextRead } from './lib/workspaceContext';
 import { reviewMedia, stagedMedia } from './lib/inputMedia';
 import { recordingProofs } from './lib/recordings';
 import { mcpCatalogRefresh } from './lib/mcpCatalog';
@@ -2370,6 +2371,7 @@ export function App() {
   // Keep offsets only, never a second copy of staged files.
   const historyMarks = useRef<SavedMarks>(new Map());
   const contextRead = useRef<symbol | null>(null);
+  const workspaceRead = useRef<symbol | null>(null);
   const fileMentionEpoch = useRef(0);
   const directoryIntent = useRef<DirectoryIntent | null>(null);
   const draftRead = useRef<AttachmentRead | null>(null);
@@ -2638,6 +2640,14 @@ export function App() {
     if (contextRead.current && (changedOwner || previous.preferences.activeTabId !== next.preferences.activeTabId ||
         next.view !== 'workbench' || next.pendingSessionId || next.workspaceBusy || next.navigating)) {
       contextRead.current = null;
+    }
+    // selectionRevision includes entering and leaving a permission prompt.
+    // Invalidate the review directly on actual selection/owner changes and
+    // all other blocked transitions, even if they resolve before paint.
+    if (workspaceRead.current && (workspaceRead.current !== contextRead.current || selectionOwnerChanged ||
+        previous.selection !== next.selection || previous.switchingEffort !== next.switchingEffort ||
+        previous.composerMenu !== next.composerMenu || !workspaceReviewAvailable(next))) {
+      workspaceRead.current = null;
     }
     // A duplicated tab or a reused session ID can show different prompts.
     // Invalidate pending jumps synchronously, even on a round trip before paint.
@@ -13171,6 +13181,15 @@ export function App() {
       (s.board.activeSession?.id ?? null) === s.board.activeSessionId;
   }
 
+  // Only the lifetime check may span the native Read prompt. Starting a
+  // preview and confirming its exact ticket both require the ordinary gate.
+  function workspaceReviewAvailable(s: AppState) {
+    return !s.board.busy && !s.resyncing && !s.forkRequest && !s.shellMode && s.historyCursor === null &&
+      primaryComposerAvailable({
+        ...s, attachmentRead: null, permissionPending: null, board: { ...s.board, permissions: [] },
+      });
+  }
+
   const readingKeys = useReadingKeys(state.preferences.screenReader);
   const readingNow = useRef(readingKeys);
   useLayoutEffect(() => { readingNow.current = readingKeys; }, [readingKeys]);
@@ -18658,6 +18677,27 @@ export function App() {
     ownsAction() && state.preferences.activeTabId === ref.current.preferences.activeTabId &&
     primaryComposerAvailable(ref.current) && !sendInFlightRef.current && !mcpPromptBusyRef.current,
   [ownsAction, state.preferences.activeTabId]);
+  const beginWorkspaceContext = useCallback((): WorkspaceContextRead | null => {
+    if (!ownsPrimaryPrompt() || !workspaceReviewAvailable(ref.current) || getContextMenuRequest()) return null;
+    const read = beginAttachmentRead(true);
+    if (!read) return null;
+    const { attachmentRead: token, composerRevision } = ref.current;
+    workspaceRead.current = token;
+    const current = () => {
+      const s = ref.current;
+      return !!token && workspaceRead.current === token && contextRead.current === token && s.attachmentRead === token &&
+        s.composerRevision === composerRevision &&
+        workspaceReviewAvailable(s) && !sendInFlightRef.current && !mcpPromptBusyRef.current;
+    };
+    return {
+      current,
+      ready: () => current() && read.current() && !getContextMenuRequest(),
+      release: () => {
+        if (workspaceRead.current === token) workspaceRead.current = null;
+        read.release();
+      },
+    };
+  }, [beginAttachmentRead, ownsPrimaryPrompt]);
   const explainDirectorySelection = useCallback((field: HTMLTextAreaElement) => {
     const cur = ref.current;
     if (!ownsPrimaryPrompt() || composeInput.target.current?.field !== field || field.value !== cur.draft ||
@@ -21973,6 +22013,8 @@ export function App() {
               attachments={state.pendingAttachments}
               onAttachmentsChange={handleAttachmentsChange}
               onBeginAttachmentRead={beginAttachmentRead}
+              onBeginWorkspaceContext={beginWorkspaceContext}
+              permissionOpen={!!state.permissionPending || !!board.permissions.length}
               localContextEnabled={primaryAvailable}
               media={media}
               quotes={state.quotes}

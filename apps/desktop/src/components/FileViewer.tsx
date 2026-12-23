@@ -193,6 +193,7 @@ import { OfficeReader } from './OfficeReader';
 import { useFileOutline, type OutlineJump } from './FileOutline';
 import { useFileDefinition } from './FileDefinition';
 import { FileFindBar, FileFindButton, useFileFind } from './FileFindBar';
+import { TableBody, TableHighlights, tableText } from './TableFind';
 import { useFileViewerKeys } from '../lib/fileViewerKeys';
 import { FileTabsBar, type FileTabControls } from './FileTabsBar';
 import type { FilePosition } from '../lib/fileTabs';
@@ -391,6 +392,18 @@ export function FileViewer({
   const [tableToolsRaw, setTableToolsRaw] = useState<TableToolsState>(() => emptyTableTools(path));
   const tableTools = reconcileTableTools(tableToolsRaw, tableToolsSnapshot);
   const tableFilterInputRef = useRef<HTMLInputElement>(null);
+  const tableViewport = useRef<HTMLDivElement>(null);
+  // The renderer and Find must see exactly the same row order. Filtering
+  // and sorting a large table need not repeat on every search keystroke.
+  const tableView = useMemo(() => {
+    if (!tableModel || tableModel.empty || tableModel.malformed) return null;
+    const { table } = tableModel;
+    return {
+      rows: table.rows,
+      selection: selectTableRows(table.rows.slice(1), tableTools, tableColumns),
+      partial: !!file?.truncated || table.rowsTruncated || table.columnsTruncated,
+    };
+  }, [tableModel, tableTools, tableColumns, file?.truncated]);
   useEffect(() => {
     if (tableTools !== tableToolsRaw) setTableToolsRaw(tableTools);
   }, [tableTools, tableToolsRaw]);
@@ -557,8 +570,12 @@ export function FileViewer({
   const markdownFind = previewReady && previewKind === 'markdown' && !!file.content;
   const office = previewReady && previewKind === 'office' ? file.office : null;
   const officeIndex = useMemo(() => office ? indexOffice(office) : null, [office]);
-  const find = useFileFind(ready && (officeIndex || (!file.binary && (mode === 'source' || markdownFind))) ? file : null,
-    tabs, markdownFind ? currentMarkdown : officeIndex ? currentOffice : undefined, officeIndex);
+  const tableFind = previewReady && !file.binary ? tableView : null;
+  const find = useFileFind(
+    ready && (officeIndex || tableFind || (!file.binary && (mode === 'source' || markdownFind))) ? file : null,
+    tabs, markdownFind ? currentMarkdown : officeIndex ? currentOffice : tableFind ? currentTable : undefined,
+    officeIndex, tableFind,
+  );
   useLayoutEffect(() => {
     if (!ready || !onRemember) return;
     const scroll = panelRef.current?.querySelector<HTMLElement>('.file-viewer-code-wrap, .file-preview-scroll');
@@ -574,10 +591,13 @@ export function FileViewer({
 
   function currentMarkdown() { return currentPreview('markdown'); }
   function currentOffice() { return currentPreview('office'); }
-  function currentPreview(kind: 'markdown' | 'office') {
+  function currentTable() { return currentPreview('table'); }
+  function currentPreview(kind: 'markdown' | 'office' | 'table') {
     if (!previewReady || previewKind !== kind || refreshInFlightRef.current || activePathRef.current !== path ||
         getContextMenuRequest() || (currentFile && !currentFile())) return null;
-    const region = panelRef.current?.querySelector<HTMLElement>('[data-' + kind + '-preview]');
+    const region = panelRef.current?.querySelector<HTMLElement>(
+      kind === 'table' ? '.file-preview-table-wrap' : '[data-' + kind + '-preview]',
+    );
     return region?.isConnected && !region.closest('[hidden], [inert]') ? region : null;
   }
 
@@ -1236,8 +1256,8 @@ export function FileViewer({
   }
 
   function renderTablePreview(loaded: WorkspaceFileContent) {
-    const model =
-      tableModel ?? tablePreviewModel(loaded.content, loaded.extension, loaded.truncated);
+    const model = tableModel;
+    if (!model) return null;
     const notices = model.notices.map((notice) => (
       <div className="file-viewer-notice" role="status" key={notice}>
         {notice}
@@ -1260,7 +1280,7 @@ export function FileViewer({
       );
     }
     const { table } = model;
-    if (model.empty) {
+    if (!tableView) {
       return (
         <div className="file-preview file-preview-table-wrap" data-preview-kind="table">
           {notices}
@@ -1271,12 +1291,8 @@ export function FileViewer({
       );
     }
     const header = table.rows[0] ?? [];
-    const bodyRows = table.rows.slice(1);
-    const columnCount = tableColumnCount(table);
-    const columns = Array.from({ length: columnCount }, (_, column) => column);
-    // T119: filter body rows first, then sort the matching rows. The header is
-    // never filtered; rows/columns beyond the T59 caps were never parsed.
-    const selection = selectTableRows(bodyRows, tableTools, columnCount);
+    const columns = Array.from({ length: tableColumns }, (_, column) => column);
+    const { selection } = tableView;
     const activeSort = selection.sort;
     return (
       <div className="file-preview file-preview-table-wrap" data-preview-kind="table">
@@ -1284,11 +1300,19 @@ export function FileViewer({
           <span className="file-preview-table-shape" data-table-shape>
             {tableShapeLabel(table)}
           </span>
+          {find.tableMatch && (
+            <span className="file-preview-table-location" title={find.tableMatch.label}>
+              {find.tableMatch.coordinate}
+            </span>
+          )}
           <span className="file-preview-table-kind">
             {table.delimiter === '\t' ? 'TSV' : 'CSV'}
           </span>
         </div>
-        {notices}
+        {notices.length > 0 && (
+          <div className="file-preview-table-notices" role="region" aria-label="Table preview limits"
+            tabIndex={find.open ? 0 : undefined}>{notices}</div>
+        )}
         <div className="file-preview-table-tools" data-table-tools>
           <div className="file-preview-table-filter">
             <Search size={13} className="file-preview-table-filter-icon" aria-hidden="true" />
@@ -1340,6 +1364,7 @@ export function FileViewer({
           </div>
         ) : (
           <div
+            ref={tableViewport}
             className="file-preview-scroll file-preview-table-scroll"
             role="region"
             aria-label={`Table preview of ${loaded.path}`}
@@ -1363,7 +1388,7 @@ export function FileViewer({
                           data-table-sort={column}
                         >
                           <span className="file-preview-table-sort-label">
-                            {header[column] ?? ''}
+                            {tableText(header[column] ?? '')}
                           </span>
                           <span className="file-preview-table-sort-icon" aria-hidden="true">
                             {ariaSort === 'ascending' ? (
@@ -1380,21 +1405,11 @@ export function FileViewer({
                   })}
                 </tr>
               </thead>
-              <tbody>
-                {selection.indices.map((bodyIndex) => {
-                  const row = bodyRows[bodyIndex] ?? [];
-                  return (
-                    <tr key={bodyIndex}>
-                      {columns.map((column) => (
-                        <td key={column}>{row[column] ?? ''}</td>
-                      ))}
-                    </tr>
-                  );
-                })}
-              </tbody>
+              <TableBody rows={table.rows} indices={selection.indices} columnCount={tableColumns} />
             </table>
           </div>
         )}
+        {find.tableMatch && <TableHighlights viewport={tableViewport} find={find.tableMatch} />}
       </div>
     );
   }
@@ -1733,6 +1748,7 @@ export function FileViewer({
       <div
         ref={panelRef}
         className={tabs ? 'file-viewer-panel has-tabs' : 'file-viewer-panel'}
+        data-finding-table={find.open && tableFind ? '' : undefined}
         role="dialog"
         aria-modal="true"
         aria-labelledby="file-viewer-title"

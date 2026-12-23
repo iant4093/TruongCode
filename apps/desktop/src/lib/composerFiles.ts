@@ -1,12 +1,15 @@
-import { useLayoutEffect, useMemo, useState, type RefObject } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import type { WorkspaceFileMatch } from '../contract';
+import { changedRange } from './attachmentMentions';
 import { MAX_COMPOSER_ITEMS, mentionQuery, type ComposerTrigger } from './composer';
+import type { DirectoryEdit } from './directoryIntent';
 import { mentionablePath } from './fileMention';
 import { matchesFileLabel } from './filePathCopy';
 import { sanitizeNotificationText } from './notifications';
 import { isPrivateCommand } from './secretCommands';
 import { isTauri } from './tauri';
 import { visibleWorkspacePath } from './visiblePath';
+import { workspaceMention } from './workspaceContext';
 import { useWorkspaceFileSearch } from './workspaceFileSearch';
 
 const LIMIT = 50;
@@ -62,30 +65,58 @@ interface Answer {
   rows: ReturnType<typeof composerFileRows>;
 }
 
+interface TypedToken {
+  owner: object;
+  start: number;
+  text: string;
+}
+
 interface FileGesture {
   owner: object;
   end: number;
   token: string;
   query: string;
+  lines: string | null;
+  typed: boolean;
 }
 
-function activeToken(editor: HTMLTextAreaElement, owner: object, workspace: string): FileGesture | null {
+function activeToken(editor: HTMLTextAreaElement) {
   const end = editor.selectionStart;
   if (!end || end !== editor.selectionEnd) return null;
   // Include @ and one preceding separator, even inside a very long draft.
   const text = editor.value;
-  const suffix = text.slice(Math.max(0, end - QUERY_LIMIT - 2), end);
+  const suffix = text.slice(Math.max(0, end - QUERY_LIMIT - 18), end);
   if (!suffix.includes('@') || isPrivateCommand(text)) return null;
   const span = mentionQuery(suffix, suffix.length);
   if (!span) return null;
-  const query = composerFileQuery(workspace, span.query);
-  return query ? { owner, end, token: span.query, query } : null;
+  return { start: end - span.query.length - 1, end, token: span.query };
+}
+
+// Typing after a paste, history recall, or restored draft must not turn
+// the old @ into a review gesture. Track only this bounded live token.
+function authoredToken(
+  owner: object, editor: HTMLTextAreaElement, previous: TypedToken | null,
+  span: NonNullable<ReturnType<typeof activeToken>>, edit?: DirectoryEdit | 'composition',
+): TypedToken | null {
+  const { start, end } = span;
+  const text = '@' + span.token;
+  const same = previous?.owner === owner && previous.start === start;
+  if (edit === 'composition') return same && previous.text === text ? previous : null;
+  if (!edit || !['insertText', 'insertCompositionText', 'insertFromComposition',
+    'deleteContentBackward', 'deleteContentForward'].includes(edit.inputType)) return null;
+  const range = changedRange(edit.before, editor.value, edit.selection, end);
+  const insertedEnd = range.end + editor.value.length - edit.before.length;
+  const typedAt = range.start <= start && insertedEnd === end;
+  const continued = same && range.start > start && range.end === start + previous.text.length &&
+    insertedEnd === end && edit.before.slice(start, range.end) === previous.text;
+  return typedAt || continued ? { owner, start, text } : null;
 }
 
 /** One cancellable, metadata-only search for this editor. A click or edit
  * arms it, never merely mounting a restored draft or receiving a focus bump. */
 export function useComposerFiles({ workspace, owner, current, field, trigger }: PromptSearch) {
   const schedule = useWorkspaceFileSearch();
+  const typed = useRef<TypedToken | null>(null);
   const [armed, setArmed] = useState<FileGesture | null>(null);
   const [answer, setAnswer] = useState<Answer | null>(null);
   const query = current && armed?.owner === owner && trigger?.kind === 'mention' &&
@@ -133,10 +164,18 @@ export function useComposerFiles({ workspace, owner, current, field, trigger }: 
     : null;
   return {
     query, paths: rows?.paths, pending, incomplete: pending || failed || !!rows?.partial, hint,
-    arm: () => {
+    lines: query ? armed?.lines ?? null : null,
+    review: rows && armed?.typed ? request : null,
+    arm: (edit?: DirectoryEdit | 'composition') => {
       const editor = field.current;
-      setArmed(current && editor && isTauri() ? activeToken(editor, owner, workspace) : null);
+      const span = current && editor && isTauri() ? activeToken(editor) : null;
+      typed.current = editor && span ? authoredToken(owner, editor, typed.current, span, edit) : null;
+      const mention = span && workspaceMention(span.token);
+      const query = mention && composerFileQuery(workspace, mention.token);
+      setArmed(query && span && mention ? {
+        owner, end: span.end, token: span.token, query, lines: mention.lines, typed: !!typed.current,
+      } : null);
     },
-    clear: () => setArmed(null),
+    clear: () => { typed.current = null; setArmed(null); },
   };
 }

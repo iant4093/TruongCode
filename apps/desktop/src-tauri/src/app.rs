@@ -113,6 +113,7 @@ pub(crate) mod steering;
 pub use draft_picks::DraftSelection;
 pub(crate) mod local_context;
 pub(crate) mod mcp_apps;
+pub(crate) mod mention_context;
 pub(crate) mod model_setup;
 mod move_review;
 pub(crate) mod request_draft;
@@ -758,6 +759,7 @@ struct Inner {
     tree_inventory: Option<Arc<crate::workspace_files::Inventory>>,
     tree_inventory_request: Uuid,
     context_picker: std::sync::Weak<local_context::Owner>,
+    mention_context: Option<mention_context::Review>,
     reference_management: Option<local_context::Management>,
     request_draft: std::sync::Weak<request_draft::Owner>,
     mcp_preview: Option<mcp_apps::Lease>,
@@ -891,6 +893,7 @@ impl Inner {
             tree_inventory: None,
             tree_inventory_request: Uuid::nil(),
             context_picker: std::sync::Weak::new(),
+            mention_context: None,
             reference_management: None,
             request_draft: std::sync::Weak::new(),
             mcp_preview: None,
@@ -1011,6 +1014,13 @@ impl Inner {
             .is_some_and(|review| !review.current(self))
         {
             self.pending_import = None;
+        }
+        if self
+            .mention_context
+            .as_ref()
+            .is_some_and(|review| !review.current(self))
+        {
+            self.mention_context = None;
         }
         if let Some(owner) = self.context_picker.upgrade() {
             if !owner.owns(self) {
@@ -4742,6 +4752,7 @@ impl AppRuntime {
             if let Some(owner) = state.context_picker.upgrade() {
                 owner.invalidate();
             }
+            state.mention_context = None;
             state.reference_management = None;
             state.pending_import = None;
             state.goal_review = None;

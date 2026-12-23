@@ -5,6 +5,7 @@ import { splitFileLines } from '../lib/files';
 import { searchFile, type FileFindPosition } from '../lib/fileSearch';
 import { indexMarkdown, type MarkdownIndex } from '../lib/markdownFind';
 import { officePosition, type OfficeIndex } from '../lib/officeFind';
+import { indexTable, tablePosition, type TableFindScope } from '../lib/tableFind';
 import { stepFindIndex } from '../lib/find';
 import {
   ariaKeyshortcuts, detectMacPlatform, effectiveKeymap, fixedShortcutLabel, formatChord,
@@ -15,9 +16,10 @@ import type { FileTabControls } from './FileTabsBar';
 type Preview = () => HTMLElement | null;
 
 /** One document view owns its query. Source searches original lines.
- * Preview searches the rendered Markdown tree or decoded Office text. */
+ * Preview searches rendered Markdown, decoded Office text or visible table cells. */
 export function useFileFind(
   file: WorkspaceFileContent | null, tabs?: FileTabControls, preview?: Preview, office?: OfficeIndex | null,
+  table?: TableFindScope | null,
 ) {
   const isMac = tabs?.isMac ?? detectMacPlatform();
   const bindings = useMemo(() => effectiveKeymap(tabs?.overrides ?? {}, isMac), [tabs?.overrides, isMac]);
@@ -37,7 +39,9 @@ export function useFileFind(
   const latest = useRef(preview);
   latest.current = preview;
   const [snapshot, setSnapshot] = useState<{ owner: typeof owner; index: MarkdownIndex } | null>(null);
-  const indexing = owner && !office && query ? owner : null;
+  const tableSource = query ? table : null;
+  const tableIndex = useMemo(() => tableSource ? indexTable(tableSource) : null, [tableSource]);
+  const indexing = owner && !office && !table && query ? owner : null;
   useLayoutEffect(() => {
     const body = indexing && latest.current?.()?.querySelector<HTMLElement>('.md-body');
     if (!body) {
@@ -62,7 +66,7 @@ export function useFileFind(
     return () => observer.disconnect();
   }, [indexing]);
   const index = owner && snapshot?.owner === owner ? snapshot.index : null;
-  const lines = office?.lines ?? index?.lines;
+  const lines = tableIndex?.lines ?? office?.lines ?? index?.lines;
   const content = file?.content;
   const hits = useMemo(() => {
     if (!query) return null;
@@ -75,6 +79,8 @@ export function useFileFind(
   const markdown = useMemo(() => index && position ? { index, ...position } : null, [index, position]);
 
   const officeMatch = useMemo(() => office && position ? officePosition(office, position) : null, [office, position]);
+  const tableMatch = useMemo(() => tableIndex && position ? tablePosition(tableIndex, position) : null,
+    [tableIndex, position]);
   const dismiss = useCallback(() => setSearch(null), []);
 
   function focusInput(select = false) {
@@ -130,16 +136,23 @@ export function useFileFind(
   function close() {
     const saved = priorSelection.current;
     const selection = saved?.root.ownerDocument.getSelection();
-    const resume = saved && selection?.isCollapsed && latest.current?.() === saved.root &&
+    // Returning focus itself can collapse a still-intact table selection.
+    // Don't revive an old range over a new selection made in the meantime.
+    const unchanged = table && saved && selection && selection.anchorNode === saved.anchor &&
+      selection.anchorOffset === saved.start && selection.focusNode === saved.focus && selection.focusOffset === saved.end;
+    const resume = saved && selection && (selection.isCollapsed || unchanged) && latest.current?.() === saved.root &&
       saved.root.ownerDocument.activeElement?.closest('.file-find-bar');
     setSearch(null);
     const anchor = restore.current;
     const target = anchor?.isConnected ? anchor : office ? preview?.()?.querySelector<HTMLElement>('.office-content') : null;
-    (target ?? trigger.current)?.focus({ preventScroll: true });
+    // Closing from the row filter or sort header keeps its current focus.
+    if (!table || !latest.current?.()?.contains(document.activeElement)) {
+      (target ?? trigger.current)?.focus({ preventScroll: true });
+    }
     // WebKit and Chromium can also collapse the document selection while
     // typing in a search input. Restore it only on an explicit close and
     // only if interaction never moved back into the document.
-    if (resume && saved.root.contains(saved.anchor) && saved.root.contains(saved.focus) &&
+    if (resume && selection.isCollapsed && saved.root.contains(saved.anchor) && saved.root.contains(saved.focus) &&
         saved.start <= (saved.anchor.nodeValue?.length ?? saved.anchor.childNodes.length) &&
         saved.end <= (saved.focus.nodeValue?.length ?? saved.focus.childNodes.length)) {
       selection.setBaseAndExtent(saved.anchor, saved.start, saved.focus, saved.end);
@@ -169,7 +182,8 @@ export function useFileFind(
   }
   return {
     available: !!file, rendered, trigger, open, input, isMac, query, current, position, handleKey, close, step,
-    total: hits?.count ?? 0, markdown, officeMatch, dismiss, partial: !!index?.partial || !!office?.preview.truncated,
+    total: hits?.count ?? 0, markdown, officeMatch, tableMatch, inTable: !!table, dismiss,
+    partial: !!index?.partial || !!office?.preview.truncated || !!table?.partial,
     shortcut: shortcut[0] ? formatChord(shortcut[0], isMac) : '',
     ariaShortcut: ariaKeyshortcuts(shortcut, isMac),
     toggle: open ? close : focus,
@@ -199,6 +213,7 @@ export function FileFindButton({ find }: { find: FileFind }) {
 export function FileFindBar({ find }: { find: FileFind }) {
   if (!find.open) return null;
   const { input, query, current, total, isMac } = find;
+  const location = find.officeMatch?.label ?? find.tableMatch?.label;
   return (
     <div className="find-bar file-find-bar" role="search" aria-label="Find in file">
       <Search size={14} className="find-bar-icon" aria-hidden="true" />
@@ -213,13 +228,17 @@ export function FileFindBar({ find }: { find: FileFind }) {
           find.step(event.shiftKey ? -1 : 1);
         }} />
       <span className={'find-status' + (query && !total ? ' is-empty' : '')}
-        role="status" aria-live="polite" aria-atomic="true" title={find.officeMatch?.label}>
+        role="status" aria-live="polite" aria-atomic="true" title={location}>
         {!query ? 'Type to search' : total ? (current + 1) + ' of ' + total : 'No matches'}
-        {find.officeMatch && <span className="sr-only">, {find.officeMatch.label}</span>}
+        {location && <span className="sr-only">, {location}</span>}
         {query && find.partial && <span title="Search covers only the first part of this preview"
           aria-label="Search covers only the first part of this preview"> · partial</span>}
       </span>
-      <span className="find-actions">
+      <span className="find-actions" onMouseDown={(event) => {
+        // WebKit blurs to the document body on pointer activation. Keep
+        // the field focused so closing can restore the table selection.
+        if (find.inTable && event.button === 0 && input.current === document.activeElement) event.preventDefault();
+      }}>
         <button type="button" className="find-button" aria-label="Previous match"
           title={'Previous match (' + fixedShortcutLabel('findPrevious', isMac) + ' / Shift+Enter)'}
           onClick={() => find.step(-1)} disabled={!total}>

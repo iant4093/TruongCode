@@ -126,6 +126,12 @@ impl Composer {
         let start = span.start;
         let end = start + inserted.len();
         let marks = self.marks.clone();
+        // An undo must recover the original clipboard restriction. Only
+        // replacing the entire draft can remove it, and privacy marks on
+        // this edit journal must survive even a complete deletion.
+        if span.start == 0 && span.end == self.chars.len() {
+            self.marks.native_command = false;
+        }
         self.marks.edit(span.clone(), inserted.len());
         let removed = self.chars.splice(span, inserted).collect();
         let selection = std::mem::take(&mut self.edit.selection);

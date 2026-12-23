@@ -2696,6 +2696,32 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
   font-size: 11px;
 }
 
+.composer-workspace-review {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.composer-workspace-review bdi {
+  flex: 1;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.composer-workspace-review .button {
+  flex: none;
+  min-height: 24px;
+  padding: 3px 6px;
+  font-size: 12px;
+}
+
+.composer-workspace-review kbd { font-size: 11px; color: var(--text-muted); }
+
 .composer-input:focus,
 .composer-input:focus-visible {
   outline: none;
@@ -7272,6 +7298,51 @@ html[data-resolved-scheme='light'] .move-target-glyph {
 }
 
 .reference-picker::backdrop { background: rgb(0 0 0 / 65%); }
+
+.workspace-context-review.palette-panel {
+  width: min(660px, calc(100vw / var(--ui-zoom, 1) - 32px));
+  max-height: calc(100dvh / var(--ui-zoom, 1) - 84px);
+}
+
+.workspace-context-review:not([open]) { display: none; }
+
+.workspace-context-details {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  min-width: 0;
+  gap: 8px;
+  padding: 12px 14px 0;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+
+.workspace-context-details small { font-size: 12px; color: var(--text-secondary); }
+.workspace-context-details [role="alert"] { color: var(--danger-text); }
+
+.workspace-context-lines {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+}
+
+.workspace-context-lines .input { min-width: 0; }
+
+.workspace-context-details pre {
+  margin: 0;
+  padding: 10px;
+  max-height: clamp(64px, calc(100dvh / var(--ui-zoom, 1) - 350px), 48dvh);
+  overflow: auto;
+  border-radius: 6px;
+  background: var(--surface-input);
+  user-select: text;
+  white-space: pre-wrap;
+  unicode-bidi: plaintext;
+  line-height: 1.45;
+}
+
+.workspace-context-details pre:focus-visible { outline: 2px solid var(--text-secondary); }
 
 .reference-head,
 .reference-actions {
@@ -16643,7 +16714,7 @@ button.file-viewer-ln[aria-pressed="true"] {
 /* In short windows the selected tab already identifies the document.
    Keep the title accessible and use the saved space for the search result. */
 @media (max-height: 460px) {
-  .file-viewer-panel.has-tabs:has(.file-find-bar):has([data-markdown-preview], .file-viewer-code-wrap, .office-preview) {
+  .file-viewer-panel.has-tabs:has(.file-find-bar):has([data-markdown-preview], .file-viewer-code-wrap, .office-preview, .file-preview-table-wrap) {
     .file-viewer-title-wrap,
     .file-viewer-icon {
       position: absolute;
@@ -16668,8 +16739,8 @@ button.file-viewer-ln[aria-pressed="true"] {
 
 /* Leave room to read below a heading after a jump in a short window. */
 @media (max-height: 460px) {
-  .file-viewer-layer:has([data-markdown-preview], .file-viewer-code-wrap, .office-preview) { padding: 5px; }
-  .file-viewer-panel.has-tabs:has([data-markdown-preview], .file-viewer-code-wrap, .office-preview) {
+  .file-viewer-layer:has([data-markdown-preview], .file-viewer-code-wrap, .office-preview, .file-preview-table-wrap) { padding: 5px; }
+  .file-viewer-panel.has-tabs:has([data-markdown-preview], .file-viewer-code-wrap, .office-preview, .file-preview-table-wrap) {
     .file-tabs-bar { padding: 1px 6px; }
     .file-viewer-head { padding: 4px 6px; gap: 3px 6px; }
     .file-viewer-name-row { flex-wrap: nowrap; }
@@ -16688,7 +16759,7 @@ button.file-viewer-ln[aria-pressed="true"] {
     .file-context-bar { padding: 3px 8px; gap: 3px; }
     [data-markdown-quote] > span { flex-basis: 96px; }
     [data-markdown-quote] kbd { display: none; }
-    .file-preview-scroll { padding: 8px 14px 20px; }
+    .file-preview-scroll:not(.file-preview-table-scroll) { padding: 8px 14px 20px; }
   }
 }
 
@@ -16701,7 +16772,7 @@ button.file-viewer-ln[aria-pressed="true"] {
 
 /* The overlay sits above prose and syntax colors, so let the text show
    through and keep the stronger outline on the current occurrence. */
-:is(.file-preview-markdown, .office-preview) .file-find-highlights .find-match.is-current {
+:is(.file-preview-markdown, .office-preview, .file-preview-table-wrap) .file-find-highlights .find-match.is-current {
   background: rgba(255, 158, 66, 0.33);
 }
 
@@ -16711,6 +16782,61 @@ button.file-viewer-ln[aria-pressed="true"] {
 
 /* CSV/TSV table preview: sticky header inside the scroll region, bounded
    cells so 50 columns scroll horizontally instead of blowing up the panel. */
+.file-preview-table-wrap { position: relative; }
+.file-preview-table-wrap .file-find-highlights { z-index: 2; }
+.file-preview-table-scroll[data-scroll-header] .file-preview-table thead th { position: static; }
+.file-preview-table-location {
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.file-viewer-panel[data-finding-table] { container: table-view / inline-size; }
+.file-preview-table-notices { display: contents; }
+
+@media (max-height: 480px) {
+  .file-viewer-panel[data-finding-table] .file-preview-table-notices {
+    display: block;
+    flex: none;
+    max-height: 36px;
+    overflow: auto;
+  }
+  .file-preview-table-notices:focus-visible { outline: 1px solid var(--text-secondary); outline-offset: -1px; }
+}
+
+@container table-view (max-width: 400px) {
+  .file-viewer-panel.has-tabs[data-finding-table]:has(.file-find-bar) {
+    .file-viewer-title-wrap, .file-viewer-icon {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+    }
+    .file-viewer-head { padding: 4px 6px; }
+    .file-viewer-actions { margin-left: auto; gap: 2px; }
+    .file-find-bar {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr) auto;
+      grid-template-rows: 24px 24px;
+      width: calc(100% - 12px);
+      height: auto;
+      gap: 2px 4px;
+      margin: 3px 6px;
+      padding: 3px 5px;
+    }
+    .file-find-bar .find-input { grid-column: 2 / -1; }
+    .file-find-bar .find-status { grid-column: 1 / 3; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  }
+  .file-viewer-panel[data-finding-table] {
+    .file-preview-table-meta { padding: 3px 7px; gap: 4px; font-size: 11px; }
+    .file-preview-table-tools { gap: 2px 6px; padding: 3px 7px; }
+    .file-preview-table-filter { height: 26px; flex-basis: 144px; }
+    .file-preview-table-count { font-size: 11px; }
+    .file-viewer-notice { padding: 3px 7px; font-size: 11px; }
+  }
+}
+
 .file-preview-table-meta {
   flex: none;
   display: flex;

@@ -649,3 +649,51 @@ async fn explore_keeps_foreground_clipboard_but_never_acquires_live_navigation_o
     blocked(&mut host);
     assert!(provider.turn_requests().is_empty());
 }
+
+#[tokio::test]
+async fn only_full_replacement_releases_a_native_command_and_undo_restores_its_guard() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    for delete in [true, false] {
+        let msg = native_text(&mut host, "/new").await;
+        host.handle_background(msg).await;
+        reveal(&mut host);
+        host.state.composer.replace_token(3, 4, "x");
+        assert!(host.state.composer.clipboard_command());
+        host.state.composer.undo_edit(false);
+        assert_eq!(host.state.composer.text(), "/new");
+        let composer = &mut host.state.composer;
+        composer.select_all();
+        if delete {
+            assert!(composer.backspace() && composer.is_empty());
+        } else {
+            composer.insert_char('/');
+        }
+        composer.undo_edit(false);
+        assert_eq!(composer.text(), "/new");
+        assert!(composer.clipboard_command());
+        composer.undo_edit(true);
+        let expected = if delete { "" } else { "/" };
+        assert_eq!(composer.text(), expected);
+        type_into(&mut host.state, if delete { "/new" } else { "new" });
+        assert_eq!(host.state.composer.text(), "/new");
+        assert!(!host.state.composer.clipboard_command());
+        assert_eq!(
+            press_key(&mut host.state, KeyCode::Enter),
+            [Effect::NewSession]
+        );
+        assert!(host.state.composer.is_empty());
+    }
+    let msg = native_text(&mut host, "!pwd").await;
+    host.handle_background(msg).await;
+    reveal(&mut host);
+    host.state.composer.select_all();
+    host.state.composer.insert_str("replacement");
+    let draft = host
+        .state
+        .composer
+        .take_accepted_steer("replacement".into());
+    assert!(!draft.portable());
+    assert!(provider.turn_requests().is_empty());
+}

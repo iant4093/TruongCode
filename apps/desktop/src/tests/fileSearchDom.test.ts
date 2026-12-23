@@ -371,3 +371,168 @@ it('bounds preview highlights and still reaches the last occurrence with a Mac s
   expect(current()).toBe('3999');
   expect(container.querySelectorAll('[data-file-match]').length).toBeLessThanOrEqual(512);
 });
+
+const csv = {
+  ...file, path: 'src/table.csv', name: 'table.csv', extension: 'csv',
+  content: 'Náme,Score,Team\nAlice,7,A\nBart,6,A\nBert,5,B\nBarry,2,B\n',
+};
+
+function showCsv(table = csv, owner = 'chat', scope: Partial<ComponentProps<typeof FileViewer>> = {}) {
+  render({ file: table, path: table.path,
+    tabs: { ...tabs, tabs: { ...tabs.tabs, root: owner, active: table.path, paths: [table.path] } }, ...scope });
+}
+
+function filterRows(value: string) {
+  const filter = get('[data-table-filter]');
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(filter, value);
+    filter.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+it('searches the rendered table separately from the row filter and follows sort and filter changes', () => {
+  showCsv();
+  const filter = get('[data-table-filter]') as HTMLInputElement;
+  filter.focus();
+  expect(find().defaultPrevented).toBe(true);
+  type('name');
+  expect(status()).toBe('1 of 1, Header, column 1');
+  type('bar');
+  expect(status()).toBe('1 of 2, Visible row 2, column 1');
+  const node = get('tbody tr:nth-child(2) td').firstChild;
+  key('Enter', { isComposing: true });
+  expect(status()).toBe('1 of 2, Visible row 2, column 1');
+  key('Enter', { shiftKey: true });
+  expect(status()).toBe('2 of 2, Visible row 4, column 1');
+  expect(get('tbody tr:nth-child(2) td').firstChild).toBe(node);
+  expect(container.querySelectorAll('tbody tr')).toHaveLength(4);
+  click('[data-table-sort="1"]');
+  expect(get('tbody tr td').textContent).toBe('Barry');
+  expect(status()).toBe('1 of 2, Visible row 1, column 1');
+  expect(key('F3').defaultPrevented).toBe(false);
+  expect(key('g', { code: 'KeyG', ctrlKey: true }).defaultPrevented).toBe(true);
+  expect(status()).toBe('2 of 2, Visible row 3, column 1');
+  filterRows('Bert');
+  expect(status()).toBe('No matches');
+  type('name');
+  expect(status()).toBe('1 of 1, Header, column 1');
+  filterRows('not present');
+  expect(status()).toBe('No matches');
+  expect(get('[data-table-preview]')).toBeNull();
+  expect(get('.file-find-bar [aria-label="Next match"]')).toHaveProperty('disabled', true);
+  filterRows('Ba');
+  expect(status()).toBe('1 of 1, Header, column 1');
+  type('Bar');
+  expect(status()).toBe('1 of 2, Visible row 1, column 1');
+  key('Escape');
+  expect(document.activeElement).toBe(filter);
+  expect(filter.value).toBe('Ba');
+  expect(get('[data-table-sort="1"]').parentElement?.getAttribute('aria-sort')).toBe('ascending');
+  expect(close).not.toHaveBeenCalled();
+  expect(onAdd).not.toHaveBeenCalled();
+});
+
+it('protects the text selection, reads only cell values, and handles partial TSV and host caps', () => {
+  const table = { ...csv, extension: 'tsv', path: 'src/table.tsv', name: 'table.tsv', truncated: true,
+    content: 'Header\tLast\n"<img onerror=boom>\nquoted ""text"""\t👩‍💻' };
+  showCsv(table);
+  const node = get('tbody td').firstChild!;
+  const selection = document.getSelection()!;
+  selection.setBaseAndExtent(node, 4, node, 1);
+  expect(selection.toString()).toBe('img');
+  find();
+  expect(selection.toString()).toBe('img');
+  type('img');
+  expect(status()).toBe('1 of 1, Visible row 1, column 1 · partial');
+  expect(get('.file-preview-table-location').textContent).toBe('R1 · C1');
+  type('👩');
+  expect(status()).toBe('1 of 1, Visible row 1, column 2 · partial');
+  for (const query of ['sort by', 'showing', 'filter rows', 'TSV', '""text""', 'headerlast']) {
+    type(query);
+    expect(status()).toBe('No matches · partial');
+  }
+  type('"text"');
+  expect(status()).toBe('1 of 1, Visible row 1, column 1 · partial');
+  expect(get('td img,th img')).toBeNull();
+  expect(get('tbody td').firstChild).toBe(node);
+  const down = new MouseEvent('mousedown', { button: 0, bubbles: true, cancelable: true });
+  get('.file-find-bar .find-close').dispatchEvent(down);
+  expect(down.defaultPrevented).toBe(true);
+  click('.file-find-bar .find-close');
+  expect(selection.toString()).toBe('img');
+  expect(selection.anchorOffset).toBe(4);
+  find();
+  type('quoted');
+  key('Escape');
+  expect(selection.toString()).toBe('img');
+  expect(selection.anchorOffset).toBe(4);
+  selection.removeAllRanges();
+  showCsv({ ...csv, content: 'A,B\n' + '1,x\n'.repeat(499) + '2,hidden' });
+  find();
+  type('hidden');
+  expect(status()).toBe('No matches · partial');
+  type('x');
+  key('Enter', { shiftKey: true });
+  expect(status()).toBe('499 of 499, Visible row 499, column 2 · partial');
+});
+
+it('retires table queries on another tab, refresh, suspension or switch to source and rejects malformed previews', () => {
+  showCsv();
+  find();
+  type('bar');
+  showCsv(csv, 'chat', { tabs: { ...tabs,
+    tabs: { ...tabs.tabs, root: 'chat', active: csv.path, paths: ['other.txt', csv.path] } } });
+  expect(status()).toBe('1 of 2, Visible row 2, column 1');
+  showCsv(csv, 'another');
+  expect(input()).toBeNull();
+  find();
+  expect(input().value).toBe('');
+  type('bar');
+  showCsv({ ...csv, content: 'Changed\nNext' }, 'another');
+  expect(input()).toBeNull();
+  find();
+  type('next');
+  click('[data-file-view-mode="source"]');
+  expect(input()).toBeNull();
+  click('[data-file-view-mode="preview"]');
+  expect(input()).toBeNull();
+  showCsv(csv, 'another', { suspended: true });
+  expect(trigger()).toBeNull();
+  expect(find().defaultPrevented).toBe(false);
+  for (const content of ['', '"unterminated']) {
+    showCsv({ ...csv, content });
+    expect(trigger()).toBeNull();
+    expect(find().defaultPrevented).toBe(false);
+  }
+});
+
+it('measures matches across soft breaks in long table cells without splitting a grapheme', () => {
+  const needle = 'a👩‍💻b';
+  const value = 'x'.repeat(4094) + needle + 'ß'.repeat(5000);
+  showCsv({ ...csv, content: 'Heading\n' + value });
+  const cell = get('tbody td');
+  expect(cell.textContent).toBe(value);
+  expect(cell.querySelectorAll('wbr')).toHaveLength(2);
+  expect(cell.querySelector('wbr')?.nextSibling?.nodeValue?.startsWith('👩‍💻')).toBe(true);
+  const viewport = get('.file-preview-table-scroll');
+  Object.defineProperties(viewport, { clientWidth: { value: 200 }, clientHeight: { value: 180 } });
+  const create = document.createRange.bind(document);
+  const ranges = vi.spyOn(document, 'createRange').mockImplementation(() => {
+    const range = create();
+    Object.defineProperty(range, 'getClientRects', { value() {
+      expect(range.toString()).toBe(needle);
+      expect(range.startContainer).not.toBe(range.endContainer);
+      return [new DOMRect(10, 10, 40, 12), new DOMRect(20, 22, 24, 12)];
+    } });
+    return range;
+  });
+  try {
+    find();
+    type(needle);
+    expect(status()).toBe('1 of 1, Visible row 1, column 1');
+    expect(container.querySelectorAll('.file-find-highlights .is-current')).toHaveLength(2);
+    expect(cell.textContent).toBe(value);
+  } finally {
+    ranges.mockRestore();
+  }
+});

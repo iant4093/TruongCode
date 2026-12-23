@@ -117,6 +117,10 @@ import {
 import { fileMentionEdit, type FileMentionTarget } from '../lib/fileMention';
 import { availableBehindDock } from '../lib/workspaceDockOverlay';
 import { ReferencePicker } from './ReferencePicker';
+import { WorkspaceContextReview, type WorkspaceReview } from './WorkspaceContextReview';
+import {
+  workspaceContextEdit, workspaceMention, workspaceMentionLabel, type WorkspaceContextRead,
+} from '../lib/workspaceContext';
 import {
   ATTACHMENT_ERRORS,
   IMAGE_ACCEPT,
@@ -177,7 +181,7 @@ import {
   type MentionItem,
 } from '../lib/composer';
 import { reviewedChoiceIndex, type PopupItem } from '../lib/composerChoice';
-import { composerSample, useComposerFiles } from '../lib/composerFiles';
+import { composerFileQuery, composerSample, useComposerFiles } from '../lib/composerFiles';
 import { agentDisplayName, agentModelBadge } from '../lib/agents';
 import {
   ACCESS_MODE_OPTIONS,
@@ -369,6 +373,8 @@ function ComposerImpl({
   attachments,
   onAttachmentsChange,
   onBeginAttachmentRead,
+  onBeginWorkspaceContext,
+  permissionOpen = false,
   localContextEnabled = false,
   media,
   quotes,
@@ -550,6 +556,8 @@ function ComposerImpl({
   /** Replace the staged attachment list (remove, picker, paste, drop, send-clear). */
   onAttachmentsChange: (next: PendingAttachment[]) => void;
   onBeginAttachmentRead?: (context?: boolean) => AttachmentRead | null;
+  onBeginWorkspaceContext?: () => WorkspaceContextRead | null;
+  permissionOpen?: boolean;
   localContextEnabled?: boolean;
   media?: MediaReview;
   /** T46: quote cards attached to this composer (in-memory, per session). */
@@ -580,6 +588,9 @@ function ComposerImpl({
   const [plusBusy, setPlusBusy] = useState<PlusMenuAction | null>(null);
   const [reference, setReference] = useState<{ read: AttachmentRead; anchor: HTMLElement | null } | null>(null);
   const referenceRead = reference?.read;
+  const [workspaceReview, setWorkspaceReview] = useState<WorkspaceReview | null>(null);
+  const reviewButton = useRef<HTMLButtonElement>(null);
+  const reviewPress = useRef<{ request: object; path: string } | null>(null);
   const referenceFocus = useRef<HTMLElement | null>(null);
   const [attachmentBusy, setAttachmentBusy] = useState<'image' | 'document' | 'recording' | 'context' | null>(null);
   const previewId = useId();
@@ -944,15 +955,19 @@ function ComposerImpl({
   );
   const mentioning = trigger?.kind === 'mention';
   const searchOwner = useMemo(() => ({}), [pasteOwner, historySignal]);
+  const sample = useMemo(() => mentioning ? composerSample(workspacePath, files) : [], [mentioning, workspacePath, files]);
+  // A literal # in an existing menu path wins over parsing a range. Such
+  // files remain plain mentions and never expose the read action.
+  const hash = mentioning ? trigger.query.indexOf('#') : -1;
+  const literal = mentioning && hash >= 0 && filterWorkspaceFiles(sample, trigger.query).some(path => path.includes('#'));
   const fileSearch = useComposerFiles({
     field: textareaRef, workspace: workspacePath, owner: searchOwner,
     // App supplies the same live draft revision guard for dictation.
     current: localContextEnabled && !local && !editingComment && !dictation.recording &&
       !attachmentBusy && !plusBusy && !preview && !plusOpen && !agentOpen && !accessOpen
       ? ownsDictation : undefined,
-    trigger: mentioning ? trigger : null,
+    trigger: mentioning && !literal ? trigger : null,
   });
-  const sample = useMemo(() => mentioning ? composerSample(workspacePath, files) : [], [mentioning, workspacePath, files]);
   // After success the fresh query replaces the small menu sample. A removed
   // match must not be reintroduced by an older list or by a late response.
   const mentionFiles = fileSearch.paths ?? sample;
@@ -1038,13 +1053,24 @@ function ComposerImpl({
   }
   // A mention query that matches nothing shows a non-selectable empty state
   // instead of silently vanishing; slash commands keep their old behavior.
-  const unresolvedFile = !items.length && fileSearch.incomplete;
-  const mentionEmpty = !changedChoice && !fileSearch.hint && mentioning && items.length === 0;
+  const invalidRange = mentioning && !items.length && hash > 0 && contextEnabled && isTauri() &&
+    trigger.query.length <= 528 && !workspaceMention(trigger.query) &&
+    !!composerFileQuery(workspacePath, trigger.query.slice(0, hash));
+  const unresolvedFile = invalidRange || (!items.length && fileSearch.incomplete);
+  const mentionEmpty = !invalidRange && !changedChoice && !fileSearch.hint && mentioning && items.length === 0;
   const popupOpen = trigger !== null && (items.length > 0 || mentioning || changedChoice);
+  const choice = items[active];
+  const reviewPath = choice?.kind === 'file' && !choice.path.includes('#') && fileSearch.review &&
+    fileSearch.paths?.includes(choice.path) && onBeginWorkspaceContext && contextEnabled &&
+    historyCursor === null && !busy && !cancelling && !dragActive && !dictation.status &&
+    trigger?.kind === 'mention' && (trigger.end === value.length || /\s/.test(value[trigger.end])) &&
+    !attachments.some(file => file.mentions?.some(mark => mark.start === trigger.start))
+    ? choice.path : null;
+  const reviewShortcut = !!reviewPath && !Object.keys(keymap.byChord).some(chord => chord === 'F4' || chord.startsWith('F4 '));
   const changeHint = changedChoice && !checkingChoice
     ? items.length ? 'Suggestions changed. Choose again or press Esc to dismiss.'
       : 'Suggestion unavailable. Edit the prompt or press Esc to dismiss.'
-    : fileSearch.hint;
+    : invalidRange ? 'Use #7, #7-12 or #7- for up to 200 lines. Press Esc to keep plain text.' : fileSearch.hint;
   const [historySearch, setHistorySearch] = useState<{
     source: PromptHistorySource; entries: string[]; signal: number;
   } | null>(null);
@@ -1125,7 +1151,8 @@ function ComposerImpl({
     const dismiss = (event: Event) => {
       const target = event.target;
       if (target instanceof Node) {
-        if (popupRef.current?.contains(target) || textareaRef.current?.contains(target)) return;
+        if (popupRef.current?.contains(target) || textareaRef.current?.contains(target) ||
+            reviewButton.current?.contains(target)) return;
         // A chip can complete the current @query as well as a popup row.
         if (target instanceof Element && wrapRef.current?.contains(target) &&
             target.closest('.composer-attachment-name')) return;
@@ -1412,7 +1439,7 @@ function ComposerImpl({
         ? item.skill.id
         : item.kind === 'session'
           ? (sessionMentionTarget(item.session.id) ?? item.session.id)
-          : item.path;
+          : workspaceMentionLabel(item.path, item.path.includes('#') ? null : fileSearch.lines);
     const inserted = applyMention(value, trigger, token);
     pendingCaret.current = inserted.caret;
     setDismissed(false);
@@ -1505,6 +1532,7 @@ function ComposerImpl({
   useLayoutEffect(() => {
     referenceFocus.current = null;
     setReference(null);
+    setWorkspaceReview(null);
     setAttachmentBusy(null);
     setPlusBusy(null);
     setPreview(null);
@@ -1516,6 +1544,60 @@ function ComposerImpl({
       reader.current = null;
     };
   }, [sessionId, workspacePath, attachmentHistory]);
+
+  function reviewWorkspaceFile() {
+    const field = textareaRef.current;
+    if (!reviewPath || !fileSearch.review || !trigger || !editablePrompt(field) || reader.current ||
+        (document.activeElement !== field && document.activeElement !== reviewButton.current) ||
+        document.querySelector('[aria-modal="true"], [role="menu"]')) return;
+    const sameField = () => field === textareaRef.current && field.isConnected && !document.hidden &&
+      editablePrompt(field) && !field.dataset.composing && !field.closest('[hidden]') &&
+      field.value === value && attachmentsRef.current === attachments;
+    const exact = () => sameField() && field.selectionStart === trigger.end && field.selectionEnd === trigger.end;
+    if (!exact() || field.closest('[inert]')) return;
+    const owner = onBeginWorkspaceContext?.();
+    if (!owner) return;
+    // A permission prompt temporarily inerts the frame. Keep the owner,
+    // but never start a preview or apply an edit behind an overlay.
+    const read = { ...owner, ready: () => owner.ready() && !field.closest('[inert]') };
+    reader.current = read;
+    const current = () => stillReading(read) && exact();
+    setDismissed(true);
+    setAttachmentBusy('context');
+    setWorkspaceReview({
+      target: { workspace: workspacePath, session_id: sessionId ?? null, path: reviewPath, lines: fileSearch.lines },
+      read, current,
+      finish(close, file, lines) {
+        if (reader.current !== read) return;
+        // Native dialog.close() can reset the returning textarea's caret to
+        // zero. Verify selection before closing, then verify ownership again
+        // before restoring that exact caret for the undoable editor change.
+        const restore = current() && read.ready();
+        close();
+        if (restore && sameField() && read.ready()) {
+          field.setSelectionRange(trigger.end, trigger.end);
+          if (file) {
+            const staged = stageLocalContext(attachments, file, false, nextAttachmentId);
+            if (staged.errors.length) onAttachError(staged.errors[0]);
+            else {
+              const label = workspaceMentionLabel(reviewPath, lines ?? null);
+              const edit = workspaceContextEdit(value, trigger, staged.attachments, label);
+              if (edit) {
+                field.focus({ preventScroll: true });
+                if (document.activeElement === field && current() && read.ready()) {
+                  commitCard(field, edit, 'review', { start: trigger.end, end: trigger.end });
+                }
+              } else onAttachError(CONTEXT_ERRORS.changed);
+            }
+          }
+          referenceFocus.current = field;
+        }
+        setWorkspaceReview(null);
+        finishRead(read);
+      },
+    });
+  }
+
   function openReference(anchor: HTMLElement | null): boolean {
     if (!contextEnabled || !isTauri() || dragActive || dictation.recording || preview) return false;
     const read = startRead(true);
@@ -1854,11 +1936,17 @@ function ComposerImpl({
   function commitPaste(field: HTMLTextAreaElement, edit: MediaEdit) {
     field.focus({ preventScroll: true });
     if (!pasteReady(field) || document.activeElement !== field || document.querySelector('[aria-modal="true"]')) return;
-    const before = { ...edit.replace, direction: field.selectionDirection };
+    commitCard(field, edit, 'paste', edit.replace);
+  }
+
+  // Keep a reviewed mention and its new card together. WebKit can group
+  // a native insertion with the keystrokes that preceded the review.
+  function commitCard(field: HTMLTextAreaElement, edit: MediaEdit, kind: 'paste' | 'review', range: MediaEdit['replace']) {
+    const before = { ...range, direction: field.selectionDirection };
     const selection = { ...edit.selection, direction: field.selectionDirection };
     if (historyCursor === null) {
       attachmentHistory.record({ text: value, files: attachments, selection: before },
-        { text: edit.value, files: edit.attachments, selection }, 'paste');
+        { text: edit.value, files: edit.attachments, selection }, kind);
     }
     setDismissed(true);
     beforeInput.current = null;
@@ -2190,6 +2278,27 @@ function ComposerImpl({
       return;
     }
     const binding = composerKey(event.nativeEvent, keymap);
+    if (workspaceReview && !permissionOpen && event.key === 'Escape' &&
+        !document.querySelector('[aria-modal="true"]')) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) workspaceReview.finish(() => {});
+      return;
+    }
+    if (reviewPath && !binding && !event.ctrlKey && !event.metaKey && !event.altKey &&
+        !event.getModifierState('AltGraph') && event.currentTarget.selectionStart === event.currentTarget.selectionEnd) {
+      if (reviewShortcut && event.key === 'F4' && !event.shiftKey) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) reviewWorkspaceFile();
+        return;
+      }
+      if (event.key === 'Tab' && event.shiftKey) {
+        event.preventDefault();
+        reviewButton.current?.focus();
+        return;
+      }
+    }
     if (dictation.recording && (binding || event.key === 'Enter')) {
       event.preventDefault();
       event.stopPropagation();
@@ -2799,7 +2908,8 @@ function ComposerImpl({
               ))}
             </div>
           )}
-          {attachmentBusy !== null && (
+          {workspaceReview && <WorkspaceContextReview review={workspaceReview} permissionOpen={permissionOpen} />}
+          {attachmentBusy !== null && !workspaceReview && (
             <div
               className="composer-image-busy"
               role="status"
@@ -2955,6 +3065,38 @@ function ComposerImpl({
               textareaRef.current?.focus({ preventScroll: true });
             }} />}
         </div>
+        {reviewPath && <div className="composer-workspace-review">
+          <bdi className="mono" title={workspaceMentionLabel(reviewPath, fileSearch.lines)}>
+            {workspaceMentionLabel(reviewPath, fileSearch.lines)}
+          </bdi>
+          <button type="button" className="button button-quiet" ref={reviewButton}
+            id={sizeId + '-review'} aria-haspopup="dialog"
+            aria-description={'Preview ' + workspaceMentionLabel(reviewPath, fileSearch.lines) + ' before attaching.'}
+            aria-keyshortcuts={reviewShortcut ? 'F4' : undefined}
+            onKeyDown={event => {
+              if (event.key === 'Escape' || (event.key === 'Tab' && !event.shiftKey)) {
+                event.preventDefault();
+                event.stopPropagation();
+                textareaRef.current?.focus({ preventScroll: true });
+              } else if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+            }}
+            onPointerDown={event => {
+              reviewPress.current = event.button === 0 && fileSearch.review
+                ? { request: fileSearch.review, path: reviewPath } : null;
+            }}
+            onMouseDown={event => event.preventDefault()}
+            onBlur={event => { if (event.relatedTarget !== textareaRef.current) fileSearch.clear(); }}
+            onClick={event => {
+              const pressed = reviewPress.current;
+              reviewPress.current = null;
+              if (!event.detail || (pressed?.request === fileSearch.review && pressed?.path === reviewPath)) {
+                reviewWorkspaceFile();
+              }
+            }}>
+            {fileSearch.lines ? 'Review lines' : 'Review file'}
+            {reviewShortcut && <kbd aria-hidden="true">F4</kbd>}
+          </button>
+        </div>}
         <textarea
           ref={bindEditor}
           id={sizeId + '-field'}
@@ -2968,6 +3110,7 @@ function ComposerImpl({
             media?.blocked || media?.warning ? mediaId : null,
             changeHint ? listId + '-changed' : null,
             mentionEmpty ? listId + '-empty' : null,
+            reviewPath ? sizeId + '-review' : null,
           ].filter(Boolean).join(' ') || undefined}
           rows={1}
           // Preview only in the placeholder. The DOM value, draft, send
@@ -2981,7 +3124,7 @@ function ComposerImpl({
           aria-activedescendant={
             popupOpen && !changedChoice && items.length > 0 ? `${listId}-option-${active}` : undefined
           }
-          aria-keyshortcuts={[keys.aria, canSearch && 'Shift+ArrowUp',
+          aria-keyshortcuts={[keys.aria, canSearch && 'Shift+ArrowUp', reviewShortcut && 'F4',
             popupOpen && items.length > 0 && pickerAliases(keymap)].filter(Boolean).join(' ') || undefined}
           title={[busy ? keys.promptBusy : keys.promptIdle, canSearch && 'Shift+↑ searches sent prompts'].filter(Boolean).join(' · ')}
           spellCheck={!local && spellcheck}
@@ -2994,7 +3137,7 @@ function ComposerImpl({
             // A cancelled composition may restore the same text at a
             // different caret, without a final change or select event.
             syncCaret();
-            fileSearch.arm();
+            fileSearch.arm('composition');
             setComposing(false);
           }}
           onInput={(event) => {
@@ -3005,6 +3148,7 @@ function ComposerImpl({
             const pending = directoryBefore.current;
             directoryBefore.current = null;
             const inputType = pending?.inputType || (event.nativeEvent as InputEvent).inputType;
+            if (inputType?.startsWith('insertFrom') || inputType?.startsWith('history')) fileSearch.clear();
             if (before?.value === value && before.start !== before.end) {
               beforeInput.current = null;
               attachmentHistory.clear();
@@ -3028,19 +3172,20 @@ function ComposerImpl({
             const type = (event.nativeEvent as InputEvent).inputType;
             const undo = type === 'historyUndo';
             const redo = type === 'historyRedo';
+            const inputType = !type || type === 'insertText' ? pending?.inputType || type || '' : type;
+            const edit = {
+              before: value, caret: textarea.selectionStart, inputType,
+              selection: pending?.before === value ? pending.selection : undefined,
+            };
             if (undo || redo) fileSearch.clear();
-            else fileSearch.arm();
+            else fileSearch.arm(edit);
             setDismissed(undo || redo);
             setCaret(textarea.selectionStart);
             if (undo || redo) {
               if (replayMedia(redo, textarea.value)) return;
               attachmentHistory.clear();
             }
-            const inputType = !type || type === 'insertText' ? pending?.inputType || type || '' : type;
-            editPrompt(textarea.value, before?.value === value ? before : undefined, textarea.selectionStart, {
-              before: value, caret: textarea.selectionStart, inputType,
-              selection: pending?.before === value ? pending.selection : undefined,
-            });
+            editPrompt(textarea.value, before?.value === value ? before : undefined, textarea.selectionStart, edit);
           }}
           onKeyDown={handleKeydown}
           onSelect={syncCaret}
@@ -3048,7 +3193,7 @@ function ComposerImpl({
             syncCaret();
             fileSearch.arm();
           }}
-          onBlur={fileSearch.clear}
+          onBlur={event => { if (!reviewButton.current || event.relatedTarget !== reviewButton.current) fileSearch.clear(); }}
           disabled={locked && !keepFocusWhileLocked}
           readOnly={locked && keepFocusWhileLocked}
           aria-disabled={locked || undefined}

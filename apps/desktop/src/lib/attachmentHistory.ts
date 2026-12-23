@@ -3,7 +3,7 @@
 // text or use a filename, a label or a matching string to look one up.
 import { MAX_ATTACHMENT_COUNT, MAX_TOTAL_ATTACHMENT_BYTES, type PendingAttachment } from './attachments';
 import { isPrivatePrefix, isPrivateCommand } from './secretCommands';
-import { MAX_CONTEXT_BYTES } from './localContext';
+import { contextError, MAX_CONTEXT_BYTES } from './localContext';
 
 type Files = readonly PendingAttachment[];
 export interface MediaSelection {
@@ -16,7 +16,7 @@ interface Position {
   files: Files;
   selection?: MediaSelection;
 }
-type Kind = 'native' | 'card' | 'typing' | 'path' | 'paste';
+type Kind = 'native' | 'card' | 'typing' | 'path' | 'paste' | 'review';
 interface Step { before: Position; after: Position; kind: Kind; split?: symbol }
 const STEPS = 64;
 const TEXT_UNITS = 256 * 1024;
@@ -26,6 +26,23 @@ function valid(position: Position, maxUnits = TEXT_UNITS) {
     !isPrivatePrefix(position.text) && !isPrivateCommand(position.text) &&
     position.files.length <= MAX_ATTACHMENT_COUNT &&
     position.files.reduce((n, file) => n + file.size, 0) <= MAX_TOTAL_ATTACHMENT_BYTES;
+}
+
+function linkedAddition(before: Position, after: Position) {
+  const file = after.files.at(-1);
+  const caret = before.selection;
+  if (file?.media_type !== 'text/plain' || file.pasted || file.size > 64 * 1024 || contextError(file, false) ||
+      file.mentions?.length !== 1 || !caret || caret.start !== caret.end) return false;
+  const { start, label } = file.mentions[0];
+  if (!label || start < 0 || start >= caret.start || caret.start > before.text.length ||
+      !/^@\S+$/.test(before.text.slice(start, caret.start)) ||
+      after.text !== before.text.slice(0, start) + '@' + label + ' ' + before.text.slice(caret.start)) return false;
+  // Moving earlier marks is allowed, replacing the files themselves is not.
+  return before.files.every((prior, i) => {
+    const next = after.files[i];
+    return prior.id !== file.id && prior.id === next.id && prior.name === next.name &&
+      prior.media_type === next.media_type && prior.size === next.size && prior.data === next.data;
+  });
 }
 
 export class AttachmentHistory {
@@ -51,14 +68,15 @@ export class AttachmentHistory {
     this.crossedPath = undefined;
     this.check(before.text, before.files);
     if (!this.expected && kind === 'typing') return;
-    // A newly staged paste is the only reversible card addition. Require
-    // the unchanged draft and exact existing tray, with one item appended.
+    // Reversible additions append exactly one paste or one reviewed file.
+    // A picker, another owner or a replacement tray starts fresh.
     const last = after.files.at(-1);
-    const appended = kind === 'paste' && before.text === after.text &&
-      last?.media_type === 'text/plain' && last.pasted && last.size <= MAX_CONTEXT_BYTES &&
-      before.files.length + 1 === after.files.length && before.files.every((file, i) =>
-        file === after.files[i] && file.id !== last.id);
-    const maxUnits = kind === 'paste' ? MAX_CONTEXT_BYTES + TEXT_UNITS : TEXT_UNITS;
+    const appended = before.files.length + 1 === after.files.length &&
+      (kind === 'review' ? linkedAddition(before, after) :
+        kind === 'paste' && before.text === after.text && last?.media_type === 'text/plain' &&
+        last.pasted && last.size <= MAX_CONTEXT_BYTES && before.files.every((file, i) =>
+          file === after.files[i] && file.id !== last.id));
+    const maxUnits = kind === 'paste' || kind === 'review' ? MAX_CONTEXT_BYTES + TEXT_UNITS : TEXT_UNITS;
     if (!valid(before, maxUnits) || !valid(after, maxUnits) ||
         !appended && after.files.some((file) => !before.files.some((prior) =>
           prior.id === file.id && prior.data === file.data))) {
@@ -68,21 +86,21 @@ export class AttachmentHistory {
     this.steps.length = this.cursor;
     this.steps.push({ before, after, kind });
     let units = 0;
-    let pastedBytes = 0;
+    let textBytes = 0;
     const seen = new Set<string>();
     for (let i = this.steps.length - 1; i >= 0; i--) {
       const step = this.steps[i];
       units += step.before.text.length + step.after.text.length;
-      // Undo must never turn repeated independent clipboard edits into a
+      // Undo must never turn repeated clipboard or workspace additions into a
       // second, unbounded file cache.
       for (const files of [step.before.files, step.after.files]) {
         for (const file of files) {
-          if (file.media_type !== 'text/plain' || !file.pasted || seen.has(file.id)) continue;
+          if (file.media_type !== 'text/plain' || seen.has(file.id)) continue;
           seen.add(file.id);
-          pastedBytes += file.size;
+          textBytes += file.size;
         }
       }
-      if (units > maxUnits || pastedBytes > MAX_CONTEXT_BYTES || this.steps.length - i > STEPS) {
+      if (units > maxUnits || textBytes > MAX_CONTEXT_BYTES || this.steps.length - i > STEPS) {
         this.steps.splice(0, i + 1);
         break;
       }
@@ -94,7 +112,7 @@ export class AttachmentHistory {
   /** Card-only and bounded programmatic edits have no native undo entry. */
   hasCard(redo: boolean) {
     const kind = this.steps[redo ? this.cursor : this.cursor - 1]?.kind;
-    return kind === 'card' || kind === 'paste';
+    return kind === 'card' || kind === 'paste' || kind === 'review';
   }
 
   /** Read only the newest, unreplayed native edit of this exact live draft.
@@ -164,7 +182,8 @@ export class AttachmentHistory {
       const step = this.steps[index];
       const target = redo ? step.after : step.before;
       if (typing && step.kind !== 'typing') break;
-      if (split || (step.kind === 'paste' && nativeText === undefined) || target.text === (nativeText ?? text)) {
+      if (split || ((step.kind === 'paste' || step.kind === 'review') && nativeText === undefined) ||
+          target.text === (nativeText ?? text)) {
         this.cursor = redo ? index + 1 : index;
         const after = { ...target, files: [...target.files] };
         this.expected = after;

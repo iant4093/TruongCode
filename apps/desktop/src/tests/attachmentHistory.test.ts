@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import { AttachmentHistory } from '../lib/attachmentHistory';
-import { MAX_TOTAL_ATTACHMENT_BYTES, type PendingDocument } from '../lib/attachments';
+import { MAX_TOTAL_ATTACHMENT_BYTES, type PendingAttachment, type PendingDocument } from '../lib/attachments';
 
 const pdf: PendingDocument = {
   id: 'first', media_type: 'application/pdf', name: 'first.pdf', data: 'AA==', size: 1,
@@ -8,6 +8,53 @@ const pdf: PendingDocument = {
 const linked = { ...pdf, mentions: [{ start: 0, label: 'first.pdf' }] };
 const before = { text: '@first.pdf ', files: [linked] };
 const after = { text: '', files: [] };
+
+it('undoes and redoes only a reviewed, exactly marked path and its single text file', () => {
+  const h = new AttachmentHistory();
+  const source = { text: '@fi', files: [pdf], selection: { start: 3, end: 3, direction: 'none' as const } };
+  const card = {
+    id: 'file', name: 'file#1', media_type: 'text/plain' as const, data: '1: row\n', size: 7,
+    mentions: [{ label: 'src/file#1', start: 0 }],
+  };
+  const linked = { text: '@src/file#1 ', files: [pdf, card] };
+  h.record(source, linked, 'review');
+  expect(h.hasCard(false)).toBe(true);
+  expect(h.replay(linked.text, linked.files, false, source.text)).toBeUndefined();
+  const undone = h.replay(linked.text, linked.files, false)!;
+  expect(undone).toEqual(source);
+  expect(h.replay(undone.text, undone.files, true)).toEqual(linked);
+  h.clear();
+  expect(h.replay(linked.text, linked.files, false)).toBeUndefined();
+  for (const changed of [
+    [card, pdf], [pdf, { ...card, mentions: [] }], [pdf, { ...card, id: pdf.id }],
+    [pdf, { ...card, mentions: [{ start: 1, label: 'src/file#1' }] }],
+    [{ ...pdf, data: 'AQ==' }, card], [pdf, { ...card, data: 'x'.repeat(65537), size: 65537 }],
+    [pdf, { ...card, data: 'changed text' }],
+  ]) {
+    h.record(source, { ...linked, files: changed }, 'review');
+    expect(h.hasCard(false)).toBe(false);
+    expect(h.replay(linked.text, changed, false)).toBeUndefined();
+  }
+});
+
+it('charges repeated review additions to the same bounded text cache as clipboard cards', () => {
+  const h = new AttachmentHistory();
+  const source = { text: '@file', files: [], selection: { start: 5, end: 5, direction: 'none' as const } };
+  const card = { name: 'file', media_type: 'text/plain' as const, data: 'x'.repeat(65536), size: 65536,
+    mentions: [{ label: 'file', start: 0 }] };
+  for (let i = 1; i <= 17; i++) {
+    const step = { text: '@file ', files: [{ ...card, id: String(i) }] };
+    h.record(source, step, 'review');
+    h.record(step, source, 'native');
+  }
+  let files: readonly PendingAttachment[] = source.files;
+  for (let i = 17; i >= 2; i--) {
+    const restored = h.replay('@file', files, false, '@file ')!;
+    expect(restored.files[0].id).toBe(String(i));
+    files = h.replay(restored.text, restored.files, false)!.files;
+  }
+  expect(h.replay('@file', files, false, '@file ')).toBeUndefined();
+});
 
 it('only exposes the last unreplayed native edit of the same text and tray, with unchanged file order', () => {
   const history = new AttachmentHistory();

@@ -128,6 +128,54 @@ impl LocalContext {
         })
     }
 
+    /// Accept exactly one canonical #N, #N-M or #N- suffix without the
+    /// leading hash. The line count cannot exceed the source byte cap.
+    pub fn valid_review_lines(spec: &str) -> bool {
+        spec.len() <= 24
+            && spec.split('-').all(|part| {
+                part.is_empty() || part.parse::<usize>().is_ok_and(|v| v <= MAX_CONTEXT_BYTES)
+            })
+            && crate::reference::lines::Lines::parse(spec)
+                .is_some_and(|range| range.label().strip_prefix('#') == Some(spec))
+    }
+
+    /// Build a preview after the caller has checked the workspace, file
+    /// identity, read permission and size. No path is resolved here.
+    pub fn reviewed_text(
+        name: &str,
+        text: String,
+        lines: Option<&str>,
+        guard: &crate::runtime::aside::Guard,
+    ) -> Result<Self, &'static str> {
+        use crate::reference::lines::{Lines, SNIPPET_LIMIT};
+        const PRIVATE: &str = "This selection contains protected or unsupported text.";
+        const RANGE: &str = "Choose up to 200 lines and 16 KiB from a file up to 1 MiB.";
+        if text.len() > MAX_CONTEXT_BYTES {
+            return Err(RANGE);
+        }
+        if lines.is_none() && text.len() > 64 * 1024 {
+            return Err("Choose a file up to 64 KiB or specify a line range.");
+        }
+        let file = Self::file(name, text).map_err(|_| PRIVATE)?;
+        if !guard.allows_attachment(&file.body) || !guard.safe(&file.name) {
+            return Err(PRIVATE);
+        }
+        let Some(spec) = lines else { return Ok(file) };
+        if !Self::valid_review_lines(spec) {
+            return Err(RANGE);
+        }
+        let selected = Lines::parse(spec)
+            .ok_or(RANGE)?
+            .select(&file.body, PRIVATE, RANGE)?;
+        if selected.body.len() > SNIPPET_LIMIT {
+            return Err(RANGE);
+        }
+        if selected.plain.trim().is_empty() || !guard.allows_attachment(&selected.body) {
+            return Err(PRIVATE);
+        }
+        Self::file(&format!("{name}#{spec}"), selected.body).map_err(|_| PRIVATE)
+    }
+
     /// A flat list of bare names. The bool indicates a subfolder. Callers
     /// are responsible for authorization before supplying any entries.
     pub fn directory(

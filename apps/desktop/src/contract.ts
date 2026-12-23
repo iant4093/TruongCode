@@ -370,6 +370,34 @@ export function pickLocalContext(
   return invoke<ReadLocalContext | null>('pick_local_context', { workspacePath, sessionId, directory });
 }
 
+export interface WorkspaceContextTarget {
+  workspace: string;
+  session_id: string | null;
+  path: string;
+  lines: string | null;
+}
+
+export interface WorkspaceContextPreview {
+  ticket: string;
+  path: string;
+  lines: string | null;
+  file: ReadLocalContext;
+}
+
+/** Only an explicit review of a live workspace file suggestion may request
+ * contents. The host owns file identity, read permissions and revalidation. */
+export function previewWorkspaceContext(target: WorkspaceContextTarget): Promise<WorkspaceContextPreview> {
+  return invoke('preview_workspace_context', { target });
+}
+
+export function attachWorkspaceContext(ticket: string): Promise<ReadLocalContext> {
+  return invoke('attach_workspace_context', { ticket });
+}
+
+export function discardWorkspaceContext(ticket: string): Promise<void> {
+  return invoke('discard_workspace_context', { ticket });
+}
+
 /** Local references expose names only. Native code owns roots and paths. */
 export interface LocalReference {
   name: string;
