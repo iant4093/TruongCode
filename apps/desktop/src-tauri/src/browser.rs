@@ -99,6 +99,7 @@ mod selection;
 mod stop;
 use capture::BrowserCapture;
 mod target;
+pub(crate) mod terminal_link;
 mod toolbar;
 mod viewport;
 pub(crate) use target::BrowserTarget;
@@ -665,6 +666,9 @@ struct BrowserTab {
     /// Child-webview label `browser-<seq>` (unique, monotonic, never reused).
     label: String,
     webview: Option<Webview>,
+    /// Set before webview construction. Remains with this tab across
+    /// redirects, history moves, failed dispatches and tab switches.
+    terminal_site: Option<terminal_link::Site>,
     history: History,
     state: TabState,
     /// Bumped on every accepted top-level navigation so a late `document.title`
@@ -802,6 +806,7 @@ impl BrowserInner {
             id: id.clone(),
             label: tab_webview_label(self.next_tab_seq),
             webview: None,
+            terminal_site: None,
             history: History::default(),
             state: TabState::default(),
             nav_generation: 0,
@@ -1275,6 +1280,15 @@ impl BrowserManager {
             Some(raw) => Some(validate_browser_url(raw).map_err(|error| error.to_string())?),
             None => None,
         };
+        let reserved = self.reserve_tab(owner, None)?;
+        self.open_reserved(reserved, parsed)
+    }
+
+    fn reserve_tab(
+        &self,
+        owner: Option<&BrowserControl>,
+        terminal_site: Option<terminal_link::Site>,
+    ) -> Result<(String, Option<String>), String> {
         let (tab_id, previous_active) = {
             let mut inner = lock_inner(&self.inner);
             if inner.retired {
@@ -1290,8 +1304,18 @@ impl BrowserManager {
             inner.leaving_active_tab();
             let id = inner.new_tab();
             inner.active = inner.tabs.len() - 1;
+            let index = inner.active;
+            inner.tabs[index].terminal_site = terminal_site;
             (id, previous_active)
         };
+        Ok((tab_id, previous_active))
+    }
+
+    fn open_reserved(
+        &self,
+        (tab_id, previous_active): (String, Option<String>),
+        parsed: Option<Url>,
+    ) -> Result<Receipt, String> {
         let receipt = if let Some(url) = parsed {
             let url_string = url.as_str().to_owned();
             self.navigate_tab(&tab_id, url, url_string, None)
@@ -1623,6 +1647,7 @@ impl BrowserManager {
                 .tab_index(tab_id)
                 .ok_or_else(|| UNKNOWN_TAB_ERROR.to_owned())?;
             let tab = &mut inner.tabs[index];
+            tab.check_terminal_site(&url)?;
             if tab.webview.is_some() {
                 let dispatch = Dispatch::prepare(tab, Destination::Address(url))?;
                 drop(inner);
@@ -1659,6 +1684,7 @@ impl BrowserManager {
             let Some(index) = inner.tab_index(tab_id) else {
                 return Err("The browser tab was closed.".to_owned());
             };
+            inner.tabs[index].check_terminal_site(&url)?;
             if inner.tabs[index].webview.is_some() {
                 (String::new(), inner.bounds, None)
             } else {
@@ -1734,6 +1760,14 @@ impl BrowserManager {
             // the destination is always managed_dir + safe filename.
             match event {
                 DownloadEvent::Requested { url, destination } => {
+                    // A download may bypass a normal page-load callback.
+                    if !lock_inner(&shared_download)
+                        .tabs
+                        .iter()
+                        .any(|tab| tab.id == tab_download && tab.check_terminal_site(&url).is_ok())
+                    {
+                        return false;
+                    }
                     let suggested = destination
                         .file_name()
                         .and_then(|name| name.to_str())

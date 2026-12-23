@@ -1,8 +1,8 @@
 //! Reconcile only top-level native events. In particular WKWebView delivers
 //! policy requests for subframes too, and JS can forge a returned location.
 use super::{
-    find, frame, is_allowed_browser_url, lock_inner, parse_eval_value, publish_shared,
-    validate_browser_url, BrowserInner, BrowserSelectionPage, BrowserTab, DIAGNOSTICS_INIT_SCRIPT,
+    find, frame, lock_inner, parse_eval_value, publish_shared, validate_browser_url, BrowserInner,
+    BrowserSelectionPage, BrowserTab, DIAGNOSTICS_INIT_SCRIPT,
 };
 use std::sync::{Arc, Mutex};
 use tauri::{webview::PageLoadEvent, AppHandle, Url, Webview};
@@ -48,7 +48,11 @@ impl Phase {
 
 impl BrowserTab {
     pub(super) fn allow_request(&mut self, url: &Url) -> bool {
-        if is_allowed_browser_url(url) {
+        if let Err(message) = self.check_terminal_site(url) {
+            self.state.error = Some(message);
+            return false;
+        }
+        if super::is_allowed_browser_url(url) {
             return true;
         }
         // This may be a blocked child frame. Show the policy notice without
@@ -58,7 +62,7 @@ impl BrowserTab {
     }
 
     pub(super) fn start_document(&mut self, url: &Url) -> bool {
-        if !is_allowed_browser_url(url) {
+        if !self.allows_url(url) {
             return false;
         }
         self.accept_navigation(url.to_string());
@@ -69,9 +73,7 @@ impl BrowserTab {
     }
 
     pub(super) fn finish_document(&mut self, url: &Url) -> Option<BrowserSelectionPage> {
-        if self.load != Phase::Committed
-            || self.state.url != url.as_str()
-            || !is_allowed_browser_url(url)
+        if self.load != Phase::Committed || self.state.url != url.as_str() || !self.allows_url(url)
         {
             return None;
         }
@@ -81,7 +83,7 @@ impl BrowserTab {
     }
 
     pub(super) fn same_document(&mut self, url: &Url) -> bool {
-        if !self.state.page_open || !is_allowed_browser_url(url) {
+        if !self.state.page_open || !self.allows_url(url) {
             return false;
         }
         match self.load {

@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { DiagnosticsDialog } from '../components/DiagnosticsDialog';
 import type { AgentEvent } from '../contract';
+import type { ProviderReport } from '../lib/providerDiagnostics';
 import { DiagnosticHistory } from '../lib/diagnosticHistory';
 import { captureJson, createDiagnosticCapture } from '../lib/diagnostics';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
@@ -151,6 +152,90 @@ it('requires Start, compares frames, scopes keyboard playback and keeps v1 file 
   expect(history.snapshot().frames).toHaveLength(0);
 });
 
+it('keeps provider checks separate from the saved file, clipboard and recording', async () => {
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
+  const history = new DiagnosticHistory();
+  const saved = { ...initial, version: '9.8.7' };
+  const read = vi.fn<() => Promise<ProviderReport>>().mockResolvedValue({
+    status: 'ready', key: 'environment', custom: true, required: false, tools: false,
+    thinking: false, caching: false, fast: false, media: { images: '', pdf: '', recordings: '' },
+  });
+  const owner = {};
+  await act(async () => root.render(createElement(StrictMode, null, createElement(DiagnosticsDialog, {
+    action: 'inspect', capture: initial, recording: { history, onRecord: vi.fn() },
+    provider: { owner, read }, onRefresh: () => initial, onClose: vi.fn(),
+  }))));
+  host.invoke.mockResolvedValueOnce(saved);
+  await click('Open…');
+  expect(dialog().textContent).toContain('9.8.7');
+  expect(dialog().textContent).toContain('On at least one model');
+  await click('Replay');
+  expect(read).not.toHaveBeenCalled();
+  await click('Provider');
+  expect(read.mock.calls).toEqual([[owner]]);
+  expect(button('Provider').getAttribute('aria-pressed')).toBe('true');
+  expect(dialog().textContent).toContain('Environment · Optional');
+  expect(dialog().textContent).toContain('Chat only');
+  expect(dialog().textContent).not.toContain('On at least one model');
+  expect(dialog().textContent).toContain('No provider request or key test');
+  expect(dialog().textContent).not.toContain('9.8.7');
+  expect(button('Copy JSON')).toBeUndefined();
+  expect(button('Save…')).toBeUndefined();
+  expect(button('Start recording')).toBeUndefined();
+  expect(history.snapshot().frames).toHaveLength(0);
+  expect(host.copy).not.toHaveBeenCalled();
+  await click('Provider');
+  expect(read).toHaveBeenCalledOnce();
+  read.mockRejectedValueOnce(new Error('PRIVATE key and address'));
+  await click('Refresh');
+  expect(dialog().textContent).toContain('Could not read local settings');
+  expect(dialog().textContent).not.toMatch(/PRIVATE|Environment/);
+  await click('Snapshot');
+  expect(dialog().textContent).toContain('9.8.7');
+  await click('Copy JSON');
+  expect(host.copy.mock.calls).toEqual([[captureJson(saved)]]);
+  host.invoke.mockResolvedValueOnce(true);
+  await click('Save…');
+  expect(host.invoke.mock.calls).toEqual([
+    ['open_diagnostics_capture'], ['save_diagnostics_capture', { capture: captureJson(saved) }],
+  ]);
+  expect(localStorage.length).toBe(0);
+});
+
+it('revokes ready and pending provider checks on each route or settings change without auto-refreshing', async () => {
+  const success: ProviderReport = {
+    status: 'ready', key: 'stored', custom: false, required: true, tools: null, thinking: false,
+    caching: false, fast: false, media: { images: '', pdf: '', recordings: '' },
+  };
+  const read = vi.fn<() => Promise<ProviderReport>>().mockResolvedValue(success);
+  const render = (owner: object) => act(async () => root.render(createElement(DiagnosticsDialog, {
+    action: 'inspect', capture: initial, provider: { owner, read }, onRefresh: () => initial, onClose: vi.fn(),
+  })));
+  const a = {};
+  await render(a);
+  await click('Provider');
+  expect(dialog().textContent).toContain('Saved locally');
+  await render(a);
+  expect(dialog().textContent).toContain('Saved locally');
+  await render({});
+  expect(dialog().textContent).toContain('selection or catalog changed');
+  expect(dialog().textContent).not.toContain('Saved locally');
+  expect(read).toHaveBeenCalledOnce();
+  let complete!: (value: ProviderReport) => void;
+  read.mockReturnValueOnce(new Promise((resolve) => { complete = resolve; }));
+  await click('Refresh');
+  expect(button('Refresh').getAttribute('aria-disabled')).toBe('true');
+  await click('Refresh');
+  expect(read).toHaveBeenCalledTimes(2);
+  await render({});
+  expect(dialog().textContent).toContain('selection or catalog changed');
+  await click('Refresh');
+  await act(async () => complete({ ...success, key: 'environment' }));
+  expect(dialog().textContent).toContain('Saved locally');
+  expect(dialog().textContent).not.toContain('Environment');
+  expect(read).toHaveBeenCalledTimes(3);
+});
+
 async function mount() {
   const main = session({ title: 'PRIVATE title' });
   const other = session({ id: SESSION_ID_2, title: 'Other project' });
@@ -188,6 +273,47 @@ async function review() {
   await act(async () => { await vi.dynamicImportSettled(); });
   await click('Replay');
 }
+
+it('reads setup once on request and ignores late results after a private prompt or project switch', async () => {
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
+  await mount();
+  await review();
+  const reads = () => host.invoke.mock.calls.filter(([name]) => name === 'get_setup_info');
+  const provider = {
+    id: 'anthropic', label: 'PRIVATE', env_var: 'PRIVATE_KEY', key_source: 'environment',
+    key_required: true, custom: false, models: [{ id: 'claude-sonnet-4-5', context_window: 200_000 }],
+  };
+  const project = { workspace_path: '/PRIVATE/project', providers: [provider] };
+  expect(reads()).toHaveLength(0);
+  host.invoke.mockResolvedValueOnce(project);
+  await click('Provider');
+  expect(reads()).toEqual([['get_setup_info']]);
+  expect(dialog().textContent).toContain('Environment · Required');
+  expect(dialog().textContent).not.toMatch(/PRIVATE|claude|anthropic/);
+  let finish!: () => void;
+  host.invoke.mockReturnValueOnce(new Promise((resolve) => { finish = () => resolve(project); }));
+  await click('Refresh');
+  await key(window, 'Escape');
+  await act(async () => one('[role=tab][data-tab-id="other"]').click());
+  await tick(50);
+  await review();
+  host.invoke.mockResolvedValueOnce(project);
+  await click('Provider');
+  await act(async () => finish());
+  expect(dialog().textContent).toContain('selection or catalog changed');
+  expect(dialog().textContent).not.toContain('Environment');
+  host.invoke.mockReturnValueOnce(new Promise((resolve) => {
+    finish = () => resolve({ ...project, workspace_path: '/PRIVATE/other' });
+  }));
+  await click('Refresh');
+  await act(async () => host.receive!({ payload: { type: 'permission_requested', request: {
+    id: 'PRIVATE approval', session_id: SESSION_ID_2, action: 'read', target: 'PRIVATE target',
+  } } }));
+  await act(async () => finish());
+  expect(dialog()).toBeNull();
+  expect(one('[role=alertdialog] .permission-target').textContent).toBe('PRIVATE target');
+  expect(reads()).toHaveLength(4);
+});
 
 async function start() {
   await review();

@@ -322,6 +322,19 @@ impl BrowserManager {
             }
             .to_owned());
         };
+        // Only an explicit Go in the address bar may leave a terminal link's
+        // site. Keep the original tab constrained and create a normal tab.
+        let outside = {
+            let inner = super::lock_inner(&self.inner);
+            owner.verify(&inner)?;
+            inner
+                .active_tab()
+                .is_some_and(|tab| tab.check_terminal_site(&url).is_err())
+        };
+        if outside {
+            self.open_tab_guarded(Some(url.as_str()), Some(owner))?;
+            return Ok(());
+        }
         self.navigate_bound(
             Some(&owner.tab_id),
             url.as_str(),
@@ -362,6 +375,47 @@ mod tests {
         inner.ordered(inner.snapshot());
         let control = owner(&inner);
         (inner, control, url)
+    }
+
+    #[test]
+    fn leaving_a_terminal_link_requires_an_explicit_current_go_and_keeps_the_old_site() {
+        let manager = BrowserManager::detached();
+        let (url, site) =
+            crate::browser::terminal_link::destination("https://docs.example.com/start").unwrap();
+        let (original, _) = manager.reserve_tab(None, Some(site)).unwrap();
+        let control = {
+            let mut inner = lock_inner(&manager.inner);
+            inner.visible = true;
+            let tab = &mut inner.tabs[0];
+            tab.state.page_open = true;
+            assert!(tab.start_document(&url));
+            assert!(tab.finish_document(&url).is_some());
+            let snapshot = inner.snapshot();
+            inner.ordered(snapshot);
+            owner(&inner)
+        };
+        let target = "http://localhost:3000/";
+        let mut stale = control.clone();
+        stale.navigation += 1;
+        assert_eq!(
+            manager.toolbar_navigate(Some(&stale), target).unwrap_err(),
+            CHANGED
+        );
+        // The ordinary fresh tab reached creation and rolled back cleanly
+        // on the detached manager. The original tab cannot follow it.
+        assert_eq!(
+            manager
+                .toolbar_navigate(Some(&control), target)
+                .unwrap_err(),
+            NO_WINDOW_ERROR
+        );
+        let inner = lock_inner(&manager.inner);
+        assert_eq!(inner.tabs.len(), 1);
+        assert_eq!(inner.next_tab_seq, 2);
+        assert_eq!(inner.active_tab().unwrap().id, original);
+        assert!(inner.tabs[0]
+            .check_terminal_site(&Url::parse(target).unwrap())
+            .is_err());
     }
 
     #[test]

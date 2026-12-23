@@ -1,4 +1,4 @@
-import type { IBuffer, IBufferCellPosition, ILink, ILinkProvider, Terminal } from '@xterm/xterm';
+import type { IBuffer, IBufferCellPosition, ILink, ILinkProvider, IViewportRange, Terminal } from '@xterm/xterm';
 import type { DirectoryReview, TerminalDirectories } from './terminalDirectories';
 
 export interface TerminalLocation {
@@ -111,6 +111,35 @@ function visibleLine(buffer: IBuffer, y: number, columns: number): VisibleLine |
 export function terminalLinkClick(event: MouseEvent, mac: boolean): boolean {
   return event.button === 0 && !event.altKey && !event.shiftKey &&
     !event.getModifierState?.('AltGraph') && (mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey);
+}
+
+/** WebLinksAddon reports one-based inclusive buffer cells when hovered.
+ * Match the entire token again at activation and approval. Don't retain
+ * unrelated command text, which can contain private inputs. */
+export function terminalWebCells(term: Terminal, uri: string, range: IViewportRange): (() => boolean) | null {
+  const { cols, rows } = term;
+  const start = { ...range.start };
+  // xterm also represents a link ending at the right margin as column
+  // zero of the next row.
+  const end = range.end.x === 0 ? { x: cols, y: range.end.y - 1 } : { ...range.end };
+  const buffer = term.buffer.active;
+  const top = buffer.viewportY;
+  if (!uri || uri.length > 2048 || end.y - start.y >= MAX_ROWS ||
+      start.y <= top || end.y > top + rows || end.y < start.y) return null;
+  const current = () => {
+    if (term.hasSelection() || term.buffer.active !== buffer || buffer.viewportY !== top ||
+        term.cols !== cols || term.rows !== rows) return false;
+    const row = visibleLine(buffer, start.y, cols);
+    if (!row) return false;
+    const first = row.cells.findIndex(cell => cell.x === start.x && cell.y === start.y);
+    if (first < 0 || !row.text.startsWith(uri, first)) return false;
+    const next = first + uri.length;
+    const last = row.cells[next - 1];
+    return last?.x === end.x && last.y === end.y &&
+      (first === 0 || /[\s"'(<\[=]/.test(row.text[first - 1])) &&
+      /^(?:[.,;:!?)}\]>"']*(?:\s|$))/.test(row.text.slice(next));
+  };
+  return current() ? current : null;
 }
 
 /** Links belong to the exact live id and the cells that were hovered.

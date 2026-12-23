@@ -75,7 +75,7 @@ describe('private diagnostic captures', () => {
   });
 
   it('leads from settings and palette search to the About inspector', () => {
-    for (const query of ['diagnostics', 'tcdiag', 'offline capture']) {
+    for (const query of ['diagnostics', 'tcdiag', 'offline capture', 'provider check', 'key source']) {
       const hit = { group: 'About', tab: 'about', label: 'Diagnostics' };
       expect(searchSettings(query).flat()).toContainEqual(hit);
       expect(paletteSettings(query)).toContainEqual(hit);

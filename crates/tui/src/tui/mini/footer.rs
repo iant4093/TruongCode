@@ -214,6 +214,8 @@ impl Preview {
             }
         } else if compact && !settled {
             " Waiting for the final result"
+        } else if let Some(hint) = state.steer_hint().filter(|_| settled) {
+            hint
         } else if compact {
             const FULL: &str = " Scrollback on   Type to edit   F1 help   Ctrl+L clear";
             if room >= FULL.len() {

@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use globset::{GlobBuilder, GlobMatcher};
 use grep_matcher::Matcher;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
-use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkMatch};
+use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
 use opencode_core::{PermissionAction, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -18,6 +18,9 @@ use serde_json::{json, Value};
 use crate::file_io;
 use crate::path_guard::guard_workspace_path;
 use crate::search::{self, display_path};
+
+mod context;
+use context::{Snippets, Surrounding, MAX_CONTEXT};
 
 /// Maximum number of matching lines returned by one `grep` call.
 const MAX_GREP_MATCHES: usize = 100;
@@ -49,6 +52,11 @@ struct GrepArgs {
     case_sensitive: Option<bool>,
     #[serde(alias = "maxLineChars")]
     max_line_chars: Option<usize>,
+    context: Option<usize>,
+    #[serde(alias = "beforeContext")]
+    before_context: Option<usize>,
+    #[serde(alias = "afterContext")]
+    after_context: Option<usize>,
     #[serde(default)]
     output_mode: OutputMode,
     #[serde(default)]
@@ -91,7 +99,10 @@ impl Tool for GrepTool {
                         "type":"integer","minimum":1,"maximum":MAX_LINE_CHARS,"default":DEFAULT_LINE_CHARS,
                         "description":"Preview characters per matching line. Long lines show the first match. Use next_offset to page large results."
                     },
-                    "output_mode":{"type":"string","enum":["content","files","count"],"description":"Matching lines (default), file paths, or matching line counts per file. Offset and limit apply to output rows."},
+                    "context":{"type":"integer","minimum":0,"maximum":MAX_CONTEXT,"description":"Show this many non-matching lines on both sides of a match (content only, default 0). Context uses path-line- text. Offset and limit count matches."},
+                    "before_context":{"type":"integer","minimum":0,"maximum":MAX_CONTEXT,"description":"Lines to show before each match. Overrides context on this side."},
+                    "after_context":{"type":"integer","minimum":0,"maximum":MAX_CONTEXT,"description":"Lines to show after each match. Overrides context on this side."},
+                    "output_mode":{"type":"string","enum":["content","files","count"],"description":"Matching lines (default), file paths, or matching line counts per file. Offset and limit count matching lines or files, excluding context."},
                     "pattern": {
                         "type": "string",
                         "description": "Regular expression to match against file contents."
@@ -133,6 +144,7 @@ impl Tool for GrepTool {
                 "max_line_chars must be between 1 and {MAX_LINE_CHARS}"
             )));
         }
+        let surrounding = Surrounding::new(&args)?;
         let matcher = RegexMatcherBuilder::new()
             // The sink reports one line at a time. Exclude LF from classes
             // such as \s and reject patterns that require a literal LF at
@@ -216,6 +228,8 @@ impl Tool for GrepTool {
 
             let mut searcher = SearcherBuilder::new()
                 .binary_detection(BinaryDetection::quit(0))
+                .before_context(surrounding.before)
+                .after_context(surrounding.after)
                 .heap_limit(Some(file_io::FILE_LIMIT))
                 .line_number(true)
                 .build();
@@ -240,8 +254,7 @@ impl Tool for GrepTool {
                 let mut collector = MatchCollector {
                     matcher: &matcher,
                     width,
-                    path: &path,
-                    rows: Vec::new(),
+                    snippets: Snippets::new(surrounding),
                     skip,
                     remaining: page.limit - matches.len(),
                     seen: 0,
@@ -282,7 +295,7 @@ impl Tool for GrepTool {
                 match args.output_mode {
                     OutputMode::Content => {
                         skip = collector.skip;
-                        matches.extend(collector.rows);
+                        matches.extend(collector.snippets.render(&path));
                         if collector.overflow {
                             more = true;
                             break;
@@ -306,7 +319,7 @@ impl Tool for GrepTool {
                     }
                 }
             }
-            page.finish(matches, more, "No matches found", json!({}))
+            page.finish_groups(matches, more, "No matches found", json!({}))
         })
         .await
     }
@@ -332,8 +345,7 @@ impl<R: Read> Read for Interruptible<'_, R> {
 struct MatchCollector<'a> {
     matcher: &'a RegexMatcher,
     width: usize,
-    path: &'a str,
-    rows: Vec<String>,
+    snippets: Snippets,
     skip: usize,
     remaining: usize,
     seen: usize,
@@ -358,7 +370,7 @@ impl Sink for MatchCollector<'_> {
             self.skip -= 1;
             return Ok(true);
         }
-        if self.rows.len() >= self.remaining {
+        if self.snippets.len() >= self.remaining {
             self.overflow = true;
             // A NUL in a later chunk invalidates the entire file including
             // the offset. Continue streaming without retaining more output.
@@ -367,7 +379,18 @@ impl Sink for MatchCollector<'_> {
         let number = mat.line_number().unwrap_or(0);
         let raw = String::from_utf8_lossy(mat.bytes());
         let text = truncate_line(raw.trim_end_matches(['\r', '\n']), self.matcher, self.width);
-        self.rows.push(format!("{}:{number}: {text}", self.path));
+        self.snippets.hit(number, text);
+        Ok(true)
+    }
+
+    fn context(&mut self, _searcher: &Searcher, line: &SinkContext<'_>) -> io::Result<bool> {
+        if self.cancel.is_cancelled() {
+            return Ok(false);
+        }
+        if self.mode == OutputMode::Content && !self.overflow && self.skip == 0 {
+            self.snippets
+                .context(line.line_number().unwrap_or(0), line.bytes(), self.width);
+        }
         Ok(true)
     }
 

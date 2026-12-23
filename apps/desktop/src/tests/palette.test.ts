@@ -376,6 +376,10 @@ describe('paletteCommands', () => {
       expect(hits.map((item) => item.id)).toEqual([name + '-diagnostics']);
       expect(hits[0]?.disabled).toBe(false);
     }
+    for (const query of ['provider check', 'key source']) {
+      expect(filterPaletteCommands(paletteCommands(commandInput({ diagnosticsFiles: true })), query)
+        .map((item) => item.id)).toContain('inspect-diagnostics');
+    }
     expect(actions({ diagnosticsFiles: false }).map((item) => item.disabled)).toEqual([false, true, true]);
     expect(actions({ diagnosticsFiles: true, diagnosticsBlocked: 'Busy' })
       .map((item) => item.disabledReason)).toEqual(['Busy', 'Busy', 'Busy']);

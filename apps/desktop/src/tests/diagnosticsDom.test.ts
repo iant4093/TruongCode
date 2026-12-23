@@ -155,6 +155,7 @@ it('serializes picker actions and discards an old picker result after close', as
 it('supports preview inspection and copy without requesting any picker', async () => {
   await render('inspect', false);
   expect(dialog()?.textContent).toContain('available in the desktop app');
+  expect(button('Provider')).toBeUndefined();
   expect(button('Open…').disabled).toBe(true);
   expect(button('Save…').disabled).toBe(true);
   await click('Copy JSON');

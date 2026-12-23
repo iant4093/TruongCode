@@ -76,10 +76,8 @@ pub fn parse_model_catalog(source: &str) -> Result<ModelCatalog, ConfigError> {
 // capabilities on every complete catalog, including after merging overlays.
 // An untrusted TOML declaration cannot grant a relay recording access.
 fn parse_catalog_at(source: &str, path: &Path) -> Result<ModelCatalog, ConfigError> {
-    let mut catalog = toml::from_str(source).map_err(|error| ConfigError::Parse {
-        path: path.to_owned(),
-        message: error.to_string(),
-    })?;
+    let mut catalog = toml::from_str(source)
+        .map_err(|error| ConfigError::malformed_toml(path, source, &error))?;
     recording_routes(&mut catalog);
     Ok(catalog)
 }
@@ -212,9 +210,8 @@ pub fn catalog_from_source(
     } else {
         let bundled = load_model_catalog(None)?;
         if let Some(text) = source {
-            let overlay = toml::from_str(text).map_err(|error| ConfigError::Parse {
-                path: paths.user_model_catalog(),
-                message: error.to_string(),
+            let overlay = toml::from_str(text).map_err(|error| {
+                ConfigError::malformed_toml(paths.user_model_catalog(), text, &error)
             })?;
             merge_model_catalogs(&bundled, &overlay)
         } else {

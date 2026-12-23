@@ -23,6 +23,7 @@ import type {
   SetupProvider,
 } from '../contract';
 import { modelDisplayLabel, providerLabel } from './view';
+import { setupWorkspaceKey } from './onboarding';
 import { firstModelChoices, matchModels } from './modelSearch';
 import { modelCost, type ModelCost } from './modelPicker';
 
@@ -164,7 +165,7 @@ export function providerModelLinks(
   setup: SetupInfo | null, workspace: string, models: readonly ModelDto[],
 ): Map<string, readonly string[]> {
   const links = new Map<string, readonly string[]>();
-  if (!workspace || setup?.workspace_path !== workspace) return links;
+  if (!workspace || !setup || setupWorkspaceKey(setup) !== workspace) return links;
   const routes = new Map<string, string[]>();
   for (const { provider, id } of firstModelChoices(models)) {
     const entries = routes.get(provider);

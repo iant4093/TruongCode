@@ -78,7 +78,8 @@ import {
 } from '../lib/terminalSplit';
 import { Terminal } from '@xterm/xterm';
 import { terminalDirectories, type TerminalDirectories } from '../lib/terminalDirectories';
-import { terminalFileProvider, terminalLinkClick, type TerminalLocation } from '../lib/terminalLinks';
+import { terminalFileProvider, terminalLinkClick, terminalWebCells, type TerminalLocation } from '../lib/terminalLinks';
+import { publicTerminalAddress, type TerminalWebLink } from '../lib/browserTerminalLink';
 import { FitAddon } from '@xterm/addon-fit';
 import { SearchAddon } from '@xterm/addon-search';
 import { WebLinksAddon } from '@xterm/addon-web-links';
@@ -242,6 +243,7 @@ export interface TerminalPanelProps {
    */
   onQuote?: (draft: QuoteDraft) => void;
   onOpenFile?: (location: TerminalLocation, owner: TerminalFileLink, current: () => boolean) => void;
+  onOpenWebLink?: (url: string, owner: TerminalWebLink) => void;
 }
 
 interface TerminalRuntime {
@@ -408,6 +410,7 @@ function TerminalPanelImpl({
   onConnected,
   onQuote,
   onOpenFile,
+  onOpenWebLink,
   terminalShell = 'default',
   terminalFontSize = TERMINAL_FONT_SIZE_DEFAULT,
   terminalFontFamily = DEFAULT_TERMINAL_FONT_FAMILY,
@@ -496,6 +499,8 @@ function TerminalPanelImpl({
   }, [pasteBlocked]);
   const openFileRef = useRef(onOpenFile);
   useLayoutEffect(() => { openFileRef.current = onOpenFile; }, [onOpenFile]);
+  const openWebLinkRef = useRef(onOpenWebLink);
+  useLayoutEffect(() => { openWebLinkRef.current = onOpenWebLink; }, [onOpenWebLink]);
   const paneInteraction = useRef(false);
   const openRef = useRef(open);
   const visibleRef = useRef(visible);
@@ -830,13 +835,41 @@ function TerminalPanelImpl({
       );
       const fit = new FitAddon();
       term.loadAddon(fit);
+      let hovered: { id: string; uri: string; current: () => boolean } | null = null;
       term.loadAddon(
         new WebLinksAddon((event: MouseEvent, uri: string) => {
           event.preventDefault();
-          if (terminalLinkClick(event, isMacPlatform()) && /^https?:\/\//iu.test(uri) &&
-              running() && activeKeyRef.current === key && !term.hasSelection()) {
-            void openExternalUrl(uri).catch(() => undefined);
+          if (!event.isTrusted || !terminalLinkClick(event, isMacPlatform()) || !document.hasFocus() ||
+              document.hidden || !term.textarea || document.activeElement !== term.textarea ||
+              activeKeyRef.current !== key || pendingPaste.current || pasteBlockedRef.current ||
+              menuValueRef.current || term.hasSelection() || !running()) return;
+          const hit = hovered;
+          if (!hit || hit.uri !== uri || !hit.current() || !publicTerminalAddress(uri)) {
+            setNotice('This terminal link is unavailable. Check the address and try again.');
+            return;
           }
+          const revision = ++actionRevision.current;
+          const current = (buttonFocused: boolean) =>
+            actionRevision.current === revision + Number(buttonFocused) && hit.current() &&
+            activeKeyRef.current === key && !menuValueRef.current && !pendingPaste.current &&
+            !pasteBlockedRef.current && !document.hidden && document.hasFocus();
+          const open = openWebLinkRef.current;
+          if (open) open(uri, { id: hit.id, workspace: ownerRef.current.workspace, anchor: term.textarea, current });
+          else void openExternalUrl(uri).catch(() => {
+            if (current(false)) setNotice('Could not open this external link.');
+          });
+        }, {
+          hover(_event, uri, range) {
+            const id = running();
+            const owner = ownerRef.current;
+            const launch = runtime.launch;
+            const cells = id && publicTerminalAddress(uri) && terminalWebCells(term, uri, range);
+            hovered = id && cells ? {
+              id, uri,
+              current: () => running() === id && launch === runtime.launch && owner === ownerRef.current && cells(),
+            } : null;
+          },
+          leave() { hovered = null; },
         }),
       );
       // T103: one real SearchAddon per xterm instance. `highlightLimit` matches

@@ -27,7 +27,7 @@ use opencode_core::model::{ModelCatalog, ModelSpec, ProviderKind, ProviderSpec};
 use opencode_core::provider::ReasoningEffort;
 use opencode_integrations::config::{
     catalog_for, load_config, load_model_catalog, merge_model_catalogs, provider_auth_env_aliases,
-    AuthStore, ConfigPaths,
+    AuthStore, ConfigError, ConfigPaths,
 };
 use opencode_tui::{runtime::canonicalize_workspace, tui::commit_preference_change};
 use serde::{Deserialize, Serialize};
@@ -147,6 +147,9 @@ pub struct SetupInfo {
     /// Workspace the flow starts from: the live runtime workspace when one is
     /// running, otherwise the app's startup workspace.
     pub workspace_path: String,
+    /// The same owner key as WorkspaceSnapshot. The native spelling above
+    /// remains the value to show and submit through the folder picker.
+    pub workspace_key: String,
     /// Effective configured model for `build` mode, when one is configured.
     pub configured_model: Option<String>,
     /// Provider to preselect: the configured model's provider, else the first
@@ -453,6 +456,21 @@ where
     }
 }
 
+/// Only file/position diagnostics from the redacted TOML loader are safe
+/// to pass on to the setup webview. Semantic errors can quote arbitrary
+/// keys and values supplied by a workspace.
+pub(crate) fn setup_config_error(error: ConfigError) -> String {
+    let detail = match &error {
+        ConfigError::Parse { .. } | ConfigError::Read { .. } => error.to_string(),
+        ConfigError::Invalid { path, .. } => format!(
+            "Invalid setting in {}. Check model, permission and server settings",
+            path.display()
+        ),
+        _ => "Check the selected model and provider in your configuration".to_owned(),
+    };
+    format!("Could not read your current configuration: {detail}. Correct the file and try again.")
+}
+
 /// Build the complete onboarding description for `paths` and `workspace_path`.
 ///
 /// Provider/model lists come from the loaded catalog; the configured model and
@@ -469,9 +487,7 @@ where
 {
     let catalog =
         catalog_for(paths).map_err(|error| format!("Could not load the model catalog: {error}"))?;
-    let config = load_config(paths).map_err(|error| {
-        format!("Could not read your current configuration: {error}. Fix or remove the file, then retry.")
-    })?;
+    let config = load_config(paths).map_err(setup_config_error)?;
     let configured_model = config
         .model_id_for_mode(AgentMode::Build)
         .map(str::to_owned);
@@ -571,6 +587,7 @@ where
 
     Ok(SetupInfo {
         workspace_path: workspace_path.display().to_string(),
+        workspace_key: opencode_core::normalize_path(workspace_path),
         configured_model,
         preferred_provider,
         providers,
@@ -946,9 +963,9 @@ pub fn prepare_custom_provider(
     // every unrelated custom provider/model and replace only this provider id.
     let user_path = paths.user_model_catalog();
     let mut user = match fs::read_to_string(&user_path) {
-        Ok(source) => toml::from_str::<ModelCatalog>(&source).map_err(|error| {
+        Ok(source) => toml::from_str::<ModelCatalog>(&source).map_err(|_| {
             format!(
-                "Your existing user model catalog at `{}` could not be read: {error}. Fix or remove it, then retry.",
+                "Your existing user model catalog at `{}` could not be read. Check the TOML and field types, then retry.",
                 user_path.display()
             )
         })?,
@@ -1447,6 +1464,43 @@ mod tests {
             error.contains("Could not read your saved credentials"),
             "error: {error}"
         );
+    }
+
+    #[test]
+    fn setup_keeps_malformed_catalog_and_project_values_out_of_webview_errors() {
+        let (_root, workspace, paths) = workspace_fixture();
+        fs::create_dir_all(&paths.global_config_dir).unwrap();
+        for (path, source) in [
+            (
+                paths.global_config.clone(),
+                "default_model = \"private-canary\n",
+            ),
+            (
+                paths.project_config.clone(),
+                "[permissions]\nprivate-canary = \"deny\"\n",
+            ),
+            (
+                paths.user_model_catalog(),
+                "models = \"private-canary\" # secret-neighbor\n",
+            ),
+        ] {
+            fs::write(&path, source).unwrap();
+            let error = build_setup_info(&paths, &workspace, |_| None).unwrap_err();
+            assert!(error.contains(&path.display().to_string()), "{error}");
+            assert!(!error.contains("private-canary"), "{error}");
+            assert!(!error.contains("secret-neighbor"), "{error}");
+            if path == paths.user_model_catalog() {
+                let bundled = load_model_catalog(None).unwrap();
+                let input = custom_input("local-safe", "http://127.0.0.1:11434/v1", &["review"]);
+                let error = prepare_custom_provider(&paths, &bundled, &input).unwrap_err();
+                assert!(error.contains(&path.display().to_string()), "{error}");
+                assert!(!error.contains("private-canary"), "{error}");
+                assert!(!error.contains("secret-neighbor"), "{error}");
+            }
+            assert_eq!(fs::read_to_string(&path).unwrap(), source);
+            fs::remove_file(&path).unwrap();
+        }
+        assert!(build_setup_info(&paths, &workspace, |_| None).is_ok());
     }
 
     // --- config merge ------------------------------------------------------

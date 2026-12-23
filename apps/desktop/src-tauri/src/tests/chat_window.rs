@@ -80,6 +80,7 @@ async fn detached_chat_is_bound_to_one_primary_and_never_invokes_workbench_comma
         "delete_session",
         "open_chat_window",
         "terminal_open",
+        "browser_open_terminal_link",
         "terminal_attach",
         "open_in_terminal",
         "list_mcp_prompts",

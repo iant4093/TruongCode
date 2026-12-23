@@ -183,7 +183,9 @@ impl BrowserTab {
 
     pub(super) fn observe_start(&mut self, key: u64, raw: &str) {
         if self.load != Phase::AwaitingStart
-            || !super::validate_browser_url(raw).is_ok_and(|url| url.as_str() == self.state.url)
+            || !super::validate_browser_url(raw).is_ok_and(|url| {
+                url.as_str() == self.state.url && self.check_terminal_site(&url).is_ok()
+            })
         {
             return;
         }
@@ -222,6 +224,11 @@ impl BrowserTab {
         else {
             return false;
         };
+        if normalized.as_ref().is_some_and(|url| {
+            url.as_str() != "about:blank" && self.check_terminal_site(url).is_err()
+        }) {
+            return false;
+        }
         let current = normalized.as_ref().map(tauri::Url::as_str);
         let expected = match request.outcome {
             Outcome::Committed => current == Some(self.state.url.as_str()),

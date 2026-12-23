@@ -10649,6 +10649,7 @@ async fn setup_info_prefers_the_configured_provider_and_uses_the_live_runtime_wo
         .await
         .expect("setup info after open_workspace");
     assert_eq!(info.workspace_path, other_canonical.display().to_string());
+    assert_eq!(info.workspace_key, opened.workspace_path);
     assert_eq!(
         opened.workspace_path,
         opencode_core::normalize_path(&other_canonical)
@@ -11173,6 +11174,15 @@ async fn setup_ipc_commands_are_registered_with_the_documented_wire_shape() {
 
     // bootstrap now succeeds through the same IPC channel without a restart.
     let boot = invoke_ipc(&webview, "bootstrap", json!({})).expect("bootstrap after onboarding");
+    assert_eq!(
+        info["workspace_key"],
+        opencode_core::normalize_path(&fixture.canonical_workspace())
+    );
+    assert_eq!(info["workspace_key"], boot["workspace_path"]);
+    assert_eq!(
+        info["workspace_path"],
+        fixture.canonical_workspace().display().to_string()
+    );
     assert_eq!(boot["model_id"], CHEAP_MODEL);
 
     runtime.shutdown().await;
@@ -37271,3 +37281,42 @@ mod worker_guards;
 mod workspace_files_git;
 mod worktree_draft;
 mod worktree_removal;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn setup_refresh_and_completion_redact_invalid_settings_and_leave_files_intact() {
+    let fixture = SetupFixture::new("http://127.0.0.1:9");
+    let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::new());
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
+    let workspace = fixture.workspace_arg();
+    std::fs::create_dir_all(&fixture.paths.global_config_dir).unwrap();
+    for text in [
+        "max_steps_per_turn = \"private-canary\" # sibling-data\n",
+        "[permissions]\nprivate-canary = \"deny\"\n",
+    ] {
+        std::fs::write(&fixture.paths.global_config, text).unwrap();
+        for error in [
+            runtime.setup_info().await.unwrap_err(),
+            runtime
+                .complete_setup("anthropic", TEST_MODEL, Some("key-never-saved"), &workspace)
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(
+                error.contains("Could not read your current configuration"),
+                "{error}"
+            );
+            assert!(
+                error.contains(&fixture.paths.global_config.display().to_string()),
+                "{error}"
+            );
+            for private in ["private-canary", "sibling-data", "key-never-saved"] {
+                assert!(!error.contains(private), "{error}");
+            }
+        }
+        assert_eq!(fixture.global_config().as_deref(), Some(text));
+        assert!(!fixture.paths.auth_file.exists());
+    }
+    std::fs::remove_file(&fixture.paths.global_config).unwrap();
+    assert!(runtime.setup_info().await.is_ok());
+    runtime.shutdown().await;
+}

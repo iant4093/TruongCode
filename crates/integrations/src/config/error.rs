@@ -83,6 +83,38 @@ pub enum ConfigError {
     },
 }
 
+impl ConfigError {
+    /// TOML diagnostics can quote the whole source line (including unrelated
+    /// keys), rejected string values and even credentials used as map keys.
+    /// Keep the parser's position, never its source, message or key path.
+    pub(super) fn malformed_toml(
+        path: impl Into<PathBuf>,
+        source: &str,
+        error: &toml::de::Error,
+    ) -> Self {
+        let location = error
+            .span()
+            .and_then(|span| source.get(..span.start))
+            .map(|prefix| {
+                let line = 1 + prefix.bytes().filter(|&byte| byte == b'\n').count();
+                let column = 1 + prefix
+                    .rsplit('\n')
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .count();
+                format!(" at line {line}, column {column}")
+            })
+            .unwrap_or_default();
+        Self::Parse {
+            path: path.into(),
+            message: format!(
+                "Invalid TOML or unexpected value type{location}. Check the syntax and field types"
+            ),
+        }
+    }
+}
+
 /// Typed "no API key available" error.
 ///
 /// Returned (wrapped in [`ConfigError::MissingApiKey`]) after the provider's

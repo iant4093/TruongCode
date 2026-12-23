@@ -1675,6 +1675,8 @@ async fn terminal_launch_and_attach_require_the_displayed_chat_and_its_exact_sav
     let terminals = Arc::new(TerminalManager::new(Arc::new(RecordingSink::default())));
     app.manage(runtime.clone());
     app.manage(terminals.clone());
+    let browser = Arc::new(crate::browser::BrowserManager::detached());
+    app.manage(browser.clone());
     let db = runtime.window_repository().unwrap();
     let chat = runtime.new_session().await.unwrap().session;
     let owner = json!({"sessionId": chat.id,"createdAt":chat.created_at,"parentId":null});
@@ -1719,6 +1721,17 @@ async fn terminal_launch_and_attach_require_the_displayed_chat_and_its_exact_sav
     let current = running["id"].as_str().unwrap();
     assert_eq!(running["cwd"], root.join("two").to_string_lossy().as_ref());
     let origin = json!({"id": current, "workspace": workspace});
+    let open_link = |id: &str, workspace: &str, chat: &Value, url: &str| {
+        invoke_ipc(
+            &webview,
+            "browser_open_terminal_link",
+            json!({"id":id,"workspace":workspace,"chat":chat,"url":url}),
+        )
+        .expect_err("a detached manager cannot create a webview")
+    };
+    let docs = "https://docs.example.com/guide";
+    let detached = json!(crate::browser::NO_WINDOW_ERROR);
+    assert_ne!(open_link(current, &workspace, &owner, docs), detached);
     let preview = |path: &str, terminal: &Value| {
         invoke_ipc(
             &webview,
@@ -1739,6 +1752,17 @@ async fn terminal_launch_and_attach_require_the_displayed_chat_and_its_exact_sav
     );
     assert!(preview(&absolute, &Value::Null).is_err());
     attach(current, owner.clone()).unwrap();
+    assert_ne!(open_link(id, &workspace, &owner, docs), detached);
+    assert_ne!(open_link(current, "stale", &owner, docs), detached);
+    assert_ne!(open_link(current, &workspace, &Value::Null, docs), detached);
+    let replaced = json!({"sessionId":chat.id,"createdAt":chat.created_at+1});
+    assert_ne!(open_link(current, &workspace, &replaced, docs), detached);
+    assert_ne!(
+        open_link(current, &workspace, &owner, "https://localhost/"),
+        detached
+    );
+    assert_eq!(open_link(current, &workspace, &owner, docs), detached);
+    assert!(browser.state().tabs.is_empty());
     let linked = preview("example.rs", &origin).unwrap();
     assert_eq!(linked["path"], "two/example.rs");
     assert_eq!(linked["content"], "shell");
@@ -1830,6 +1854,7 @@ async fn terminal_launch_and_attach_require_the_displayed_chat_and_its_exact_sav
     let waiting = root_shell["id"].as_str().unwrap();
     let second = runtime.new_session().await.unwrap().session;
     assert!(open(owner.clone()).is_err());
+    assert_ne!(open_link(current, &workspace, &owner, docs), detached);
     assert!(attach(waiting, owner).is_err());
     let replacement = json!({"sessionId": second.id,"createdAt":second.created_at});
     assert!(attach(waiting, replacement.clone()).is_err());

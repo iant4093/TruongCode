@@ -711,8 +711,8 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
   }
   const diagnostics = locked ?? input.diagnosticsBlocked;
   const files = diagnostics ?? (input.diagnosticsFiles ? undefined : 'Requires the desktop app');
-  add('inspect-diagnostics', 'Inspect diagnostics', 'Review a private snapshot of runtime counts and capabilities',
-    ['diag.inspect_capture', 'inspect live capture', 'troubleshooting'], undefined, diagnostics);
+  add('inspect-diagnostics', 'Inspect diagnostics', 'Review local counts, catalog capabilities and provider setup',
+    ['diag.inspect_capture', 'inspect live capture', 'troubleshooting', 'provider check', 'key source'], undefined, diagnostics);
   add('save-diagnostics', 'Save diagnostics…', 'Save a redacted capture to a new .tcdiag file',
     ['diag.save_capture', 'save capture'], undefined, files);
   add('open-diagnostics', 'Open diagnostics…', 'Inspect a .tcdiag capture offline',

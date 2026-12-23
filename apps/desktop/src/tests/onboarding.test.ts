@@ -14,6 +14,7 @@ import {
   WORKSPACE_STEP_EYEBROW,
   buildCompleteSetupRequest,
   buildCustomSetupRequest,
+  setupWorkspaceKey,
   canChangeStoredKey,
   canKeepStoredKey,
   connectHeading,
@@ -744,5 +745,41 @@ describe('T16 OpenCode key-required + OpenRouter free onboarding', () => {
       'OpenRouter Free',
       'GLM 5.3 (free)',
     ]);
+  });
+});
+
+describe('setup project identity', () => {
+  it('keeps the native spelling separate from the live owner on both platforms', () => {
+    for (const [path, key] of [
+      ['C:\\Work\\Desk', 'C:/Work/Desk'],
+      ['D:\\', 'D:/'],
+      ['\\\\server\\team share\\code', '//server/team share/code'],
+      ['/Users/me/项目', '/Users/me/项目'],
+    ]) {
+      const info = setupInfo({ workspace_path: path, workspace_key: key });
+      expect(setupWorkspaceKey(info)).toBe(key);
+      expect(info.workspace_path).toBe(path);
+    }
+    expect(setupWorkspaceKey(setupInfo({ workspace_path: '/legacy' }))).toBe('/legacy');
+  });
+
+  it('rejects missing, malformed and incompatible workspace identities', () => {
+    for (const [path, key] of [
+      ['C:\\Work\\Desk', 'c:/work/desk'],
+      ['C:\\Work\\Desk', 'C:/Work/Other'],
+      ['C:\\Work\\Desk', undefined],
+      ['C:\\Work/Desk', 'C:/Work/Desk'],
+      ['C:\\Work\\..\\Desk', 'C:/Work/../Desk'],
+      ['C:\\Work\\Desk', 'C:\\Work\\Desk'],
+      ['/tmp/a\\b', '/tmp/a/b'],
+      ['/tmp/a', '/tmp/b'],
+      ['/tmp/a', null],
+      ['/tmp/a', 42],
+      ['relative', 'relative'],
+    ]) {
+      const invalid = { ...setupInfo(), workspace_path: path, workspace_key: key } as SetupInfo;
+      expect(setupWorkspaceKey(invalid)).toBeNull();
+    }
+    expect(setupWorkspaceKey(null)).toBeNull();
   });
 });

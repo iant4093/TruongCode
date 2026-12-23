@@ -88,7 +88,7 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
   about: [
     ['About', 'version release license github'],
     ['Updates', 'check install upgrade updater'],
-    ['Diagnostics', 'inspect open save copy offline capture tcdiag troubleshooting runtime'],
+    ['Diagnostics', 'inspect open save copy offline capture tcdiag troubleshooting runtime provider check key source'],
   ],
   server: [['Server', 'connection local runtime status']],
   permissions: [

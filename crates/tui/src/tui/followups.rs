@@ -5,7 +5,11 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use uuid::Uuid;
 
-use super::state::{AppState, NoticeKind, TranscriptEntry};
+use super::{
+    state::{AppState, NoticeKind, SteerDraft, TranscriptEntry},
+    tabs::Tab,
+    workspace::DirectoryId,
+};
 
 const PER_SESSION: usize = 5;
 const TOTAL: usize = 20;
@@ -20,8 +24,47 @@ struct PendingDelivery {
     receipt: Uuid,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    Pending,
+    Missing,
+    Uncertain,
+}
+
+/// No Debug or serialization for a pending instruction. In particular the
+/// receipt is separate from drafts eligible for automatic follow-up.
+pub(super) struct Direct {
+    owner: SessionRecord,
+    directory: DirectoryId,
+    job: u64,
+    pub(super) receipt: Uuid,
+    draft: SteerDraft,
+    delivery: Delivery,
+}
+
+impl Direct {
+    pub(super) fn delivered(&self, repo: &SqliteRepository) -> Option<bool> {
+        repo.steer_delivered(&self.owner, self.receipt, self.draft.text.trim())
+            .ok()
+            .flatten()
+    }
+
+    pub(super) fn uncertain(&self) -> bool {
+        self.delivery == Delivery::Uncertain
+    }
+
+    pub(super) fn owns(&self, row: &SessionRecord, directory: DirectoryId) -> bool {
+        self.directory == directory
+            && row.id == self.owner.id
+            && row.created_at == self.owner.created_at
+            && row.parent_id.is_none()
+            && row.workspace_path == self.owner.workspace_path
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Followups {
+    direct: VecDeque<Direct>,
     steerable: Option<(Uuid, u64)>,
     delivery: Option<PendingDelivery>,
     drafts: HashMap<Uuid, VecDeque<String>>,
@@ -79,7 +122,105 @@ impl Followups {
         });
     }
 
+    pub(super) fn direct_count(&self) -> usize {
+        self.direct.len()
+    }
+
+    /// Bound raw bytes too, since the runner trims before counting characters.
+    pub(super) fn can_track_direct(&self, session: Uuid, hidden: usize, text: &str) -> bool {
+        self.direct.len().saturating_add(hidden) < TOTAL
+            && text.len() <= 4 * opencode_core::agent::MAX_STEER_PROMPT_LENGTH
+            && self
+                .direct
+                .iter()
+                .filter(|item| item.owner.id == session)
+                .count()
+                < PER_SESSION
+    }
+
+    pub(super) fn track_direct(
+        &mut self,
+        owner: SessionRecord,
+        directory: DirectoryId,
+        job: u64,
+        receipt: Uuid,
+        draft: SteerDraft,
+    ) {
+        self.direct.push_back(Direct {
+            owner,
+            directory,
+            job,
+            receipt,
+            draft,
+            delivery: Delivery::Pending,
+        });
+    }
+
+    pub(super) fn has_direct(&self, session: Uuid) -> bool {
+        self.direct.iter().any(|item| item.owner.id == session)
+    }
+
+    fn recovery(&self, tab: &Tab) -> Option<&Direct> {
+        self.direct
+            .iter()
+            .find(|item| tab.owns(&item.owner) && item.delivery != Delivery::Pending)
+    }
+
+    pub(super) fn take_recovery(
+        &mut self,
+        owner: &Tab,
+        receipt: Uuid,
+        confirmed: Option<bool>,
+    ) -> Option<(SteerDraft, bool)> {
+        let index = self.direct.iter().position(|item| {
+            owner.owns(&item.owner) && item.receipt == receipt && item.delivery != Delivery::Pending
+        })?;
+        let item = self.direct.remove(index)?;
+        match confirmed {
+            Some(true) => None,
+            Some(false) => Some((item.draft, item.delivery == Delivery::Uncertain)),
+            None => Some((item.draft, true)),
+        }
+    }
+
+    pub(super) fn settle_direct(
+        &mut self,
+        repo: &SqliteRepository,
+        session: Uuid,
+        job: u64,
+    ) -> Option<&'static str> {
+        let mut missing = false;
+        let mut uncertain = false;
+        self.direct.retain_mut(|item| {
+            if item.owner.id != session || item.job != job || item.delivery != Delivery::Pending {
+                return true;
+            }
+            match item.delivered(repo) {
+                Some(true) => return false,
+                Some(false) => {
+                    item.delivery = Delivery::Missing;
+                    missing = true;
+                }
+                None => {
+                    item.delivery = Delivery::Uncertain;
+                    uncertain = true;
+                }
+            }
+            true
+        });
+        if uncertain {
+            Some("Steer delivery unknown. Check this chat before restoring with Ctrl+S in an empty prompt.")
+        } else if missing {
+            Some("Steer not delivered. Ctrl+S in this chat's empty prompt restores it for editing.")
+        } else {
+            None
+        }
+    }
+
     pub(super) fn acknowledge_steer(&mut self, session: Uuid, receipt: Uuid, text: &str) {
+        self.direct.retain(|item| {
+            !(item.owner.id == session && item.receipt == receipt && item.draft.text.trim() == text)
+        });
         let Some(pending) = &self.delivery else {
             return;
         };
@@ -146,6 +287,7 @@ impl Followups {
     }
 
     pub(super) fn forget(&mut self, session: Uuid) {
+        self.direct.retain(|item| item.owner.id != session);
         self.drafts.remove(&session);
         if self.delivery_pending(session) {
             self.delivery = None;
@@ -161,7 +303,22 @@ impl Followups {
 
     /// The active job token must stay on its runner. Move only drafts for
     /// the other (paused) chats when changing which host is on screen.
+    pub(super) fn transfer_direct(&mut self, keep: Option<Uuid>, to: &mut Self) {
+        for mut item in std::mem::take(&mut self.direct) {
+            if Some(item.owner.id) == keep {
+                self.direct.push_back(item);
+            } else {
+                // An abandoned hidden job may not have returned its result.
+                if item.delivery == Delivery::Pending {
+                    item.delivery = Delivery::Uncertain;
+                }
+                to.direct.push_back(item);
+            }
+        }
+    }
+
     pub(super) fn transfer_paused(&mut self, keep: Option<Uuid>, to: &mut Self) {
+        self.transfer_direct(keep, to);
         let mut paused = std::mem::take(&mut self.drafts);
         if let Some(id) = keep {
             if let Some(drafts) = paused.remove(&id) {
@@ -216,6 +373,43 @@ fn plain_prompt(draft: &str) -> bool {
 }
 
 impl AppState {
+    pub(super) fn recoverable_steer(&self) -> Option<&Direct> {
+        if !self.tab_idle()
+            || !self.overlay.is_none()
+            || self.worker_parent.is_some()
+            || self.restore_blocked().is_some()
+            || self.composer.rejected_setup
+            || self.leader_pending()
+            || self.quit_armed
+            || self.goal_active()
+        {
+            return None;
+        }
+        self.followups.recovery(self.tabs.find(self.session_id?)?)
+    }
+
+    pub(super) fn steer_hint(&self) -> Option<&'static str> {
+        let item = self.recoverable_steer()?;
+        Some(if item.uncertain() {
+            "Ctrl+S Restore · delivery unknown"
+        } else {
+            "Ctrl+S Restore undelivered steer"
+        })
+    }
+
+    pub(super) fn restored_review(&self) -> Option<super::state::RestoredSteer> {
+        if !self.tab_idle()
+            || !self.overlay.is_none()
+            || self.worker_parent.is_some()
+            || self.leader_pending()
+            || self.quit_armed
+            || self.composer.is_empty()
+        {
+            return None;
+        }
+        self.composer.restored_steer
+    }
+
     pub(super) fn queued(&self) -> Option<&VecDeque<String>> {
         self.followups.list(self.session_id?)
     }

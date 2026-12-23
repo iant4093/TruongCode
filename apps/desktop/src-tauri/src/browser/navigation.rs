@@ -103,6 +103,12 @@ impl Pending {
             Destination::Reload => (None, "Could not reload the page."),
         };
 
+        if tab.terminal_site.is_some() {
+            match &url {
+                Some(url) => tab.check_terminal_site(url)?,
+                None => tab.check_terminal_site(&history_url(tab.state.url.clone())?)?,
+            }
+        }
         let previous = std::mem::replace(&mut tab.history, next);
         let previous_url = tab.state.url.clone();
         let previous_phase = tab.load;
@@ -297,6 +303,37 @@ mod tests {
 
     fn address(url: &str) -> Destination {
         Destination::Address(validate_browser_url(url).unwrap())
+    }
+
+    #[test]
+    fn terminal_site_survives_failed_navigation_and_rechecks_every_history_target() {
+        let (url, site) =
+            crate::browser::terminal_link::destination("https://docs.example.com/guide").unwrap();
+        let mut inner = BrowserInner::new();
+        inner.new_tab();
+        let tab = &mut inner.tabs[0];
+        tab.terminal_site = Some(site);
+        tab.state.page_open = true;
+        assert!(tab.start_document(&url));
+        assert!(tab.finish_document(&url).is_some());
+        let previous = tab.history.clone();
+        let (pending, _) = Pending::begin(tab, address("https://docs.example.com/next")).unwrap();
+        pending.restore(tab);
+        tab.dispatching = None;
+        assert_eq!(tab.history, previous);
+        assert!(Pending::begin(tab, address("https://evil.example.com/")).is_err());
+        tab.history.reset("http://localhost:3000/");
+        tab.history.record(url.as_str());
+        tab.history.record("https://other.example.com/");
+        assert_eq!(tab.history.back().as_deref(), Some(url.as_str()));
+        let history = tab.history.clone();
+        assert!(Pending::begin(tab, Destination::Back).is_err());
+        assert!(Pending::begin(tab, Destination::Forward).is_err());
+        assert_eq!(tab.history, history);
+        tab.state.url = "https://other.example.com/".into();
+        assert!(Pending::begin(tab, Destination::Reload).is_err());
+        tab.state.url = url.to_string();
+        assert!(Pending::begin(tab, Destination::Reload).is_ok());
     }
 
     fn opened() -> BrowserManager {

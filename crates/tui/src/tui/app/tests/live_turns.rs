@@ -412,3 +412,48 @@ async fn wait_for_text(host: &mut Host, text: &str) {
 }
 
 mod models;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parked_direct_steer_returns_only_to_its_chat_and_never_replaces_either_draft() {
+    let (arrived, ready) = tokio::sync::oneshot::channel();
+    let (_release, held) = tokio::sync::oneshot::channel();
+    let provider =
+        MockAnthropic::start_with_gate(vec![text_sse("unused")], Some((arrived, held))).await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let left = host.session_id;
+    host.rename_session(left, "Left".into());
+    submit_draft(&mut host, "test").await;
+    tokio::time::timeout(Duration::from_secs(10), ready)
+        .await
+        .unwrap()
+        .unwrap();
+    host.state.composer.set_text("private instruction");
+    host_key(&mut host, KeyCode::Char('s'), KeyModifiers::CONTROL).await;
+    assert!(host.state.composer.is_empty());
+    host.state.composer.set_text("new left draft");
+    let right = new_tab(&mut host).await;
+    assert_eq!(host.live_tabs[&left].state.followups.direct_count(), 1);
+    host.live_tabs[&left].runner.cancel();
+    wait_for_tab(&mut host, left, false).await;
+    assert!(host.state.followups.has_direct(left));
+    assert!(host.state.steer_hint().is_none());
+    host_key(&mut host, KeyCode::Char('s'), KeyModifiers::CONTROL).await;
+    assert!(host.state.composer.is_empty());
+    assert!(!rendered_screen(&host.state).contains("private instruction"));
+    host.state.composer.set_text("right draft");
+    workspace_shortcut(&mut host, '1').await;
+    assert_eq!(host.session_id, left);
+    host_key(&mut host, KeyCode::Char('s'), KeyModifiers::CONTROL).await;
+    assert_eq!(host.state.composer.text(), "new left draft");
+    host.state.composer.clear();
+    assert!(host.state.tab_has_draft(left));
+    host_key(&mut host, KeyCode::Char('s'), KeyModifiers::CONTROL).await;
+    assert_eq!(host.state.composer.text(), "private instruction");
+    assert!(host.state.queued().is_none());
+    workspace_shortcut(&mut host, '2').await;
+    assert_eq!(host.session_id, right);
+    assert_eq!(host.state.composer.text(), "right draft");
+    assert_eq!(provider.turn_requests().len(), 1);
+    provider.shutdown();
+}

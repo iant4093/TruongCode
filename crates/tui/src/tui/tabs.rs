@@ -405,6 +405,7 @@ impl AppState {
     /// Stash the previously active destination tab before a moved chat takes focus.
     pub(super) fn park_tab_input(&mut self, session: Option<Uuid>, scroll_back: usize) {
         let mut composer = std::mem::take(&mut self.composer);
+        composer.invalidate_steer();
         let files = std::mem::take(&mut self.pending_files);
         if self.user_shell != UserShell::Off {
             // Shell editing, including secrets, never becomes chat input.
@@ -444,7 +445,8 @@ impl AppState {
     }
 
     pub(super) fn tab_has_draft(&self, id: Uuid) -> bool {
-        self.followups.waiting(id)
+        self.followups.has_direct(id)
+            || self.followups.waiting(id)
             || self
                 .tabs
                 .running

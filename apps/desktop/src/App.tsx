@@ -244,6 +244,7 @@ import {
   enableRemoteTailscale,
   getRemoteStatus,
   openBrowserTab,
+  openTerminalBrowserLink,
   readWorkspaceFile,
   readViewerSnapshot,
   readDiagnosticFile,
@@ -272,6 +273,7 @@ import {
 } from './lib/sessionJobs';
 import { RecordingIndicator } from './components/RecordingIndicator';
 import { DiagnosticHistory } from './lib/diagnosticHistory';
+import { providerReport, type ProviderReport } from './lib/providerDiagnostics';
 import { PendingStop } from './lib/pendingStop';
 import { acceptedSteer, activeSteer, resolveSteer, steerOwner, type ActiveSteer } from './lib/steering';
 import { DirectSteers, steerChatDisplayed, steerText, type DirectSteer, type SteerRecovery } from './lib/steerRecovery';
@@ -424,7 +426,7 @@ import { modelName } from './lib/modelLabel';
 import { sameCompaction, validCompaction } from './lib/compactionSettings';
 import type { CompactionResult } from './components/CompactionCard';
 import type { SettingHit } from './lib/settingsSearch';
-import type { ProviderAction, SetupDestination } from './lib/onboarding';
+import { setupWorkspaceKey, type ProviderAction, type SetupDestination } from './lib/onboarding';
 import { resolveTextRendering } from './lib/textRendering';
 import { TerminalToggleButton } from './components/TerminalToggleButton';
 import { Sidebar } from './components/Sidebar';
@@ -859,6 +861,7 @@ import type { FilesReviewTarget } from './contract';
 import { normalizeBrowserUrl } from './lib/browser';
 import { isTerminalFocusTarget, terminalChat } from './lib/terminal';
 import type { TerminalLocation } from './lib/terminalLinks';
+import { publicTerminalAddress, terminalBrowserDestination, type TerminalWebLink } from './lib/browserTerminalLink';
 import type { TerminalLeaderConfig } from './lib/terminalLeader';
 import {
   FALLBACK_OPEN_IN_EDITORS,
@@ -982,6 +985,7 @@ type Phase = 'loading' | 'setup' | 'ready';
 type ToastKind = NoticeKind;
 
 interface ToastAction {
+  terminalLink?: { anchor: HTMLElement; current: () => boolean };
   queueReview?: true;
   windowUndo?: boolean;
   archive?: boolean;
@@ -2370,6 +2374,14 @@ export function App() {
         next.permissionPending || currentPermission(next.board.permissions)) diagnosticHistory.pause(true);
     if (next.diagnostics && (clearRecording || next.paletteOpen || diagnosticsBlocked(next))) {
       next = { ...next, diagnostics: null };
+    } else if (next.diagnostics && prior.diagnostics === next.diagnostics &&
+        (selectionOwnerChanged || workspacePanelOwner(prior) !== workspacePanelOwner(next) ||
+         prior.board.models !== next.board.models || prior.settingsOverview !== next.settingsOverview ||
+         prior.settingsSetup !== next.settingsSetup || prior.selection !== next.selection ||
+         prior.settingsLoading !== next.settingsLoading || prior.settingsSetupLoading !== next.settingsSetupLoading)) {
+      // Rotate the provider check's owner even during A → B → A. Preserve
+      // the user's snapshot, open file and any existing recording.
+      next = { ...next, diagnostics: { ...next.diagnostics } };
     }
     if (next.artifactLibrary && (next.artifactLibrary.sessionId !== next.board.activeSessionId ||
         next.artifactLibrary.workspace !== next.board.workspacePath || next.paletteOpen || artifactsBlocked(next))) {
@@ -2565,7 +2577,7 @@ export function App() {
         sameSetupDraft(previous, next.board);
       next = {
         ...next, composerOwner: previous.composerOwner + 1, attachmentRead: null,
-        toasts: next.toasts.filter((toast) => !toast.action?.queueReview),
+        toasts: next.toasts.filter((toast) => !toast.action?.queueReview && !toast.action?.terminalLink),
         pendingAttachments: keep ? next.pendingAttachments : [], quotes: keep ? next.quotes : [], worktreeMenuAnchor: null,
         renameOpen: false, renameTarget: null, renameSuggest: false, renameBusy: false,
       };
@@ -5432,14 +5444,20 @@ export function App() {
   // detection the onboarding uses) to split connected vs available providers.
   async function refreshSettingsSetup(): Promise<void> {
     if (ref.current.phase !== 'ready') return;
+    const workspace = ref.current.board.workspacePath;
     const ticket = ++setupRefresh.current;
     update((s) => (s.phase === 'ready' ? { ...s, settingsSetupLoading: true } : s));
     try {
       const info = await getSetupInfo();
       if (ticket !== setupRefresh.current) return;
-      update((s) => s.phase === 'ready' && s.view === 'settings'
-        ? { ...s, settingsSetup: info, settingsSetupLoading: false, settingsSetupError: null }
-        : s);
+      update((s) => {
+        if (s.phase !== 'ready' || s.view !== 'settings') return s;
+        if (s.board.workspacePath !== workspace || setupWorkspaceKey(info) !== workspace) {
+          return { ...s, settingsSetup: null, settingsSetupLoading: false,
+            settingsSetupError: 'The workspace changed. Refresh to verify its providers.' };
+        }
+        return { ...s, settingsSetup: info, settingsSetupLoading: false, settingsSetupError: null };
+      });
     } catch {
       if (ticket !== setupRefresh.current) return;
       update((s) => s.phase === 'ready' && s.view === 'settings'
@@ -13160,6 +13178,17 @@ export function App() {
     if (select) input.select();
   }
 
+  async function inspectProvider(owner: object): Promise<ProviderReport> {
+    const current = () => {
+      const cur = ref.current;
+      return isTauri() && cur.diagnostics === owner && !diagnosticsBlocked(cur) &&
+        !cur.secretEditor && !cur.permissionPending && !cur.selection;
+    };
+    if (!current()) return { status: 'changed' };
+    const info = await getSetupInfo();
+    return current() ? providerReport(ref.current.board, info) : { status: 'changed' };
+  }
+
   function snapshotDiagnostics() {
     const cur = ref.current;
     return createDiagnosticCapture(cur.board, {
@@ -13815,6 +13844,76 @@ export function App() {
     update((s) => ({ ...s, view: 'workbench', setupReconfigure: false }));
     void loadFileViewer(path, line);
   }
+
+  const openTerminalWebLink = useCallback(async (raw: string, link: TerminalWebLink) => {
+    const { anchor, id, workspace } = link;
+    const { board, composerOwner, preferences } = ref.current;
+    const chat = terminalChat(board.activeSession);
+    const tab = preferences.activeTabId;
+    const available = (transferred: boolean) => {
+      const cur = ref.current;
+      return cur.terminalOpen && anchor.isConnected && cur.composerOwner === composerOwner &&
+        cur.preferences.activeTabId === tab && cur.board.workspacePath === workspace &&
+        cur.board.activeSessionId === (chat?.sessionId ?? null) &&
+        cur.board.activeSession?.created_at === chat?.createdAt &&
+        workbenchInputAvailable(cur) && !getContextMenuRequest() && link.current(transferred);
+    };
+    if (!publicTerminalAddress(raw) || document.activeElement !== anchor || !available(false)) return;
+    for (const toast of ref.current.toasts) {
+      if (toast.action?.terminalLink) dismissToast(toast.id);
+    }
+    try {
+      await openExternalUrl(raw);
+      return;
+    } catch {
+      if (document.activeElement !== anchor || !available(false)) return;
+    }
+    const target = terminalBrowserDestination(raw);
+    if (!target) {
+      pushToast('warning', 'Could not open this external link.');
+      return;
+    }
+    // Do not auto-navigate on a failed shell launch. The review is bound
+    // to this exact rendered URL and one direct focus transfer to its button.
+    const duration = 10_000;
+    const deadline = performance.now() + duration;
+    let used = false;
+    const current = (): boolean => {
+      const focused = document.activeElement;
+      const button = focused instanceof HTMLElement && focused.dataset.terminalLink === String(ticket);
+      return !used && performance.now() < deadline && (button || focused === anchor) && available(button);
+    };
+    const ticket = pushToast('warning', 'Could not open ' + target.host + ' in the system browser.', {
+      duration,
+      action: {
+        label: 'View in Browser',
+        ariaLabel: 'Open ' + target.host + ' in a new Browser tab',
+        terminalLink: { anchor, current },
+        onClick: () => {
+          if (!ref.current.toasts.some(toast => toast.id === ticket)) return;
+          const ready = current() && terminalBrowserDestination(raw)?.url === target.url;
+          used = true;
+          const transferred = document.activeElement !== anchor;
+          dismissToast(ticket);
+          if (!ready) return;
+          if (transferred) anchor.focus({ preventScroll: true });
+          const live = () => document.activeElement === anchor && available(transferred);
+          if (!live()) return;
+          void openTerminalBrowserLink(target.url, id, workspace, chat).then(() => {
+            if (live()) openBrowser(anchor);
+          }, () => {
+            if (live()) pushToast('warning', 'Could not open the terminal link. Check the address and try again.');
+          });
+        },
+      },
+    });
+  }, []);
+
+  useLayoutEffect(() => {
+    for (const toast of state.toasts) {
+      if (toast.action?.terminalLink && !toast.action.terminalLink.current()) dismissToast(toast.id);
+    }
+  });
 
   // Do not add unverified terminal text to tabs or persist it as file
   // history. The native read returns the guarded workspace-relative path.
@@ -16271,7 +16370,8 @@ export function App() {
     if (action && (cur.settingsTab !== 'providers' || cur.preferences.activeTabId !== state.preferences.activeTabId ||
         cur.composerOwner !== state.composerOwner || !sameSetupDraft(state, cur.board) ||
         (action !== 'custom' && (cur.settingsSetupLoading || cur.settingsSetupError ||
-          cur.settingsSetup?.workspace_path !== cur.board.workspacePath || !cur.settingsSetup.providers.includes(action))))) {
+          !cur.settingsSetup || setupWorkspaceKey(cur.settingsSetup) !== cur.board.workspacePath ||
+          !cur.settingsSetup.providers.includes(action))))) {
       pushToast('info', 'The provider list changed. Choose a provider again.');
       void refreshSettingsSetup();
       return;
@@ -21100,6 +21200,7 @@ export function App() {
               terminalPalette={state.preferences.terminalPalette}
               onQuote={handleAddQuote}
               onOpenFile={openTerminalFile}
+              onOpenWebLink={openTerminalWebLink}
               onClosePanel={onCloseTerminalPanelStable}
             />
           )}
@@ -21553,6 +21654,7 @@ export function App() {
         <DiagnosticsDialog
           {...state.diagnostics}
           onRefresh={snapshotDiagnostics}
+          provider={isTauri() ? { owner: state.diagnostics, read: inspectProvider } : undefined}
           recording={{
             history: diagnosticHistory,
             onRecord: (resume) => {
@@ -21758,10 +21860,22 @@ export function App() {
                   type="button"
                   className="toast-action"
                   data-archive-action={toast.action.archive || undefined}
+                  data-terminal-link={toast.action.terminalLink ? toast.id : undefined}
                   aria-label={toast.action.ariaLabel ?? toast.action.label}
                   disabled={toast.action.archive ? archiveBlocked(state)
                     : toast.action.windowUndo && (state.paletteOpen || !!windowActionBlocked(state))}
-                  onClick={toast.action.onClick}
+                  onMouseDown={toast.action.terminalLink ? event => event.preventDefault() : undefined}
+                  onFocus={toast.action.terminalLink ? event => {
+                    if (event.relatedTarget !== toast.action?.terminalLink?.anchor) dismissToast(toast.id);
+                  } : undefined}
+                  onBlur={toast.action.terminalLink ? () => dismissToast(toast.id) : undefined}
+                  onKeyDown={toast.action.terminalLink ? event => {
+                    if ((event.key === 'Enter' || event.key === ' ') &&
+                        (event.repeat || event.nativeEvent.isComposing)) event.preventDefault();
+                  } : undefined}
+                  onClick={toast.action.terminalLink ? event => {
+                    if (event.isTrusted && event.button === 0) toast.action?.onClick();
+                  } : toast.action.onClick}
                 >
                   {toast.action.label}
                 </button>

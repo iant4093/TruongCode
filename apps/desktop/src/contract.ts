@@ -1154,8 +1154,10 @@ export interface SetupProvider {
  * string that the onboarding fallback card renders.
  */
 export interface SetupInfo {
-  /** Live runtime workspace when ready, else the app's canonical startup workspace. */
+  /** Native spelling to show and send back when selecting a workspace. */
   workspace_path: string;
+  /** Same project key as bootstrap. Older hosts only return the native path. */
+  workspace_key?: string;
   configured_model: string | null;
   preferred_provider: string | null;
   providers: SetupProvider[];
@@ -4937,6 +4939,11 @@ export function focusBrowser(page: BrowserSelectionPage): Promise<void> {
 /** Open a new browser tab (blank when `url` is omitted) and make it active. */
 export function openBrowserTab(url?: string | null, owner?: BrowserControl): Promise<BrowserState> {
   return invoke<BrowserState>('browser_tabs_open', { url: url ?? null, owner });
+}
+
+/** A reviewed terminal URL must never fall through to unrestricted tab IPC. */
+export function openTerminalBrowserLink(url: string, id: string, workspace: string, chat: TerminalChat | null) {
+  return invoke<void>('browser_open_terminal_link', { url, id, workspace, chat });
 }
 
 /** Switch to an existing browser tab (its hidden webview is shown; page state preserved). */

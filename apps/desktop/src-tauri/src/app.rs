@@ -8757,11 +8757,7 @@ impl AppRuntime {
         // written (rolled back on failure), so replacing an existing custom
         // provider whose models were the old default_model still works.
         if custom_provider.is_none() {
-            load_config(&paths).map_err(|error| {
-                format!(
-                    "Could not read your current configuration: {error}. Fix or remove the file, then retry."
-                )
-            })?;
+            load_config(&paths).map_err(crate::setup::setup_config_error)?;
         }
         let (previous_global, mut global_config) =
             read_global_config_with_source(&paths.global_config)?;

@@ -3677,6 +3677,78 @@ fn mini_pty_folder_selection_requires_the_complete_path_before_enter() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_direct_steer_recovery_needs_a_fresh_visible_send_and_keeps_mini_private() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let cassette = root.path().join("direct-steer.jsonl");
+        let reply = include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+            .lines()
+            .nth(3)
+            .unwrap();
+        fs::write(&cassette, format!("{reply}\n{reply}\n")).unwrap();
+        let (arrived, ready) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        let server = MockCassetteServer::start_with_gate(cassette, Some((arrived, held))).await;
+        let mut term = if mini {
+            Pty::launch(root.path(), server.base_url(), &["--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), server.base_url(), &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        term.send(b"hold this response\r");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while server.request_count() == 0 {
+            term.pump();
+            assert!(Instant::now() < deadline && term.child.try_wait().unwrap().is_none());
+        }
+        tokio::time::timeout(Duration::from_secs(10), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        term.send(b"\x1b[200~DIRECT_STEER_PRIVATE\x1b[201~");
+        term.wait_for_draft_frame("DIRECT_STEER_PRIVATE");
+        term.send(b"\x13");
+        term.wait(if mini { "Working" } else { "Steer accepted" });
+        term.send(b"\x1b");
+        if !mini {
+            // The idle text can share cells with the old busy placeholder.
+            // Require the end of that frame and then a full repaint.
+            term.wait_for_draft_frame("Ctrl+S Restore");
+            term.resize(34, 118);
+            term.wait("Steer not delivered");
+        }
+        term.wait("Ctrl+S Restore undelivered steer");
+        drop(release);
+        assert_eq!(server.request_count(), 1);
+        term.send(b"\x13\r");
+        term.wait_for_draft_frame("Restored steer");
+        term.resize(32, 114);
+        term.wait("DIRECT_STEER_PRIVATE");
+        term.wait_for_draft_frame("review before sending");
+        assert_eq!(server.request_count(), 1);
+        term.send(b"\r");
+        if mini {
+            term.wait("Ready");
+            term.wait("Scrollback on");
+        } else {
+            term.wait_for_draft_frame("Turn complete");
+        }
+        term.shutdown();
+        let requests = server.recorded_requests();
+        assert_eq!(requests.len(), 2);
+        assert!(!requests[0].body.contains("DIRECT_STEER_PRIVATE"));
+        assert_eq!(requests[1].body.matches("DIRECT_STEER_PRIVATE").count(), 1);
+        let public = Pty::primary(&term.bytes);
+        assert!(!public.contains("DIRECT_STEER_PRIVATE"));
+        assert!(!public.contains("review before sending"));
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn terminal_queue_steer_keeps_review_private_and_dispatches_once_on_the_current_turn() {
     for mini in [true, false] {
         let root = tempfile::tempdir().unwrap();

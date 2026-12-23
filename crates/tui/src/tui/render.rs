@@ -512,6 +512,9 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
     state.tab_pointer.bind(modals.tabs);
     state.permission_view = modals.permission;
     state.mark_tool_frame(modals.secret_visible);
+    if let Some(review) = &mut state.composer.restored_steer {
+        review.painted = modals.steer_visible;
+    }
     if let Some(help) = modals.help {
         state.help_scroll = help;
     }
@@ -555,6 +558,7 @@ struct Viewport {
 
 #[derive(Default)]
 struct ModalLayout {
+    steer_visible: bool,
     secret_visible: bool,
     delete_visible: bool,
     agent_page: Option<usize>,
@@ -588,6 +592,7 @@ fn draw_frame(
         return (
             None,
             ModalLayout {
+                steer_visible: false,
                 secret_visible: false,
                 delete_visible: false,
                 agent_page: None,
@@ -688,6 +693,11 @@ fn draw_frame(
     render_footer(frame, footer_area, state, &theme);
     let file_path = render_completion_popups(frame, area, composer_area, state, &theme);
     let mut modals = render_modal_overlays(frame, area, state, &theme, width);
+    modals.steer_visible = state.restored_review().is_some()
+        && !super::find::active(state)
+        && composer_area.height >= if compact_prompt(state) { 1 } else { 3 }
+        && footer_area.height > 0
+        && footer_area.width >= 16;
     modals.file_path = file_path;
     if let Some(find) = preview {
         modals.navigation = Some(find.selection);
@@ -1956,6 +1966,8 @@ fn render_composer(
         }
     } else if state.has_files() {
         "Add a prompt or press Enter to send the staged files".to_owned()
+    } else if let Some(hint) = state.steer_hint() {
+        hint.to_owned()
     } else if compact {
         "Ask or type / for commands".to_owned()
     } else {
@@ -1978,6 +1990,7 @@ fn render_composer(
 /// confirmation, an exit warning or the controls for a running turn.
 fn show_footer(state: &AppState) -> bool {
     state.view.prompt_hints
+        || state.restored_review().is_some()
         || state.status_location().is_some()
         || state.leader_pending()
         || state.can_close_shell_review()
@@ -1997,6 +2010,20 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
         return;
     }
     frame.render_widget(Block::new().style(Style::new().bg(theme.surface)), area);
+    if let Some(review) = state.restored_review() {
+        let hint = match (area.width, review.uncertain) {
+            (0..=15, _) => "Resize to send",
+            (16..=45, true) => "Delivery unknown",
+            (16..=45, false) => "Restored steer",
+            (_, true) => "Delivery unknown · check chat before sending",
+            (_, false) => "Restored steer · review before sending",
+        };
+        frame.render_widget(
+            Paragraph::new(hint).style(Style::new().fg(theme.warning)),
+            area,
+        );
+        return;
+    }
     if let Some(folder) = state.status_location() {
         let width = usize::from(area.width);
         let prefix = if width >= 44 {
@@ -3403,6 +3430,7 @@ fn render_modal_overlays(
         render_question_modal(frame, area, modal, theme);
     }
     ModalLayout {
+        steer_visible: false,
         secret_visible,
         delete_visible,
         agent_page,

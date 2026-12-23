@@ -626,10 +626,8 @@ fn parse_layer(
     path: &Path,
     scope: PermissionScope,
 ) -> Result<ConfigLayer, ConfigError> {
-    let raw: RawConfig = toml::from_str(source).map_err(|error| ConfigError::Parse {
-        path: path.to_path_buf(),
-        message: error.to_string(),
-    })?;
+    let raw: RawConfig = toml::from_str(source)
+        .map_err(|error| ConfigError::malformed_toml(path, source, &error))?;
 
     let default_model = raw
         .default_model
@@ -734,9 +732,12 @@ fn parse_layer(
             Some(value) => {
                 value
                     .try_into::<RawMcp>()
-                    .map_err(|error| ConfigError::Parse {
+                    // Conversion from a TOML value has no reliable source span.
+                    .map_err(|_| ConfigError::Parse {
                         path: path.to_path_buf(),
-                        message: error.to_string(),
+                        message:
+                            "Invalid MCP configuration. Check server transport and field types"
+                                .to_owned(),
                     })?
                     .servers
             }

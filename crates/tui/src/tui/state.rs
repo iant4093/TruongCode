@@ -234,6 +234,8 @@ pub enum Effect {
     /// Request admission of the displayed draft to the active parent turn.
     /// The host clears the draft only after the runner accepts it.
     Steer { session: Uuid },
+    /// Bring one unconfirmed direct steer back to its own idle chat.
+    RestoreSteer { session: Uuid, receipt: Uuid },
     /// Transfer only the foreground shells visible when the key was pressed.
     BackgroundShells {
         session: Uuid,
@@ -745,9 +747,27 @@ pub(super) mod scrollbar;
 #[path = "workers.rs"]
 pub(super) mod workers;
 
+/// A direct mid-turn instruction has no editable queue row. Retain only
+/// that instruction and its presentation until its durable receipt arrives.
+/// Never keep the composer's history or undo journal with the delivery.
+pub(super) struct SteerDraft {
+    pub(super) text: zeroize::Zeroizing<String>,
+    cursor: usize,
+    selection: edit::Selection,
+    marks: marks::Marks,
+    external: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RestoredSteer {
+    pub(super) uncertain: bool,
+    pub(super) painted: bool,
+}
+
 /// Multi-line prompt composer with cursor and prompt history.
 #[derive(Debug, Clone, Default)]
 pub struct Composer {
+    pub(super) restored_steer: Option<RestoredSteer>,
     pub(super) rejected_setup: bool,
     pub(super) typed_goal: Option<Box<super::goal::Typed>>,
     pub(super) typed_context: Option<Box<super::excerpt::Typed>>,
@@ -764,6 +784,38 @@ pub struct Composer {
 }
 
 impl Composer {
+    pub(super) fn take_accepted_steer(&mut self, text: String) -> SteerDraft {
+        let mut marks = std::mem::take(&mut self.marks);
+        marks.memory_only |= self.edit.private || self.rejected_setup;
+        let draft = SteerDraft {
+            text: zeroize::Zeroizing::new(text),
+            cursor: self.cursor,
+            selection: std::mem::take(&mut self.edit.selection),
+            marks,
+            external: self.edit.external_input,
+        };
+        self.clear();
+        draft
+    }
+
+    pub(super) fn restore_steer(&mut self, draft: SteerDraft, uncertain: bool) {
+        self.set_text(&draft.text);
+        self.cursor = draft.cursor;
+        self.edit.selection = draft.selection;
+        self.edit.external_input = draft.external;
+        self.marks = draft.marks;
+        self.restored_steer = Some(RestoredSteer {
+            uncertain,
+            painted: false,
+        });
+    }
+
+    pub(super) fn invalidate_steer(&mut self) {
+        if let Some(review) = &mut self.restored_steer {
+            review.painted = false;
+        }
+    }
+
     pub(super) fn reference_origin(&self) -> bool {
         self.history_pos.is_none() && !self.rejected_setup && self.marks.mcp_pin.is_none()
     }
@@ -834,6 +886,7 @@ impl Composer {
 
     /// Replace the whole text and put the cursor at the end.
     pub fn set_text(&mut self, text: &str) {
+        self.restored_steer = None;
         self.rejected_setup = false;
         self.typed_goal = None;
         self.typed_context = None;
@@ -850,6 +903,7 @@ impl Composer {
 
     /// Clear the text, draft and history cursor (history itself is kept).
     pub fn clear(&mut self) {
+        self.restored_steer = None;
         self.rejected_setup = false;
         self.typed_goal = None;
         self.typed_context = None;

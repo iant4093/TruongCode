@@ -171,6 +171,48 @@ struct SubtaskOutcome {
     result: Result<TurnOutcome, AgentError>,
 }
 
+/// Keep the prompt editable and busy until both the job result and its
+/// outstanding receipts can be reconciled. A TurnFinished event alone has
+/// no job id and arrives before the task has returned its exit status.
+struct PendingTurn {
+    job: u64,
+    session: Uuid,
+    finished: Option<(u32, TurnStopReason)>,
+}
+
+/// The host keeps senders for other tasks, so dropping this one does not
+/// close the inbox. Report an interrupted task instead of stranding a turn.
+struct TurnReply {
+    job: u64,
+    sender: Option<mpsc::UnboundedSender<Background>>,
+}
+
+impl TurnReply {
+    fn send(mut self, result: Result<TurnOutcome, AgentError>) {
+        if let Some(sender) = self.sender.take() {
+            let _ = sender.send(Background::Turn {
+                job_id: self.job,
+                result,
+            });
+        }
+    }
+}
+
+impl Drop for TurnReply {
+    fn drop(&mut self) {
+        if let Some(sender) = self.sender.take() {
+            let error = std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "The turn stopped before its result arrived.",
+            );
+            let _ = sender.send(Background::Turn {
+                job_id: self.job,
+                result: Err(error.into()),
+            });
+        }
+    }
+}
+
 /// Results sent back from background turn / compaction tasks.
 enum Background {
     SessionControl(Box<session_control::Request>),
@@ -281,6 +323,7 @@ pub(crate) struct Host {
     /// [`Host::runner`] for per-invocation command overrides (agent/model/plan
     /// or a subtask child) while the session's idle runner stays untouched.
     turn_runner: Option<AgentRunner>,
+    pending_turn: Option<PendingTurn>,
     /// T98: active foreground subtask child, if any.
     subtask: Option<ActiveSubtask>,
     denied_at_turn_start: bool,
@@ -623,6 +666,7 @@ impl Host {
             active_job: None,
             active_agent: agent,
             turn_runner: None,
+            pending_turn: None,
             subtask: None,
             denied_at_turn_start: false,
             quitting: false,
@@ -825,7 +869,9 @@ impl Host {
     /// The normal key handlers still own that input, including immediate
     /// cancellation. The next stage (or page) must earn its own fresh key.
     fn awaiting_confirmation_frame(&self) -> bool {
-        if self.state.awaiting_tool_frame() {
+        if self.state.awaiting_tool_frame()
+            || self.state.restored_review().is_some_and(|r| !r.painted)
+        {
             return true;
         }
         match &self.state.overlay {
@@ -1228,6 +1274,7 @@ impl Host {
             }
             self.suspend_directory_view();
         } else if matches!(event, Event::FocusGained) {
+            self.state.composer.invalidate_steer();
             self.state.painted_tool = None;
             self.state.painted_delete = None;
             Box::pin(self.resume_directory_view()).await;
@@ -1236,6 +1283,7 @@ impl Host {
             event,
             Event::Resize(_, _) | Event::FocusLost | Event::Paste(_)
         ) {
+            self.state.composer.invalidate_steer();
             self.state.painted_tool = None;
             self.state.painted_delete = None;
             self.state.invalidate_local_scope();
@@ -1934,6 +1982,9 @@ impl Host {
                 }
             }
             Effect::Steer { session } => self.steer_turn(session),
+            Effect::RestoreSteer { session, receipt } => {
+                self.restore_direct_steer(session, receipt)
+            }
             Effect::BackgroundShells {
                 session,
                 message,
@@ -2432,6 +2483,66 @@ impl Host {
         }
     }
 
+    fn steer_owner(&self, session: Uuid) -> Option<(SessionRecord, super::workspace::DirectoryId)> {
+        let owner = self.prompt_owner(session)?;
+        let directory = workspace_host::directory_id(&self.runtime.workspace_root).ok()?;
+        self.state
+            .tabs
+            .find(session)?
+            .owns(&owner)
+            .then_some((owner, directory))
+    }
+
+    fn restore_direct_steer(&mut self, session: Uuid, receipt: Uuid) {
+        let Some(item) = self
+            .state
+            .recoverable_steer()
+            .filter(|item| item.receipt == receipt)
+        else {
+            return;
+        };
+        if self.active_job.is_some()
+            || self.active_clipboard.is_some()
+            || self.active_excerpt.is_some()
+            || self.proposed_move.is_some()
+            || self.handoff_wait.is_some()
+        {
+            return;
+        }
+        let current = || {
+            self.steer_owner(session)
+                .is_some_and(|(row, dir)| item.owns(&row, dir))
+        };
+        let Some(delivered) = current()
+            .then(|| item.delivered(&self.runtime.repository))
+            .filter(|_| current())
+        else {
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "The project or chat changed. The steer was kept private.",
+            );
+            return;
+        };
+        // Recheck late delivery before exposing an editable copy. The
+        // receipt is consumed once, and no effect can send its text.
+        let Some(owner) = self.state.tabs.find(session) else {
+            return;
+        };
+        let Some((draft, uncertain)) = self
+            .state
+            .followups
+            .take_recovery(owner, receipt, delivered)
+        else {
+            self.state.push_notice(
+                NoticeKind::Info,
+                "Delivery confirmed. No prompt was restored.",
+            );
+            return;
+        };
+        self.state.composer.restore_steer(draft, uncertain);
+        self.state.suppress_repeat = true;
+    }
+
     fn steer_turn(&mut self, session: Uuid) {
         if let Some(warning) = self
             .state
@@ -2455,7 +2566,11 @@ impl Host {
                 .push_notice(NoticeKind::Warning, super::goal::DIRECT);
             return;
         }
-        let Some(runner) = self.active_parent(session) else {
+        let (Some(runner), Some(job), Some((owner, directory))) = (
+            self.active_parent(session),
+            self.active_job,
+            self.steer_owner(session),
+        ) else {
             self.state.push_notice(
                 NoticeKind::Warning,
                 "Only an active parent turn can be steered. Your draft was kept.",
@@ -2463,11 +2578,29 @@ impl Host {
             return;
         };
         let draft = self.state.composer.text();
+        let hidden = self
+            .live_tabs
+            .values()
+            .map(|peer| peer.state.followups.direct_count())
+            .sum();
+        if !self
+            .state
+            .followups
+            .can_track_direct(session, hidden, &draft)
+        {
+            self.state.push_notice(NoticeKind::Warning,"Cannot retain another steer for recovery. Restore earlier steers or shorten this draft.");
+            return;
+        }
         match self.runtime.foreground_shells.steer_parent(runner, &draft) {
-            Ok(_) => {
-                // An accepted steer is a mid-turn instruction, not a new
-                // direct prompt that can later be recalled with an arrow key.
-                self.state.composer.clear();
+            Ok(receipt) => {
+                let accepted = self.state.composer.take_accepted_steer(draft);
+                self.state.followups.track_direct(
+                    owner,
+                    directory,
+                    job,
+                    receipt.message_id,
+                    accepted,
+                );
                 self.state.on_submission();
                 self.state
                     .push_notice(NoticeKind::Info, "Steer accepted for the next step.");
@@ -2553,6 +2686,18 @@ impl Host {
         }
     }
 
+    fn turn_reply(&mut self, job: u64) -> TurnReply {
+        self.pending_turn = Some(PendingTurn {
+            job,
+            session: self.session_id,
+            finished: None,
+        });
+        TurnReply {
+            job,
+            sender: Some(self.bg_tx.clone()),
+        }
+    }
+
     fn start_turn(&mut self, prompt: String, source: TurnSource) {
         if let Some(warning) = self.state.direct_prompt_warning(&prompt) {
             self.state.push_notice(NoticeKind::Warning, warning);
@@ -2624,7 +2769,7 @@ impl Host {
         self.begin_shell_turn(job_id);
         self.state.begin_mini_turn(job_id, &runner);
         self.turn_runner = Some(runner.clone());
-        let sender = self.bg_tx.clone();
+        let reply = self.turn_reply(job_id);
         self.state.prompt_images = None;
         // Only this direct draft or a separately reviewed Fast draft can
         // supply recordings. Queues and handoffs do not own staged media.
@@ -2646,7 +2791,7 @@ impl Host {
                     runner.run_turn_with_attachments(&prompt, files).await
                 }
             };
-            let _ = sender.send(Background::Turn { job_id, result });
+            reply.send(result);
         });
     }
 
@@ -2736,10 +2881,10 @@ impl Host {
         self.begin_shell_turn(job_id);
         self.state.begin_mini_turn(job_id, &runner);
         self.turn_runner = Some(runner.clone());
-        let sender = self.bg_tx.clone();
+        let reply = self.turn_reply(job_id);
         tokio::spawn(async move {
             let result = runner.run_background_resume_turn().await;
-            let _ = sender.send(Background::Turn { job_id, result });
+            reply.send(result);
         });
     }
 
@@ -3720,11 +3865,11 @@ impl Host {
         self.denied_at_turn_start = self.runtime.permission_tracker.is_denied();
         self.state.begin_mini_turn(job_id, &runner);
         self.turn_runner = Some(runner.clone());
-        let sender = self.bg_tx.clone();
+        let reply = self.turn_reply(job_id);
         let prompt = invocation.prompt.clone();
         tokio::spawn(async move {
             let result = runner.run_turn(&prompt).await;
-            let _ = sender.send(Background::Turn { job_id, result });
+            reply.send(result);
         });
     }
 
@@ -3894,6 +4039,23 @@ impl Host {
     }
 
     fn handle_agent_event(&mut self, event: AgentEvent) {
+        // Keep typing, cancellation and child events live. Deferring only
+        // this terminal event prevents an early Ready frame and a new Enter
+        // overwriting the job whose result is still in the mailbox.
+        if let (
+            Some(pending),
+            AgentEvent::TurnFinished {
+                session_id,
+                steps,
+                reason,
+            },
+        ) = (&mut self.pending_turn, &event)
+        {
+            if pending.session == *session_id && self.session_id == *session_id {
+                pending.finished = Some((*steps, *reason));
+                return;
+            }
+        }
         // T101: remember sessions created by this turn's built-in `subagent`
         // calls (`SessionCreated` carries the parent id) so a question asked
         // by a read-only Explore child is routed to the parent's overlay.
@@ -4273,6 +4435,38 @@ impl Host {
                 // `TurnFinished` is published before `run_turn` returns; pull
                 // any events still queued so the reducer sees them first.
                 self.drain_events();
+                // Preserve the runner's actual event for stream measurements
+                // and Mini. Missing or contradictory events use the existing
+                // outcome fallback. No input can interleave with settlement.
+                if let Some((steps, reason)) = self
+                    .pending_turn
+                    .take()
+                    .filter(|pending| pending.job == job_id && pending.session == self.session_id)
+                    .and_then(|pending| pending.finished)
+                {
+                    let matches = match &result {
+                        Ok(done) => {
+                            done.session_id == self.session_id
+                                && done.steps == steps
+                                && done.reason == reason
+                        }
+                        Err(_) => reason == TurnStopReason::Error,
+                    };
+                    if matches {
+                        self.state.apply_event(&AgentEvent::TurnFinished {
+                            session_id: self.session_id,
+                            steps,
+                            reason,
+                        });
+                    }
+                }
+                if let Some(message) = self.state.followups.settle_direct(
+                    &self.runtime.repository,
+                    self.session_id,
+                    job_id,
+                ) {
+                    self.state.push_notice(NoticeKind::Warning, message);
+                }
                 if let Some(warning) = self.state.followups.settle_steer(
                     &self.runtime.repository,
                     self.session_id,

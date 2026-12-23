@@ -80,6 +80,30 @@ impl Options {
 }
 
 impl Page {
+    /// A grep result may include several context lines. Cut between
+    /// matches only. The cursor advances by matches even when the runner
+    /// has room for just the first group and the continuation.
+    pub fn finish_groups(
+        &self,
+        mut rows: Vec<String>,
+        mut more: bool,
+        empty: &str,
+        metadata: Value,
+    ) -> Result<ToolOutput, ToolError> {
+        use crate::truncate::MAX_TOOL_OUTPUT_LINES;
+        let mut lines: usize = rows.iter().map(|row| row.lines().count()).sum();
+        while lines + usize::from(more) > MAX_TOOL_OUTPUT_LINES {
+            if rows.len() <= 1 {
+                return Err(ToolError::InvalidInput("One result exceeds the preview line limit. Reduce the number of context lines.".into()));
+            }
+            if let Some(row) = rows.pop() {
+                lines -= row.lines().count();
+            }
+            more = true;
+        }
+        self.finish(rows, more, empty, metadata)
+    }
+
     pub fn finish(
         &self,
         mut rows: Vec<String>,

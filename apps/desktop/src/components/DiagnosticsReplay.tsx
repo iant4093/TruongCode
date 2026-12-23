@@ -20,7 +20,7 @@ function rows(data: DiagnosticCapture): Record<string, string> {
     Activity: activities[data.activity] + ' · ' + count(data.running) + ' running',
     'Startup warnings': count(data.warnings),
     'Loaded models': count(data.models),
-    'Model capabilities': capabilities || 'None reported',
+    'On at least one model': capabilities || 'None reported',
     'Custom agents': count(data.agents),
     'Language server': count(data.lsp_errors) + (data.lsp_errors === 1 ? ' error · ' : ' errors · ') +
       count(data.lsp_warnings) + (data.lsp_warnings === 1 ? ' warning' : ' warnings'),

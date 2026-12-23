@@ -411,6 +411,11 @@ impl Host {
                     });
                 let Some(row) = current else {
                     peer.cancel_active_work();
+                    // Retain outstanding instructions without transferring
+                    // authority to any future occupant of this chat ID.
+                    peer.state
+                        .followups
+                        .transfer_direct(None, &mut self.state.followups);
                     self.live_tabs.remove(&id);
                     self.state.tabs.running.remove(&id);
                     self.state.push_notice(

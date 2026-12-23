@@ -8,6 +8,7 @@
 
 import type { CustomProviderInput, SetupInfo, SetupModel, SetupProvider } from '../contract';
 import { mediaSearchTerms } from './inputMedia';
+import { validAccessWorkspace } from './workspaceAccess';
 
 /** The onboarding flow: provider browser → connect/model → workspace (or custom provider). */
 export type OnboardingStep = 'provider' | 'connect' | 'workspace' | 'custom';
@@ -20,10 +21,23 @@ export interface SetupDestination {
   action: ProviderAction;
 }
 
+/** On Windows the folder picker needs native separators while snapshots use
+ * slash-separated keys. Only trust this pairing when the host supplies both.
+ * Never reinterpret a literal backslash in a Unix filename or fold case. */
+export function setupWorkspaceKey(info: SetupInfo | null | undefined): string | null {
+  if (!info || typeof info.workspace_path !== 'string') return null;
+  const path = info.workspace_path;
+  const key = info.workspace_key === undefined ? path : info.workspace_key;
+  if (!validAccessWorkspace(key)) return null;
+  if (key === path) return key;
+  const windows = /^(?:[A-Za-z]:\/|\/\/)/.test(key);
+  return windows && key.replaceAll('/', '\\') === path ? key : null;
+}
+
 /** Resolve on the new host lookup. Avoid switching to a preferred provider
  * or another provider with the same label after a catalog refresh. */
 export function resolveSetupDestination(info: SetupInfo, target: SetupDestination): ProviderAction | null {
-  if (info.workspace_path !== target.workspace) return null;
+  if (setupWorkspaceKey(info) !== target.workspace) return null;
   const { action } = target;
   if (action === 'custom') return action;
   const matches = info.providers.filter((item) => item.id === action.id);

@@ -10,6 +10,7 @@ import { REVIEW_LAYOUT_KEY } from '../lib/reviewLayout';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import type { AgentEvent, PendingSecretRequest, SessionReview, WorkspaceFileContent, WorkspaceSnapshot } from '../contract';
 import type { TerminalLeaderConfig } from '../lib/terminalLeader';
+import type { TerminalPanelProps } from '../components/TerminalPanel';
 import {
   SESSION_ID, SESSION_ID_2, assistantMessage, session, snapshot, textPart, toolCallPart,
   toolMessage, toolResultPart, userMessage,
@@ -18,15 +19,17 @@ import {
 const bridge = vi.hoisted(() => ({
   invoke: vi.fn(), read: vi.fn(), external: vi.fn(),
   leader: undefined as TerminalLeaderConfig | undefined,
+  web: undefined as TerminalPanelProps['onOpenWebLink'],
   secret: null as null | ((event: { payload: PendingSecretRequest }) => void),
   agent: null as null | ((event: { payload: AgentEvent }) => void),
 }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: bridge.invoke }));
 vi.mock('@tauri-apps/api/app', () => ({ getVersion: async () => '1.0.0' }));
 vi.mock('../components/TerminalPanel', () => ({
-  TerminalPanel: ({ leader, onConnected }: { leader?: TerminalLeaderConfig; onConnected?: () => void }) => {
+  TerminalPanel: ({ leader, onConnected, onOpenWebLink }: TerminalPanelProps) => {
     useLayoutEffect(() => { onConnected?.(); }, [onConnected]);
     bridge.leader = leader;
+    bridge.web = onOpenWebLink;
     return null;
   },
 }));
@@ -64,6 +67,7 @@ beforeEach(() => {
   bridge.agent = null;
   bridge.secret = null;
   bridge.leader = undefined;
+  bridge.web = undefined;
   bridge.external.mockReset().mockResolvedValue(undefined);
   bridge.read.mockReset().mockImplementation(async (path: string) => source(path));
   pendingReview = null;
@@ -663,6 +667,70 @@ async function mountLeader() {
   expect(leader.available()).toBe(true);
   return leader;
 }
+
+function terminalWebReview(current = () => true) {
+  const anchor = container.querySelector<HTMLTextAreaElement>('.composer-input')!;
+  anchor.focus();
+  const web = bridge.web;
+  if (!web) throw Error('Terminal not mounted');
+  return (url: string) => web(url, { id: 'shell-7', workspace: '/work/demo', anchor, current });
+}
+
+it('offers a blocked terminal link only after the scoped opener fails and only accepts trusted approval', async () => {
+  await mountLeader();
+  const follow = terminalWebReview();
+  const url = 'https://docs.example.com/unique-page-data';
+  await act(async () => { follow(url); });
+  expect(bridge.external).toHaveBeenCalledExactlyOnceWith(url);
+  expect(container.querySelector('[data-terminal-link]')).toBeNull();
+  bridge.external.mockRejectedValueOnce(new Error('sensitive details'));
+  await act(async () => { follow(url); });
+  expect(bridge.external).toHaveBeenCalledTimes(2);
+  const review = container.querySelector<HTMLButtonElement>('[data-terminal-link]')!;
+  expect(review.getAttribute('aria-label')).toContain('docs.example.com');
+  const notice = container.querySelector('.toast-stack')!.outerHTML;
+  expect(notice).not.toContain('unique-page-data');
+  expect(notice).not.toContain('sensitive details');
+  await act(async () => { review.click(); });
+  expect(bridge.invoke.mock.calls.some(([cmd]) => cmd === 'browser_open_terminal_link' || cmd === 'browser_tabs_open')).toBe(false);
+  expect(window.open).not.toHaveBeenCalled();
+});
+
+it.each(['owner', 'cells', 'focus', 'unmount'])('drops delayed terminal link approvals on a change in %s', async source => {
+  await mountLeader();
+  let live = true;
+  const follow = terminalWebReview(() => live);
+  let reject!: () => void;
+  bridge.external.mockReturnValueOnce(new Promise((_, fail) => { reject = () => fail(Error('private')); }));
+  await act(async () => { follow('https://docs.example.com/page'); });
+  expect(bridge.external).toHaveBeenCalledOnce();
+  if (source === 'cells') live = false;
+  if (source === 'unmount') await act(async () => root.render(null));
+  if (source === 'focus') await act(async () => { container.querySelector<HTMLInputElement>('.composer-input')!.blur(); });
+  if (source === 'owner') {
+    const next = session({ id: SESSION_ID_2 });
+    displayed = snapshot({ workspace_path: '/work/next', session: next, sessions: [next] });
+    await act(async () => bridge.agent?.({
+      payload: { type: 'turn_finished', session_id: SESSION_ID, reason: 'completed', steps: 1 },
+    }));
+  }
+  await act(async () => reject());
+  expect(container.querySelector('[data-terminal-link]')).toBeNull();
+  expect(bridge.invoke.mock.calls.some(([cmd]) => cmd === 'browser_open_terminal_link' || cmd === 'browser_tabs_open')).toBe(false);
+});
+
+it('never offers a terminal browser redirect for a local endpoint, credentials or a query', async () => {
+  await mountLeader();
+  const follow = terminalWebReview();
+  bridge.external.mockRejectedValue(new Error('sensitive'));
+  for (const target of ['https://localhost/', 'http://127.0.0.1/', 'https://secret@example.org/', 'https://docs.example.com/?token=private']) {
+    await act(async () => { follow(target); });
+    expect(container.querySelector('[data-terminal-link]')).toBeNull();
+  }
+  expect(bridge.external).toHaveBeenCalledExactlyOnceWith('https://docs.example.com/?token=private');
+  expect(container.querySelector('.toast-stack')!.outerHTML).not.toContain('token=private');
+  expect(window.open).not.toHaveBeenCalled();
+});
 
 it('opens the palette from a live terminal leader and drops further shortcuts until it closes', async () => {
   const current = await mountLeader();

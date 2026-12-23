@@ -3230,3 +3230,37 @@ fn paid_google_decisions_require_independent_explicit_global_consent() {
     let loaded = load_config(&f.paths).unwrap();
     assert!(loaded.google_decisions && !loaded.openai_decisions);
 }
+
+#[test]
+fn toml_parser_reports_location_without_source_lines_values_or_dynamic_keys() {
+    fn check(error: &ConfigError, path: &Path) {
+        assert_eq!(parse_error_path(error), Some(path));
+        assert!(matches!(error, ConfigError::Parse { .. }));
+        for form in [error.to_string(), format!("{error:?}")] {
+            assert!(!form.contains("private-canary"), "{form}");
+            assert!(!form.contains("sibling-data"), "{form}");
+        }
+    }
+    let fixture = Fixture::new();
+    fixture.write_global("# α\r\nmax_steps_per_turn = \"private-canary\" # sibling-data\r\n");
+    let error = fixture.load_result().unwrap_err();
+    check(&error, &fixture.paths.global_config);
+    assert!(error.to_string().contains("line 2, column 22"), "{error}");
+    fixture.write_global("[mcp.servers.private-canary]\ntransport=\"sibling-data\"\n");
+    let error = fixture.load_result().unwrap_err();
+    check(&error, &fixture.paths.global_config);
+    assert!(error.to_string().contains("MCP"));
+    fixture.write_global("");
+    fixture.write_project("default_model = \"private-canary\n");
+    check(
+        &fixture.load_result().unwrap_err(),
+        &fixture.paths.project_config,
+    );
+    fixture.write_project("");
+    let overlay = fixture.paths.user_model_catalog();
+    let text = "providers = \"private-canary\" # sibling-data\n";
+    std::fs::write(&overlay, text).unwrap();
+    check(&catalog_for(&fixture.paths).unwrap_err(), &overlay);
+    check(&load_model_catalog(Some(&overlay)).unwrap_err(), &overlay);
+    assert_eq!(std::fs::read_to_string(&overlay).unwrap(), text);
+}

@@ -261,6 +261,28 @@ it('resolves a unique exact ID and identity against fresh local metadata', () =>
   expect(resolveSetupDestination({ ...info, workspace_path: '/other' }, target)).toBeNull();
 });
 
+it('opens the exact provider and model count from a Windows project with native separators', async () => {
+  const workspace = 'C:/Team/App';
+  const native = { ...info, workspace_path: 'C:\\Team\\App', workspace_key: workspace };
+  bridge.setup.mockResolvedValue(native);
+  await mount(snapshot({ models: catalog(), workspace_path: workspace }));
+  await open();
+  expect(countLink('beta')).toBeTruthy();
+  await click(action('beta'));
+  expect(document.activeElement).toBe(node('#onboarding-connect-heading'));
+  expect(node('.onboarding-model-option.is-selected').textContent).toContain('beta chat');
+  expect(bridge.save).not.toHaveBeenCalled();
+});
+
+it('does not show another project’s connected providers after a stale refresh', async () => {
+  bridge.setup.mockResolvedValue({ ...info, workspace_key: '/other', workspace_path: '/other' });
+  await mount(snapshot({ models: catalog() }));
+  await open();
+  expect(host.textContent).toContain('The workspace changed.');
+  expect(countLink('beta')).toBeNull();
+  expect(bridge.save).not.toHaveBeenCalled();
+});
+
 it('opens the requested provider under duplicate labels, restores its action and preserves the generic picker', async () => {
   await mount();
   await open();

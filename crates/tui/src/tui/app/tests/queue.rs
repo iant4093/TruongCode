@@ -749,3 +749,287 @@ async fn queue_steer_keeps_sensitive_delegated_or_trimmed_text_paused() {
     assert!(endpoint.turn_requests().is_empty());
     endpoint.shutdown();
 }
+
+#[tokio::test]
+async fn direct_steer_recovery_keeps_exact_input_marks_and_a_newer_draft_distinct_from_the_queue() {
+    let (arrived, ready) = tokio::sync::oneshot::channel();
+    let (_release, held) = tokio::sync::oneshot::channel();
+    let endpoint =
+        MockAnthropic::start_with_gate(vec![text_sse("unused")], Some((arrived, held))).await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    host.rename_session(host.session_id, "Direct".into());
+    submit_draft(&mut host, "initial").await;
+    tokio::time::timeout(Duration::from_secs(10), ready)
+        .await
+        .unwrap()
+        .unwrap();
+    let original = "  α private\ndirect steering\ntext  ";
+    host.state.handle_paste(original);
+    host.state.composer.insert_str("雪  ");
+    host_key(&mut host, KeyCode::Left, KeyModifiers::SHIFT).await;
+    let selection = host.state.composer.selection().unwrap();
+    let cursor = host.state.composer.cursor();
+    let history = host.state.composer.history().to_vec();
+    let text = host.state.composer.text();
+    assert_eq!(text, format!("{original}雪  "));
+    host.state.view.paste_summary = true;
+    assert!(host.state.context_hint().unwrap().contains("show paste"));
+    ctrl_key(&mut host, 's').await;
+    assert!(host.state.composer.is_empty());
+    assert_eq!(host.runner.pending_steers(), 1);
+    assert!(!format!("{:?}", host.state.followups).contains("α private"));
+    queue_text(&mut host, "waiting separately").await;
+    host.state.composer.set_text("newer private draft");
+    host.runner.cancel();
+    assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Cancelled);
+    host.drain_events();
+    assert_eq!(waiting(&host), ["waiting separately"]);
+    assert!(host.state.followups.has_direct(host.session_id));
+    assert!(!host.state.followups.running(host.session_id));
+    ctrl_key(&mut host, 's').await;
+    assert_eq!(host.state.composer.text(), "newer private draft");
+    assert!(host.state.steer_hint().is_none());
+    host.state.composer.clear();
+    assert!(display(&mut host, 110, 30).contains("Ctrl+S Restore undelivered steer"));
+    let held = KeyEvent::new_with_kind(
+        KeyCode::Char('s'),
+        KeyModifiers::CONTROL,
+        KeyEventKind::Repeat,
+    );
+    assert!(host.state.handle_key(held, Instant::now()).is_empty());
+    assert!(host.state.composer.is_empty());
+    ctrl_key(&mut host, 's').await;
+    assert_eq!(host.state.composer.text(), text);
+    assert_eq!(host.state.composer.cursor(), cursor);
+    assert_eq!(host.state.composer.selection(), Some(selection));
+    assert_eq!(host.state.composer.history(), history);
+    assert!(host.state.context_hint().unwrap().contains("show paste"));
+    assert_eq!(waiting(&host), ["waiting separately"]);
+    assert!(!host.state.followups.has_direct(host.session_id));
+    assert!(host.awaiting_confirmation_frame());
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.composer.text(), text);
+    display(&mut host, 12, 5);
+    assert!(host.awaiting_confirmation_frame());
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.composer.text(), text);
+    assert!(display(&mut host, 110, 30).contains("review before sending"));
+    assert!(!host.awaiting_confirmation_frame());
+    repeat(&mut host, KeyCode::Enter);
+    assert_eq!(host.state.composer.text(), text);
+    host.handle_terminal_event(Event::Resize(100, 25)).await;
+    assert!(host.awaiting_confirmation_frame());
+    assert!(host.active_job.is_none());
+    assert_eq!(endpoint.turn_requests().len(), 1);
+    endpoint.shutdown();
+}
+
+fn tracked_direct(host: &mut Host, text: &str, receipt: Uuid) {
+    let (owner, directory) = host.steer_owner(host.session_id).unwrap();
+    host.state.composer.set_text(text);
+    let draft = host.state.composer.take_accepted_steer(text.to_owned());
+    host.state
+        .followups
+        .track_direct(owner, directory, host.job_seq, receipt, draft);
+}
+
+#[tokio::test]
+async fn direct_steer_recovery_reconciles_only_exact_receipts_and_marks_uncertain_delivery() {
+    let endpoint = MockAnthropic::start().await;
+    for case in ["ack", "persisted", "same text", "uncertain", "late"] {
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        let mut host = test_host(&fixture).await;
+        host.rename_session(host.session_id, "Direct".into());
+        let id = host.session_id;
+        prepare_steer_job(&mut host);
+        let mut stored = Message::text(id, Role::User, "exact", opencode_core::now_millis());
+        let receipt = stored.id;
+        tracked_direct(&mut host, "  exact  ", receipt);
+        host.state
+            .followups
+            .acknowledge_steer(Uuid::new_v4(), receipt, "exact");
+        host.state
+            .followups
+            .acknowledge_steer(id, Uuid::new_v4(), "exact");
+        host.state
+            .followups
+            .acknowledge_steer(id, receipt, "conflict");
+        assert_eq!(host.state.followups.direct_count(), 1);
+        match case {
+            "ack" => host.state.followups.acknowledge_steer(id, receipt, "exact"),
+            "same text" => stored.id = Uuid::new_v4(),
+            "uncertain" => stored.role = Role::Assistant,
+            _ => {}
+        }
+        if matches!(case, "persisted" | "same text" | "uncertain") {
+            host.runtime.repository.append_message(&stored).unwrap();
+        }
+        complete(&mut host).await;
+        assert!(host.state.queued().is_none());
+        if matches!(case, "persisted" | "ack") {
+            assert!(!host.state.tab_has_draft(id));
+            assert!(host.state.steer_hint().is_none());
+            continue;
+        }
+        assert!(host.state.tab_has_draft(id));
+        assert_eq!(
+            host.state.recoverable_steer().unwrap().uncertain(),
+            case == "uncertain"
+        );
+        if case == "late" {
+            host.runtime.repository.append_message(&stored).unwrap();
+        }
+        ctrl_key(&mut host, 's').await;
+        if case == "late" {
+            assert!(host.state.composer.is_empty());
+            assert!(display(&mut host, 100, 24).contains("Delivery confirmed"));
+        } else {
+            assert_eq!(host.state.composer.text(), "  exact  ");
+            let screen = display(&mut host, 100, 24);
+            if case == "uncertain" {
+                assert!(
+                    screen.contains("Delivery unknown · check chat before sending"),
+                    "{screen}"
+                );
+            }
+        }
+        assert_eq!(host.state.followups.direct_count(), 0);
+    }
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn direct_steer_recovery_is_bounded_and_rejects_reused_effects_changed_owners_and_nonempty_prompts(
+) {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    host.rename_session(host.session_id, "Direct".into());
+    let id = host.session_id;
+    prepare_steer_job(&mut host);
+    assert!(!host.state.followups.can_track_direct(id, 20, "full"));
+    assert!(!host
+        .state
+        .followups
+        .can_track_direct(id, 0, &" ".repeat(200001)));
+    for n in 0..5 {
+        assert!(host.state.followups.can_track_direct(id, 0, "next"));
+        tracked_direct(&mut host, &format!("keep {n}"), Uuid::new_v4());
+    }
+    assert!(!host.state.followups.can_track_direct(id, 0, "full"));
+    complete(&mut host).await;
+    let effect = host
+        .state
+        .handle_key(
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            Instant::now(),
+        )
+        .pop()
+        .unwrap();
+    host.state.composer.set_text("new draft");
+    host.execute_effect(effect.clone()).await;
+    assert_eq!(host.state.composer.text(), "new draft");
+    host.state.composer.clear();
+    host.state.workspace_root.push("changed");
+    host.execute_effect(effect.clone()).await;
+    assert!(host.state.composer.is_empty());
+    host.state.workspace_root = host.runtime.workspace_root.clone();
+    host.state.session_id = Some(Uuid::new_v4());
+    host.execute_effect(effect.clone()).await;
+    assert!(host.state.composer.is_empty());
+    host.state.session_id = Some(id);
+    assert!(host.state.tab_has_draft(id));
+    host.execute_effect(effect.clone()).await;
+    assert_eq!(host.state.composer.text(), "keep 0");
+    host.state.composer.clear();
+    host.execute_effect(effect).await;
+    assert!(host.state.composer.is_empty());
+    ctrl_key(&mut host, 's').await;
+    assert_eq!(host.state.composer.text(), "keep 1");
+    host.state.composer.clear();
+    host.runtime.repository.delete_session(id).unwrap();
+    ctrl_key(&mut host, 's').await;
+    assert!(host.state.composer.is_empty());
+    assert_eq!(host.state.followups.direct_count(), 3);
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn direct_steer_turn_finalizes_only_after_the_same_job_result_and_keeps_input_editable() {
+    let endpoint = MockAnthropic::start().await;
+    for interrupted in [false, true] {
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        let mut host = test_host(&fixture).await;
+        host.rename_session(host.session_id, "Direct".into());
+        host.state.last_exit_code = crate::runtime::EXIT_CANCELLED;
+        prepare_steer_job(&mut host);
+        let job = host.job_seq;
+        let sender = host.turn_reply(job);
+        tracked_direct(&mut host, "unconfirmed", Uuid::new_v4());
+        let Background::Turn { result, .. } = synthetic_turn(&host, TurnStopReason::Completed)
+        else {
+            unreachable!()
+        };
+        host.handle_agent_event(AgentEvent::TurnFinished {
+            session_id: host.session_id,
+            steps: 1,
+            reason: TurnStopReason::Completed,
+        });
+        assert!(host.state.busy && !host.state.turn_finished_seen);
+        assert!(!display(&mut host, 110, 30).contains("Turn complete"));
+        host_type(&mut host, "next draft").await;
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.composer.text(), "next draft");
+        assert_eq!(host.active_job, Some(job));
+        host.handle_background(Background::Turn {
+            job_id: job + 1,
+            result: Err(AgentError::Storage("stale".into())),
+        })
+        .await;
+        assert_eq!(host.active_job, Some(job));
+        assert_eq!(host.state.last_exit_code, crate::runtime::EXIT_CANCELLED);
+        assert!(host.state.busy && !host.state.turn_finished_seen);
+        assert!(host.pending_turn.is_some());
+        if interrupted {
+            ctrl_key(&mut host, 'c').await;
+            assert!(host.state.cancelling && host.runner.is_cancelled());
+            drop(sender);
+        } else {
+            sender.send(result);
+        }
+        let event = tokio::time::timeout(Duration::from_secs(2), host.bg_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        host.handle_background(event).await;
+        assert!(host.pending_turn.is_none());
+        assert!(host.active_job.is_none());
+        assert!(!host.state.busy && host.state.turn_finished_seen);
+        assert_eq!(host.state.composer.text(), "next draft");
+        assert!(host.state.followups.has_direct(host.session_id));
+        assert!(host.bg_rx.try_recv().is_err());
+        if interrupted {
+            assert_eq!(host.state.last_exit_code, crate::runtime::EXIT_ERROR);
+            assert!(host
+                .state
+                .last_error
+                .as_deref()
+                .unwrap()
+                .contains("before its result"));
+        } else {
+            assert_eq!(host.state.last_exit_code, crate::runtime::EXIT_SUCCESS);
+            assert_eq!(
+                display(&mut host, 110, 30).matches("Turn complete").count(),
+                1
+            );
+        }
+        host.state.composer.clear();
+        ctrl_key(&mut host, 's').await;
+        assert_eq!(host.state.composer.text(), "unconfirmed");
+    }
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}

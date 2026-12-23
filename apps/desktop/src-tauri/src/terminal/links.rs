@@ -46,20 +46,20 @@ impl TerminalManager {
         }
     }
 
-    fn link_directory(
-        &self,
-        project: &Arc<Runtime>,
-        link: &TerminalFileLink,
-    ) -> Result<PathBuf, String> {
+    fn link_directory(&self, project: &Arc<Runtime>, id: &str) -> Result<PathBuf, String> {
         let state = self.shared.lock_state();
         state
             .sessions
             .iter()
-            .find(|session| session.info.id == link.id && session.pending.is_none())
+            .find(|session| session.info.id == id && session.pending.is_none())
             .and_then(|session| session.link_scope.as_ref())
             .filter(|scope| scope.project.ptr_eq(&Arc::downgrade(project)))
             .map(|scope| scope.directory.clone())
             .ok_or_else(|| STALE.to_owned())
+    }
+
+    pub(crate) fn verify_web_link(&self, project: &Arc<Runtime>, id: &str) -> Result<(), String> {
+        self.link_directory(project, id).map(|_| ())
     }
 
     pub(crate) fn read_link(
@@ -72,7 +72,7 @@ impl TerminalManager {
         if root != project.workspace_root || link.workspace != normalize_path(root) {
             return Err(STALE.into());
         }
-        let cwd = self.link_directory(project, link)?;
+        let cwd = self.link_directory(project, &link.id)?;
         // Check the original shell even if a report supplied a new base.
         if !cwd.starts_with(root)
             || canonicalize_workspace(root).map_err(|_| STALE)? != root
@@ -99,7 +99,7 @@ impl TerminalManager {
             relative_file(root, &cwd, raw)?
         };
         let file = read_file(root, &path)?;
-        if self.link_directory(project, link)? != cwd
+        if self.link_directory(project, &link.id)? != cwd
             || canonicalize_workspace(root).map_err(|_| STALE)? != root
         {
             return Err(STALE.into());

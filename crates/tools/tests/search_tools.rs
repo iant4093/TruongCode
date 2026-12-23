@@ -1514,3 +1514,227 @@ async fn search_results_escape_line_breaks_in_names_and_open_the_original_path()
         assert!(output.content.starts_with(r"prefix\nsuffix.txt"));
     }
 }
+
+#[tokio::test]
+async fn grep_context_coalesces_neighbors_and_counts_only_visible_matches() {
+    let temp = TempDir::new().unwrap();
+    let ctx = context(temp.path(), Permissions::allowing());
+    write_file(
+        temp.path(),
+        "a.rs",
+        "old\r\none\r\nhit A\r\nshared\r\nhit B\r\nhit C\r\nlast\r\nend",
+    );
+    let full = GrepTool
+        .execute(json!({"pattern":"hit","context":1}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(
+        full.content,
+        "a.rs-2- one\na.rs:3: hit A\na.rs-4- shared\na.rs:5: hit B\na.rs:6: hit C\na.rs-7- last"
+    );
+    assert_eq!(full.metadata["count"], 3);
+    assert!(!full.truncated);
+    let first = GrepTool
+        .execute(json!({"pattern":"hit","context":2,"limit":1}), &ctx)
+        .await
+        .unwrap();
+    assert!(first
+        .content
+        .starts_with("a.rs-1- old\na.rs-2- one\na.rs:3: hit A\na.rs-4- shared\n("));
+    assert!(!first.content.contains("hit B"));
+    assert_eq!(first.metadata["next_offset"], 2);
+    let second = GrepTool
+        .execute(
+            json!({"pattern":"hit","context":2,"limit":1,"offset":2}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(
+        second
+            .content
+            .starts_with("a.rs-4- shared\na.rs:5: hit B\n("),
+        "{second:?}"
+    );
+    assert!(!second.content.contains("hit A"));
+    assert!(!second.content.contains("hit C"));
+    assert_eq!(second.metadata["next_offset"], 3);
+    let third = GrepTool
+        .execute(
+            json!({"pattern":"hit","context":2,"before_context":0,"offset":3}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(third.content, "a.rs:6: hit C\na.rs-7- last\na.rs-8- end");
+    assert!(!third.truncated);
+}
+
+#[tokio::test]
+async fn grep_context_respects_asymmetric_limits_width_and_gaps() {
+    let temp = TempDir::new().unwrap();
+    let ctx = context(temp.path(), Permissions::allowing());
+    write_file(
+        temp.path(),
+        "a.txt",
+        "🪐語😀ABC\nmatch\n\nfar\nignored\nunused\nmore\nin\nmatch\nlast\n",
+    );
+    let page = GrepTool
+        .execute(
+            json!({"pattern":"match","beforeContext":1,"afterContext":0,"maxLineChars":5}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        page.content,
+        "a.txt-1- 🪐語😀AB…\na.txt:2: match\na.txt-8- in\na.txt:9: match"
+    );
+    let after = GrepTool
+        .execute(
+            json!({"pattern":"match","context":2,"before_context":0,"after_context":1}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        after.content,
+        "a.txt:2: match\na.txt-3- \na.txt:9: match\na.txt-10- last"
+    );
+    let ordinary = GrepTool
+        .execute(json!({"pattern":"match","context":0}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(ordinary.content, "a.txt:2: match\na.txt:9: match");
+    assert_eq!(ordinary.metadata["count"], 2);
+}
+
+#[tokio::test]
+async fn grep_context_limits_apply_before_permissions_and_non_content_never_leaks_text() {
+    let temp = TempDir::new().unwrap();
+    let permissions = Permissions::allowing();
+    let ctx = context(temp.path(), permissions.clone());
+    let schema = GrepTool.definition().parameters;
+    for key in ["context", "before_context", "after_context"] {
+        assert_eq!(schema["properties"][key]["maximum"], 10);
+        for val in [json!(-1), json!(11), json!("oops"), json!(0.5)] {
+            let mut args = json!({"pattern":"hit"});
+            args[key] = val;
+            assert!(GrepTool.execute(args, &ctx).await.is_err());
+        }
+    }
+    for mode in ["count", "files"] {
+        let error = GrepTool
+            .execute(
+                json!({"pattern":"hit","context":1,"output_mode":mode}),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ToolError::InvalidInput(_)));
+    }
+    assert!(permissions.requests().is_empty());
+}
+
+#[tokio::test]
+async fn grep_context_rolls_back_late_binary_data_and_respects_read_denials() {
+    use PermissionAction::{Grep, Read};
+    use PermissionEffect::{Allow, Deny};
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let mut binary = b"secret before\nhit secret\nsecret after\n".repeat(8000);
+    binary.extend_from_slice(b"\0end");
+    write_file(root, "a.bin", binary);
+    let denied = write_file(root, "b.txt", "secret denied\nhit private\n");
+    write_file(
+        root,
+        "c.txt",
+        "first\nhit public one\nsecond\nhit public two\nlast",
+    );
+    let mut ctx = context(root, Permissions::allowing());
+    ctx.permission_requester = Arc::new(
+        PermissionEngine::new(
+            ctx.events.clone(),
+            vec![
+                path_rule(Read, root, Allow),
+                path_rule(Grep, root, Allow),
+                path_rule(Read, &denied, Deny),
+            ],
+            PermissionMode::Interactive,
+        )
+        .unwrap(),
+    );
+    let output = GrepTool
+        .execute(
+            json!({"pattern":"hit","context":1,"offset":2,"limit":1}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        output.content,
+        "c.txt-3- second\nc.txt:4: hit public two\nc.txt-5- last"
+    );
+    assert_eq!(output.metadata["count"], 1);
+    assert!(!output.truncated);
+}
+
+#[tokio::test]
+async fn grep_context_resumes_complete_groups_at_line_and_byte_limits() {
+    use opencode_tools::truncate::{MAX_TOOL_OUTPUT_BYTES, MAX_TOOL_OUTPUT_LINES};
+    for wide in [false, true] {
+        let temp = TempDir::new().unwrap();
+        let ctx = context(temp.path(), Permissions::allowing());
+        let count = if wide { 4 } else { 29 };
+        let line = if wide {
+            "🪐".repeat(2100)
+        } else {
+            "plain".to_owned()
+        };
+        let mut source = String::new();
+        for n in 1..=count {
+            source.push_str(&format!(
+                "{}hit {n}\n{}",
+                format!("{line}\n").repeat(10),
+                format!("{line}\n").repeat(10)
+            ));
+        }
+        write_file(temp.path(), "a.txt", source);
+        let mut offset = 1;
+        let mut pages = 0;
+        loop {
+            let page = GrepTool
+                .execute(
+                    json!({"pattern":"hit","offset":offset,"context":10,"max_line_chars":2000}),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            assert!(page.content.lines().count() <= MAX_TOOL_OUTPUT_LINES);
+            assert!(page.content.len() <= MAX_TOOL_OUTPUT_BYTES);
+            assert_eq!(page.content.contains("Some context omitted"), wide);
+            let found: Vec<_> = page
+                .content
+                .lines()
+                .filter(|line| line.starts_with("a.txt:"))
+                .collect();
+            assert!(!found.is_empty());
+            assert_eq!(page.metadata["count"], found.len());
+            for hit in found {
+                assert_eq!(
+                    hit,
+                    format!("a.txt:{}: hit {offset}", (offset - 1) * 21 + 11)
+                );
+                offset += 1;
+            }
+            pages += 1;
+            assert!(pages <= count);
+            if !page.truncated {
+                break;
+            }
+            assert_eq!(page.metadata["next_offset"], offset);
+        }
+        assert!(pages >= 2);
+        assert_eq!(offset, count + 1);
+    }
+}

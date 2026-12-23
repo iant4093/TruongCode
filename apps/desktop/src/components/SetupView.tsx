@@ -82,6 +82,7 @@ import {
   providerBrowser,
   providerById,
   resolveSetupDestination,
+  setupWorkspaceKey,
   type SetupDestination,
   providerAccessHint,
   providerBlurb,
@@ -433,7 +434,8 @@ export function SetupView({
       if (owner.current !== ticket) return;
       const updated = providerById(next, provider.id);
       if (updated?.models.some((model) => model.id === modelId) &&
-          (!destination || resolveSetupDestination(next, { action: provider, workspace: info.workspace_path }))) {
+          (!destination || (setupWorkspaceKey(info) === destination.workspace &&
+            resolveSetupDestination(next, { action: provider, workspace: destination.workspace })))) {
         setInfo(next);
         if (updated.key_source !== 'missing') {
           setChanging(false);
