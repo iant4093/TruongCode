@@ -6020,6 +6020,20 @@ impl AppRuntime {
         Ok(opencode_core::normalize_path(relative))
     }
 
+    /// Apply the same workspace exclusion during onboarding as after
+    /// setup. Discovery never takes a project path from the WebView.
+    pub(crate) async fn model_discovery_workspace(&self) -> Result<PathBuf, String> {
+        let state = self.inner.lock().await;
+        if state.retired {
+            return Err("the TruongCode runtime has been shut down".to_owned());
+        }
+        Ok(state
+            .runtime
+            .as_ref()
+            .map(|runtime| runtime.workspace_root.clone())
+            .unwrap_or_else(|| startup_workspace(&self.options)))
+    }
+
     /// Canonical root of the active workspace (T28 terminal working directory).
     ///
     /// Fails cleanly when the runtime is not available or has been shut down,

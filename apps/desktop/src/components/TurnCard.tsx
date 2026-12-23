@@ -49,6 +49,7 @@ import { copyToClipboard } from '../lib/clipboard';
 import { estimateContextMenuHeight, messageMenuSections } from '../lib/contextMenu';
 import { composerFallback, findCodeBlockText, pointFromElement, selectElementText } from '../lib/fieldEdit';
 import { oversizedPrompt, promptChunks, promptPreview } from '../lib/promptLayout';
+import type { PromptFoldControls } from '../lib/promptFold';
 import { turnAnchorMessageId, turnAssistantAnchorMessageId } from '../lib/messageHistory';
 import {
   messageQuoteDraft,
@@ -220,8 +221,9 @@ function UserMessageText({
 /** Keep ordinary prompts intact for selection. Render oversized folded
  * prompts from a short prefix until expanded or searched. Whole-message
  * actions always use the original request. */
-function FoldablePrompt({ text, reveal, onResize, children, selectAll, messageId }: {
-  messageId?: string;
+function FoldablePrompt({ text, reveal, onResize, children, selectAll, request, folds }: {
+  request: TurnRequest | null;
+  folds?: PromptFoldControls;
   selectAll: Ref<() => void>;
   text: string;
   reveal: boolean;
@@ -232,22 +234,50 @@ function FoldablePrompt({ text, reveal, onResize, children, selectAll, messageId
   const body = useRef<HTMLDivElement>(null);
   const toggle = useRef<HTMLButtonElement>(null);
   const pending = useRef<{ previousTop?: number; select?: boolean } | null>(null);
-  const [expanded, setExpanded] = useState(false);
+  const scope = useMemo(() => Symbol(), [folds, text, request?.id, request?.createdAt,
+    request?.attachments, request?.images, request?.steered]);
+  const [opened, setOpened] = useState<symbol | null>(null);
+  const expanded = opened === scope;
   const [wrapped, setWrapped] = useState(false);
   const long = useMemo(() => oversizedPrompt(text) || text.trimEnd().split(/\r\n?|\n/, 13).length > 12, [text]);
   const foldable = !reveal && (long || wrapped);
   const folded = foldable && !expanded;
+
+  // Only replay a verified manual expansion. Never change the layout
+  // under a reader who interacted while that check was in flight.
+  const checking = useRef<AbortController | null>(null);
+  useLayoutEffect(() => {
+    const proof = request && folds?.restore(request);
+    if (!proof) return;
+    const stop = new AbortController();
+    checking.current = stop;
+    const cancel = () => stop.abort();
+    const timer = window.setTimeout(cancel, 750);
+    stop.signal.addEventListener('abort', () => {
+      window.clearTimeout(timer);
+      if (checking.current === stop) checking.current = null;
+    });
+    for (const event of ['pointerdown', 'wheel', 'touchstart', 'keydown']) {
+      window.addEventListener(event, cancel, { capture: true, passive: true, signal: stop.signal });
+    }
+    void proof.then(verified => {
+      if (verified && !stop.signal.aborted) setOpened(scope);
+      cancel();
+    }, cancel);
+    return cancel;
+  }, [folds, request, scope]);
 
   // A context-menu Select all must never silently select just the preview.
   useImperativeHandle(selectAll, () => () => {
     if (!body.current?.isConnected) return;
     if (folded && oversizedPrompt(text)) {
       pending.current = { select: true };
-      setExpanded(true);
+      checking.current?.abort();
+      setOpened(scope);
     } else {
       selectElementText(body.current, 'text');
     }
-  }, [folded, text]);
+  }, [folded, text, scope]);
 
   useLayoutEffect(() => {
     const node = body.current;
@@ -279,22 +309,24 @@ function FoldablePrompt({ text, reveal, onResize, children, selectAll, messageId
     onResize?.();
   }, [expanded, folded, onResize]);
 
-  function change(next: boolean) {
+  function change(next: boolean, manual = false) {
+    checking.current?.abort();
+    if (manual && request) folds?.change(request, next);
     const scroller = body.current?.closest<HTMLElement>('.workbench-scroll');
     const above = body.current && scroller && body.current.getBoundingClientRect().top < scroller.getBoundingClientRect().top;
     pending.current = { previousTop: !next && above ? toggle.current?.getBoundingClientRect().top : undefined };
-    setExpanded(next);
+    setOpened(next ? scope : null);
   }
 
   return (
     <>
-      <div id={id} data-find-message-id={messageId} className={`turn-bubble-text${folded ? ' is-folded' : ''}`}
+      <div id={id} data-find-message-id={reveal ? request?.id ?? undefined : undefined} className={`turn-bubble-text${folded ? ' is-folded' : ''}`}
         onFocusCapture={() => { if (folded) change(true); }}>
         <div ref={body}>{children(folded ? promptPreview(text) : text)}</div>
       </div>
       {foldable && (
         <button type="button" ref={toggle} className="turn-fold-toggle" data-quote-ignore="true"
-          aria-controls={id} aria-expanded={expanded} onClick={() => change(!expanded)}>
+          aria-controls={id} aria-expanded={expanded} onClick={() => change(!expanded, true)}>
           {expanded ? 'Show less' : 'Read more'}
         </button>
       )}
@@ -326,6 +358,7 @@ function TurnCardImpl({
   onSessionChipMenu,
   navigation,
   foldUserMessages = false,
+  promptFolds,
   detail = COMPACT,
   showSources = false,
   revealPrompts = false,
@@ -354,6 +387,7 @@ function TurnCardImpl({
   onSessionChipMenu?: (menu: SessionChipMenu) => void;
   navigation?: FileNavigation;
   foldUserMessages?: boolean;
+  promptFolds?: PromptFoldControls;
   detail?: TimelineDetail;
   showSources?: boolean;
   revealPrompts?: boolean;
@@ -627,7 +661,7 @@ function TurnCardImpl({
   const visibleText = history?.prompt ?? turn.request?.text;
   const content = visibleText && (foldUserMessages ? (
     <FoldablePrompt text={visibleText} reveal={revealPrompts} onResize={onPromptResize}
-      selectAll={history ? null : selectPrompt} messageId={revealPrompts ? turn.request?.id ?? undefined : undefined}>
+      selectAll={history ? null : selectPrompt} request={turn.request} folds={promptFolds}>
       {prompt}
     </FoldablePrompt>
   ) : (

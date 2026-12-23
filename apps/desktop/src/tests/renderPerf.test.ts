@@ -9,6 +9,8 @@ import * as background from '../lib/backgroundSessions';
 import * as nativeNotify from '../lib/nativeNotify';
 import * as sessionState from '../lib/sessionState';
 import * as sounds from '../lib/sounds';
+import * as recordings from '../lib/recordings';
+import { PromptFolds } from '../lib/promptFold';
 import * as workers from '../lib/workerTranscript';
 import { setFieldValue } from '../lib/fieldEdit';
 import { buildInboxModel } from '../lib/inbox';
@@ -386,4 +388,31 @@ it('moves keyboard focus across chat regions and announces only loaded prompt po
   await press('F6');
   expect(document.activeElement).toBe(field());
   expect(host.sidebar).not.toHaveBeenCalled();
+});
+
+it('does not rescan, rehash or remount opened prompts while typing and streaming', async () => {
+  const text = 'A long instruction\n'.repeat(72);
+  const digest = vi.spyOn(recordings, 'attachmentDigest');
+  const controls = vi.spyOn(PromptFolds.prototype, 'bind');
+  const reconcile = vi.spyOn(PromptFolds.prototype, 'reconcile');
+  await mount('side', false, {
+    messages: [userMessage(MESSAGE_ID, text, NOW), userMessage(CHILD_SESSION_ID, 'Working', NOW + 1)],
+  });
+  expect(digest).not.toHaveBeenCalled();
+  const button = one('.turn-fold-toggle');
+  await act(async () => button.click());
+  expect(button.textContent).toBe('Show less');
+  expect(digest).toHaveBeenCalledExactlyOnceWith(text);
+  digest.mockClear();
+  controls.mockClear();
+  reconcile.mockClear();
+  for (let i = 0; i < 16; i++) await delta('piece ' + i + ' ');
+  await edit('Still reading');
+  expect(controls).not.toHaveBeenCalled();
+  expect(digest).not.toHaveBeenCalled();
+  expect(reconcile).not.toHaveBeenCalled();
+  expect(one('.turn-fold-toggle')).toBe(button);
+  expect(button.textContent).toBe('Show less');
+  expect(one('.workbench-scroll').textContent).toContain('piece 15');
+  expect(field().value).toBe('Still reading');
 });

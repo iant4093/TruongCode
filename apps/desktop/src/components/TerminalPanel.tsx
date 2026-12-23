@@ -125,6 +125,7 @@ import { isWindowsPlatform } from '../lib/tray';
 import {
   selectionIntersectsTerminal, terminalSelection, windowsSelectionCopy, type TerminalSelection,
 } from '../lib/terminalSelection';
+import { TerminalSelectionKeys } from '../lib/terminalSelectionKeys';
 import { ariaKeyshortcuts, eventMatchesChords, type EffectiveKeymap } from '../lib/keymap';
 import {
   promptBindingFree, promptShortcut, terminalPrompts, type TerminalPrompts,
@@ -518,6 +519,7 @@ function TerminalPanelImpl({
   // The PTY must not receive a held Ctrl+C once an async copy clears the
   // selection, even if the next keydown arrives on the other split pane.
   const copyHeld = useRef<string | null>(null);
+  const [selectionKeys] = useState(() => new TerminalSelectionKeys());
   const pasteBlockedRef = useRef(pasteBlocked);
   const pendingPaste = useRef<PendingTerminalPaste | null>(null);
   const [pasteReview, setPasteReview] = useState<PendingTerminalPaste | null>(null);
@@ -1177,6 +1179,7 @@ function TerminalPanelImpl({
       });
       term.attachCustomKeyEventHandler((event) => {
         const code = event.code || event.key.toLowerCase();
+        if (event.type === 'keyup') selectionKeys.release(event.key);
         if (code === copyHeld.current && (event.type === 'keyup' || (event.type === 'keydown' && !event.repeat))) {
           copyHeld.current = null;
         }
@@ -1193,6 +1196,12 @@ function TerminalPanelImpl({
         // the app-level keydown handler and must not be typed into the shell.
         const mac = isMacPlatform();
         if (eventMatchesChords(event, toggleChordsRef.current, mac)) return false;
+        if (selectionKeys.press(event, runtime, ownerRef.current, actionRevision.current, () =>
+          !menuValueRef.current && !pendingPaste.current && !pasteBlockedRef.current &&
+          !!focusedTerminalInput(runtime, event.target))) {
+          event.preventDefault();
+          return false;
+        }
         const direction = promptShortcut(event, mac, keymapRef.current);
         if (direction && running() && !menuValueRef.current && !searchRef.current.open &&
             !pendingPaste.current && !pasteBlockedRef.current && runtime.prompts?.jump(direction)) {
@@ -1254,7 +1263,7 @@ function TerminalPanelImpl({
       // Measure once mounted (the pane is visible on creation).
       requestAnimationFrame(() => fitRuntime(key));
     },
-    [captureSelection, copySelection, findPress, fitRuntime, handleTerminalData, pasteFromClipboard, setNotice],
+    [captureSelection, copySelection, findPress, fitRuntime, handleTerminalData, pasteFromClipboard, selectionKeys, setNotice],
   );
 
   const startTab = useCallback(
@@ -2554,7 +2563,13 @@ function TerminalPanelImpl({
               aria-keyshortcuts={selected && terminalId && leader
                 ? ariaKeyshortcuts(leader.keymap.bindings.terminalLeader, leader.keymap.isMac)
                 : undefined}
-              onMouseDownCapture={(event) => beginContextPress(event, tab)}
+              onMouseDownCapture={(event) => {
+                const runtime = runtimesRef.current.get(tab.key);
+                if (runtime && event.button === 0 && !(mac && event.ctrlKey)) {
+                  selectionKeys.pointer(runtime.term, event.nativeEvent);
+                }
+                beginContextPress(event, tab);
+              }}
               onContextMenuCapture={(event) => openContextMenu(event, tab)}
               onMouseDown={(event) => {
                 if (event.button === 0 && (event.target as HTMLElement).closest('.terminal-overlay') === null) {
@@ -2843,7 +2858,8 @@ function TerminalPanelImpl({
             role="menuitem"
             className="terminal-menu-item"
             disabled={!menu.selection}
-            title={blockedHint ?? (isWindowsPlatform() ? 'Ctrl+C copies and clears a selection' : undefined)}
+            title={blockedHint ?? (isWindowsPlatform() ? 'Ctrl+C copies and clears a selection. ' : '') +
+              'Use Shift and the arrow keys to adjust a text selection.'}
             data-testid="terminal-menu-copy"
             onClick={() => handleMenuAction('copy')}
           >

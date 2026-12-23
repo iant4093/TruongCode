@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { TurnCard } from '../components/TurnCard';
 import { buildTurnsFromMessages } from '../lib/ledger';
 import { MESSAGE_ID, userMessage } from './fixtures';
@@ -49,5 +49,75 @@ it('keeps Read more below the folded prompt and sticks only Show less while expa
     act(() => root.unmount());
     container.remove();
     style.remove();
+  }
+});
+
+it('records only the reader’s explicit choice, never Find or focus-based reveals', async () => {
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const turn = buildTurnsFromMessages([userMessage(MESSAGE_ID, 'Long request\n'.repeat(28))])[0]!;
+  const folds = { restore: vi.fn(() => null), change: vi.fn() };
+  const noop = () => {};
+  const show = (revealPrompts: boolean) => act(() => root.render(createElement(TurnCard, {
+    turn, onSelectTool: noop, onForkHere: noop, onRewindHere: noop, onQuote: noop,
+    sessionLinks: new Map(), onOpenSessionLink: noop, foldUserMessages: true, promptFolds: folds, revealPrompts,
+  })));
+  const toggle = () => host.querySelector<HTMLButtonElement>('.turn-fold-toggle')!;
+  try {
+    await show(false);
+    await show(true);
+    expect(toggle()).toBeNull();
+    await show(false);
+    expect(toggle().textContent).toBe('Read more');
+    const content = host.querySelector<HTMLElement>('.turn-bubble-text')!;
+    content.tabIndex = 0;
+    act(() => content.focus());
+    expect(toggle().textContent).toBe('Show less');
+    expect(folds.change).not.toHaveBeenCalled();
+    act(() => toggle().click());
+    act(() => toggle().click());
+    expect(folds.change.mock.calls).toEqual([[turn.request, false], [turn.request, true]]);
+  } finally {
+    act(() => root.unmount());
+    host.remove();
+  }
+});
+
+it.each(['click', 'type', 'timeout', 'replace'])('rejects a delayed expansion after %s', async (kind) => {
+  vi.useFakeTimers();
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  let resolve!: (valid: boolean) => void;
+  const checked = new Promise<boolean>(done => { resolve = done; });
+  const folds = { restore: vi.fn((): Promise<boolean> | null => null).mockReturnValueOnce(checked), change: vi.fn() };
+  const noop = () => {};
+  const show = (content: string) => act(() => root.render(createElement(TurnCard, {
+    turn: buildTurnsFromMessages([userMessage(MESSAGE_ID, content.repeat(25))])[0]!,
+    onSelectTool: noop, onForkHere: noop, onRewindHere: noop, onQuote: noop, sessionLinks: new Map(),
+    onOpenSessionLink: noop, foldUserMessages: true, promptFolds: folds,
+  })));
+  const toggle = () => host.querySelector<HTMLButtonElement>('.turn-fold-toggle')!;
+  try {
+    await show('prompt\n');
+    expect(toggle().textContent).toBe('Read more');
+    if (kind === 'click') {
+      act(() => toggle().click());
+      act(() => toggle().click());
+    } else if (kind === 'type') {
+      host.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
+    } else if (kind === 'timeout') {
+      vi.advanceTimersByTime(1000);
+    } else {
+      await show('edited\n');
+    }
+    await act(async () => { resolve(true); });
+    expect(toggle().textContent).toBe('Read more');
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    act(() => root.unmount());
+    host.remove();
+    vi.useRealTimers();
   }
 });

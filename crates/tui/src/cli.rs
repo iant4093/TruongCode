@@ -828,6 +828,7 @@ pub async fn run(cli: Cli) -> i32 {
     let auto = cli.auto && cli.command.is_none();
     let command = cli.command.unwrap_or(Command::Tui(cli.interactive));
     if !matches!(&command, Command::Upgrade(_) | Command::Uninstall(_)) {
+        opencode_integrations::config::provider_roots::capture();
         init_logging();
     }
     // A launch can construct a runtime, terminal and agent in one call.

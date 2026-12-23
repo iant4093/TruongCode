@@ -72,16 +72,29 @@ impl ProviderTimeouts {
     }
 }
 
-pub(crate) fn http_client() -> Result<reqwest::Client, ProviderError> {
+pub(crate) fn http_client(
+    roots: Vec<reqwest::Certificate>,
+) -> Result<reqwest::Client, ProviderError> {
     // A 307/308 would otherwise forward the serialized conversation and
     // potentially custom auth headers to a server-selected endpoint.
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|_| ProviderError::Transport {
-            message: "Could not initialize the provider HTTP client.".into(),
-        })
+    let client = || {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(30))
+    };
+    // A bad launch-time certificate can only fall back to normal
+    // platform validation. No request has been sent at this point.
+    if roots.is_empty() {
+        client().build()
+    } else {
+        client()
+            .tls_certs_merge(roots)
+            .build()
+            .or_else(|_| client().build())
+    }
+    .map_err(|_| ProviderError::Transport {
+        message: "Could not initialize the provider HTTP client.".into(),
+    })
 }
 
 /// Numeric seconds only. Invalid hints fall back to local backoff. Saturate

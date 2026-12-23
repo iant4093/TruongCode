@@ -61,6 +61,34 @@ SELECT m.id,m.role,m.created_at,p.id,
 ";
 
 impl SqliteRepository {
+    /// True only for two handles sharing a connection. An independently
+    /// opened connection to the same database has incomparable revisions.
+    pub fn same_connection(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.connection, &other.connection)
+    }
+
+    /// Reject a pending search after an intervening write, including
+    /// replacement of a part that did not update the session timestamp.
+    /// Compare only on the same live repository (or one of its clones).
+    /// Never compare different connections or a pinned export snapshot.
+    /// This is an additional veto, not authority to display a message.
+    pub fn saved_search_revision(&self) -> Result<(i64, u64), StorageError> {
+        use std::sync::TryLockError;
+        // This check can run in the input loop. Discard the stale candidate
+        // instead of waiting behind a long repository operation.
+        let db = self.connection.try_lock().map_err(|error| match error {
+            TryLockError::Poisoned(_) => StorageError::LockPoisoned,
+            TryLockError::WouldBlock => StorageError::Io(std::io::ErrorKind::WouldBlock.into()),
+        })?;
+        if !db.is_autocommit() {
+            return Err(std::io::Error::other("search revision requires a live connection").into());
+        }
+        // data_version tracks commits from other connections, total_changes
+        // covers our own writes. A rolled-back local edit may also veto.
+        let external = db.query_row("PRAGMA main.data_version", [], |r| r.get(0))?;
+        Ok((external, db.total_changes()))
+    }
+
     /// Gate hydration when activating a saved search result. Use only on
     /// the reviewed_export snapshot for this session, then load from that
     /// same handle before dropping it. Never transfer this check to a new
@@ -585,5 +613,44 @@ mod tests {
         assert!(!snapshot().saved_replay_fits(id, Some(1)).unwrap());
         add(&db, id, Role::Assistant, vec![Part::text("newer")]);
         assert!(snapshot().saved_replay_fits(id, Some(1)).unwrap());
+    }
+    #[test]
+    fn search_revision_detects_same_owner_rewrites_from_either_connection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("recent.db");
+        let db = SqliteRepository::open(&path).unwrap();
+        let other = SqliteRepository::open(&path).unwrap();
+        let id = db
+            .create_session(&NewSession::new("home", "model"))
+            .unwrap()
+            .id;
+        let mut message = add(&db, id, Role::User, vec![Part::text("one")]);
+        let expected = owner(&db, id);
+        let snap = SqliteRepository::reviewed_export(&path, "home", &expected)
+            .unwrap()
+            .unwrap();
+        assert!(snap.saved_search_revision().is_err());
+        assert!(!db.same_connection(&snap));
+        assert!(!db.same_connection(&other));
+        assert!(db.same_connection(&db.clone()));
+        let first = db.saved_search_revision().unwrap();
+        assert_eq!(db.clone().saved_search_revision().unwrap(), first);
+        message.parts[0] = Part::text("two");
+        other.save_message(&message).unwrap();
+        let second = db.saved_search_revision().unwrap();
+        assert_ne!(second.0, first.0);
+        assert_eq!(second.1, first.1);
+        assert_eq!(owner(&db, id), expected);
+        message.parts[0] = Part::text("one");
+        db.clone().save_message(&message).unwrap();
+        let last = db.saved_search_revision().unwrap();
+        assert!(last.1 > second.1);
+        assert_eq!(owner(&db, id), expected);
+        let held = db.lock().unwrap();
+        assert!(
+            matches!(db.saved_search_revision(),Err(StorageError::Io(error)) if error.kind()==std::io::ErrorKind::WouldBlock)
+        );
+        drop(held);
+        assert_eq!(db.saved_search_revision().unwrap(), last);
     }
 }

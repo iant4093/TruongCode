@@ -2912,17 +2912,27 @@ fn build_provider(
     workspace_root: &Path,
     anthropic_thinking_titles: bool,
 ) -> Arc<dyn Provider> {
+    let roots = opencode_integrations::config::provider_roots::for_provider(
+        &provider.base_url,
+        Some(workspace_root),
+    );
     match provider.kind {
         ProviderKind::Anthropic => Arc::new(
-            AnthropicProvider::new(AnthropicConfig::new(provider.base_url.clone(), api_key))
-                .with_provider_id(&provider.id)
-                .with_thinking_titles(anthropic_thinking_titles),
+            AnthropicProvider::with_tls_roots(
+                AnthropicConfig::new(provider.base_url.clone(), api_key),
+                roots,
+            )
+            .with_provider_id(&provider.id)
+            .with_thinking_titles(anthropic_thinking_titles),
         ),
         ProviderKind::OpenAiCompat => Arc::new(
-            OpenAiCompatProvider::new(OpenAiCompatConfig {
-                base_url: provider.base_url.clone(),
-                api_key: api_key.to_owned(),
-            })
+            OpenAiCompatProvider::with_tls_roots(
+                OpenAiCompatConfig {
+                    base_url: provider.base_url.clone(),
+                    api_key: api_key.to_owned(),
+                },
+                roots,
+            )
             .with_provider_id(&provider.id)
             .with_model_aliases(&provider.model_aliases)
             .with_cache_workspace(workspace_root),

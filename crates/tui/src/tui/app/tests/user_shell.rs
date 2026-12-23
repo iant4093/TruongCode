@@ -330,3 +330,45 @@ async fn manual_shell_rechecks_new_rules_and_literals_before_grant_and_before_la
     provider.shutdown();
     assert!(launched.is_empty(), "unexpected launch state {launched:?}");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn local_shell_protects_rotated_short_values_after_grant() {
+    use opencode_integrations::env_secrets::{EnvSecretScope, EnvSecretStore};
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config("[permissions]\nbash=\"ask\"\n");
+    let mut host = test_host(&fixture).await;
+    let store = EnvSecretStore::from_paths(&host.runtime.loaded.paths);
+    let set = |value: &str| {
+        store
+            .set(
+                &fixture.workspace,
+                "TC_LOCAL_PIN",
+                value,
+                EnvSecretScope::Project,
+            )
+            .unwrap();
+    };
+    set("4v9F");
+    #[cfg(unix)]
+    let command = r#"echo code=$TC_LOCAL_PIN"#;
+    #[cfg(windows)]
+    let command = "echo code=%TC_LOCAL_PIN%";
+    submit_draft(&mut host, &format!("!{command}")).await;
+    answer_read_prompt(&mut host, command, 'x').await;
+    host_key_plain(&mut host, KeyCode::Char('y')).await;
+    // On the current-thread runtime this happens before the newly
+    // unblocked shell can poll again and resolve its launch environment.
+    set("1tP7");
+    let notice = finish_local_command(&mut host).await;
+    assert!(!notice.contains("1tP7") && !notice.contains("4v9F"));
+    assert!(notice.contains("code=***"));
+    assert!(host
+        .runtime
+        .repository
+        .load_messages(host.session_id)
+        .unwrap()
+        .is_empty());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

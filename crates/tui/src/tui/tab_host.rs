@@ -125,7 +125,7 @@ impl Host {
         Ok(rows)
     }
 
-    fn protect_tab_titles(&mut self) {
+    pub(super) fn protect_tab_titles(&mut self) {
         let guard = super::Guard::new(&self.runtime, &self.secret_store);
         let safe = |title: &str| guard.as_ref().is_ok_and(|g| g.safe(title));
         self.state.tabs.redact_titles(safe);

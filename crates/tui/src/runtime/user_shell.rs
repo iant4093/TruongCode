@@ -281,11 +281,9 @@ impl super::Runtime {
         )?;
         // The command becomes the permission target. Require variable names
         // instead of exposing a saved literal in a permission request.
-        let mut secrets = EnvSecretStore::from_paths(&self.loaded.paths)
+        let secrets = EnvSecretStore::from_paths(&self.loaded.paths)
             .redaction_values(&config.workspace_root)
             .map_err(|_| "Cannot verify the workspace secret store. Command not run.")?;
-        secrets.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        secrets.dedup();
         let ctx = ToolContext {
             session_id: session,
             message_id: Uuid::new_v4(),
@@ -338,32 +336,22 @@ impl super::Runtime {
                     tracker.clear();
                 },
             );
+            let execute = opencode_tools::bash::with_local_display(execute, secrets, sanitize);
             let result = tokio::select! {
                 biased;
                 _ = ctx.cancel.cancelled() => Err(ToolError::Cancelled),
                 result = execute => result,
             };
-            format_result(result, &secrets)
+            format_result(result)
         });
         Ok(PreparedShell { access, execute })
     }
 }
 
-fn format_result(
-    result: Result<ToolOutput, ToolError>,
-    secrets: &[String],
-) -> Result<ShellResult, &'static str> {
+fn format_result(result: Result<ToolOutput, ToolError>) -> Result<ShellResult, &'static str> {
     match result {
         Ok(output) => {
-            let mut content = sanitize(&output.content);
-            // Also cover short values below the shared model-facing threshold
-            // and secrets reconstructed when terminal controls are stripped.
-            for value in secrets.iter().filter(|value| !value.is_empty()) {
-                if content.contains(value) {
-                    content = content.replace(value, "***");
-                }
-            }
-            let mut lines = content.lines();
+            let mut lines = output.content.lines();
             let mut message = String::from("Local shell");
             for line in lines.by_ref().take(120) {
                 message.push('\n');

@@ -111,20 +111,24 @@ impl<'a> VisibleText<'a> {
     }
 }
 
+pub(super) fn synthetic_prompt(text: &str) -> bool {
+    // The terminal presents sent files as generated prompt rows.
+    // Skip even old labels evicted from the thumbnail cache.
+    let value = text.trim();
+    let attachment = matches!(
+        value,
+        "[image]" | "[PDF]" | "[audio]" | "[video]" | "[recording]"
+    ) || (["[image: ", "[PDF: ", "[audio: ", "[video: ", "[recording: "]
+        .iter()
+        .any(|prefix| value.starts_with(prefix))
+        && value.ends_with(']'));
+    attachment || opencode_core::agent::contains_background_result(value)
+}
+
 fn text_part(entry: &TranscriptEntry) -> Option<(&'static str, &str)> {
     match entry {
         TranscriptEntry::User { text } => {
-            // The terminal presents sent files as generated prompt rows.
-            // Skip even old labels evicted from the thumbnail cache.
-            let value = text.trim();
-            let attachment = matches!(
-                value,
-                "[image]" | "[PDF]" | "[audio]" | "[video]" | "[recording]"
-            ) || (["[image: ", "[PDF: ", "[audio: ", "[video: ", "[recording: "]
-                .iter()
-                .any(|prefix| value.starts_with(prefix))
-                && value.ends_with(']'));
-            if attachment || opencode_core::agent::contains_background_result(value) {
+            if synthetic_prompt(text) {
                 return None;
             }
             Some(("user", text))

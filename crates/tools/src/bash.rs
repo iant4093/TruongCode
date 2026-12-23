@@ -69,6 +69,7 @@ use crate::path_guard::guard_workspace_path;
 tokio::task_local! {
     static FOREGROUND_LAUNCH: Box<dyn Fn() + Send + Sync>;
     static FOREGROUND_ACCESS: Box<dyn Fn() -> bool + Send + Sync>;
+    static DISPLAY_VALUES: std::cell::RefCell<Vec<String>>;
 }
 
 /// Build the exact target shared by the tool and the final local approval
@@ -104,6 +105,39 @@ pub async fn with_checked_foreground_launch<F: std::future::Future>(
 ) -> F::Output {
     FOREGROUND_ACCESS
         .scope(Box::new(current), with_foreground_launch(execute, started))
+        .await
+}
+
+/// Mask literal shell secrets in the local user's final presentation.
+/// Keep both the pre-approval set and the exact values injected by this
+/// invocation. The store can change again before the child exits, and
+/// stripping terminal controls can rejoin a value. Never attach the
+/// values to a tool, an event, a log entry or the result metadata.
+pub async fn with_local_display(
+    execute: impl std::future::Future<Output = Result<ToolOutput, ToolError>>,
+    submitted: Vec<String>,
+    sanitize: fn(&str) -> String,
+) -> Result<ToolOutput, ToolError> {
+    DISPLAY_VALUES
+        .scope(std::cell::RefCell::new(submitted), async move {
+            let mut output = execute.await?;
+            let mut values = DISPLAY_VALUES.with(std::cell::RefCell::take);
+            // Match what the user can see, even for a tab or control in a
+            // stored value. Preserve each original literal as well.
+            let cleaned: Vec<_> = values
+                .iter()
+                .filter(|value| value.chars().any(char::is_control))
+                .map(|value| sanitize(value))
+                .collect();
+            values.extend(cleaned);
+            let shown = sanitize(&output.content);
+            output.content = if values.is_empty() {
+                shown
+            } else {
+                Redactor::redact_literals(&shown, values)
+            };
+            Ok(output)
+        })
         .await
 }
 
@@ -412,6 +446,7 @@ impl Tool for BashTool {
         // (possibly stale) value unredacted.
         let injected: Vec<String> = secrets.values().cloned().collect();
         let redactor = self.output_redactor(&injected)?;
+        let _ = DISPLAY_VALUES.try_with(|values| values.borrow_mut().extend(injected));
 
         // Supply the real session to both PTY and piped children. Do this
         // after redactor construction so ordinary session IDs remain visible.

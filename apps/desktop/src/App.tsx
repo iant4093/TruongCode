@@ -637,6 +637,7 @@ import { stepFindIndex } from './lib/find';
 import { createTranscriptScanner, type FindOverlayRect, type FindPoint, type FindPreview } from './lib/findDom';
 import { captureFindPosition, restoreFindPosition, type FindPosition } from './lib/findPosition';
 import { TranscriptPlaces } from './lib/transcriptPlace';
+import { PromptFolds } from './lib/promptFold';
 import {
   HARD_MAX_OPEN_TABS,
   MAX_CLOSED_TABS,
@@ -2306,6 +2307,7 @@ export function App() {
   const archiveReplay = useRef<ArchiveBatch | null>(null);
   const sectionToast = useRef<{ token: number; id: number } | null>(null);
   const [transcriptPlaces] = useState(() => new TranscriptPlaces());
+  const [promptFolds] = useState(() => new PromptFolds());
   const [diagnosticHistory] = useState(() => new DiagnosticHistory());
   useEffect(() => () => diagnosticHistory.clear(), [diagnosticHistory]);
   const panelClosedAt = useRef<number | null>(null);
@@ -2728,10 +2730,16 @@ export function App() {
         next = { ...next, transcriptFrame: previous.transcriptFrame + 1 };
       }
       lastSessionKeyRef.current = null;
+      promptFolds.reconcile(next.board);
     } else if (next.findOpen || next.messageNavAnnouncement?.turnId) {
       transcriptPlaces.cancel();
     } else if (next.pendingSessionId || next.workspaceBusy || (next.navigating && !previous.navigating) || next.followLatest) {
       transcriptPlaces.cancelRestore();
+    }
+    if (previous.preferences.foldUserMessages && !next.preferences.foldUserMessages) promptFolds.clear();
+    else if (!changedOwner && previous.board.turns !== next.board.turns &&
+        (next.board.turns.length < previous.board.turns.length || previous.board.activeSession !== next.board.activeSession)) {
+      promptFolds.reconcile(next.board);
     }
     if (next.quickMatch && (changedOwner || (!next.findOpen && !(next.paletteOpen && next.paletteMode === 'quick')))) {
       next = { ...next, quickMatch: undefined };
@@ -11045,6 +11053,7 @@ export function App() {
       for (const id of survivors) removedIds.delete(id);
       const removed = [...removedIds];
       transcriptPlaces.forget(workspace, removed);
+      promptFolds.forget(workspace, removed);
       directSteers.clear(removedIds);
       syncWithdrawals();
       setSteerRecoveries(directSteers.recovery);
@@ -15793,7 +15802,10 @@ export function App() {
       return;
     }
     const board = stateFromSnapshot(snapshot, undefined, { fresh: true });
-    if (board.activeSessionId) transcriptPlaces.forget(board.workspacePath, [board.activeSessionId]);
+    if (board.activeSessionId) {
+      transcriptPlaces.forget(board.workspacePath, [board.activeSessionId]);
+      promptFolds.forget(board.workspacePath, [board.activeSessionId]);
+    }
     const nextDraft = draftForSession(board.activeSessionId);
     lastResyncAtRef.current = Date.now();
     lastTurnCountRef.current = 0;
@@ -19912,6 +19924,12 @@ export function App() {
   // the previous per-render walk over every turn/block/tool (~0.2 ms at 1,000
   // turns on every render); the effect re-runs on the same transcript changes.
   const contentRevision = turns;
+  const promptGeneration = state.composerOwner;
+  const foldControls = useMemo(() => promptFolds.bind(() => {
+    const current = ref.current;
+    return current.composerOwner === promptGeneration && current.phase === 'ready' && !current.setupReconfigure &&
+      current.view === 'workbench' && current.preferences.foldUserMessages ? current.board : null;
+  }), [promptFolds, promptGeneration]);
 
   // T27: context-menu modules (edit/link/message menus) emit toasts through a
   // tiny bridge; forward them to the existing toast stack (one subscription).
@@ -21797,6 +21815,7 @@ export function App() {
                           onSessionChipMenu={handleSessionChipMenu}
                           navigation={fileNavigation}
                           foldUserMessages={state.preferences.foldUserMessages}
+                          promptFolds={foldControls}
                           detail={transcriptDetail}
                           showSources={state.preferences.showSources}
                           revealPrompts={state.findOpen}

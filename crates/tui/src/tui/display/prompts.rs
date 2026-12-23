@@ -3,6 +3,10 @@
 use super::super::state::{AppState, NoticeKind, TranscriptEntry};
 
 impl AppState {
+    pub(in crate::tui) fn would_fold(text: &str) -> bool {
+        text.len() > 1024 || text.lines().nth(8).is_some()
+    }
+
     pub(in crate::tui) fn long_prompt(&self, index: usize) -> bool {
         if !self.view.fold_prompts {
             return false;
@@ -12,7 +16,7 @@ impl AppState {
         };
         // Bound the line count check. Even multi-megabyte unbroken input
         // must reach the folded branch before any wrapping or scanning.
-        (text.len() > 1024 || text.lines().nth(8).is_some()) && !self.media_history.contains(index)
+        Self::would_fold(text) && !self.media_history.contains(index)
     }
 
     pub(in crate::tui) fn prompt_folded(&self, index: usize) -> bool {

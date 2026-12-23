@@ -38,6 +38,16 @@ function locate(turns: readonly TurnView[], id: string) {
   return { index, started: turn.startedAt, request: !!turn.request };
 }
 
+// Prompt folds share the same display and durable-turn checks as scroll anchors.
+export {
+  key as transcriptKey,
+  owner as transcriptOwner,
+  sameOwner as sameTranscriptOwner,
+  locate as locateTurn,
+  type Board as TranscriptBoard,
+  type Owner as TranscriptOwner,
+};
+
 /** In-memory reading positions. Only IDs, times and geometry outlive a
  * display switch. Never keep a message, rendered node or pixel scrollback. */
 export class TranscriptPlaces {

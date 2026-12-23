@@ -5324,6 +5324,90 @@ max_output=2048
 }
 
 #[test]
+fn saved_message_search_is_explicit_and_never_prints_other_chats_to_scrollback() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        } else {
+            term.wait("\x1b[?25h");
+        }
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let local = canonicalize_workspace(&paths.workspace_root).unwrap();
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let other = db
+            .create_session(
+                &NewSession::new(normalize_path(&local), "fixture").with_title("SECOND_CHAT"),
+            )
+            .unwrap();
+        for (role, text) in [
+            (Role::User, "EARLIER_HIDDEN_MESSAGE"),
+            (Role::Assistant, "lunar phrase SAVED_HIT_BODY"),
+        ] {
+            db.append_message(&Message::text(other.id, role, text, other.created_at))
+                .unwrap();
+        }
+        let saved = db.load_messages(other.id).unwrap();
+        term.send(if mini { b"\x12" } else { b"\x0c" });
+        term.wait("sessions ·");
+        term.wait("\x1b[?25l");
+        // The regular footer may retain the "Ctrl+" prefix at exactly
+        // its previous column. Check both sizes on a complete repaint.
+        for rows in [31, 30] {
+            term.resize(rows, 120);
+            term.wait("sessions ·");
+            term.wait("Ctrl+G");
+            term.wait("\x1b[?25l");
+        }
+        term.send(b"\x07");
+        term.wait("Enter Search");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[200~LUNAR PHRASE\x1b[201~\r");
+        // Ratatui skips unchanged spaces in a differential write.
+        term.wait("LUNAR\x1b[4;23HPHRASE▏");
+        term.wait("\x1b[?25l");
+        assert!(!String::from_utf8_lossy(&term.bytes[..term.mark]).contains("SAVED_HIT_BODY"));
+        term.send(b"\r\r");
+        term.wait("SAVED_HIT_BODY");
+        term.wait("\x1b[9;15H");
+        term.wait("1 of 1");
+        term.wait("\x1b[?25l");
+        // A buffered second Enter cannot visit a row until it was visible.
+        term.send(b"\r");
+        term.wait("\x1b[?25h");
+        term.resize(26, 103);
+        term.wait_for_draft_frame("SAVED_HIT_BODY");
+        term.shutdown();
+        assert_eq!(db.load_messages(other.id).unwrap(), saved);
+        let primary = Pty::primary(&term.bytes);
+        for marker in [
+            "LUNAR PHRASE",
+            "LUNAR",
+            "PHRASE",
+            "SECOND_CHAT",
+            "SAVED_HIT_BODY",
+            "Find in saved messages",
+        ] {
+            assert!(!primary.contains(marker), "{primary}");
+        }
+        if mini {
+            assert!(!String::from_utf8_lossy(&term.bytes).contains("EARLIER_HIDDEN_MESSAGE"));
+        }
+    }
+}
+
+#[test]
 fn terminal_session_scope_keeps_the_filter_and_requires_a_fresh_visible_local_choice() {
     for mini in [true, false] {
         let root = tempfile::tempdir().unwrap();

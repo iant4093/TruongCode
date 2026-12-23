@@ -206,6 +206,7 @@ fn trace_window(stage: &'static str) {
 /// (for example a malformed config at compile time); runtime/config/auth
 /// problems are surfaced to the frontend through `bootstrap` instead.
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    opencode_integrations::config::provider_roots::capture();
     let builder = tauri::Builder::default();
     #[cfg(windows)]
     let builder = system_tray::attach(builder);

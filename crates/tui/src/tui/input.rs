@@ -341,6 +341,9 @@ impl AppState {
         // Legacy terminals encode held Ctrl+U as new presses. It must
         // not fall through from Undo Turn into file-only undo on the
         // first key after the host has committed the reviewed changes.
+        if submits && self.history_barrier && self.find_focus.is_some() && self.overlay.is_none() {
+            return Vec::new();
+        }
         if self.history_barrier
             && self.overlay.is_none()
             && self.prompt_available()
@@ -367,6 +370,9 @@ impl AppState {
             if self.discard_inline_credentials() {
                 return Vec::new();
             }
+        }
+        if self.saved_search.is_some() && self.prompt_available() {
+            return self.saved_search_key(key);
         }
         if leader {
             return self.leader_key(key);
@@ -2487,6 +2493,15 @@ impl AppState {
             return Vec::new();
         };
         pins.disarm();
+        if matches!(key.code, KeyCode::Char('g' | 'G'))
+            && key.modifiers == KeyModifiers::CONTROL
+            && action.is_browse()
+        {
+            if key.kind == KeyEventKind::Press {
+                self.open_saved_search();
+            }
+            return Vec::new();
+        }
         if matches!(key.code, KeyCode::Char('a' | 'A'))
             && key.modifiers == KeyModifiers::CONTROL
             && key.kind == KeyEventKind::Press

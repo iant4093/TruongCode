@@ -28,61 +28,6 @@ pub enum ImportError {
     Selection,
 }
 
-// Advertise only local files. Windows network paths and device aliases
-// may cause observable side effects even on a metadata lookup.
-#[cfg(windows)]
-fn local_disk(path: &Path) -> bool {
-    use std::{
-        os::windows::fs::MetadataExt,
-        path::{Component, Prefix},
-    };
-    let mut parts = path.components();
-    if !matches!(parts.next(),Some(Component::Prefix(p)) if matches!(p.kind(),Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
-    {
-        return false;
-    }
-    if !parts.all(|part| match part {
-        Component::Normal(name) => {
-            let Some(name) = name.to_str() else {
-                return false;
-            };
-            let stem = name
-                .split('.')
-                .next()
-                .unwrap_or_default()
-                .trim_end()
-                .to_ascii_uppercase();
-            !name.contains([':', '\\', '/', '\0'])
-                && !name.ends_with(['.', ' '])
-                && !matches!(
-                    stem.as_str(),
-                    "CON" | "AUX" | "PRN" | "NUL" | "CONIN$" | "CONOUT$"
-                )
-                && !stem
-                    .strip_prefix("LPT")
-                    .or_else(|| stem.strip_prefix("COM"))
-                    .is_some_and(|n| {
-                        matches!(
-                            n,
-                            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-                        )
-                    })
-        }
-        Component::RootDir | Component::CurDir | Component::ParentDir => true,
-        _ => false,
-    }) {
-        return false;
-    }
-    let parents: Vec<_> = path
-        .ancestors()
-        .skip(1)
-        .filter(|p| p.file_name().is_some())
-        .collect();
-    parents.into_iter().rev().all(|p| {
-        std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && m.file_attributes() & 0x400 == 0)
-    })
-}
-
 /// Read only the chosen file. Do not block on devices, pipes or a swapped
 /// link, and enforce the byte budget even if the file grows after opening.
 pub fn read_source(path: &Path) -> Result<Zeroizing<String>, ImportError> {
@@ -90,7 +35,7 @@ pub fn read_source(path: &Path) -> Result<Zeroizing<String>, ImportError> {
         return Err(ImportError::Unreadable);
     }
     #[cfg(windows)]
-    if !local_disk(path) {
+    if !super::fs_util::local_disk(path) {
         return Err(ImportError::Unreadable);
     }
     let meta = std::fs::symlink_metadata(path).map_err(|_| ImportError::Unreadable)?;

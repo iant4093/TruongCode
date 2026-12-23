@@ -70,6 +70,7 @@ mod move_session;
 mod palette;
 mod reference;
 mod review_chat;
+mod saved_search;
 mod session_images;
 mod session_settings;
 mod settings;
@@ -132,6 +133,11 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     let prior_pointer = std::mem::take(&mut state.question_pointer);
     state.painted_tool = None;
     state.painted_delete = None;
+    if state.current_saved_search().is_none() {
+        state.saved_search = None;
+    } else if let Some(panel) = &mut state.saved_search {
+        panel.painted = false;
+    }
     if let Some(menu) = &mut state.agent_menu {
         menu.painted = false;
     }
@@ -541,6 +547,16 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState, prior_question: Option<Que
     if modals.delete_visible {
         state.mark_delete_frame();
     }
+    if let Some(panel) = &mut state.saved_search {
+        if viewport
+            .as_ref()
+            .is_some_and(|view| view.width != state.transcript_width)
+        {
+            panel.reset("");
+        } else {
+            panel.painted = modals.saved_ready;
+        }
+    }
     if let Some(view) = &mut state.local_scope {
         view.painted = modals.local_session;
     }
@@ -627,6 +643,7 @@ struct ModalLayout {
     agent_page: Option<usize>,
     painted_skill: Option<usize>,
     local_session: Option<uuid::Uuid>,
+    saved_ready: bool,
     file_path: Option<FilePaint>,
     navigation: Option<super::find::Selection>,
     tabs: Option<tab_strip::Projection>,
@@ -663,6 +680,7 @@ fn draw_frame(
                 agent_page: None,
                 painted_skill: None,
                 local_session: None,
+                saved_ready: false,
                 file_path: None,
                 tabs: None,
                 navigation: None,
@@ -2406,6 +2424,10 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
                 add_key_hint(&mut spans, "y / Enter", "confirm", theme);
                 add_key_hint(&mut spans, "Esc", "cancel", theme);
             }
+            SessionAction::Browse if state.saved_search.is_some() => {
+                add_key_hint(&mut spans, "Ctrl+U", "clear", theme);
+                add_key_hint(&mut spans, "Esc", "back", theme);
+            }
             SessionAction::Browse if sessions.is_empty() => {
                 if state.can_change_session_scope() {
                     add_key_hint(&mut spans, "Ctrl+A", "all projects", theme);
@@ -2415,6 +2437,9 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             }
             SessionAction::Browse => {
                 add_key_hint(&mut spans, "Enter", "open", theme);
+                if state.can_change_session_scope() && state.mini_replay != Some(0) {
+                    add_key_hint(&mut spans, "Ctrl+G", "messages", theme);
+                }
                 if state.can_change_session_scope() {
                     add_key_hint(&mut spans, "Ctrl+A", "all projects", theme);
                 }
@@ -3475,11 +3500,17 @@ fn render_modal_overlays(
     let mut agent_page = None;
     let mut painted_skill = None;
     let mut local_session = None;
+    let mut saved_ready = false;
     let mut delete_visible = false;
     match &state.overlay {
         Overlay::Model { selected } => models::render_picker(frame, area, state, *selected, theme),
         Overlay::Sessions { .. } => {
-            local_session = render_session_picker(frame, area, state, theme, &mut delete_visible)
+            if let Some(panel) = state.current_saved_search() {
+                saved_ready = saved_search::draw(frame, panel, theme);
+            } else {
+                local_session =
+                    render_session_picker(frame, area, state, theme, &mut delete_visible)
+            }
         }
         Overlay::Credentials(form) if state.credential_owner() => {
             credentials::draw(frame, area, form, theme)
@@ -3599,6 +3630,7 @@ fn render_modal_overlays(
         agent_page,
         painted_skill,
         local_session,
+        saved_ready,
         file_path: None,
         navigation,
         tabs: None,

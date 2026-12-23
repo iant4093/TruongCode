@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import type { AgentEvent, WorkspaceSnapshot } from '../contract';
+import * as recordings from '../lib/recordings';
 import { resolveQuoteSelection } from '../lib/messageQuotesDom';
 import { enqueuePrompt, loadQueueStore, queueForSession, saveQueueStore } from '../lib/followups';
 import { loadPreferences, PREFS_STORAGE_KEY, type UiPreferences } from '../lib/preferences';
@@ -914,4 +915,37 @@ it('isolates a final native animation frame if the user switches tabs during Jum
   await click('[role="tab"][data-tab-id="tab-0"]');
   expect(get('.workbench-scroll')).toBe(target);
   expect(get('.jump-latest')).toBeNull();
+});
+
+it('returns to a verified open prompt in its original chat and honors a changed folding preference', async () => {
+  const digest = vi.spyOn(recordings, 'attachmentDigest');
+  await readerTabs();
+  const visit = async (index: number) => {
+    await click('[role="tab"][data-tab-id="tab-' + index + '"]');
+    await act(async () => { await Promise.all(digest.mock.results.map(result => result.value)); });
+  };
+  const toggle = () => get('.turn-fold-toggle');
+  await click('.turn-fold-toggle');
+  expect(toggle().textContent).toBe('Show less');
+  await visit(1);
+  // The fixture deliberately reuses the same message ID and text.
+  expect(toggle().textContent).toBe('Read more');
+  await visit(0);
+  expect(toggle().textContent).toBe('Show less');
+  for (const enabled of [false, true]) {
+    await key('o', { code: 'KeyO', ctrlKey: true });
+    await type('.palette-search-input', 'wrap code');
+    await click('.palette-setting-row[aria-label="Wrap code blocks"]');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await click('[role="switch"][aria-label="Collapse long messages"]');
+    await click('.settings-back-link');
+    expect(loadPreferences().foldUserMessages).toBe(enabled);
+    if (!enabled) expect(toggle()).toBeNull();
+    else expect(toggle().textContent).toBe('Read more');
+  }
+  await visit(1);
+  await visit(0);
+  expect(toggle().textContent).toBe('Read more');
+  expect(digest).toHaveBeenCalledTimes(2);
+  expect(JSON.stringify(localStorage)).not.toContain('Line 13');
 });

@@ -240,8 +240,14 @@ pub struct OpenAiCompatProvider {
 impl OpenAiCompatProvider {
     /// Build a provider with the production retry policy.
     pub fn new(config: OpenAiCompatConfig) -> Self {
+        Self::with_tls_roots(config, Vec::new())
+    }
+
+    /// Use host-provided extra certificate roots alongside platform trust.
+    /// Only the embedding application may choose them.
+    pub fn with_tls_roots(config: OpenAiCompatConfig, roots: Vec<reqwest::Certificate>) -> Self {
         Self {
-            client: http_client(),
+            client: http_client(roots),
             timeouts: ProviderTimeouts::default(),
             config,
             provider_id: "openai_compat".to_owned(),

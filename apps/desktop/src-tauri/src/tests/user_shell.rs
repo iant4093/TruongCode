@@ -123,3 +123,54 @@ async fn local_shell_approval_expires_with_the_agent_policy_archive_or_directory
     assert_eq!(provider.request_count(), 0);
     provider.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_shell_protects_new_short_values_set_during_approval() {
+    use opencode_integrations::env_secrets::{EnvSecretScope, EnvSecretStore};
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let global = &fixture.paths.global_config;
+    std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+    std::fs::write(global, "[permissions]\nshell=\"ask\"\n").unwrap();
+    let (host, _) = start_runtime(&fixture).await;
+    let row = host.new_session().await.unwrap().session;
+    let key = workspace_key(&fixture.workspace);
+    let caller = host.clone();
+    let worker = tokio::spawn(async move {
+        #[cfg(windows)]
+        let command = "echo marker=%TC_LATE_VALUE%";
+        #[cfg(unix)]
+        let command = "echo marker=$TC_LATE_VALUE";
+        caller
+            .run_session_shell(&row.id.to_string(), &key, command.into(), Uuid::new_v4())
+            .await
+    });
+    let approval = wait_for_pending_permission(&host).await;
+    assert_eq!(approval.session_id, row.id);
+    EnvSecretStore::from_paths(&fixture.paths)
+        .set(
+            &fixture.workspace,
+            "TC_LATE_VALUE",
+            "z8V2",
+            EnvSecretScope::Project,
+        )
+        .unwrap();
+    assert!(host
+        .reply_permission(&approval.id.to_string(), PermissionDecision::Allow)
+        .await
+        .unwrap());
+    let result = tokio::time::timeout(EVENT_TIMEOUT, worker)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(result.success);
+    assert!(!result.output.contains("z8V2"));
+    assert!(result.output.contains("marker=***"));
+    assert!(host.pending_permissions().await.is_empty());
+    let repo = SqliteRepository::open(import_file_path(&fixture)).unwrap();
+    assert!(repo.load_messages(row.id).unwrap().is_empty());
+    assert_eq!(provider.request_count(), 0);
+    host.shutdown().await;
+    provider.shutdown().await;
+}

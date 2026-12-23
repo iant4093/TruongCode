@@ -174,6 +174,36 @@ fn too_large(limit: u64) -> io::Error {
     )
 }
 
+/// Read a launch-time trust file through the same non-following
+/// directories as Settings. Verify the canonical name still identifies
+/// this single-link file before retaining any of its bytes.
+pub(in crate::config) fn read_trust_file(
+    path: &Path,
+    limit: u64,
+) -> io::Result<(std::path::PathBuf, String)> {
+    if !path.is_absolute()
+        || path.components().count() > 96
+        || path.components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(invalid());
+    }
+    #[cfg(windows)]
+    if !super::local_disk(path) {
+        return Err(invalid());
+    }
+    let open = |p: &Path| {
+        Directory::open(p.parent().ok_or_else(invalid)?)?
+            .file(p.file_name().ok_or_else(invalid)?, false)
+    };
+    let file = open(path)?;
+    let id = file_id(&file)?;
+    let canonical = path.canonicalize()?;
+    if file_id(&open(&canonical)?)? != id {
+        return Err(invalid());
+    }
+    Ok((canonical, read_text(file, limit)?))
+}
+
 fn read_text(file: File, limit: u64) -> io::Result<String> {
     if check_file(&file)?.len() > limit {
         return Err(too_large(limit));

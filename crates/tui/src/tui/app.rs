@@ -115,6 +115,8 @@ mod model_host;
 mod pins_host;
 #[path = "rewind_host.rs"]
 mod rewind_host;
+#[path = "saved_search_host.rs"]
+mod saved_search_host;
 #[path = "search_host.rs"]
 mod search_host;
 #[path = "session_control.rs"]
@@ -218,6 +220,7 @@ impl Drop for TurnReply {
 /// Results sent back from background turn / compaction tasks.
 enum Background {
     SessionControl(Box<session_control::Request>),
+    SavedSearch(Box<saved_search_host::Reply>),
     GitDiff(Box<git_diff_host::Reply>),
     Rewind(rewind_host::Reply),
     ProjectWorktrees(Box<workspace_host::ProjectReply>),
@@ -357,6 +360,7 @@ pub(crate) struct Host {
     active_preview: Option<Uuid>,
     active_clipboard: Option<clipboard::Active>,
     active_excerpt: Option<excerpt_host::Active>,
+    saved_slot: Arc<tokio::sync::Semaphore>,
     git_reviews: Arc<tokio::sync::Semaphore>,
     job_review: Option<Box<jobs_host::Active>>,
     worker_review: Option<Box<workers_host::Active>>,
@@ -711,6 +715,7 @@ impl Host {
             active_preview: None,
             active_clipboard: None,
             active_excerpt: None,
+            saved_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             git_reviews: Arc::new(tokio::sync::Semaphore::new(2)),
             job_review: None,
             worker_review: None,
@@ -913,6 +918,7 @@ impl Host {
         self.cancel_live_tabs();
         self.file_index.cancel();
         self.active_excerpt = None;
+        self.state.saved_search = None;
         // T101: resolve any still-waiting `question` tool as cancelled before
         // shutting the runtime down.
         self.questions.cancel_all();
@@ -931,6 +937,9 @@ impl Host {
     /// cancellation. The next stage (or page) must earn its own fresh key.
     fn awaiting_confirmation_frame(&self) -> bool {
         if self.state.history_barrier
+            || self.state.current_saved_search().is_some_and(|menu| {
+                !menu.painted && !menu.detail && menu.pending.is_none() && !menu.query.is_empty()
+            })
             || self.state.awaiting_question_frame()
             || self.state.awaiting_tool_frame()
             || self.state.restored_review().is_some_and(|r| !r.painted)
@@ -1434,6 +1443,9 @@ impl Host {
             self.state.composer.invalidate_steer();
             self.state.painted_tool = None;
             self.state.painted_delete = None;
+            if let Some(panel) = &mut self.state.saved_search {
+                panel.reset("");
+            }
             if let Overlay::Media(menu) = &mut self.state.overlay {
                 menu.cancel_remove();
             }
@@ -2374,6 +2386,7 @@ impl Host {
                     matches.retain(|&index| sessions.get(index).is_some_and(|row| row.id == id));
                 }
             }
+            Effect::SavedSearch(id) => self.search_saved(id),
             Effect::LoadSession(id) => self.load_session(id).await,
             Effect::OpenRelative { session, relative } => {
                 self.open_relative(session, relative).await
@@ -3411,21 +3424,32 @@ impl Host {
             }
             None => None,
         };
+        self.adopt_primary_chat(&session, messages, active_agent);
+        for warning in agent_warnings {
+            self.state.push_notice(NoticeKind::Warning, warning);
+        }
+    }
+
+    // Search can reuse a verified compatible replay without switching
+    // providers or attempting a sidecar repair.
+    fn adopt_primary_chat(
+        &mut self,
+        session: &SessionRecord,
+        messages: &[Message],
+        active_agent: Option<String>,
+    ) {
         let runner = self
             .runtime
-            .runner_for_agent(&session, active_agent.as_deref());
+            .runner_for_agent(session, active_agent.as_deref());
         self.runner = runner;
         self.active_agent = active_agent.clone();
         self.session_id = session.id;
-        self.state.begin_session_with(&session, messages, || {
+        self.state.begin_session_with(session, messages, || {
             excerpt_host::reference_protection(&self.runtime, &self.secret_store).ok()
         });
         self.state.set_model(&self.runtime.model.id);
         self.state.set_active_agent(active_agent);
         self.refresh_agent_choices();
-        for warning in agent_warnings {
-            self.state.push_notice(NoticeKind::Warning, warning);
-        }
     }
 
     /// T117: persist an inline rename from the `/sessions` manager.
@@ -3875,6 +3899,7 @@ impl Host {
         self.file_index.cancel();
         self.state.file_menu.reset();
         self.active_excerpt = None;
+        self.state.saved_search = None;
         if self.state.busy {
             if let Some(runner) = &self.turn_runner {
                 runner.cancel();
@@ -4655,6 +4680,7 @@ impl Host {
             Background::Clipboard { id, image } => self.finish_clipboard(id, image),
             Background::McpPrompt { ticket, reply } => self.finish_mcp_prompt(ticket, reply),
             Background::Mcp { ticket, outcome } => self.finish_mcp(ticket, *outcome),
+            Background::SavedSearch(reply) => self.finish_saved(*reply),
             Background::Files { id, result } => self.file_results(id, result),
             Background::SessionControl(request) => request.handle(self),
             Background::GitDiff(reply) => self.finish_git_diff(*reply),
@@ -5025,7 +5051,7 @@ impl Host {
     }
 }
 
-fn load_replay(
+pub(in crate::tui) fn load_replay(
     repo: &SqliteRepository,
     session: &SessionRecord,
     limit: Option<usize>,
@@ -5098,6 +5124,7 @@ mod tests {
     mod recording;
     mod review;
     mod saved_drafts;
+    mod saved_search;
     mod scrollbar;
     mod selection;
     mod session_control;
@@ -7425,6 +7452,7 @@ mod tests {
                 panic!("expected a turn result, got MCP")
             }
             Background::SessionControl(_) => panic!("unexpected terminal session control"),
+            Background::SavedSearch(_) => panic!("unexpected saved message search"),
             Background::GitDiff(_) => panic!("unexpected Git review"),
             Background::Rewind(_) => panic!("unexpected rewind review"),
             Background::ProjectWorktrees(_) => panic!("unexpected worktree list"),
@@ -7462,6 +7490,7 @@ mod tests {
                 panic!("expected a subtask result, got MCP")
             }
             Background::SessionControl(_) => panic!("unexpected terminal session control"),
+            Background::SavedSearch(_) => panic!("unexpected saved message search"),
             Background::GitDiff(_) => panic!("unexpected Git review"),
             Background::Rewind(_) => panic!("unexpected rewind review"),
             Background::ProjectWorktrees(_) => panic!("unexpected worktree list"),

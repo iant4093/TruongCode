@@ -194,6 +194,7 @@ mod opencode_import;
 pub mod opencode_settings;
 mod paths;
 mod prompt;
+pub mod provider_roots;
 mod references;
 mod settings;
 mod skills;

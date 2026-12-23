@@ -2087,11 +2087,13 @@ pub async fn get_setup_info(state: State<'_, Arc<AppRuntime>>) -> Result<SetupIn
 /// an address supplied by the webview, even if a provider ID matches.
 #[tauri::command]
 pub async fn discover_custom_models(
+    state: State<'_, Arc<AppRuntime>>,
     base_url: String,
     format: discovery::Format,
     api_key: Option<String>,
 ) -> Result<discovery::Preview, String> {
-    discovery::discover(&base_url, format, api_key.as_deref())
+    let workspace = state.inner().model_discovery_workspace().await?;
+    discovery::discover_in_workspace(&base_url, format, api_key.as_deref(), Some(&workspace))
         .await
         .map_err(|error| error.to_string())
 }

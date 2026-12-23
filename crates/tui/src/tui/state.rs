@@ -342,6 +342,8 @@ pub enum Effect {
     },
     /// Load the session list and open the manager overlay.
     OpenSessions,
+    /// Search saved messages, or revisit the exact row selected in a private picker.
+    SavedSearch(Uuid),
     /// Switch an idle picker between current and all projects. No chat opens.
     SessionScope { session: Uuid, all: bool },
     /// Verify the exact local record selected after a change of scope.
@@ -2023,6 +2025,7 @@ pub struct AppState {
     /// first, then custom definitions in name order).
     pub agents: Vec<AgentChoice>,
     pub(super) local_scope: Option<Box<super::sessions::LocalScope>>,
+    pub(super) saved_search: Option<Box<super::saved_search::Panel>>,
     pub(super) skill_menu: Option<Box<super::navigation::SkillMenu>>,
     pub(super) agent_menu: Option<Box<agent_menu::AgentMenu>>,
     /// T98: the session's persisted primary agent (`None` = Build/default).
@@ -2249,6 +2252,7 @@ impl AppState {
             commands: tui_builtin_commands(),
             agents: Vec::new(),
             local_scope: None,
+            saved_search: None,
             skill_menu: None,
             agent_menu: None,
             active_agent: None,
@@ -2626,6 +2630,7 @@ impl AppState {
         self.reply_groups = Default::default();
         self.session_id = Some(session.id);
         self.local_scope = None;
+        self.saved_search = None;
         self.skill_menu = None;
         self.agent_menu = None;
         self.model_menu.invalidate();
@@ -3617,6 +3622,7 @@ impl AppState {
     /// printable character begins filtering immediately.
     pub fn open_sessions(&mut self, sessions: Vec<SessionRecord>) {
         self.local_scope = None;
+        self.saved_search = None;
         self.reset_interrupt();
         self.overlay = Overlay::Sessions {
             matches: (0..sessions.len()).collect(),
@@ -4836,6 +4842,7 @@ impl AppState {
     pub fn close_overlay(&mut self) {
         self.painted_delete = None;
         self.local_scope = None;
+        self.saved_search = None;
         self.skill_menu = None;
         self.agent_menu = None;
         self.overlay = Overlay::None;

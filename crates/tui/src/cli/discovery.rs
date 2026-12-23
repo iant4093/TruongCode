@@ -3,7 +3,7 @@
 use super::{display, print_json_listing, print_listing, CliError, ModelsArgs};
 use opencode_core::{ModelCatalog, ProviderKind};
 use opencode_integrations::config::{
-    discovery::{discover, Format, Source},
+    discovery::{discover_in_workspace, Format, Source},
     ConfigError, ConfigPaths,
 };
 use std::io::Write;
@@ -61,9 +61,14 @@ pub(super) async fn preview(
         DiscoveryFormat::OpenAi => Format::OpenAi,
         DiscoveryFormat::LiteLlm => Format::LiteLlm,
     };
-    let preview = discover(&provider.base_url, format, key.as_deref())
-        .await
-        .map_err(|error| CliError::Message(error.to_string()))?;
+    let preview = discover_in_workspace(
+        &provider.base_url,
+        format,
+        key.as_deref(),
+        Some(&paths.workspace_root),
+    )
+    .await
+    .map_err(|error| CliError::Message(error.to_string()))?;
     if args.json {
         return print_json_listing(&serde_json::json!({
             "provider":id,"source":preview.source,"models":preview.models,"omitted":preview.omitted

@@ -222,7 +222,11 @@ impl AppState {
         }
         if matches!(self.overlay, super::state::Overlay::Sessions { .. }) {
             if self.prompt_available() {
-                self.paste_session_filter(text);
+                if let Some(panel) = &mut self.saved_search {
+                    panel.append(text);
+                } else {
+                    self.paste_session_filter(text);
+                }
             }
             return;
         }

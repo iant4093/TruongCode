@@ -275,6 +275,17 @@ pub async fn discover(
     format: Format,
     api_key: Option<&str>,
 ) -> Result<Preview, DiscoveryError> {
+    discover_in_workspace(base, format, api_key, None).await
+}
+
+/// Also exclude any launch-time trust file inside the active project.
+/// The workspace is a native path supplied by the host, never a gateway.
+pub async fn discover_in_workspace(
+    base: &str,
+    format: Format,
+    api_key: Option<&str>,
+    workspace: Option<&std::path::Path>,
+) -> Result<Preview, DiscoveryError> {
     let source = match format {
         Format::OpenAi => Source::Models,
         Format::LiteLlm => Source::ModelInfo,
@@ -292,15 +303,28 @@ pub async fn discover(
         value.set_sensitive(true);
         Some(value)
     };
-    let mut builder = Client::builder()
-        .redirect(redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(6))
-        .timeout(TIMEOUT);
-    if loopback(&url) {
-        builder = builder.no_proxy();
+    let client = || {
+        let mut builder = Client::builder()
+            .redirect(redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(6))
+            .timeout(TIMEOUT);
+        if loopback(&url) {
+            builder = builder.no_proxy();
+        }
+        builder
+    };
+    let roots = super::provider_roots::for_provider(base, workspace);
+    let client = if roots.is_empty() {
+        client().build()
+    } else {
+        client()
+            .tls_certs_merge(roots)
+            .build()
+            .or_else(|_| client().build())
     }
+    .map_err(network)?;
     let mut request = Request {
-        client: builder.build().map_err(network)?,
+        client,
         base,
         auth,
         remaining: MAX_BYTES,

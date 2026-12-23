@@ -155,12 +155,18 @@ pub struct AnthropicProvider {
 impl AnthropicProvider {
     /// Create a provider with production retry defaults.
     pub fn new(config: AnthropicConfig) -> Self {
+        Self::with_tls_roots(config, Vec::new())
+    }
+
+    /// Use host-provided extra certificate roots alongside platform trust.
+    /// Only the embedding application may choose them.
+    pub fn with_tls_roots(config: AnthropicConfig, roots: Vec<reqwest::Certificate>) -> Self {
         Self {
             config,
             provider_id: None,
             thinking_titles: false,
             retry: RetryPolicy::default(),
-            client: http_client(),
+            client: http_client(roots),
             timeouts: ProviderTimeouts::default(),
         }
     }

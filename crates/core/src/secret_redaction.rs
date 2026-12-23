@@ -111,6 +111,10 @@ impl Redactor {
                 }
             }
         }
+        Self::from_unique(unique)
+    }
+
+    fn from_unique(unique: std::collections::BTreeSet<Vec<u8>>) -> Self {
         let mut ordered: Vec<Vec<u8>> = unique.into_iter().collect();
         // Longest first; equal lengths keep a deterministic (lexicographic) order.
         ordered.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
@@ -153,6 +157,23 @@ impl Redactor {
         if !self.needles.active || bytes.len() < MIN_REDACTED_SECRET_LEN {
             return bytes.to_vec();
         }
+        self.replace_matches(bytes)
+    }
+
+    /// One-shot exact match for an interactive display, including very
+    /// short literals. Replacements are never themselves scanned. This
+    /// does not change the thresholds used by model and streaming output.
+    pub fn redact_literals(text: &str, values: Vec<String>) -> String {
+        let unique = values
+            .into_iter()
+            .filter(|value| !value.is_empty())
+            .map(String::into_bytes)
+            .collect();
+        let matcher = Self::from_unique(unique);
+        String::from_utf8_lossy(&matcher.replace_matches(text.as_bytes())).into_owned()
+    }
+
+    fn replace_matches(&self, bytes: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(bytes.len());
         let mut index = 0;
         while index < bytes.len() {
@@ -390,6 +411,22 @@ fn base64_encode(input: &[u8], url_safe: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_literals_cover_short_unicode_overlap_and_never_rescan_replacements() {
+        let values = || {
+            ["", "a", "alpha", "a", "*", "雪"]
+                .map(String::from)
+                .to_vec()
+        };
+        assert_eq!(Redactor::redact_literals("a", values()), "***");
+        assert_eq!(
+            Redactor::redact_literals("alpha 雪 *", values()),
+            "*** *** ***"
+        );
+        assert_eq!(Redactor::redact_literals("b", vec![String::new()]), "b");
+        assert!(!Redactor::new(values()).is_active());
+    }
 
     #[test]
     fn replaces_exact_values_and_longest_first() {

@@ -453,6 +453,69 @@ function attachFindInput(index = 0) {
   return { field, sent, press };
 }
 
+function adjustableSelection(index = 0) {
+  const shell = terminal(index);
+  const text = 'one two';
+  shell.selection = text.slice(0, 3);
+  const select = vi.fn((x: number, _y: number, size: number) => {
+    shell.selection = text.slice(x, x + size);
+  });
+  Object.assign(shell, {
+    select,
+    getSelectionPosition: () => shell.selection
+      ? { start: { x: 0, y: 0 }, end: { x: shell.selection.length, y: 0 } } : undefined,
+  });
+  Object.assign(shell.buffer.active, {
+    length: shell.rows,
+    getLine: () => ({ length: shell.cols, getCell: () => ({ getWidth: () => 1, isInvisible: () => 0 }) }),
+  });
+  return select;
+}
+
+describe('keyboard selection inside xterm', () => {
+  const right = { key: 'ArrowRight', code: 'ArrowRight', shiftKey: true };
+  it.each(['normal', 'alternate'] as const)('keeps Shift+Arrow out of a selected %s shell', async (type) => {
+    render();
+    await flush();
+    const field = attachFindInput();
+    act(() => terminal().switchBuffer(type));
+    expect(field.press(right).defaultPrevented).toBe(false);
+    const select = adjustableSelection();
+    expect(field.press(right).defaultPrevented).toBe(true);
+    expect(select).toHaveBeenCalledExactlyOnceWith(0, 0, 4);
+    expect(field.press({ ...right, repeat: true }).defaultPrevented).toBe(true);
+    expect(select).toHaveBeenLastCalledWith(0, 0, 5);
+    terminal().clearSelection();
+    expect(field.press({ ...right, repeat: true }).defaultPrevented).toBe(true);
+    expect(field.sent).toHaveBeenCalledOnce();
+    terminal().keyHandler?.(new KeyboardEvent('keyup', right));
+    expect(field.press(right).defaultPrevented).toBe(false);
+    expect(field.sent).toHaveBeenCalledTimes(2);
+  });
+
+  it('leaves composing input and search-field selection local and refuses detached gestures', async () => {
+    render();
+    await flush();
+    const field = attachFindInput();
+    const select = adjustableSelection();
+    for (const extra of [{ isComposing: true }, { keyCode: 229 }, { altKey: true }, { ctrlKey: true }]) {
+      expect(field.press({ ...right, ...extra }).defaultPrevented).toBe(false);
+    }
+    expect(field.sent).toHaveBeenCalledTimes(4);
+    await openSearchViaButton();
+    typeQuery('abc');
+    expect(pressInput(right).defaultPrevented).toBe(false);
+    // Opening Find releases the previous range. Mirror an addon's new
+    // selected match while the query (not the PTY) still owns focus.
+    terminal().selection = 'abc';
+    expect(terminal().hasSelection()).toBe(true);
+    expect(dispatchKey(field.field, right).defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(searchInput());
+    expect(select).not.toHaveBeenCalled();
+    expect(field.sent).toHaveBeenCalledTimes(4);
+  });
+});
+
 describe('Find in fullscreen terminal applications', () => {
   const find = { key: 'f', code: 'KeyF', ctrlKey: true };
   const shifted = { ...find, shiftKey: true };
@@ -2371,6 +2434,7 @@ describe('terminal context menu ownership', () => {
     mouse(field, 'contextmenu'); // Shift released before the platform event.
     expect(report).toHaveBeenCalledOnce();
     expect(document.activeElement).toBe(byTestId('terminal-menu-copy'));
+    expect(byTestId('terminal-menu-copy')?.title).toContain('Shift and the arrow keys');
     expect(terminal().selection).toBe('keep this');
     expect(contractMock.writeTerminal).not.toHaveBeenCalled();
   });
@@ -2495,6 +2559,23 @@ describe('side-by-side terminal ownership', () => {
     mouse(left, 'mousedown');
     mouse(left, 'contextmenu');
     expect(byTestId('terminal-context-menu')).not.toBeNull();
+  });
+
+  it('does not resume a held selection gesture in another split pane', async () => {
+    await splitNew();
+    const left = attachFindInput(0);
+    const right = attachFindInput(1);
+    const selectLeft = adjustableSelection(0);
+    const selectRight = adjustableSelection(1);
+    const step = { key: 'ArrowRight', code: 'ArrowRight', shiftKey: true };
+    expect(right.press(step).defaultPrevented).toBe(true);
+    expect(selectRight).toHaveBeenCalledExactlyOnceWith(0, 0, 4);
+    expect(left.press({ ...step, repeat: true }).defaultPrevented).toBe(true);
+    expect(selectLeft).not.toHaveBeenCalled();
+    expect(left.press(step).defaultPrevented).toBe(true);
+    expect(selectLeft).toHaveBeenCalledExactlyOnceWith(0, 0, 4);
+    expect(left.sent).not.toHaveBeenCalled();
+    expect(right.sent).not.toHaveBeenCalled();
   });
 
   it('uses only the active split pane buffer when routing Find', async () => {

@@ -66,6 +66,7 @@ pub mod completions;
 pub mod input;
 pub mod markdown;
 pub mod render;
+mod saved_search;
 pub mod sessions;
 pub mod state;
 pub mod terminal;
