@@ -10,10 +10,13 @@ export interface ReviewRevision {
 const STORE = 'revisions';
 const KEY = 'current';
 
-export function withReviewRevision(signal: AbortSignal, run: (revision: ReviewRevision) => void): Promise<void> {
+export function withReviewRevision(
+  signal: AbortSignal, run: (revision: ReviewRevision) => void, scope: 'review' | 'source' = 'review',
+): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) return reject();
-    const request = indexedDB.open('truongcode.review-comments', 1);
+    const request = indexedDB.open('truongcode.' + scope + '-comments', 1);
+    const pattern = scope === 'review' ? /^rc-[a-z0-9-]{1,64}$/i : /^sc-[a-f0-9]{32}$/;
     const cancel = () => reject();
     signal.addEventListener('abort', cancel, { once: true });
     const finished = (ok: boolean) => {
@@ -38,7 +41,7 @@ export function withReviewRevision(signal: AbortSignal, run: (revision: ReviewRe
           // event. Finish that transaction even if the editor is now gone.
           signal.removeEventListener('abort', cancel);
           const value: unknown = read.result;
-          if (value !== undefined && (typeof value !== 'string' || !/^rc-[a-z0-9-]{1,64}$/i.test(value))) {
+          if (value !== undefined && (typeof value !== 'string' || !pattern.test(value))) {
             tx.abort();
             return;
           }

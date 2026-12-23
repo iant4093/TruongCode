@@ -25,6 +25,10 @@ pub enum NavigationError {
     Timeout,
     #[error("The language server could not complete the lookup.")]
     Request,
+    #[error("Use a valid one-based line and UTF-16 character in this file.")]
+    Position,
+    #[error("Use query only for workspaceSymbol, with at most 512 UTF-8 bytes and no control characters.")]
+    Query,
     #[error("The language server returned an invalid response.")]
     Invalid,
 }
@@ -77,17 +81,36 @@ const KINDS: [&str; 26] = [
     "type_parameter",
 ];
 
-type Position = (usize, usize);
-type Range = (Position, Position);
+pub(super) fn unsafe_character(c: char) -> bool {
+    c.is_control()
+        || matches!(c,'\u{061c}' | '\u{200b}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+}
 
-struct Source<'a> {
+pub(super) fn symbol_label(row: &Value) -> Option<(&str, &'static str)> {
+    let raw = row.get("name")?.as_str()?;
+    if raw.len() > MAX_NAME
+        || raw.trim().is_empty()
+        || raw.chars().any(unsafe_character)
+        || raw.contains("://")
+    {
+        return None;
+    }
+    let kind = usize::try_from(row.get("kind")?.as_u64()?).ok()?;
+    let kind = *KINDS.get(kind.checked_sub(1)?)?;
+    Some((raw.trim(), kind))
+}
+
+pub(super) type Position = (usize, usize);
+pub(super) type Range = (Position, Position);
+
+pub(super) struct Source<'a> {
     text: &'a str,
     // At most 2 MiB of UTF-8, so every start fits in a u32.
     starts: Vec<u32>,
 }
 
 impl<'a> Source<'a> {
-    fn new(text: &'a str) -> Self {
+    pub(super) fn new(text: &'a str) -> Self {
         let starts = std::iter::once(0)
             .chain(text.match_indices('\n').map(|(i, _)| (i + 1) as u32))
             .collect();
@@ -97,16 +120,25 @@ impl<'a> Source<'a> {
     fn position(&self, value: &Value) -> Option<Position> {
         let line = usize::try_from(value.get("line")?.as_u64()?).ok()?;
         let col = usize::try_from(value.get("character")?.as_u64()?).ok()?;
-        let start = *self.starts.get(line)? as usize;
+        self.valid_position((line, col)).then_some((line, col))
+    }
+
+    pub(super) fn valid_position(&self, (line, col): Position) -> bool {
+        let Some(&offset) = self.starts.get(line) else {
+            return false;
+        };
+        let start = offset as usize;
         let end = self
             .starts
             .get(line + 1)
             .map_or(self.text.len(), |offset| *offset as usize - 1);
-        let raw = self.text.get(start..end)?;
+        let Some(raw) = self.text.get(start..end) else {
+            return false;
+        };
         let text = raw.strip_suffix('\r').unwrap_or(raw);
         // Do not split a surrogate pair. Bound work on a single huge line.
         if col > MAX_COLUMN || col > text.len() {
-            return None;
+            return false;
         }
         let mut offset = 0;
         for ch in text.chars() {
@@ -115,10 +147,10 @@ impl<'a> Source<'a> {
             }
             offset += ch.len_utf16();
         }
-        (offset == col).then_some((line, col))
+        offset == col
     }
 
-    fn range(&self, value: &Value) -> Option<Range> {
+    pub(super) fn range(&self, value: &Value) -> Option<Range> {
         let start = self.position(value.get("start")?)?;
         let end = self.position(value.get("end")?)?;
         (start <= end).then_some((start, end))
@@ -131,13 +163,7 @@ impl<'a> Source<'a> {
         depth: usize,
         parent: Option<Range>,
     ) -> Option<(DocumentSymbol, Range)> {
-        let raw = row.get("name")?.as_str()?;
-        if raw.len()>MAX_NAME || raw.trim().is_empty() || raw.chars().any(|ch| ch.is_control() ||
-            matches!(ch, '\u{061c}' | '\u{200b}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')) {
-            return None;
-        }
-        let kind = usize::try_from(row.get("kind")?.as_u64()?).ok()?;
-        let kind = *KINDS.get(kind.checked_sub(1)?)?;
+        let (name, kind) = symbol_label(row)?;
         let (range, selection) = if let Some(location) = row.get("location") {
             // SymbolInformation. Match only the URI supplied by this client,
             // without even resolving a path selected by the language server.
@@ -170,7 +196,7 @@ impl<'a> Source<'a> {
         };
         Some((
             DocumentSymbol {
-                name: raw.trim().to_owned(),
+                name: name.to_owned(),
                 kind,
                 depth,
                 line: line + 1,

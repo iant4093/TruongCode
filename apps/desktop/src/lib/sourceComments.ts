@@ -5,8 +5,9 @@ import { validTabPath } from './fileTabs';
 import { fileQuoteDetail, MAX_FILE_CONTEXT_CHARS, normalizeQuoteDetail, type QuoteDraft } from './messageQuotes';
 import { MAX_REVIEW_COMMENTS, validateReviewCommentBody } from './reviewComments';
 
-export const SOURCE_COMMENTS_KEY = 'truongcode.ui.sourceComments.v1';
-const MAX_STORAGE_LENGTH = 1024 * 1024;
+export const LEGACY_SOURCE_COMMENTS_KEY = 'truongcode.ui.sourceComments.v1';
+export const SOURCE_COMMENTS_KEY = 'truongcode.ui.sourceComments.v2';
+export const MAX_SOURCE_RECORD = 1024 * 1024;
 const MAX_SESSION_LENGTH = 128;
 const MAX_LINES = 512 * 1024 + 1;
 
@@ -30,7 +31,8 @@ export interface SourceCommentActions {
   draft: boolean;
   items: readonly SourceComment[];
   /** Return a visible error if this snapshot is stale or storage is full. */
-  save: (comments: readonly SourceComment[]) => string | null;
+  save: (comments: readonly SourceComment[], id: string, ready: () => boolean) => string | null | Promise<string | null>;
+  repair?: () => Promise<string | null>;
 }
 
 function hex(bytes: Uint8Array) {
@@ -93,12 +95,13 @@ export function replaceSourceComments(
 ): StoredSourceComment[] | string {
   if (!validOwner(owner) || !next.every(validComment)) return 'Could not verify the file or chat.';
   const updated = notes.filter((note) => !belongs(note, owner));
-  for (const note of next) updated.push(fields({ ...note, ...owner }));
+  const { workspace, session, path } = owner;
+  for (const note of next) updated.push(fields({ ...note, workspace, session, path }));
   if (new Set(updated.map((note) => note.id)).size !== updated.length) return 'Comment already exists.';
   // Reserve space for the session ID when a new thread adopts these notes.
   if (updated.length > MAX_REVIEW_COMMENTS ||
       JSON.stringify(updated).length + updated.filter((note) => note.session === null).length *
-        MAX_SESSION_LENGTH > MAX_STORAGE_LENGTH) {
+        MAX_SESSION_LENGTH + 96 > MAX_SOURCE_RECORD) {
     return 'Source comment storage is full. Delete or shorten a comment first.';
   }
   return updated;
@@ -110,32 +113,81 @@ export function adoptSourceComments(notes: StoredSourceComment[], workspace: str
   return notes.map((note) => note.session === null && note.workspace === workspace ? { ...note, session } : note);
 }
 
-export function loadSourceComments(): StoredSourceComment[] {
+export interface SourceRecord {
+  notes: StoredSourceComment[];
+  blocked: boolean;
+  revision?: string;
+}
+
+/** Salvage recognizable rows for display, but never rewrite an incomplete
+ * record. A newer writer may have attached meaning to an unknown field. */
+export function decodeSourceComments(raw: string | null, legacy = false): SourceRecord {
+  if (raw === null) return { notes: [], blocked: false };
+  const unreadable = { notes: [], blocked: true };
   try {
-    const raw = localStorage.getItem(SOURCE_COMMENTS_KEY);
-    if (!raw || raw.length > MAX_STORAGE_LENGTH) return [];
-    const list: unknown = JSON.parse(raw);
-    if (!Array.isArray(list) || list.length > MAX_REVIEW_COMMENTS) return [];
+    if (raw.length > MAX_SOURCE_RECORD) return unreadable;
+    const record = JSON.parse(raw);
+    const bare = Array.isArray(record);
+    if (!bare && (legacy || record?.version !== 2 ||
+      Object.keys(record).some(key => !['version', 'comments', 'revision'].includes(key)) ||
+      ('revision' in record && (typeof record.revision !== 'string' || !/^sc-[a-f0-9]{32}$/.test(record.revision))))) {
+      return unreadable;
+    }
+    const list = bare ? record : record.comments;
+    if (!Array.isArray(list) || list.length > MAX_REVIEW_COMMENTS) return unreadable;
     const seen = new Set<string>();
     const valid: StoredSourceComment[] = [];
+    let blocked = false;
     for (const entry of list) {
-      if (!entry || !validSession(entry.session) || !validOwner(entry) || !validComment(entry) || seen.has(entry.id)) continue;
+      if (!entry || !validSession(entry.session) || !validOwner(entry) || !validComment(entry) || seen.has(entry.id)) {
+        blocked = true;
+        continue;
+      }
       seen.add(entry.id);
-      valid.push(fields(entry));
+      const note = fields(entry);
+      if (Object.keys(entry).length !== Object.keys(note).length) blocked = true;
+      valid.push(note);
     }
-    return valid;
+    return { notes: valid, blocked, revision: bare ? undefined : record.revision };
+  } catch {
+    return unreadable;
+  }
+}
+
+export function readSourceRecord() {
+  const raw = localStorage.getItem(SOURCE_COMMENTS_KEY);
+  const legacy = localStorage.getItem(LEGACY_SOURCE_COMMENTS_KEY);
+  const decoded = decodeSourceComments(raw ?? legacy, raw === null);
+  // An old window may still be writing. Never pick a winner or clear
+  // either collection if the two versions coexist.
+  return { raw, legacy, ...decoded, blocked: decoded.blocked || (raw !== null && legacy !== null) };
+}
+
+export function loadSourceComments(): StoredSourceComment[] {
+  try {
+    return readSourceRecord().notes;
   } catch {
     return [];
   }
 }
 
+export function encodeSourceComments(notes: readonly StoredSourceComment[], revision?: string): string | null {
+  const named = notes.filter(note => note.session !== null);
+  if (named.length > MAX_REVIEW_COMMENTS || new Set(named.map(note => note.id)).size !== named.length ||
+      !named.every(note => validOwner(note) && validComment(note))) return null;
+  const encoded = JSON.stringify({ version: 2, revision, comments: named.map(fields) });
+  return encoded.length <= MAX_SOURCE_RECORD ? encoded : null;
+}
+
+/** Synchronous compatibility writer for uncoordinated bare records. The
+ * workbench uses the revision-checked source comment transaction instead. */
 export function saveSourceComments(notes: readonly StoredSourceComment[]): boolean {
   try {
-    const named = notes.filter((note) => note.session !== null);
-    if (named.length > MAX_REVIEW_COMMENTS || !named.every((note) => validOwner(note) && validComment(note))) return false;
-    const encoded = JSON.stringify(named.map(fields));
-    if (encoded.length > MAX_STORAGE_LENGTH) return false;
-    if (named.length) localStorage.setItem(SOURCE_COMMENTS_KEY, encoded);
+    if (typeof indexedDB !== 'undefined' || typeof navigator.locks?.request === 'function') return false;
+    const current = readSourceRecord();
+    if (current.blocked || current.revision || current.legacy !== null || !encodeSourceComments(notes)) return false;
+    const named = notes.filter(note => note.session !== null);
+    if (named.length) localStorage.setItem(SOURCE_COMMENTS_KEY, JSON.stringify(named.map(fields)));
     else localStorage.removeItem(SOURCE_COMMENTS_KEY);
     return true;
   } catch {

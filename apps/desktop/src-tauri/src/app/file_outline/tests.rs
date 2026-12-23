@@ -285,3 +285,146 @@ async fn preview_ipc_binds_main_window_and_cancel_before_start() {
     assert_eq!(message, "The configured language server is unavailable.");
     f.stop().await;
 }
+
+// Keep the real client, session, permission and IPC boundaries. Only
+// substitute the language server's stdin and stdout with an in-memory pair.
+#[derive(Default)]
+struct MemoryServer {
+    launches: std::sync::atomic::AtomicUsize,
+    requests: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+}
+
+use opencode_integrations::lsp::{
+    Language, LspConnection, LspManager, LspServerConfig, LspTransport,
+};
+
+impl LspTransport for MemoryServer {
+    fn connect(&self, language: Language, _: &LspServerConfig) -> std::io::Result<LspConnection> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        assert_eq!(language, Language::Rust);
+        self.launches.fetch_add(1, Ordering::SeqCst);
+        let events = self.requests.clone();
+        let (client, peer) = tokio::io::duplex(8192);
+        tokio::spawn(async move {
+            let mut stream = BufReader::new(peer);
+            loop {
+                let mut header = String::new();
+                if stream.read_line(&mut header).await.unwrap() == 0 {
+                    break;
+                }
+                let bytes: usize = header
+                    .strip_prefix("Content-Length: ")
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                let mut payload = vec![0; bytes + 2];
+                stream.read_exact(&mut payload).await.unwrap();
+                let msg: serde_json::Value = serde_json::from_slice(&payload[2..]).unwrap();
+                events.lock().unwrap().push(msg.clone());
+                let answer = match msg["method"].as_str().unwrap() {
+                    "initialize" => {
+                        json!({"capabilities":{"textDocumentSync":1,"documentSymbolProvider":true}})
+                    }
+                    "initialized" | "textDocument/didOpen" | "textDocument/didClose" => continue,
+                    "textDocument/documentSymbol" => {
+                        let range = json!({"start":{"line":0,"character":0},"end":{"line":1,"character":0}});
+                        let name = json!({"start":{"line":0,"character":3},"end":{"line":0,"character":8}});
+                        json!([
+                            {"kind":12,"name":"first","range":range,"selectionRange":name,"detail":"not displayable"},
+                            {"kind":12,"name":"out of scope","location":{"uri":"file:///elsewhere.rs","range":range}}
+                        ])
+                    }
+                    "shutdown" => serde_json::Value::Null,
+                    "exit" => break,
+                    method => panic!("unexpected method {method}"),
+                };
+                let result = json!({"jsonrpc":"2.0","result":answer,"id":msg["id"]}).to_string();
+                let frame = format!("Content-Length: {}\r\n\r\n{result}", result.len());
+                stream.get_mut().write_all(frame.as_bytes()).await.unwrap();
+            }
+        });
+        let (reader, writer) = tokio::io::split(client);
+        Ok(LspConnection {
+            reader: Box::new(reader),
+            writer: Box::new(writer),
+            process: None,
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn main_viewer_sends_only_the_explicitly_requested_revision_and_projects_display_rows() {
+    let f = Fixture::start(true, "allow").await;
+    let server = Arc::new(MemoryServer::default());
+    {
+        let mut state = f.host.inner.lock().await;
+        let runtime = Arc::get_mut(state.runtime.as_mut().unwrap()).unwrap();
+        runtime.lsp = Arc::new(LspManager::with_transport(
+            runtime.lsp.config().clone(),
+            server.clone(),
+        ));
+    }
+    f.host.new_session().await.unwrap();
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    app.manage(f.host.clone());
+    let main = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let preview = invoke_ipc(
+        &main,
+        "read_workspace_file",
+        json!({"path":"src/main.rs","viewerWorkspace":f.key}),
+    )
+    .unwrap();
+    assert_eq!(preview["content"], SOURCE);
+    assert!(preview["outline_ticket"].is_string());
+    assert_eq!(server.launches.load(Ordering::SeqCst), 0);
+
+    let consumer = Uuid::new_v4();
+    let lookup = |sequence: u32| {
+        invoke_ipc(
+            &main,
+            "workspace_file_symbols",
+            json!({
+                "path":"src/main.rs","ticket":preview["outline_ticket"],"expectedWorkspace":f.key,
+                "request":{"consumer":consumer,"sequence":sequence},
+            }),
+        )
+    };
+    let expected = json!({"symbols":[{"name":"first","kind":"function","line":1,"column":4,"depth":0,"end_line":1}],"truncated":true});
+    assert_eq!(lookup(1).unwrap(), expected);
+    assert_eq!(lookup(2).unwrap(), expected);
+    std::fs::write(f.fixture.workspace_root().join("src/main.rs"), OTHER).unwrap();
+    assert_eq!(lookup(3).unwrap_err(), CHANGED);
+    assert_eq!(server.launches.load(Ordering::SeqCst), 1);
+    {
+        let messages = server.requests.lock().unwrap();
+        let methods = messages
+            .iter()
+            .map(|r| r["method"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            methods,
+            [
+                "initialize",
+                "initialized",
+                "textDocument/didOpen",
+                "textDocument/documentSymbol",
+                "textDocument/documentSymbol"
+            ]
+        );
+        let source = &messages[2]["params"]["textDocument"];
+        assert_eq!(source["text"], SOURCE);
+        assert!(source["uri"].as_str().unwrap().ends_with("/src/main.rs"));
+        for request in &messages[3..] {
+            assert_eq!(
+                request["params"],
+                json!({"textDocument":{"uri":source["uri"]}})
+            );
+        }
+    }
+    f.stop().await;
+}

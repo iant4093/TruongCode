@@ -288,8 +288,9 @@ export function FileViewer({
    * T83: re-read the open file in place (auto refresh or the Refresh button).
    * Resolves with the fresh snapshot when this request won the stale guard, or
    * `null` when a newer switch/close superseded it or the read failed.
+   * `keep-draft` keeps the older text mounted solely to finish an edit.
    */
-  onRefresh: () => Promise<WorkspaceFileContent | null>;
+  onRefresh: () => Promise<WorkspaceFileContent | 'keep-draft' | null>;
   /**
    * T105: the App-debounced filesystem-watch match for this open path. `seq`
    * only increases; a new value triggers the same T83 policy after a
@@ -328,7 +329,8 @@ export function FileViewer({
   const initialMode = initialLine ? 'source' : headingTarget ? 'preview' : position?.mode ?? 'auto';
   const [modeChoice, setModeChoice] = useState<FileViewModeChoice>(initialMode);
   const [line, setLine] = useState(initialLine);
-  const mode = headingTarget ? 'preview' : resolveFileViewMode(previewKind, modeChoice);
+  const [commentOpen, setCommentOpen] = useState(false);
+  const mode = commentOpen ? 'source' : headingTarget ? 'preview' : resolveFileViewMode(previewKind, modeChoice);
   const showModeToggle = previewToggleVisible(previewKind);
   const [mediaState, setMediaState] = useState<MediaState>({ status: 'idle' });
   const [mediaAttempt, setMediaAttempt] = useState(0);
@@ -345,7 +347,11 @@ export function FileViewer({
   const [imageZoom, setImageZoom] = useState<ImageZoomState>(() => initialImageZoom());
   const [imageFullscreen, setImageFullscreen] = useState(false);
   // T83 live refresh state.
-  const [freshness, setFreshness] = useState<FileFreshness>('current');
+  const [freshness, setFreshness] = useState<FileFreshness | 'unavailable'>('current');
+  // Matching stat metadata alone cannot restore the right to save a note
+  // against an older snapshot. Require a successful explicit reread.
+  const unavailable = freshness === 'unavailable';
+  const unavailableRef = useRef(false);
   const [refreshing, setRefreshing] = useState(false);
   const [justUpdated, setJustUpdated] = useState(false);
   // T105: the watch seq this viewer mounted with is never re-applied.
@@ -420,6 +426,7 @@ export function FileViewer({
   useEffect(() => {
     setModeChoice(initialMode);
     setLine(initialLine);
+    unavailableRef.current = false;
     setFreshness('current');
     setJustUpdated(false);
     setRefreshing(false);
@@ -677,6 +684,7 @@ export function FileViewer({
   // the document is visible and the window has focus. Blur/visibility changes
   // stop the timer; focus starts it again with an immediate check.
   useEffect(() => {
+    if (unavailable) return;
     if (baselineKey.length === 0 || displayPath.trim().length === 0) {
       setFreshness((current) => (current === 'current' ? current : 'current'));
       return undefined;
@@ -711,7 +719,8 @@ export function FileViewer({
       } finally {
         polling = false;
       }
-      if (disposed || watch !== watchProbeRef.current || activePathRef.current !== target || refreshInFlightRef.current) return;
+      if (disposed || unavailableRef.current || watch !== watchProbeRef.current ||
+          activePathRef.current !== target || refreshInFlightRef.current) return;
       // Defensive: a malformed/empty response is treated like a failed poll.
       if (stat === null || typeof stat !== 'object' || typeof stat.exists !== 'boolean') {
         return;
@@ -754,7 +763,7 @@ export function FileViewer({
       window.removeEventListener('blur', onBlur);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [baselineKey, displayPath, expectedWorkspace]);
+  }, [baselineKey, displayPath, expectedWorkspace, unavailable]);
 
   function markJustUpdated() {
     setJustUpdated(true);
@@ -773,20 +782,28 @@ export function FileViewer({
    * request (file switched or viewer closed while reading) is ignored.
    */
   async function refreshCurrent(auto: boolean) {
-    if (refreshInFlightRef.current) return;
+    if (refreshInFlightRef.current || (auto && unavailableRef.current)) return;
     const pathNow = activePathRef.current;
     if (pathNow.trim().length === 0) return;
     refreshInFlightRef.current = true;
     if (!auto) setRefreshing(true);
     try {
-      let next: WorkspaceFileContent | null = null;
+      let next: Awaited<ReturnType<typeof onRefresh>> = null;
       try {
         next = await refreshHandlerRef.current();
       } catch {
         next = null;
       }
       if (activePathRef.current !== pathNow) return;
+      if (next === 'keep-draft') {
+        unavailableRef.current = true;
+        watchProbeRef.current++;
+        setCheckingPreview(false);
+        setFreshness('unavailable');
+        return;
+      }
       if (next !== null) {
+        unavailableRef.current = false;
         liveRef.current = {
           baseline: statBaselineFromFile(next),
           autoRefresh: liveRef.current.autoRefresh,
@@ -794,8 +811,9 @@ export function FileViewer({
         setMediaRefreshKey((value) => value + 1);
         setFreshness('current');
         markJustUpdated();
-      } else {
-        // A failed refresh surfaces through the parent's error state.
+      } else if (!panelRef.current?.querySelector('[data-source-editor]')) {
+        // With no remaining draft the parent's error view owns Retry.
+        unavailableRef.current = false;
         setFreshness('current');
       }
     } finally {
@@ -816,13 +834,14 @@ export function FileViewer({
     const watch = watchEvent;
     if (!watch || watch.seq === watchSeqRef.current) return undefined;
     watchSeqRef.current = watch.seq;
+    if (unavailableRef.current) return;
     const target = activePathRef.current;
     if (target.trim().length === 0) return undefined;
     const seq = ++watchProbeRef.current;
     let cancelled = false;
     if (previewKind === 'markdown' || fileContext?.comments) setCheckingPreview(true);
     const apply = (reading: FileFreshness) => {
-      if (cancelled || seq !== watchProbeRef.current || activePathRef.current !== target) return;
+      if (cancelled || unavailableRef.current || seq !== watchProbeRef.current || activePathRef.current !== target) return;
       if (reading === 'removed') {
         setFreshness('removed');
         return;
@@ -901,7 +920,6 @@ export function FileViewer({
     return () => window.removeEventListener('keydown', toggle, true);
   });
 
-  const [commentOpen, setCommentOpen] = useState(false);
   const [symbolJump, setSymbolJump] = useState<OutlineJump>();
   // FileSource consumes the jump in its layout effect. Never replay it
   // when toggling back to Source, refreshing or reopening the tab.
@@ -1078,7 +1096,7 @@ export function FileViewer({
     tableFilterInputRef.current?.focus();
   }
 
-  const staleLabel = freshnessBadgeLabel(freshness);
+  const staleLabel = unavailable ? 'Older source shown · Retry' : freshnessBadgeLabel(freshness);
   const liveStatusVisible = staleLabel !== null || refreshing || justUpdated;
   const HeaderIcon =
     previewKind === 'audio'
@@ -1756,7 +1774,13 @@ export function FileViewer({
                   type="button"
                   className="button button-quiet"
                   aria-pressed={mode === 'preview'}
-                  onClick={() => { setLine(undefined); setModeChoice('preview'); }}
+                  disabled={commentOpen}
+                  title={commentOpen ? 'Save or cancel the comment before switching to Preview' : undefined}
+                  onClick={() => {
+                    if (panelRef.current?.querySelector('[data-source-editor]')) return;
+                    setLine(undefined);
+                    setModeChoice('preview');
+                  }}
                   data-file-view-mode="preview"
                 >
                   Preview
@@ -1846,7 +1870,7 @@ export function FileViewer({
                 className="file-viewer-live-badge is-stale"
                 onClick={() => void refreshCurrent(false)}
                 disabled={refreshing}
-                title="Reload this file from disk"
+                title={unavailable && commentOpen ? 'Reload the source before saving the comment' : 'Reload this file from disk'}
                 data-file-stale={freshness}
               >
                 <CircleAlert size={12} aria-hidden="true" />
@@ -1923,11 +1947,12 @@ export function FileViewer({
                   loaded in this read-only preview.
                 </div>
               )}
-              <FileSource file={file} context={fileContext} suspended={suspended} initialLine={line}
+              <FileSource file={file} context={fileContext} initialLine={line}
+                suspended={suspended || (unavailable && !commentOpen)}
                 symbolJump={symbolJump} onCommentOpen={setCommentOpen}
                 onSelectionCommands={(request) => request ? openCommands(request) : finishCommands(false)}
                 initialColumn={initialColumn} initialEndLine={initialEndLine}
-                commentsReady={() => !refreshInFlightRef.current && activePathRef.current === file.path &&
+                commentsReady={() => !unavailableRef.current && !refreshInFlightRef.current && activePathRef.current === file.path &&
                   !refreshing && !checkingPreview && freshness === 'current'}
                 find={find.position} wrapLines={wrapLines} />
             </>

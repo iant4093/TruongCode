@@ -916,3 +916,36 @@ async fn restore_preserves_existing_file_permissions() {
         "restore replaces the file in place and keeps its current permissions (no mode regression)"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn restore_deleted_script_recovers_owner_execute_without_publishing_private_data() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = fixture().await;
+    let script = fixture.write("run.sh", "#!/bin/sh\necho safe\n");
+    let config = fixture.write("settings", "private");
+    let current = fixture.write("current.sh", "keep explicit permission");
+    let mode = |n| std::fs::Permissions::from_mode(n);
+    std::fs::set_permissions(&script, mode(0o755)).unwrap();
+    std::fs::set_permissions(&config, mode(0o600)).unwrap();
+    std::fs::set_permissions(&current, mode(0o755)).unwrap();
+    let paths = [script.clone(), config.clone(), current.clone()];
+    let saved = fixture
+        .manager
+        .snapshot(fixture.session_id, Uuid::new_v4(), &paths)
+        .await
+        .unwrap();
+    std::fs::remove_file(&script).unwrap();
+    std::fs::remove_file(&config).unwrap();
+    std::fs::set_permissions(&current, mode(0o4640)).unwrap();
+    fixture.manager.restore(saved.id).await.unwrap();
+    assert_eq!(fixture.read("run.sh"), "#!/bin/sh\necho safe\n");
+    assert_eq!(fixture.read("settings"), "private");
+    for (path, want) in [(script, 0o700), (config, 0o600), (current, 0o640)] {
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+            want,
+            "{path:?}"
+        );
+    }
+}

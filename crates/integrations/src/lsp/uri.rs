@@ -74,6 +74,16 @@ pub(crate) fn file_uri_to_path(uri: &Uri) -> Option<PathBuf> {
 }
 
 fn file_uri_str_to_path(raw: &str) -> Option<PathBuf> {
+    local_file_uri(raw, false)
+}
+
+/// No aliases for separators or dot components in a server-selected path.
+/// Check the text before constructing a Path (which hides internal ./).
+pub(super) fn navigation_uri_to_path(raw: &str) -> Option<PathBuf> {
+    local_file_uri(raw, true)
+}
+
+fn local_file_uri(raw: &str, strict: bool) -> Option<PathBuf> {
     let scheme = raw.get(..7)?;
     if !scheme.eq_ignore_ascii_case("file://") {
         return None;
@@ -88,9 +98,26 @@ fn file_uri_str_to_path(raw: &str) -> Option<PathBuf> {
         // A non-local authority is a remote file URI; there is no local path.
         return None;
     }
+    if strict
+        && path
+            .as_bytes()
+            .windows(3)
+            .any(|s| s.eq_ignore_ascii_case(b"%2f") || s.eq_ignore_ascii_case(b"%5c"))
+    {
+        return None;
+    }
     let decoded = percent_decode(path)?;
     let decoded = String::from_utf8(decoded).ok()?;
     if decoded.is_empty() || decoded.contains('\0') {
+        return None;
+    }
+    if strict
+        && (decoded.contains('\\')
+            || decoded
+                .strip_prefix('/')?
+                .split('/')
+                .any(|part| matches!(part, "" | "." | "..")))
+    {
         return None;
     }
     #[cfg(windows)]

@@ -7,6 +7,7 @@ import {
   currentSourceComment, sourceCommentId, sourceCommentQuote, sourceFingerprint, sourceLineLabel,
   type SourceComment, type SourceCommentActions, type SourceRange,
 } from '../lib/sourceComments';
+import { CHANGED_SOURCE_COMMENT } from '../lib/sourceCommentStorage';
 
 export function useSourceFingerprint(file: WorkspaceFileContent, enabled: boolean): string | null {
   const [confirmed, setConfirmed] = useState<{ file: WorkspaceFileContent; value: string } | null>(null);
@@ -21,7 +22,12 @@ export function useSourceFingerprint(file: WorkspaceFileContent, enabled: boolea
   return confirmed?.file === file ? confirmed.value : null;
 }
 
-type Editor = { note: SourceComment; creating: boolean };
+type Editor = { note: SourceComment; creating: boolean; original: SourceComment };
+
+function sameComment(note: SourceComment, original: SourceComment) {
+  return note.id === original.id && note.body === original.body && note.fingerprint === original.fingerprint &&
+    note.first === original.first && note.last === original.last;
+}
 
 /** Keep the editor out of the code rows. Native selections and find ranges
  * must contain only the original source, including when syntax colors load. */
@@ -43,11 +49,15 @@ export function SourceComments({
   const [editor, setEditor] = useState<Editor | null>(null);
   const [removed, setRemoved] = useState<{ note: SourceComment; index: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const pending = useRef(false);
   const sectionId = useId();
   const controls = useRef<HTMLDivElement>(null);
   const focusAfter = useRef<string | null>(null);
   const notes = actions.items;
-  const busy = suspended || !fingerprint || !ready();
+  const busy = saving || suspended || !fingerprint || !ready();
+  const available = useRef(ready);
+  useLayoutEffect(() => { available.current = suspended ? () => false : ready; });
   const current = (note: SourceComment) => currentSourceComment(note, fingerprint, file, lines);
   const draft = editor?.note;
   const outdated = draft && !current(draft);
@@ -75,22 +85,37 @@ export function SourceComments({
     if (suspended || !ready()) return;
     setOpen(true);
     setError(null);
-    setEditor({ note, creating });
+    setEditor({ note, creating, original: editor?.original ?? note });
     focusAfter.current = 'editor';
   }
 
   function closeEditor() {
-    focusAfter.current = editor?.creating ? 'new' : editor?.note.id ?? 'list';
+    if (pending.current) return;
+    const target = notes.find(note => note.id === editor?.note.id);
+    focusAfter.current = target?.id ?? (notes.length ? 'list' : 'new');
     setEditor(null);
     setError(null);
     if (!notes.length && !removed) setOpen(false);
   }
 
-  function commit(next: SourceComment[]) {
-    if (busy || !ready()) return false;
-    const problem = actions.save(next);
-    setError(problem);
-    return !problem;
+  async function commit(save: () => string | null | Promise<string | null>, done: () => void) {
+    if (busy || pending.current || !ready()) return;
+    pending.current = true;
+    setSaving(true);
+    try {
+      const problem = await save();
+      setError(problem);
+      if (!problem) done();
+    } catch {
+      setError('Could not save the comment. Try again.');
+    } finally {
+      pending.current = false;
+      setSaving(false);
+    }
+  }
+
+  function write(next: SourceComment[], id: string, done: () => void) {
+    void commit(() => actions.save(next, id, () => !!controls.current?.isConnected && available.current()), done);
   }
 
   function submit() {
@@ -101,16 +126,22 @@ export function SourceComments({
       return;
     }
     const saved = { ...draft, body: result.body };
-    if (!commit(editor.creating ? [...notes, saved] : notes.map((note) => note.id === saved.id ? saved : note))) return;
-    setEditor(null);
-    setRemoved(null);
-    focusAfter.current = saved.id;
+    if (!editor.creating && !notes.some(note => sameComment(note, editor.original))) {
+      setError(CHANGED_SOURCE_COMMENT);
+      return;
+    }
+    write(editor.creating ? [...notes, saved] : notes.map(note => note.id === saved.id ? saved : note), saved.id, () => {
+      setEditor(null);
+      setRemoved(null);
+      focusAfter.current = saved.id;
+    });
   }
 
   function remove(note: SourceComment, index: number) {
-    if (!commit(notes.filter((item) => item.id !== note.id))) return;
-    setRemoved({ note, index });
-    focusAfter.current = 'undo';
+    write(notes.filter(item => item.id !== note.id), note.id, () => {
+      setRemoved({ note, index });
+      focusAfter.current = 'undo';
+    });
   }
 
   function undo() {
@@ -118,9 +149,10 @@ export function SourceComments({
     const restored = [...notes];
     // Restore the original fingerprint even if the file changed since deletion.
     restored.splice(removed.index, 0, removed.note);
-    if (!commit(restored)) return;
-    focusAfter.current = removed.note.id;
-    setRemoved(null);
+    write(restored, removed.note.id, () => {
+      focusAfter.current = removed.note.id;
+      setRemoved(null);
+    });
   }
 
   function attach(note: SourceComment) {
@@ -145,8 +177,9 @@ export function SourceComments({
           <MessageSquarePlus size={14} aria-hidden /> Comment
         </button>
       )}
-      {!editor && (notes.length > 0 || removed) && (
+      {!editor && (notes.length > 0 || removed || open || actions.repair) && (
         <button className="button button-quiet" type="button" data-source-focus="list"
+          disabled={saving}
           aria-expanded={open} aria-controls={open ? sectionId : undefined}
           onClick={() => setOpen((value) => !value)}>
           Comments ({notes.length})
@@ -167,7 +200,7 @@ export function SourceComments({
                 {editor.creating ? 'Comment on ' : 'Edit comment on '}{sourceLineLabel(draft).toLowerCase()}
               </label>
               <textarea className="source-comment-input" id={sectionId + '-input'} data-source-focus="editor"
-                rows={3} value={draft.body} aria-invalid={over} aria-describedby={sectionId + '-hint'}
+                rows={3} value={draft.body} readOnly={saving} aria-invalid={over} aria-describedby={sectionId + '-hint'}
                 onChange={(event) => {
                   setEditor({ ...editor, note: { ...draft, body: event.currentTarget.value } });
                   setError(null);
@@ -191,7 +224,7 @@ export function SourceComments({
                     if (fingerprint && ready()) edit({ ...draft, ...range, fingerprint }, editor.creating);
                   }}>Use {sourceLineLabel(range).toLowerCase()}</button>
                 )}
-                <button className="button button-quiet" type="button" data-source-cancel onClick={closeEditor}>Cancel</button>
+                <button className="button button-quiet" type="button" data-source-cancel disabled={saving} onClick={closeEditor}>Cancel</button>
                 <button className="button button-primary" type="button" disabled={busy || outdated || over || !count}
                   onClick={submit}>Save comment</button>
               </div>
@@ -230,6 +263,15 @@ export function SourceComments({
             </>
           )}
           {error && <div role="alert" className="source-comment-error">{error}</div>}
+          {actions.repair && (
+            <div className="source-comment-controls">
+              <span>Restore sync using the file comments saved on this device. Your draft stays open.</span>
+              <button className="button button-quiet" type="button" disabled={busy}
+                onClick={() => { if (actions.repair) void commit(actions.repair, () => {
+                  if (editor) focusAfter.current = 'editor';
+                }); }}>Use saved comments</button>
+            </div>
+          )}
         </section>
       )}
     </div>

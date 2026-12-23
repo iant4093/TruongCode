@@ -592,6 +592,180 @@ it('binds heading seeks to a winning read, ignoring late results and same-tick c
   expect(document.activeElement).not.toBe(container.querySelector(preview + ' h1'));
 });
 
+it.each(['#L2', '#L2-L3'])('leaves an incomplete start line visible but never focuses or marks it (%s)', async ref => {
+  const clipped = { ...source('src/clipped.rs'), content: 'first\npartial', size: 1024 * 1024, truncated: true };
+  bridge.read.mockResolvedValue(clipped);
+  await mount('[Source](src/clipped.rs' + ref + ')');
+  await activate(link);
+  expect(container.querySelector('.file-viewer-code')?.textContent).toContain('partial');
+  expect(container.textContent).toContain('Line 2 is incomplete in this preview.');
+  expect(container.querySelector('[data-jump], [data-jump-range], [data-selected].file-viewer-line')).toBeNull();
+  expect(document.activeElement?.closest('.file-viewer-line')).toBeNull();
+  expect(container.querySelector('[data-line="1"] button')?.getAttribute('tabindex')).toBe('0');
+  expect(container.querySelector('[data-line="2"] button')?.getAttribute('tabindex')).toBe('-1');
+  expect(bridge.read).toHaveBeenCalledExactlyOnceWith(clipped.path);
+});
+
+it('allows complete lines up to the last newline of a capped preview', async () => {
+  const clipped = { ...source('src/clipped.rs'), content: 'first\r\ncomplete\r\n', size: 1024 * 1024, truncated: true };
+  bridge.read.mockResolvedValue(clipped);
+  await mount('[Source](src/clipped.rs#L2-L3)');
+  await activate(link);
+  expect(document.activeElement).toBe(container.querySelector('[data-line="2"] button'));
+  expect(container.querySelector('[data-jump]')?.textContent).toContain('complete');
+  expect(container.querySelectorAll('[data-jump-range]')).toHaveLength(1);
+  expect(container.textContent).toContain('Line 2 highlighted (requested through 3)');
+});
+
+it.each(['initial read', 'refresh'])('does not replay an old source range on retry after a failed %s', async failure => {
+  const path = 'src/replaced.rs';
+  if (failure === 'refresh') bridge.read.mockResolvedValueOnce(source(path));
+  bridge.read.mockRejectedValueOnce(new Error('unavailable'))
+    .mockResolvedValueOnce({ ...source(path), content: 'aaa\nbbb\nother\n' });
+  await mount('[Source](src/replaced.rs#L2-L3)');
+  await activate(link);
+  if (failure === 'refresh') {
+    expect(container.querySelectorAll('[data-jump-range]')).toHaveLength(2);
+    await activate('[data-line="1"] button');
+    await activate('[data-refresh-file]');
+  }
+  await activate('.file-viewer-message.is-error button');
+  expect(container.querySelector('.file-viewer-code')?.textContent).toContain('other');
+  expect(container.querySelector('[data-jump], [data-jump-range], [data-selected].file-viewer-line')).toBeNull();
+  expect(document.activeElement?.closest('.file-viewer-line')).toBeNull();
+  expect(bridge.read.mock.calls).toEqual(Array(failure === 'refresh' ? 3 : 2).fill([path]));
+});
+
+const sourceEditor = '[data-source-editor] textarea';
+const saveComment = '[data-source-editor] .button-primary';
+const commentText = 'Unsaved source note 👩🏽‍💻';
+const draftFile = markdown('docs/notes.md', '# Heading\none\n');
+
+async function settleCommentFingerprint(action: () => Promise<unknown>) {
+  const digest = vi.spyOn(crypto.subtle, 'digest');
+  try {
+    await action();
+    await act(async () => { await Promise.all(digest.mock.results.map(result => result.value)); });
+  } finally {
+    digest.mockRestore();
+  }
+}
+
+async function editSourceNote() {
+  bridge.read.mockResolvedValueOnce(draftFile);
+  await mount('[Notes](docs/notes.md)');
+  await activate(link);
+  await settleCommentFingerprint(() => activate('[data-file-view-mode=source]'));
+  await activate('[data-line="2"] button');
+  await activate('[data-source-focus=new]');
+  const input = container.querySelector<HTMLTextAreaElement>(sourceEditor)!;
+  typeDraft(input, commentText);
+  expect(container.querySelector<HTMLButtonElement>(saveComment)?.disabled).toBe(false);
+  return input;
+}
+
+it('keeps the editor in Source mode until explicit cancel, then allows Preview', async () => {
+  const input = await editSourceNote();
+  const previewMode = '[data-file-view-mode=preview]';
+  expect(container.querySelector<HTMLButtonElement>(previewMode)?.disabled).toBe(true);
+  await activate(previewMode);
+  await activate('.file-viewer-close');
+  expect(container.querySelector(sourceEditor)).toBe(input);
+  expect(input.value).toBe(commentText);
+  await activate('[data-source-cancel]');
+  expect(container.querySelector<HTMLButtonElement>(previewMode)?.disabled).toBe(false);
+  await activate(previewMode);
+  expect(container.querySelector(sourceEditor)).toBeNull();
+  expect(container.querySelector(preview + ' h1')?.textContent).toBe('Heading');
+  expect(JSON.stringify(localStorage)).not.toContain(commentText);
+});
+
+it('pauses the same typed source note while another read asks for permission', async () => {
+  const input = await editSourceNote();
+  input.setSelectionRange(2, 5);
+  const request = { id: 'other', action: 'read', target: 'src/other.rs', session_id: SESSION_ID } as const;
+  await act(async () => bridge.agent?.({ payload: { type: 'permission_requested', request } }));
+  expect(container.querySelector('.file-viewer-layer[inert] [data-source-editor] textarea')).toBe(input);
+  expect(container.querySelector<HTMLButtonElement>(saveComment)?.disabled).toBe(true);
+  await activate(saveComment);
+  await settleCommentFingerprint(() => act(async () => bridge.agent?.({
+    payload: { type: 'permission_resolved', request_id: request.id, decision: 'deny' },
+  })));
+  expect(container.querySelector(sourceEditor)).toBe(input);
+  expect(input.value).toBe(commentText);
+  expect([input.selectionStart, input.selectionEnd]).toEqual([2, 5]);
+  expect(container.querySelector<HTMLButtonElement>(saveComment)?.disabled).toBe(false);
+  expect(JSON.stringify(localStorage)).not.toContain(commentText);
+  expect(bridge.read).toHaveBeenCalledExactlyOnceWith(draftFile.path);
+});
+
+it.each(['failure', 'binary', 'other path'])('keeps a typed source note through refresh %s until a verified reread', async result => {
+  const input = await editSourceNote();
+  if (result === 'failure') bridge.read.mockRejectedValueOnce(new Error('not available'));
+  else bridge.read.mockResolvedValueOnce(result === 'binary'
+    ? { ...draftFile, binary: true, content: '' } : { ...draftFile, path: 'docs/other.md' });
+  await activate('[data-refresh-file]');
+  expect(container.querySelector(sourceEditor)).toBe(input);
+  expect(container.querySelector('[data-file-stale=unavailable]')?.textContent).toContain('Retry');
+  expect(container.querySelector('.file-viewer-message, [data-file-binary]')).toBeNull();
+  expect(container.querySelector<HTMLButtonElement>(saveComment)?.disabled).toBe(true);
+  typeDraft(input, commentText + ' continued');
+  await activate(saveComment);
+  expect(JSON.stringify(localStorage)).not.toContain(commentText);
+  bridge.read.mockResolvedValueOnce({ ...draftFile });
+  await settleCommentFingerprint(() => activate('[data-file-stale=unavailable]'));
+  expect(container.querySelector(sourceEditor)).toBe(input);
+  expect(input.value).toBe(commentText + ' continued');
+  expect(container.querySelector('[data-file-stale]')).toBeNull();
+  expect(container.querySelector<HTMLButtonElement>(saveComment)?.disabled).toBe(false);
+  expect(JSON.stringify(localStorage)).not.toContain(commentText);
+  expect(bridge.read.mock.calls).toEqual(Array(3).fill([draftFile.path]));
+});
+
+it('requires reattachment when text changes after an unavailable read with identical metadata', async () => {
+  const input = await editSourceNote();
+  bridge.read.mockRejectedValueOnce(new Error('missing')).mockResolvedValueOnce({
+    ...draftFile, content: '# Heading\ntwo\n',
+  });
+  await activate('[data-refresh-file]');
+  await settleCommentFingerprint(() => activate('[data-file-stale]'));
+  expect(container.querySelector(sourceEditor)).toBe(input);
+  expect(container.querySelector('.source-comment-panel')?.textContent).toContain('reattach this comment');
+  expect(container.querySelector<HTMLButtonElement>(saveComment)?.disabled).toBe(true);
+  await activate('[data-line="1"] button');
+  const reattach = Array.from(container.querySelectorAll<HTMLButtonElement>('[data-source-editor] button'))
+    .find(button => button.textContent === 'Use line 1');
+  expect(reattach).toBeDefined();
+  act(() => reattach!.click());
+  expect(input.value).toBe(commentText);
+  expect(container.querySelector<HTMLButtonElement>(saveComment)?.disabled).toBe(false);
+  expect(JSON.stringify(localStorage)).not.toContain(commentText);
+});
+
+it('hands a failed reread back to the normal error view after canceling a held note', async () => {
+  await editSourceNote();
+  bridge.read.mockRejectedValueOnce(new Error('missing')).mockRejectedValueOnce(new Error('still missing'));
+  await activate('[data-refresh-file]');
+  await activate('[data-source-cancel]');
+  expect(container.querySelector<HTMLButtonElement>('.file-context-bar button')?.disabled).toBe(true);
+  await activate('[data-file-stale]');
+  expect(container.querySelector('.file-viewer-message.is-error')).not.toBeNull();
+  expect(container.querySelector('[data-file-stale], [data-source-editor]')).toBeNull();
+  expect(JSON.stringify(localStorage)).not.toContain(commentText);
+});
+
+it('accepts the actual replacement when the edit is canceled while a read is pending', async () => {
+  await editSourceNote();
+  let resolve!: (file: WorkspaceFileContent) => void;
+  bridge.read.mockReturnValueOnce(new Promise<WorkspaceFileContent>(done => { resolve = done; }));
+  await activate('[data-refresh-file]');
+  await activate('[data-source-cancel]');
+  await act(async () => resolve({ ...draftFile, binary: true, content: '' }));
+  expect(container.querySelector('[data-file-binary]')).not.toBeNull();
+  expect(container.querySelector('[data-file-stale], [data-source-editor]')).toBeNull();
+  expect(JSON.stringify(localStorage)).not.toContain(commentText);
+});
+
 it('drops a requested jump after a load error, even if Retry opens the same target', async () => {
   await openGuide('[Next](next.md#target)');
   bridge.read.mockRejectedValueOnce(new Error('Missing'));

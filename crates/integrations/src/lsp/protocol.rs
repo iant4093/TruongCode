@@ -145,8 +145,7 @@ pub(crate) fn response_message(id: &Value, result: Value) -> Value {
 /// `rootUri` (and `workspaceFolders`) are derived from the configured root via
 /// the same canonicalization + percent-encoding used for document URIs so the
 /// two always agree. Client capabilities advertise publish-diagnostics support
-/// and workspace folders, and no editing features (this client is
-/// diagnostics-only).
+/// and workspace folders, read-only navigation and no editing features.
 pub(crate) fn initialize_params(root: Option<&Path>) -> Value {
     let root_key = root.map(canonical_key);
     let root_uri = root_key.as_deref().and_then(path_to_file_uri);
@@ -181,6 +180,9 @@ pub(crate) fn initialize_params(root: Option<&Path>) -> Value {
             "workspace": {
                 "workspaceFolders": true,
                 "configuration": true,
+                // A location with no range requires a separate resolve
+                // request. Do not advertise support for deferred ranges.
+                "symbol": {"dynamicRegistration":false,"symbolKind":{"valueSet": (1..=26).collect::<Vec<_>>() }},
             },
             "textDocument": {
                 "synchronization": {
@@ -189,6 +191,10 @@ pub(crate) fn initialize_params(root: Option<&Path>) -> Value {
                     "willSaveWaitUntil": false,
                     "didSave": false,
                 },
+                "definition": {"dynamicRegistration":false,"linkSupport":true},
+                "implementation": {"dynamicRegistration":false,"linkSupport":true},
+                "references": {"dynamicRegistration":false},
+                "hover": {"dynamicRegistration":false,"contentFormat":["plaintext"]},
                 "documentSymbol": {
                     "dynamicRegistration": false,
                     "hierarchicalDocumentSymbolSupport": true,

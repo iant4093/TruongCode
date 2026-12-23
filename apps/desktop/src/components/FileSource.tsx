@@ -253,15 +253,25 @@ export function FileSource({
   );
   const [selection, setSelection] = useState<SourceRange | null>(null);
   const [editingComment, setEditingComment] = useState(false);
+  // Permission dialogs and other temporary locks withdraw the actions.
+  // Keep the editor and its label mounted, never the previous callbacks.
+  const [draftOwner, setDraftOwner] = useState(false);
+  const draft = context?.comments?.draft;
+  useLayoutEffect(() => {
+    if (editingComment && draft !== undefined) setDraftOwner(draft);
+  }, [editingComment, draft]);
   useLayoutEffect(() => {
     if (!editingComment) return;
     onCommentOpen?.(true);
     return () => onCommentOpen?.(false);
   }, [editingComment, onCommentOpen]);
   const [fromOutline, setFromOutline] = useState(false);
-  const [jump, setJump] = useState(suspended ? undefined : initialLine);
-  const [cursor, setCursor] = useState(jump && jump <= lines.length ? jump : 1);
+  const [requestedLine, setRequestedLine] = useState(suspended ? undefined : initialLine);
   const complete = file.truncated && !file.content.endsWith('\n') ? lines.length - 1 : lines.length;
+  // The unterminated tail of a capped read is visible, but it cannot
+  // establish a source location or become a keyboard jump target.
+  const jump = requestedLine && requestedLine <= complete ? requestedLine : undefined;
+  const [cursor, setCursor] = useState(jump ?? 1);
   const referenceEnd = !fromOutline && !selection && jump && jump <= complete && initialEndLine &&
     Number.isSafeInteger(initialEndLine) && initialEndLine > jump && initialEndLine <= 0xffff_ffff
     ? Math.min(initialEndLine, complete, jump + MAX_REFERENCE_LINES - 1) : undefined;
@@ -295,7 +305,7 @@ export function FileSource({
     const row = root.current?.children.item(symbolJump.line - 1);
     if (!(row instanceof HTMLElement) || row.dataset.line !== String(symbolJump.line)) return;
     setFromOutline(true);
-    setJump(symbolJump.line);
+    setRequestedLine(symbolJump.line);
     setCursor(symbolJump.line);
     setColumn(symbolJump.column <= (lines[symbolJump.line - 1]?.length ?? 0) ? symbolJump.column : undefined);
     row.scrollIntoView?.({ block: 'center', inline: 'nearest' });
@@ -344,13 +354,13 @@ export function FileSource({
     const previous = previousFile.current;
     previousFile.current = file;
     if (fromOutline && previous !== file) {
-      setJump(undefined);
+      setRequestedLine(undefined);
       setColumn(undefined);
       setFromOutline(false);
     }
     if (previous.path === file.path && previous.content === file.content &&
         previous.truncated === file.truncated && previous.size === file.size) return;
-    setJump(undefined);
+    setRequestedLine(undefined);
     setSelection(null);
     setCursor(1);
   }, [file]);
@@ -483,9 +493,11 @@ export function FileSource({
 
   return (
     <>
-      {jump !== undefined && jump > lines.length && (
+      {requestedLine !== undefined && requestedLine > complete && (
         <div className="file-viewer-notice" role="status">
-          Line {jump} is outside {file.truncated ? 'this preview' : 'this file'} ({lines.length} lines).
+          {requestedLine <= lines.length ? 'Line ' + requestedLine + ' is incomplete in this preview.'
+            : 'Line ' + requestedLine + ' is outside ' + (file.truncated ? 'this preview' : 'this file') +
+              ' (' + lines.length + (lines.length === 1 ? ' line).' : ' lines).')}
         </div>
       )}
       <div className="file-viewer-code-wrap">
@@ -498,9 +510,9 @@ export function FileSource({
           {highlight && <FileHighlights find={highlight} tokens={tokens} suspended={suspended} wrapLines={wrapLines} />}
         </div>
       </div>
-      {context && (
+      {(context || editingComment) && (
         <div className="file-context-bar">
-          {!editingComment && (
+          {context && !editingComment && (
             <>
               <span role="status">
                 {problem ?? reference ?? (selection ? (start === end ? 'Line ' : 'Lines ') + label : 'Select text or Shift-click line numbers')}
@@ -513,10 +525,14 @@ export function FileSource({
               </button>
             </>
           )}
-          {context.comments && (
-            <SourceComments actions={context.comments} file={file} lines={lines} fingerprint={fingerprint}
-              range={selection && !incomplete ? { first: start, last: end } : null} suspended={suspended}
-              ready={commentsReady ?? (() => true)} onAdd={context.onAdd} onEditing={setEditingComment}
+          {(context?.comments || editingComment) && (
+            <SourceComments actions={context?.comments ?? {
+                draft: draftOwner, items: [], save: () => 'Wait for the current action to finish.',
+              }} file={file} lines={lines} fingerprint={fingerprint}
+              range={selection && !incomplete ? { first: start, last: end } : null}
+              suspended={suspended || !context?.comments}
+              ready={() => !!context?.comments && (commentsReady?.() ?? true)}
+              onAdd={draft => context?.onAdd(draft)} onEditing={setEditingComment}
               onLocate={({ first, last }, focus) => {
                 setSelection({ anchor: first, focus: last });
                 setCursor(first);

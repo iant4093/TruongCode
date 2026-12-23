@@ -351,8 +351,9 @@ import {
 } from './lib/localFeatures';
 import {
   adoptSourceComments, commentsForSource, loadSourceComments, replaceSourceComments,
-  saveSourceComments, type SourceComment, type StoredSourceComment,
+  type SourceComment, type StoredSourceComment,
 } from './lib/sourceComments';
+import { useSourceCommentStorage } from './lib/sourceCommentStorage';
 import {
   adoptDraftFiles, changeFileTabs, filesForBoard, loadFileTabs, putFileTabs,
   recentFileMatches, rememberFilePosition, saveFileTabs, validTabPath,
@@ -2888,18 +2889,10 @@ export function App() {
     saveFileTabs(state.fileTabs);
   }, [state.fileTabs]);
 
-  const savedSourceComments = useRef(state.sourceComments);
-  useEffect(() => {
-    const before = savedSourceComments.current;
-    if (before === state.sourceComments) return;
-    savedSourceComments.current = state.sourceComments;
-    const named = state.sourceComments.filter((note) => note.session !== null);
-    const previous = before.filter((note) => note.session !== null);
-    if (named.length === previous.length && named.every((note, index) => note === previous[index])) return;
-    if (!saveSourceComments(named)) {
-      pushToast('warning', 'Could not save file comments on this device. Changes will last only in this window.');
-    }
-  }, [state.sourceComments]);
+  const sourceStore = useSourceCommentStorage(
+    state.sourceComments, () => ref.current.sourceComments,
+    sourceComments => update(s => ({ ...s, sourceComments })), message => pushToast('warning', message),
+  );
 
   // --- Composer drafts + prompt history store (T18) -----------------------
   // Loaded once synchronously at mount so the first session switch / reload
@@ -14090,14 +14083,14 @@ export function App() {
   }, []);
 
   function retryFileViewer() {
-    const { fileViewerPath, fileViewerLine, fileViewerColumn, fileViewerEndLine, fileViewerDiagnosticWorkspace } = ref.current;
-    if (fileViewerDiagnosticWorkspace !== undefined) {
-      // A reappearing file may no longer contain the originally reported line.
-      void loadFileViewer(fileViewerPath, undefined, undefined, { diagnosticWorkspace: fileViewerDiagnosticWorkspace });
-      return;
-    }
-    if (fileViewerPath) void loadFileViewer(fileViewerPath, fileViewerLine, undefined,
-      { column: fileViewerColumn, endLine: fileViewerEndLine });
+    const cur = ref.current;
+    if (!cur.fileViewerOpen || cur.fileViewerLoading || !cur.fileViewerError ||
+        cur.fileViewerPath !== state.fileViewerPath || !sameFileOwner(cur, state)) return;
+    // Retry reopens a path. A reappearing file may have been replaced
+    // since the original link, terminal location or diagnostic was shown.
+    void loadFileViewer(cur.fileViewerPath, undefined, undefined, {
+      diagnosticWorkspace: cur.fileViewerDiagnosticWorkspace,
+    });
   }
 
   /**
@@ -14107,12 +14100,17 @@ export function App() {
    * load/switch/close so a stale refresh can never overwrite a newer file, and
    * returns the fresh snapshot so the viewer can rebase its stat poll at once.
    */
-  async function refreshFileViewer(): Promise<WorkspaceFileContent | null> {
+  async function refreshFileViewer(): Promise<WorkspaceFileContent | 'keep-draft' | null> {
     const cur = ref.current;
     const path = cur.fileViewerPath;
     if (!cur.fileViewerOpen || path.length === 0) return null;
     const diagnosticWorkspace = cur.fileViewerDiagnosticWorkspace;
     const token = ++fileViewerRequestRef.current;
+    // Check on completion. A user can start or cancel an edit during the
+    // read, even when it came from the watcher instead of Refresh.
+    const hasDraft = () => cur.fileViewerFile?.path === path && !cur.fileViewerFile.binary &&
+      cur.fileViewerFile === ref.current.fileViewerFile &&
+      !!document.querySelector('.file-viewer-panel [data-source-editor]');
     try {
       const file = await readViewerFile(path, cur.board.workspacePath, diagnosticWorkspace);
       if (
@@ -14122,6 +14120,8 @@ export function App() {
       ) {
         return null;
       }
+      if (hasDraft() && (file.path !== path || file.binary !== false ||
+        file.office !== undefined || typeof file.content !== 'string')) return 'keep-draft';
       update((s) => ({
         ...s,
         fileViewerLoading: false,
@@ -14137,6 +14137,7 @@ export function App() {
       ) {
         return null;
       }
+      if (hasDraft()) return 'keep-draft';
       update((s) => ({
         ...s,
         fileViewerLoading: false,
@@ -18185,12 +18186,15 @@ export function App() {
       !(cur.board.activeSessionId && cur.pendingDelete?.hiddenIds.includes(cur.board.activeSessionId));
   }
 
-  function changeFileComments(items: readonly SourceComment[]): string | null {
-    if (!currentFileContext() || ref.current.sourceComments !== state.sourceComments) {
+  function changeFileComments(items: readonly SourceComment[], id: string, ready: () => boolean) {
+    const current = () => currentFileContext() && sameFileOwner(state, ref.current) &&
+      ref.current.sourceComments === state.sourceComments && ready();
+    if (!current()) {
       return 'The file or chat changed. Review the selection again.';
     }
     const sourceComments = replaceSourceComments(state.sourceComments, sourceOwner, items);
     if (typeof sourceComments === 'string') return sourceComments;
+    if (sourceOwner.session !== null) return sourceStore.save(sourceComments, current, id);
     update((s) => ({ ...s, sourceComments }));
     return null;
   }
@@ -19530,8 +19534,9 @@ export function App() {
     if (lastPermissionIdRef.current !== null && permissionId === null && !ref.current.sessionJobs) {
       if (!ref.current.fileViewerOpen) update((s) => ({ ...s, focusSignal: s.focusSignal + 1 }));
       else if (document.activeElement === document.body) {
-        document.querySelector<HTMLElement>('.file-viewer-layer:not([inert]) .file-viewer-close')
-          ?.focus({ preventScroll: true });
+        const viewer = document.querySelector('.file-viewer-layer:not([inert])');
+        (viewer?.querySelector<HTMLElement>('[data-source-editor] textarea') ??
+          viewer?.querySelector<HTMLElement>('.file-viewer-close'))?.focus({ preventScroll: true });
       }
     }
     lastPermissionIdRef.current = permissionId;
@@ -21439,7 +21444,8 @@ export function App() {
                 },
                 onCloseSessionTab: () => {
                   const cur = ref.current;
-                  if (cur.fileViewerOpen && !cur.quickOpenOpen && state.fileViewerPath === cur.fileViewerPath) {
+                  if (cur.fileViewerOpen && !cur.quickOpenOpen && state.fileViewerPath === cur.fileViewerPath &&
+                      !editingSourceComment()) {
                     closeActiveSessionTab();
                   }
                 },
@@ -21473,6 +21479,8 @@ export function App() {
                     items: fileComments,
                     draft: sourceOwner.session === null,
                     save: changeFileComments,
+                    repair: sourceOwner.session && sourceStore.repair
+                      ? sourceStore.repair.bind(null, currentFileContext) : undefined,
                   },
                   onAdd: (draft) => {
                     if (!currentFileContext() ||

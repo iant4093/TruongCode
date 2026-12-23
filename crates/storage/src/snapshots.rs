@@ -116,8 +116,39 @@ impl fmt::Debug for GitSnapshotManager {
 #[derive(Clone)]
 struct TreeEntry {
     regular: bool,
+    #[cfg(unix)]
+    executable: bool,
     kind: String,
     oid: String,
+}
+
+impl TreeEntry {
+    /// Keep the live user's permissions if the file still exists. For a
+    /// deleted file Git only knows about the owner execute bit. Recover it
+    /// privately, without guessing the former group/other or special bits.
+    fn restore_permissions(
+        &self,
+        file: &std::fs::File,
+        live: Option<std::fs::Permissions>,
+    ) -> std::io::Result<()> {
+        if let Some(permissions) = live {
+            // A new inode with different bytes must never inherit special
+            // execution privileges from the previous owner or file.
+            #[cfg(unix)]
+            let permissions = {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::Permissions::from_mode(permissions.mode() & 0o777)
+            };
+            return file.set_permissions(permissions);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if self.executable { 0o700 } else { 0o600 };
+            file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        }
+        Ok(())
+    }
 }
 
 struct RestoreTarget {
@@ -576,7 +607,7 @@ impl Inner {
                             self.canonical_workspace_root.display()
                         )));
                     }
-                    write_restored_file(&absolute, &content, &relative)?;
+                    write_restored_file(&absolute, &content, &relative, &entry)?;
                 }
                 None => {
                     // A recorded path missing from the tree is removed. If its
@@ -974,7 +1005,7 @@ impl Inner {
             };
             let header = String::from_utf8_lossy(&raw_entry[..tab]);
             let mut fields = header.split_whitespace();
-            let regular = matches!(fields.next(), Some("100644" | "100755"));
+            let mode = fields.next();
             let Some(kind) = fields.next() else {
                 return Err(SnapshotError::Git(format!(
                     "unexpected `git ls-tree` entry for tree {tree_oid}"
@@ -988,7 +1019,9 @@ impl Inner {
             entries.insert(
                 raw_entry[tab + 1..].to_vec(),
                 TreeEntry {
-                    regular,
+                    regular: matches!(mode, Some("100644" | "100755")),
+                    #[cfg(unix)]
+                    executable: mode == Some("100755"),
                     kind: kind.to_owned(),
                     oid: oid.to_owned(),
                 },
@@ -1453,6 +1486,7 @@ fn write_restored_file(
     absolute: &Path,
     content: &[u8],
     relative: &str,
+    entry: &TreeEntry,
 ) -> Result<(), SnapshotError> {
     let existing_permissions = match std::fs::symlink_metadata(absolute) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
@@ -1482,21 +1516,27 @@ fn write_restored_file(
             )));
         }
     };
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        // Keep bytes private and non-executable until the write is complete.
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
         .open(absolute)
         .map_err(|error| SnapshotError::Io(format!("write {}: {error}", absolute.display())))?;
-    if let Some(permissions) = existing_permissions {
-        file.set_permissions(permissions).map_err(|error| {
+    file.write_all(content)
+        .map_err(|error| SnapshotError::Io(format!("write {}: {error}", absolute.display())))?;
+    entry
+        .restore_permissions(&file, existing_permissions)
+        .map_err(|error| {
             SnapshotError::Io(format!(
                 "restore permissions on {}: {error}",
                 absolute.display()
             ))
         })?;
-    }
-    file.write_all(content)
-        .map_err(|error| SnapshotError::Io(format!("write {}: {error}", absolute.display())))?;
     Ok(())
 }
 

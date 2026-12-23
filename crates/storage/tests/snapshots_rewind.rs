@@ -579,3 +579,40 @@ async fn rewind_never_turns_historical_symlink_text_into_file_contents() {
     assert_eq!(case.read("alias"), "plain file");
     assert_eq!(case.read("original.txt"), "private");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rewind_deleted_script_recovers_owner_execute_without_changing_live_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let case = Case::new();
+    let selected = case.message(Role::User, "retire scripts");
+    let edit = case.message(Role::Assistant, "removing old scripts");
+    case.write("run.sh", "#!/bin/sh\n");
+    case.write("settings", "private");
+    case.write("also.sh", "keep explicitly set modes");
+    let set = |name: &str, mode| {
+        fs::set_permissions(case.project.join(name), fs::Permissions::from_mode(mode)).unwrap()
+    };
+    set("run.sh", 0o750);
+    set("settings", 0o600);
+    set("also.sh", 0o750);
+    case.snapshot(edit, &["run.sh", "settings", "also.sh"])
+        .await;
+    fs::remove_file(case.project.join("run.sh")).unwrap();
+    fs::remove_file(case.project.join("settings")).unwrap();
+    set("also.sh", 0o2640);
+    case.restore(selected).await;
+    assert_eq!(case.read("run.sh"), "#!/bin/sh\n");
+    for (name, want) in [("run.sh", 0o700), ("settings", 0o600), ("also.sh", 0o640)] {
+        assert_eq!(
+            fs::metadata(case.project.join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            want,
+            "{name}"
+        );
+    }
+    case.assert_clean();
+}

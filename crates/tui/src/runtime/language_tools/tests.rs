@@ -33,6 +33,7 @@ impl LspTransport for Server {
         let (client, peer) = tokio::io::duplex(8192);
         tokio::spawn(async move {
             let mut server = BufReader::new(peer);
+            let mut directory: Option<String> = None;
             loop {
                 let mut header = String::new();
                 if server.read_line(&mut header).await.unwrap() == 0 {
@@ -49,10 +50,38 @@ impl LspTransport for Server {
                 let message: Value = serde_json::from_slice(&body[2..]).unwrap();
                 let result = match message["method"].as_str().unwrap() {
                     "initialize" => {
-                        json!({"capabilities":{"textDocumentSync":1,"documentSymbolProvider":true}})
+                        json!({"capabilities":{"textDocumentSync":1,"documentSymbolProvider":true,"workspaceSymbolProvider":{},
+                        "implementationProvider":{}, "definitionProvider":true, "referencesProvider":true, "hoverProvider":true}})
                     }
                     "initialized" => continue,
+                    "workspace/symbol" => {
+                        let query = message["params"]["query"].as_str().unwrap();
+                        assert_eq!(message["params"], json!({"query":query}));
+                        assert!(matches!(query, "" | "🦀 util"));
+                        let base = directory.as_deref().unwrap();
+                        let range = json!({"start":{"line":0,"character":3},"end":{"line":0,"character":7}});
+                        let library = format!("{base}lib%20file.rs");
+                        let good = json!({"name":"main","kind":12,"location":{"uri":library,"range":range},"containerName":"omit","data":{"id":"private"}});
+                        json!([
+                            {"name":"hidden","kind":1,"location":{"uri":format!("{base}private/sensitive.rs"),"range":range}},
+                            {"name":"invalid","kind":27,"location":{"uri":library,"range":range}},
+                            {"name":"no range","kind":12,"location":{"uri":library}},
+                            {"name":"unsafe\nname","kind":12,"location":{"uri":library,"range":range}},
+                            {"name":"denied","kind":1,"location":{"uri":format!("{base}denied.rs"),"range":range}},
+                            good,good,
+                            {"name":"alias","kind":13,"location":{"uri":library,"range":range}},
+                            {"name":"current","kind":12,"location":{"uri":format!("{base}main.rs"),"range":range}}
+                        ])
+                    }
                     "textDocument/didOpen" => {
+                        directory = Some(
+                            message["params"]["textDocument"]["uri"]
+                                .as_str()
+                                .unwrap()
+                                .strip_suffix("main.rs")
+                                .unwrap()
+                                .to_owned(),
+                        );
                         assert_eq!(message["params"]["textDocument"]["text"], "fn main() {}");
                         continue;
                     }
@@ -65,6 +94,42 @@ impl LspTransport for Server {
                             {"kind":12,"name":"main","range":range,"selectionRange":range,"detail":"private-server-output"},
                             {"kind":12,"name":"other","location":{"uri":"file:///secret.rs","range":range}}
                         ])
+                    }
+                    method @ ("textDocument/definition"
+                    | "textDocument/implementation"
+                    | "textDocument/references"
+                    | "textDocument/hover") => {
+                        let params = &message["params"];
+                        assert_eq!(params["position"], json!({"line":0,"character":3}));
+                        let uri = params["textDocument"]["uri"].as_str().unwrap();
+                        let directory = uri.strip_suffix("main.rs").unwrap();
+                        let range = json!({"start":{"line":0,"character":3},"end":{"line":0,"character":7}});
+                        if method == "textDocument/hover" {
+                            json!({"contents":[{"language":"rust","value":"fn main()"},"Normal text\n[link](command:secret)\r\n\u{0}"],"range":range})
+                        } else if method == "textDocument/definition" {
+                            json!({"uri":format!("{directory}lib%20file.rs"),"range":range})
+                        } else if method == "textDocument/implementation" {
+                            json!([
+                                {"targetUri":format!("{directory}lib%20file.rs"),"targetSelectionRange":range,"targetRange":range,"originSelectionRange":range},
+                                {"targetUri":uri,"targetSelectionRange":range,"targetRange":range,"originSelectionRange": {"start":{"line":1,"character":1},"end":{"line":2,"character":1}}},
+                                {"targetUri":"https://example.org/never","targetRange":range,"targetSelectionRange":range}
+                            ])
+                        } else {
+                            assert_eq!(params["context"], json!({"includeDeclaration":true}));
+                            json!([
+                                {"uri":uri,"range":range},
+                                {"uri":format!("{directory}private/sensitive.rs"),"range":range},
+                                {"uri":format!("{directory}denied.rs"),"range":range},
+                                {"uri":format!("{directory}lib%20file.rs"),"range":range},
+                                {"uri":format!("{directory}lib%20file.rs"),"range":range},
+                                {"uri":format!("{directory}lib%20file.rs"),"range":{"start":{"line":1,"character":1},"end":{"line":1,"character":3}}},
+                                {"uri":format!("{directory}.hidden.rs"),"range":range},
+                                {"uri":format!("{directory}alias.rs"),"range":range},
+                                {"uri":"file:///outside.rs","range":range},
+                                {"uri":"file://remote/invalid","range":range},
+                                {"uri":format!("{directory}../main.rs"),"range":range}
+                            ])
+                        }
                     }
                     "shutdown" => Value::Null,
                     "exit" => return,
@@ -107,8 +172,9 @@ impl PermissionRequester for Review {
         if let Some(commit) = self.at_review {
             commit(&request.target);
         }
+        let denied = request.target.ends_with("/denied.rs");
         self.targets.lock().unwrap().push(request.target);
-        Ok(if self.allowed.load(Ordering::SeqCst) {
+        Ok(if !denied && self.allowed.load(Ordering::SeqCst) {
             PermissionDecision::Allow
         } else {
             PermissionDecision::Deny
@@ -283,5 +349,171 @@ async fn a_new_denial_before_the_reply_discards_the_entire_outline() {
         Err(ToolError::InvalidInput(_))
     ));
     assert_eq!(f.server.starts.load(Ordering::SeqCst), 1);
+    f.manager.shutdown().await;
+}
+
+fn position(operation: &str) -> Value {
+    json!({"filePath":"main.rs","operation":operation,"line":1,"character":4})
+}
+
+fn write_destinations(f: &Fixture) {
+    let root = &f.ctx.working_dir;
+    std::fs::create_dir(root.join("private")).unwrap();
+    for name in [
+        "private/sensitive.rs",
+        "denied.rs",
+        ".hidden.rs",
+        "lib file.rs",
+    ] {
+        std::fs::write(root.join(name), "fn main() {}\n🦀x").unwrap();
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("private/sensitive.rs", root.join("alias.rs")).unwrap();
+}
+
+#[tokio::test]
+async fn position_navigation_authorizes_exact_destinations_and_projects_only_safe_results() {
+    let f = setup(None);
+    write_destinations(&f);
+    let main = json!({"path":"src/main.rs","line":1,"column":4,"end_line":1,"end_column":8});
+    let library = json!({"path":"src/lib file.rs","line":1,"column":4,"end_line":1,"end_column":8});
+    for (operation, truncated, expected, files) in [
+        (
+            "goToDefinition",
+            false,
+            json!([library]),
+            vec!["main.rs", "lib file.rs"],
+        ),
+        (
+            "goToImplementation",
+            true,
+            json!([library]),
+            vec!["main.rs", "lib file.rs"],
+        ),
+        (
+            "findReferences",
+            true,
+            json!([main, library]),
+            vec!["main.rs", "denied.rs", "lib file.rs"],
+        ),
+    ] {
+        f.review.targets.lock().unwrap().clear();
+        let out = f.tool.execute(position(operation), &f.ctx).await.unwrap();
+        let data: Value = serde_json::from_str(&out.content).unwrap();
+        assert_eq!(data, json!({"locations":expected, "truncated":truncated}));
+        assert_eq!(out.truncated, truncated);
+        let requested = files
+            .iter()
+            .map(|file| opencode_core::normalize_path(&f.ctx.working_dir.join(file)))
+            .collect::<Vec<_>>();
+        assert_eq!(f.review.targets.lock().unwrap().as_slice(), requested);
+    }
+    let out = f.tool.execute(position("hover"), &f.ctx).await.unwrap();
+    let data: Value = serde_json::from_str(&out.content).unwrap();
+    assert_eq!(
+        data,
+        json!({"text":"fn main()\nNormal text","truncated":true})
+    );
+    assert_eq!(f.server.starts.load(Ordering::SeqCst), 1);
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn cursor_coordinates_are_required_and_approval_cannot_outlive_the_original_source() {
+    let f = setup(Some(|path| {
+        if path.ends_with("lib file.rs") {
+            std::fs::write(Path::new(path).with_file_name("main.rs"), "fn next() {}").unwrap();
+        }
+    }));
+    write_destinations(&f);
+    for invalid in [
+        json!({"operation":"goToDefinition","filePath":"main.rs","line":1}),
+        json!({"operation":"hover","filePath":"main.rs","character":1}),
+    ] {
+        assert!(matches!(
+            f.tool.execute(invalid, &f.ctx).await,
+            Err(ToolError::InvalidArguments(_))
+        ));
+    }
+    assert!(f.review.targets.lock().unwrap().is_empty());
+    let mut invalid = position("goToDefinition");
+    invalid["character"] = json!(200);
+    assert_eq!(
+        f.tool.execute(invalid, &f.ctx).await.unwrap_err(),
+        ToolError::Other(NavigationError::Position.to_string())
+    );
+    let stale = f
+        .tool
+        .execute(position("goToDefinition"), &f.ctx)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        stale,
+        ToolError::Other(NavigationError::Changed.to_string())
+    );
+    f.manager.shutdown().await;
+}
+
+#[test]
+fn long_quoted_location_rows_are_trimmed_before_json_spillover() {
+    let long = json!({"path":"\"".repeat(3900),"line":1,"column":3,"end_line":1,"end_column":4});
+    let mut rows = vec![long.clone(); 128];
+    let mut truncated = false;
+    fit_rows(&mut rows, &mut truncated).unwrap();
+    assert!(truncated && !rows.is_empty());
+    let output =
+        format_result(&json!({"locations":rows,"truncated":truncated}), truncated).unwrap();
+    assert!(output.truncated);
+    assert!(output.content.len() <= opencode_core::agent::MAX_TOOL_OUTPUT_BYTES);
+    let parsed: Value = serde_json::from_str(&output.content).unwrap();
+    assert_eq!(parsed["locations"][0], long);
+}
+
+#[tokio::test]
+async fn workspace_symbols_accept_optional_queries_and_return_only_approved_named_ranges() {
+    let f = setup(None);
+    write_destinations(&f);
+    for query in [None, Some(""), Some("🦀 util")] {
+        let mut input = json!({"operation":"workspaceSymbol","filePath":"main.rs"});
+        if let Some(query) = query {
+            input["query"] = json!(query);
+        }
+        f.review.targets.lock().unwrap().clear();
+        let out = f.tool.execute(input, &f.ctx).await.unwrap();
+        assert!(out.truncated);
+        assert_eq!(
+            serde_json::from_str::<Value>(&out.content).unwrap(),
+            json!({"truncated":true,"locations":[
+                {"name":"main","kind":"function","path":"src/lib file.rs","line":1,"column":4,"end_line":1,"end_column":8},
+                {"name":"alias","kind":"variable","path":"src/lib file.rs","line":1,"column":4,"end_line":1,"end_column":8},
+                {"name":"current","kind":"function","path":"src/main.rs","line":1,"column":4,"end_line":1,"end_column":8}
+            ]})
+        );
+        let expected = ["main.rs", "denied.rs", "lib file.rs"]
+            .map(|name| opencode_core::normalize_path(&f.ctx.working_dir.join(name)));
+        assert_eq!(f.review.targets.lock().unwrap().as_slice(), expected);
+    }
+    assert_eq!(f.server.starts.load(Ordering::SeqCst), 1);
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn invalid_workspace_queries_do_not_activate_the_server_or_request_permission() {
+    let f = setup(None);
+    for (operation, query) in [
+        ("documentSymbol", "one"),
+        ("workspaceSymbol", "x\t"),
+        ("workspaceSymbol", "x\u{202e}"),
+        ("workspaceSymbol", &"🦀".repeat(129)),
+    ] {
+        let mut args = position(operation);
+        args["query"] = json!(query);
+        assert_eq!(
+            f.tool.execute(args, &f.ctx).await.unwrap_err(),
+            ToolError::InvalidArguments(NavigationError::Query.to_string())
+        );
+    }
+    assert!(f.review.targets.lock().unwrap().is_empty());
+    assert_eq!(f.server.starts.load(Ordering::SeqCst), 0);
     f.manager.shutdown().await;
 }

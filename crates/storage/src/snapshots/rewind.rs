@@ -410,11 +410,12 @@ impl Batch {
         if let Some(entry) = target.entry {
             let file = stash.file(&swap.proposed, true).map_err(io_error)?;
             inner.git_output(&["cat-file", "blob", &entry.oid], Some(&[]), Some(&file))?;
+            let live = swap
+                .before
+                .as_ref()
+                .map(|before| before.permissions.clone());
+            entry.restore_permissions(&file, live).map_err(io_error)?;
             file.sync_all().map_err(io_error)?;
-            if let Some(before) = &swap.before {
-                file.set_permissions(before.permissions.clone())
-                    .map_err(io_error)?;
-            }
             drop(file);
             swap.after = Some(stamp(stash, &swap.proposed).map_err(io_error)?);
         }

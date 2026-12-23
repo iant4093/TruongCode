@@ -22,11 +22,12 @@ use tokio::sync::{oneshot, Notify};
 use tokio_util::sync::CancellationToken;
 
 use super::document::Document;
+use super::navigation::{Capabilities, NavigationQuery, NavigationReply};
 use super::protocol::{
     encode_frame, initialize_params, normalize_publish, notification_message, request_message,
     response_message, sync_kind_from_result, FrameDecoder,
 };
-use super::symbols::{self, DocumentOutline, NavigationError};
+use super::symbols::NavigationError;
 use super::transport::{LspConnection, LspServerProcess, LspTransport};
 use super::uri::canonical_file_uri;
 use super::{lock_unpoisoned, Language, LspConfig, LspServerConfig};
@@ -134,7 +135,7 @@ pub(crate) struct ServerSession {
     /// concurrent calls cannot interleave versions or deadlock.
     documents: tokio::sync::Mutex<Documents>,
     sync_kind: StdMutex<TextDocumentSyncKind>,
-    symbol_provider: AtomicBool,
+    navigation: std::sync::OnceLock<Capabilities>,
 }
 
 /// Dropping a caller must release the pending reply as well as the document
@@ -366,7 +367,7 @@ impl ServerSession {
             })),
             documents: tokio::sync::Mutex::new(Documents::default()),
             sync_kind: StdMutex::new(TextDocumentSyncKind::FULL),
-            symbol_provider: AtomicBool::new(false),
+            navigation: std::sync::OnceLock::new(),
         });
         if let Err(error) = session.initialize(config, server).await {
             tracing::debug!(language = %language, error = %error, "language server initialization failed");
@@ -395,17 +396,8 @@ impl ServerSession {
             Err(RequestError::Closed) => return Err(StartError::Closed),
             Err(RequestError::Rpc(error)) => return Err(StartError::Rpc(error.code)),
         };
-        // We advertise UTF-16 coordinates only. Do not present ranges in
-        // a different encoding or assume support from a missing capability.
-        let capabilities = &result["capabilities"];
-        let utf16 = capabilities
-            .get("positionEncoding")
-            .is_none_or(|value| value == "utf-16");
-        let symbols = &capabilities["documentSymbolProvider"];
-        self.symbol_provider.store(
-            utf16 && (symbols.as_bool() == Some(true) || symbols.is_object()),
-            Ordering::Release,
-        );
+        self.navigation
+            .get_or_init(|| Capabilities::from_server(&result["capabilities"]));
         let parsed: Option<lsp_types::InitializeResult> = match serde_json::from_value(result) {
             Ok(parsed) => Some(parsed),
             Err(_) => {
@@ -454,13 +446,19 @@ impl ServerSession {
         self.inner.cached_diagnostics(key, &document.path)
     }
 
-    pub(crate) async fn document_symbols(
+    pub(crate) async fn navigate(
         &self,
         document: &Document,
         language_id: &str,
         expected: Option<&str>,
-    ) -> Result<DocumentOutline, NavigationError> {
-        if !self.symbol_provider.load(Ordering::Acquire) {
+        query: NavigationQuery,
+        root: &std::path::Path,
+    ) -> Result<NavigationReply, NavigationError> {
+        if !self
+            .navigation
+            .get()
+            .is_some_and(|caps| caps.supports(query.action()))
+        {
             return Err(NavigationError::Unsupported);
         }
         let mut documents = self.documents.lock().await;
@@ -475,8 +473,8 @@ impl ServerSession {
         let result = self
             .inner
             .request(
-                "textDocument/documentSymbol",
-                json!({"textDocument":{"uri":sync.uri}}),
+                query.method(),
+                query.params(&sync.uri, &sync.content)?,
                 Duration::from_secs(5),
             )
             .await
@@ -485,11 +483,11 @@ impl ServerSession {
                 RequestError::Timeout => NavigationError::Timeout,
                 RequestError::Rpc(_) => NavigationError::Request,
             })?;
-        let outline = symbols::outline(&result, &sync.uri, &sync.content)?;
+        let reply = query.project(&result, &sync.uri, &sync.content, document, root)?;
         if !self.is_alive() || document.read().await.as_ref() != Some(&sync.content) {
             return Err(NavigationError::Changed);
         }
-        Ok(outline)
+        Ok(reply)
     }
 
     /// Sync and eviction share one per-language sequence for diagnostics

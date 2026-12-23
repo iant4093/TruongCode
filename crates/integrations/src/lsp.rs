@@ -85,6 +85,11 @@ use async_trait::async_trait;
 use opencode_core::lsp::{LspClient, LspDiagnostic};
 
 mod document;
+mod navigation;
+pub use navigation::{
+    Hover, Locations, NavigationAction, NavigationQuery, NavigationReply, PendingLocations,
+    SourceLocation,
+};
 mod protocol;
 mod session;
 mod symbols;
@@ -477,7 +482,9 @@ impl LspManager {
     /// The caller is responsible for permission and cancellation. No file
     /// outside this manager's physical workspace can be synchronized.
     pub async fn document_symbols(&self, path: &Path) -> Result<DocumentOutline, NavigationError> {
-        self.lookup_symbols(path, None).await
+        self.lookup(path, None, NavigationQuery::symbols())
+            .await?
+            .into_symbols()
     }
 
     /// Look up an already authorized preview, refusing to synchronize a
@@ -492,14 +499,31 @@ impl LspManager {
         if !self.config.navigation_enabled {
             return Err(NavigationError::Unsupported);
         }
-        self.lookup_symbols(path, Some(expected)).await
+        self.lookup(path, Some(expected), NavigationQuery::symbols())
+            .await?
+            .into_symbols()
     }
 
-    async fn lookup_symbols(
+    /// Query the already authorized canonical source. Before revealing a
+    /// destination the caller must also check its read permission, then use
+    /// [`PendingLocations::approved`] for guarded coordinate validation.
+    pub async fn navigate(
+        &self,
+        path: &Path,
+        query: NavigationQuery,
+    ) -> Result<NavigationReply, NavigationError> {
+        if !self.config.navigation_enabled {
+            return Err(NavigationError::Unsupported);
+        }
+        self.lookup(path, None, query).await
+    }
+
+    async fn lookup(
         &self,
         path: &Path,
         expected: Option<&str>,
-    ) -> Result<DocumentOutline, NavigationError> {
+        query: NavigationQuery,
+    ) -> Result<NavigationReply, NavigationError> {
         if self.is_closed() {
             return Err(NavigationError::Unavailable);
         }
@@ -528,7 +552,7 @@ impl LspManager {
             .await
             .ok_or(NavigationError::Unavailable)?;
         let result = session
-            .document_symbols(&document, language_id, expected)
+            .navigate(&document, language_id, expected, query, root)
             .await;
         if !session.is_alive() {
             self.retire(language, &session).await;

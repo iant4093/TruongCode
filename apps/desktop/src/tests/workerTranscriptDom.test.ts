@@ -1911,6 +1911,82 @@ describe('Session file tabs', () => {
     expectNoSubmissions();
   });
 
+  it('keeps a source edit pinned across simultaneous storage events, including deletion and reattachment', async () => {
+    await mountReader();
+    await open('src/a.ts');
+    await comment('Original');
+    const [before] = loadSourceComments();
+    const remote = { ...before, first: 3, last: 3, body: 'Changed in the other window' };
+    const other = { ...before, workspace: '/work/other', id: '1'.repeat(32), body: 'Other project' };
+    const change = async (comments: typeof before[]) => {
+      await act(async () => {
+        const newValue = JSON.stringify({ version: 2, comments });
+        localStorage.setItem(SOURCE_COMMENTS_KEY, newValue);
+        window.dispatchEvent(new StorageEvent('storage', { key: SOURCE_COMMENTS_KEY, newValue }));
+      });
+    };
+    await commentAction('Edit', notes()[0]);
+    const field = commentEditor();
+    await writeComment('Keep my draft');
+    await change([remote, other]);
+    expect(commentEditor()).toBe(field);
+    await click('[aria-label="Select line 1"]');
+    await commentAction('Use line 1');
+    await commentAction('Save comment');
+    expect(field?.value).toBe('Keep my draft');
+    expect(commentEditor()).toBe(field);
+    expect(container.querySelector('.source-comment-error')?.textContent).toContain('another window');
+    expect(loadSourceComments()).toEqual([remote, other]);
+    await commentAction('Cancel');
+    expect(notes()).toHaveLength(1);
+    expect(notes()[0].textContent).toContain(remote.body);
+    await commentAction('Edit', notes()[0]);
+    await writeComment('Keep the second draft too');
+    await change([other]);
+    await key('Enter', { ctrlKey: false }, commentEditor()!);
+    expect(commentEditor()?.value).toBe('Keep the second draft too');
+    expect(loadSourceComments()).toEqual([other]);
+    await commentAction('Cancel');
+    expect(notes()).toHaveLength(0);
+    expectNoSubmissions();
+  });
+
+  it('checks storage again before saving, preserves unreadable data and keeps the editor after quota failures', async () => {
+    await mountReader();
+    await open('src/a.ts');
+    await comment('First');
+    const [before] = loadSourceComments();
+    const elsewhere = { ...before, session: worker.id, body: 'Elsewhere', id: '2'.repeat(32) };
+    await commentAction('Edit', notes()[0]);
+    await writeComment('Local edit');
+    const field = commentEditor();
+    for (const raw of ['{', JSON.stringify({ version: 7, comments: [before] })]) {
+      localStorage.setItem(SOURCE_COMMENTS_KEY, raw);
+      await commentAction('Save comment');
+      expect(localStorage.getItem(SOURCE_COMMENTS_KEY)).toBe(raw);
+      expect(commentEditor()).toBe(field);
+      expect(field?.value).toBe('Local edit');
+      expect(container.querySelector('.source-comment-error')?.textContent).toContain('incompatible');
+    }
+    localStorage.setItem(SOURCE_COMMENTS_KEY, JSON.stringify({ version: 2, comments: [before, elsewhere] }));
+    const original = Storage.prototype.setItem;
+    const spy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, name, value) {
+      if (name === SOURCE_COMMENTS_KEY) throw new DOMException('full', 'QuotaExceededError');
+      return original.call(this, name, value);
+    });
+    await commentAction('Save comment');
+    expect(commentEditor()).toBe(field);
+    expect(field?.value).toBe('Local edit');
+    expect(container.querySelector('.source-comment-error')?.textContent).toContain('storage');
+    expect(loadSourceComments()).toEqual([before, elsewhere]);
+    spy.mockRestore();
+    await commentAction('Save comment');
+    expect(commentEditor()).toBeNull();
+    expect(loadSourceComments()).toEqual([{ ...before, body: 'Local edit' }, elsewhere]);
+    expect(notes()).toHaveLength(1);
+    expectNoSubmissions();
+  });
+
   it('restores only this chat and exact workspace on reload and discards stale undo controls after file changes', async () => {
     const path = 'src/a.ts';
     await mountReader();
