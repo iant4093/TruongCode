@@ -2,6 +2,7 @@
 import { act, createElement, type ComponentProps } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { effectiveKeymap } from '../lib/keymap';
 import { ModelPickerDialog } from '../components/ModelPickerDialog';
 import { model } from './fixtures';
 
@@ -92,6 +93,39 @@ afterEach(() => {
   act(() => root.unmount());
   host.remove();
   Element.prototype.scrollIntoView = oldScroll;
+});
+
+it('uses Mac navigation in the search field only and preserves IME, selection, providers and bindings', () => {
+  show({ pickerKeymap: effectiveKeymap({}, true) });
+  type('gpt');
+  search().setSelectionRange(0, 2, 'backward');
+  const start = active();
+  expect(key('т', { ctrlKey: true, code: 'KeyN' }).defaultPrevented).toBe(true);
+  expect(active()).not.toBe(start);
+  expect(key('p', { ctrlKey: true }).defaultPrevented).toBe(true);
+  expect(active()).toBe(start);
+  expect(key('P', { ctrlKey: true, shiftKey: true }).defaultPrevented).toBe(false);
+  expect([search().selectionStart, search().selectionEnd, search().selectionDirection]).toEqual([0, 2, 'backward']);
+  act(() => { search().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
+  expect(key('n', { ctrlKey: true }).defaultPrevented).toBe(false);
+  act(() => { search().dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+  act(() => serving().focus());
+  expect(key('n', { ctrlKey: true }).defaultPrevented).toBe(false);
+  expect(document.activeElement).toBe(serving());
+  show({ pickerKeymap: effectiveKeymap({ toggleSidebar: ['Ctrl+P'] }, true) });
+  act(() => search().focus());
+  expect(search().getAttribute('aria-keyshortcuts')).toBe('Control+N');
+  expect(key('p', { ctrlKey: true }).defaultPrevented).toBe(false);
+  expect(key('n', { code: 'KeyP', ctrlKey: true }).defaultPrevented).toBe(false);
+  expect(active()).toBe(start);
+  type('missing-entry');
+  expect(key('n', { ctrlKey: true }).defaultPrevented).toBe(false);
+  expect(search().hasAttribute('aria-keyshortcuts')).toBe(false);
+  show({ pickerKeymap: effectiveKeymap({}, false) });
+  type('gpt');
+  expect(key('n', { ctrlKey: true }).defaultPrevented).toBe(false);
+  expect(select).not.toHaveBeenCalled();
+  expect(star).not.toHaveBeenCalled();
 });
 
 it('keeps the serving provider on favourites, separates route costs and uses actual effort and media metadata', () => {

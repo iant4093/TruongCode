@@ -1,11 +1,13 @@
 import { useCallback, useId, useLayoutEffect, useRef, useState } from 'react';
 import { Check } from 'lucide-react';
-import { detectMacPlatform } from '../lib/keymap';
+import type { EffectiveKeymap } from '../lib/keymap';
+import { pickerAliases, pickerStep } from '../lib/pickerNavigation';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import { APPEARANCE_CHANGE_EVENT, startThemePreview } from '../lib/themePreview';
 import { currentResolvedScheme, isThemePresetId, THEME_PRESETS, type ThemePreset, type ThemePresetId } from '../lib/themes';
 
 interface PickerProps {
+  pickerKeymap?: EffectiveKeymap;
   saved: ThemePresetId;
   onApply: (id: ThemePresetId) => void;
 }
@@ -29,7 +31,7 @@ function PresetCard({ preset, selected }: { preset: ThemePreset; selected: boole
   );
 }
 
-export function ThemePresets({ saved, owner, disabled, onApply }: PickerProps & {
+export function ThemePresets({ saved, owner, disabled, onApply, pickerKeymap }: PickerProps & {
   owner: string;
   disabled: boolean;
 }) {
@@ -77,7 +79,10 @@ export function ThemePresets({ saved, owner, disabled, onApply }: PickerProps & 
             }}>Preview</button>
         )}
       </div>
-      {open ? <ThemePreview key={owner} saved={saved} onApply={onApply} onClose={close} note={note} /> : (
+      {open ? (
+        <ThemePreview key={owner} pickerKeymap={pickerKeymap} saved={saved}
+          onApply={onApply} onClose={close} note={note} />
+      ) : (
         <div className="theme-preset-grid" role="radiogroup" aria-label="Theme preset">
           {THEME_PRESETS.map(preset => (
             <label key={preset.id} data-theme-option={preset.id}
@@ -93,7 +98,7 @@ export function ThemePresets({ saved, owner, disabled, onApply }: PickerProps & 
   );
 }
 
-function ThemePreview({ saved, onApply, onClose, note }: PickerProps & {
+function ThemePreview({ saved, onApply, onClose, note, pickerKeymap }: PickerProps & {
   onClose: (focus: boolean) => void;
   note: string;
 }) {
@@ -185,10 +190,9 @@ function ThemePreview({ saved, onApply, onClose, note }: PickerProps & {
           event.metaKey || event.altKey || event.getModifierState('AltGraph')) return;
       // Ctrl+N/P are macOS popover aliases, including their Shift variants.
       // Other platforms own these keys for New chat and Quick Open.
-      let key = event.key;
-      if (event.ctrlKey && detectMacPlatform() && /^[np]$/i.test(key)) {
-        key = key.toLowerCase() === 'n' ? 'ArrowDown' : 'ArrowUp';
-      } else if (event.ctrlKey || event.shiftKey) return;
+      const alias = pickerStep(event.nativeEvent, { keymap: pickerKeymap, anchor: grid.current, allowShift: true });
+      if (!alias && (event.ctrlKey || event.shiftKey)) return;
+      const key = alias === 'next' ? 'ArrowDown' : alias === 'previous' ? 'ArrowUp' : event.key;
       if (key !== 'Escape' && event.target !== grid.current) return;
       const count = THEME_PRESETS.length;
       const next = key === 'Home' ? 0 : key === 'End' ? count - 1
@@ -202,6 +206,7 @@ function ThemePreview({ saved, onApply, onClose, note }: PickerProps & {
       else if (!event.repeat && event.key === 'Escape') close(true);
     }}>
       <div className="theme-preset-grid" ref={grid} role="listbox" tabIndex={0}
+        aria-keyshortcuts={pickerAliases(pickerKeymap, true)}
         aria-label="Theme preview" aria-describedby={note} aria-activedescendant={id + index}>
         {THEME_PRESETS.map((preset, next) => (
           <div role="option" key={preset.id} id={id + next} aria-selected={next === index}

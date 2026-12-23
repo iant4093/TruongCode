@@ -3,6 +3,7 @@ import { act, createElement, type ComponentProps } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
+import { effectiveKeymap } from '../lib/keymap';
 import { CommandPalette } from '../components/CommandPalette';
 import { SESSION_STATE_STORAGE_KEY } from '../lib/sessionState';
 import { NOW, MESSAGE_ID, session, snapshot, userMessage } from './fixtures';
@@ -93,6 +94,28 @@ const chooseScope = (label: string) => click('#quick-switch-' + label);
 const selectedScope = () => host.querySelector<HTMLElement>('.quick-switch-tabs [aria-selected=true]')?.textContent;
 
 describe('Quick switcher tabs', () => {
+  it('uses only unbound Mac aliases while the palette input owns focus', async () => {
+    await render({ pickerKeymap: effectiveKeymap({}, true) });
+    const before = active();
+    expect(before).not.toBeNull();
+    await key('n', { ctrlKey: true });
+    expect(active()).not.toBe(before);
+    await key('π', { code: 'KeyP', ctrlKey: true });
+    expect(active()).toBe(before);
+    await render({ pickerKeymap: effectiveKeymap({ quickOpen: ['Ctrl+N'] }, true) });
+    expect(input().getAttribute('aria-keyshortcuts')).toContain('Control+P');
+    expect(input().getAttribute('aria-keyshortcuts')).not.toContain('Control+N');
+    await key('n', { ctrlKey: true });
+    await key('p', { ctrlKey: true, code: 'KeyN' });
+    expect(active()).toBe(before);
+    act(() => scopeTab('quick').focus());
+    await key('p', { ctrlKey: true });
+    expect(active()).toBe(before);
+    expect(pick).not.toHaveBeenCalled();
+    expect(open).not.toHaveBeenCalled();
+    expect(close).not.toHaveBeenCalled();
+  });
+
   it('preserves query, selection and focus across pointer and keyboard changes and ignores IME and modified edges', async () => {
     await render({ commands: [{ id: 'home', label: 'Home', description: 'Local projects', keywords: [] }] });
     expect(selectedScope()).toBe('All');

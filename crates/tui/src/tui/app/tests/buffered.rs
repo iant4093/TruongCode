@@ -221,3 +221,168 @@ async fn stash_removal_is_bound_to_the_shown_draft_and_live_workspace() {
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn tool_grant_needs_the_current_unobscured_page_and_unchanged_request() {
+    let endpoint = MockAnthropic::start().await;
+    let f = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&f).await;
+    host.state
+        .present_permission(opencode_core::PermissionRequest {
+            session_id: host.session_id,
+            id: Uuid::new_v4(),
+            action: opencode_core::PermissionAction::Read,
+            target: "private/".repeat(500),
+            description: None,
+        });
+    assert!(host.awaiting_confirmation_frame());
+    terminal_key(&mut host, KeyCode::Char('a')).await;
+    assert!(paint(&mut host).contains("permission required"));
+    assert!(!host.awaiting_confirmation_frame());
+    host.handle_terminal_event(held(KeyCode::Char('y'))).await;
+    host.handle_terminal_event(Event::Key(KeyEvent::new(
+        KeyCode::Char('a'),
+        KeyModifiers::SUPER,
+    )))
+    .await;
+    assert!(host.state.permission_view.unwrap().max > 0);
+    terminal_key(&mut host, KeyCode::PageDown).await;
+    assert!(host.state.permission_view.unwrap().offset > 0);
+    assert!(host.awaiting_confirmation_frame());
+    terminal_key(&mut host, KeyCode::Char('y')).await;
+    assert!(paint(&mut host).contains("permission required"));
+    host.handle_terminal_event(Event::Key(KeyEvent::new(
+        KeyCode::Char('f'),
+        KeyModifiers::CONTROL,
+    )))
+    .await;
+    assert!(host.awaiting_confirmation_frame());
+    terminal_key(&mut host, KeyCode::Char('a')).await;
+    assert!(paint(&mut host).contains("Ctrl+F Restore"));
+    for e in [
+        Event::FocusLost,
+        Event::FocusGained,
+        Event::Paste("y".into()),
+        Event::Resize(15, 6),
+    ] {
+        host.handle_terminal_event(e).await;
+        assert!(host.awaiting_confirmation_frame());
+        terminal_key(&mut host, KeyCode::Char('y')).await;
+        assert!(paint(&mut host).contains("permission required"));
+    }
+    assert!(super::fork_picker::draw(&mut host, 15, 6).contains("Resize"));
+    terminal_key(&mut host, KeyCode::Char('a')).await;
+    assert!(paint(&mut host).contains("permission required"));
+    host.state
+        .pending_permission
+        .as_mut()
+        .unwrap()
+        .request
+        .target = "replaced".into();
+    terminal_key(&mut host, KeyCode::Char('y')).await;
+    assert!(host
+        .state
+        .pending_permission
+        .as_ref()
+        .unwrap()
+        .answered
+        .is_none());
+    assert!(paint(&mut host).contains("Permission changed"));
+    terminal_key(&mut host, KeyCode::Char('n')).await;
+    assert!(host
+        .state
+        .pending_permission
+        .as_ref()
+        .is_none_or(|modal| modal.answered == Some(PermissionDecision::Deny)));
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn secret_grant_requires_the_exact_destination_and_edit_after_a_full_frame() {
+    let endpoint = MockAnthropic::start().await;
+    let f = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&f).await;
+    let name = "SYNTHETIC_REQUEST";
+    let value = "synthetic-placeholder-".repeat(36);
+    let _wait = host
+        .secrets
+        .ask(
+            host.session_id,
+            "test".into(),
+            host.runtime.workspace_root.clone(),
+            crate::secrets::validate_secret_request(name, Some("local fixture only"), None)
+                .unwrap(),
+        )
+        .unwrap();
+    pump_secret_events(&mut host);
+    assert!(host.awaiting_confirmation_frame());
+    host.handle_terminal_event(Event::Paste(value.clone()))
+        .await;
+    terminal_key(&mut host, KeyCode::Enter).await;
+    assert!(stored_secret(&host, name).is_none());
+    let page = paint(&mut host);
+    assert!(
+        page.contains(name)
+            && page.contains("Enter save")
+            && page.contains(&format!("{} chars", value.chars().count()))
+    );
+    assert!(!page.contains("synthetic-placeholder"));
+    assert!(!host.awaiting_confirmation_frame());
+    host.handle_terminal_event(held(KeyCode::Enter)).await;
+    host.handle_terminal_event(held(KeyCode::Tab)).await;
+    host.handle_terminal_event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::CONTROL,
+    )))
+    .await;
+    assert_eq!(
+        host.state.pending_secret.as_ref().unwrap().scope,
+        EnvSecretScope::Project
+    );
+    terminal_key(&mut host, KeyCode::Tab).await;
+    assert!(host.awaiting_confirmation_frame());
+    terminal_key(&mut host, KeyCode::Enter).await;
+    assert!(paint(&mut host).contains("requested: project"));
+    assert!(secret_store_for(&host).list_global().unwrap().is_empty());
+    terminal_key(&mut host, KeyCode::Tab).await;
+    assert!(super::fork_picker::draw(&mut host, 39, 9).contains("Resize"));
+    terminal_key(&mut host, KeyCode::Enter).await;
+    assert!(paint(&mut host).contains("Enter save"));
+    terminal_key(&mut host, KeyCode::Backspace).await;
+    terminal_key(&mut host, KeyCode::Char('-')).await;
+    terminal_key(&mut host, KeyCode::Enter).await;
+    assert!(stored_secret(&host, name).is_none());
+    paint(&mut host);
+    host.state.pending_secret.as_mut().unwrap().name = "CHANGED".into();
+    terminal_key(&mut host, KeyCode::Enter).await;
+    assert!(stored_secret(&host, name).is_none());
+    host.state.pending_secret.as_mut().unwrap().name = name.into();
+    paint(&mut host);
+    host.state.session_id = Some(Uuid::new_v4());
+    terminal_key(&mut host, KeyCode::Enter).await;
+    assert!(stored_secret(&host, name).is_none());
+    host.state.session_id = Some(host.session_id);
+    paint(&mut host);
+    terminal_key(&mut host, KeyCode::Enter).await;
+    pump_secret_events(&mut host);
+    assert!(host.state.pending_secret.is_none());
+    assert_eq!(stored_secret(&host, name), Some(value));
+    assert!(secret_store_for(&host).list_global().unwrap().is_empty());
+
+    let _next = host
+        .secrets
+        .ask(
+            host.session_id,
+            "next".into(),
+            host.runtime.workspace_root.clone(),
+            crate::secrets::validate_secret_request(name, None, Some("global")).unwrap(),
+        )
+        .unwrap();
+    pump_secret_events(&mut host);
+    assert!(host.awaiting_confirmation_frame());
+    terminal_key(&mut host, KeyCode::Esc).await;
+    pump_secret_events(&mut host);
+    assert!(host.state.pending_secret.is_none());
+    assert!(secret_store_for(&host).list_global().unwrap().is_empty());
+    endpoint.shutdown();
+}

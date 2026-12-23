@@ -20,12 +20,14 @@ import type { ContextMenuPoint } from '../lib/contextMenu';
 import { pointFromElement } from '../lib/fieldEdit';
 import type { ShortcutAria } from '../lib/view';
 import { SessionResultRow, type BackgroundOpen } from './SessionResultRow';
+import type { EffectiveKeymap } from '../lib/keymap';
 import { Spinner } from './ui';
 
 /** Row identity passed to the project context menu (Home project list rows). */
 export type HomeProject = Pick<ProjectDto, 'name' | 'path'> & { activity?: HomeProjectActivity };
 
 export function HomeView({
+  pickerKeymap,
   overview,
   projectNames,
   loading,
@@ -57,6 +59,7 @@ export function HomeView({
   onProjectMenu,
   recentActivity,
 }: {
+  pickerKeymap?: EffectiveKeymap;
   overview: HomeOverview | null;
   projectNames?: ProjectNames;
   loading: boolean;
@@ -259,6 +262,7 @@ export function HomeView({
             <section className="home-recents" aria-labelledby="home-recents-title" {...resultKeys}>
               <div className="home-recents-head">
                 <HomeSearch
+                  pickerKeymap={pickerKeymap}
                   query={query}
                   onQuery={setQuery}
                   onSearch={onSearch}

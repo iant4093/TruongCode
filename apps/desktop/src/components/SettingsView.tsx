@@ -59,6 +59,7 @@ import type { RemoteStatus } from '../contract';
 import { providerModelLinks, SETTINGS_TABS, type ModelGroupReview, type SettingsTabId } from '../lib/settings';
 import { ServerPanel } from './ServerPanel';
 import type { SaveShortcuts, UiPreferences } from '../lib/preferences';
+import type { EffectiveKeymap } from '../lib/keymap';
 import type { ContextMenuPoint } from '../lib/contextMenu';
 import type { ShellPhase } from './Sidebar';
 import { CommandsPanel } from './CommandsPanel';
@@ -113,6 +114,7 @@ interface ProviderVisit {
 }
 
 export function SettingsView({
+  pickerKeymap,
   appVersion,
   phase,
   activeTab,
@@ -254,6 +256,7 @@ export function SettingsView({
   reveal?: SettingHit;
   onSelectTab: (tab: SettingsTabId) => void;
   board: WorkbenchState;
+  pickerKeymap?: EffectiveKeymap;
   update: UpdateState;
   overview: SettingsOverview | null;
   overviewLoading: boolean;
@@ -698,6 +701,7 @@ export function SettingsView({
 
           {activeTab === 'appearance' && (
             <AppearancePanel
+              pickerKeymap={pickerKeymap}
               previewOwner={JSON.stringify([preferences.activeTabId, board.workspacePath,
                 board.activeSessionId, board.activeSession?.created_at])}
               preferences={preferences}

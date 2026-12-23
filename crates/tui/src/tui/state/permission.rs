@@ -89,6 +89,7 @@ impl AppState {
     }
 
     pub(in crate::tui) fn invalidate_permission_frame(&mut self) {
+        self.painted_tool = None;
         self.prepare_permission_frame();
         if let Some(layout) = &mut self.permission_layout {
             layout.anchor = self.permission_view.map(|view| (view.offset, view.max));

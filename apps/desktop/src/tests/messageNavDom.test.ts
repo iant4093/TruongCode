@@ -2,6 +2,7 @@
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { describe, expect, it, vi } from 'vitest';
+import { effectiveKeymap, type EffectiveKeymap } from '../lib/keymap';
 import { MessageNav } from '../components/MessageNav';
 import { adjacentPrompt, filterPrompts, promptRows, scrollToPrompt } from '../lib/messageNav';
 
@@ -42,6 +43,51 @@ describe('message navigation', () => {
     scroller.scrollTop = 300;
     expect(adjacentPrompt(scroller, 'a', cursor, -1)).toBe('three');
     expect(scrollToPrompt(scroller, 'a', 'assistant')).toBeNull();
+  });
+
+  it('moves only through the current message results and leaves selection and composition alone', () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const onPick = vi.fn();
+    const onDismiss = vi.fn();
+    const show = (pickerKeymap: EffectiveKeymap) => act(() => {
+      root.render(createElement(MessageNav, { rows, onPick, onDismiss, pickerKeymap }));
+    });
+    const key = (key: string, options: KeyboardEventInit = {}) => {
+      const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...options });
+      act(() => { document.activeElement?.dispatchEvent(event); });
+      return event.defaultPrevented;
+    };
+    try {
+      show(effectiveKeymap({}, true));
+      const field = container.querySelector<HTMLInputElement>('[role=combobox]')!;
+      const selected = () => document.getElementById(field.getAttribute('aria-activedescendant') ?? '');
+      const control = { ctrlKey: true };
+      expect(key('n', control)).toBe(true);
+      expect(selected()?.textContent).toContain('Please test');
+      for (const options of [control, { shiftKey: true }, { metaKey: true }, { altKey: true }, { keyCode: 229 }]) {
+        expect(key('ArrowUp', options)).toBe(false);
+      }
+      act(() => { field.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
+      expect(key('p', control)).toBe(false);
+      expect(key('Enter')).toBe(false);
+      act(() => { field.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+      expect(selected()?.textContent).toContain('Please test');
+      expect(key('p', control)).toBe(true);
+      expect(selected()?.textContent).toContain('Specs.pdf');
+      show(effectiveKeymap({ quickOpen: ['Ctrl+N'] }, true));
+      expect(field.getAttribute('aria-keyshortcuts')).toBe('Control+P');
+      expect(key('n', control)).toBe(false);
+      show(effectiveKeymap({}, false));
+      expect(key('p', control)).toBe(false);
+      expect(selected()?.textContent).toContain('Specs.pdf');
+      expect(onPick).not.toHaveBeenCalled();
+      expect(onDismiss).not.toHaveBeenCalled();
+    } finally {
+      act(() => root.unmount());
+      container.remove();
+    }
   });
 
   it('focuses search, wraps keyboard selection, filters, handles clicks and closes with Escape', () => {

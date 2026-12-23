@@ -38,6 +38,7 @@ impl AppState {
             return;
         }
         if let Some(secret) = self.pending_secret.as_mut() {
+            self.painted_tool = None;
             if secret.submitting {
                 return;
             }

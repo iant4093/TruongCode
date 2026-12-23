@@ -160,10 +160,12 @@ pub(super) async fn directory(
 // same handle instead of saving an unbounded ring of possibly huge lines.
 async fn tail_start(
     file: &mut File,
+    len: u64,
     distance: u64,
     cancel: &CancellationToken,
 ) -> Result<usize, ToolError> {
     file.rewind().await?;
+    let mut reader = (&mut *file).take(len);
     let mut chunk = vec![0; BUFFER];
     let mut lines = 0usize;
     let mut partial = false;
@@ -171,12 +173,17 @@ async fn tail_start(
         if cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
-        let n = file.read(&mut chunk).await?;
+        let n = reader.read(&mut chunk).await?;
         if n == 0 {
             break;
         }
         lines += chunk[..n].iter().filter(|&&b| b == b'\n').count();
         partial = chunk[n - 1] != b'\n';
+    }
+    if reader.limit() != 0 {
+        return Err(ToolError::StaleFile(
+            "Read source changed. Read it again.".into(),
+        ));
     }
     file.rewind().await?;
     let total = lines + usize::from(partial);
@@ -218,7 +225,7 @@ impl Lines {
 }
 
 pub(super) async fn text(
-    mut file: File,
+    (mut file, len): (File, u64),
     mut chunk: Vec<u8>,
     target: &str,
     offset: i64,
@@ -228,7 +235,7 @@ pub(super) async fn text(
 ) -> Result<(ToolOutput, String), ToolError> {
     let start = if offset < 0 {
         chunk.clear();
-        tail_start(&mut file, offset.unsigned_abs(), cancel).await?
+        tail_start(&mut file, len, offset.unsigned_abs(), cancel).await?
     } else {
         usize::try_from(offset)
             .map_err(|_| ToolError::InvalidInput("offset is too large".into()))?
@@ -237,6 +244,7 @@ pub(super) async fn text(
     let mut lines = Lines::default();
     let mut hash = blake3::Hasher::new();
     let mut n = chunk.len();
+    let mut file = file.take(len.saturating_sub(n as u64));
     hash.update(&chunk);
     chunk.resize(BUFFER, 0);
     let invalid = || {
@@ -272,6 +280,11 @@ pub(super) async fn text(
             .await
             .map_err(|e| read_error(target, e))?;
         if read == 0 {
+            if file.limit() != 0 {
+                return Err(ToolError::StaleFile(
+                    "Read source changed. Read it again.".into(),
+                ));
+            }
             if carry != 0 {
                 return Err(invalid());
             }
@@ -287,4 +300,29 @@ pub(super) async fn text(
         page.finish(target, lines.complete, false),
         hash.finalize().to_hex().to_string(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn paged_and_tail_reads_bound_a_growing_source_and_reject_early_eof() {
+        let data = tempfile::tempdir().unwrap();
+        let path = data.path().join("log");
+        std::fs::write(&path, "first\nsecond\nlater\n").unwrap();
+        for offset in [1, -2] {
+            let open = || async { File::open(&path).await.unwrap() };
+            let token = CancellationToken::new();
+            let (page, hash) = text((open().await, 13), vec![], "log", offset, 10, true, &token)
+                .await
+                .unwrap();
+            assert_eq!(page.content, "1: first\n2: second\n");
+            assert_eq!(hash, blake3::hash(b"first\nsecond\n").to_hex().to_string());
+            assert!(matches!(
+                text((open().await, 128), vec![], "log", offset, 10, true, &token).await,
+                Err(ToolError::StaleFile(_))
+            ));
+        }
+    }
 }

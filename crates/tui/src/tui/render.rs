@@ -118,6 +118,7 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
 /// PageUp/PageDown can use ordinary scroll offsets regardless of wrapping.
 pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     let start = Instant::now();
+    state.painted_tool = None;
     state.painted_delete = None;
     if let Some(menu) = &mut state.agent_menu {
         menu.painted = false;
@@ -510,6 +511,7 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
     state.bind_scrollbar(viewport.as_ref().and_then(|view| view.track));
     state.tab_pointer.bind(modals.tabs);
     state.permission_view = modals.permission;
+    state.mark_tool_frame(modals.secret_visible);
     if let Some(help) = modals.help {
         state.help_scroll = help;
     }
@@ -553,6 +555,7 @@ struct Viewport {
 
 #[derive(Default)]
 struct ModalLayout {
+    secret_visible: bool,
     delete_visible: bool,
     agent_page: Option<usize>,
     painted_skill: Option<usize>,
@@ -585,6 +588,7 @@ fn draw_frame(
         return (
             None,
             ModalLayout {
+                secret_visible: false,
                 delete_visible: false,
                 agent_page: None,
                 painted_skill: None,
@@ -3389,17 +3393,17 @@ fn render_modal_overlays(
     // T111: masked write-only secret prompt. Drawn above the permission modal;
     // if a question form is somehow pending too, the question form draws last
     // (and owns the keys first, matching `handle_key`'s priority).
-    if let Some(modal) = &state.pending_secret {
-        // T111: show how many requests are waiting in the queue (oldest shown).
+    let secret_visible = state.pending_secret.as_ref().is_some_and(|modal| {
         let pending_count = 1 + state.secret_backlog.len();
-        render_secret_modal(frame, area, modal, pending_count, theme);
-    }
+        render_secret_modal(frame, area, modal, pending_count, theme)
+    });
     // T101: drawn last so the ask-user form owns the screen when both it and a
     // permission prompt are somehow pending (the question keys win too).
     if let Some(modal) = &state.pending_question {
         render_question_modal(frame, area, modal, theme);
     }
     ModalLayout {
+        secret_visible,
         delete_visible,
         agent_page,
         painted_skill,
@@ -5687,9 +5691,14 @@ fn render_secret_modal(
     modal: &SecretModal,
     pending_count: usize,
     theme: &Theme,
-) {
+) -> bool {
     if area.width < 12 || area.height < 5 {
-        return;
+        frame.render_widget(Clear, area);
+        frame.render_widget(
+            Paragraph::new("Resize · Esc skips").style(theme.base()),
+            area,
+        );
+        return false;
     }
     let width = area.width.saturating_sub(4).clamp(24, 88).min(area.width);
     let inner_width = usize::from(width.saturating_sub(2)).max(1);
@@ -5725,11 +5734,25 @@ fn render_secret_modal(
         (false, true) => title.push_str(" · ▼"),
         (false, false) => {}
     }
-    let block = modal_block(title, theme.accent, theme);
+    // Scrolling keeps the editor usable on a small screen, but cannot
+    // authorize a write with a hidden name, reason or destination scope.
+    let visible_review = !more_above
+        && !more_below
+        && !modal.submitting
+        && content.iter().all(|line| line.width() <= inner_width);
+    let mut block = modal_block(title, theme.accent, theme);
+    if !modal.submitting {
+        let hint = if visible_review {
+            "Enter save · Esc skip"
+        } else {
+            "Resize · Esc skip"
+        };
+        block = block.title_bottom(Line::styled(hint, Style::new().fg(theme.warning)));
+    }
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     if inner.height == 0 || inner.width == 0 {
-        return;
+        return false;
     }
     let visible: Vec<Line<'static>> = content
         .into_iter()
@@ -5737,6 +5760,7 @@ fn render_secret_modal(
         .take(usize::from(inner.height))
         .collect();
     frame.render_widget(Paragraph::new(Text::from(visible)), inner);
+    visible_review
 }
 
 /// Build the lines shown inside the masked secret modal. Exposed for
@@ -5848,10 +5872,16 @@ fn secret_modal_layout(
     let prefix_width = 11usize;
     let available = width.saturating_sub(prefix_width + 1).max(1);
     let placeholder = "Type the secret…";
+    let count = modal.masked_len();
+    let suffix = if count > available {
+        format!("  ({count} chars)")
+    } else {
+        String::new()
+    };
     let mask = if modal.value.is_empty() {
         truncate_display(placeholder, available)
     } else {
-        truncate_display(&modal.masked(), available)
+        truncate_display(&modal.masked(), available.saturating_sub(suffix.len()))
     };
     let mask_style = if modal.value.is_empty() {
         Style::new().fg(theme.muted)
@@ -5866,11 +5896,8 @@ fn secret_modal_layout(
             Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
         ));
     }
-    if modal.masked_len() > available {
-        value_spans.push(Span::styled(
-            format!("  ({} chars)", modal.masked_len()),
-            Style::new().fg(theme.muted),
-        ));
+    if !suffix.is_empty() {
+        value_spans.push(Span::styled(suffix, Style::new().fg(theme.muted)));
     }
     lines.push(Line::from(value_spans));
 

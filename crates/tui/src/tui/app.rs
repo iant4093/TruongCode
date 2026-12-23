@@ -825,6 +825,9 @@ impl Host {
     /// The normal key handlers still own that input, including immediate
     /// cancellation. The next stage (or page) must earn its own fresh key.
     fn awaiting_confirmation_frame(&self) -> bool {
+        if self.state.awaiting_tool_frame() {
+            return true;
+        }
         match &self.state.overlay {
             Overlay::Fast(review) => !review.visible,
             Overlay::Credentials(form) => !form.visible,
@@ -1153,19 +1156,41 @@ impl Host {
     fn take_delete_frame(&mut self) -> bool {
         let visible = self.state.delete_frame_current();
         self.state.painted_delete = None;
-        if !visible
-            || self.quitting
+        if !visible || !self.confirmation_owner() {
+            return false;
+        }
+        !matches!(self.state.overlay, Overlay::Sessions { .. })
+            || self
+                .delete_review
+                .as_ref()
+                .is_some_and(|review| Some(review.root()) == self.state.selected_session_record())
+    }
+
+    /// The reducer consumes a grant by marking it answered or submitting.
+    /// An unavailable key (e.g. 'a' on a one-shot prompt) changes nothing.
+    fn can_grant_tool(&self) -> bool {
+        if !self.state.tool_frame_current() || self.state.cancelling || !self.confirmation_owner() {
+            return false;
+        }
+        // The broker owns the request and its destination. Never authorize
+        // a stale or replaced prompt even if it carries the same request ID.
+        self.state.pending_secret.as_ref().is_none_or(|modal| {
+            self.secrets.target(modal.request_id).is_ok_and(|target| {
+                target.workspace_root == self.runtime.workspace_root
+                    && target.pending.session_id == modal.session_id
+                    && target.pending.call_id == modal.call_id
+                    && target.pending.name == modal.name
+                    && target.pending.reason == modal.reason
+                    && target.pending.scope == modal.requested_scope
+            })
+        })
+    }
+
+    fn confirmation_owner(&self) -> bool {
+        if self.quitting
             || self.terminal_action.is_some()
             || self.state.session_id != Some(self.session_id)
             || !self.workspace_identity_matches()
-        {
-            return false;
-        }
-        if matches!(self.state.overlay, Overlay::Sessions { .. })
-            && self
-                .delete_review
-                .as_ref()
-                .is_none_or(|review| Some(review.root()) != self.state.selected_session_record())
         {
             return false;
         }
@@ -1203,12 +1228,15 @@ impl Host {
             }
             self.suspend_directory_view();
         } else if matches!(event, Event::FocusGained) {
+            self.state.painted_tool = None;
+            self.state.painted_delete = None;
             Box::pin(self.resume_directory_view()).await;
         }
         if matches!(
             event,
             Event::Resize(_, _) | Event::FocusLost | Event::Paste(_)
         ) {
+            self.state.painted_tool = None;
             self.state.painted_delete = None;
             self.state.invalidate_local_scope();
             if let Overlay::Approvals(menu) = &mut self.state.overlay {
@@ -1270,6 +1298,10 @@ impl Host {
         }
         match event {
             Event::Key(key) => {
+                if self.state.tool_grant_key(key) && !self.can_grant_tool() {
+                    self.state.painted_tool = None;
+                    return true;
+                }
                 if self.state.delete_confirmation_key(key) && !self.take_delete_frame() {
                     return true;
                 }

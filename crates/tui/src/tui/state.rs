@@ -1593,6 +1593,85 @@ impl AppState {
     }
 }
 
+/// A protected action must match what the active terminal actually drew.
+/// Values are deliberately absent, including hashes of secret input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ToolFrame {
+    owner: Uuid,
+    epoch: u64,
+    request: Uuid,
+    requester: Uuid,
+    action: ToolAction,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolAction {
+    Permission { offset: usize, expanded: bool },
+    Save(EnvSecretScope),
+}
+
+impl AppState {
+    fn tool_frame(&self) -> Option<ToolFrame> {
+        if self.pending_question.is_some() {
+            return None;
+        }
+        let (request, requester, action) = if let Some(secret) = self.pending_secret.as_ref() {
+            if secret.submitting {
+                return None;
+            }
+            (
+                secret.request_id,
+                secret.session_id,
+                ToolAction::Save(secret.scope),
+            )
+        } else {
+            let modal = self.pending_permission.as_ref()?;
+            let view = self.permission_view?;
+            if modal.answered.is_some() || view.id != modal.request.id || !self.permission_ready() {
+                return None;
+            }
+            (
+                modal.request.id,
+                modal.request.session_id,
+                ToolAction::Permission {
+                    offset: view.offset,
+                    expanded: self.permission_fullscreen(),
+                },
+            )
+        };
+        Some(ToolFrame {
+            owner: self.session_id?,
+            epoch: self.transcript_epoch,
+            request,
+            requester,
+            action,
+        })
+    }
+
+    pub(super) fn mark_tool_frame(&mut self, secret_visible: bool) {
+        if self.pending_secret.is_none() || secret_visible {
+            self.painted_tool = self.tool_frame();
+        }
+    }
+
+    pub(super) fn tool_frame_current(&self) -> bool {
+        self.painted_tool.is_some() && self.painted_tool == self.tool_frame()
+    }
+
+    pub(super) fn awaiting_tool_frame(&self) -> bool {
+        self.pending_question.is_none()
+            && self.pending_secret.as_ref().map_or_else(
+                || {
+                    self.pending_permission
+                        .as_ref()
+                        .is_some_and(|p| p.answered.is_none())
+                },
+                |s| !s.submitting,
+            )
+            && !self.tool_frame_current()
+    }
+}
+
 /// Complete TUI state (transcript, composer, overlays, modal, status).
 #[derive(Debug)]
 pub struct AppState {
@@ -1758,6 +1837,7 @@ pub struct AppState {
     pub(super) session_images: Option<super::thumbnail::session::SessionImages>,
     stash: stash::Stash,
     pub(super) painted_delete: Option<DeleteFrame>,
+    pub(super) painted_tool: Option<ToolFrame>,
     /// First press time of an idle Esc / Ctrl+C double-tap.
     pub last_interrupt_at: Option<Instant>,
     /// Whether the next Esc / Ctrl+C press quits.
@@ -1927,6 +2007,7 @@ impl AppState {
             session_images: None,
             stash: Default::default(),
             painted_delete: None,
+            painted_tool: None,
             last_interrupt_at: None,
             quit_armed: false,
             stream_assistant: None,

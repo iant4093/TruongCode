@@ -1,9 +1,12 @@
 //! Shared pagination, cancellation and guarded dispatch for native searches.
 use crate::path_guard::{guard_workspace_path, DenyFilter, GuardedPath};
+mod page;
 use ignore::WalkBuilder;
-use opencode_core::{PermissionAction, ToolContext, ToolError, ToolOutput};
+use opencode_core::{normalize_path, PermissionAction, ToolContext, ToolError, ToolOutput};
+pub(crate) use page::{AgentPage, Ranked};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::path::Path;
 
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct Options {
@@ -77,18 +80,30 @@ impl Options {
 }
 
 impl Page {
-    pub fn select<T>(&self, rows: Vec<T>) -> (Vec<T>, bool) {
-        let skip = self.offset - 1;
-        let more = rows.len().saturating_sub(skip) > self.limit;
-        (rows.into_iter().skip(skip).take(self.limit).collect(), more)
-    }
     pub fn finish(
         &self,
         mut rows: Vec<String>,
-        more: bool,
+        mut more: bool,
         empty: &str,
         mut metadata: Value,
-    ) -> ToolOutput {
+    ) -> Result<ToolOutput, ToolError> {
+        use crate::truncate::MAX_TOOL_OUTPUT_BYTES;
+        // Never let the generic tool spill cut through a path or skip
+        // results in the middle of a numbered page.
+        let mut bytes = rows.iter().map(String::len).sum::<usize>() + rows.len().saturating_sub(1);
+        // Reserve the separator, continuation and any usize offset.
+        while bytes > MAX_TOOL_OUTPUT_BYTES - if more { 80 } else { 0 } {
+            if rows.len() <= 1 {
+                return Err(ToolError::InvalidInput(
+                    "One result exceeds 32 KiB. Use a shorter path or reduce the preview width."
+                        .into(),
+                ));
+            }
+            if let Some(row) = rows.pop() {
+                bytes -= row.len() + 1;
+            }
+            more = true;
+        }
         let count = rows.len();
         metadata["count"] = json!(count);
         metadata["truncated"] = json!(more);
@@ -100,7 +115,7 @@ impl Page {
                 "(Results are truncated: continue with offset={next}.)"
             ));
         }
-        ToolOutput {
+        Ok(ToolOutput {
             content: if rows.is_empty() {
                 empty.to_owned()
             } else {
@@ -110,7 +125,7 @@ impl Page {
             diff: None,
             truncated: more,
             images: Vec::new(),
-        }
+        })
     }
 }
 
@@ -145,5 +160,30 @@ pub(crate) async fn run(
         biased;
         _=ctx.cancel.cancelled()=>Err(ToolError::Cancelled),
         result=task=>result.map_err(|e|ToolError::Other(format!("Search worker failed: {e}")))?,
+    }
+}
+
+/// Render a path for LLM-bound output with `/` separators: relative to the
+/// working directory when it lives inside it, otherwise absolute.
+pub(crate) fn display_path(path: &Path, working_dir: &Path) -> String {
+    let name = match path.strip_prefix(working_dir) {
+        Ok(relative) if !relative.as_os_str().is_empty() => normalize_path(relative),
+        Ok(_) => ".".to_owned(),
+        Err(_) => normalize_path(path),
+    };
+    // A literal line break or escape sequence in a filename must not
+    // introduce a second result or a fake continuation marker.
+    if name.chars().any(char::is_control) {
+        let mut escaped = String::with_capacity(name.len());
+        for c in name.chars() {
+            if c.is_control() {
+                escaped.extend(c.escape_default());
+            } else {
+                escaped.push(c);
+            }
+        }
+        escaped
+    } else {
+        name
     }
 }

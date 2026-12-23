@@ -3,10 +3,11 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
-import type { AgentEvent, WorkspaceSnapshot } from '../contract';
+import type { AgentEvent, ComposerCommand, WorkspaceSnapshot } from '../contract';
 import { setFieldValue } from '../lib/fieldEdit';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
-import { FOLLOWUPS_STORAGE_KEY, loadQueueStore, queueForSession } from '../lib/followups';
+import { FOLLOWUPS_STORAGE_KEY, loadQueueStore, MAX_QUEUE_ITEMS, queueForSession } from '../lib/followups';
+import { DRAFTS_STORAGE_KEY, draftStorageKey, loadDrafts, saveDrafts } from '../lib/drafts';
 import { MESSAGE_ID, MESSAGE_ID_2, SESSION_ID, SESSION_ID_2, session, snapshot, userMessage } from './fixtures';
 
 const bridge = vi.hoisted(() => ({
@@ -27,6 +28,7 @@ const run = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
 const owner = { session_id: SESSION_ID, workspace_path: '/work/demo', created_at: session().created_at };
 const accepted = { session_id: SESSION_ID, message_id: MESSAGE_ID_2 };
 let displayed: WorkspaceSnapshot;
+let commands: ComposerCommand[];
 let root: Root;
 let host: HTMLElement;
 const originalScroll = Element.prototype.scrollIntoView;
@@ -60,6 +62,7 @@ beforeEach(() => {
   document.body.append(host);
   root = createRoot(host);
   bridge.receive = null;
+  commands = [];
   bridge.steer.mockReset().mockResolvedValue(accepted);
   bridge.resolve.mockReset().mockResolvedValue(run);
   bridge.delivered.mockReset().mockResolvedValue(null);
@@ -74,7 +77,7 @@ beforeEach(() => {
       case 'steer_prompt': return accepted;
       case 'send_prompt': return bridge.run(args);
       case 'get_home_overview': return { workspace_path: '/work/demo', sessions: [], projects: [] };
-      case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
+      case 'get_composer_menu': return { files: [], commands, skills: [], mcp_prompts: [] };
       case 'list_empty_sessions':
       case 'list_projects':
       case 'pending_questions':
@@ -407,4 +410,333 @@ it('prevents a pending storage result from removing an item after unmount', asyn
   await act(async () => root.render(null));
   await act(async () => resolve(true));
   expect(queued().map(item => item.text)).toEqual(['Stay paused']);
+});
+
+const review = () => get('.steer-recovery');
+const restoreSteer = () => get('.steer-recovery .button:not(.button-quiet)') as HTMLButtonElement;
+const discardSteer = () => get('[aria-label="Discard saved steer"]');
+const click = (element: HTMLElement) => act(async () => element.click());
+const steer = async (prompt: string) => { await edit(prompt); await submit(); };
+
+it('keeps a missed direct steer outside a full queue and restores it only on an explicit choice', async () => {
+  await mount();
+  for (let i = 0; i < MAX_QUEUE_ITEMS; i++) await take('Unrelated ' + i);
+  const prior = queued();
+  expect(prior).toHaveLength(MAX_QUEUE_ITEMS);
+  const text = '  Recover me  \n second line  ';
+  await steer(text);
+  expect(field().value).toBe('');
+  expect(review()).toBeNull();
+  bridge.delivered.mockResolvedValueOnce(false);
+  await finishRun();
+  expect(bridge.delivered).toHaveBeenCalledExactlyOnceWith({
+    request: { ...owner, message_id: MESSAGE_ID_2, prompt: text.trim() },
+  });
+  expect(queued()).toEqual(prior);
+  expect(get('.followup-queue-note').textContent).toContain('paused');
+  expect(review().textContent).toContain('Steer not applied');
+  await click(get('.steer-recovery summary'));
+  expect(get('.steer-recovery-preview').textContent).toBe(text.trim());
+  expect(field().value).toBe('');
+  expect(restoreSteer().disabled).toBe(false);
+  const repeat = new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', repeat: true, bubbles: true, cancelable: true });
+  await act(async () => { restoreSteer().dispatchEvent(repeat); });
+  expect(repeat.defaultPrevented).toBe(true);
+  await click(restoreSteer());
+  expect(review()).toBeNull();
+  expect(field().value).toBe(text);
+  expect(loadDrafts()[draftStorageKey(SESSION_ID)]).toBe(text);
+  await submit({ repeat: true });
+  expect(field().value).toBe(text);
+  expect(queued()).toEqual(prior);
+  expect(sends().map(([name]) => name)).toEqual(['steer_active_turn']);
+});
+
+it.each(['saved', 'unknown', 'offline', 'cancelled'])('checks direct receipt once without replay on %s', async result => {
+  await mount();
+  const prompt = 'Verify delivery';
+  await steer(prompt);
+  const external = localStorage.getItem(FOLLOWUPS_STORAGE_KEY);
+  if (result === 'offline') bridge.delivered.mockRejectedValueOnce('Unavailable');
+  else bridge.delivered.mockResolvedValueOnce(result === 'saved' ? true : result === 'unknown' ? null : false);
+  displayed = idle();
+  await emit({ type: 'turn_finished', session_id: SESSION_ID, reason: result === 'cancelled' ? 'cancelled' : 'completed', steps: 2 });
+  expect(bridge.delivered).toHaveBeenCalledExactlyOnceWith({
+    request: { ...owner, message_id: MESSAGE_ID_2, prompt },
+  });
+  expect(localStorage.getItem(FOLLOWUPS_STORAGE_KEY)).toBe(external);
+  expect(sends()).toHaveLength(1);
+  expect(field().value).toBe('');
+  if (result === 'saved') expect(review()).toBeNull();
+  else {
+    expect(review().textContent).toContain(result === 'cancelled' ? 'Steer not applied' : 'Steer delivery unconfirmed');
+    expect(get('.steer-recovery-preview').textContent).toBe(prompt);
+    await click(discardSteer());
+    expect(review()).toBeNull();
+  }
+  expect(sends()).toHaveLength(1);
+});
+
+it('accepts an exact early injection and ignores unrelated session IDs or mismatched text', async () => {
+  let resolve!: (receipt: typeof accepted) => void;
+  bridge.steer.mockReturnValueOnce(new Promise(done => { resolve = done; }));
+  await mount();
+  await steer('early');
+  await inject('early');
+  await act(async () => resolve(accepted));
+  await finishRun();
+  expect(review()).toBeNull();
+  expect(bridge.delivered).not.toHaveBeenCalled();
+  expect(queued()).toEqual([]);
+});
+
+it('does not treat wrong message, text or chat as proof or let a late event restart a completed run', async () => {
+  await mount();
+  await steer('literal');
+  await inject('literal', MESSAGE_ID);
+  await inject('literal', MESSAGE_ID_2, SESSION_ID_2);
+  await inject('similar');
+  await finishRun();
+  expect(bridge.delivered).toHaveBeenCalledOnce();
+  expect(review()).not.toBeNull();
+  await inject('literal');
+  expect(review()).toBeNull();
+  expect(bridge.resolve).not.toHaveBeenCalled();
+  expect(queued()).toEqual([]);
+  expect(sends()).toHaveLength(1);
+});
+
+it('reserves before expansion and never evicts older direct steers to admit another', async () => {
+  await mount();
+  for (let i = 0; i < 5; i++) {
+    bridge.steer.mockResolvedValueOnce({ ...accepted, message_id: '11111111-1111-4111-8111-11111111111' + i });
+    await steer('Message ' + i);
+  }
+  await steer('/secret TEST_LOCAL');
+  expect(field().value).toBe('/secret TEST_LOCAL');
+  expect(bridge.steer).toHaveBeenCalledTimes(5);
+  await steer('Do not consume');
+  expect(field().value).toBe('Do not consume');
+  expect(bridge.steer).toHaveBeenCalledTimes(5);
+  await finishRun();
+  expect(bridge.delivered).toHaveBeenCalledTimes(5);
+  expect(review().textContent).toContain('Review (5)');
+  expect(get('.steer-recovery-preview').textContent).toBe('Message 0');
+  expect(restoreSteer().disabled).toBe(true);
+  await click(discardSteer());
+  expect(get('.steer-recovery-preview').textContent).toBe('Message 1');
+  expect(field().value).toBe('Do not consume');
+  expect(sends()).toHaveLength(5);
+});
+
+it('retires the optimistic direct card even while the final transcript is still loading', async () => {
+  await mount();
+  await steer('Not confirmed');
+  const pending = () => get('[data-turn-id="turn-' + MESSAGE_ID_2 + '"]');
+  expect(pending()).not.toBeNull();
+  const invoke = bridge.invoke.getMockImplementation()!;
+  let finish!: (value: WorkspaceSnapshot) => void;
+  bridge.invoke.mockImplementation((name: string, payload: unknown) =>
+    name === 'bootstrap' ? new Promise(resolve => { finish = resolve; }) : invoke(name, payload));
+  bridge.delivered.mockResolvedValueOnce(false);
+  await finishRun();
+  expect(pending()).toBeNull();
+  expect(queued()).toEqual([]);
+  await act(async () => finish(displayed));
+  expect(get('.steer-recovery-preview').textContent).toBe('Not confirmed');
+  expect(sends()).toHaveLength(1);
+});
+
+it('does not overwrite a draft edited after admission, including editing back to empty', async () => {
+  let resolve!: (receipt: typeof accepted) => void;
+  bridge.steer.mockReturnValueOnce(new Promise(done => { resolve = done; }));
+  await mount();
+  await steer('Keep this');
+  await edit('A newer draft');
+  field().setSelectionRange(2, 7);
+  await act(async () => resolve(accepted));
+  bridge.delivered.mockResolvedValueOnce(false);
+  await finishRun();
+  expect(field().value).toBe('A newer draft');
+  expect(restoreSteer().disabled).toBe(true);
+  await click(restoreSteer());
+  expect(field().value).toBe('A newer draft');
+  expect(field().value.substring(field().selectionStart, field().selectionEnd)).toBe('newer');
+  await edit('');
+  expect(field().value).toBe('');
+  expect(restoreSteer().disabled).toBe(false);
+  await click(restoreSteer());
+  expect(field().value).toBe('Keep this');
+});
+
+it('does not replace another window’s saved draft during a delayed admission', async () => {
+  let resolve!: (receipt: typeof accepted) => void;
+  bridge.steer.mockReturnValueOnce(new Promise(done => { resolve = done; }));
+  await mount();
+  await steer('First window');
+  const newer = { [draftStorageKey(SESSION_ID)]: 'Second window', [draftStorageKey(SESSION_ID_2)]: 'Do not change' };
+  saveDrafts(newer);
+  await act(async () => resolve(accepted));
+  expect(loadDrafts()).toEqual(newer);
+  expect(field().value).toBe('First window');
+  expect(queued()).toEqual([]);
+});
+
+it('keeps a recovery on a write failure or external edit and preserves other saved drafts on success', async () => {
+  await mount();
+  await steer('My request');
+  bridge.delivered.mockResolvedValueOnce(false);
+  await finishRun();
+  const other = { [draftStorageKey(SESSION_ID_2)]: 'Elsewhere' };
+  saveDrafts({ ...other, [draftStorageKey(SESSION_ID)]: 'Someone else' });
+  await click(restoreSteer());
+  expect(loadDrafts()[draftStorageKey(SESSION_ID)]).toBe('Someone else');
+  expect(field().value).toBe('');
+  saveDrafts(other);
+  const set = Storage.prototype.setItem;
+  const fail = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key, value) {
+    if (key === DRAFTS_STORAGE_KEY) throw Error('Quota exceeded');
+    return set.call(this, key, value);
+  });
+  await click(restoreSteer());
+  expect(field().value).toBe('');
+  expect(review()).not.toBeNull();
+  fail.mockRestore();
+  await click(restoreSteer());
+  expect(field().value).toBe('My request');
+  expect(loadDrafts()).toEqual({ ...other, [draftStorageKey(SESSION_ID)]: 'My request' });
+  expect(review()).toBeNull();
+});
+
+it('keeps expanded templates inert and never reruns them through a draft or queue', async () => {
+  commands = [{ name: 'inspect', template: 'expanded $ARGUMENTS', hint: null, description: 'Inspect', builtin: false }];
+  await mount();
+  await steer('/inspect hello');
+  expect(bridge.steer).toHaveBeenCalledExactlyOnceWith({
+    request: { ...owner, turn_id: run, prompt: 'expanded hello' },
+  });
+  await finishRun();
+  expect(restoreSteer()).toBeNull();
+  expect(get('.steer-recovery-preview').textContent).toBe('expanded hello');
+  expect(get('[aria-label="Copy steer text"]')).not.toBeNull();
+  expect(field().value).toBe('');
+  expect(queued()).toEqual([]);
+  expect(sends()).toHaveLength(1);
+});
+
+it('keeps legacy cancellation fallback for a host without direct receipts', async () => {
+  const old = busy();
+  delete old.steer_turn_id;
+  await mount(old);
+  await steer('Legacy retained');
+  displayed = snapshot();
+  await emit({ type: 'turn_finished', session_id: SESSION_ID, reason: 'cancelled', steps: 1 });
+  expect(queued().map(item => item.text)).toEqual(['Legacy retained']);
+  expect(bridge.delivered).not.toHaveBeenCalled();
+  expect(sends().map(([name]) => name)).toEqual(['steer_prompt']);
+});
+
+it.each(['same', 'replaced', 'running'])('keeps a hidden direct steer with its exact owner on return to a %s chat', async kind => {
+  const other = session({ id: SESSION_ID_2, title: 'Second chat' });
+  const sessions = [session(), other];
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+    openTabs: [{ id: 'First', sessionId: SESSION_ID }, { id: 'Second', sessionId: SESSION_ID_2 }],
+    activeTabId: 'First',
+  }));
+  await mount(busy({ sessions }));
+  await steer('Recover only here');
+  displayed = busy({ sessions, session: other, messages: [], steer_turn_id: null });
+  await click(get('[role=tab][data-tab-id="Second"]'));
+  expect(get('[role=tab][aria-selected=true]').dataset.tabId).toBe('Second');
+  await edit('Other draft');
+  displayed = { ...idle(), session: other, sessions };
+  bridge.delivered.mockResolvedValueOnce(false);
+  await emit({ type: 'turn_finished', session_id: SESSION_ID, reason: 'cancelled', steps: 2 });
+  expect(bridge.delivered).toHaveBeenCalledExactlyOnceWith({
+    request: { ...owner, message_id: MESSAGE_ID_2, prompt: 'Recover only here' },
+  });
+  expect(field().value).toBe('Other draft');
+  expect(review()).toBeNull();
+  expect(host.textContent).not.toContain('Recover only here');
+  const first = kind === 'replaced' ? session({ created_at: owner.created_at + 1 }) : session();
+  displayed = {
+    ...(kind === 'running' ? busy({ steer_turn_id: MESSAGE_ID }) : idle()),
+    session: first, sessions: [first, other],
+  };
+  await click(get('[role=tab][data-tab-id="First"]'));
+  expect(get('[role=tab][aria-selected=true]').dataset.tabId).toBe('First');
+  expect(field().value).toBe('');
+  if (kind === 'replaced') {
+    expect(review()).toBeNull();
+    expect(host.textContent).not.toContain('Recover only here');
+  } else {
+    expect(get('.steer-recovery-preview').textContent).toBe('Recover only here');
+    if (kind === 'running') {
+      expect(restoreSteer().disabled).toBe(true);
+      await click(restoreSteer());
+      expect(field().value).toBe('');
+      await finishRun();
+    }
+    expect(restoreSteer().disabled).toBe(false);
+    await click(restoreSteer());
+    expect(field().value).toBe('Recover only here');
+  }
+  expect(loadDrafts()[draftStorageKey(SESSION_ID_2)]).toBe('Other draft');
+  expect(bridge.delivered).toHaveBeenCalledOnce();
+  expect(sends()).toHaveLength(1);
+  expect(queued()).toEqual([]);
+});
+
+it('checks only once for a late direct receipt after cancellation and ignores a stale lookup after proof', async () => {
+  let admit!: (receipt: typeof accepted) => void;
+  let checked!: (result: boolean) => void;
+  bridge.steer.mockReturnValueOnce(new Promise(resolve => { admit = resolve; }));
+  bridge.delivered.mockReturnValueOnce(new Promise(resolve => { checked = resolve; }));
+  await mount();
+  await steer('Admission pending');
+  await edit('Keep the edit');
+  await finishRun();
+  expect(bridge.delivered).not.toHaveBeenCalled();
+  await act(async () => admit(accepted));
+  expect(bridge.delivered).toHaveBeenCalledExactlyOnceWith({
+    request: { ...owner, message_id: MESSAGE_ID_2, prompt: 'Admission pending' },
+  });
+  await inject('Admission pending');
+  await act(async () => checked(false));
+  expect(bridge.resolve).not.toHaveBeenCalled();
+  expect(review()).toBeNull();
+  expect(field().value).toBe('Keep the edit');
+  expect(queued()).toEqual([]);
+  expect(sends()).toHaveLength(1);
+});
+
+it('preserves the submitted text as uncertain if admission failed after the user made a new draft', async () => {
+  let reject!: () => void;
+  bridge.steer.mockReturnValueOnce(new Promise((_, fail) => { reject = () => fail(Error('Failed')); }));
+  await mount();
+  await steer('Original');
+  await edit('Replacement');
+  await act(async () => reject());
+  expect(review().textContent).toContain('Steer delivery unconfirmed');
+  expect(get('.steer-recovery-preview').textContent).toBe('Original');
+  expect(restoreSteer().disabled).toBe(true);
+  await finishRun();
+  expect(field().value).toBe('Replacement');
+  expect(restoreSteer().disabled).toBe(true);
+  expect(queued()).toEqual([]);
+  expect(sends()).toHaveLength(1);
+});
+
+it('drops window-local receipts on unmount without writing history or replaying', async () => {
+  let resolve!: (saved: boolean) => void;
+  bridge.delivered.mockReturnValueOnce(new Promise(done => { resolve = done; }));
+  await mount();
+  await steer('Window-local');
+  await finishRun();
+  expect(bridge.delivered).toHaveBeenCalledOnce();
+  await act(async () => root.render(null));
+  const prior = { ...localStorage };
+  await act(async () => resolve(true));
+  expect({ ...localStorage }).toEqual(prior);
+  expect(sends()).toHaveLength(1);
 });

@@ -73,7 +73,8 @@ import {
   Zap,
 } from 'lucide-react';
 import { focusFilterField } from '../lib/filterField';
-import { detectMacPlatform } from '../lib/keymap';
+import { detectMacPlatform, type EffectiveKeymap } from '../lib/keymap';
+import { pickerAliases } from '../lib/pickerNavigation';
 import { useWorkspaceFileSearch } from '../lib/workspaceFileSearch';
 import type { HomeOverview, HomeSession, WorkspaceFileMatch } from '../contract';
 import { useProjectChats, type PaletteInventory, type ProjectDrill } from '../lib/paletteProject';
@@ -267,6 +268,7 @@ export function CommandPalette({
   archiveBlocked,
   onRefreshProjects,
   commands,
+  pickerKeymap,
   sessions,
   pinnedIds = [],
   onDismiss,
@@ -292,6 +294,7 @@ export function CommandPalette({
   watchTick?: number;
   workspacePath?: string;
   commands: readonly PaletteCommand[];
+  pickerKeymap?: EffectiveKeymap;
   sessions: readonly HomeSession[];
   /** Pinned session ids (T20): pinned recent sessions sort first. */
   pinnedIds?: readonly string[];
@@ -337,7 +340,7 @@ export function CommandPalette({
     };
   }, []);
 
-  const mac = detectMacPlatform();
+  const mac = pickerKeymap?.isMac ?? detectMacPlatform();
   const browseShortcut = mac ? '⌥ ↵' : 'Alt ↵';
   const switcher = mode === 'quick' && !drill;
   const prefix = query.trimStart().startsWith('>');
@@ -558,7 +561,8 @@ export function CommandPalette({
       return;
     }
     const altGraph = event.getModifierState('AltGraph');
-    const move = !altGraph && paletteMove(event, mac);
+    const move = !altGraph && (!event.ctrlKey || entries.length > 0) &&
+      paletteMove(event, mac, pickerKeymap, inputRef.current);
     if (move) {
       event.preventDefault();
       event.stopPropagation();
@@ -795,7 +799,7 @@ export function CommandPalette({
               projectChoice && 'Alt+Enter',
               sections.length > 1 && 'Alt+ArrowUp Alt+ArrowDown',
               mac && sections.length > 1 && 'Meta+ArrowUp Meta+ArrowDown',
-              mac && 'Control+N Control+P',
+              entries.length > 0 && pickerAliases(pickerKeymap),
               drill && !query && 'Backspace',
             ].filter(Boolean).join(' ') || undefined}
             aria-description={[

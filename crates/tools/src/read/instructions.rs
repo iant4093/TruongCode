@@ -115,10 +115,15 @@ pub async fn attach(
         {
             continue;
         }
-        let Ok(data) = super::read_bounded(&real, MAX_BYTES).await else {
+        let Ok(data) = super::source::bounded(&root, &real, MAX_BYTES).await else {
             continue;
         };
-        if data.contains(&0) {
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        if !matches!(candidate(dir,alias,ctx,&filter),Some((_,current,version)) if current==real && version==tag)
+            || data.contains(&0)
+        {
             continue;
         }
         let Ok(text) = std::str::from_utf8(&data) else {

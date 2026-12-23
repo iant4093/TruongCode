@@ -3,7 +3,7 @@
 //! Content search is done in-process with `ignore` traversal, `grep-regex`
 //! matching and `grep-searcher` scanning; no shell `rg` subprocess is spawned.
 
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
@@ -11,15 +11,13 @@ use globset::{GlobBuilder, GlobMatcher};
 use grep_matcher::Matcher;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkMatch};
-use opencode_core::{
-    normalize_path, PermissionAction, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput,
-};
+use opencode_core::{PermissionAction, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::file_io;
 use crate::path_guard::guard_workspace_path;
-use crate::search;
-use crate::truncate::MAX_TOOL_OUTPUT_BYTES;
+use crate::search::{self, display_path};
 
 /// Maximum number of matching lines returned by one `grep` call.
 const MAX_GREP_MATCHES: usize = 100;
@@ -159,6 +157,7 @@ impl Tool for GrepTool {
         let page = args.options.page(MAX_GREP_MATCHES)?;
         let action = PermissionAction::Grep;
         search::run(ctx, action, args.path, move |guarded, ctx, filter| {
+            let workspace = std::fs::canonicalize(&ctx.workspace_root)?;
             let root = guarded.logical.clone();
             let root_display = display_path(&root, &ctx.working_dir);
             let metadata = std::fs::metadata(&root).map_err(|error| match error.kind() {
@@ -170,48 +169,64 @@ impl Tool for GrepTool {
                 )),
             })?;
 
-            let files = if metadata.is_file() {
-                vec![root.clone()]
+            // Keep the existing global order, but exclude paths that could
+            // never match before retaining and sorting the candidates.
+            let mut files = Vec::new();
+            let mut bytes: usize = 0;
+            let mut candidate = |file: PathBuf| -> Result<(), ToolError> {
+                if include
+                    .as_ref()
+                    .is_some_and(|rule| !rule.matches(include_candidate(&file, &root)))
+                {
+                    return Ok(());
+                }
+                let path = display_path(&file, &ctx.working_dir);
+                bytes = bytes
+                    .saturating_add(path.capacity())
+                    .saturating_add(file.capacity())
+                    .saturating_add(std::mem::size_of::<(String, PathBuf)>());
+                if bytes > 64 * 1024 * 1024 {
+                    return Err(ToolError::InvalidInput(
+                        "Too many paths to search. Narrow the directory or include pattern.".into(),
+                    ));
+                }
+                files.push((path, file));
+                Ok(())
+            };
+            if metadata.is_file() {
+                candidate(root.clone())?;
             } else if metadata.is_dir() {
                 let walker = args.options.walker(&guarded, filter.clone()).build();
-                let mut files: Vec<PathBuf> = walker
-                    .flatten()
-                    .take_while(|_| !ctx.cancel.is_cancelled())
-                    .filter(|entry| entry.depth() > 0)
-                    .filter(|entry| {
-                        entry
-                            .file_type()
-                            .is_some_and(|file_type| file_type.is_file())
-                    })
-                    .map(|entry| entry.path().to_path_buf())
-                    .collect();
-                // Deterministic output: walk order depends on directory iteration.
-                files.sort_by_cached_key(|path| display_path(path, &ctx.working_dir));
-                files
+                for entry in walker.flatten() {
+                    if ctx.cancel.is_cancelled() {
+                        return Err(ToolError::Cancelled);
+                    }
+                    if entry.depth() > 0 && entry.file_type().is_some_and(|kind| kind.is_file()) {
+                        candidate(entry.into_path())?;
+                    }
+                }
+                files.sort_unstable_by(|left, right| {
+                    left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1))
+                });
             } else {
                 return Err(ToolError::InvalidInput(format!(
                     "search path is not a file or directory: {root_display}"
                 )));
-            };
+            }
 
             let mut searcher = SearcherBuilder::new()
                 .binary_detection(BinaryDetection::quit(0))
+                .heap_limit(Some(file_io::FILE_LIMIT))
                 .line_number(true)
                 .build();
 
             let mut matches = Vec::new();
             let mut skip = page.offset - 1;
             let mut more = false;
-            for file in &files {
+            for (path, file) in files {
                 if ctx.cancel.is_cancelled() {
                     return Err(ToolError::Cancelled);
                 }
-                if let Some(include) = &include {
-                    if !include.matches(include_candidate(file, &root)) {
-                        continue;
-                    }
-                }
-                let path = display_path(file, &ctx.working_dir);
                 // A directory traversal can outlive a rename. Recheck the
                 // candidate immediately before opening it, including symlinks
                 // introduced after the walk. Never open a substituted FIFO.
@@ -220,6 +235,8 @@ impl Tool for GrepTool {
                 if filter.blocked(&guarded) || !guarded.canonical.is_file() {
                     continue;
                 }
+                let (source, version) = file_io::open_source(&workspace, &guarded.canonical)
+                    .map_err(|e| ToolError::Io(format!("failed to open {path} for search: {e}")))?;
                 let mut collector = MatchCollector {
                     matcher: &matcher,
                     width,
@@ -233,14 +250,34 @@ impl Tool for GrepTool {
                     mode: args.output_mode,
                     cancel: &ctx.cancel,
                 };
-                searcher
-                    .search_path(&matcher, &guarded.canonical, &mut collector)
-                    .map_err(|e| ToolError::Io(format!("failed to search {path}: {e}")))?;
+                // Bound append-only files to their original length. Checking
+                // at the reader also interrupts files with no matching lines.
+                let scan = searcher.search_reader(
+                    &matcher,
+                    Interruptible {
+                        read: (&source).take(version.len),
+                        cancel: &ctx.cancel,
+                    },
+                    &mut collector,
+                );
                 if ctx.cancel.is_cancelled() {
                     return Err(ToolError::Cancelled);
                 }
+                scan.map_err(|e| {
+                    ToolError::Io(format!(
+                        "failed to search {path} (16 MiB search buffer): {e}"
+                    ))
+                })?;
                 if collector.binary || collector.seen == 0 {
                     continue;
+                }
+                if !version.current(&workspace, &guarded.canonical)
+                    || guard_workspace_path(&ctx, input)? != guarded
+                    || filter.blocked(&guarded)
+                {
+                    return Err(ToolError::StaleFile(format!(
+                        "Search source changed: {path}"
+                    )));
                 }
                 match args.output_mode {
                     OutputMode::Content => {
@@ -269,25 +306,25 @@ impl Tool for GrepTool {
                     }
                 }
             }
-            // Fit whole rows before computing the continuation offset. A
-            // generic byte truncation would lose rows on the next request.
-            let mut bytes = matches.iter().map(String::len).sum::<usize>()
-                + matches.len().saturating_sub(1);
-            // Reserve a newline and the Page::finish notice with any usize offset.
-            while bytes > MAX_TOOL_OUTPUT_BYTES - if more { 80 } else { 0 } {
-                if matches.len() == 1 {
-                    return Err(ToolError::InvalidInput(
-                        "A grep result exceeds 32 KiB. Use a shorter working path or reduce max_line_chars.".into()
-                    ));
-                }
-                if let Some(last) = matches.pop() {
-                    bytes -= last.len() + 1;
-                }
-                more = true;
-            }
-            Ok(page.finish(matches, more, "No matches found", json!({})))
+            page.finish(matches, more, "No matches found", json!({}))
         })
         .await
+    }
+}
+
+struct Interruptible<'a, R> {
+    read: R,
+    cancel: &'a tokio_util::sync::CancellationToken,
+}
+
+impl<R: Read> Read for Interruptible<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.cancel.is_cancelled() {
+            // ErrorKind::Interrupted can be retried indefinitely by Read adapters.
+            return Err(io::Error::other("search cancelled"));
+        }
+        let available = buffer.len().min(64 * 1024);
+        self.read.read(&mut buffer[..available])
     }
 }
 
@@ -323,7 +360,9 @@ impl Sink for MatchCollector<'_> {
         }
         if self.rows.len() >= self.remaining {
             self.overflow = true;
-            return Ok(false);
+            // A NUL in a later chunk invalidates the entire file including
+            // the offset. Continue streaming without retaining more output.
+            return Ok(true);
         }
         let number = mat.line_number().unwrap_or(0);
         let raw = String::from_utf8_lossy(mat.bytes());
@@ -450,12 +489,26 @@ fn include_candidate<'a>(path: &'a Path, root: &Path) -> &'a Path {
     }
 }
 
-/// Render a path for LLM-bound output with `/` separators: relative to the
-/// working directory when it lives inside it, otherwise absolute.
-fn display_path(path: &Path, working_dir: &Path) -> String {
-    match path.strip_prefix(working_dir) {
-        Ok(relative) if !relative.as_os_str().is_empty() => normalize_path(relative),
-        Ok(_) => ".".to_owned(),
-        Err(_) => normalize_path(path),
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn grep_reader_stops_between_chunks_even_without_any_matches() {
+        let token = CancellationToken::new();
+        let mut reader = Interruptible {
+            read: std::io::repeat(b'x'),
+            cancel: &token,
+        };
+        let mut buffer = vec![0; 1024 * 1024];
+        let bytes = reader.read(&mut buffer).unwrap();
+        assert_eq!(bytes, 64 * 1024);
+        token.cancel();
+        assert!(reader.read(&mut buffer).is_err());
+        assert_ne!(
+            reader.read(&mut buffer).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
     }
 }

@@ -1,6 +1,8 @@
 import { useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
 import { ArrowRight, Search } from 'lucide-react';
 import type { HomeOverview, HomeSession } from '../contract';
+import type { EffectiveKeymap } from '../lib/keymap';
+import { pickerAliases, pickerStep } from '../lib/pickerNavigation';
 import { homeSessionTitle } from '../lib/home';
 import { quickCandidates, quickTitleMatches, type HomeBoard } from '../lib/homeQuick';
 import { SEARCH_QUERY_MAX_CHARS } from '../lib/search';
@@ -24,8 +26,9 @@ function position(form: HTMLElement, popup: HTMLElement) {
 }
 
 export function HomeSearch({
-  query, onQuery, overview, board, sessions, pinnedIds, labels, hasResults, onSearch, onPick, onBackground,
+  pickerKeymap, query, onQuery, overview, board, sessions, pinnedIds, labels, hasResults, onSearch, onPick, onBackground,
 }: {
+  pickerKeymap?: EffectiveKeymap;
   query: string;
   onQuery: (query: string) => void;
   overview: HomeOverview | null;
@@ -134,6 +137,7 @@ export function HomeSearch({
       return;
     }
     if (!open) return;
+    const alias = pickerStep(nativeEvent, { keymap: pickerKeymap, anchor: field });
     const background = !!onBackground && backgroundGesture({
       button: 0, ctrlKey: event.ctrlKey, altKey: event.altKey, metaKey: event.metaKey, shiftKey: event.shiftKey,
     }, mac);
@@ -142,10 +146,10 @@ export function HomeSearch({
       event.stopPropagation();
       const choice = list.current?.children[index];
       if (choice instanceof HTMLButtonElement && !event.repeat) pick(rows[index]!, choice, background);
-    } else if (plain && (event.key === 'ArrowUp' || event.key === 'ArrowDown') && rows.length) {
+    } else if ((alias || (plain && (event.key === 'ArrowUp' || event.key === 'ArrowDown'))) && rows.length) {
       event.preventDefault();
       event.stopPropagation();
-      const next = event.key === 'ArrowDown' ? index + 1 : index <= 0 ? rows.length - 1 : index - 1;
+      const next = alias === 'next' || event.key === 'ArrowDown' ? index + 1 : index <= 0 ? rows.length - 1 : index - 1;
       setActive(rows[next % rows.length]!);
     }
   }
@@ -170,7 +174,9 @@ export function HomeSearch({
         aria-controls={open ? id : undefined}
         aria-expanded={open}
         aria-activedescendant={index >= 0 ? id + '-' + index : undefined}
-        aria-keyshortcuts={open ? 'ArrowDown ArrowUp' : hasResults && !query ? 'ArrowDown' : undefined}
+        aria-keyshortcuts={open
+          ? ['ArrowDown ArrowUp', rows.length > 0 && pickerAliases(pickerKeymap)].filter(Boolean).join(' ')
+          : hasResults && !query ? 'ArrowDown' : undefined}
         aria-description={description}
         placeholder="Search sessions"
         aria-label="Search sessions"

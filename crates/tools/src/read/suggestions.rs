@@ -156,6 +156,7 @@ async fn nearby(ctx: &ToolContext, resolved: &Path) -> Option<Vec<String>> {
 // oversized or malformed policy, suppress hints rather than guessing.
 async fn ignore_rules(ctx: &ToolContext, parent: &Path) -> Option<Vec<Gitignore>> {
     let mut rules: Vec<Gitignore> = Vec::new();
+    let root = fs::canonicalize(&ctx.workspace_root).await.ok()?;
     let mut bytes = MAX_IGNORE_BYTES;
     let mut lines = MAX_IGNORE_LINES;
     let mut dir = ctx.workspace_root.clone();
@@ -188,7 +189,13 @@ async fn ignore_rules(ctx: &ToolContext, parent: &Path) -> Option<Vec<Gitignore>
             {
                 return None;
             }
-            let body = super::read_bounded(&path, bytes).await.ok()?;
+            let canonical = root.join(path.strip_prefix(&ctx.workspace_root).ok()?);
+            let body = super::source::bounded(&root, &canonical, bytes)
+                .await
+                .ok()?;
+            if ctx.cancel.is_cancelled() || !unchanged(ctx, &path).await {
+                return None;
+            }
             bytes = bytes.checked_sub(body.len())?;
             let mut builder = GitignoreBuilder::new(&dir);
             for line in std::str::from_utf8(&body).ok()?.lines() {

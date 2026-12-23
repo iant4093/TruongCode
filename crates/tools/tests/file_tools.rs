@@ -5485,3 +5485,67 @@ async fn edit_refuses_partial_fuzzy_search_before_even_the_first_change() {
     );
     assert!(h.snapshots.calls().is_empty());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ordinary_and_paged_read_do_not_wait_for_a_pipe_or_record_a_read() {
+    let h = Harness::new(AgentMode::Build);
+    let path = h.root().join("pipe");
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&path)
+        .status()
+        .unwrap()
+        .success());
+    for read in [ReadTool::new(), ReadTool::for_agent()] {
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            read.execute(json!({"path":"pipe"}), &h.ctx),
+        )
+        .await;
+        assert!(
+            matches!(
+                result,
+                Ok(Err(ToolError::Io(_) | ToolError::InvalidInput(_)))
+            ),
+            "{result:?}"
+        );
+        assert!(h.tracker.get(&path).is_none());
+    }
+}
+
+#[tokio::test]
+async fn read_rechecks_explicit_denial_after_a_suspended_permission_request() {
+    #[derive(Default)]
+    struct Expiring(AtomicBool);
+    #[async_trait]
+    impl PermissionRequester for Expiring {
+        async fn request(
+            &self,
+            _request: PermissionRequest,
+        ) -> Result<PermissionDecision, PermissionError> {
+            self.0.store(true, Ordering::Release);
+            Ok(PermissionDecision::Allow)
+        }
+        fn is_explicitly_denied(&self, action: PermissionAction, _target: &str) -> bool {
+            action == PermissionAction::Read && self.0.load(Ordering::Acquire)
+        }
+    }
+    for read in [ReadTool::new(), ReadTool::for_agent()] {
+        let mut h = Harness::new(AgentMode::Build);
+        let file = h.write_fixture("data", "withheld contents");
+        h.ctx.permission_requester = Arc::new(Expiring::default());
+        let error = read
+            .execute(json!({"path":"data"}), &h.ctx)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ToolError::PermissionDenied {
+                action: PermissionAction::Read,
+                ..
+            }
+        ));
+        assert!(!error.to_string().contains("withheld contents"));
+        assert!(h.tracker.get(&file).is_none());
+    }
+}

@@ -37,6 +37,7 @@ use crate::path_guard::{guard_workspace_path, DenyFilter};
 pub mod instructions;
 mod page;
 mod pdf;
+mod source;
 mod suggestions;
 use pdf::{Continuation, PageRange};
 
@@ -268,6 +269,12 @@ impl Tool for ReadTool {
                 "Read target changed during approval".into(),
             ));
         }
+        if DenyFilter::new(ctx, PermissionAction::Read)?.blocked(&guarded) {
+            return Err(ToolError::PermissionDenied {
+                action: PermissionAction::Read,
+                target,
+            });
+        }
         if self.agent_pages {
             let kind = match tokio::fs::metadata(&read_path).await {
                 Ok(kind) => kind,
@@ -280,7 +287,15 @@ impl Tool for ReadTool {
                 if pages.is_some() {
                     return Err(pdf_only());
                 }
-                return page::directory(&guarded, &target, offset, limit, ctx).await;
+                let output = page::directory(&guarded, &target, offset, limit, ctx).await?;
+                if guard_workspace_path(ctx, &args.path)? != guarded
+                    || DenyFilter::new(ctx, PermissionAction::Read)?.blocked(&guarded)
+                {
+                    return Err(ToolError::StaleFile(
+                        "Directory changed. Read it again.".into(),
+                    ));
+                }
+                return Ok(output);
             }
             if !kind.is_file() {
                 return Err(ToolError::InvalidInput(format!(
@@ -292,12 +307,10 @@ impl Tool for ReadTool {
         // Sniff only the header. Stream text from this same file handle so
         // hashing, validation and the displayed page all see the same bytes.
         use tokio::io::AsyncReadExt;
-        let mut file = tokio::fs::File::open(&read_path)
-            .await
-            .map_err(|e| read_error(&target, e))?;
+        let (source, mut file) = source::Source::open(ctx, &guarded, &target).await?;
         let mut bytes = Vec::new();
         (&mut file)
-            .take(PDF_MAGIC_SEARCH_BYTES as u64)
+            .take(source.len().min(PDF_MAGIC_SEARCH_BYTES as u64))
             .read_to_end(&mut bytes)
             .await
             .map_err(|e| read_error(&target, e))?;
@@ -306,10 +319,13 @@ impl Tool for ReadTool {
             if pages.is_some() {
                 return Err(pdf_only());
             }
-            file.take((MAX_READ_IMAGE_BYTES + 1 - bytes.len()) as u64)
-                .read_to_end(&mut bytes)
-                .await
-                .map_err(|e| read_error(&target, e))?;
+            let mut reader = file.take((MAX_READ_IMAGE_BYTES + 1 - bytes.len()) as u64);
+            tokio::select! {
+                biased;
+                _=ctx.cancel.cancelled()=>return Err(ToolError::Cancelled),
+                result=reader.read_to_end(&mut bytes)=>result.map_err(|e|read_error(&target,e))?,
+            };
+            source.verify(ctx, &guarded, &args.path).await?;
             return image_output(&resolved, &target, media_type, &bytes, page_requested);
         }
         if is_pdf_bytes(&bytes) {
@@ -318,7 +334,10 @@ impl Tool for ReadTool {
                 agent_budget: self.agent_pages,
                 ..PdfLimits::default()
             };
-            return read_pdf(file, bytes, &target, page_requested, limits, &ctx.cancel).await;
+            let output =
+                read_pdf(file, bytes, &target, page_requested, limits, &ctx.cancel).await?;
+            source.verify(ctx, &guarded, &args.path).await?;
+            return Ok(output);
         }
         if has_pdf_extension(&resolved) {
             return Err(pdf_not_pdf_error(&target));
@@ -327,7 +346,7 @@ impl Tool for ReadTool {
             return Err(pdf_only());
         }
         let (output, hash) = page::text(
-            file,
+            (file, source.len()),
             bytes,
             &target,
             offset,
@@ -336,23 +355,11 @@ impl Tool for ReadTool {
             &ctx.cancel,
         )
         .await?;
+        source.verify(ctx, &guarded, &args.path).await?;
         ctx.file_tracker.record(&resolved, &hash);
         publish_diagnostics(ctx, &resolved).await;
         Ok(output)
     }
-}
-
-/// Read at most `limit + 1` bytes from `path` (opening it through the same OS
-/// error semantics as [`tokio::fs::read`], including "is a directory" errors).
-async fn read_bounded(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
-    use tokio::io::AsyncReadExt;
-
-    let file = tokio::fs::File::open(path).await?;
-    let mut bytes = Vec::new();
-    file.take(limit.saturating_add(1) as u64)
-        .read_to_end(&mut bytes)
-        .await?;
-    Ok(bytes)
 }
 
 fn read_error(target: &str, error: std::io::Error) -> ToolError {

@@ -3,6 +3,7 @@ import { act, createElement, type ComponentProps } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
+import { effectiveKeymap } from '../lib/keymap';
 import { HomeView } from '../components/HomeView';
 import { QUICK_TITLE_LIMIT } from '../lib/homeQuick';
 import { loadPreferences } from '../lib/preferences';
@@ -77,6 +78,31 @@ afterEach(() => {
 });
 
 describe('Home title matches', () => {
+  it('navigates only focused title matches with Mac aliases and never submits the query or opens a chat', async () => {
+    await render({ pickerKeymap: effectiveKeymap({}, true) });
+    await type('Topic');
+    input().setSelectionRange(1, 4, 'backward');
+    expect(key('n', { ctrlKey: true })).toBe(true);
+    expect(active()).toBe(choices()[0]);
+    expect(key('p', { ctrlKey: true })).toBe(true);
+    expect(active()).toBe(choices().at(-1));
+    expect(key('N', { ctrlKey: true, shiftKey: true })).toBe(false);
+    expect([input().selectionStart, input().selectionEnd, input().selectionDirection]).toEqual([1, 4, 'backward']);
+    await render({ pickerKeymap: effectiveKeymap({ quickOpen: ['Ctrl+N'] }, true) });
+    expect(input().getAttribute('aria-keyshortcuts')).toBe('ArrowDown ArrowUp Control+P');
+    expect(key('n', { ctrlKey: true })).toBe(false);
+    await type('absent');
+    expect(key('p', { ctrlKey: true })).toBe(false);
+    expect(active()).toBeNull();
+    await render({ pickerKeymap: effectiveKeymap({}, false) });
+    await type('Topic');
+    expect(key('n', { ctrlKey: true })).toBe(false);
+    expect(active()).toBeNull();
+    expect(full).not.toHaveBeenCalled();
+    expect(pick).not.toHaveBeenCalled();
+    expect(background).not.toHaveBeenCalled();
+  });
+
   it('resolves full copied IDs and mention tokens without searching transcript bodies, respecting visibility', async () => {
     await render({ hiddenIds: [rows[2]!.id], archivedIds: [rows[3]!.id], pendingDeletedIds: [rows[4]!.id] });
     for (const text of [other.id.slice(0, -1), rows[2]!.id, '@session:' + rows[3]!.id, rows[4]!.id]) {

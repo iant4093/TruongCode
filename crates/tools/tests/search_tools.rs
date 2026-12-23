@@ -1372,3 +1372,145 @@ async fn grep_line_anchors_whitespace_and_literal_backslashes_keep_their_meaning
         assert_eq!(output.content.trim(), expected, "{pattern:?}");
     }
 }
+
+#[tokio::test]
+async fn grep_drops_early_hits_and_restores_paging_when_a_later_buffer_is_binary() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let ctx = context(root, Permissions::allowing());
+    let mut binary = b"needle secret\n".repeat(24000);
+    binary.extend_from_slice(b"\0tail");
+    write_file(root, "a.bin", binary);
+    write_file(root, "b.txt", "needle one\nneedle two\nneedle three\n");
+    write_file(root, "c.txt", "needle four\n");
+    let grep = GrepTool::new();
+    for (mode, row) in [
+        ("content", "b.txt:2: needle two"),
+        ("count", "c.txt: 1"),
+        ("files", "c.txt"),
+    ] {
+        let output = grep
+            .execute(
+                json!({"pattern":"needle","output_mode":mode,"offset":2,"limit":1}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(output.content.lines().next(), Some(row));
+        assert!(!output.content.contains("secret"));
+        assert_eq!(output.truncated, mode == "content");
+    }
+}
+
+#[tokio::test]
+async fn grep_rejects_a_single_oversized_line_instead_of_returning_unverified_prefixes() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let ctx = context(root, Permissions::allowing());
+    let mut long = b"needle secret\nneedle two\n".to_vec();
+    long.resize(17 * 1024 * 1024, b'x');
+    write_file(root, "large.txt", long);
+    let error = GrepTool::new()
+        .execute(json!({"pattern":"needle","limit":1}), &ctx)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("16 MiB search buffer"),
+        "{error:?}"
+    );
+    assert!(!error.to_string().contains("secret"));
+}
+
+#[tokio::test]
+async fn agent_directory_pages_reconstruct_every_path_with_long_names_and_no_spill() {
+    use opencode_tools::truncate::{MAX_TOOL_OUTPUT_BYTES, MAX_TOOL_OUTPUT_LINES};
+    for long in [false, true] {
+        let temp = TempDir::new().unwrap();
+        let ctx = context(temp.path(), Permissions::allowing());
+        let suffix = if long { "x".repeat(164) } else { String::new() };
+        let expected: Vec<_> = (0..212).map(|i| format!("p-{i:03}-{suffix}.txt")).collect();
+        for name in expected.iter().rev() {
+            let path = write_file(temp.path(), name, "text");
+            set_mtime(&path, 1_700_000_000);
+        }
+        let list = ListTool::for_agent();
+        let glob = GlobTool::for_agent();
+        for tool in [&list as &dyn Tool, &glob as &dyn Tool] {
+            let mut params = if tool.name() == "glob" {
+                json!({"pattern":"*.txt","limit":999})
+            } else {
+                json!({})
+            };
+            assert_eq!(tool.definition().name, tool.name());
+            assert!(tool.is_read_only());
+            assert!(
+                tool.definition().parameters["properties"]["limit"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("199")
+            );
+            let mut collected = Vec::new();
+            loop {
+                let page = tool.execute(params.clone(), &ctx).await.unwrap();
+                let count = page.metadata["count"].as_u64().unwrap() as usize;
+                assert!((1..MAX_TOOL_OUTPUT_LINES).contains(&count));
+                assert!(page.content.len() <= MAX_TOOL_OUTPUT_BYTES);
+                assert_eq!(
+                    page.content.lines().count(),
+                    count + usize::from(page.truncated)
+                );
+                if collected.is_empty() {
+                    assert!(page.truncated);
+                    if long {
+                        assert!(count < 199);
+                    } else {
+                        assert_eq!(count, 199);
+                    }
+                }
+                collected.extend(page.content.lines().take(count).map(str::to_owned));
+                assert!(collected.len() <= expected.len());
+                if !page.truncated {
+                    break;
+                }
+                let next = collected.len() + 1;
+                assert_eq!(page.metadata["next_offset"], next);
+                assert!(page
+                    .content
+                    .lines()
+                    .last()
+                    .unwrap()
+                    .contains(&format!("offset={next}.")));
+                params["offset"] = json!(next);
+            }
+            assert_eq!(collected, expected);
+            for invalid in [json!(0), json!(-1), json!("bad")] {
+                params["limit"] = invalid;
+                assert!(tool.execute(params.clone(), &ctx).await.is_err());
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn search_results_escape_line_breaks_in_names_and_open_the_original_path() {
+    let temp = TempDir::new().unwrap();
+    let ctx = context(temp.path(), Permissions::allowing());
+    write_file(temp.path(), "prefix\nsuffix.txt", "needle\n");
+    let list = ListTool::new();
+    let glob = GlobTool::new();
+    let grep = GrepTool::new();
+    for (tool, args) in [
+        (&list as &dyn Tool, json!({})),
+        (&glob as &dyn Tool, json!({"pattern":"*.txt"})),
+        (
+            &grep as &dyn Tool,
+            json!({"pattern":"needle","include":"*.txt"}),
+        ),
+    ] {
+        let output = tool.execute(args, &ctx).await.unwrap();
+        assert_eq!(output.metadata["count"], 1);
+        assert_eq!(output.content.lines().count(), 1);
+        assert!(output.content.starts_with(r"prefix\nsuffix.txt"));
+    }
+}

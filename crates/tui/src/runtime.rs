@@ -914,9 +914,9 @@ impl Runtime {
             Arc::new(WriteTool::new().with_formatters(formatters.clone())),
             Arc::new(EditTool::new().with_formatters(formatters.clone())),
             Arc::new(ApplyPatchTool::new().with_formatters(formatters)),
-            Arc::new(GlobTool::new()),
+            Arc::new(GlobTool::for_agent()),
             Arc::new(GrepTool::new()),
-            Arc::new(ListTool::new()),
+            Arc::new(ListTool::for_agent()),
             Arc::new(bash_tool),
             // T81: real background shells — `bash { background: true }` returns
             // a shell id; these three manage it. All three stay mutating (not

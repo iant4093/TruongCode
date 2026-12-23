@@ -2,6 +2,7 @@
 import { act, createElement, StrictMode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { effectiveKeymap, type EffectiveKeymap } from '../lib/keymap';
 import { ThemePresets } from '../components/ThemePreview';
 import { APPEARANCE_CHANGE_EVENT, applyPreferencesToDocument, DEFAULT_PREFERENCES, PREFS_STORAGE_KEY } from '../lib/preferences';
 import { startThemePreview } from '../lib/themePreview';
@@ -15,9 +16,9 @@ let host: HTMLDivElement;
 let root: Root;
 const one = (selector: string) => host.querySelector<HTMLElement>(selector)!;
 const click = (selector: string) => act(() => one(selector).click());
-const render = (owner = 'main', disabled = false) => act(() => {
+const render = (owner = 'main', disabled = false, pickerKeymap?: EffectiveKeymap) => act(() => {
   root.render(createElement(StrictMode, {}, createElement(ThemePresets, {
-    owner, saved: 'default', disabled, onApply: apply,
+    owner, saved: 'default', disabled, pickerKeymap, onApply: apply,
   })));
 });
 const press = (key: string, options: KeyboardEventInit = {}) => act(() => {
@@ -102,6 +103,22 @@ it.each(['MacIntel', 'Win32', 'Linux'])('scopes popover shortcuts to the focused
   expect(data.themePreset).toBe('default');
   act(() => one('.theme-preview-actions button').focus());
   expect(key('n')).toBe(false);
+  expect(apply).not.toHaveBeenCalled();
+});
+
+it('immediately drops physical and logical aliases reserved by a new workbench binding', () => {
+  render('main', false, effectiveKeymap({}, true));
+  click(trigger);
+  press('n', { ctrlKey: true });
+  expect(data.themePreset).toBe('midnight');
+  render('main', false, effectiveKeymap({ quickOpen: ['Ctrl+P', 'Ctrl+Shift+N'] }, true));
+  expect(one(list).getAttribute('aria-keyshortcuts')).toBe('Control+N Control+Shift+P');
+  press('N', { ctrlKey: true, shiftKey: true });
+  press('n', { ctrlKey: true, code: 'KeyP' });
+  press('p', { ctrlKey: true });
+  expect(data.themePreset).toBe('midnight');
+  press('π', { ctrlKey: true, code: 'KeyP', shiftKey: true });
+  expect(data.themePreset).toBe('default');
   expect(apply).not.toHaveBeenCalled();
 });
 

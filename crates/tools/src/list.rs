@@ -1,15 +1,11 @@
 //! `.gitignore`-aware directory tree tool (owned by T1.B2).
 
-use std::path::Path;
-
 use async_trait::async_trait;
-use opencode_core::{
-    normalize_path, PermissionAction, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput,
-};
+use opencode_core::{PermissionAction, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::search;
+use crate::search::{self, display_path};
 
 /// Maximum number of entries returned by one `list` call.
 const MAX_LIST_ENTRIES: usize = 200;
@@ -24,6 +20,11 @@ pub struct ListTool;
 impl ListTool {
     pub fn new() -> Self {
         Self
+    }
+
+    /// Keep the continuation on the same bounded page as all returned paths.
+    pub fn for_agent() -> impl Tool {
+        search::AgentPage(Self)
     }
 }
 
@@ -114,7 +115,7 @@ impl Tool for ListTool {
                 .max_depth(Some(depth))
                 .build();
 
-            let mut entries: Vec<(String, bool)> = Vec::new();
+            let mut entries = search::Ranked::new(page);
             for entry in walker.flatten() {
                 if ctx.cancel.is_cancelled() {
                     return Err(ToolError::Cancelled);
@@ -125,34 +126,24 @@ impl Tool for ListTool {
                 let is_dir = entry
                     .file_type()
                     .is_some_and(|file_type| file_type.is_dir());
-                entries.push((display_path(entry.path(), &ctx.working_dir), is_dir));
+                let path = display_path(entry.path(), &ctx.working_dir);
+                let bytes = path.capacity();
+                entries.push((path, is_dir), bytes)?;
             }
 
             // Deterministic order independent of filesystem directory iteration.
-            entries.sort_by(|left, right| left.0.cmp(&right.0));
-
-            let (rows, more) = page.select(entries);
+            let (rows, more) = entries.select();
             let rows = rows
                 .into_iter()
                 .map(|(path, is_dir)| if is_dir { format!("{path}/") } else { path })
                 .collect();
-            Ok(page.finish(
+            page.finish(
                 rows,
                 more,
                 "No files or directories found",
                 json!({"depth": depth_arg}),
-            ))
+            )
         })
         .await
-    }
-}
-
-/// Render a path for LLM-bound output with `/` separators: relative to the
-/// working directory when it lives inside it, otherwise absolute.
-fn display_path(path: &Path, working_dir: &Path) -> String {
-    match path.strip_prefix(working_dir) {
-        Ok(relative) if !relative.as_os_str().is_empty() => normalize_path(relative),
-        Ok(_) => ".".to_owned(),
-        Err(_) => normalize_path(path),
     }
 }

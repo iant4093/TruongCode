@@ -3928,6 +3928,177 @@ fn terminal_deletion_requires_a_fresh_key_after_the_complete_stash_or_chat_revie
     }
 }
 
+// Complete each local approval with a reply that never mentions the
+// private marker, so an accidental scrollback disclosure remains detectable.
+fn approval_cassette(name: &str, arguments: serde_json::Value) -> String {
+    use serde_json::json;
+    [true,false].map(|call| {
+        let block = if call {
+            json!({"type":"tool_use","id":"toolu_fixture","name":name,"input":{}})
+        } else {
+            json!({"type":"text","text":""})
+        };
+        let delta=if call {
+            json!({"type":"input_json_delta","partial_json":arguments.to_string()})
+        } else {
+            json!({"type":"text_delta","text":"All done"})
+        };
+        let id=if call {"msg_fixture_request"} else {"msg_fixture_reply"};
+        let reason=if call {"tool_use"} else {"end_turn"};
+        let frames = [
+            json!({"type":"message_start","message":{"id":id,"type":"message","role":"assistant","model":"fixture","content":[],"usage":{"input_tokens":8,"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":block}),
+            json!({"type":"content_block_delta","index":0,"delta":delta}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":reason,"stop_sequence":null},"usage":{"output_tokens":5}}),
+            json!({"type":"message_stop"}),
+        ].map(|event| format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap()));
+        json!({"status":200,"sse_frames":frames}).to_string()
+    }).join("\n")
+}
+
+fn wait_for_approval_reply(term: &mut Pty, mini: bool) {
+    term.wait("done");
+    // Ratatui can move to column five over the unchanged blank between
+    // words on the full-screen surface. Check the entire visible reply.
+    let reply = &term.bytes[..term.mark];
+    assert!(reply.ends_with(b"All done") || (!mini && reply.ends_with(b"All\x1b[20;5Hdone")));
+    // Full-screen text streams before the final SSE event. Only the
+    // completion notice and restored composer prove Ctrl+C means quit.
+    if mini {
+        term.wait("Scrollback on");
+        term.wait("Type to edit");
+    } else {
+        term.wait_for_draft_frame("Turn complete");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_runtime_approval_waits_for_a_new_key_after_enlarging_a_read_request() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let cassette = root.path().join("read.jsonl");
+        fs::write(
+            &cassette,
+            approval_cassette("read", serde_json::json!({"path":"greeting.txt"})),
+        )
+        .unwrap();
+        let server = MockCassetteServer::start(cassette).await;
+        let mut term = if mini {
+            Pty::launch(root.path(), server.base_url(), &["--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), server.base_url(), &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        term.send(b"open the sample file\r");
+        term.wait("permission required");
+        term.wait("Full screen");
+        term.wait("\x1b[?25l");
+        // Expansion and grant are a single input burst. The second key
+        // must be ignored until the entire expanded frame has been shown.
+        term.send(b"\x06y");
+        term.wait("Restore");
+        term.wait("\x1b[?25l");
+        term.resize(34, 118);
+        term.wait("\x1b[34;1H");
+        term.wait("Restore");
+        term.wait("\x1b[?25l");
+        assert_eq!(server.request_count(), 1);
+        term.send(b"y");
+        wait_for_approval_reply(&mut term, mini);
+        term.shutdown();
+        assert_eq!(server.request_count(), 2);
+        let calls = server.recorded_requests();
+        assert!(calls[1].body.contains("private tool payload"));
+        let public = Pty::primary(&term.bytes);
+        for marker in [
+            "permission required",
+            "private tool payload",
+            "greeting.txt",
+        ] {
+            assert!(!public.contains(marker), "{public}");
+        }
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_runtime_approval_does_not_save_a_secret_on_a_buffered_scope_change() {
+    use opencode_integrations::env_secrets::EnvSecretStore;
+    use serde_json::json;
+    let fixture = approval_cassette(
+        "request_secret",
+        json!({"name":"SYNTHETIC_REQUEST","scope":"project"}),
+    );
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let cassette = root.path().join("secret.jsonl");
+        fs::write(&cassette, &fixture).unwrap();
+        let server = MockCassetteServer::start(cassette).await;
+        let mut term = if mini {
+            Pty::launch(root.path(), server.base_url(), &["--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), server.base_url(), &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        let project = canonicalize_workspace(&root.path().join("project")).unwrap();
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            project.clone(),
+        );
+        let store = EnvSecretStore::for_data_dir(&paths.data_dir);
+        term.send(b"test the local form\r");
+        term.wait("SYNTHETIC_REQUEST");
+        term.wait("Enter save");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[200~synthetic-placeholder-value\x1b[201~");
+        term.wait("••");
+        term.wait("\x1b[?25l");
+        term.send(b"\t\r");
+        term.wait("requested: project");
+        term.wait("\x1b[?25l");
+        term.resize(32, 112);
+        term.wait("SYNTHETIC_REQUEST");
+        term.wait("requested: project");
+        term.wait("Enter save");
+        term.wait("\x1b[?25l");
+        assert!(store.list_global().unwrap().is_empty());
+        assert!(store.resolve(&project).unwrap().is_empty());
+        assert_eq!(server.request_count(), 1);
+        term.send(b"\t");
+        term.wait("◉ ");
+        term.wait("Project");
+        term.wait("○ Global");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        wait_for_approval_reply(&mut term, mini);
+        term.shutdown();
+        assert_eq!(server.request_count(), 2);
+        assert!(store.list_global().unwrap().is_empty());
+        assert_eq!(
+            store.resolve(&project).unwrap()["SYNTHETIC_REQUEST"],
+            "synthetic-placeholder-value"
+        );
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("synthetic-placeholder-value"));
+        assert!(server
+            .recorded_requests()
+            .iter()
+            .all(|call| !call.body.contains("synthetic-placeholder-value")));
+        let public = Pty::primary(&term.bytes);
+        for marker in ["SYNTHETIC_REQUEST", "Request secret", "requested: project"] {
+            assert!(!public.contains(marker), "{public}");
+        }
+        server.shutdown().await;
+    }
+}
+
 #[test]
 fn terminal_typeahead_cannot_enable_global_handoffs() {
     let root = tempfile::tempdir().unwrap();

@@ -1429,6 +1429,20 @@ impl AppState {
         }
     }
 
+    /// Only real terminal grants consume a credited frame. Denial, cancel,
+    /// editing and scrolling stay immediately available on a partial frame.
+    pub(super) fn tool_grant_key(&self, key: KeyEvent) -> bool {
+        if key.kind != KeyEventKind::Press || self.pending_question.is_some() {
+            return false;
+        }
+        if self.pending_secret.is_some() {
+            return key.code == KeyCode::Enter && key.modifiers.is_empty();
+        }
+        self.pending_permission.is_some()
+            && (key.modifiers - KeyModifiers::SHIFT).is_empty()
+            && matches!(key.code, KeyCode::Char('y' | 'Y' | 'a' | 'A'))
+    }
+
     fn handle_permission_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         self.reset_interrupt();
         if key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('f' | 'F')) {
@@ -1445,8 +1459,7 @@ impl AppState {
         let cancel = (excerpt || jobs)
             && key.modifiers == KeyModifiers::CONTROL
             && matches!(key.code, KeyCode::Char('c' | 'C'));
-        let modifier = key.modifiers.contains(KeyModifiers::CONTROL)
-            || key.modifiers.contains(KeyModifiers::ALT);
+        let modifier = !(key.modifiers - KeyModifiers::SHIFT).is_empty();
         let Some(modal) = self.pending_permission.as_mut() else {
             return Vec::new();
         };
@@ -1587,18 +1600,26 @@ impl AppState {
                 secret_request_id: request_id,
             }];
         }
+        let scope = matches!(
+            key.code,
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right
+        );
+        if scope
+            && (key.kind != KeyEventKind::Press
+                || !(key.modifiers - KeyModifiers::SHIFT).is_empty())
+            || key.code == KeyCode::Enter
+                && (key.kind != KeyEventKind::Press || !key.modifiers.is_empty())
+        {
+            return Vec::new();
+        }
         // Editing or changing the scope clears the previous inline error.
+        self.painted_tool = None;
         modal.error = None;
         match key.code {
             KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => {
-                if !alt {
-                    modal.toggle_scope();
-                }
+                modal.toggle_scope();
             }
             KeyCode::Enter => {
-                if alt {
-                    return Vec::new();
-                }
                 match validate_env_secret_value(&modal.name, &modal.value) {
                     Ok(()) => {
                         modal.submitting = true;

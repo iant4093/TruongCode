@@ -130,8 +130,12 @@ impl Directory {
 }
 
 pub(crate) fn identity(file: &File) -> io::Result<Identity> {
+    regular_identity(file, true)
+}
+
+pub(super) fn regular_identity(file: &File, single_link: bool) -> io::Result<Identity> {
     let meta = file.metadata()?;
-    if !meta.is_file() || meta.nlink() != 1 {
+    if !meta.is_file() || (single_link && meta.nlink() != 1) {
         return Err(super::invalid_target());
     }
     Ok(Identity {

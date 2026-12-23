@@ -80,6 +80,7 @@ import {
 } from '../lib/sounds';
 import { currentResolvedScheme, currentThemePreset } from '../lib/themes';
 import { ThemePresets } from './ThemePreview';
+import type { EffectiveKeymap } from '../lib/keymap';
 import { resolveTextRendering, textRenderingOptions } from '../lib/textRendering';
 import {
   TERMINAL_FONT_SIZE_DEFAULT,
@@ -1261,8 +1262,8 @@ export function TimelinePanel({ preferences, onChangePreferences }: DisplayPanel
 // ---------------------------------------------------------------------------
 
 export function AppearancePanel({
-  preferences, onChangePreferences, previewOwner = 'display', previewDisabled = false,
-}: DisplayPanelProps & { previewOwner?: string; previewDisabled?: boolean }) {
+  preferences, onChangePreferences, pickerKeymap, previewOwner = 'display', previewDisabled = false,
+}: DisplayPanelProps & { pickerKeymap?: EffectiveKeymap; previewOwner?: string; previewDisabled?: boolean }) {
   const zoomSegments = ZOOM_OPTIONS.map(([value, label]) => [String(value), label] as const);
   const renderers = textRenderingOptions();
   const { current, next } = resolveTextRendering(preferences.textRendering, renderers);
@@ -1294,7 +1295,7 @@ export function AppearancePanel({
             onChange={(next) => onChangePreferences({ colorScheme: next })}
           />
         </Row>
-        <ThemePresets saved={preferences.themePreset} owner={previewOwner} disabled={previewDisabled}
+        <ThemePresets pickerKeymap={pickerKeymap} saved={preferences.themePreset} owner={previewOwner} disabled={previewDisabled}
           onApply={themePreset => onChangePreferences({ themePreset })} />
         <Row
           title="UI Font"

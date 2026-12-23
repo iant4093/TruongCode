@@ -273,7 +273,8 @@ import {
 import { RecordingIndicator } from './components/RecordingIndicator';
 import { DiagnosticHistory } from './lib/diagnosticHistory';
 import { PendingStop } from './lib/pendingStop';
-import { acceptedSteer, activeSteer, resolveSteer, steerOwner } from './lib/steering';
+import { acceptedSteer, activeSteer, resolveSteer, steerOwner, type ActiveSteer } from './lib/steering';
+import { DirectSteers, steerChatDisplayed, steerText, type DirectSteer, type SteerRecovery } from './lib/steerRecovery';
 import { SteerDelivery, type DeliveryAction, type QueueSteer } from './lib/queueSteer';
 import { GoalDialog, GoalIndicator, useGoalStatus } from './components/GoalDialog';
 import { goalIntent, goalTarget, sameGoalTarget, type GoalSession } from './lib/goal';
@@ -695,6 +696,7 @@ import {
   loadDrafts,
   loadPromptHistory,
   recordPrompt,
+  replaceSavedDraft,
   saveDrafts,
   savePromptHistory,
   setDraftEntry,
@@ -2218,6 +2220,9 @@ export function App() {
   const firstSendRef = useRef<FirstSend | null>(null);
   const pendingStop = useRef<PendingStop | null>(null);
   const steeringInFlight = useRef(new Set<string>());
+  const [directSteers] = useState(() => new DirectSteers());
+  const [steerRecoveries, setSteerRecoveries] = useState(directSteers.recovery);
+  useLayoutEffect(() => () => directSteers.clear(), [directSteers]);
   const stopConfirmations = useRef(new Set<number>());
   useEffect(() => {
     const timers = stopConfirmations.current;
@@ -4033,7 +4038,7 @@ export function App() {
    * saved in the active session's queue. Alt+Enter is queue-first even while
    * idle: the queue then drains immediately from the head.
    */
-  async function handleQueueDraft(intent?: QueueIntent) {
+  async function handleQueueDraft(intent?: QueueIntent, prepared?: Awaited<ReturnType<typeof expandCommandDraft>>) {
     flushPendingDeltas();
     const cur = ref.current;
     if (editingQuoteComment(cur.quotes) || cur.attachmentRead || cur.selection || cur.switchingEffort) return;
@@ -4073,7 +4078,7 @@ export function App() {
     if (noSpace()) return;
     // T57: queue the expanded MCP prompt text (arguments validated first); on
     // error the raw command draft, quotes and queue stay untouched.
-    const expanded = await expandCommandDraft(cur.draft);
+    const expanded = prepared === undefined ? await expandCommandDraft(cur.draft) : prepared;
     if (!validSubmission(cur)) return;
     if (expanded !== null && 'busy' in expanded) return;
     if (expanded !== null && 'error' in expanded) {
@@ -4161,7 +4166,31 @@ export function App() {
     flushPendingDeltas();
     const cur = ref.current;
     if (editingQuoteComment(cur.quotes) || cur.attachmentRead) return;
-    if (workerParentId(cur.board) !== null || cur.fast?.status === 'confirming' || consumeDesktopAction(cur)) return;
+    if (workerParentId(cur.board) !== null || cur.fast?.status === 'confirming') return;
+    const target = activeSteer(cur.board);
+    if (target && queueSteersRef.current.has(target.turn.session_id)) {
+      pushToast('info', 'Finish steering the queued message first. Your draft is unchanged.');
+      return;
+    }
+    if (target && (!workbenchInputAvailable(cur) || steeringInFlight.current.has(target.turn.turn_id))) return;
+    if (!target) return submitSteerDraft(cur, null, intent);
+    // Reserve before expanding a command, touching a draft or making a host
+    // request. A failed or cancelled expansion must release its own slot.
+    if (!directSteers.reserve(target)) {
+      pushToast('warning', 'Review earlier steers or wait for delivery before steering again. Your draft is unchanged.');
+      return;
+    }
+    steeringInFlight.current.add(target.turn.turn_id);
+    try {
+      await submitSteerDraft(cur, target, intent);
+    } finally {
+      directSteers.release(target);
+      steeringInFlight.current.delete(target.turn.turn_id);
+    }
+  }
+
+  async function submitSteerDraft(cur: AppState, target: ActiveSteer | null, intent?: 'in-place') {
+    if (consumeDesktopAction(cur)) return;
     clearFast();
     if (consumeDirectoryCommand(cur)) return;
     if (consumeSetupCommand(cur)) return;
@@ -4172,18 +4201,12 @@ export function App() {
       return;
     }
     if (!hasSendablePrompt(cur.draft, 0)) return;
-    // T57: steer carries the expanded MCP prompt text; a validation/transport
-    // error leaves the raw command draft in place and toasts.
-    const target = activeSteer(cur.board);
-    if (target && queueSteersRef.current.has(target.turn.session_id)) {
-      pushToast('info', 'Finish steering the queued message first. Your draft is unchanged.');
-      return;
-    }
     if (cur.board.steering !== undefined && !target) {
       pushToast('warning', 'This turn cannot accept a steer. Your draft is unchanged.');
       return;
     }
-    if (target && (!workbenchInputAvailable(cur) || steeringInFlight.current.has(target.turn.turn_id))) return;
+    // T57: steer carries the expanded MCP prompt text. On a validation
+    // or transport error the original command remains in the editor.
     const expanded = await expandCommandDraft(cur.draft);
     if (!validSubmission(cur)) return;
     if (cur.preferences.activeTabId !== ref.current.preferences.activeTabId ||
@@ -4206,29 +4229,35 @@ export function App() {
         'info',
         'This command sets an agent/model or runs as a subtask — queued for the next turn.',
       );
-      await handleQueueDraft(intent);
+      await handleQueueDraft(intent, expanded);
       return;
     }
     const composed = composePromptWithQuotes(expanded?.text ?? cur.draft, cur.quotes);
+    const submitted = target ? steerText(composed) : composed;
+    if (!submitted) {
+      pushToast('warning', 'Enter a valid steer of up to 50,000 characters. Your draft is unchanged.');
+      return;
+    }
+    const tracked = target && directSteers.start(target, submitted, expanded === null ? rejectedDraft(cur) : undefined);
     let result: SteerPromptResult;
     try {
       if (target) {
-        const turnId = target.turn.turn_id;
-        if (steeringInFlight.current.has(turnId)) return;
-        steeringInFlight.current.add(turnId);
-        try {
-          result = await steerActiveTurn(target.turn, composed);
-          if (!acceptedSteer(result, target)) {
-            pushToast('warning', 'Could not verify delivery. Check this chat before trying again.');
-            return;
-          }
-        } finally {
-          steeringInFlight.current.delete(turnId);
+        if (!tracked) return;
+        result = await steerActiveTurn(target.turn, submitted);
+        if (!directSteers.pending.has(tracked)) return;
+        if (!acceptedSteer(result, target)) {
+          rejectDirectSteer(tracked, cur);
+          return;
         }
+        observeDirectSteer(tracked, tracked.delivery.admitted(result.message_id));
       } else {
         result = await steerPrompt(composed);
       }
     } catch (reason) {
+      if (tracked) {
+        rejectDirectSteer(tracked, cur);
+        return;
+      }
       if (target || ref.current.board.steering !== undefined) {
         pushToast('warning', 'Could not steer that turn. Your draft was not sent as a follow-up.');
         return;
@@ -4244,15 +4273,24 @@ export function App() {
         // Stop, a spent step budget and a full pending-steer cap. When the
         // workspace is already idle it drains immediately as a direct send.
         pushToast('info', 'Couldn’t steer — queued as a follow-up.');
-        await handleQueueDraft(intent);
+        await handleQueueDraft(intent, expanded);
       } else {
         pushToast('error', message);
       }
       return;
     }
-    const nextHistory = recordPrompt(promptHistoryRef.current, composed);
-    promptHistoryRef.current = nextHistory;
-    savePromptHistory(nextHistory);
+    if (!tracked) {
+      const nextHistory = recordPrompt(promptHistoryRef.current, composed);
+      promptHistoryRef.current = nextHistory;
+      savePromptHistory(nextHistory);
+    }
+    const now = ref.current;
+    const clearing = target && activeSteer(now.board) === target && sameSubmission(cur, now) &&
+      now.preferences.activeTabId === cur.preferences.activeTabId;
+    const saved = !target || (clearing && saveSteerDraft(target, cur.draft, ''));
+    if (clearing && !saved) {
+      pushToast('warning', 'Steer accepted. The saved draft changed or could not be cleared. Check the chat before resending.');
+    }
     update((s) => {
       // A session switch during the await leaves the optimistic card out; the
       // persisted message still shows up in its own session's transcript.
@@ -4263,10 +4301,10 @@ export function App() {
       }
       const board = beginSteerTurn(
         s.board,
-        { messageId: result.message_id, text: composed },
+        { messageId: result.message_id, text: tracked?.delivery.prompt ?? composed },
         Date.now(),
       );
-      const cleared = sameSubmission(cur, s);
+      const cleared = saved && sameSubmission(cur, s);
       const landing = followAfterSubmit(s, intent === 'in-place', board);
       if (!cleared) return { ...s, board };
       return {
@@ -4280,12 +4318,107 @@ export function App() {
         focusSignal: s.focusSignal + 1,
       };
     });
-    if (ref.current.composerOwner === cur.composerOwner &&
+    if (!target && ref.current.composerOwner === cur.composerOwner &&
         ref.current.preferences.activeTabId === cur.preferences.activeTabId &&
-        (!target || activeSteer(ref.current.board) === target) &&
         ref.current.board.activeSessionId === result.session_id && !ref.current.draft.length) {
       persistDraftForSession(result.session_id, '');
     }
+  }
+
+  function saveSteerDraft({ turn }: ActiveSteer, expected: string, next: string) {
+    const disk = replaceSavedDraft(turn.session_id, expected, next);
+    if (!disk) return false;
+    draftsRef.current = projectPending(withoutPending(disk), draftsRef.current.new);
+    composerScroll.forget(turn.workspace_path, turn.session_id);
+    setDraftsRevision(n => n + 1);
+    return true;
+  }
+
+  function pauseSteerQueue(id: string) {
+    heldQueuesRef.current.add(queueStorageKey(id));
+    if (pendingDrainRef.current?.sessionId === id) {
+      pendingDrainRef.current = null;
+      clearDrainTimer();
+    }
+  }
+
+  function retainDirectSteer(entry: DirectSteer, status: SteerRecovery['status']) {
+    if (!directSteers.pending.has(entry)) return;
+    pauseSteerQueue(entry.target.turn.session_id);
+    directSteers.retain(entry, status);
+    setSteerRecoveries(directSteers.recovery);
+    if (!steerChatDisplayed(ref.current.board, entry)) {
+      pushToast('warning', 'A steer needs review in another chat. It is kept in this window.');
+    }
+  }
+
+  function rejectDirectSteer(entry: DirectSteer, start: AppState) {
+    if (!directSteers.pending.has(entry)) return;
+    if (sameSubmission(start, ref.current)) {
+      pauseSteerQueue(entry.target.turn.session_id);
+      directSteers.pending.delete(entry);
+      pushToast('warning', 'Could not verify delivery. Your draft is unchanged. Check the chat before trying again.');
+    } else retainDirectSteer(entry, 'unknown');
+  }
+
+  // The admission receipt alone cannot prove the next step ran. Observe
+  // broadcasts before any visible-session filtering and use one final
+  // persistence check if the turn ended without a matching injection.
+  function observeDirectSteer(entry: DirectSteer, action: DeliveryAction) {
+    if (action === 'delivered') {
+      const late = directSteers.recovery.find(old => old === entry);
+      if (!directSteers.pending.delete(entry) && !late) return;
+      if (late) {
+        directSteers.remove(late);
+        setSteerRecoveries(directSteers.recovery);
+      }
+      promptHistoryRef.current = recordPrompt(loadPromptHistory(), entry.delivery.prompt);
+      savePromptHistory(promptHistoryRef.current);
+      return;
+    }
+    if (!directSteers.pending.has(entry) || !entry.delivery.ended) return;
+    pauseSteerQueue(entry.target.turn.session_id);
+    if (!action) return;
+    void queuedSteerDelivered(entry.target.turn, action.check, entry.delivery.prompt).then(
+      result => {
+        if (!directSteers.pending.has(entry)) return;
+        if (result === true) observeDirectSteer(entry, 'delivered');
+        else retainDirectSteer(entry, result === false ? 'absent' : 'unknown');
+      },
+      () => retainDirectSteer(entry, 'unknown'),
+    );
+  }
+
+  function canRestoreSteer(s: AppState, entry: SteerRecovery) {
+    return !!entry.restore && !s.rejected && !s.sendingTurnId && !s.selection && !s.switchingEffort &&
+      !s.board.cancelling && !sendInFlightRef.current && canRestoreDraft(s, entry.restore);
+  }
+
+  async function resolveDirectSteer(entry: SteerRecovery, action: 'copy' | 'restore' | 'discard') {
+    const current = () => {
+      const cur = ref.current;
+      return directSteers.recovery.includes(entry) && cur.composerOwner === state.composerOwner &&
+        cur.preferences.activeTabId === state.preferences.activeTabId && workbenchInputAvailable(cur) &&
+        !cur.shellMode && !getContextMenuRequest() && !cur.pendingDelete?.hiddenIds.includes(entry.target.turn.session_id) &&
+        steerChatDisplayed(cur.board, entry);
+    };
+    if (!current()) return;
+    if (action === 'copy') {
+      const copied = await copyToClipboard(entry.delivery.prompt, current);
+      if (current()) pushToast(copied ? 'success' : 'error', copied ? 'Steer copied.' : 'Could not copy the steer.');
+      return;
+    }
+    if (action === 'restore') {
+      const draft = entry.restore;
+      if (!draft || !canRestoreSteer(ref.current, entry)) return;
+      if (!saveSteerDraft(entry.target, '', draft.draft)) {
+        pushToast('warning', 'A saved draft changed or could not be written. The steer is still available here.');
+        return;
+      }
+      update(s => restoreDraft(s, draft));
+    }
+    directSteers.remove(entry);
+    setSteerRecoveries(directSteers.recovery);
   }
 
   // A review pauses only its own queue. A rejected or uncertain steer must
@@ -4315,11 +4448,7 @@ export function App() {
   function reviewQueueSteer(entry: QueueSteer) {
     const id = entry.target.turn.session_id;
     if (queueSteersRef.current.has(id) || !queueSteerCurrent(entry)) return;
-    heldQueuesRef.current.add(queueStorageKey(id));
-    if (pendingDrainRef.current?.sessionId === id) {
-      pendingDrainRef.current = null;
-      clearDrainTimer();
-    }
+    pauseSteerQueue(id);
     if (!matchesSavedQueues(withoutPending(queuesRef.current))) {
       pushToast('warning', 'The saved queue could not be verified. This queue is paused.');
       return;
@@ -4390,6 +4519,16 @@ export function App() {
   }
 
   useLayoutEffect(() => {
+    if (state.phase === 'ready' && !state.workspaceBusy && !state.resyncing && !state.navigating) {
+      for (const entry of directSteers.pending) {
+        const { session_id: id, turn_id: turn } = entry.target.turn;
+        if (!entry.delivery.ended && (!runningSessionIdsOf(state.board).includes(id) ||
+            (state.board.activeSessionId === id && state.board.steering?.kind === 'active' &&
+              state.board.steering.turn.turn_id !== turn))) {
+          observeDirectSteer(entry, entry.delivery.finished());
+        }
+      }
+    }
     for (const [id, entry] of queueSteersRef.current) {
       if (!entry.delivery) {
         if (!queueSteerCurrent(entry)) finishQueueSteer(entry, 'stale');
@@ -4402,7 +4541,7 @@ export function App() {
         observeQueueSteer(entry, entry.delivery.finished());
       }
     }
-  }, [state, queues, queueSteers]);
+  }, [state, queues, queueSteers, directSteers]);
 
   /** "Send next" on the strip: resume a held queue (or retry a failed prompt). */
   function handleSendNext() {
@@ -6953,19 +7092,22 @@ export function App() {
   }
 
   /**
-   * Move optimistic steers that were accepted but never injected (the turn
-   * ended before the next step boundary) into the normal follow-up queue so no
-   * text is lost. Shared by the displayed-turn and hidden-turn `turn_finished`
-   * paths. The queue bucket belongs to the finished session, so a hidden
-   * turn's re-queued prompt never appears in the viewed session's strip.
+   * Retire unconfirmed display cards in the finished session, even if a
+   * refresh is delayed. Only legacy hosts use the queue for recovery.
    */
-  function requeuePendingSteers(
+  function settlePendingSteers(
     board: WorkbenchState,
     sessionId: string,
   ): { board: WorkbenchState; changed: boolean; dropped: number } {
     if (workerParentId(board, sessionId) !== null) return { board, changed: false, dropped: 0 };
     const pending = board.turns.filter((turn) => turn.steerPending === true);
     if (pending.length === 0) return { board, changed: false, dropped: 0 };
+    // Only legacy hosts lack receipts. A current-host card is presentation,
+    // never an instruction to replay a prompt whose event might have been lost.
+    if (board.steering !== undefined) return {
+      board: { ...board, turns: board.turns.filter(turn => turn.steerPending !== true) },
+      changed: false, dropped: 0,
+    };
     let store = queuesRef.current;
     let dropped = 0;
     const target = board.activeSessionId === sessionId ? displayedQueueTarget(board) : undefined;
@@ -7401,6 +7543,21 @@ export function App() {
     // Observe an exact receipt even after the user has switched away. The
     // ordinary transcript reducer below still owns cards and notifications.
     if (event.type === 'steer_injected' || event.type === 'turn_finished') {
+      let reconciledLate = false;
+      for (const entry of [...directSteers.pending, ...directSteers.recovery]) {
+        if (entry.target.turn.session_id !== event.session_id) continue;
+        if (event.type === 'steer_injected') {
+          const action = entry.delivery.injected(event.message_id, event.text);
+          if (action === 'delivered' && (entry.delivery.ended ||
+            (ref.current.board.activeSessionId === event.session_id && !steerChatDisplayed(ref.current.board, entry)))) {
+            reconciledLate = true;
+          }
+          observeDirectSteer(entry, action);
+        } else if (!entry.delivery.ended) observeDirectSteer(entry, entry.delivery.finished());
+      }
+      // A delayed confirmation cannot restart a finished turn or append
+      // content after this session has moved to another workspace.
+      if (reconciledLate) return;
       const pending = queueSteersRef.current.get(event.session_id);
       if (pending?.delivery) {
         observeQueueSteer(pending, event.type === 'steer_injected'
@@ -7606,11 +7763,8 @@ export function App() {
 
     let nextBoard = applyAgentEvent(ref.current.board, event);
 
-    // T55: a steer accepted while the turn ran but never injected (Stop /
-    // cancel, provider error or a final-step race) is moved into the normal
-    // follow-up queue so the user's text is never lost. `steer_injected` clears
-    // `steerPending`, so only un-injected steers are re-queued here. This runs
-    // before the auto-drain calculation below so a natural finish picks it up.
+    // A modern host verifies unconfirmed steers separately. Only a legacy
+    // host still moves its unconfirmed cards into the follow-up queue.
     // Only the turn that owns the displayed board's pending steers may requeue
     // them: a subagent child's turn_finished (or another session's) must not
     // touch the displayed transcript's optimistic steers.
@@ -7620,9 +7774,9 @@ export function App() {
         event.session_id === cur.board.activeSessionId);
     if (event.type === 'turn_finished') {
       if (finishedOwnsBoard) {
-        const requeued = requeuePendingSteers(nextBoard, event.session_id);
+        const requeued = settlePendingSteers(nextBoard, event.session_id);
+        nextBoard = requeued.board;
         if (requeued.changed) {
-          nextBoard = requeued.board;
           pushToast(
             requeued.dropped > 0 ? 'error' : 'info',
             requeued.dropped > 0
@@ -7631,17 +7785,18 @@ export function App() {
           );
         }
       }
-      // T70: the hidden view of this background running session has its own
-      // pending steers; re-queue them into the finished session's bucket.
+      // The hidden view of a background session has its own pending cards.
       if (hiddenFinish) {
         const cache = hiddenRunningRef.current.get(event.session_id);
         if (cache !== undefined) {
-          const hiddenRequeued = requeuePendingSteers(cache.board, event.session_id);
-          if (hiddenRequeued.changed) {
+          const hiddenRequeued = settlePendingSteers(cache.board, event.session_id);
+          if (hiddenRequeued.board !== cache.board) {
             hiddenRunningRef.current.set(event.session_id, {
               ...cache,
               board: hiddenRequeued.board,
             });
+          }
+          if (hiddenRequeued.changed) {
             pushToast(
               hiddenRequeued.dropped > 0 ? 'error' : 'info',
               hiddenRequeued.dropped > 0
@@ -10265,6 +10420,8 @@ export function App() {
       const removedIds = new Set(entry.hiddenIds);
       for (const id of survivors) removedIds.delete(id);
       const removed = [...removedIds];
+      directSteers.clear(removedIds);
+      setSteerRecoveries(directSteers.recovery);
       // Retire drafts only after the permanent delete succeeds. Pending
       // deletion, Undo, and failed requests must all keep the editor intact.
       const cleanedDrafts = clearSessionDrafts(draftsRef.current, removedIds);
@@ -19917,6 +20074,7 @@ export function App() {
   const settingsView = (
     <div className="content-viewport">
       <SettingsView
+        pickerKeymap={currentKeymap}
         appVersion={state.appVersion}
         phase={state.phase}
         activeTab={state.settingsTab}
@@ -20127,6 +20285,11 @@ export function App() {
   const recovery = state.rejected && ownsRejectedDraft(state, state.rejected) && !state.shellMode
     ? state.rejected : null;
   const restoreBlocked = recovery && !canRestoreDraft(state, recovery);
+  const directReviews = state.shellMode || workerParent || state.workspaceBusy || state.navigating ||
+    state.pendingDelete?.hiddenIds.includes(board.activeSessionId ?? '')
+    ? [] : steerRecoveries.filter(entry => steerChatDisplayed(board, entry));
+  const directReview = directReviews[0];
+  const restoreSteer = directReview && canRestoreSteer(state, directReview);
 
   const unassigned = board.activeSessionId === null && !selectionBlocked && !state.modelPickerOpen &&
     !state.paletteOpen && !state.draft && !state.attachmentRead && !state.pendingAttachments.length &&
@@ -20213,6 +20376,46 @@ export function App() {
                   <X size={14} aria-hidden="true" />
                 </button>
               </div>
+            )}
+            {directReview && (
+              <details className="steer-recovery" key={'steer-' + directReview.key}
+                onKeyDown={(event) => {
+                  if ((event.key === 'Enter' || event.key === ' ') &&
+                      (event.repeat || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229)) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                  }
+                }}>
+                <summary>
+                  <span role="status">
+                    {directReview.status === 'absent' ? 'Steer not applied' : 'Steer delivery unconfirmed'}
+                  </span>
+                  {' · Review' + (directReviews.length > 1 ? ' (' + directReviews.length + ')' : '')}
+                </summary>
+                <div className="steer-recovery-body">
+                  <span className="muted">
+                    {directReview.status === 'unknown' && 'Check the chat before sending again. '}
+                    {directReview.restore && !restoreSteer && 'Finish the turn and clear your draft to restore. '}
+                    Kept in this window only.
+                  </span>
+                  <pre className="steer-recovery-preview" tabIndex={0}
+                    aria-label="Steer text">{directReview.delivery.prompt}</pre>
+                  <div className="steer-recovery-actions">
+                    {directReview.restore && (
+                      <button type="button" className="button" disabled={!restoreSteer}
+                        onClick={() => void resolveDirectSteer(directReview, 'restore')}>
+                        <RotateCcw size={13} aria-hidden="true" /> Restore draft
+                      </button>
+                    )}
+                    <button type="button" className="button button-quiet" aria-label="Copy steer text"
+                      onClick={() => void resolveDirectSteer(directReview, 'copy')}>
+                      <Copy size={13} aria-hidden="true" /> Copy
+                    </button>
+                    <button type="button" className="button button-quiet" aria-label="Discard saved steer"
+                      onClick={() => void resolveDirectSteer(directReview, 'discard')}>Discard</button>
+                  </div>
+                </div>
+              </details>
             )}
             {recovery && (
               <div className="composer-recovery">
@@ -20646,6 +20849,7 @@ export function App() {
     board.sessions, board.activeSession, inboxWaitingSignals]);
   const homeView = (
     <HomeView
+      pickerKeymap={currentKeymap}
       recentActivity={recentActivity}
       projectNames={state.projectNames}
       overview={visibleOverview}
@@ -21385,6 +21589,7 @@ export function App() {
       {messageNavOpen && (
         <MessageNav
           key={state.messageNavSession}
+          pickerKeymap={currentKeymap}
           rows={promptRows(turns)}
           onDismiss={() => closeMessageNav()}
           onPick={closeMessageNav}
@@ -21393,6 +21598,7 @@ export function App() {
       {state.paletteOpen && state.phase === 'ready' && !state.setupReconfigure && (
         <CommandPalette
           key={state.paletteMode + ':' + board.workspacePath}
+          pickerKeymap={currentKeymap}
           workspacePath={board.workspacePath}
           recentFiles={recentFiles}
           settingsBlocked={settingsActionLocked(state) ? 'Another action is in progress' : undefined}
@@ -21458,6 +21664,7 @@ export function App() {
 
       {state.modelPickerOpen && state.phase === 'ready' && !state.setupReconfigure && (
         <ModelPickerDialog
+          pickerKeymap={currentKeymap}
           readingKeys={readingKeys}
           models={board.models}
           currentEffort={board.reasoningEffort}

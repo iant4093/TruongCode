@@ -101,6 +101,34 @@ export function loadDrafts(storage: ComposerStorage | null = defaultStorage()): 
   }
 }
 
+function encodeDrafts(drafts: DraftMap) {
+  return JSON.stringify({ version: SCHEMA_VERSION, drafts: cleanDrafts(drafts) });
+}
+
+/** A delayed admission or an explicit recovery must not replace a newer
+ * editor or evict another chat. Refuse malformed data without rewriting it. */
+export function replaceSavedDraft(
+  id: string, expected: string, value: string, storage: ComposerStorage | null = defaultStorage(),
+): DraftMap | null {
+  if (!storage || !id || id.trim() !== id || value.length > MAX_DRAFT_LENGTH || isPrivateCommand(value)) return null;
+  try {
+    const raw = storage.getItem(DRAFTS_STORAGE_KEY);
+    const disk = raw === null ? {} : parseDrafts(JSON.parse(raw));
+    if ((raw !== null && raw !== encodeDrafts(disk)) || draftForSessionId(disk, id) !== expected) return null;
+    if (expected === value) return disk;
+    const key = draftStorageKey(id);
+    const next = setDraftEntry(disk, key, value);
+    if (draftForSessionId(next, id) !== value ||
+        Object.keys(disk).some(other => other !== key && next[other] !== disk[other])) return null;
+    const encoded = encodeDrafts(next);
+    if (storage.getItem(DRAFTS_STORAGE_KEY) !== raw) return null;
+    storage.setItem(DRAFTS_STORAGE_KEY, encoded);
+    return storage.getItem(DRAFTS_STORAGE_KEY) === encoded ? next : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Persist drafts; returns false when storage is unavailable or throws. */
 export function saveDrafts(
   drafts: DraftMap,
@@ -108,10 +136,7 @@ export function saveDrafts(
 ): boolean {
   if (storage === null) return false;
   try {
-    storage.setItem(
-      DRAFTS_STORAGE_KEY,
-      JSON.stringify({ version: SCHEMA_VERSION, drafts: cleanDrafts(drafts) }),
-    );
+    storage.setItem(DRAFTS_STORAGE_KEY, encodeDrafts(drafts));
     return true;
   } catch {
     return false;

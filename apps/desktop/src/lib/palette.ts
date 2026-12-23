@@ -6,7 +6,8 @@
 // `CommandPalette.tsx` and `App.tsx`.
 
 import type { HomeSession, WorkspaceFileMatch } from '../contract';
-import type { KeyEventLike } from './keymap';
+import type { EffectiveKeymap, KeyEventLike } from './keymap';
+import { pickerStep } from './pickerNavigation';
 import type { WorkerChoice, WorkerFamily } from './workerTranscript';
 import { sessionDescendants } from './sessionTree';
 import { closedSearchRows, type ClosedSearch, type ClosedHit } from './closedTabs';
@@ -998,16 +999,12 @@ export type PaletteMove = 'next' | 'previous' | 'next-section' | 'previous-secti
 /** Leave editing and selection chords to the text field. On macOS the
  * native Ctrl+N/P bindings use the typed letter, falling back to the key's
  * position on non-Latin layouts only. */
-export function paletteMove(event: KeyEventLike, mac: boolean): PaletteMove | null {
-  const { key, code, ctrlKey, metaKey, altKey } = event;
+export function paletteMove(
+  event: KeyEventLike, mac: boolean, keymap?: EffectiveKeymap, anchor?: HTMLInputElement | null,
+): PaletteMove | null {
+  const { key, ctrlKey, metaKey, altKey } = event;
   if (event.shiftKey || event.isComposing || event.keyCode === 229 || (metaKey && !mac)) return null;
-  if (ctrlKey) {
-    if (!mac || metaKey || altKey) return null;
-    const letter = /^\p{L}$/u.test(key) && !/^\p{Script=Latin}$/u.test(key)
-      ? code === 'KeyN' ? 'n' : code === 'KeyP' ? 'p' : ''
-      : key.toLowerCase();
-    return letter === 'n' ? 'next' : letter === 'p' ? 'previous' : null;
-  }
+  if (ctrlKey) return pickerStep(event, { mac, keymap, anchor });
   if (altKey || metaKey) {
     return key === 'ArrowDown' ? 'next-section' : key === 'ArrowUp' ? 'previous-section' : null;
   }

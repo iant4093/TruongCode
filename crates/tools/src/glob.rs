@@ -1,17 +1,14 @@
 //! `.gitignore`-aware glob tool (owned by T1.B2).
 
-use std::path::Path;
 use std::time::SystemTime;
 
 use async_trait::async_trait;
 use globset::GlobBuilder;
-use opencode_core::{
-    normalize_path, PermissionAction, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput,
-};
+use opencode_core::{PermissionAction, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::search;
+use crate::search::{self, display_path};
 
 /// Maximum number of matching files returned by one `glob` call.
 const MAX_GLOB_RESULTS: usize = 200;
@@ -23,6 +20,11 @@ pub struct GlobTool;
 impl GlobTool {
     pub fn new() -> Self {
         Self
+    }
+
+    /// Keep the continuation on the same bounded page as all returned paths.
+    pub fn for_agent() -> impl Tool {
+        search::AgentPage(Self)
     }
 }
 
@@ -111,7 +113,7 @@ impl Tool for GlobTool {
 
             let walker = args.options.walker(&guarded, filter).build();
 
-            let mut matches: Vec<(String, SystemTime)> = Vec::new();
+            let mut matches = search::Ranked::new(page);
             for entry in walker.flatten() {
                 if ctx.cancel.is_cancelled() {
                     return Err(ToolError::Cancelled);
@@ -134,27 +136,17 @@ impl Tool for GlobTool {
                     .ok()
                     .and_then(|metadata| metadata.modified().ok())
                     .unwrap_or(SystemTime::UNIX_EPOCH);
-                matches.push((display_path(entry.path(), &ctx.working_dir), modified));
+                let path = display_path(entry.path(), &ctx.working_dir);
+                let bytes = path.capacity();
+                matches.push((std::cmp::Reverse(modified), path), bytes)?;
             }
 
             // Newest first; equal mtimes fall back to the path so the ordering is
             // deterministic across filesystems with coarse timestamp resolution.
-            matches.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
-
-            let (rows, more) = page.select(matches);
-            let rows = rows.into_iter().map(|(path, _)| path).collect();
-            Ok(page.finish(rows, more, "No files found", json!({})))
+            let (rows, more) = matches.select();
+            let rows = rows.into_iter().map(|(_, path)| path).collect();
+            page.finish(rows, more, "No files found", json!({}))
         })
         .await
-    }
-}
-
-/// Render a path for LLM-bound output with `/` separators: relative to the
-/// working directory when it lives inside it, otherwise absolute.
-fn display_path(path: &Path, working_dir: &Path) -> String {
-    match path.strip_prefix(working_dir) {
-        Ok(relative) if !relative.as_os_str().is_empty() => normalize_path(relative),
-        Ok(_) => ".".to_owned(),
-        Err(_) => normalize_path(path),
     }
 }

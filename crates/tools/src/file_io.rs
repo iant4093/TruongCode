@@ -1,6 +1,6 @@
 //! No-follow directory traversal shared by app storage and workspace tools.
 //! Only canonical tool paths that have already passed path_guard and edit
-//! permission checks enter the workspace interface.
+//! or read permission checks enter the workspace interface.
 
 use crate::path_guard::{guard_workspace_path, GuardedPath};
 use crate::write::display_path;
@@ -13,9 +13,13 @@ use std::path::{Component, Path};
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
+use unix::regular_identity;
+#[cfg(unix)]
 pub(crate) use unix::{component, identity, Directory};
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+use windows::regular_identity;
 #[cfg(windows)]
 pub(crate) use windows::{identity, Directory};
 
@@ -97,6 +101,47 @@ impl<'a> Entry<'a> {
         let file = self.parent.workspace_file(self.name, access)?;
         let id = identity(&file)?;
         Ok((file, id))
+    }
+}
+
+/// File identity before a content read. Hard-linked sources are readable
+/// just like ordinary files. Edits still require a single link and a hash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SourceVersion {
+    id: Identity,
+    pub(crate) len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+/// Open an already approved canonical target through no-follow directories.
+/// Never fall back to a path open, including for a substituted special file.
+pub(crate) fn open_source(root: &Path, canonical: &Path) -> io::Result<(File, SourceVersion)> {
+    if !root.is_absolute() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let entry = Entry::resolve(root, canonical, false)?;
+    let meta = fs::symlink_metadata(canonical)?;
+    if !meta.is_file() || linked(&meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected a regular source file",
+        ));
+    }
+    let file = entry.parent.workspace_file(entry.name, Access::Read)?;
+    let id = regular_identity(&file, false)?;
+    let metadata = file.metadata()?;
+    let version = SourceVersion {
+        id,
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+    };
+    Ok((file, version))
+}
+
+impl SourceVersion {
+    /// Discard output from a file that disappeared, changed or was replaced.
+    pub(crate) fn current(self, root: &Path, canonical: &Path) -> bool {
+        open_source(root, canonical).is_ok_and(|(_, now)| now == self)
     }
 }
 
@@ -233,6 +278,58 @@ pub(crate) async fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_handles_distinguish_readable_hard_links_from_mutation_targets() {
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path().canonicalize().unwrap();
+        let first = root.join("source");
+        let second = root.join("link");
+        fs::write(&first, b"first").unwrap();
+        fs::hard_link(&first, &second).unwrap();
+        let (mut input, version) = open_source(&root, &second).unwrap();
+        let mut text = String::new();
+        input.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "first");
+        assert!(version.current(&root, &second));
+        assert!(identity(&input).is_err());
+        assert!(load(&root, &first, 40).is_err());
+        drop(input);
+        fs::remove_file(&second).unwrap();
+        fs::write(&second, b"other").unwrap();
+        assert!(!version.current(&root, &second));
+        assert!(open_source(&root, &root.join("legit/../source")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_handles_reject_changed_parents_and_special_files() {
+        use std::os::unix::fs::symlink;
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path().canonicalize().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let parent = root.join("folder");
+        fs::create_dir(&parent).unwrap();
+        fs::write(parent.join("source"), b"inside").unwrap();
+        fs::write(outside.path().join("source"), b"hidden").unwrap();
+        let (mut input, version) = open_source(&root, &parent.join("source")).unwrap();
+        fs::rename(&parent, root.join("before")).unwrap();
+        symlink(outside.path(), &parent).unwrap();
+        let mut text = String::new();
+        input.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "inside");
+        assert!(!version.current(&root, &parent.join("source")));
+        assert!(open_source(&root, &parent.join("source")).is_err());
+        symlink(outside.path().join("source"), root.join("leaf")).unwrap();
+        assert!(open_source(&root, &root.join("leaf")).is_err());
+        let pipe = root.join("pipe");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success());
+        assert!(open_source(&root, &pipe).is_err());
+    }
 
     #[test]
     fn regular_file_ancestor_is_absent_for_preview_but_cannot_be_created_under() {

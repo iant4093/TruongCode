@@ -1,5 +1,5 @@
 //! Hold directory handles without delete sharing while using child paths.
-//! Reject every reparse point, including junctions, and hard-linked files.
+//! Reject reparse points, including junctions, and never edit a hard link.
 
 use super::{linked, Access, Identity};
 use std::ffi::OsStr;
@@ -116,6 +116,10 @@ impl Directory {
 }
 
 pub(crate) fn identity(file: &File) -> io::Result<Identity> {
+    regular_identity(file, true)
+}
+
+pub(super) fn regular_identity(file: &File, single_link: bool) -> io::Result<Identity> {
     let metadata = file.metadata()?;
     if !metadata.is_file() || linked(&metadata) {
         return Err(super::invalid_target());
@@ -127,7 +131,7 @@ pub(crate) fn identity(file: &File) -> io::Result<Identity> {
     }
     // SAFETY: the successful call initialized the complete record.
     let info = unsafe { info.assume_init() };
-    if info.nNumberOfLinks != 1 {
+    if single_link && info.nNumberOfLinks != 1 {
         return Err(super::invalid_target());
     }
     Ok(Identity {

@@ -10,6 +10,8 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { ArrowLeft, Boxes, Check, ChevronDown, Clock3, ListOrdered, ListX, Plug, Search, Star, X } from 'lucide-react';
 import { focusFilterField } from '../lib/filterField';
+import type { EffectiveKeymap } from '../lib/keymap';
+import { pickerAliases, pickerStep } from '../lib/pickerNavigation';
 import { incompatiblePreset, MODEL_SLOTS, type ModelPresetChoice, type ModelSlot } from '../lib/modelPresets';
 import type { RecentModel } from '../lib/modelRecents';
 import type { ModelDto, ReasoningEffort } from '../contract';
@@ -46,6 +48,7 @@ function focusableIn(root: HTMLElement): HTMLElement[] {
 
 export function ModelPickerDialog({
   models,
+  pickerKeymap,
   readingKeys = false,
   staged,
   currentModelId,
@@ -62,6 +65,7 @@ export function ModelPickerDialog({
   presets,
 }: {
   models: readonly ModelDto[];
+  pickerKeymap?: EffectiveKeymap;
   /** Reading mode keeps the complete list available to assistive technology. */
   readingKeys?: boolean;
   staged?: StagedMedia;
@@ -103,6 +107,7 @@ export function ModelPickerDialog({
   const pointer = useRef<{ x: number; y: number } | null>(null);
   const hovered = useRef<typeof cursor>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const composing = useRef(false);
   const panelRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
@@ -289,7 +294,8 @@ export function ModelPickerDialog({
     const target = event.target as HTMLElement;
     const isInput = target === inputRef.current || target.tagName === 'INPUT';
     const onButton = target.tagName === 'BUTTON';
-    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229 ||
+        (target === inputRef.current && composing.current)) return;
 
     if (event.key === 'Escape') {
       event.preventDefault();
@@ -365,10 +371,12 @@ export function ModelPickerDialog({
       inputRef.current?.focus();
       return;
     }
-    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-      if (!plain || rows.length === 0) return;
+    const alias = pickerStep(event.nativeEvent, { keymap: pickerKeymap, anchor: inputRef.current });
+    if (alias || event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      if ((!alias && !plain) || rows.length === 0) return;
       event.preventDefault();
-      const step = event.key === 'ArrowDown' ? 1 : -1;
+      if (alias) event.stopPropagation();
+      const step = alias === 'next' || event.key === 'ArrowDown' ? 1 : -1;
       focusRow(moveModelPickerIndex(activeIndex, rows.length, step));
       if (!isInput) inputRef.current?.focus();
       return;
@@ -496,6 +504,10 @@ export function ModelPickerDialog({
             className="model-picker-search-input"
             role="combobox"
             aria-label="Search models"
+            aria-keyshortcuts={rows.length ? pickerAliases(pickerKeymap) : undefined}
+            onCompositionStart={() => { composing.current = true; }}
+            onCompositionEnd={() => { composing.current = false; }}
+            onBlur={() => { composing.current = false; }}
             aria-expanded="true"
             aria-autocomplete="list"
             aria-controls={MODEL_PICKER_LIST_ID}
