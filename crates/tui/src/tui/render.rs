@@ -138,6 +138,7 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
         }
     }
     state.enable_question_tabs();
+    state.background_hint = None;
     let prior_question = state.question_page.take();
     let prior_pointer = std::mem::take(&mut state.question_pointer);
     state.painted_tool = None;
@@ -608,6 +609,7 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState, prior_question: Option<Que
     }
     state.bind_scrollbar(viewport.as_ref().and_then(|view| view.track));
     state.tab_pointer.bind(modals.tabs);
+    state.background_hint = modals.background_hint;
     state.permission_view = modals.permission;
     state.mark_tool_frame(modals.secret_visible);
     if let Some(review) = &mut state.composer.restored_steer {
@@ -685,6 +687,7 @@ struct ModalLayout {
     file_path: Option<FilePaint>,
     navigation: Option<super::find::Selection>,
     tabs: Option<tab_strip::Projection>,
+    background_hint: Option<Rect>,
     permission: Option<PermissionViewport>,
     help: Option<HelpScroll>,
 }
@@ -721,6 +724,7 @@ fn draw_frame(
                 saved_ready: false,
                 file_path: None,
                 tabs: None,
+                background_hint: None,
                 navigation: None,
                 permission: render_permission_modal(frame, area, modal, state, &theme),
                 help: None,
@@ -818,7 +822,7 @@ fn draw_frame(
             offset.as_mut().map(|view| &mut view.image_hits),
         );
     }
-    render_footer(frame, footer_area, state, &theme);
+    let background_hint = render_footer(frame, footer_area, state, &theme);
     let file_path = render_completion_popups(frame, area, composer_area, state, &theme);
     let mut modals = render_modal_overlays(frame, area, state, &theme, width);
     modals.steer_visible = state.restored_review().is_some()
@@ -831,6 +835,7 @@ fn draw_frame(
         modals.navigation = Some(find.selection);
     }
     modals.tabs = tabs;
+    modals.background_hint = background_hint;
     (offset, modals)
 }
 
@@ -2272,9 +2277,9 @@ fn show_footer(state: &AppState) -> bool {
         || state.has_fast_prefix()
 }
 
-fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
+fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) -> Option<Rect> {
     if area.height == 0 || area.width == 0 {
-        return;
+        return None;
     }
     frame.render_widget(Block::new().style(Style::new().bg(theme.surface)), area);
     if let Some(review) = state.restored_review() {
@@ -2291,7 +2296,7 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
             Paragraph::new(hint).style(Style::new().fg(theme.warning)),
             area,
         );
-        return;
+        return None;
     }
     if let Some(folder) = state.status_location() {
         let width = usize::from(area.width);
@@ -2309,14 +2314,27 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
             Span::styled(suffix, theme.muted_style()),
         ]);
         frame.render_widget(Paragraph::new(line), area);
-        return;
+        return None;
     }
-    frame.render_widget(Paragraph::new(footer_line(state, theme)), area);
+    let mut hint = None;
+    let line = footer_with_hint(state, theme, &mut hint);
+    frame.render_widget(Paragraph::new(line), area);
+    let (start, width) = hint?;
+    (start + width <= usize::from(area.width))
+        .then(|| Rect::new(area.x + start as u16, area.y, width as u16, 1))
 }
 
 /// Concise key hints for the current state (modal hints replace the normal
 /// keymap; a busy turn shows cancel/scroll hints instead of send).
 pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
+    footer_with_hint(state, theme, &mut None)
+}
+
+fn footer_with_hint(
+    state: &AppState,
+    theme: &Theme,
+    background: &mut Option<(usize, usize)>,
+) -> Line<'static> {
     if !show_footer(state) {
         return Line::default();
     }
@@ -2996,6 +3014,14 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
                 add_key_hint(&mut spans, "Esc / Ctrl+C", "cancel turn", theme);
                 if state.foreground_shells().next().is_some() {
                     add_key_hint(&mut spans, "Ctrl+B", "background", theme);
+                    // Measure only the keycap and label just appended. A
+                    // transcript row containing these words never qualifies.
+                    if let [prefix @ .., key, label] = spans.as_slice() {
+                        *background = Some((
+                            prefix.iter().map(Span::width).sum(),
+                            key.width() + label.width(),
+                        ));
+                    }
                 }
                 if !state.cancelling && !state.has_files() {
                     add_key_hint(
@@ -3762,6 +3788,7 @@ fn render_modal_overlays(
         file_path: None,
         navigation,
         tabs: None,
+        background_hint: None,
         permission: permission
             .filter(|_| state.pending_secret.is_none() && state.pending_question.is_none()),
         help,

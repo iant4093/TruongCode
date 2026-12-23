@@ -529,19 +529,8 @@ impl AppState {
             && matches!(key.code, KeyCode::Char('b' | 'B'))
             && self.overlay.is_none()
         {
-            if let (Some(session), Some((message, _))) =
-                (self.session_id, self.foreground_shells().next())
-            {
-                let calls = self
-                    .foreground_shells()
-                    .take_while(|(id, _)| *id == message)
-                    .map(|(_, call)| call.to_owned())
-                    .collect();
-                return vec![Effect::BackgroundShells {
-                    session,
-                    message,
-                    calls,
-                }];
+            if let Some(effect) = self.background_request() {
+                return vec![effect];
             }
         }
         #[cfg(unix)]
@@ -1164,6 +1153,21 @@ impl AppState {
         } else {
             None
         };
+    }
+
+    pub(super) fn background_request(&self) -> Option<Effect> {
+        let session = self.session_id?;
+        let (message, _) = self.foreground_shells().next()?;
+        let calls = self
+            .foreground_shells()
+            .take_while(|(id, _)| *id == message)
+            .map(|(_, call)| call.to_owned())
+            .collect();
+        Some(Effect::BackgroundShells {
+            session,
+            message,
+            calls,
+        })
     }
 
     fn deliver_followup(&mut self, queue_key: bool) -> Vec<Effect> {

@@ -203,3 +203,175 @@ it('keeps an active editor during a refresh and only saves after controls unlock
   key('Enter');
   expect(props.onEdit).toHaveBeenCalledExactlyOnceWith('first', 'Review');
 });
+
+function arrange() {
+  short = false;
+  const reorder = vi.fn();
+  const items = [...props.items, { id: 'third', createdAt: 3, text: 'Finish' }];
+  render({ onReorder: reorder, items });
+  return { reorder, items };
+}
+
+const handle = (index: number) => list().querySelectorAll<HTMLButtonElement>('[data-queue-handle]')[index];
+const lifted = () => list().querySelector('[data-queue-lifted]');
+
+it.each([' ', 'Enter', 'Tab'])('previews keyboard moves and commits once on %s', drop => {
+  const { items, reorder } = arrange();
+  const anchor = handle(2);
+  anchor.focus();
+  key('Enter', { isComposing: true });
+  key(' ', { repeat: true });
+  expect(lifted()).toBeNull();
+  key(' ');
+  expect(lifted()?.contains(anchor)).toBe(true);
+  key('ArrowUp');
+  key('Home');
+  key('End');
+  key('ArrowUp');
+  key('ArrowUp');
+  key('ArrowUp');
+  expect(handle(2)).toBe(anchor);
+  expect(reorder).not.toHaveBeenCalled();
+  expect(host.textContent).toContain('Moving prompt 3 to position 1 of 3');
+  key('Enter', { repeat: true });
+  key(drop);
+  expect(lifted()).toBeNull();
+  expect(reorder).toHaveBeenCalledExactlyOnceWith(items[2], 0);
+  expect(props.onMove).not.toHaveBeenCalled();
+  expect(props.onSendNext).not.toHaveBeenCalled();
+  expect(props.onClear).not.toHaveBeenCalled();
+});
+
+it('restores the moved handle and the same item after its directional button becomes disabled', () => {
+  const { items } = arrange();
+  const [first, second, third] = items;
+  const mover = list().querySelectorAll<HTMLButtonElement>('.followup-queue-move-up')[1];
+  render({
+    onMove: () => renderLater([second, first, third]),
+    onReorder: () => renderLater([first, third, second]),
+  });
+  function renderLater(order: typeof items) {
+    props = { ...props, items: order };
+    root.render(createElement(QueuedFollowUps, props));
+  }
+  mover.focus();
+  act(() => mover.click());
+  expect(mover.disabled).toBe(true);
+  expect(document.activeElement).toBe(handle(0));
+  key('Enter');
+  key('End');
+  key(' ');
+  expect(document.activeElement).toBe(handle(2));
+  expect(handle(2).closest('li')?.dataset.queueItem).toBe(second.id);
+  expect(host.textContent).toContain('Moved to position 3 of 3');
+});
+
+it.each(['locked', 'switch', 'drained', 'edited', 'owner', 'stop', 'resize', 'blur', 'lost focus', 'escape'])(
+  'cancels a lifted keyboard reorder on %s', reason => {
+    const { items, reorder } = arrange();
+    handle(1).focus();
+    key('Enter');
+    key('End');
+    if (reason === 'locked') render({ locked: true });
+    if (reason === 'switch') render({ items: items.map(item => ({ ...item })) });
+    if (reason === 'drained') render({ items: items.slice(1) });
+    if (reason === 'edited') click('edit');
+    if (reason === 'owner') render({ onReorder: vi.fn() });
+    if (reason === 'stop') render({ cancelling: true });
+    if (reason === 'resize' || reason === 'blur') act(() => { window.dispatchEvent(new Event(reason)); });
+    if (reason === 'lost focus') act(() => button('edit').focus());
+    if (reason === 'escape') key('Escape');
+    expect(lifted()).toBeNull();
+    expect(reorder).not.toHaveBeenCalled();
+    expect(props.onMove).not.toHaveBeenCalled();
+    expect(props.onRemove).not.toHaveBeenCalled();
+    expect(props.onSendNext).not.toHaveBeenCalled();
+  },
+);
+
+it('first Escape cancels the move, second collapses the short queue and returns focus to the disclosure', () => {
+  const { reorder } = arrange();
+  resize(true);
+  click('toggle');
+  handle(0).focus();
+  key('Enter');
+  key('ArrowDown');
+  key('Escape');
+  expect(list().hidden).toBe(false);
+  expect(document.activeElement).toBe(handle(0));
+  key('Escape');
+  expect(list().hidden).toBe(true);
+  expect(document.activeElement).toBe(button('toggle'));
+  expect(reorder).not.toHaveBeenCalled();
+});
+
+function pointer(target: HTMLElement, type: string, clientY: number, pointerId = 4, clientX = 10) {
+  const event = new MouseEvent(type, { clientY, clientX, bubbles: true, cancelable: true, button: 0 });
+  Object.defineProperties(event, { pointerId: { value: pointerId }, isPrimary: { value: true } });
+  act(() => { target.dispatchEvent(event); });
+}
+
+function geometry() {
+  const node = list();
+  Object.defineProperties(node, { offsetHeight: { value: 100 }, clientHeight: { value: 100 } });
+  node.getBoundingClientRect = () => new DOMRect(0, 0, 240, 125);
+  Array.from(node.children).forEach((row, i) => {
+    Object.defineProperties(row, { offsetTop: { value: i * 31 }, offsetHeight: { value: 30 } });
+  });
+  const source = handle(0);
+  source.setPointerCapture = vi.fn();
+  source.hasPointerCapture = vi.fn(() => true);
+  source.releasePointerCapture = vi.fn();
+  return source;
+}
+
+it('moves only from the handle with captured pointer, scaled row positions and no intermediate writes', () => {
+  const { reorder, items } = arrange();
+  const source = geometry();
+  pointer(source, 'pointerdown', 22);
+  expect(source.setPointerCapture).toHaveBeenCalledWith(4);
+  pointer(source, 'pointermove', 25);
+  expect(lifted()).toBeNull();
+  pointer(source, 'pointermove', 45);
+  expect(lifted()).toBe(source.closest('li'));
+  expect(host.textContent).toContain('position 2 of 3');
+  pointer(source, 'pointerup', 95, 9);
+  expect(reorder).not.toHaveBeenCalled();
+  pointer(source, 'pointerup', 95);
+  expect(source.releasePointerCapture).toHaveBeenCalledWith(4);
+  expect(reorder).toHaveBeenCalledExactlyOnceWith(items[0], 2);
+  expect(lifted()).toBeNull();
+});
+
+it.each(['lostpointercapture', 'pointercancel', 'outside', 'escape', 'blur', 'locked', 'replaced'])(
+  'never drops a pointer move after %s', reason => {
+    const { items, reorder } = arrange();
+    const source = geometry();
+    pointer(source, 'pointerdown', 22);
+    pointer(source, 'pointermove', 95);
+    if (reason === 'locked') render({ reorderLocked: true });
+    if (reason === 'replaced') render({ items: [...items].reverse() });
+    if (reason === 'escape') key('Escape');
+    if (reason === 'blur') act(() => { window.dispatchEvent(new Event('blur')); });
+    if (reason === 'lostpointercapture' || reason === 'pointercancel') pointer(source, reason, 95);
+    pointer(source, 'pointerup', 95, 4, reason === 'outside' ? -40 : 10);
+    expect(lifted()).toBeNull();
+    expect(reorder).not.toHaveBeenCalled();
+    expect(props.onSendNext).not.toHaveBeenCalled();
+  },
+);
+
+it('avoids reading or announcing queued content again during each keyboard move', () => {
+  let reads = 0;
+  const extra = { id: 'long', createdAt: 3, get text() { reads++; return 'confidential '.repeat(3000); } };
+  short = false;
+  render({ items: [...props.items, extra], onReorder: vi.fn() });
+  const baseline = reads;
+  handle(2).focus();
+  key('Enter');
+  key('Home');
+  key('ArrowDown');
+  key('Escape');
+  expect(reads).toBe(baseline);
+  for (const node of host.querySelectorAll('[role=status]')) expect(node.textContent).not.toContain('confidential');
+});

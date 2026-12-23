@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
+import { Fragment, memo, useId, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import { Quote } from 'lucide-react';
 import type { WorkspaceFileContent } from '../contract';
 import {
@@ -10,6 +10,54 @@ import { MarkdownView } from './MarkdownView';
 import { markdownRects, type MarkdownFindPosition } from '../lib/markdownFindLayout';
 import type { FindOverlayRect } from '../lib/findDom';
 import { retainMarkdownFocus } from '../lib/markdownHeadings';
+import { splitMarkdownFrontmatter, type MarkdownProperty } from '../lib/markdownFrontmatter';
+
+// WebKit can mismeasure ranges and overflow the viewport on very long
+// single text nodes. Inline spans keep one continuous Find / quote block.
+const HeaderText = memo(function HeaderText({ text }: { text: string }) {
+  const size = 8192;
+  if (text.length <= size) return text;
+  const segments = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter().segment(text) : null;
+  const parts = [];
+  for (let start = 0; start < text.length;) {
+    let end = Math.min(text.length, start + size);
+    if (end < text.length) {
+      const last = segments?.containing(end - 1);
+      if (last) end = last.index + last.segment.length;
+      else if (/[\uD800-\uDBFF]/.test(text[end - 1])) end++;
+    }
+    parts.push(<span key={start}>{text.slice(start, end)}</span>);
+    start = end;
+  }
+  return parts;
+});
+
+function FileProperties({ entries }: { entries: MarkdownProperty[] }) {
+  const id = useId();
+  const [all, setAll] = useState(false);
+  useLayoutEffect(() => setAll(false), [entries]);
+  const collapsible = entries.length > 8;
+  const visible = collapsible && !all ? entries.slice(0, 6) : entries;
+  return <div className="md-file-header">
+    <dl id={id} aria-label="File properties" data-markdown-properties>
+      {visible.map(({ key, value, nested }, index) => (
+        <Fragment key={index}>
+          <dt><HeaderText text={key} /></dt>
+          <dd><pre data-nested={nested}><HeaderText text={value} /></pre></dd>
+        </Fragment>
+      ))}
+    </dl>
+    {collapsible && (
+      <button type="button" className="button button-quiet" aria-expanded={all} aria-controls={id}
+        onKeyDown={event => {
+          if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+        }}
+        onClick={() => setAll(previous => !previous)}>
+        {all ? 'Show fewer properties' : 'Show all ' + entries.length + ' properties'}
+      </button>
+    )}
+  </div>;
+}
 
 export function MarkdownFilePreview({ file, text, mermaid, context, revision, blocked, ready, find, onClick }: {
   file: WorkspaceFileContent;
@@ -30,6 +78,8 @@ export function MarkdownFilePreview({ file, text, mermaid, context, revision, bl
   const latest = useRef({ context, ready });
   latest.current = { context, ready };
   const [selection, setSelection] = useState<MarkdownSelection | null>(null);
+  const { body, properties, literal } = useMemo(() => splitMarkdownFrontmatter(text, file.truncated),
+    [text, file.truncated]);
 
   useLayoutEffect(() => {
     const region = root.current;
@@ -139,7 +189,17 @@ export function MarkdownFilePreview({ file, text, mermaid, context, revision, bl
       <div className="file-preview-scroll" onClick={onClick} onAuxClick={onClick}>
         <div ref={root} className="file-preview-markdown" data-markdown-preview role="region"
           aria-label={'Markdown preview of ' + file.path} tabIndex={0} onContextMenu={menuAtPointer}>
-          <MarkdownView key={file.path} text={text} mermaid={mermaid} />
+          {properties || literal ? (
+            <div className="md-body">
+              {properties
+                ? <FileProperties key={revision} entries={properties} />
+                : <pre className="md-file-header" aria-label="YAML frontmatter" data-markdown-yaml
+                    tabIndex={literal && literal.length > 65536 ? 0 : undefined}>
+                    <HeaderText text={literal ?? ''} />
+                  </pre>}
+              {body && <MarkdownView key={file.path} text={body} mermaid={mermaid} />}
+            </div>
+          ) : <MarkdownView key={file.path} text={body} mermaid={mermaid} />}
           {find && <MarkdownHighlights find={find} ready={ready} />}
         </div>
       </div>

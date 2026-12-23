@@ -2161,6 +2161,8 @@ pub struct AppState {
     /// Coordinate mapping for the last unobscured interactive frame.
     pub(super) scrollbar_input: Option<scrollbar::Pointer>,
     pub(super) tab_pointer: super::render::tab_strip::Pointer,
+    /// Only the complete, unobscured Ctrl+B footer hint in the last frame.
+    pub(super) background_hint: Option<ratatui::layout::Rect>,
     pub(super) selection: super::clipboard::selection::Selection,
     /// Per-entry overrides belong to this replay only, never to settings.
     pub(super) folded_summaries: HashMap<usize, bool>,
@@ -2468,6 +2470,7 @@ impl AppState {
             wheel: Default::default(),
             scrollbar_input: None,
             tab_pointer: Default::default(),
+            background_hint: None,
             selection: Default::default(),
             folded_summaries: HashMap::new(),
             expanded_prompt: None,
@@ -2885,6 +2888,7 @@ impl AppState {
         self.transcript_epoch = self.transcript_epoch.wrapping_add(1);
         self.scrollbar_input = None;
         self.tab_pointer.clear();
+        self.background_hint = None;
         self.selection.clear();
         self.transcript.clear();
         self.paired_outputs.clear();
@@ -3767,6 +3771,11 @@ impl AppState {
     /// Only started shells in the current prompt have transferable processes.
     /// The host checks the launch registry again before changing ownership.
     pub(super) fn foreground_shells(&self) -> impl Iterator<Item = (Uuid, &str)> {
+        self.foreground_launches()
+            .map(|(message, call, _)| (message, call))
+    }
+
+    pub(super) fn foreground_launches(&self) -> impl Iterator<Item = (Uuid, &str, Instant)> {
         self.transcript
             .iter()
             .rev()
@@ -3781,7 +3790,7 @@ impl AppState {
                         && card.name == "bash"
                         && card.progress.starts_with("Running in foreground") =>
                 {
-                    Some((card.message_id?, card.call_id.as_str()))
+                    Some((card.message_id?, card.call_id.as_str(), card.started_at?))
                 }
                 _ => None,
             })
@@ -4922,6 +4931,7 @@ impl AppState {
         }
         self.scrollbar_input = None;
         self.tab_pointer.clear();
+        self.background_hint = None;
         self.selection.clear();
         self.variant_request = None;
         self.interrupt_queue();

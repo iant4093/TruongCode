@@ -1771,6 +1771,49 @@ describe('Selecting source in the active chat', () => {
     expect(sent()).toHaveLength(0);
   });
 
+  it.each([false, true])('moves a queued prompt once without dispatching or changing the draft (busy %s)', async busy => {
+    let initial = loadQueueStore();
+    for (const text of ['First', 'Second', 'Third']) initial = enqueuePrompt(initial, owner.id, text).store;
+    saveQueueStore(initial);
+    await mount(busy, false, 'build');
+    const order = () => queueForSession(loadQueueStore(), owner.id).map(row => row.text);
+    const handle = container.querySelectorAll<HTMLButtonElement>('[data-queue-handle]')[2];
+    const press = async (key: string) => act(async () => {
+      handle.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+    });
+    act(() => handle.focus());
+    await press('Enter');
+    await press('Home');
+    expect(order()).toEqual(['First', 'Second', 'Third']);
+    await press(' ');
+    expect(order()).toEqual(['Third', 'First', 'Second']);
+    expect(document.activeElement).toBe(handle);
+    expect(editor().value).toBe('My parent draft');
+    expectNoSubmissions();
+  });
+
+  it('invalidates a lifted queue action even if an interrupting permission resolves before drop', async () => {
+    saveQueueStore(enqueuePrompt(enqueuePrompt({}, owner.id, 'First').store, owner.id, 'Second').store);
+    await mount(true, false, 'build');
+    const handle = container.querySelector<HTMLButtonElement>('[data-queue-handle]')!;
+    const press = async (key: string) => act(async () => {
+      handle.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+    });
+    act(() => handle.focus());
+    await press(' ');
+    await press('End');
+    expect(container.querySelector('[data-queue-lifted]')).not.toBeNull();
+    const request = { id: 'interruption', session_id: owner.id, action: 'read' as const, target: 'file' };
+    await act(async () => bridge.agentEvent?.({ payload: { type: 'permission_requested', request } }));
+    expect(container.querySelector('[data-queue-lifted]')).toBeNull();
+    await act(async () => bridge.agentEvent?.({
+      payload: { type: 'permission_resolved', request_id: request.id, decision: 'deny' },
+    }));
+    await press('Enter');
+    expect(queueForSession(loadQueueStore(), owner.id).map(row => row.text)).toEqual(['First', 'Second']);
+    expectNoSubmissions();
+  });
+
   it('reserves the removed queue head during admission so a failed send never evicts the tail', async () => {
     priorityKeys();
     let initial = loadQueueStore();

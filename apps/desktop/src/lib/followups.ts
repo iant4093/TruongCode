@@ -506,15 +506,22 @@ export function moveQueuedPrompt(
   const key = queueStorageKey(sessionId);
   const current = store[key] ?? [];
   const index = current.findIndex((item) => item.id === itemId);
-  if (index < 0) return store;
-  const target = direction === 'up' ? index - 1 : index + 1;
-  if (target < 0 || target >= current.length) return store;
+  return index < 0 ? store : moveQueuedPromptTo(store, sessionId, current[index], index + (direction === 'up' ? -1 : 1));
+}
+
+/** One immutable reorder, including non-adjacent drops. Moving the original
+ * object preserves live typed-command provenance and quote metadata. */
+export function moveQueuedPromptTo(
+  store: QueueStore, sessionId: string | null | undefined, item: QueuedPrompt, target: number,
+): QueueStore {
+  const key = queueStorageKey(sessionId);
+  const current = store[key];
+  if (!current || !Number.isInteger(target) || target < 0 || target >= current.length) return store;
+  const index = current.indexOf(item);
+  if (index < 0 || index === target || current.some((row, i) => i !== index && row.id === item.id)) return store;
   const next = current.slice();
-  const item = next[index];
-  const swapped = next[target];
-  if (item === undefined || swapped === undefined) return store;
-  next[index] = swapped;
-  next[target] = item;
+  next.splice(index, 1);
+  next.splice(target, 0, item);
   return setBucket(store, key, next);
 }
 

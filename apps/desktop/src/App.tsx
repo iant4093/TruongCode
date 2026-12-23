@@ -804,6 +804,7 @@ import {
   parseQueueStore,
   migrateNewThreadQueue,
   moveQueuedPrompt,
+  moveQueuedPromptTo,
   queueForSession,
   queueStorageKey,
   removeQueuedPrompt,
@@ -19274,6 +19275,9 @@ export function App() {
   const queueWithdrawal = queueReview && withdrawalTarget ? withdrawals.find((row) =>
     row.kind === 'queue' && row.entry === queueReview && sameSteerTurn(withdrawalTarget, row.entry.target)) : undefined;
   const queueTitle = queueTargetTurn && board.activeSession ? sessionTitle(board.activeSession) : '';
+  const queueHeld = heldQueuesRef.current.has(queueStorageKey(queueSession));
+  const queueBusy = board.busy;
+  const queueTurn = board.streamingTurnId;
   const queueActions = useMemo(() => {
     if (!activeQueue.length) return null;
     // An item ID is only unique in its own immutable bucket. Check that
@@ -19285,6 +19289,19 @@ export function App() {
         cur.board.activeSessionId === queueSession && !queueControlsLocked(cur) &&
         (!queueSession || !queueSteersRef.current.has(queueSession)) &&
         workerParentId(cur.board) === null && queueForSession(queuesRef.current, queueSession) === activeQueue;
+    };
+    const destination = displayedQueueTarget(board);
+    const canMove = () => {
+      const cur = ref.current;
+      const key = queueStorageKey(queueSession);
+      return current() && primaryComposerAvailable(cur) && !getContextMenuRequest() &&
+        sameQueueTarget(destination, displayedQueueTarget(cur.board)) &&
+        cur.board.busy === queueBusy && cur.board.streamingTurnId === queueTurn &&
+        activeSteer(cur.board) === queueTargetTurn &&
+        (!queueTargetTurn || !steeringInFlight.current.has(queueTargetTurn.turn.turn_id)) &&
+        heldQueuesRef.current.has(key) === queueHeld && drainingRef.current !== key &&
+        (queueSession ? !hiddenDrainInFlightRef.current.has(queueSession) &&
+          pendingDrainRef.current?.sessionId !== queueSession : !pendingDrainRef.current?.awaitingAdoption);
     };
     return {
       steer: queueTargetTurn || queueReview ? {
@@ -19305,7 +19322,10 @@ export function App() {
         cancel() { if (queueReview && !queueReview.delivery) finishQueueSteer(queueReview, 'cancel'); },
       } : undefined,
       onRemove(id: string) { if (current()) handleRemoveQueued(id); },
-      onMove(id: string, direction: QueueDirection) { if (current()) handleMoveQueued(id, direction); },
+      onMove(id: string, direction: QueueDirection) { if (canMove()) handleMoveQueued(id, direction); },
+      onReorder(item: QueuedPrompt, position: number) {
+        if (canMove()) commitQueues(moveQueuedPromptTo(queuesRef.current, queueSession, item, position));
+      },
       onEdit(id: string, text: string) {
         return current() ? handleEditQueued(id, text) : 'This queue changed. Review the prompt again.';
       },
@@ -19313,7 +19333,8 @@ export function App() {
       onSendNext() { if (current()) handleSendNext(); },
     };
   }, [activeQueue, queueOwner, queueTab, queueSession, queueTargetTurn, queueReview, queueTitle,
-    queueWithdrawal, withdrawalDisabled]);
+    queueWithdrawal, withdrawalDisabled, queueHeld, queueBusy, queueTurn,
+    board.workspacePath, board.activeSession?.created_at]);
   const runningSessionIds = runningSessionIdsOf(board);
   const hasRunning = runningSessionIds.length > 0;
   // Index only the immutable local list. Running ownership and the mutable
@@ -21932,7 +21953,8 @@ export function App() {
                 busy={board.busy}
                 cancelling={board.cancelling}
                 locked={queueLocked || !!queueEntry?.delivery}
-                paused={heldQueuesRef.current.has(queueStorageKey(queueSession))}
+                paused={queueHeld}
+                reorderLocked={!primaryAvailable || !!queueEntry}
                 {...queueActions}
               />
             )}

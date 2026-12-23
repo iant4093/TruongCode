@@ -8,7 +8,7 @@ export const MARKDOWN_IGNORED = [
   '[role="button"]', '[role="menu"]', '[role="toolbar"]', '[data-code-copy]', '[data-quote-ignore]',
   '.md-code-head', '.md-mermaid', '.sr-only', '.visually-hidden',
 ].join(',');
-export const MARKDOWN_BLOCK = 'p,li,pre,blockquote,td,th,h1,h2,h3,h4,h5,h6';
+export const MARKDOWN_BLOCK = 'p,li,pre,blockquote,td,th,h1,h2,h3,h4,h5,h6,[data-markdown-properties] dt';
 const TOO_LONG = 'Select up to 12,000 characters.';
 
 export interface MarkdownSelection {
@@ -84,7 +84,8 @@ export function selectedMarkdown(root: HTMLElement): MarkdownSelection | null {
       if (text && (parent || text.trim())) {
         if (parent !== block && raw && !raw.endsWith('\n')) {
           const cell = parent?.matches('th,td') && parent.parentElement === block?.parentElement;
-          raw += cell ? '\t' : '\n';
+          const property = block?.tagName === 'DT' && parent?.parentElement?.previousElementSibling === block;
+          raw += cell || property ? '\t' : '\n';
         }
         block = parent;
         raw += text;

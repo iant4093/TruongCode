@@ -26,6 +26,7 @@ import {
 import { commandOverrideSummary } from '../lib/commands';
 import type { ActiveSteer } from '../lib/steering';
 import type { QueueSteer, Withdrawal } from '../lib/queueSteer';
+import { useQueueDrag } from './QueueDrag';
 import { WithdrawSteer } from './PendingSteers';
 
 const COMPACT_QUEUE = '(max-height: 560px)';
@@ -53,6 +54,8 @@ export interface QueuedFollowUpsProps {
   /** Validate + save an edited prompt; returns an error message or null. */
   onEdit: (id: string, text: string) => string | null;
   onMove: (id: string, direction: QueueDirection) => void;
+  onReorder?: (item: QueuedPrompt, position: number) => void;
+  reorderLocked?: boolean;
   onClear: () => void;
   onSendNext: () => void;
 }
@@ -97,6 +100,8 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
   onRemove,
   onEdit,
   onMove,
+  onReorder,
+  reorderLocked,
   onClear,
   onSendNext,
 }: QueuedFollowUpsProps) {
@@ -242,6 +247,8 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
 
   const editing = editingId !== null || reviewing;
   const visible = !compact || expanded || editing;
+  const moveDisabled = locked || !!reorderLocked || !!review || editing || cancelling || !visible;
+  const drag = useQueueDrag(items, moveDisabled, onMove, onReorder);
   const canSendNext = !busy && !cancelling && !locked && !editing;
   const sendNextTitle = busy
     ? 'Sends after this turn'
@@ -327,7 +334,8 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
           </button>
         </div>
       </div>
-      <ol id={listId} className={reviewing ? 'followup-queue-list has-steer-review' : 'followup-queue-list'} hidden={!visible}>
+      {visible && drag.help}
+      <ol ref={drag.list} id={listId} className={reviewing ? 'followup-queue-list has-steer-review' : 'followup-queue-list'} hidden={!visible}>
         {visible && items.map((item, index) => {
           if (reviewing && review.item !== item) return null;
           const isEditing = editingId === item.id;
@@ -418,10 +426,9 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
               className="followup-queue-row"
               data-queue-item={item.id}
               data-queue-index={index}
+              {...drag.rowProps(index)}
             >
-              <span className="followup-queue-index" aria-hidden="true">
-                {position}
-              </span>
+              {drag.handle(index)}
               <QueueLabel item={item} />
               <div className="followup-queue-row-actions">
                 {steer?.target && busy && !cancelling && canSteerQueued(item, steer.target.turn) && (
@@ -442,8 +449,8 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
                   className="followup-queue-icon followup-queue-move-up"
                   aria-label={`Move queued prompt ${position} up`}
                   title="Move up"
-                  disabled={locked || index === 0 || editing}
-                  onClick={() => onMove(item.id, 'up')}
+                  disabled={moveDisabled || index === 0}
+                  onClick={event => drag.move(event.currentTarget, index, 'up')}
                 >
                   <ChevronUp size={13} aria-hidden="true" />
                 </button>
@@ -452,8 +459,8 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
                   className="followup-queue-icon followup-queue-move-down"
                   aria-label={`Move queued prompt ${position} down`}
                   title="Move down"
-                  disabled={locked || index === items.length - 1 || editing}
-                  onClick={() => onMove(item.id, 'down')}
+                  disabled={moveDisabled || index === items.length - 1}
+                  onClick={event => drag.move(event.currentTarget, index, 'down')}
                 >
                   <ChevronDown size={13} aria-hidden="true" />
                 </button>

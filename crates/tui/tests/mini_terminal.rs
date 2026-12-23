@@ -7860,6 +7860,92 @@ fn terminal_short_message_jumps_repaint_each_target_and_return_to_the_live_promp
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_background_hint_hands_off_the_same_running_shell_after_a_fresh_click() {
+    for mini in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        fs::create_dir_all(paths.global_config.parent().unwrap()).unwrap();
+        fs::write(paths.global_config, "[permissions]\nshell=\"allow\"\n").unwrap();
+        let cassette = root.join("background.jsonl");
+        fs::write(
+            &cassette,
+            approval_cassette("bash", serde_json::json!({"command":"sleep 45"})),
+        )
+        .unwrap();
+        let server = MockCassetteServer::start(cassette).await;
+        let mut term = if mini {
+            Pty::launch(root, server.base_url(), &["--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root, server.base_url(), &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+            term.send(F12);
+            term.wait(ENTER);
+            term.wait("RECENT_REPLY");
+        }
+        term.wait("\x1b[?25h");
+        term.send(b"\x1b[200~PRIVATE_TASK\x1b[201~\r");
+        // The changed keycap shares its Ctrl+ prefix with the prior
+        // steering shortcut. Read the full key after a forced redraw.
+        term.wait("background");
+        // Busy and empty hides the cursor. Once the draft is filled,
+        // each editing frame ends by showing the insertion point.
+        term.wait("\x1b[?25l");
+        term.resize(31, 121);
+        term.wait("Ctrl+B");
+        term.wait("background");
+        term.wait("\x1b[?25l");
+        // First half of an old click must never survive a resize.
+        term.send(b"\x1b[<0;31;31M");
+        term.resize(32, 122);
+        term.wait("Ctrl+B");
+        term.wait("background");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[<0;31;32m");
+        // Do not send the next bracketed paste in a mouse report.
+        // Inspect the unmodified, still-running frame first.
+        term.resize(33, 123);
+        term.wait("Ctrl+B");
+        term.wait("background");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[200~PRIVATE_DRAFT\x1b[201~");
+        term.wait_for_draft_frame("PRIVATE_DRAFT");
+        term.resize(34, 124);
+        term.wait_for_draft_frame("Ctrl+B");
+        assert_eq!(server.request_count(), 1);
+        let click = term.mark;
+        term.send(b"\x1b[<0;31;34M\x1b[<0;31;34m");
+        term.wait_for_draft_frame(if mini { "2 steps" } else { "Turn complete" });
+        // A differential draw can skip the unchanged space inside
+        // "All done". Inspect the finished reply on a full repaint.
+        let repaint = term.mark;
+        term.resize(32, 122);
+        term.wait_for_draft_frame("PRIVATE_DRAFT");
+        let visible = String::from_utf8_lossy(&term.bytes[repaint..term.mark]);
+        assert!(
+            visible.contains("All done") && visible.contains("ready"),
+            "mini={mini} {visible:?}"
+        );
+        assert!(String::from_utf8_lossy(&term.bytes[click..term.mark])
+            .contains("Command moved to the background."));
+        term.shutdown();
+        assert_eq!(server.request_count(), 2);
+        let next = server.recorded_requests()[1].json().to_string();
+        assert!(next.contains("background") && !next.contains("PRIVATE_DRAFT"));
+        let public = Pty::primary(&term.bytes);
+        assert!(public.contains("\x1b[?25h"));
+        for hidden in ["sleep 45", "PRIVATE_TASK", "PRIVATE_DRAFT", "Ctrl+B"] {
+            assert!(!public.contains(hidden), "mini={mini} printed {hidden}");
+        }
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn terminal_prompt_newlines_edit_one_private_prompt_and_only_plain_enter_submits() {
     for mini in [true, false] {
         let temp = tempfile::tempdir().unwrap();

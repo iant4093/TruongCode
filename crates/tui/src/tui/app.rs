@@ -331,6 +331,8 @@ impl QuestionScreen {
     }
 }
 
+mod background_pointer;
+use background_pointer::BackgroundPointer;
 /// Event-loop host owning the runtime, the current runner/session and state.
 pub(crate) struct Host {
     runtime: Runtime,
@@ -396,6 +398,7 @@ pub(crate) struct Host {
     /// T101: pending-question broker shared with the attached `question` tool.
     questions: Arc<QuestionBroker>,
     question_screen: QuestionScreen,
+    background_pointer: Option<Box<BackgroundPointer>>,
     /// T101: broker lifecycle events consumed by the event loop (asked /
     /// resolved) so the ask-user overlay follows the waiting tool exactly.
     question_rx: mpsc::UnboundedReceiver<QuestionEvent>,
@@ -743,6 +746,7 @@ impl Host {
             shell_listener,
             questions,
             question_screen: QuestionScreen::default(),
+            background_pointer: None,
             question_rx,
             secrets,
             secret_store,
@@ -1077,6 +1081,7 @@ impl Host {
                     false
                 };
                 if native {
+                    self.background_pointer = None;
                     self.state.history_barrier = false;
                     self.state.clipboard_barrier = false;
                     self.state.selection.clear();
@@ -1115,6 +1120,7 @@ impl Host {
                             render::draw_interactive(frame, &mut self.state);
                         })
                         .map_err(TuiError::Io)?;
+                    self.paint_background_hint(completed.area.as_size());
                     self.question_screen
                         .painted(completed.area.as_size(), &self.state);
                     self.request_session_image();
@@ -1206,17 +1212,21 @@ impl Host {
                                 // The backend may have changed size before the
                                 // corresponding resize event reached this stream.
                                 use crossterm::event::MouseEventKind::{Down, Drag, Up};
-                                if mouse_capture
-                                    && matches!(mouse.kind, Down(_) | Drag(_) | Up(_))
-                                    && self.state.selection.moved_screen(terminal.size()?)
-                                {
-                                    self.state.tab_pointer.clear();
-                                    self.state.scrollbar_input = None;
-                                    dirty = true;
-                                    continue;
+                                if mouse_capture && matches!(mouse.kind, Down(_) | Drag(_) | Up(_)) {
+                                    let size=terminal.size()?;
+                                    if self.state.selection.moved_screen(size)
+                                        || self.background_pointer.as_ref().is_some_and(|target| target.screen!=size)
+                                    {
+                                        self.background_pointer=None;
+                                        self.state.tab_pointer.clear();
+                                        self.state.scrollbar_input = None;
+                                        dirty = true;
+                                        continue;
+                                    }
                                 }
                             }
                             if !mouse_capture && matches!(event, Event::Mouse(_)) {
+                                self.background_pointer=None;
                                 self.state.tab_pointer.clear();
                                 self.state.scrollbar_input = None;
                                 continue;
@@ -1224,6 +1234,7 @@ impl Host {
                             if mini.as_mut().is_some_and(|surface| surface.toggle(&mut self.state, &event))
                                 || self.state.toggle_quiet_review(&event) {
                                 self.interrupt_clipboard(&event);
+                                self.background_pointer=None;
                                 self.state.scrollbar_input = None;
                                 dirty = true;
                                 continue;
@@ -1495,6 +1506,9 @@ impl Host {
 
     async fn handle_platform_event(&mut self, event: Event, windows: bool) -> bool {
         use crossterm::event::MouseEventKind;
+        // Any other input or earlier consumer (including a transcript
+        // selection) breaks a background gesture, even between frames.
+        let background = self.background_pointer.take();
         if matches!(event, Event::Resize(_, _) | Event::FocusLost) {
             self.state.output_target = None;
         }
@@ -1842,6 +1856,16 @@ impl Host {
                     || self.terminal_action.is_some()
                     || self.state.session_id != Some(self.session_id)
                     || self.state.workspace_root != self.runtime.workspace_root;
+                if let Some(target) = background.filter(|_| !blocked && !wheel && !selected) {
+                    if let Some(effects) = self.background_click(target, mouse) {
+                        self.state.tab_pointer.clear();
+                        self.state.scrollbar_input = None;
+                        for effect in effects {
+                            self.execute_effect(effect).await;
+                        }
+                        return true;
+                    }
+                }
                 if blocked || wheel || !self.state.tab_pointer_ready() {
                     self.state.tab_pointer.clear();
                 } else if let Some(effects) = self.state.tab_mouse(mouse, || {
@@ -5272,6 +5296,7 @@ mod tests {
     mod approvals;
     mod aside;
     mod attention;
+    mod background_pointer;
     mod bookmarks;
     mod buffered;
     mod clipboard_image;
