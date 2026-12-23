@@ -56,6 +56,7 @@ import {
   normalizeToolResultImages,
 } from './ledger';
 import { trackPendingContext } from './localContextHistory';
+import { activeAgentLabel } from './toolSummary';
 import { permissionActionLabel, permissionDecisionLabel } from './permission';
 import {
   sessionSubtreeIds,
@@ -1621,7 +1622,7 @@ export function applyAgentEvent(
 // ---------------------------------------------------------------------------
 
 /** Short status line for the header / composer while a turn is running. */
-export function streamingLabel(state: WorkbenchState): string {
+export function streamingLabel(state: WorkbenchState, activeWorkers = 0): string {
   if (!state.busy) {
     return '';
   }
@@ -1645,7 +1646,7 @@ export function streamingLabel(state: WorkbenchState): string {
   if (last && last.kind === 'text') {
     return 'Responding…';
   }
-  return 'Waiting for the first token…';
+  return activeWorkers > 0 ? activeAgentLabel(activeWorkers) : 'Waiting for the first token…';
 }
 
 /** Whether a selected tool still exists in the transcript. */

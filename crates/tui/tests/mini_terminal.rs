@@ -6296,6 +6296,83 @@ fn mini_pty_diff_file_navigation_keeps_clicks_and_filter_results_private() {
 }
 
 #[test]
+fn manual_cd_refuses_a_replaced_target_after_a_pasted_path_in_both_terminal_layouts() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--no-replay"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait(if mini {
+            "Scrollback on"
+        } else {
+            "RECENT_REPLY"
+        });
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let row = db.list_sessions().unwrap().pop().unwrap();
+        let before = db.load_messages(row.id).unwrap();
+        let folder = paths.workspace_root.join("PRIVATE_CD");
+        fs::create_dir(&folder).unwrap();
+        term.send(b"/cd \x1b[200~PRIVATE_CD\x1b[201~\r");
+        term.wait("permission required");
+        term.wait("Full screen");
+        term.wait("\x1b[?25l");
+        fs::rename(&folder, paths.workspace_root.join("original")).unwrap();
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("marker.txt"), "UNREAD_REPLACEMENT").unwrap();
+        term.send(b"y");
+        if mini {
+            // /cd returns immediately to the native prompt. Open the
+            // private review on purpose to check the exact denial.
+            term.wait(LEAVE);
+            term.wait("Mini   build   Ready   F12 transcript");
+            term.wait("Notice available   F12 to review   Ctrl+R sessions");
+            term.wait("Type to edit   / commands   F1 help   Ctrl+L clear");
+            term.send(F12);
+            term.wait(ENTER);
+            term.wait("Directory access denied.");
+            term.wait_for_draft_frame("Ask or type / for commands");
+        } else {
+            term.wait("denied");
+        }
+        term.resize(33, 124);
+        term.wait("Directory access denied.");
+        if mini {
+            term.wait_for_draft_frame("Ask or type / for commands");
+            term.send(F12);
+            term.wait(LEAVE);
+            term.wait("Mini   build   Ready   F12 transcript");
+            term.wait("Notice available   F12 to review   Ctrl+R sessions");
+            term.wait("Type to edit   / commands   F1 help   Ctrl+L clear");
+        }
+        term.shutdown();
+        assert_eq!(
+            db.session_directory(row.id, &row.workspace_path).unwrap(),
+            None
+        );
+        assert_eq!(db.load_messages(row.id).unwrap(), before);
+        assert!(db.list_approvals(&row.workspace_path).unwrap().is_empty());
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("UNREAD_REPLACEMENT"));
+        let public = Pty::primary(&term.bytes);
+        for hidden in [
+            "PRIVATE_CD",
+            "/cd ",
+            "permission required",
+            "Directory access denied.",
+        ] {
+            assert!(!public.contains(hidden), "{mini}: {hidden}");
+        }
+    }
+}
+
+#[test]
 fn terminal_shell_cannot_outlive_a_project_policy_change_during_approval() {
     for mini in [false, true] {
         let root = tempfile::tempdir().unwrap();

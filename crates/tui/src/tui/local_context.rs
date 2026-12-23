@@ -47,6 +47,7 @@ struct Inline {
 pub(in crate::tui) struct Typed {
     intent: Intent,
     text: Zeroizing<String>,
+    picked_directory: bool,
 }
 impl fmt::Debug for Typed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -145,6 +146,7 @@ impl AppState {
         if let Some(session) = self.session_id {
             self.composer.typed_context = Some(Box::new(Typed {
                 text: Zeroizing::new(text),
+                picked_directory: false,
                 intent: Intent {
                     id: Uuid::new_v4(),
                     session,
@@ -170,6 +172,42 @@ impl AppState {
         }
     }
 
+    /// A deliberate slash completion can prepare the verb. A verified
+    /// picker choice binds just its displayed path until the next Enter.
+    pub(in crate::tui) fn mark_directory_command(&mut self, picked: bool) {
+        let text = self.composer.text();
+        if text
+            .split_whitespace()
+            .next()
+            .is_some_and(|v| v.eq_ignore_ascii_case("/cd"))
+            && !text.contains(char::is_control)
+            && text.chars().count() <= 32768
+        {
+            self.mark_local_command(text);
+            if let Some(typed) = self.composer.typed_context.as_mut() {
+                typed.picked_directory = picked;
+            }
+        }
+    }
+
+    pub(in crate::tui) fn accepts_directory_paste(&self) -> bool {
+        self.composer.typed_context.as_ref().is_some_and(|typed| {
+            !typed.picked_directory
+                && !typed.intent.inline()
+                && typed
+                    .text
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|v| v.eq_ignore_ascii_case("/cd"))
+                && self
+                    .composer
+                    .selection()
+                    .map_or(self.composer.cursor(), |span| span.start)
+                    >= 3
+                && typed.intent.matches(self)
+        })
+    }
+
     pub(in crate::tui) fn prepare_attachment(&mut self) {
         self.composer.set_text("/attach ");
         self.mark_local_command(self.composer.text());
@@ -186,7 +224,21 @@ impl AppState {
     pub(in crate::tui) fn record_context_edit(&mut self, pressed: bool) {
         let prior = self.composer.typed_context.take();
         let chars = self.composer.chars();
-        if !pressed || chars.first() != Some(&'/') || chars.len() > 2080 {
+        if chars.first() != Some(&'/') {
+            return;
+        }
+        let directory = matches!(chars, ['/', 'c' | 'C', 'd' | 'D', ..])
+            && chars.get(3).is_none_or(|c| c.is_whitespace());
+        if directory {
+            if chars.len() <= 32768
+                && (pressed || self.composer.cursor() > 3)
+                && prior.is_some_and(|prev| !prev.picked_directory && prev.continues(self))
+            {
+                self.mark_directory_command(false);
+            }
+            return;
+        }
+        if !pressed || chars.len() > 2080 {
             return;
         }
         let text = self.composer.text();
@@ -194,6 +246,7 @@ impl AppState {
         // to read an excerpt or a reference.
         let prefix = [
             VERB,
+            "/cd",
             "/init",
             "/review",
             "/attach",
@@ -270,6 +323,7 @@ impl AppState {
         self.composer.typed_context = Some(Box::new(Typed {
             intent,
             text: Zeroizing::new(draft.clone()),
+            picked_directory: false,
         }));
         self.show_excerpt(
             session,

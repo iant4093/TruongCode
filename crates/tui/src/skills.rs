@@ -162,6 +162,48 @@ impl LiveSkillTool {
         }
     }
 
+    // Match exact, whitespace-delimited references. The ID itself is
+    // already in the user's prompt. This also covers manual skills absent
+    // from the discovery list, without publishing any other metadata.
+    pub(crate) fn mentioned(&self, text: &str, policy: &dyn PermissionRequester) -> Vec<String> {
+        if self.fallback.is_empty() || text.trim_start().starts_with('!') {
+            return Vec::new();
+        }
+        let mut ids = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for token in text.split(|ch: char| ch.is_whitespace() || ch == '\u{feff}') {
+            let Some(raw) = token.strip_prefix('@') else {
+                continue;
+            };
+            if raw.len() > 256 {
+                continue;
+            }
+            let id = if self.fallback.contains_key(raw) {
+                raw
+            } else {
+                opencode_tools::skill::mention_stem(raw)
+            };
+            if !opencode_integrations::config::valid_skill_mention_id(id) {
+                continue;
+            }
+            let Some(skill) = self.fallback.get(id) else {
+                continue;
+            };
+            if seen.len() == 128 {
+                break;
+            }
+            if seen.insert(id) && !skill_denied(policy, id, &skill.path) {
+                ids.push(id.to_owned());
+                // Leave space for the base skill description on providers
+                // with short tool-description limits.
+                if ids.len() == 6 {
+                    break;
+                }
+            }
+        }
+        ids
+    }
+
     pub(crate) fn available(&self, policy: &dyn PermissionRequester) -> bool {
         self.fallback
             .values()

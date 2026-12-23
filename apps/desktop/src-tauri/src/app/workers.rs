@@ -21,6 +21,14 @@ pub(crate) struct Target {
     pub mode: AgentMode,
 }
 
+/// Minimal identity for an already visible launch on the main webview.
+/// Kept separate from worker inventory and one-use stop tickets.
+#[derive(Serialize)]
+pub(crate) struct Launch {
+    pub message_id: Uuid,
+    pub call_id: String,
+}
+
 #[derive(Serialize)]
 pub(crate) struct Activity {
     pub review_id: Uuid,
@@ -151,6 +159,27 @@ impl AppRuntime {
             return Err(STALE);
         }
         Ok(())
+    }
+
+    pub(crate) async fn session_worker_launches(
+        &self,
+        target: Target,
+        turn_id: Uuid,
+    ) -> Result<Vec<Launch>, String> {
+        let state = self.inner.lock().await;
+        let turn = target.live(&state)?;
+        if turn.id != turn_id {
+            return Err(STALE.into());
+        }
+        Ok(turn
+            .runner
+            .active_worker_launches()
+            .into_iter()
+            .map(|(message_id, call_id)| Launch {
+                message_id,
+                call_id,
+            })
+            .collect())
     }
 
     pub(crate) async fn list_session_workers(&self, target: Target) -> Result<Activity, String> {

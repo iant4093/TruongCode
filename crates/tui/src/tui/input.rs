@@ -741,6 +741,16 @@ impl AppState {
         }
 
         if key.code == KeyCode::Enter && !alt && !shift {
+            if (key.kind != KeyEventKind::Press || !key.modifiers.is_empty())
+                && self
+                    .composer
+                    .text()
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|verb| verb.eq_ignore_ascii_case("/cd"))
+            {
+                return Vec::new();
+            }
             if super::clipboard::command(&self.composer.text()) {
                 if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
                     return Vec::new();

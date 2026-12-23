@@ -10,6 +10,8 @@ async fn local_shell_approval_expires_with_the_agent_policy_archive_or_directory
         "archive",
         "agent",
         "policy",
+        "saved",
+        "credential",
         "directory",
         "replacement",
         "unchanged",
@@ -56,6 +58,22 @@ async fn local_shell_approval_expires_with_the_agent_policy_archive_or_directory
                 repo.set_session_agent(row.id, Some("reader")).unwrap();
             }
             "policy" => std::fs::write(global, "[permissions]\nshell=\"deny\"\n").unwrap(),
+            "saved" => {
+                repo.upsert_approval(
+                    &key,
+                    PermissionAction::Shell,
+                    "echo local*",
+                    opencode_core::PermissionEffect::Deny,
+                )
+                .unwrap();
+            }
+            "credential" => {
+                fixture
+                    .paths()
+                    .auth_store()
+                    .save_api_key("anthropic", "local-marker.txt")
+                    .unwrap();
+            }
             "directory" => assert!(repo.set_manual_directory(row.id, &key, "selected").unwrap()),
             "replacement" => {
                 std::fs::rename(&folder, fixture.workspace.join("old")).unwrap();
@@ -92,7 +110,14 @@ async fn local_shell_approval_expires_with_the_agent_policy_archive_or_directory
         }
         assert!(host.pending_permissions().await.is_empty());
         assert!(repo.load_messages(row.id).unwrap().is_empty());
-        assert!(repo.list_approvals(&key).unwrap().is_empty());
+        let rules = repo.list_approvals(&key).unwrap();
+        if case == "saved" {
+            assert_eq!(rules.len(), 1);
+            assert_eq!(rules[0].effect, opencode_core::PermissionEffect::Deny);
+            assert_eq!(rules[0].pattern, "echo local*");
+        } else {
+            assert!(rules.is_empty());
+        }
         host.shutdown().await;
     }
     assert_eq!(provider.request_count(), 0);

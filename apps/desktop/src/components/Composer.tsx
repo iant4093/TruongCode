@@ -212,6 +212,7 @@ import { isTauri } from '../lib/tauri';
 import type { ComposeTarget } from '../lib/typeToCompose';
 import { modelDisplayLabel, workspaceBasename, type ShortcutAria } from '../lib/view';
 import { placeComposerMenu } from '../lib/composerPopover';
+import type { DirectoryEdit } from '../lib/directoryIntent';
 import type { ComposerViewport } from '../lib/composerScroll';
 import { Dropdown } from './Dropdown';
 import { PLUS_MENU_ID, PlusMenu, type PlusMenuAction } from './PlusMenu';
@@ -370,7 +371,7 @@ function ComposerImpl({
   composeTarget?: Ref<ComposeTarget>;
   /** Issued only to a primary prompt. Changes on every owner or input revision. */
   ownsDictation?: () => boolean;
-  onChange: (next: string, media?: MediaChange) => void;
+  onChange: (next: string, media?: MediaChange, directory?: DirectoryEdit) => void;
   busy: boolean;
   cancelling: boolean;
   statusText: string;
@@ -577,6 +578,7 @@ function ComposerImpl({
   const choices = useMemo(() => attachmentChoices(attachments), [attachments]);
   const hasMarks = attachments.some((file) => file.mentions?.length);
   const [composing, setComposing] = useState(false);
+  const directoryBefore = useRef<DirectoryEdit | null>(null);
   const beforeInput = useRef<{
     value: string; start: number; end: number; direction?: MediaSelection['direction'];
   } | null>(null);
@@ -605,6 +607,18 @@ function ComposerImpl({
     function capture(event: Event) {
       if (!field || mediaEdit.current) return;
       const type = (event as InputEvent).inputType;
+      const prior = directoryBefore.current;
+      const insertion = event.type === 'paste' ? 'insertFromPaste' : event.type === 'drop' ? 'insertFromDrop' : null;
+      // Some WebViews report a menu paste as insertText. Remember its
+      // origin through beforeinput and take the actual replacement range.
+      directoryBefore.current = {
+        before: field.value,
+        inputType: insertion ?? (prior?.inputType === 'insertFromPaste' || prior?.inputType === 'insertFromDrop' ||
+          prior?.inputType.startsWith('history')
+          ? prior.inputType : type || ''),
+        selection: { start: field.selectionStart, end: field.selectionEnd },
+      };
+      if (insertion) return;
       if (type === 'historyUndo') attachmentHistory.observeUndo(field.value);
       const trackSelection = attachmentHistory.tracksPath();
       if (!hasMarks && !trackSelection) return;
@@ -615,8 +629,13 @@ function ComposerImpl({
       };
     }
     field.addEventListener('beforeinput', capture);
+    field.addEventListener('paste', capture);
+    field.addEventListener('drop', capture);
     return () => {
       field.removeEventListener('beforeinput', capture);
+      field.removeEventListener('paste', capture);
+      field.removeEventListener('drop', capture);
+      directoryBefore.current = null;
       beforeInput.current = null;
     };
   }, [hasMarks, sessionId, workspacePath, fileMentionOwner, attachmentHistory]);
@@ -1178,7 +1197,8 @@ function ComposerImpl({
     }
   }
 
-  function editPrompt(next: string, range?: { start: number; end: number; direction?: MediaSelection['direction'] }, position?: number) {
+  function editPrompt(next: string, range?: { start: number; end: number; direction?: MediaSelection['direction'] },
+    position?: number, directory?: DirectoryEdit) {
     const moved = hasMarks ? moveAttachmentMarks(attachments, value, next,
       changedRange(value, next, range, position)) : null;
     if (historyCursor === null) {
@@ -1188,7 +1208,9 @@ function ComposerImpl({
         selection: selection && position !== undefined ? { start: position, end: position, direction: 'none' } : undefined,
       }, 'typing');
     }
-    if (moved) onChange(next, { draft: value, source: attachments, next: moved });
+    const media = moved ? { draft: value, source: attachments, next: moved } : undefined;
+    if (directory && next.trimStart().startsWith('/')) onChange(next, media, directory);
+    else if (media) onChange(next, media);
     else onChange(next);
   }
 
@@ -1288,7 +1310,7 @@ function ComposerImpl({
       const next = `/cd ${workspacePath.replace(/[\\/]$/, '')}/${item.path}`;
       pendingCaret.current = next.length;
       setDismissed(true);
-      editPrompt(next);
+      editPrompt(next, undefined, undefined, { before: value, files, inputType: 'choice' });
       return;
     }
     if (item.kind === 'command') {
@@ -1850,7 +1872,14 @@ function ComposerImpl({
 
   useLayoutEffect(() => {
     const field = textareaRef.current;
-    if (field) return bindFieldPaste(field, { owner: pasteOwner, handle: pasteText });
+    if (field) return bindFieldPaste(field, {
+      owner: pasteOwner,
+      handle: (text, range, transfer) => {
+        if (pasteText(text, range, transfer)) return true;
+        directoryBefore.current = { before: field.value, inputType: 'insertFromPaste', selection: range };
+        return false;
+      },
+    });
   });
 
   function handleComposerPaste(event: ReactClipboardEvent<HTMLFormElement>): void {
@@ -2085,6 +2114,7 @@ function ComposerImpl({
   }
 
   function handleKeydown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    directoryBefore.current = null;
     if (event.defaultPrevented || composing || event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (locked) {
       if (keepFocusWhileLocked) {
@@ -2111,6 +2141,8 @@ function ComposerImpl({
         !event.currentTarget.closest('[inert]') && !document.querySelector('[aria-modal="true"], [role="menu"]') &&
         !resolveKeymapAction(event.nativeEvent, keymap, keymap.isMac)) {
       const redo = key === 'y' || event.shiftKey;
+      // A native undo may fall back to a plain input event in a WebView.
+      directoryBefore.current = { before: value, inputType: redo ? 'historyRedo' : 'historyUndo' };
       if ((attachmentHistory.hasCard(redo) || attachmentHistory.hasSplit(redo)) && replayMedia(redo)) {
         event.preventDefault();
         event.stopPropagation();
@@ -2873,12 +2905,18 @@ function ComposerImpl({
           onInput={(event) => {
             // Replacing a selection with identical clipboard text generates
             // an input event, but React may suppress the unchanged onChange.
+            if (locked || mediaEdit.current || event.currentTarget.value !== value) return;
             const before = beforeInput.current;
-            if (!locked && !mediaEdit.current && event.currentTarget.value === value &&
-                before?.value === value && before.start !== before.end) {
+            const pending = directoryBefore.current;
+            directoryBefore.current = null;
+            const inputType = pending?.inputType || (event.nativeEvent as InputEvent).inputType;
+            if (before?.value === value && before.start !== before.end) {
               beforeInput.current = null;
               attachmentHistory.clear();
               editPrompt(value, before);
+            } else if (value.trimStart().startsWith('/') && inputType &&
+                !['insertText', 'insertCompositionText', 'insertFromComposition'].includes(inputType)) {
+              onChange(value, undefined, { before: value, inputType, selection: pending?.selection });
             }
           }}
           onChange={(event) => {
@@ -2890,6 +2928,8 @@ function ComposerImpl({
             }
             const before = beforeInput.current;
             beforeInput.current = null;
+            const pending = directoryBefore.current;
+            directoryBefore.current = null;
             const type = (event.nativeEvent as InputEvent).inputType;
             const undo = type === 'historyUndo';
             const redo = type === 'historyRedo';
@@ -2899,7 +2939,11 @@ function ComposerImpl({
               if (replayMedia(redo, textarea.value)) return;
               attachmentHistory.clear();
             }
-            editPrompt(textarea.value, before?.value === value ? before : undefined, textarea.selectionStart);
+            const inputType = !type || type === 'insertText' ? pending?.inputType || type || '' : type;
+            editPrompt(textarea.value, before?.value === value ? before : undefined, textarea.selectionStart, {
+              before: value, caret: textarea.selectionStart, inputType,
+              selection: pending?.before === value ? pending.selection : undefined,
+            });
           }}
           onKeyDown={handleKeydown}
           onSelect={syncCaret}

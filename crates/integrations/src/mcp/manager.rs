@@ -10,6 +10,7 @@ use std::time::Duration;
 use opencode_core::tool::Tool;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::client::{McpClient, ServerCapabilities};
@@ -255,6 +256,9 @@ struct ManagerState {
     // Only changes that require rebuilding a turn's tools and instructions.
     // Resource events can arrive continuously while a server is connected.
     tool_generation: u64,
+    // Pending registrations are distinct from retired namespaces.
+    pending: BTreeSet<String>,
+    shutdown: CancellationToken,
     reserved: BTreeSet<String>,
     // Permissions target the exposed tool namespace. Keep disconnected
     // servers' namespaces unavailable to peers for this manager's lifetime.
@@ -383,11 +387,36 @@ pub struct McpManager {
     inner: Arc<ManagerInner>,
 }
 
+// A connect future can be dropped while waiting for its first HTTP
+// response. Release only its own pending registration. After shutdown the
+// same name may already belong to an entirely new connection.
+struct Registration<'a> {
+    manager: &'a McpManager,
+    namespace: String,
+    shutdown: CancellationToken,
+}
+
+impl Drop for Registration<'_> {
+    fn drop(&mut self) {
+        let mut state = self.manager.lock_state();
+        if !self.shutdown.is_cancelled() {
+            state.pending.remove(&self.namespace);
+        }
+    }
+}
+
 impl Clone for McpManager {
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
         }
+    }
+}
+
+fn startup_cancelled(name: &str) -> McpError {
+    McpError::TransportClosed {
+        server: name.to_owned(),
+        message: "discovery cancelled by shutdown".into(),
     }
 }
 
@@ -575,14 +604,18 @@ impl McpManager {
         }
         // Reserve the namespace before the first await so concurrent connects started in config
         // order (as in `connect_all`) get deterministic namespaces.
-        let namespace = self.reserve_namespace(&name);
-        match self.connect_reserved(config, &name, &namespace).await {
+        let registration = self.reserve_namespace(&name);
+        let result = tokio::select! {
+            biased;
+            _=registration.shutdown.cancelled()=>return Err(startup_cancelled(&name)),
+            result=self.connect_reserved(config,&name,&registration)=>result,
+        };
+        match result {
             Ok(info) => {
                 self.record_connected_auth(config, &name);
                 Ok(info)
             }
             Err(error) => {
-                self.release_namespace(&namespace);
                 if matches!(error, McpError::AuthRequired { .. }) {
                     self.inner
                         .auth
@@ -1224,6 +1257,8 @@ impl McpManager {
     pub async fn shutdown(&self) {
         let entries = {
             let mut state = self.lock_state();
+            std::mem::take(&mut state.shutdown).cancel();
+            state.pending.clear();
             state.reserved.clear();
             state.parked.clear();
             state.tool_names = names::ToolNames::default();
@@ -1246,9 +1281,10 @@ impl McpManager {
         &self,
         config: &McpServerConfig,
         name: &str,
-        namespace: &str,
+        registration: &Registration<'_>,
     ) -> Result<McpServerInfo, McpError> {
         use super::McpProtocol;
+        let namespace = registration.namespace.as_str();
         let timeout = self.inner.startup_timeout;
         let timeout_error = || McpError::StartupTimeout {
             server: name.to_owned(),
@@ -1337,6 +1373,9 @@ impl McpManager {
             });
         }
         let mut state = self.lock_state();
+        if registration.shutdown.is_cancelled() {
+            return Err(startup_cancelled(name));
+        }
         let tools = build_mcp_tools(
             &mut state.tool_names,
             &client,
@@ -1365,7 +1404,6 @@ impl McpManager {
             notification_rx,
             Arc::downgrade(&self.inner),
         );
-        state.reserved.remove(namespace);
         if state
             .parked
             .get(name)
@@ -1545,34 +1583,36 @@ impl McpManager {
         }
     }
 
-    fn reserve_namespace(&self, name: &str) -> String {
+    fn reserve_namespace(&self, name: &str) -> Registration<'_> {
         let mut state = self.lock_state();
-        if let Some(saved) = state.parked.get(name).cloned() {
-            if state.reserved.insert(saved.clone()) {
-                return saved;
-            }
-        }
         let base = sanitize_server_name(name);
-        let mut candidate = base.clone();
+        let mut candidate = state
+            .parked
+            .get(name)
+            .filter(|saved| !state.pending.contains(*saved))
+            .cloned()
+            .unwrap_or_else(|| base.clone());
         let mut suffix = 2u64;
-        loop {
-            let taken = state.reserved.contains(&candidate)
-                || state.parked.values().any(|held| held == &candidate)
-                || state
-                    .entries
-                    .iter()
-                    .any(|entry| entry.info.namespace == candidate);
-            if !taken {
-                state.reserved.insert(candidate.clone());
-                return candidate;
-            }
+        while state.pending.contains(&candidate)
+            || state.reserved.contains(&candidate)
+            || state
+                .parked
+                .iter()
+                .any(|(owner, held)| owner != name && held == &candidate)
+            || state
+                .entries
+                .iter()
+                .any(|entry| entry.info.namespace == candidate)
+        {
             candidate = format!("{base}_{suffix}");
             suffix += 1;
         }
-    }
-
-    fn release_namespace(&self, namespace: &str) {
-        self.lock_state().reserved.remove(namespace);
+        state.pending.insert(candidate.clone());
+        Registration {
+            manager: self,
+            namespace: candidate,
+            shutdown: state.shutdown.clone(),
+        }
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, ManagerState> {

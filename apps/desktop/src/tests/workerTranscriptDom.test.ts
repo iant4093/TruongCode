@@ -432,6 +432,172 @@ describe('Draft permission ownership', () => {
 });
 
 describe('Chat directory', () => {
+  function author(value: string, inputType: string, data: string | null = value, isComposing = false) {
+    const input = container.querySelector<HTMLTextAreaElement>('.composer-input')!;
+    const init = { bubbles: true, inputType, data, isComposing };
+    input.dispatchEvent(new InputEvent('beforeinput', { ...init, cancelable: true }));
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, value);
+    input.dispatchEvent(new InputEvent('input', init));
+  }
+
+  it.each(['insertFromPaste', 'insertFromDrop', 'historyUndo', 'historyRedo', 'restored'])(
+    'keeps the exact %s directory draft without navigating, sending or queueing',
+    async (source) => {
+      const line = '/cd source files';
+      await mount(false, false, 'build', false, [], source === 'restored' ? line : '');
+      const field = container.querySelector<HTMLTextAreaElement>('.composer-input')!;
+      if (source !== 'restored') await act(async () => author(line, source, null));
+      expect(field.value).toBe(line);
+      bridge.cd.mockResolvedValue('/work/demo/source files');
+      await enterDraft();
+      await enterDraft(true);
+      expect(bridge.cd).not.toHaveBeenCalled();
+      expect(field.value).toBe(line);
+      expect(queueForSession(loadQueueStore(), owner.id)).toHaveLength(0);
+      expectNoSubmissions();
+    },
+  );
+
+  it.each(['source files', 'C:\\work\\demo\\新建'])(
+    'accepts a literal %s paste after typing just the prefix, including native composition',
+    async (path) => {
+      await mount(false, false, 'build', false, [], '');
+      const field = container.querySelector<HTMLTextAreaElement>('.composer-input')!;
+      for (const char of '/CD ') {
+        await act(async () => author(field.value + char, 'insertText', char));
+      }
+      await act(async () => author(field.value + path, 'insertFromPaste', null));
+      await act(async () => { field.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
+      await act(async () => author(field.value + '語', 'insertCompositionText', '語', true));
+      await enterDraft();
+      expect(bridge.cd).not.toHaveBeenCalled();
+      await act(async () => { field.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+      bridge.cd.mockResolvedValueOnce('/work/demo/result');
+      await enterDraft();
+      expect(bridge.invoke).toHaveBeenCalledWith('change_session_directory', { ...target, path: path + '語' });
+      expect(field.value).toBe('');
+      expectNoSubmissions();
+    },
+  );
+
+  it.each(['paste', 'drop'])('does not trust an identical %s even if WebKit next reports insertText', async source => {
+    await mount(false, false, 'build', false, [], '');
+    const field = await typeDraft('/cd src');
+    field.select();
+    const event = new Event(source, { bubbles: true, cancelable: true });
+    const data = { files: [], types: ['text/plain'], getData: () => field.value };
+    Object.defineProperty(event, source === 'paste' ? 'clipboardData' : 'dataTransfer', { value: data });
+    await act(async () => {
+      field.dispatchEvent(event);
+      author('/cd src', 'insertText', null);
+    });
+    expect(event.defaultPrevented).toBe(false);
+    await enterDraft();
+    expect(bridge.cd).not.toHaveBeenCalled();
+    expect(field.value).toBe('/cd src');
+    expect(container.textContent).toContain('Type /cd directly');
+    expectNoSubmissions();
+  });
+
+  it('requires retyping the prefix when only part of it was inserted from the clipboard', async () => {
+    await mount(false, false, 'build', false, [], '');
+    await act(async () => author('/c', 'insertFromPaste', null));
+    await act(async () => author('/cd src', 'insertText', 'd src'));
+    const field = container.querySelector<HTMLTextAreaElement>('.composer-input')!;
+    await enterDraft();
+    expect(bridge.cd).not.toHaveBeenCalled();
+    expect(field.value).toBe('/cd src');
+    field.setSelectionRange(0, 3);
+    await act(async () => author('/CD src', 'insertText', '/CD'));
+    bridge.cd.mockResolvedValueOnce('/work/demo/src');
+    await enterDraft();
+    expect(bridge.invoke).toHaveBeenCalledWith('change_session_directory', { ...target, path: 'src' });
+    expectNoSubmissions();
+  });
+
+  it('never accepts repeats or clears a matching replacement while the original request is pending', async () => {
+    await mount(false, false, 'build', false, [], '');
+    const field = await typeDraft('/cd src');
+    let resolve!: (directory: string) => void;
+    bridge.cd.mockReturnValueOnce(new Promise<string>((done) => { resolve = done; }));
+    await act(async () => {
+      field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true, cancelable: true }));
+    });
+    expect(bridge.cd).not.toHaveBeenCalled();
+    await enterDraft();
+    expect(bridge.cd).toHaveBeenCalledTimes(1);
+    await typeDraft('a different draft');
+    field.select();
+    await act(async () => author('/cd src', 'insertFromPaste', null));
+    await act(async () => resolve('/work/demo/src'));
+    expect(field.value).toBe('/cd src');
+    await enterDraft();
+    expect(bridge.cd).toHaveBeenCalledTimes(1);
+    expectNoSubmissions();
+  });
+
+  it('keeps an edited directory choice inert but allows a deliberate new Tab selection', async () => {
+    await mount(false, false, 'build', false, [], '/cd sour');
+    const field = container.querySelector<HTMLTextAreaElement>('.composer-input')!;
+    const tab = async () => act(async () => {
+      field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    });
+    await tab();
+    expect(field.value).toBe('/cd /work/demo/source files');
+    await act(async () => author(field.value + '/src', 'insertText', '/src'));
+    await enterDraft();
+    expect(bridge.cd).not.toHaveBeenCalled();
+    expect(field.value).toBe('/cd /work/demo/source files/src');
+    await typeDraft('/cd sour');
+    await tab();
+    bridge.cd.mockResolvedValueOnce('/work/demo/source files');
+    await enterDraft();
+    expect(bridge.invoke).toHaveBeenCalledWith('change_session_directory', { ...target, path: '/work/demo/source files' });
+    expectNoSubmissions();
+  });
+
+  it('prevents a pasted slash action from dispatching a shadowing custom command', async () => {
+    bridge.commands = [{ name: 'cd', template: 'Explain $ARGUMENTS', builtin: false, description: 'Docs', hint: null }];
+    await mount(false, false, 'build', false, [], '');
+    await act(async () => author('/cd terms', 'insertFromPaste', null));
+    await enterDraft();
+    expect(container.querySelector<HTMLTextAreaElement>('.composer-input')!.value).toBe('/cd terms');
+    expect(bridge.cd).not.toHaveBeenCalled();
+    expectNoSubmissions();
+  });
+
+  it('recognizes the edit menu paste fallback and allows a deliberate retyped prefix', async () => {
+    await mount(false, false, 'build', false, [], '');
+    const field = container.querySelector<HTMLTextAreaElement>('.composer-input')!;
+    const { pasteIntoField } = await import('../lib/fieldEdit');
+    await act(async () => {
+      expect(await pasteIntoField(field, { start: 0, end: 0 }, '/cd src')).toBe('ok');
+    });
+    await enterDraft();
+    expect(field.value).toBe('/cd src');
+    expect(bridge.cd).not.toHaveBeenCalled();
+    field.select();
+    await act(async () => author('/cd ', 'insertText', '/cd '));
+    await act(async () => {
+      expect(await pasteIntoField(field, { start: 4, end: 4 }, 'source files')).toBe('ok');
+    });
+    bridge.cd.mockResolvedValueOnce('/work/demo/source files');
+    await enterDraft();
+    expect(bridge.invoke).toHaveBeenCalledWith('change_session_directory', { ...target, path: 'source files' });
+    expectNoSubmissions();
+  });
+
+  it('leaves untrusted slash text from a workspace command template editable', async () => {
+    bridge.commands = [{ name: 'where', template: '/cd --reset', builtin: false, description: 'Location', hint: null }];
+    await mount(false, false, 'build', false, [], '');
+    const field = await typeDraft('/where');
+    await enterDraft();
+    expect(field.value).toBe('/cd --reset');
+    await enterDraft();
+    expect(field.value).toBe('/cd --reset');
+    expect(bridge.cd).not.toHaveBeenCalled();
+    expectNoSubmissions();
+  });
   const target = { sessionId: owner.id, workspace: '/work/demo' };
   it('completes an indexed workspace folder on Tab without fetching files or changing directory', async () => {
     await mount(false, false, 'build');

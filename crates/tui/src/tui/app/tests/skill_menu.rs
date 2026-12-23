@@ -336,3 +336,122 @@ async fn terminal_skill_menu_is_unavailable_when_the_current_model_cannot_use_to
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn typed_skill_is_bound_to_this_prompt_without_exposing_its_instructions() {
+    let provider = MockAnthropic::start_scripted(vec![text_sse("one"), text_sse("two")]).await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config(
+        "[permissions]\nread = { \"*\"=\"allow\", \"skill:forbidden\"=\"deny\" }\n",
+    );
+    for id in ["Deploy.v3", "quiet", "forbidden", "other"] {
+        fixture.write_workspace_file(&format!(".opencode/skills/{id}/SKILL.md"), MANUAL);
+    }
+    let mut host = test_host(&fixture).await;
+    let first="Try @Deploy.v3, also\u{3000}@quiet.) and @Deploy.v3! Skip @forbidden @missing @other/sub a@other (@other) @OTHER today";
+    for prompt in [first, "ordinary follow-up"] {
+        submit_draft(&mut host, prompt).await;
+        next_turn(&mut host).await;
+    }
+    let requests = provider.turn_requests();
+    assert_eq!(requests.len(), 2);
+    let descriptions = requests
+        .iter()
+        .map(|body| {
+            let req = request_json(body);
+            assert!(!body.contains("PRIVATE_BODY"));
+            let system = system_text(&req);
+            assert!(
+                !system.contains("Deploy.v3")
+                    && !system.contains("quiet")
+                    && !system.contains("Édition")
+            );
+            req["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == "skill")
+                .unwrap()["description"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        descriptions[0],
+        format!(
+            "{}\nThe current user message mentions Deploy.v3, quiet.",
+            descriptions[1]
+        )
+    );
+    assert!(!descriptions[1].contains("Deploy.v3"));
+    let saved = host
+        .runtime
+        .repository
+        .load_messages(host.session_id)
+        .unwrap();
+    assert!(matches!(&saved[0].parts[..],[opencode_core::MessagePart::Text{text}] if text==first));
+    assert!(!serde_json::to_string(&saved)
+        .unwrap()
+        .contains("current user message mentions"));
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn file_completion_switches_to_a_live_skill_filter_and_fills_only_the_at_token() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_workspace_file(".opencode/skills/Review.v2/SKILL.md", MANUAL);
+    fixture.write_workspace_file(".opencode/skills/other/SKILL.md", MANUAL);
+    let mut host = test_host(&fixture).await;
+    type_into(&mut host.state, "世界 👋 @Rev,");
+    assert!(matches!(host.state.overlay, Overlay::Files { .. }));
+    assert!(fork_picker::draw(&mut host, 115, 24).contains("F5 skills"));
+    press(&mut host, KeyCode::F(5)).await;
+    let view = fork_picker::draw(&mut host, 115, 24);
+    assert!(
+        matches!(&host.state.overlay,Overlay::Skills{query,matches,..} if query=="Rev" && matches.len()==1),
+        "{view}"
+    );
+    assert!(view.contains("@Review.v2") && !view.contains("PRIVATE_BODY"));
+    press(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.composer.text(), "世界 👋 @Review.v2, ");
+    host.state.composer.undo_edit(false);
+    assert_eq!(host.state.composer.text(), "世界 👋 @Rev,");
+    host.state.composer.undo_edit(true);
+    press(&mut host, KeyCode::F(5)).await;
+    host.handle_terminal_event(Event::Paste("Review".into()))
+        .await;
+    assert!(fork_picker::draw(&mut host, 115, 24).contains("@Review.v2"));
+    press(&mut host, KeyCode::Enter).await;
+    assert_eq!(
+        host.state.composer.text(),
+        "世界 👋 @Review.v2, ",
+        "punctuation is not a second skill"
+    );
+    unsubmitted(&host);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn skill_filter_does_not_replace_a_path_or_an_edited_draft() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_workspace_file(".opencode/skills/review/SKILL.md", MANUAL);
+    let mut host = test_host(&fixture).await;
+    type_into(&mut host.state, "Read @docs/page");
+    press(&mut host, KeyCode::F(5)).await;
+    assert!(fork_picker::draw(&mut host, 115, 24).contains("@review"));
+    press(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.composer.text(), "Read @docs/page @review ");
+    host.state.composer.clear();
+    type_into(&mut host.state, "Read @rev");
+    press(&mut host, KeyCode::F(5)).await;
+    assert!(fork_picker::draw(&mut host, 115, 24).contains("@review"));
+    host.state.composer.set_text("newer draft");
+    press(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.composer.text(), "newer draft");
+    unsubmitted(&host);
+    provider.shutdown();
+}

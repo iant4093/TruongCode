@@ -272,12 +272,16 @@ impl AppState {
         if self.user_shell == super::state::UserShell::Off {
             if !self.composer.rejected_setup {
                 self.composer.typed_goal = None;
+                let directory_path = self.accepts_directory_paste();
                 self.composer.typed_context = None;
                 self.composer.copy_intent = None;
                 if !self.view.paste_summary || !self.composer.reveal_matching_paste(&text) {
                     self.composer.insert_paste(&text);
                 }
                 self.discard_inline_credentials();
+                if directory_path {
+                    self.mark_directory_command(false);
+                }
             }
         } else {
             self.composer.insert_str(&text);

@@ -354,6 +354,7 @@ import { ShellComposer } from './components/ShellComposer';
 import { ForkOrigin } from './components/ForkOrigin';
 import { canOpenFork, FORK_DISCONNECTED, forgetFork, forkLinks, type ForkScope } from './lib/forkOrigin';
 import { displayedWorkerOwner, sameWorkerOwner, workerOwner, type WorkerOwner } from './lib/workerActivity';
+import { useWorkerLaunches } from './lib/workerLaunches';
 import { WorkerTranscript } from './components/WorkerTranscript';
 import {
   sameWorkerChoice, workerFamily, workerParentId, type WorkerChoice,
@@ -530,6 +531,7 @@ import {
   hasCommandOverrides,
   matchCustomCommandDraft,
 } from './lib/commands';
+import { advanceDirectoryIntent, type DirectoryEdit, type DirectoryIntent } from './lib/directoryIntent';
 import { normalizeProjectPath, sameProjectPath, shellBreadcrumb } from './lib/projects';
 import { latestProjectListing, listedOverview, type ProjectListing } from './lib/projectListing';
 import {
@@ -634,6 +636,7 @@ import { AttachmentFindKeymap } from './components/AttachmentFind';
 import { stepFindIndex } from './lib/find';
 import { createTranscriptScanner, type FindOverlayRect, type FindPoint, type FindPreview } from './lib/findDom';
 import { captureFindPosition, restoreFindPosition, type FindPosition } from './lib/findPosition';
+import { TranscriptPlaces } from './lib/transcriptPlace';
 import {
   HARD_MAX_OPEN_TABS,
   MAX_CLOSED_TABS,
@@ -854,6 +857,7 @@ import {
   isSessionUnread,
   loadSessionState,
   readSessionState,
+  saveCompletionMark,
   saveHomeRead,
   markSessionRead,
   markSessionUnread,
@@ -1358,6 +1362,7 @@ interface AppState {
   toasts: Toast[];
   followLatest: boolean;
   showJump: boolean;
+  transcriptFrame: number;
   /** Newest last. Older launches need verified metadata to become available. */
   closedTabs: ClosedTab[];
   closedWorkspaceIds: ReadonlyMap<string, string | null>;
@@ -1893,6 +1898,11 @@ function ownsWorkspaceStats(s: AppState, review: NonNullable<AppState['workspace
     created_at === (s.board.activeSession?.created_at ?? null);
 }
 
+function reduceTranscriptMotion(setting: UiPreferences['reduceMotion']) {
+  return setting === 'on' || (setting === 'system' && typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+}
+
 function workspacePanelOwner(s: AppState, view = s.view) {
   return JSON.stringify([s.composerOwner, s.preferences.activeTabId, s.board.workspacePath,
     s.board.activeSessionId, s.board.activeSession?.created_at, s.pendingSessionId, view]);
@@ -2178,6 +2188,7 @@ function initialAppState(): AppState {
     toasts: [],
     followLatest: true,
     showJump: false,
+    transcriptFrame: 0,
     closedTabs: loadClosedTabs(),
     closedWorkspaceIds: new Map(),
     closedMetadataReady: false,
@@ -2283,11 +2294,18 @@ export function App() {
   }, [permissionReplies, questionReplies, questionDrafts, secretReplies]);
   const pinRevision = useRef(0);
   const homeReadRevision = useRef(0);
+  // Only an automatic mark this window just added may be cleared on
+  // refocus. Never infer its origin from an existing unread bit.
+  const unseenCompletion = useRef<{
+    id: string; createdAt: number; owner: number; tab: string | null;
+    settled: boolean;
+  } | null>(null);
   const [sectionHistory] = useState(() => new TabSectionHistory());
   const [archiveHistory] = useState(() => new ArchiveHistory());
   const archiveToast = useRef<{ id: number; batch: ArchiveBatch; direction: SectionDirection } | null>(null);
   const archiveReplay = useRef<ArchiveBatch | null>(null);
   const sectionToast = useRef<{ token: number; id: number } | null>(null);
+  const [transcriptPlaces] = useState(() => new TranscriptPlaces());
   const [diagnosticHistory] = useState(() => new DiagnosticHistory());
   useEffect(() => () => diagnosticHistory.clear(), [diagnosticHistory]);
   const panelClosedAt = useRef<number | null>(null);
@@ -2337,6 +2355,7 @@ export function App() {
   const historyMarks = useRef<SavedMarks>(new Map());
   const contextRead = useRef<symbol | null>(null);
   const fileMentionEpoch = useRef(0);
+  const directoryIntent = useRef<DirectoryIntent | null>(null);
   const draftRead = useRef<AttachmentRead | null>(null);
   const update = useCallback((updater: (current: AppState) => AppState) => {
     let next = updater(ref.current);
@@ -2608,6 +2627,13 @@ export function App() {
     // Invalidate pending jumps synchronously, even on a round trip before paint.
     const promptOwnerChanged = changedOwner || previous.preferences.activeTabId !== next.preferences.activeTabId ||
       previous.board.activeSession?.created_at !== next.board.activeSession?.created_at;
+    if (promptOwnerChanged || previous.draft !== next.draft || previous.historyCursor !== next.historyCursor ||
+        previous.board.mode !== next.board.mode || previous.board.agent !== next.board.agent ||
+        previous.board.modelId !== next.board.modelId || previous.shellMode !== next.shellMode ||
+        next.view !== 'workbench' || next.pendingSessionId || next.workspaceBusy || next.navigating ||
+        (directoryIntent.current?.files && directoryIntent.current.files !== next.composerMenu?.files)) {
+      directoryIntent.current = null;
+    }
     if (promptOwnerChanged) {
       promptCursor.current = null;
       if (next.messageNavAnnouncement) next = { ...next, messageNavAnnouncement: null };
@@ -2690,6 +2716,22 @@ export function App() {
     } else if (previous.findOpen !== next.findOpen) {
       const hit = previous.findRects.find((rect) => rect.index === previous.findIndex);
       pendingFindPosition.current = captureFindPosition(scrollerRef.current, previous.followLatest, hit);
+    }
+    if (changedOwner || previous.view !== next.view ||
+        previous.board.activeSession?.created_at !== next.board.activeSession?.created_at ||
+        previous.board.activeSession?.parent_id !== next.board.activeSession?.parent_id) {
+      const scroller = scrollerRef.current;
+      if (transcriptPlaces.leave(previous.board, scroller, previous.followLatest)) {
+        // Chromium can deliver one final compositor delta even after an
+        // instant scroll. Only replace a scroller carrying that old motion.
+        refocusTranscript.current = !!scroller && document.activeElement === scroller;
+        next = { ...next, transcriptFrame: previous.transcriptFrame + 1 };
+      }
+      lastSessionKeyRef.current = null;
+    } else if (next.findOpen || next.messageNavAnnouncement?.turnId) {
+      transcriptPlaces.cancel();
+    } else if (next.pendingSessionId || next.workspaceBusy || (next.navigating && !previous.navigating) || next.followLatest) {
+      transcriptPlaces.cancelRestore();
     }
     if (next.quickMatch && (changedOwner || (!next.findOpen && !(next.paletteOpen && next.paletteMode === 'quick')))) {
       next = { ...next, quickMatch: undefined };
@@ -2867,6 +2909,13 @@ export function App() {
       : next.pendingDelete?.hiddenIds.includes(next.rejected.activeSessionId) ||
         workerParentId(next.board, next.rejected.activeSessionId) !== null)) {
       next = { ...next, rejected: null };
+    }
+    const unseen = unseenCompletion.current;
+    if (unseen && (changedOwner || next.preferences.activeTabId !== unseen.tab ||
+        next.view !== 'workbench' || next.pendingSessionId || next.navigating || next.workspaceBusy ||
+        next.pendingDelete?.hiddenIds.includes(unseen.id) || !next.sessionUi.unread.includes(unseen.id) ||
+        (next.board.streamingTurnId && next.board.streamingTurnId !== previous.board.streamingTurnId))) {
+      unseenCompletion.current = null;
     }
     if (next.tabFailures.length && (next.tabFailures !== previous.tabFailures ||
         next.sessionUi !== previous.sessionUi || next.pendingDelete !== previous.pendingDelete ||
@@ -3369,6 +3418,7 @@ export function App() {
   const wasEmptyThreadRef = useRef(false);
   const lastErrorNotifyAtRef = useRef(0);
   const scrollerRef = useRef<HTMLDivElement>(null);
+  const refocusTranscript = useRef(false);
   const promptCursor = useRef<PromptCursor | null>(null);
   const pendingPromptJump = useRef<symbol | null>(null);
   const artifactFocus = useRef<HTMLElement | null>(null);
@@ -3468,13 +3518,13 @@ export function App() {
   /** T72: Inspector's dock trigger + the single dock toggle (focus restore). */
   const inspectorTriggerRef = useRef<HTMLButtonElement | null>(null);
   const dockToggleRef = useRef<HTMLButtonElement | null>(null);
-  const reducedMotionRef = useRef(false);
   const lastTurnCountRef = useRef(0);
   const lastSessionKeyRef = useRef<string | null>(null);
   /** A one-shot in-place submit has already accounted for this exact
    * append. Advance the reader's count before the scroll effect observes
    * the new turn. No mode survives to a later request or a different chat. */
   function followAfterSubmit(s: AppState, inPlace = false, next: WorkbenchState = s.board) {
+    transcriptPlaces.cancel();
     if (inPlace) {
       if (sameComposerOrigin(s.board, next) && lastSessionKeyRef.current === (next.activeSessionId ?? '')) {
         lastTurnCountRef.current = next.turns.length;
@@ -3531,6 +3581,7 @@ export function App() {
   >(new Map());
   /** T56: bounded retry when a background-finish resync races the turn task. */
   const backgroundResyncTimerRef = useRef<number | null>(null);
+  const displayedResyncTimerRef = useRef<number | null>(null);
 
   // Handlers registered once on mount read the latest closures through this
   // ref (same pattern as the template apps' store actions).
@@ -3710,6 +3761,7 @@ export function App() {
     resyncInFlightRef.current = true;
     const beforeHandoff = handoffRevision.current;
     const beforeRefresh = ref.current;
+    const completion = unseenCompletion.current;
     const origin = beforeRefresh.board;
     const keepPromptFocus = document.activeElement?.matches('textarea.composer-input') === true;
     let resyncOk = true;
@@ -3778,6 +3830,10 @@ export function App() {
     // against a half-updated snapshot. If the refresh failed, the queue stays
     // visible for the user to resume rather than sending blind.
     if (resyncOk) {
+      if (completion && completion === unseenCompletion.current && applied && !ref.current.board.busy) {
+        completion.settled = true;
+        observeCompletion();
+      }
       settleAutoDrain();
     } else {
       pendingDrainRef.current = null;
@@ -5070,23 +5126,30 @@ export function App() {
 
   function consumeDirectoryCommand(cur: AppState): boolean {
     const path = directoryArgument(cur.draft);
-    if (path === undefined || matchCustomCommandDraft(cur.draft, cur.composerMenu?.commands ?? [])) {
-      return false;
+    if (path === undefined) return false;
+    const intent = directoryIntent.current;
+    const field = composeInput.target.current?.field;
+    if (intent?.authored !== 3 || (intent.files && intent.files !== cur.composerMenu?.files) ||
+        cur.historyCursor !== null || !field?.isConnected || field.value !== cur.draft ||
+        field.disabled || field.readOnly || field.dataset.composing || field.closest('[inert]')) {
+      pushToast('info', 'Type /cd directly, then type or paste a path, or choose a workspace folder.');
+      return true;
     }
+    if (matchCustomCommandDraft(cur.draft, cur.composerMenu?.commands ?? [])) return false;
     const sessionId = cur.board.activeSessionId;
     if (!sessionId || !cur.board.activeSession) {
       pushToast('info', 'Start a conversation before changing its directory.');
-    } else if (navigationLocked(cur) || cur.board.busy || cur.board.cancelling ||
+    } else if (!primaryComposerAvailable(cur) || cur.shellMode || cur.board.busy ||
       drainingRef.current || sendInFlightRef.current) {
       pushToast('info', 'Wait for this chat to become idle before using /cd.');
-    } else if (path === '' || (path && /[\r\n]/.test(path))) {
+    } else if (path === '' || hasCommandControl(cur.draft)) {
       pushToast('info', 'Use /cd <path> inside this workspace or /cd --reset.');
     } else {
       sendInFlightRef.current = true;
       void changeSessionDirectory(sessionId, cur.board.workspacePath, path).then((directory) => {
         const current = ref.current;
         if (!sameComposerOrigin(cur.board, current.board) || current.pendingSessionId !== null) return;
-        if (current.draft === cur.draft) handleDraftChange('');
+        if (current.draft === cur.draft && directoryIntent.current === intent) handleDraftChange('');
         pushToast('success', `Chat directory set to ${directory}`);
       }, (reason) => {
         if (sameComposerOrigin(cur.board, ref.current.board)) pushToast('error', describeError(reason));
@@ -7279,8 +7342,11 @@ export function App() {
     ) {
       return;
     }
-    if (Date.now() - lastResyncAtRef.current < 1500) return;
-    void resync();
+    if (Date.now() - lastResyncAtRef.current < 1500) {
+      observeCompletion();
+      return;
+    }
+    void resync(!!unseenCompletion.current);
   }
 
   // --- Streaming delta coalescer ------------------------------------------
@@ -8345,15 +8411,17 @@ export function App() {
         }
         // T31 unread (OpenCode's viewed watermark): a turn that finishes while
         // the user is not looking at the thread (Home/Search/Settings, or the
-        // window is hidden) leaves an unread mark; cancelled turns never do.
+        // window is hidden or unfocused) leaves an unread mark. Cancellation stays quiet.
         // Muted threads keep the mark but hide the dot (showsUnreadIndicator).
         if (
           cur.board.activeSessionId !== null &&
           event.session_id === cur.board.activeSessionId &&
+          runningIdsAtEvent.includes(event.session_id) &&
           shouldMarkUnreadOnTurnFinish({
             reason: event.reason,
             view: cur.view,
-            documentHidden: typeof document !== 'undefined' && document.hidden,
+            documentHidden: streamDocumentHidden(),
+            windowFocused: windowFocusedRef.current,
           })
         ) {
           markUnreadFor(event.session_id, failure);
@@ -8380,20 +8448,32 @@ export function App() {
         }
         void resyncAfterBackgroundFinish(event.session_id);
       } else {
-        const settled = resync(cur.board.streamingTurnId?.startsWith('handoff-'));
-        if (finishedOwnsBoard && event.reason === 'completed') {
-          // The turn receipt can trail the event by one refresh. Never
-          // refresh a new turn, a different display or a queued send here.
+        // The first snapshot can race release of the native run, including
+        // on failure and cancellation. Keep the verified failure until that
+        // refresh settles and allow at most one retry on the same display.
+        const ending = finishedOwnsBoard && runningIdsAtEvent.includes(event.session_id);
+        const settling = ending && failure && ref.current.tabFailures.includes(failure) ? failure : null;
+        if (settling) settlingFailures.current.add(settling);
+        const settled = resync(!!unseenCompletion.current || cur.board.streamingTurnId?.startsWith('handoff-'));
+        if (settling) void settled.finally(() => settlingFailures.current.delete(settling));
+        if (ending || (finishedOwnsBoard && event.reason === 'completed' && !cur.board.activeSessionId)) {
+          const sessionId = event.session_id;
+          const waiting = (s: AppState) => s.phase === 'ready' && s.board.busy &&
+            s.board.activeSessionId === sessionId && s.board.workspacePath === cur.board.workspacePath &&
+            (cur.board.activeSessionId === null || (s.composerOwner === cur.composerOwner &&
+              s.preferences.activeTabId === cur.preferences.activeTabId &&
+              s.board.activeSession?.created_at === cur.board.activeSession?.created_at)) &&
+            !s.board.streamingTurnId && !s.sendingTurnId && !pendingDrainRef.current &&
+            !s.pendingSessionId && !s.workspaceBusy && !s.navigating && !s.resyncing;
           void settled.then(() => {
             const after = ref.current;
-            if (!after.board.busy || after.board.activeSessionId !== event.session_id ||
-                after.board.streamingTurnId || pendingDrainRef.current) return;
-            window.setTimeout(() => {
+            if (!waiting(after)) return;
+            if (displayedResyncTimerRef.current !== null) window.clearTimeout(displayedResyncTimerRef.current);
+            displayedResyncTimerRef.current = window.setTimeout(() => {
+              displayedResyncTimerRef.current = null;
               const latest = ref.current;
-              if (latest.board.busy && !latest.board.streamingTurnId && !pendingDrainRef.current &&
-                  latest.board.activeSessionId === event.session_id && latest.composerOwner === after.composerOwner) {
-                void resync(true);
-              }
+              if (latest.composerOwner === after.composerOwner &&
+                  latest.preferences.activeTabId === after.preferences.activeTabId && waiting(latest)) void resync(true);
             }, 180);
           });
         }
@@ -10243,13 +10323,41 @@ export function App() {
     // A new completion can arrive for an already unread row during verification.
     homeReadRevision.current++;
     const cur = ref.current;
-    const sessionUi = markSessionUnread(cur.sessionUi, sessionId);
-    if (sessionUi !== cur.sessionUi) commitSessionUi(sessionUi);
+    const saved = saveCompletionMark(cur.sessionUi, sessionId, 'finish');
+    const sessionUi = saved ?? markSessionUnread(cur.sessionUi, sessionId);
+    if (saved && cur.view === 'workbench' && cur.board.activeSession?.id === sessionId &&
+        cur.board.activeSessionId === sessionId && !cur.pendingSessionId && !cur.navigating) {
+      unseenCompletion.current = {
+        id: sessionId, createdAt: cur.board.activeSession.created_at, owner: cur.composerOwner,
+        tab: cur.preferences.activeTabId, settled: false,
+      };
+    }
+    if (sessionUi !== cur.sessionUi) update((s) => ({ ...s, sessionUi }));
     if (failure) {
       update((s) => ({
         ...s, tabFailures: [...s.tabFailures.filter((item) => item.sessionId !== sessionId), failure],
       }));
     }
+  }
+
+  function observeCompletion() {
+    const stamp = unseenCompletion.current;
+    if (!stamp?.settled) return;
+    const cur = ref.current;
+    if (cur.composerOwner !== stamp.owner || cur.preferences.activeTabId !== stamp.tab ||
+        cur.board.activeSessionId !== stamp.id || cur.board.activeSession?.id !== stamp.id ||
+        cur.board.activeSession.created_at !== stamp.createdAt || !cur.sessionUi.unread.includes(stamp.id)) {
+      unseenCompletion.current = null;
+      return;
+    }
+    if (!windowFocusedRef.current || streamDocumentHidden() || !document.hasFocus() ||
+        cur.phase !== 'ready' || cur.view !== 'workbench' || cur.setupReconfigure ||
+        cur.board.busy || cur.resyncing || cur.pendingSessionId || cur.navigating ||
+        cur.workspaceBusy || cur.pendingDelete?.hiddenIds.includes(stamp.id) ||
+        document.querySelector('[aria-modal="true"]')) return;
+    unseenCompletion.current = null;
+    const sessionUi = saveCompletionMark(cur.sessionUi, stamp.id, 'view');
+    if (sessionUi) update((s) => ({ ...s, sessionUi }));
   }
 
   /**
@@ -10936,6 +11044,7 @@ export function App() {
       const removedIds = new Set(entry.hiddenIds);
       for (const id of survivors) removedIds.delete(id);
       const removed = [...removedIds];
+      transcriptPlaces.forget(workspace, removed);
       directSteers.clear(removedIds);
       syncWithdrawals();
       setSteerRecoveries(directSteers.recovery);
@@ -10968,13 +11077,13 @@ export function App() {
         clearDrainTimer();
       }
       lastResyncAtRef.current = Date.now();
-      lastTurnCountRef.current = 0;
-      lastSessionKeyRef.current = null;
       const activeNow = ref.current.board.activeSessionId;
       const activeRemoved = activeNow !== null && removedIds.has(activeNow);
       const navigatedHome = pendingDeleteHomeRef.current === entry.sessionId;
       pendingDeleteHomeRef.current = null;
       if (activeRemoved) {
+        lastTurnCountRef.current = 0;
+        lastSessionKeyRef.current = null;
         // The host picked the fallback (newest remaining top-level) or the
         // clean new-thread state; adopt its snapshot exactly like T6.2 did.
         const sameSession = (snapshot.session?.id ?? null) === activeNow;
@@ -11777,6 +11886,7 @@ export function App() {
         snapshot.busy,
         snapshot.running_session_id ?? null,
       );
+      if (search) transcriptPlaces.forget(snapshot.workspace_path, [sessionId]);
       // The native open has already switched workspaces. Keep its session
       // but discard the jump if the user changed the query while it loaded.
       const jump = search && ref.current.pendingSessionId === sessionId && search.current() &&
@@ -15683,6 +15793,7 @@ export function App() {
       return;
     }
     const board = stateFromSnapshot(snapshot, undefined, { fresh: true });
+    if (board.activeSessionId) transcriptPlaces.forget(board.workspacePath, [board.activeSessionId]);
     const nextDraft = draftForSession(board.activeSessionId);
     lastResyncAtRef.current = Date.now();
     lastTurnCountRef.current = 0;
@@ -16251,8 +16362,12 @@ export function App() {
   // new-thread bucket) and leaves history-browsing mode. History recall itself
   // updates only the visible draft, so the saved in-progress draft is never
   // overwritten until the user edits, sends, or switches sessions.
-  const handleDraftChange = useCallback((input: string, media?: MediaChange) => {
+  const handleDraftChange = useCallback((input: string, media?: MediaChange, edit?: DirectoryEdit) => {
     const current = ref.current;
+    if (edit && (edit.before !== current.draft || state.composerOwner !== current.composerOwner ||
+        state.preferences.activeTabId !== current.preferences.activeTabId ||
+        (edit.files && edit.files !== current.composerMenu?.files))) return;
+    const previous = directoryIntent.current;
     if (media && (state.composerOwner !== current.composerOwner ||
         media.draft !== current.draft || media.source !== current.pendingAttachments)) return;
     const command = setupCommand(input);
@@ -16268,7 +16383,9 @@ export function App() {
           pendingAttachments: media ? (input === next ? media.next : plainAttachments(media.next)) : s.pendingAttachments,
         },
     );
-  }, [update, state.composerOwner]);
+    directoryIntent.current = edit && input === next && ref.current.draft === next &&
+      current.composerOwner === ref.current.composerOwner ? advanceDirectoryIntent(previous, next, edit) : null;
+  }, [update, state.composerOwner, state.preferences.activeTabId]);
 
   /**
    * Replace the staged attachment list (composer picker/paste/drop/remove).
@@ -16727,6 +16844,8 @@ export function App() {
         historyDraft: '',
         focusSignal: s.focusSignal + 1,
       }));
+      directoryIntent.current = command.builtin && name === 'cd' && template === '/cd ' &&
+        ref.current.draft === template ? { authored: 3 } : null;
       return;
     }
     // Direct commands consume the slash text and keep the composer focused —
@@ -16878,10 +16997,7 @@ export function App() {
     update((s) => ({ ...s, messageNavAnnouncement: null, followLatest: true, showJump: false }));
     const el = scrollerRef.current;
     if (!el) return;
-    el.scrollTo({
-      top: el.scrollHeight,
-      behavior: reducedMotionRef.current ? 'auto' : 'smooth',
-    });
+    transcriptPlaces.latest(el, reduceTranscriptMotion(ref.current.preferences.reduceMotion));
   }
 
   // --- Remote control (T14) ------------------------------------------------
@@ -19249,6 +19365,11 @@ export function App() {
   const telemetry = useMemo(() => totalUsage(turns), [turns]);
   const diagnosticsCount = useMemo(() => countDiagnostics(board.diagnostics), [board.diagnostics]);
   const permissionRequest = currentPermission(board.permissions);
+  const workerLaunches = useWorkerLaunches(board,
+    state.phase === 'ready' && !state.setupReconfigure && !state.workspaceBusy && !state.navigating &&
+      !state.pendingSessionId && !state.resyncing && !permissionRequest && !state.questions.pending.length &&
+      !state.secretRequests.pending.length && !state.pendingDelete?.hiddenIds.includes(board.activeSessionId ?? '')
+      ? activeWorkers : null);
   const localShellRequest = state.shellMode && permissionRequest?.action === 'shell' &&
     permissionRequest.session_id === board.activeSessionId;
   const permissionId = permissionRequest?.id ?? null;
@@ -19304,6 +19425,7 @@ export function App() {
   useEffect(() => {
     const receive = (event: StorageEvent) => {
       if (event.key === null || event.key === SESSION_STATE_STORAGE_KEY) {
+        unseenCompletion.current = null;
         homeReadRevision.current++;
         syncPinLayout();
       }
@@ -19405,7 +19527,7 @@ export function App() {
       unread: state.sessionUi.unread.includes(tab.sessionId) && !muted,
     };
   });
-  const statusText = streamingLabel(board);
+  const statusText = streamingLabel(board, workerLaunches?.count);
   const messageNavOpen = state.messageNavSession !== null;
   const showMcpPicker = state.mcpPickerOpen && state.phase === 'ready' && !state.setupReconfigure &&
     permissionRequest === null && !state.secretRequests.pending.length && !state.questions.pending.length;
@@ -19811,13 +19933,17 @@ export function App() {
   // "Mark as unread" on the active thread stays visible until it is reopened.
   useEffect(() => {
     if (state.phase !== 'ready' || state.setupReconfigure) return;
-    if (state.view !== 'workbench') return;
+    if (state.view !== 'workbench' || !windowFocusedRef.current || streamDocumentHidden()) return;
     const activeId = state.board.activeSessionId;
     if (activeId === null) return;
     if (state.pendingDelete?.hiddenIds.includes(activeId)) return;
     clearSessionUnread(activeId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state.phase, state.view, state.board.activeSessionId, state.setupReconfigure]);
+
+  useEffect(() => {
+    if (!modalOpen) observeCompletion();
+  }, [modalOpen]);
 
   // T31: leaving the app (unmount/reload) only cancels the undo timer — nothing
   // was sent to the backend, so the pending thread is still there next launch.
@@ -19829,6 +19955,25 @@ export function App() {
     },
     [],
   );
+
+  // Restore before the normal new-chat auto-follow effect. Count the
+  // entire arriving snapshot, including output added while we were away.
+  useLayoutEffect(() => {
+    const current = ref.current;
+    const refocus = refocusTranscript.current;
+    refocusTranscript.current = false;
+    if (state.phase !== 'ready' || state.setupReconfigure || state.view !== 'workbench' ||
+        current.composerOwner !== state.composerOwner || current.view !== state.view) return;
+    if (refocus && document.activeElement === document.body) scrollerRef.current?.focus({ preventScroll: true });
+    const explicit = current.findOpen || !!current.messageNavAnnouncement || !!pendingPromptJump.current;
+    if (transcriptPlaces.enter(current.board, scrollerRef.current, explicit, () => ref.current.board)) {
+      lastSessionKeyRef.current = current.board.activeSessionId;
+      lastTurnCountRef.current = current.board.turns.length;
+      handleScroll();
+    }
+    return () => transcriptPlaces.cancel();
+  }, [state.phase, state.view, state.setupReconfigure, state.composerOwner, board.workspacePath,
+    board.activeSessionId, board.activeSession?.created_at, board.activeSession?.parent_id, transcriptPlaces, handleScroll]);
 
   useLayoutEffect(() => {
     const position = pendingFindPosition.current;
@@ -19967,11 +20112,7 @@ export function App() {
     if (arriving?.visible) return;
     const max = Math.max(0, scroller.scrollHeight - height);
     const target = Math.min(max, Math.max(0, center - height / 2));
-    const reduce =
-      state.preferences.reduceMotion === 'on' ||
-      (state.preferences.reduceMotion === 'system' &&
-        typeof window.matchMedia === 'function' &&
-        window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    const reduce = reduceTranscriptMotion(state.preferences.reduceMotion);
     try {
       scroller.scrollTo({ top: target, behavior: arriving || reduce ? 'auto' : 'smooth' });
     } catch {
@@ -20104,7 +20245,8 @@ export function App() {
   // the reader's current scroll position when following is paused.
   useEffect(() => {
     const current = ref.current;
-    if (current.phase !== 'ready') return;
+    if (current.phase !== 'ready' || current.view !== 'workbench' || current.setupReconfigure ||
+        current.composerOwner !== state.composerOwner || current.view !== state.view) return;
     const sessionKey = current.board.activeSessionId ?? '';
     const turnCount = current.board.turns.length;
     const switched = sessionKey !== lastSessionKeyRef.current;
@@ -20122,14 +20264,15 @@ export function App() {
       );
     }
     if (follow) {
+      const scroller = scrollerRef.current;
       queueMicrotask(() => {
-        const scroller = scrollerRef.current;
-        if (scroller && ref.current.followLatest) {
+        if (scroller && scroller === scrollerRef.current && ref.current.composerOwner === current.composerOwner &&
+            ref.current.followLatest) {
           scroller.scrollTop = scroller.scrollHeight;
         }
       });
     }
-  }, [contentRevision, board.activeSessionId, state.view, state.phase, update]);
+  }, [contentRevision, board.activeSessionId, state.composerOwner, state.view, state.phase, update]);
 
   // Late layout changes (Shiki highlight swap, wrapped diff rows) must keep
   // the transcript pinned while follow mode is on.
@@ -20139,13 +20282,13 @@ export function App() {
     if (!content || typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(() => {
       const scroller = scrollerRef.current;
-      if (scroller && ref.current.followLatest) {
+      if (scroller && scrollContentRef.current === content && ref.current.followLatest) {
         scroller.scrollTop = scroller.scrollHeight;
       }
     });
     observer.observe(content);
     return () => observer.disconnect();
-  }, [state.phase, state.view]);
+  }, [state.phase, state.view, state.composerOwner]);
 
   // While a modal is open the app frame is inert, so the browser blurs the
   // previously focused control. A reader behind the approval remains modal
@@ -20252,8 +20395,6 @@ export function App() {
     let unlistenMcpCatalog: (() => void) | null = null;
     let unlistenWorkspaceFiles: (() => void) | null = null;
 
-    reducedMotionRef.current = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-
     const mediaQuery = window.matchMedia('(max-width: 1259px)');
     const applyNarrow = () => {
       const next = mediaQuery.matches;
@@ -20282,6 +20423,10 @@ export function App() {
       const hidden = streamDocumentHidden();
       if (hidden) windowFocusedRef.current = false;
       deltaCoalescerRef.current?.setHidden(hidden);
+      if (!hidden && document.hasFocus()) {
+        windowFocusedRef.current = true;
+        if (unseenCompletion.current) actionsRef.current.handleWindowFocus();
+      }
     };
     // System colour scheme follows the OS live (resolvedScheme attr drives CSS).
     const schemeQuery =
@@ -20476,6 +20621,10 @@ export function App() {
       if (backgroundResyncTimerRef.current !== null) {
         window.clearTimeout(backgroundResyncTimerRef.current);
         backgroundResyncTimerRef.current = null;
+      }
+      if (displayedResyncTimerRef.current !== null) {
+        window.clearTimeout(displayedResyncTimerRef.current);
+        displayedResyncTimerRef.current = null;
       }
     };
   }, [update]);
@@ -21617,6 +21766,7 @@ export function App() {
                   />
                 )}
                 <div
+                  key={state.transcriptFrame}
                   ref={scrollerRef}
                   className="workbench-scroll"
                   onScroll={handleScroll}
@@ -21633,6 +21783,7 @@ export function App() {
                           key={state.composerOwner + ':' + (turn.renderKey ?? turn.id)}
                           turn={turn}
                           appViews={previewTurn === turn ? appViews : undefined}
+                          activeLaunches={workerLaunches?.groups.get(turn)}
                           navigationTarget={state.messageNavAnnouncement?.sessionId === board.activeSessionId &&
                             state.messageNavAnnouncement?.turnId === turn.id}
                           selectedTool={toolSelected && turn.tools.includes(toolSelected) ? toolSelected : undefined}

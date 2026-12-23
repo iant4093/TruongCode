@@ -302,6 +302,8 @@ async fn resolves_the_at_mention_token_and_the_skill_prefix() {
 
     for (input, expected_target) in [
         ("@release-notes", "skill:release-notes"),
+        ("@release-notes,", "skill:release-notes"),
+        ("@release-notes.)", "skill:release-notes"),
         ("  @release-notes  ", "skill:release-notes"),
         ("skill:release-notes", "skill:release-notes"),
         ("@skill:release-notes", "skill:release-notes"),
@@ -999,4 +1001,43 @@ async fn standalone_skill_does_not_offer_its_neighbors_or_request_their_director
     assert!(!result.content.contains("other.md"));
     assert_eq!(requests.recorded().len(), 1);
     assert_eq!(requests.recorded()[0].target, "skill:notes");
+}
+
+#[tokio::test]
+async fn mention_punctuation_never_beats_exact_identity_or_relaxes_permissions() {
+    let temp = TempDir::new().unwrap();
+    let tool = SkillTool::new(vec![
+        skill(temp.path(), "tag", "Short", None, "short body"),
+        skill(temp.path(), "tag.", "Literal", None, "literal body"),
+    ]);
+    let (ctx, requests) = allow_context(&temp);
+    let output = tool.execute(json!({"id":"@tag."}), &ctx).await.unwrap();
+    assert!(output.content.contains("literal body"));
+    assert_eq!(requests.recorded()[0].target, "skill:tag.");
+    for raw in [
+        "tag,",
+        "person@tag,",
+        "@tag/path",
+        "@TAG,",
+        "@@tag!",
+        "@tag/..",
+        "(@tag)",
+        "@tag, @tag",
+    ] {
+        assert!(
+            matches!(
+                tool.execute(json!({"id":raw}), &ctx).await,
+                Err(ToolError::NotFound(_))
+            ),
+            "{raw}"
+        );
+    }
+    assert_eq!(requests.recorded().len(), 1);
+    let requester = StubPermissionRequester::deny();
+    let denied = context(&temp, requester.clone(), AgentMode::Build);
+    assert!(matches!(
+        tool.execute(json!({"id":"@tag!"}), &denied).await,
+        Err(ToolError::PermissionDenied { .. })
+    ));
+    assert_eq!(requester.recorded()[0].target, "skill:tag");
 }

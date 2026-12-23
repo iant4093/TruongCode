@@ -9,7 +9,8 @@ import { enqueuePrompt, loadQueueStore, queueForSession, saveQueueStore } from '
 import { loadPreferences, PREFS_STORAGE_KEY, type UiPreferences } from '../lib/preferences';
 import { paletteSettings } from '../lib/settingsSearch';
 import {
-  SESSION_ID, CHILD_SESSION_ID, assistantMessage, session, snapshot, textPart, userMessage,
+  SESSION_ID, SESSION_ID_2, CHILD_SESSION_ID, MESSAGE_ID, MESSAGE_ID_2, NOW,
+  assistantMessage, session, snapshot, textPart, userMessage,
 } from './fixtures';
 
 const bridge = vi.hoisted(() => ({
@@ -804,4 +805,113 @@ it('changes a whole activity preset in one edit and persists a custom preference
   expect(select('Shell commands').value).toBe('grouped');
   await click('.settings-back-link');
   expect((get('.composer-input') as HTMLTextAreaElement).value).toBe('Keep this local text');
+});
+
+async function readerTabs() {
+  const chats = [session(), session({ id: SESSION_ID_2, title: 'Other chat' })];
+  const detail = (index: number) => {
+    const selected = chats[index]!;
+    return snapshot({
+      session: selected, sessions: chats,
+      messages: [
+        userMessage(MESSAGE_ID, request, NOW, selected.id),
+        assistantMessage(MESSAGE_ID_2, [textPart('Saved answer')], NOW + 1, selected.id),
+      ],
+    });
+  };
+  displayed = detail(0);
+  const reload = detail(0);
+  reload.messages.push(userMessage('cccccccc-cccc-4ccc-8ccc-cccccccccccc', 'Added while away', NOW + 2));
+  const fallback = bridge.invoke.getMockImplementation()!;
+  bridge.invoke.mockImplementation(async (name, args) => {
+    if (name === 'load_session') return args.sessionId === SESSION_ID ? reload : detail(1);
+    return fallback(name, args);
+  });
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+    openTabs: chats.map((chat, index) => ({ id: 'tab-' + index, sessionId: chat.id })),
+    activeTabId: 'tab-0', scrollToBottomOnSubmit: true, reduceMotion: 'off',
+  }));
+  await act(async () => root.render(createElement(App)));
+}
+
+it('restores the reply offset in each tab after more messages arrive, then follows an explicit send', async () => {
+  await readerTabs();
+  const scroller = get('.workbench-scroll');
+  Object.defineProperties(scroller, {
+    clientHeight: { value: 360 }, scrollHeight: { value: 1840 },
+  });
+  scroller.getBoundingClientRect = () => new DOMRect(20, 30, 640, 360);
+  const row = (y: number, size: number) => new DOMRect(20, 30 + y - scroller.scrollTop, 640, size);
+  const original = HTMLElement.prototype.getBoundingClientRect;
+  const layout = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+    .mockImplementation(function (this: HTMLElement) {
+      const turn = this.closest('[data-turn-id]');
+      if (!turn) return original.call(this);
+      const promptHeight = scroller.querySelectorAll('[data-turn-id]').length === 1 ? 250 : 480;
+      const start = turn.previousElementSibling ? 1320 : 0;
+      if (this === turn) return row(start, promptHeight + 820);
+      if (this.classList.contains('turn-request-row')) return row(start, promptHeight);
+      if (this.classList.contains('turn-response')) return row(start + promptHeight, 820);
+      return original.call(this);
+    });
+  const visit = (index: number) => click('[role="tab"][data-tab-id="tab-' + index + '"]');
+  const read = (top: number) => act(async () => {
+    scroller.scrollTop = top;
+    scroller.dispatchEvent(new Event('scroll'));
+  });
+  try {
+    await read(280);
+    await visit(1);
+    expect(scroller.scrollTop).toBe(1840);
+    await read(450);
+    await visit(0);
+    expect(scroller.textContent).toContain('Added while away');
+    expect(scroller.scrollTop).toBe(510);
+    expect(get('.jump-latest')).toBeTruthy();
+    await visit(1);
+    expect(scroller.scrollTop).toBe(450);
+    await type('.composer-input', 'Continue');
+    await key('Enter', {}, get('.composer-input'));
+    expect(scroller.scrollTop).toBe(1840);
+    expect(get('.jump-latest')).toBeNull();
+  } finally {
+    layout.mockRestore();
+  }
+});
+
+it.each([
+  ['on', false, 'auto'],
+  ['off', true, 'smooth'],
+  ['system', true, 'auto'],
+  ['system', false, 'smooth'],
+] as const)('honors reduced motion %s (system %s) when returning to the latest turn', async (reduceMotion, reduced, behavior) => {
+  await mount({ reduceMotion });
+  vi.stubGlobal('matchMedia', () => ({ matches: reduced, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+  const scroll = get('.workbench-scroll');
+  Object.defineProperties(scroll, { scrollHeight: { value: 1000 }, clientHeight: { value: 300 } });
+  const move = scroll.scrollTo = vi.fn();
+  await act(async () => { scroll.scrollTop = 180; scroll.dispatchEvent(new Event('scroll')); });
+  await click('.jump-latest');
+  expect(move).toHaveBeenCalledWith({ top: 1000, behavior });
+});
+
+it('isolates a final native animation frame if the user switches tabs during Jump to latest', async () => {
+  await readerTabs();
+  const source = get('.workbench-scroll');
+  Object.defineProperties(source, { scrollHeight: { value: 1000 }, clientHeight: { value: 300 } });
+  const move = source.scrollTo = vi.fn();
+  await act(async () => { source.scrollTop = 150; source.dispatchEvent(new Event('scroll')); });
+  await click('.jump-latest');
+  expect(move).toHaveBeenCalledWith({ top: 1000, behavior: 'smooth' });
+  await act(async () => { source.scrollTop = 280; source.dispatchEvent(new Event('scroll')); });
+  await click('[role="tab"][data-tab-id="tab-1"]');
+  const target = get('.workbench-scroll');
+  expect(target).not.toBe(source);
+  expect(source.isConnected).toBe(false);
+  expect(move).toHaveBeenLastCalledWith({ top: 280, behavior: 'instant' });
+  await act(async () => { source.scrollTop = 312; source.dispatchEvent(new Event('scroll')); });
+  expect(get('.jump-latest')).toBeNull();
+  await click('[role="tab"][data-tab-id="tab-0"]');
+  expect(get('.workbench-scroll')).toBe(target);
+  expect(get('.jump-latest')).toBeNull();
 });

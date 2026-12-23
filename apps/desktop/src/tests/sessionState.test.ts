@@ -24,6 +24,7 @@ import {
   markSessionUnread,
   orderPinnedFirst,
   parseSessionState,
+  saveCompletionMark,
   saveSessionState,
   shouldMarkUnreadOnTurnFinish,
   showsUnreadIndicator,
@@ -342,7 +343,62 @@ describe('showsUnreadIndicator / isSessionSilenced', () => {
   });
 });
 
+describe('automatic completion marks', () => {
+  const key = SESSION_STATE_STORAGE_KEY;
+
+  it('adds to current storage, preserving unrelated marks, mute, pin and unknown fields', () => {
+    const other = { muted: ['current'], pinned: ['a'], future: true, unread: ['other'] };
+    const storage = memoryStorage({ [key]: JSON.stringify(other) });
+    const marked = saveCompletionMark(ui(), 'current', 'finish', storage)!;
+    expect(marked.unread).toEqual(['other', 'current']);
+    expect(JSON.parse(storage.data[key]!)).toEqual({ ...other, unread: marked.unread });
+    expect(saveCompletionMark(marked, 'current', 'view', storage)?.unread).toEqual(['other']);
+    expect(JSON.parse(storage.data[key]!)).toEqual(other);
+  });
+
+  it('cannot claim a prior manual mark or erase an intervening concurrent edit', () => {
+    const before = ui({ unread: ['manually'] });
+    const storage = memoryStorage({ [key]: JSON.stringify(before) });
+    expect(saveCompletionMark(before, 'manually', 'finish', storage)).toBeNull();
+    expect(saveCompletionMark(ui(), 'manually', 'finish', storage)).toBeNull();
+    const marked = saveCompletionMark(before, 'target', 'finish', storage)!;
+    const changed = JSON.stringify({ unread: ['manually', 'target', 'other'] });
+    storage.data[key] = changed;
+    expect(saveCompletionMark(marked, 'target', 'view', storage)).toBeNull();
+    expect(storage.data[key]).toBe(changed);
+    expect(saveCompletionMark(ui(), 'target', 'view', storage)).toBeNull();
+    expect(saveCompletionMark(ui({ unread: ['local'] }), 'new', 'finish', storage)).toBeNull();
+    expect(storage.data[key]).toBe(changed);
+  });
+
+  it('declines malformed or unavailable state and rechecks before writing', () => {
+    for (const raw of ['{', 'null', '{"unread":null}', '{"unread":["a","a"]}', '{"unread":[" a"]}']) {
+      const storage = memoryStorage({ [key]: raw });
+      expect(saveCompletionMark(ui(), 'target', 'finish', storage)).toBeNull();
+      expect(storage.data[key]).toBe(raw);
+    }
+    expect(saveCompletionMark(ui(), 'target', 'finish', null)).toBeNull();
+    let reads = 0, writes = 0;
+    expect(saveCompletionMark(ui(), 'target', 'finish', {
+      getItem: () => reads++ ? '{"unread":["other"]}' : null,
+      setItem: () => { ++writes; },
+    })).toBeNull();
+    expect(writes).toBe(0);
+    expect(saveCompletionMark(ui({ unread: ['target'] }), 'target', 'view', {
+      getItem: () => '{"unread":["target"]}',
+      setItem: () => { throw new Error('Quota'); },
+    })).toBeNull();
+  });
+});
+
 describe('shouldMarkUnreadOnTurnFinish', () => {
+  it('treats a visible window behind another app as inactive, except on cancellation', () => {
+    const route = { view: 'workbench', documentHidden: false, windowFocused: false };
+    expect(shouldMarkUnreadOnTurnFinish({ ...route, reason: 'error' })).toBe(true);
+    expect(shouldMarkUnreadOnTurnFinish({ ...route, reason: 'completed' })).toBe(true);
+    expect(shouldMarkUnreadOnTurnFinish({ ...route, reason: 'cancelled' })).toBe(false);
+    expect(shouldMarkUnreadOnTurnFinish({ ...route, windowFocused: true, reason: 'completed' })).toBe(false);
+  });
   it('marks a non-cancelled turn unread only when the thread is not being viewed', () => {
     expect(shouldMarkUnreadOnTurnFinish({ reason: 'completed', view: 'home', documentHidden: false })).toBe(true);
     expect(shouldMarkUnreadOnTurnFinish({ reason: 'completed', view: 'search', documentHidden: false })).toBe(true);

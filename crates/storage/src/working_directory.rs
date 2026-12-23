@@ -4,7 +4,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::repository::{SqliteRepository, StorageError};
+use crate::repository::{
+    read_approvals, select_session, ApprovalRecord, SessionRecord, SqliteRepository, StorageError,
+};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use uuid::Uuid;
 
@@ -167,6 +169,53 @@ fn record_directory(
     Ok(count == 1)
 }
 
+fn effective_directory(
+    db: &Connection,
+    session: Uuid,
+    workspace: &str,
+) -> Result<Option<String>, StorageError> {
+    if db.is_readonly(rusqlite::MAIN_DB)? && !db.table_exists(None, "session_cwd")? {
+        return Ok(None);
+    }
+    if !db.is_readonly(rusqlite::MAIN_DB)? || db.table_exists(None, "session_manual_cwd")? {
+        if let Some(manual) = db.query_row(
+            "SELECT c.directory FROM session_manual_cwd c JOIN sessions s ON c.session_id=s.id
+             WHERE c.session_id=?1 AND c.workspace=?2 AND s.workspace_path=c.workspace AND s.parent_id IS NULL",
+            params![session.to_string(), workspace],
+            |row| row.get(0),
+        ).optional()? {
+            return Ok(Some(manual));
+        }
+    }
+    // Start with this session's small set of directory changes. Otherwise
+    // SQLite can walk the entire transcript backwards on every step when
+    // no cd was ever issued.
+    Ok(db
+        .query_row(
+            "SELECT c.directory FROM session_cwd c
+             JOIN sessions s ON s.id=c.session_id AND s.workspace_path=c.workspace
+             CROSS JOIN messages m ON m.id=c.caller AND m.session_id=s.id AND m.role='assistant'
+             WHERE c.session_id=?1 AND c.workspace=?2 ORDER BY m.seq DESC LIMIT 1",
+            params![session.to_string(), workspace],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+fn write_manual_directory(
+    db: &Connection,
+    session: Uuid,
+    workspace: &str,
+    directory: &str,
+) -> Result<bool, StorageError> {
+    Ok(db.execute(
+        "INSERT INTO session_manual_cwd(session_id,workspace,directory)
+         SELECT id,workspace_path,?3 FROM sessions WHERE id=?1 AND workspace_path=?2 AND parent_id IS NULL
+         ON CONFLICT(session_id) DO UPDATE SET directory=excluded.directory,workspace=excluded.workspace",
+        params![session.to_string(), workspace, directory],
+    )? == 1)
+}
+
 impl SqliteRepository {
     /// The latest directory, relative to this workspace. The explicit reset
     /// marker `.` distinguishes a reset from inheriting a launch directory.
@@ -176,32 +225,7 @@ impl SqliteRepository {
         workspace: &str,
     ) -> Result<Option<String>, StorageError> {
         let db = self.lock()?;
-        if db.is_readonly(rusqlite::MAIN_DB)? && !db.table_exists(None, "session_cwd")? {
-            return Ok(None);
-        }
-        if !db.is_readonly(rusqlite::MAIN_DB)? || db.table_exists(None, "session_manual_cwd")? {
-            if let Some(manual) = db.query_row(
-                "SELECT c.directory FROM session_manual_cwd c JOIN sessions s ON c.session_id=s.id
-                 WHERE c.session_id=?1 AND c.workspace=?2 AND s.workspace_path=c.workspace AND s.parent_id IS NULL",
-                params![session.to_string(), workspace],
-                |row| row.get(0),
-            ).optional()? {
-                return Ok(Some(manual));
-            }
-        }
-        // Start with this session's small set of directory changes. Otherwise
-        // SQLite can walk the entire transcript backwards on every step when
-        // no cd was ever issued.
-        Ok(db
-            .query_row(
-                "SELECT c.directory FROM session_cwd c
-                 JOIN sessions s ON s.id=c.session_id AND s.workspace_path=c.workspace
-                 CROSS JOIN messages m ON m.id=c.caller AND m.session_id=s.id AND m.role='assistant'
-                 WHERE c.session_id=?1 AND c.workspace=?2 ORDER BY m.seq DESC LIMIT 1",
-                params![session.to_string(), workspace],
-                |row| row.get(0),
-            )
-            .optional()?)
+        effective_directory(&db, session, workspace)
     }
 
     /// Set a user-selected, already permission-checked directory without
@@ -213,12 +237,49 @@ impl SqliteRepository {
         directory: &str,
     ) -> Result<bool, StorageError> {
         let db = self.lock()?;
-        Ok(db.execute(
-            "INSERT INTO session_manual_cwd(session_id,workspace,directory)
-             SELECT id,workspace_path,?3 FROM sessions WHERE id=?1 AND workspace_path=?2 AND parent_id IS NULL
-             ON CONFLICT(session_id) DO UPDATE SET directory=excluded.directory,workspace=excluded.workspace",
-            params![session.to_string(), workspace, directory],
-        )? == 1)
+        write_manual_directory(&db, session, workspace, directory)
+    }
+
+    /// Apply an explicit navigation only if the same primary chat, agent
+    /// and effective folder still own it. The final physical folder and
+    /// policy check runs under the writer reservation and must not acquire
+    /// the repository or wait on any application lock. Supply approvals
+    /// here so another client cannot publish a newer denial between the
+    /// last check and the write.
+    pub fn set_manual_directory_if_current(
+        &self,
+        owner: &SessionRecord,
+        agent: Option<&str>,
+        prior: Option<&str>,
+        directory: &str,
+        check: impl FnOnce(&[ApprovalRecord]) -> bool,
+    ) -> Result<bool, StorageError> {
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let id = owner.id;
+        let Some(row) = select_session(&tx, id)? else {
+            return Ok(false);
+        };
+        if owner.parent_id.is_some()
+            || row.parent_id.is_some()
+            || row.created_at != owner.created_at
+            || row.workspace_path != owner.workspace_path
+            || row.mode != owner.mode
+            || row.model_id != owner.model_id
+            || crate::session_agents::get_agent(&tx, id)?.as_deref() != agent
+            || effective_directory(&tx, id, &owner.workspace_path)?.as_deref() != prior
+            || tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_archives WHERE session_id=?1 AND archived=1)",
+                [id.to_string()],
+                |r| r.get::<_, bool>(0),
+            )?
+            || !check(&read_approvals(&tx, &owner.workspace_path)?)
+        {
+            return Ok(false);
+        }
+        let written = write_manual_directory(&tx, id, &owner.workspace_path, directory)?;
+        tx.commit()?;
+        Ok(written)
     }
 
     /// Bind a change to its invoking assistant in the same workspace. Return
@@ -438,6 +499,71 @@ mod tests {
             repo.session_directory(session, "/work").unwrap().as_deref(),
             expected
         );
+    }
+
+    #[test]
+    fn manual_navigation_checks_owner_and_latest_effective_folder_under_writer_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("session.db");
+        let db = SqliteRepository::open(&file).unwrap();
+        let other = SqliteRepository::open(&file).unwrap();
+        let owner = db
+            .create_session(&NewSession::new("/work", "model"))
+            .unwrap();
+        let id = owner.id;
+        let save = |expected: Option<&str>| {
+            db.set_manual_directory_if_current(&owner, None, expected, "chosen", |_| true)
+                .unwrap()
+        };
+        assert!(other.set_manual_directory(id, "/work", "newer").unwrap());
+        assert!(!save(None));
+        assert_directory(&db, id, Some("newer"));
+        navigate(&other, id, "agent");
+        assert!(!save(Some("newer")));
+        assert_directory(&db, id, Some("agent"));
+        other.set_session_archived(id, true).unwrap();
+        assert!(!save(Some("agent")));
+        other.set_session_archived(id, false).unwrap();
+        other.set_session_agent(id, Some("worker")).unwrap();
+        assert!(!save(Some("agent")));
+        other.set_session_agent(id, None).unwrap();
+        let mut changed = owner.clone();
+        changed.created_at -= 1;
+        assert!(!db
+            .set_manual_directory_if_current(&changed, None, Some("agent"), "wrong", |_| true)
+            .unwrap());
+        assert!(!db
+            .set_manual_directory_if_current(&owner, None, Some("agent"), "wrong", |_| false)
+            .unwrap());
+        assert_directory(&db, id, Some("agent"));
+        let deny = other
+            .upsert_approval(
+                "/work",
+                opencode_core::PermissionAction::Read,
+                "/work/secret",
+                opencode_core::PermissionEffect::Deny,
+            )
+            .unwrap();
+        let rival = Connection::open(&file).unwrap();
+        rival.busy_timeout(Duration::ZERO).unwrap();
+        assert!(db
+            .set_manual_directory_if_current(&owner, None, Some("agent"), ".", |rules| {
+                assert_eq!(rules, std::slice::from_ref(&deny));
+                // Probe a different connection with no busy wait. A deferred
+                // transaction would allow this writer to acquire the database.
+                let err = rival.execute_batch("BEGIN IMMEDIATE").unwrap_err();
+                assert_eq!(
+                    err.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy)
+                );
+                true
+            })
+            .unwrap());
+        assert_directory(&other, id, Some("."));
+        assert!(!save(None));
+        assert!(save(Some(".")));
+        assert_directory(&other, id, Some("chosen"));
+        assert_eq!(other.load_messages(id).unwrap().len(), 2);
     }
 
     #[test]

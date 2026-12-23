@@ -68,7 +68,7 @@ pub use move_session::SessionMoveReview;
 pub use recording_export::SessionExportHistory;
 pub use request_draft::ReviewedRequest;
 pub use runner_store::ChangeGuard;
-pub use search_projection::{RecordingSearch, SearchBudget, SearchField};
+pub use search_projection::{RecordingSearch, SavedText, SearchBudget, SearchField};
 pub use session_delete::{DeleteReplacement, SessionDeleteReview};
 pub use timeline_projection::TimelineProjection;
 pub use tool_changes::{SavedChangeKey, SavedToolChange};
@@ -1209,6 +1209,23 @@ impl ApprovalRecord {
     }
 }
 
+/// Read the same ordered approvals through either an ordinary connection
+/// or a transaction reserving a specific local operation.
+pub(crate) fn read_approvals(
+    connection: &Connection,
+    workspace_path: &str,
+) -> Result<Vec<ApprovalRecord>, StorageError> {
+    let mut statement = connection.prepare(
+        "SELECT id, workspace_path, action, pattern, effect, created_at \
+             FROM permission_approvals \
+             WHERE workspace_path = ?1 ORDER BY created_at ASC, rowid ASC",
+    )?;
+    let rows = statement
+        .query_map(params![workspace_path], raw_approval)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter().map(RawApproval::into_record).collect()
+}
+
 impl SqliteRepository {
     /// Create or update the approval keyed by `(workspace_path, action, pattern)`.
     ///
@@ -1255,15 +1272,7 @@ impl SqliteRepository {
         workspace_path: &str,
     ) -> Result<Vec<ApprovalRecord>, StorageError> {
         let connection = self.lock()?;
-        let mut statement = connection.prepare(
-            "SELECT id, workspace_path, action, pattern, effect, created_at \
-             FROM permission_approvals \
-             WHERE workspace_path = ?1 ORDER BY created_at ASC, rowid ASC",
-        )?;
-        let rows = statement
-            .query_map(params![workspace_path], raw_approval)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows.into_iter().map(RawApproval::into_record).collect()
+        read_approvals(&connection, workspace_path)
     }
 
     /// Delete the approval keyed by `(workspace_path, action, pattern)`.

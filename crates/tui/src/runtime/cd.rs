@@ -4,12 +4,16 @@
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use super::user_shell::{DirectoryAccess, PreparedDirectory};
 use async_trait::async_trait;
 use opencode_core::{
     normalize_path, PermissionAction, Tool, ToolContext, ToolDefinition, ToolError, ToolOutput,
 };
-use opencode_storage::repository::SqliteRepository;
-use opencode_tools::{path_guard::guard_workspace_path, read::instructions};
+use opencode_storage::repository::{SessionRecord, SqliteRepository};
+use opencode_tools::{
+    path_guard::{guard_workspace_path, DenyFilter, GuardedPath},
+    read::instructions,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -91,7 +95,7 @@ impl Tool for ChangeDirectory {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        change_directory(&self.0, args, ctx, false).await
+        change_directory(&self.0, args, ctx).await
     }
 }
 
@@ -114,29 +118,23 @@ impl super::Runtime {
     pub fn prepare_directory_change(
         &self,
         runner: &opencode_core::agent::AgentRunner,
-        session: Uuid,
+        owner: &SessionRecord,
+        agent: Option<&str>,
         path: Option<String>,
-    ) -> Result<
-        impl std::future::Future<Output = Result<String, ToolError>> + Send + 'static,
-        &'static str,
-    > {
+    ) -> Result<PreparedDirectory, &'static str> {
+        let session = owner.id;
         let config = runner.config();
-        if config.session_id != session
-            || config.workspace_root != self.workspace_root
-            || runner.is_cancelled()
-            || !config.tools.iter().any(|t| t.name() == "cd")
-        {
+        if !config.tools.iter().any(|t| t.name() == "cd") {
             return Err("The active agent does not expose the cd tool.");
         }
-        let repo = self.repository.clone();
-        let working_dir = match current(&repo, session, &config.workspace_root, &config.working_dir)
-        {
-            Ok(dir) => dir,
-            Err(_) if path.as_ref().is_none_or(|p| Path::new(p).is_absolute()) => {
-                config.workspace_root.clone()
-            }
-            Err(_) => return Err("The current directory is unavailable. Use /cd --reset."),
-        };
+        let recovery = path.as_ref().is_none_or(|p| Path::new(p).is_absolute());
+        let (source, working_dir) = self.local_access(
+            runner,
+            owner,
+            agent,
+            recovery,
+            "The current directory is unavailable. Use /cd --reset.",
+        )?;
         let ctx = ToolContext {
             session_id: session,
             message_id: Uuid::new_v4(),
@@ -151,18 +149,45 @@ impl super::Runtime {
             permission_requester: config.permission_requester.clone(),
             events: config.events.clone(),
         };
-        Ok(async move {
-            let args = json!({"path":path});
-            let output = tokio::select! {
-                biased;
-                _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
-                result = change_directory(&repo, args, &ctx, true) => result?,
+        // Pin before the first permission wait, including for aliases.
+        // Only directory identity is inspected. Reading the folder still
+        // requires the normal logical and canonical permission checks.
+        let pending = path
+            .as_deref()
+            .or_else(|| ctx.workspace_root.to_str())
+            .ok_or_else(unavailable)
+            .and_then(|input| ReviewedDirectory::pin_manual(&ctx, input))
+            .map(|target| {
+                Arc::new(DirectoryAccess {
+                    source,
+                    ctx,
+                    target,
+                })
+            });
+        let access = pending.as_ref().ok().cloned();
+        let execute = Box::pin(async move {
+            let proof = pending?;
+            let interrupted = || {
+                if proof.ctx.cancel.is_cancelled() {
+                    ToolError::Cancelled
+                } else {
+                    unavailable()
+                }
             };
-            output.metadata["cwd"]
-                .as_str()
-                .map(str::to_owned)
-                .ok_or_else(unavailable)
-        })
+            if !proof.current() {
+                return Err(interrupted());
+            }
+            let reviewed = tokio::select! {
+                biased;
+                _ = proof.ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
+                result = ReviewedDirectory::review(&proof.ctx, &proof.target.input) => result?,
+            };
+            if reviewed != proof.target || !proof.save()? {
+                return Err(interrupted());
+            }
+            Ok(normalize_path(&reviewed.target))
+        });
+        Ok(PreparedDirectory { access, execute })
     }
 }
 
@@ -170,7 +195,6 @@ async fn change_directory(
     repo: &SqliteRepository,
     args: Value,
     ctx: &ToolContext,
-    manual: bool,
 ) -> Result<ToolOutput, ToolError> {
     if !args.is_object() {
         return Err(ToolError::InvalidArguments(
@@ -197,22 +221,16 @@ async fn change_directory(
     ));
     // The current directory may have gone away. Start from the known
     // workspace boundary so absolute recovery still includes guidance.
-    if !manual {
-        let mut root_ctx = ctx.clone();
-        root_ctx.working_dir = ctx.workspace_root.clone();
-        output.metadata = json!({"path":destination,"total_entries":0});
-        instructions::attach(&root_ctx, &mut output, |_| true).await?;
-    }
+    let mut root_ctx = ctx.clone();
+    root_ctx.working_dir = ctx.workspace_root.clone();
+    output.metadata = json!({"path":destination,"total_entries":0});
+    instructions::attach(&root_ctx, &mut output, |_| true).await?;
     output.metadata = json!({"cwd":destination});
     if ctx.cancel.is_cancelled() {
         return Err(ToolError::Cancelled);
     }
     reviewed.recheck(ctx)?;
-    let saved = if manual {
-        repo.set_manual_directory(ctx.session_id, &workspace, relative)
-    } else {
-        repo.set_session_directory(ctx.session_id, ctx.message_id, &workspace, relative)
-    };
+    let saved = repo.set_session_directory(ctx.session_id, ctx.message_id, &workspace, relative);
     if !saved.map_err(|_| ToolError::Other("Could not save session directory.".into()))? {
         return Err(ToolError::InvalidInput(
             "Only one cd per current session step is allowed.".into(),
@@ -232,7 +250,10 @@ pub struct ReviewedDirectory {
 }
 
 impl ReviewedDirectory {
-    pub async fn review(ctx: &ToolContext, input: &str) -> Result<Self, ToolError> {
+    fn resolve(
+        ctx: &ToolContext,
+        input: &str,
+    ) -> Result<(GuardedPath, PathBuf, String), ToolError> {
         if input.trim().is_empty() || input.contains(char::is_control) {
             return Err(unavailable());
         }
@@ -250,6 +271,22 @@ impl ReviewedDirectory {
             }
             normalize_path(relative)
         };
+        Ok((guarded, target, relative))
+    }
+
+    fn pin_manual(ctx: &ToolContext, input: &str) -> Result<Self, ToolError> {
+        let (guarded, target, relative) = Self::resolve(ctx, input)?;
+        if DenyFilter::new(ctx, PermissionAction::Read)?.blocked(&guarded) {
+            return Err(ToolError::PermissionDenied {
+                action: PermissionAction::Read,
+                target: normalize_path(&guarded.logical),
+            });
+        }
+        Self::pin(input, target, relative)
+    }
+
+    pub async fn review(ctx: &ToolContext, input: &str) -> Result<Self, ToolError> {
+        let (guarded, target, relative) = Self::resolve(ctx, input)?;
         let destination = normalize_path(&target);
         let logical = normalize_path(&guarded.logical);
         guarded
@@ -259,6 +296,10 @@ impl ReviewedDirectory {
             ctx.check_permission(PermissionAction::Read, destination.clone())
                 .await?;
         }
+        Self::pin(input, target, relative)
+    }
+
+    fn pin(input: &str, target: PathBuf, relative: String) -> Result<Self, ToolError> {
         if !target.is_dir() {
             return Err(ToolError::InvalidInput(
                 "cd requires an existing directory.".into(),
@@ -275,6 +316,30 @@ impl ReviewedDirectory {
 
     pub fn relative(&self) -> &str {
         &self.relative
+    }
+
+    pub(super) fn manual_current(
+        &self,
+        ctx: &ToolContext,
+        policy: opencode_core::permission::engine::PermissionEngine,
+        guard: &super::aside::Guard,
+    ) -> bool {
+        let Ok(guarded) = guard_workspace_path(ctx, &self.input) else {
+            return false;
+        };
+        let Ok(denials) = DenyFilter::for_workspace(
+            Arc::new(policy),
+            PermissionAction::Read,
+            &ctx.workspace_root,
+        ) else {
+            return false;
+        };
+        !denials.blocked(&guarded)
+            && guard.safe(&self.input)
+            && guard.safe(&normalize_path(&guarded.logical))
+            && guard.safe(&normalize_path(&guarded.canonical))
+            && super::strip_verbatim_prefix(guarded.canonical) == self.target
+            && self.pin.is_current()
     }
 
     pub fn recheck(&self, ctx: &ToolContext) -> Result<(), ToolError> {

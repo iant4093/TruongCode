@@ -772,6 +772,7 @@ impl TurnOutcome {
 // Borrow each committed row only for the synchronous receipt. An observer
 // belongs to a consumed runner, never its shared config or child registry.
 type SavedMessage = dyn Fn(&Message) + Send + Sync;
+type SkillMentions = dyn Fn(&str) -> Vec<String> + Send + Sync;
 
 /// Drives the provider ↔ tool loop for one session.
 ///
@@ -806,6 +807,7 @@ pub struct AgentRunner {
     /// One-shot guard: titling is attempted at most once per runner.
     pub(crate) title_attempted: Arc<AtomicBool>,
     saved_message: Option<Arc<SavedMessage>>,
+    skill_mentions: Option<Arc<SkillMentions>>,
     one_shot_titles: bool,
     primary_mode_hint: bool,
     background_compaction: bool,
@@ -971,6 +973,17 @@ impl AgentRunner {
         self
     }
 
+    /// Identify skill IDs explicitly named in the new prompt. The resolver is
+    /// local to this runner. These labels never grant access or affect
+    /// stored user text, and child runners never inherit it.
+    pub fn with_skill_mentions(
+        mut self,
+        resolve: impl Fn(&str) -> Vec<String> + Send + Sync + 'static,
+    ) -> Self {
+        self.skill_mentions = Some(Arc::new(resolve));
+        self
+    }
+
     /// Finish titling before a one-shot host exits. Automatic titles use
     /// the local prompt fallback. Only an explicit title model uses the network.
     pub fn with_one_shot_titles(mut self) -> Self {
@@ -1030,6 +1043,24 @@ impl AgentRunner {
                 self.delegation.finish_pending(&self.config.cancel, report),
             )
             .await
+    }
+
+    /// Parent message and provider call IDs of the direct background jobs
+    /// still working in this turn. A successful launch result alone does not
+    /// establish liveness. Returns no labels, child IDs or control handles.
+    pub fn active_worker_launches(&self) -> Vec<(Uuid, String)> {
+        if self.is_cancelled() {
+            return Vec::new();
+        }
+        let mut launches = self
+            .delegation
+            .launches(self.session_id(), &self.config.workspace_root)
+            .into_iter()
+            .filter(|(child, _, _)| self.is_active_child(*child))
+            .map(|(_, message, call)| (message, call))
+            .collect::<Vec<_>>();
+        launches.sort_unstable();
+        launches
     }
 
     /// Capture a one-use cancellation request for a currently running direct
@@ -1254,6 +1285,7 @@ impl AgentRunner {
             todos: Arc::new(std::sync::Mutex::new(None)),
             title_attempted: Arc::new(AtomicBool::new(false)),
             saved_message: None,
+            skill_mentions: None,
             one_shot_titles: false,
             primary_mode_hint: false,
             background_compaction: false,
@@ -1822,6 +1854,13 @@ impl AgentRunner {
 
         // First user prompt of the session, used for the title fallback.
         let first_user_prompt = first_user_prompt(&history);
+        // Never derive references from replay, attachments, tool results or
+        // an automatic worker wakeup. Keep provider tool metadata stable
+        // through retries and subsequent steps in this turn.
+        let skill_ids = match (prompt, &self.skill_mentions) {
+            (Some(text), Some(resolve)) if text.contains('@') => resolve(text),
+            _ => Vec::new(),
+        };
         let mut steps: u32 = 0;
         let persistent_start =
             (config.reasoning_effort == Some(ReasoningEffort::Persistent)).then(now_millis);
@@ -1965,8 +2004,20 @@ impl AgentRunner {
                 *mode
             };
             let active_tools = self.tools_for_mode(step_mode);
-            let tool_definitions: Vec<ToolDefinition> =
+            let mut tool_definitions: Vec<ToolDefinition> =
                 active_tools.iter().map(|tool| tool.definition()).collect();
+            if !skill_ids.is_empty() {
+                if let Some(skill) = tool_definitions
+                    .iter_mut()
+                    .find(|tool| tool.name == "skill")
+                {
+                    skill
+                        .description
+                        .push_str("\nThe current user message mentions ");
+                    skill.description.push_str(&skill_ids.join(", "));
+                    skill.description.push('.');
+                }
+            }
 
             steps = steps.saturating_add(1);
             // Mirror the provider-call counter so a steer is refused when no

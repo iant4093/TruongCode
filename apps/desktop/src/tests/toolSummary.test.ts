@@ -190,3 +190,17 @@ it('distinguishes background roles, mixed waiting, catalog discovery and session
   expect(summarizeToolCall('subagent', { description: 'Short label', prompt: 'private' })).toBe('Short label');
   expect(summarizeToolCall('subagent', { action: 'cancel', thread: 'parser' })).toBe('cancel · parser');
 });
+
+it('keeps the background count scoped to exact rows without changing ongoing tool or failure details', () => {
+  const one = tool({ name: 'subagent', arguments: { background: true, thread: 'private' } });
+  const two = tool({ name: 'subagent', arguments: { background: true, prompt: 'private' } });
+  const live = new Set([one, two]);
+  expect(summarizeTools([one], live)).toMatchObject({ running: true, workers: 1, label: '1 agent running' });
+  expect(summarizeTools([one, two, tool({ name: 'bash', status: 'running' }),
+    tool({ name: 'edit', isError: true, status: 'error' })], live)).toMatchObject({
+    running: true, runningTool: 'Bash', workers: 2, errorCount: 1, label: '2 agents running · Using Bash…',
+  });
+  expect(summarizeTools([{ ...one }], live).running).toBe(false);
+  expect(summarizeTools([two]).label).toBe('Used 1 tool · Background Explore');
+  expect(one.status).toBe('completed');
+});

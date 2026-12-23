@@ -75,3 +75,16 @@ it('keeps tool and response order while suppressing only ordinary settled work',
   expect(turn.tools).toHaveLength(11);
   expect(turn.tools[5].name).toBe('todowrite');
 });
+
+it('retains only proven active launches from settled cards when subagent activity is hidden', () => {
+  const turn = createTurn('first', null, 1);
+  turn.status = 'completed';
+  const launch = call('subagent', 0);
+  turn.tools = [launch, call('subagent', 1)];
+  const feed = turnFeed(turn);
+  const quiet = { ...COMPACT, timelineWorkers: 'hidden' as const };
+  const show = (live?: Set<ToolStepView>) => presentTimeline(turn, feed, quiet, null, undefined, false, false, live);
+  expect(show(new Set([launch]))).toMatchObject({ hidden: 1, items: [{ kind: 'tools', tools: [launch] }] });
+  expect(show(new Set([{ ...launch }])).hidden).toBe(2);
+  expect(show().items).toEqual([]);
+});

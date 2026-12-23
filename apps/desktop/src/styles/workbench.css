@@ -1973,6 +1973,23 @@ html[data-resolved-scheme='light'] .md-body th {
   font-variant-numeric: tabular-nums;
 }
 
+.tool-worker-running {
+  color: var(--info-text);
+}
+
+.tool-summary-toggle[data-active-workers] .tool-summary-label {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.tool-step-main:has(.tool-worker-running) {
+  flex-wrap: wrap;
+}
+
+.tool-step-main:has(.tool-worker-running) .tool-summary {
+  flex-basis: 8rem;
+}
+
 .tool-step-main:has(.tool-elapsed) .tool-name {
   flex: 0 1 auto;
   min-width: 0;
@@ -1981,6 +1998,7 @@ html[data-resolved-scheme='light'] .md-body th {
   white-space: nowrap;
 }
 
+.tool-summary-row:has([data-active-workers]),
 .tool-summary-row:has(.tool-elapsed) {
   flex-wrap: wrap;
 }

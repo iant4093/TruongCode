@@ -327,6 +327,21 @@ pub(crate) async fn cancel_aside(
     Ok(state.cancel_aside(request_id).await)
 }
 
+/// Read-only status for background calls already displayed on the main
+/// transcript. This path never mints or invalidates a worker review.
+#[tauri::command]
+pub(crate) async fn session_worker_launches<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    target: crate::app::workers::Target,
+    turn_id: uuid::Uuid,
+) -> Result<Vec<crate::app::workers::Launch>, String> {
+    if webview.label() != "main" {
+        return Err("Worker status is available in the main window.".into());
+    }
+    state.session_worker_launches(target, turn_id).await
+}
+
 /// Direct live children of the exact displayed primary. No transcript data.
 #[tauri::command]
 pub(crate) async fn list_session_workers(

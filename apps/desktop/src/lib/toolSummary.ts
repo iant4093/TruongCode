@@ -25,8 +25,10 @@ export interface ToolSummary {
   parts: ToolSummaryPart[];
   /** `Used 4 tools · Read ×2, Edit, Bash` or `Using Bash…` while running. */
   label: string;
-  /** True while at least one visible call is still running. */
+  /** True while at least one visible call or its background worker is running. */
   running: boolean;
+  /** Active children of completed launches in this group only. */
+  workers: number;
   /** Friendly name of the latest running tool, or null when idle. */
   runningTool: string | null;
   /** Number of visible calls that ended in an error (shown as `N failed`). */
@@ -122,6 +124,10 @@ function progressLabel(tool: ToolStepView, name: string): string {
   return `Using ${name}…`;
 }
 
+export function activeAgentLabel(count: number) {
+  return count === 1 ? '1 agent running' : `${count} agents running`;
+}
+
 /** Newest call in the group that produced a diff, or null when none did. */
 export function newestDiffCallId(tools: readonly ToolStepView[]): string | null {
   return newestDiffTool(tools)?.callId ?? null;
@@ -144,7 +150,9 @@ export function newestDiffTool(tools: readonly ToolStepView[]): ToolStepView | n
  * counted or shown. A group that contains only hidden rows summarizes to
  * `total: 0`, so the caller can skip rendering it entirely.
  */
-export function summarizeTools(tools: readonly ToolStepView[]): ToolSummary {
+export function summarizeTools(
+  tools: readonly ToolStepView[], activeLaunches?: ReadonlySet<ToolStepView>,
+): ToolSummary {
   const rows = visibleToolRows(tools);
   const counts = new Map<string, number>();
   for (const tool of rows) {
@@ -156,14 +164,18 @@ export function summarizeTools(tools: readonly ToolStepView[]): ToolSummary {
     count,
   }));
   const runningRows = rows.filter((tool) => tool.status === 'running');
-  const running = runningRows.length > 0;
-  const latestRunning = running ? runningRows[runningRows.length - 1] : undefined;
-  const runningTool = latestRunning ? actionLabel(latestRunning) : null;
+  const workers = activeLaunches ? rows.filter((row) => activeLaunches.has(row)).length : 0;
+  const running = runningRows.length > 0 || workers > 0;
+  const latestRunning = runningRows.at(-1);
+  const runningTool = latestRunning ? actionLabel(latestRunning) : workers ? 'Background agent' : null;
   const errorCount = rows.filter((tool) => tool.status === 'error').length;
   const diffCallId = newestDiffCallId(rows);
 
   let label: string;
-  if (rows.length === 0) {
+  if (workers > 0) {
+    label = activeAgentLabel(workers);
+    if (latestRunning && runningTool) label += ' · ' + progressLabel(latestRunning, runningTool);
+  } else if (rows.length === 0) {
     label = '';
   } else if (latestRunning && runningTool !== null) {
     label = progressLabel(latestRunning, runningTool);
@@ -179,6 +191,7 @@ export function summarizeTools(tools: readonly ToolStepView[]): ToolSummary {
     parts,
     label,
     running,
+    workers,
     runningTool,
     errorCount,
     diffCallId,

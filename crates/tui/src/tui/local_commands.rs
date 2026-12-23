@@ -185,6 +185,7 @@ impl Host {
                 (skill.id.clone(), skill_label(skill))
             })
             .collect();
+        let filter = menu.filter().unwrap_or(query).to_owned();
         self.state.skill_menu = Some(Box::new(menu));
         self.state.overlay = Overlay::Skills {
             rows,
@@ -192,7 +193,7 @@ impl Host {
             matches: Vec::new(),
             selected: 0,
         };
-        self.state.edit_navigation(Some(query));
+        self.state.edit_navigation(Some(&filter));
     }
 
     pub(super) async fn insert_checked_skill(&mut self, ticket: Uuid, index: usize) {
@@ -474,15 +475,23 @@ impl Host {
         {
             return;
         }
-        let Some(row) = self.current_session_record() else {
-            return;
-        };
-        if row.parent_id.is_some() || row.workspace_path != self.runtime.workspace_key {
+        if !self.state.owns_directory_argument(path.as_deref()) {
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "Type /cd directly and add a path, or choose a directory and press Enter.",
+            );
             return;
         }
         if self.runner.is_cancelled() {
             self.rebuild_runner();
         }
+        let Some(row) = self.local_owner() else {
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "The active chat changed. Reopen it before changing directory.",
+            );
+            return;
+        };
         let Ok(path) = self.directory_argument(session, path) else {
             self.state.push_notice(
                 NoticeKind::Warning,
@@ -490,11 +499,23 @@ impl Host {
             );
             return;
         };
-        let change = match self
-            .runtime
-            .prepare_directory_change(&self.runner, session, path)
-        {
-            Ok(change) => change,
+        let change = match self.runtime.prepare_directory_change(
+            &self.runner,
+            &row,
+            self.active_agent.as_deref(),
+            path,
+        ) {
+            Ok(_) if !self.workspace_identity_matches() => {
+                self.state.push_notice(
+                    NoticeKind::Warning,
+                    "The project changed. Reopen it before changing directory.",
+                );
+                return;
+            }
+            Ok(change) => {
+                self.directory_access = change.access;
+                change.execute
+            }
             Err(error) => {
                 self.state.push_notice(NoticeKind::Warning, error);
                 return;

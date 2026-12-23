@@ -77,6 +77,10 @@ const xterm = vi.hoisted(() => {
     selectAllCalls = 0;
     addons: unknown[] = [];
     selection: string | null = null;
+    parsed: (() => void) | undefined;
+    onWriteParsed(changed: () => void) {
+      this.parsed = changed;
+    }
     constructor(options: Record<string, unknown>) {
       this.options = { ...options };
       instances.push(this);
@@ -428,9 +432,151 @@ function visibleSelection(text: string, index = 0) {
       ? { start: { x: 0, y: 0 }, end: { x: text.length, y: 0 } } : undefined,
   });
   Object.assign(instance.buffer.active, {
-    getLine: () => ({ isWrapped: false, getCell: () => ({ isInvisible: () => 0 }) }),
+    length: instance.rows,
+    getLine: () => ({ length: instance.cols, isWrapped: false, getCell: () => ({ isInvisible: () => 0 }) }),
   });
 }
+
+function attachFindInput(index = 0) {
+  const host = container.querySelectorAll('[data-testid="terminal-xterm"]')[index];
+  const field = host.appendChild(document.createElement('textarea'));
+  const shell = terminal(index);
+  shell.textarea = field;
+  const sent = vi.fn();
+  field.addEventListener('keydown', (event) => {
+    if (shell.keyHandler?.(event) !== false) sent(event.key);
+  });
+  const press = (key: KeyboardEventInit) => {
+    act(() => { field.focus(); });
+    return dispatchKey(field, key);
+  };
+  return { field, sent, press };
+}
+
+describe('Find in fullscreen terminal applications', () => {
+  const find = { key: 'f', code: 'KeyF', ctrlKey: true };
+  const shifted = { ...find, shiftKey: true };
+  const custom = { key: 'F8', code: 'F8' };
+  const hint = () => byTestId('terminal-search-button')?.title;
+  const mode = (type: 'normal' | 'alternate') => act(() => {
+    terminal().switchBuffer(type);
+    terminal().parsed?.();
+  });
+
+  it('lets fullscreen programs handle Ctrl+F without the bubbling toolbar pressing Find again', async () => {
+    render();
+    await flush();
+    const { press, sent } = attachFindInput();
+    mode('alternate');
+    expect(hint()).toContain('Ctrl+Shift+F');
+    expect(press(find).defaultPrevented).toBe(false);
+    expect(sent).toHaveBeenCalledExactlyOnceWith('f');
+    expect(searchInput()).toBeNull();
+    expect(press(shifted).defaultPrevented).toBe(true);
+    await flush();
+    expect(document.activeElement).toBe(searchInput());
+    expect(sent).toHaveBeenCalledOnce();
+    pressInput({ key: 'Escape' });
+    expect(dispatchKey(tabButtons()[0], find).defaultPrevented).toBe(true);
+    await flush();
+    expect(document.activeElement).toBe(searchInput());
+    pressInput({ key: 'Escape' });
+    mode('normal');
+    expect(hint()).toContain('Ctrl+F');
+    expect(press(find).defaultPrevented).toBe(true);
+    expect(sent).toHaveBeenCalledOnce();
+    expect(searchInput()).not.toBeNull();
+  });
+
+  it('cannot transfer a held chord from a shell to Find or from Find back to the shell', async () => {
+    render();
+    await flush();
+    const { press, sent } = attachFindInput();
+    mode('alternate');
+    press(find);
+    press({ ...find, repeat: true });
+    expect(sent).toHaveBeenCalledTimes(2);
+    mode('normal');
+    expect(press({ ...find, repeat: true }).defaultPrevented).toBe(true);
+    expect(searchInput()).toBeNull();
+    press(find);
+    expect(searchInput()).not.toBeNull();
+    pressInput({ key: 'Escape' });
+    mode('alternate');
+    expect(press({ ...find, repeat: true }).defaultPrevented).toBe(true);
+    expect(searchInput()).toBeNull();
+    expect(sent).toHaveBeenCalledTimes(2);
+    press(find);
+    expect(sent).toHaveBeenCalledTimes(3);
+  });
+
+  it('updates existing shell, toolbar and query bindings, including disabling Find shortcuts', async () => {
+    render({ keymap: effectiveKeymap({ findInSession: ['F8'] }, false) });
+    await flush();
+    mode('alternate');
+    const { press, sent } = attachFindInput();
+    expect(hint()).toContain('F8');
+    expect(press(shifted).defaultPrevented).toBe(false);
+    expect(press(find).defaultPrevented).toBe(false);
+    expect(press(custom).defaultPrevented).toBe(true);
+    await flush();
+    expect(sent).toHaveBeenCalledTimes(2);
+    typeQuery('abc');
+    expect(pressInput(custom).defaultPrevented).toBe(true);
+    expect(searchInput()?.selectionStart).toBe(0);
+    expect(searchInput()?.selectionEnd).toBe(3);
+    pressInput({ key: 'Escape' });
+    render({ keymap: effectiveKeymap({ findInSession: [] }, false) });
+    expect(hint()).toBe('Find in terminal');
+    expect(byTestId('terminal-search-button')?.getAttribute('aria-keyshortcuts')).toBeNull();
+    expect(press(custom).defaultPrevented).toBe(false);
+    expect(press(shifted).defaultPrevented).toBe(false);
+    mode('normal');
+    expect(press(find).defaultPrevented).toBe(false);
+    expect(dispatchKey(tabButtons()[0], find).defaultPrevented).toBe(false);
+    expect(searchInput()).toBeNull();
+    await openSearchViaButton();
+    expect(document.activeElement).toBe(searchInput());
+    expect(xterm.instances).toHaveLength(1);
+  });
+
+  it('does not seize composing, layout or unfocused events', async () => {
+    render();
+    await flush();
+    const { press, field } = attachFindInput();
+    for (const input of [{ isComposing: true }, { key: 'Process' }, { key: 'Dead' }, { altKey: true }]) {
+      expect(press({ ...find, ...input }).defaultPrevented).toBe(false);
+    }
+    expect(searchInput()).toBeNull();
+    act(() => tabButtons()[0].focus());
+    dispatchKey(field, find);
+    expect(searchInput()).toBeNull();
+    expect(document.activeElement).toBe(tabButtons()[0]);
+    expect(press({ ...find, key: 'а' }).defaultPrevented).toBe(true);
+    expect(searchInput()).not.toBeNull();
+    expect(pressInput({ ...find, repeat: true, isComposing: true }).defaultPrevented).toBe(false);
+  });
+
+  it('respects the terminal leader while keeping Shift+Find directly available', async () => {
+    const keymap = effectiveKeymap({ terminalLeader: ['F2'] }, false);
+    const leader = { keymap, run: vi.fn(), available: () => true };
+    render({ keymap, leader });
+    await flush();
+    const { press, sent } = attachFindInput();
+    expect(press(find).defaultPrevented).toBe(false);
+    expect(sent).toHaveBeenCalledExactlyOnceWith('f');
+    expect(press(shifted).defaultPrevented).toBe(true);
+    expect(searchInput()).not.toBeNull();
+    pressInput({ key: 'Escape' });
+    mode('alternate');
+    press({ key: 'F2', code: 'F2' });
+    press({ key: 'f', code: 'KeyF' });
+    await flush();
+    expect(document.activeElement).toBe(searchInput());
+    expect(leader.run).not.toHaveBeenCalled();
+    expect(sent).toHaveBeenCalledOnce();
+  });
+});
 
 describe('temporary terminal selection search', () => {
   async function remember() {
@@ -1769,6 +1915,161 @@ describe('focused terminal clipboard events', () => {
     return read;
   }
 
+  const copy = { key: 'c', code: 'KeyC', ctrlKey: true };
+  function nativeCopy(target: HTMLElement, type = 'copy') {
+    const event = new Event(type, { bubbles: true, cancelable: true });
+    const setData = vi.fn();
+    Object.defineProperty(event, 'clipboardData', { value: { setData } });
+    act(() => { target.dispatchEvent(event); });
+    return { prevented: event.defaultPrevented, setData };
+  }
+
+  it.each([copy, { key: 'Insert', code: 'Insert', ctrlKey: true }])(
+    'copies and clears visible Windows output only after success for %j', async (shortcut) => {
+      Object.defineProperty(navigator, 'platform', { value: 'Win32', configurable: true });
+      const write = vi.spyOn(await import('../lib/clipboard'), 'copyToClipboard').mockResolvedValue(true);
+      render();
+      await flush();
+      const { field, input } = attachInput();
+      visibleSelection('copy me');
+      expect(dispatchKey(field, shortcut).defaultPrevented).toBe(true);
+      expect(terminal().selection).toBe('copy me');
+      await flush();
+      expect(write).toHaveBeenCalledExactlyOnceWith('copy me', expect.any(Function), field);
+      expect(terminal().selection).toBeNull();
+      expect(dispatchKey(field, { ...shortcut, repeat: true }).defaultPrevented).toBe(true);
+      expect(input).not.toHaveBeenCalled();
+      expect(write).toHaveBeenCalledOnce();
+      expect(dispatchKey(field, copy).defaultPrevented).toBe(false);
+      expect(input).toHaveBeenCalledOnce();
+    });
+
+  it.each(['MacIntel', 'Linux x86_64'])('keeps ordinary Ctrl+C for the shell on %s', async (platform) => {
+    Object.defineProperty(navigator, 'platform', { value: platform, configurable: true });
+    const write = vi.spyOn(await import('../lib/clipboard'), 'copyToClipboard').mockResolvedValue(true);
+    render();
+    await flush();
+    const { field, input } = attachInput();
+    visibleSelection('ordinary');
+    expect(dispatchKey(field, copy).defaultPrevented).toBe(false);
+    expect(input).toHaveBeenCalledOnce();
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('keeps the selection and the shell untouched on copy failure or held repeat', async () => {
+    Object.defineProperty(navigator, 'platform', { value: 'Win32', configurable: true });
+    const write = vi.spyOn(await import('../lib/clipboard'), 'copyToClipboard').mockResolvedValue(false);
+    render();
+    await flush();
+    const { field, input } = attachInput();
+    visibleSelection('retry me');
+    dispatchKey(field, copy);
+    await flush();
+    expect(byTestId('terminal-notice')?.textContent).toContain('Could not copy');
+    dispatchKey(field, { ...copy, repeat: true });
+    expect(write).toHaveBeenCalledOnce();
+    expect(input).not.toHaveBeenCalled();
+    expect(terminal().selection).toBe('retry me');
+  });
+
+  it.each(['missing', 'concealed'])('rejects %s range proof before a raw read, native copy, chat or interrupt', async (reason) => {
+    Object.defineProperty(navigator, 'platform', { value: 'Win32', configurable: true });
+    const write = vi.spyOn(await import('../lib/clipboard'), 'copyToClipboard').mockResolvedValue(true);
+    const onQuote = vi.fn();
+    render({ onQuote });
+    await flush();
+    const { field, input } = attachInput();
+    const instance = terminal();
+    const raw = vi.spyOn(instance, 'getSelection');
+    instance.selection = 'private';
+    if (reason === 'concealed') {
+      visibleSelection('private');
+      Object.assign(instance.buffer.active, {
+        getLine: () => ({ length: instance.cols, getCell: (x: number) => ({ isInvisible: () => Number(x === 2) }) }),
+      });
+    }
+    for (const shortcut of [copy, { ...copy, shiftKey: true }, { ...copy, repeat: true }]) {
+      expect(dispatchKey(field, shortcut).defaultPrevented).toBe(true);
+    }
+    for (const event of ['copy', 'cut']) {
+      const { prevented, setData } = nativeCopy(field, event);
+      expect(prevented).toBe(true);
+      expect(setData).not.toHaveBeenCalled();
+    }
+    mouse(field, 'contextmenu');
+    for (const action of ['copy', 'quote']) {
+      const button = byTestId<HTMLButtonElement>('terminal-menu-' + action)!;
+      expect(button.disabled).toBe(true);
+      button.click();
+    }
+    expect(instance.selection).toBe('private');
+    for (const fn of [raw, input, write, onQuote]) expect(fn).not.toHaveBeenCalled();
+  });
+
+  it('copies only verified text through native Edit and suppresses DOM ranges crossing the renderer', async () => {
+    render();
+    await flush();
+    const { field } = attachInput();
+    visibleSelection('shown');
+    const native = nativeCopy(field);
+    expect(native.prevented).toBe(true);
+    expect(native.setData).toHaveBeenCalledExactlyOnceWith('text/plain', 'shown');
+    expect(terminal().selection).toBe('shown');
+    const cell = field.parentElement!.appendChild(document.createElement('span'));
+    cell.textContent = 'rendered output';
+    const range = document.createRange();
+    range.selectNodeContents(cell);
+    const browser = window.getSelection()!;
+    browser.removeAllRanges();
+    browser.addRange(range);
+    const outside = nativeCopy(document.body);
+    expect(outside.prevented).toBe(true);
+    expect(outside.setData).not.toHaveBeenCalled();
+    browser.removeAllRanges();
+    expect(nativeCopy(document.body).prevented).toBe(false);
+  });
+
+  it.each(['output', 'blur', 'owner', 'selection', 'hidden'])(
+    'does not fall back, clear a selection or emit a stale error after a change of %s', async (change) => {
+      Object.defineProperty(navigator, 'platform', { value: 'Win32', configurable: true });
+      let settle!: (copied: boolean) => void;
+      const write = vi.spyOn(await import('../lib/clipboard'), 'copyToClipboard')
+        .mockImplementationOnce(() => new Promise((resolve) => { settle = resolve; }));
+      render();
+      await flush();
+      const { field } = attachInput();
+      visibleSelection('earlier');
+      dispatchKey(field, copy);
+      const current = write.mock.calls[0][1]!;
+      expect(current()).toBe(true);
+      if (change === 'output') terminal().parsed?.();
+      if (change === 'blur') act(() => { field.blur(); field.focus(); });
+      if (change === 'owner') render({ chat: { sessionId: 'other', parentId: null, createdAt: 52 } });
+      if (change === 'selection') visibleSelection('another choice');
+      if (change === 'hidden') render({ visible: false });
+      expect(current()).toBe(false);
+      settle(change !== 'owner');
+      await flush();
+      expect(terminal().selection).toBe(change === 'selection' ? 'another choice' : 'earlier');
+      expect(byTestId('terminal-notice')).toBeNull();
+    });
+
+  it.each(['copy', 'quote'])('does not transfer changed cells through a stale %s menu action', async (action) => {
+    const write = vi.spyOn(await import('../lib/clipboard'), 'copyToClipboard').mockResolvedValue(true);
+    const onQuote = vi.fn();
+    render({ onQuote });
+    await flush();
+    const { field } = attachInput();
+    visibleSelection('older');
+    mouse(field, 'contextmenu');
+    visibleSelection('newer');
+    terminal().parsed?.();
+    clickTestId('terminal-menu-' + action);
+    expect(write).not.toHaveBeenCalled();
+    expect(onQuote).not.toHaveBeenCalled();
+    expect(terminal().selection).toBe('newer');
+  });
+
   it.each([[ctrl, false], [cmd, true], [insert, false]] as const)(
     'uses one native gesture for %j with blocked async clipboard access', async (shortcut, mac) => {
       Object.defineProperty(window.navigator, 'platform', { value: mac ? 'MacIntel' : 'Win32', configurable: true });
@@ -2196,6 +2497,25 @@ describe('side-by-side terminal ownership', () => {
     expect(byTestId('terminal-context-menu')).not.toBeNull();
   });
 
+  it('uses only the active split pane buffer when routing Find', async () => {
+    await splitNew();
+    const left = attachFindInput(0);
+    const right = attachFindInput(1);
+    act(() => terminal(1).switchBuffer('alternate'));
+    const find = { key: 'f', code: 'KeyF', ctrlKey: true };
+    expect(right.press(find).defaultPrevented).toBe(false);
+    expect(right.sent).toHaveBeenCalledExactlyOnceWith('f');
+    expect(searchInput()).toBeNull();
+    expect(left.press(find).defaultPrevented).toBe(true);
+    expect(searchInput()).not.toBeNull();
+    expect(left.sent).not.toHaveBeenCalled();
+    pressInput({ key: 'Escape' });
+    expect(right.press({ ...find, shiftKey: true }).defaultPrevented).toBe(true);
+    expect(pane(2).classList.contains('is-active')).toBe(true);
+    await flush();
+    expect(document.activeElement).toBe(searchInput());
+  });
+
   it('seeds the clicked side only and releases its literal when the peer gains focus', async () => {
     await splitNew();
     visibleSelection('left needle', 0);
@@ -2450,7 +2770,7 @@ describe('side-by-side terminal ownership', () => {
     const [left, right] = xterm.instances;
     const pasteLeft = vi.spyOn(left, 'paste');
     const pasteRight = vi.spyOn(right, 'paste');
-    left.selection = 'left only';
+    visibleSelection('left only', 0);
     await openSearchViaButton();
     typeQuery('right query');
     await flush();
@@ -2461,8 +2781,11 @@ describe('side-by-side terminal ownership', () => {
     expect(left.selection).toBe('left only');
     expect(pane(1).classList.contains('is-active')).toBe(true);
     clickTestId('terminal-menu-copy');
-    expect(copied).toHaveBeenCalledWith('left only');
+    expect(copied).toHaveBeenCalledWith('left only', expect.any(Function), undefined);
+    const guard = copied.mock.calls[0][1]!;
+    expect(guard()).toBe(true);
     context(2);
+    expect(guard()).toBe(false);
     clickTestId('terminal-menu-paste');
     await flush();
     expect(read).toHaveBeenCalledOnce();

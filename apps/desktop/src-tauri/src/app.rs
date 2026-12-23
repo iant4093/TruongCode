@@ -1242,9 +1242,22 @@ fn runtime_fits_session(runtime: &Runtime, session: &SessionRecord, agent: &str)
 
 const DISPLAY_CHANGED: &str = "The chat changed. Open it again.";
 
-struct LocalShell {
-    request_id: Uuid,
-    access: Arc<opencode_tui::runtime::user_shell::ShellAccess>,
+#[derive(Clone)]
+enum LocalShell {
+    Command {
+        request_id: Uuid,
+        access: Arc<opencode_tui::runtime::user_shell::ShellAccess>,
+    },
+    Directory(Arc<opencode_tui::runtime::user_shell::DirectoryAccess>),
+}
+
+impl LocalShell {
+    fn current(&self) -> bool {
+        match self {
+            Self::Command { access, .. } => access.current(),
+            Self::Directory(access) => access.current(),
+        }
+    }
 }
 
 /// An id alone survives a workspace move. Keep just the immutable fields
@@ -1289,6 +1302,20 @@ impl SessionOwner {
 }
 
 impl Inner {
+    /// Bind a local command to the checkout originally installed on the
+    /// display, including the interval before its own handles are opened.
+    fn check_local_root(&self, runtime: &Runtime) -> Result<(), String> {
+        let Some(expected) = self.open_in_root.as_deref() else {
+            return Err(DISPLAY_CHANGED.to_owned());
+        };
+        if crate::file_identity::stamp(&runtime.workspace_root, true, true).as_deref()
+            != Some(expected)
+        {
+            return Err(DISPLAY_CHANGED.to_owned());
+        }
+        Ok(())
+    }
+
     fn selected_target(&self, runtime: &Runtime, id: Uuid) -> Result<SessionRecord, String> {
         let row = runtime
             .repository
@@ -4113,10 +4140,7 @@ impl AppRuntime {
                     .collect::<Vec<_>>(),
                 state.runtime.clone(),
                 state.unavailable_error(),
-                state
-                    .user_shell
-                    .as_ref()
-                    .map(|(shell, _)| shell.access.clone()),
+                state.user_shell.as_ref().map(|(shell, _)| shell.clone()),
                 state
                     .session
                     .as_ref()
@@ -4144,15 +4168,18 @@ impl AppRuntime {
         };
         // Local commands never create a durable permission containing the
         // command text. Concurrent model turns above use their own engines.
-        if local_shell.is_some() && automatic {
+        let command = matches!(local_shell, Some(LocalShell::Command { .. }));
+        if command && automatic {
             return Ok(false);
         }
-        if local_shell.is_some() && decision == PermissionDecision::AllowAlways {
+        if command && decision == PermissionDecision::AllowAlways {
             return Err("Local shell commands require a one-time decision.".to_owned());
         }
         if decision != PermissionDecision::Deny
             && (local_owner.is_some_and(|owner| owner.read(&runtime).is_err())
-                || local_shell.is_some_and(|access| !access.current()))
+                || local_shell.is_some_and(|access| {
+                    self.agents_dirty.load(Ordering::Acquire) || !access.current()
+                }))
         {
             if runtime
                 .permission_engine
@@ -5077,9 +5104,11 @@ impl AppRuntime {
                 }
                 let runner = runtime.runner_for_agent(session, Some(&state.agent));
                 let agent = (state.agent != DEFAULT_AGENT_ID).then_some(state.agent.as_str());
+                state.check_local_root(runtime)?;
                 let prepared = runtime.prepare_user_shell(&runner, session, agent, command)?;
+                state.check_local_root(runtime)?;
                 state.user_shell = Some((
-                    LocalShell {
+                    LocalShell::Command {
                         request_id,
                         access: prepared.access,
                     },
@@ -5102,8 +5131,14 @@ impl AppRuntime {
     /// A late Stop must never interrupt the next turn or a different command.
     pub async fn cancel_session_shell(&self, request_id: Uuid) -> bool {
         let state = self.inner.lock().await;
-        if let Some((active, runner)) = &state.user_shell {
-            if active.request_id == request_id {
+        if let Some((
+            LocalShell::Command {
+                request_id: active, ..
+            },
+            runner,
+        )) = &state.user_shell
+        {
+            if *active == request_id {
                 runner.cancel();
                 return true;
             }
@@ -5124,7 +5159,7 @@ impl AppRuntime {
             .await?;
         let result = async {
             let change = {
-                let state = self.inner.lock().await;
+                let mut state = self.inner.lock().await;
                 let runtime = state
                     .runtime
                     .as_ref()
@@ -5138,8 +5173,18 @@ impl AppRuntime {
                 }
                 require_primary(Some(session))?;
                 SessionOwner::capture(session).read(runtime)?;
+                if state.mode != session.mode || self.agents_dirty.load(Ordering::Acquire) {
+                    return Err("Reload the chat before changing directory.".to_owned());
+                }
                 let runner = runtime.runner_for_agent(session, Some(&state.agent));
-                runtime.prepare_directory_change(&runner, id, path)?
+                let agent = (state.agent != DEFAULT_AGENT_ID).then_some(state.agent.as_str());
+                state.check_local_root(runtime)?;
+                let pending = runtime.prepare_directory_change(&runner, session, agent, path)?;
+                state.check_local_root(runtime)?;
+                if let Some(access) = pending.access {
+                    state.user_shell = Some((LocalShell::Directory(access), runner));
+                }
+                pending.execute
             };
             match tokio::time::timeout(Duration::from_secs(120), change).await {
                 Ok(Ok(directory)) => Ok(directory),
@@ -5151,7 +5196,10 @@ impl AppRuntime {
             }
         }
         .await;
-        self.end_transition().await;
+        let mut state = self.inner.lock().await;
+        state.user_shell = None;
+        state.transitioning = state.retired;
+        state.revoke_stale_turn_redo();
         result
     }
 

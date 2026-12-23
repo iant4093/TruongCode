@@ -462,6 +462,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             commands::prepare_aside,
             commands::ask_aside,
             commands::cancel_aside,
+            commands::session_worker_launches,
             commands::list_session_workers,
             commands::stop_session_worker,
             commands::dismiss_session_workers,

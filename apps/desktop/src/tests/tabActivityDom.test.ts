@@ -210,6 +210,210 @@ describe('live tab activity', () => {
   });
 });
 
+describe('completion while the displayed chat is inactive', () => {
+  const windowFocus = (focused: boolean) => act(async () => {
+    vi.mocked(document.hasFocus).mockReturnValue(focused);
+    window.dispatchEvent(new FocusEvent(focused ? 'focus' : 'blur'));
+  });
+  const current = () => tab('first');
+  const unread = () => JSON.parse(localStorage.getItem(SESSION_STATE_STORAGE_KEY) ?? '{}').unread ?? [];
+  const boots = () => host.invoke.mock.calls.filter(([name]) => name === 'bootstrap').length;
+
+  it.each([false, true])('never claims a prior unread mark on an unfocused restore (hidden=%s)', async (hidden) => {
+    localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ unread: [first.id, second.id] }));
+    vi.mocked(document.hasFocus).mockReturnValue(false);
+    const visibility = vi.spyOn(document, 'hidden', 'get').mockReturnValue(hidden);
+    await mount();
+    expect(unread()).toEqual([first.id, second.id]);
+    visibility.mockReturnValue(false);
+    await windowFocus(true);
+    expect(unread()).toEqual([first.id, second.id]);
+    expect(current().dataset.unread).toBe('true');
+    await act(async () => current().click());
+    expect(unread()).toEqual([second.id]);
+  });
+
+  it.each(['error', 'max_steps', 'cancelled'])('rechecks a late %s receipt once, preserving the outcome', async (reason) => {
+    running = [first.id, task.id];
+    await mount();
+    await windowFocus(false);
+    const initial = boots();
+    await finish(reason, first.id);
+    expect(current().dataset.busy).toBe('true');
+    expect(boots()).toBe(initial + 1);
+    running = [task.id];
+    await act(async () => { vi.advanceTimersByTime(200); });
+    expect(current().getAttribute('aria-label')).toBe(reason === 'cancelled' ? 'Current' : 'Current · Turn failed · Unread');
+    expect(current().dataset.busy).toBeUndefined();
+    await act(async () => { vi.advanceTimersByTime(500); });
+    expect(boots()).toBe(initial + 2);
+    await windowFocus(true);
+    expect(current().getAttribute('aria-label')).toBe('Current');
+    expect(boots()).toBe(initial + 2);
+  });
+
+  it('leaves the user’s explicit Mark as unread in place after focus returns', async () => {
+    running = [first.id];
+    await mount();
+    act(() => document.querySelector<HTMLButtonElement>('.session-header-actions')!.click());
+    act(() => document.querySelector<HTMLButtonElement>('[data-session-action="unread"]')!.click());
+    expect(unread()).toEqual([first.id]);
+    await windowFocus(false);
+    running = [];
+    await finish('completed', first.id);
+    await windowFocus(true);
+    expect(unread()).toEqual([first.id]);
+    expect(current().dataset.unread).toBe('true');
+  });
+
+  it('does not erase an intervening manual mark in another window even when it has the same ID', async () => {
+    running = [first.id];
+    await mount(true);
+    await windowFocus(false);
+    running = [];
+    await finish('error', first.id);
+    expect(unread()).toEqual([first.id]);
+    const key = SESSION_STATE_STORAGE_KEY;
+    const raw = localStorage.getItem(key)!;
+    act(() => {
+      for (const newValue of ['{"unread":[]}', raw]) {
+        const oldValue = localStorage.getItem(key);
+        localStorage.setItem(key, newValue);
+        window.dispatchEvent(new StorageEvent('storage', { key, oldValue, newValue, storageArea: localStorage }));
+      }
+    });
+    await windowFocus(true);
+    expect(localStorage.getItem(key)).toBe(raw);
+    expect(current().dataset.unread).toBe('true');
+  });
+
+  it('keeps other chats unread and respects hidden state even if focus arrives first', async () => {
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+    running = [first.id, task.id];
+    await mount();
+    await windowFocus(false);
+    hidden.mockReturnValue(true);
+    act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+    running = [task.id];
+    await finish('completed', first.id);
+    running = [];
+    await finish('error', task.id);
+    await windowFocus(true);
+    expect(unread()).toEqual([first.id, task.id]);
+    hidden.mockReturnValue(false);
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+    expect(unread()).toEqual([task.id]);
+    expect(current().dataset.unread).toBeUndefined();
+    expect(marker('copy')?.dataset.tabStatus).toBe('failed');
+  });
+
+  it('keeps a muted chat quiet before and after a verified return', async () => {
+    localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ muted: [first.id] }));
+    running = [first.id];
+    await mount();
+    await windowFocus(false);
+    running = [];
+    await finish('error', first.id);
+    expect(unread()).toEqual([first.id]);
+    expect(current().getAttribute('aria-label')).toBe('Current');
+    await windowFocus(true);
+    expect(unread()).toEqual([]);
+    expect(current().getAttribute('aria-label')).toBe('Current');
+  });
+
+  it('cannot clear or recheck a replacement chat with the same id', async () => {
+    running = [first.id];
+    await mount();
+    await windowFocus(false);
+    const initial = boots();
+    displayed = { ...first, created_at: first.created_at + 1 };
+    sessions = [displayed, task, second];
+    await finish('error', first.id);
+    await act(async () => { vi.advanceTimersByTime(360); });
+    await windowFocus(true);
+    expect(boots()).toBe(initial + 1);
+    expect(unread()).toEqual([first.id]);
+    expect(marker('first')?.dataset.tabStatus).not.toBe('failed');
+  });
+
+  it('does not refresh the chat selected after a stale snapshot', async () => {
+    running = [first.id];
+    await mount();
+    await finish('cancelled', first.id);
+    expect(current().dataset.busy).toBe('true');
+    running = [];
+    await act(async () => tab('copy').click());
+    const before = boots();
+    expect(tab('copy').getAttribute('aria-selected')).toBe('true');
+    await act(async () => { vi.advanceTimersByTime(220); });
+    expect(boots()).toBe(before);
+    expect(tab('copy').getAttribute('aria-selected')).toBe('true');
+  });
+
+  it('does not refresh or acknowledge a newer request discovered in the same chat', async () => {
+    running = [first.id];
+    await mount();
+    const dispatch = host.invoke.getMockImplementation()!;
+    host.invoke.mockImplementation((name: string, args?: unknown) => {
+      if (name !== 'bootstrap') return dispatch(name, args);
+      return snapshot({ session: first, sessions, busy: true, running_session_ids: running, running_session_id: first.id,
+        messages: [userMessage('fresh-id', 'The newer request', NOW + 100, first.id)] });
+    });
+    await windowFocus(false);
+    const initial = boots();
+    await finish('error', first.id);
+    await act(async () => { vi.advanceTimersByTime(360); });
+    await windowFocus(true);
+    expect(boots()).toBe(initial + 1);
+    expect(current().dataset.busy).toBe('true');
+    expect(unread()).toEqual([first.id]);
+    expect(document.querySelector('.transcript-content')!.textContent).toContain('The newer request');
+  });
+
+  it('does not call an unverified snapshot a view when refresh fails', async () => {
+    running = [first.id];
+    await mount();
+    await windowFocus(false);
+    const dispatch = host.invoke.getMockImplementation()!;
+    host.invoke.mockImplementation((name: string, args?: unknown) =>
+      name === 'bootstrap' ? Promise.reject(new Error('Unavailable')) : dispatch(name, args));
+    running = [];
+    await finish('error', first.id);
+    await windowFocus(true);
+    expect(unread()).toEqual([first.id]);
+    expect(current().getAttribute('aria-label')).toBe('Current · Turn failed · Unread');
+  });
+
+  it('does not mark an old idle finish in a blurred window', async () => {
+    running = [];
+    await mount();
+    await windowFocus(false);
+    await finish('error', first.id);
+    expect(unread()).toEqual([]);
+    expect(current().dataset.unread).toBeUndefined();
+  });
+
+  it.each(['completed', 'error', 'cancelled'])('shows %s only until the same chat is seen', async (reason) => {
+    running = [first.id, task.id];
+    await mount();
+    const field = composer();
+    act(() => { field.focus(); field.setSelectionRange(2, 6); });
+    expect(document.hidden).toBe(false);
+    await windowFocus(false);
+    running = [task.id];
+    await finish(reason, first.id);
+    const label = reason === 'error' ? ' · Turn failed · Unread' : reason === 'completed' ? ' · Unread' : '';
+    expect(current().getAttribute('aria-label')).toBe('Current' + label);
+    expect(unread()).toEqual(reason === 'cancelled' ? [] : [first.id]);
+    await windowFocus(true);
+    expect(current().getAttribute('aria-label')).toBe('Current');
+    expect(unread()).toEqual([]);
+    expect(document.activeElement).toBe(field);
+    expect([field.value, field.selectionStart, field.selectionEnd]).toEqual(['Keep this draft', 2, 6]);
+    expect(tab('task').dataset.busy).toBe('true');
+  });
+});
+
 const folderToggle = () => document.querySelector<HTMLButtonElement>('.pin-folder-heading button')!;
 const folderSignal = () => document.querySelector<HTMLElement>('.pin-folder-heading [data-pin-status]')?.dataset.pinStatus;
 const groupedSessions = [first, task, second];

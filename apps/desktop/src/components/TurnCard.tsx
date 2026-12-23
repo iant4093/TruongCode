@@ -313,6 +313,7 @@ export interface SessionChipMenu {
 function TurnCardImpl({
   turn,
   appViews,
+  activeLaunches,
   selectedCallId = null,
   selectedTool,
   onSelectTool,
@@ -336,6 +337,7 @@ function TurnCardImpl({
 }: {
   turn: TurnView;
   appViews?: readonly McpAppLink[];
+  activeLaunches?: ReadonlySet<ToolStepView>;
   selectedCallId?: string | null;
   selectedTool?: ToolStepView;
   onSelectTool: (callId: string, tool: ToolStepView) => void;
@@ -371,8 +373,8 @@ function TurnCardImpl({
   const feed = useMemo(() => turnFeed(turn), [turn]);
   const [reveal, setReveal] = useState(false);
   const activity = useMemo(() => presentTimeline(
-    turn, feed, detail, selectedTool ?? selectedCallId, appViews, reveal, revealPrompts || navigationTarget,
-  ), [turn, feed, detail, selectedTool, selectedCallId, appViews, reveal, revealPrompts, navigationTarget]);
+    turn, feed, detail, selectedTool ?? selectedCallId, appViews, reveal, revealPrompts || navigationTarget, activeLaunches,
+  ), [turn, feed, detail, selectedTool, selectedCallId, appViews, reveal, revealPrompts, navigationTarget, activeLaunches]);
   const selectPrompt = useRef<(() => void) | null>(null);
   // T46 source anchors recorded with a quote: the request message for user
   // quotes, the last visible assistant message for assistant quotes (never the
@@ -802,6 +804,7 @@ function TurnCardImpl({
                     key={JSON.stringify(['tools', item.tools[0]?.messageId, item.tools[0]?.callId ?? itemIndex])}
                     tools={item.tools}
                     allTools={turn.tools}
+                    activeLaunches={activeLaunches}
                     placement={item.placement}
                     appViews={appViews}
                     navigation={navigation}

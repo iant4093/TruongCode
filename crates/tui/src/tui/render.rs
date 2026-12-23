@@ -3211,12 +3211,20 @@ fn render_file_popup(
         } else {
             usual
         }
-    } else if query.is_empty() {
-        format!(" files{status} ")
     } else {
-        let budget = usize::from(rect.width).saturating_sub(status.chars().count() + 5);
-        let query = tail_display(&markdown::sanitize(query), budget);
-        format!(" @{query}{status} ")
+        let hint = if rect.width >= 48 {
+            " · F5 skills"
+        } else {
+            ""
+        };
+        if query.is_empty() {
+            format!(" files{status}{hint} ")
+        } else {
+            let budget = usize::from(rect.width)
+                .saturating_sub(status.chars().count() + hint.chars().count() + 5);
+            let query = tail_display(&markdown::sanitize(query), budget);
+            format!(" @{query}{status}{hint} ")
+        }
     };
     frame.render_widget(Clear, rect);
     let block = popup_block(title, theme);

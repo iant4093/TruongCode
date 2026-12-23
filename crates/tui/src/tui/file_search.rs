@@ -618,10 +618,24 @@ impl AppState {
         }
         let replacement = format!("{path} ");
         let end = self.composer.cursor().min(self.composer.chars().len());
+        // A deliberate @ selection may supply the entire directory.
+        // Never treat a surrounding argument, quote or suffix as selected.
+        let chars = self.composer.chars();
+        let whole_directory = matches!(chars, ['/', 'c' | 'C', 'd' | 'D', ' ', ..])
+            && start >= 4
+            && start <= end
+            && end == chars.len()
+            && chars[3..start].iter().all(|&c| c == ' ')
+            && path != "--reset"
+            && path.trim() == path
+            && !path.starts_with(['\'', '"']);
         self.composer
             .replace_token(start.min(end), end, &replacement);
         if valid_relative(path.strip_suffix('/').unwrap_or(path)) {
             self.composer.note_file(start.min(end), path, false);
+            if whole_directory {
+                self.mark_directory_command(true);
+            }
         }
         self.overlay = Overlay::None;
         self.file_menu.reset();

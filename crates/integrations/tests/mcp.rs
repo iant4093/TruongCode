@@ -5958,3 +5958,244 @@ async fn app_view_cannot_cross_http_session_reinitialization_even_with_reused_id
         manager.shutdown().await;
     }
 }
+
+// Fail only the selected method. A retry anywhere else is observable.
+fn startup_manager() -> (TempDir, McpManager) {
+    let tmp = TempDir::new().unwrap();
+    let store = opencode_integrations::mcp::OAuthTokenStore::new(tmp.path().join("credentials"));
+    (
+        tmp,
+        McpManager::with_timeout(SMALL_TIMEOUT).with_oauth_store(store),
+    )
+}
+
+async fn startup_http(
+    method: &'static str,
+    responses: Vec<(u16, Option<&'static str>)>,
+) -> HttpMock {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn({
+        let requests = requests.clone();
+        let shutdown = shutdown.clone();
+        let mut responses = responses.into_iter();
+        async move {
+            loop {
+                let (mut socket, _) = tokio::select! {
+                    _=shutdown.cancelled()=>break,
+                    stream=listener.accept()=>stream.unwrap(),
+                };
+                let Some(request) = read_http_request(&mut socket).await.unwrap() else {
+                    continue;
+                };
+                let what = request.rpc_method().unwrap_or_default().to_owned();
+                let id = request.body["id"].clone();
+                let params = request.body["params"].clone();
+                requests.lock().unwrap().push(request);
+                if what == method {
+                    if let Some((status, after)) = responses.next() {
+                        let mut headers = vec![("Content-Type", "text/plain")];
+                        if let Some(value) = after {
+                            headers.push(("Retry-After", value));
+                        }
+                        let _ = write_http_response(
+                            &mut socket,
+                            status,
+                            "Unready",
+                            &headers,
+                            b"not ready",
+                        )
+                        .await;
+                        continue;
+                    }
+                }
+                if what == "notifications/initialized" {
+                    write_http_response(&mut socket, 202, "Accepted", &[], &[])
+                        .await
+                        .unwrap();
+                    continue;
+                }
+                let response = match what.as_str() {
+                    "initialize" => rpc_result(
+                        &id,
+                        json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}),
+                    ),
+                    "tools/list" if params["_meta"].is_null() => {
+                        rpc_result(&id, json!({"tools":[]}))
+                    }
+                    _ => modern_reply(&id, &what, &params),
+                };
+                write_http_response(
+                    &mut socket,
+                    200,
+                    "OK",
+                    &[("Content-Type", "application/json")],
+                    response.to_string().as_bytes(),
+                )
+                .await
+                .unwrap();
+            }
+        }
+    });
+    HttpMock {
+        addr,
+        requests,
+        shutdown,
+        task,
+    }
+}
+
+#[tokio::test]
+async fn http_startup_recovers_before_discovery_without_duplicating_a_session() {
+    use opencode_integrations::mcp::McpProtocol;
+    for (protocol, method) in [
+        (McpProtocol::Legacy, "initialize"),
+        (McpProtocol::Modern, "server/discover"),
+    ] {
+        let mock = startup_http(method, vec![(503, None), (429, Some("0"))]).await;
+        let mut config = mock.config("restart");
+        config.protocol = Some(protocol);
+        let (_tmp, manager) = startup_manager();
+        manager.connect(&config).await.unwrap();
+        let requests = mock.recorded();
+        let probes: Vec<_> = requests
+            .iter()
+            .filter(|r| r.rpc_method() == Some(method))
+            .collect();
+        assert_eq!(probes.len(), 3);
+        for req in probes {
+            assert_eq!(req.body, requests[0].body);
+            assert_eq!(req.header("authorization"), Some("Bearer test-token"));
+            assert_eq!(req.header("mcp-session-id"), None);
+        }
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.rpc_method() == Some("tools/list"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.rpc_method() == Some("notifications/initialized"))
+                .count(),
+            usize::from(method == "initialize")
+        );
+        manager.shutdown().await;
+        mock.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn http_startup_retries_only_transient_probes_and_honors_server_limits() {
+    use opencode_integrations::mcp::McpProtocol;
+    for (method, status, after, count) in [
+        ("initialize", 408, None, 3),
+        ("initialize", 500, None, 3),
+        ("initialize", 501, None, 1),
+        ("initialize", 401, None, 1),
+        ("initialize", 403, None, 1),
+        ("initialize", 400, None, 1),
+        ("initialize", 429, Some("120"), 1),
+        ("initialize", 503, Some("invalid"), 1),
+        ("notifications/initialized", 503, None, 1),
+        ("tools/list", 502, None, 1),
+    ] {
+        let mock = startup_http(method, vec![(status, after); 5]).await;
+        let mut config = mock.config("limited");
+        config.protocol = Some(McpProtocol::Legacy);
+        config.oauth = Some(opencode_integrations::mcp::McpOAuthSetting::Enabled(false));
+        let (_tmp, manager) = startup_manager();
+        let err = manager.connect(&config).await.unwrap_err().to_string();
+        assert!(
+            err.contains(&format!("HTTP {status}")) && !err.contains("test-token"),
+            "{method}: {err}"
+        );
+        assert_eq!(
+            mock.recorded()
+                .iter()
+                .filter(|r| r.rpc_method() == Some(method))
+                .count(),
+            count,
+            "{method} {status}"
+        );
+        assert!(manager.servers().is_empty());
+        manager.shutdown().await;
+        mock.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn http_startup_requires_authentication_without_retry_on_unauthorized() {
+    use opencode_integrations::mcp::{McpAuthState, McpError};
+    let mock = startup_http("initialize", vec![(401, None)]).await;
+    let (_dir, manager) = startup_manager();
+    let err = manager.connect(&mock.config("private")).await.unwrap_err();
+    assert!(matches!(err, McpError::AuthRequired { .. }));
+    assert_eq!(
+        manager.auth_status("private").state,
+        McpAuthState::NeedsAuth
+    );
+    assert!(!err.to_string().contains("test-token"));
+    assert_eq!(mock.recorded().len(), 1);
+    manager.shutdown().await;
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn http_startup_cancelling_backoff_does_not_leave_a_reconnect_task() {
+    let mock = startup_http("initialize", vec![(503, Some("1")); 5]).await;
+    let (_tmp, manager) = startup_manager();
+    let config = mock.config("cancel");
+    let mut attempt = Box::pin(manager.connect(&config));
+    tokio::select! {
+        result=&mut attempt=>panic!("startup must wait for retry: {result:?}"),
+        _=async{
+            while mock.recorded().is_empty(){tokio::time::sleep(Duration::from_millis(5)).await;}
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }=>(),
+    }
+    drop(attempt);
+    let available = HttpMock::stateless(None).await;
+    let mut retry = available.config("cancel");
+    retry.protocol = Some(opencode_integrations::mcp::McpProtocol::Modern);
+    let ready = manager.connect(&retry).await.unwrap();
+    assert_eq!(ready.namespace, "cancel");
+    assert_eq!(mock.recorded().len(), 1);
+    manager.shutdown().await;
+    available.stop().await;
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn http_startup_shutdown_cancels_pending_discovery_without_losing_the_new_owner() {
+    let mock = startup_http("initialize", vec![(503, Some("1"))]).await;
+    let (_tmp, manager) = startup_manager();
+    let config = mock.config("original");
+    let mut attempt = Box::pin(manager.connect(&config));
+    tokio::select! {
+        result=&mut attempt=>panic!("expected pending discovery: {result:?}"),
+        _=async{
+            while mock.recorded().is_empty(){tokio::time::sleep(Duration::from_millis(5)).await;}
+        }=>(),
+    }
+    manager.shutdown().await;
+    let second = HttpMock::stateless(None).await;
+    let mut replacement = second.config("original");
+    replacement.protocol = Some(opencode_integrations::mcp::McpProtocol::Modern);
+    let current = manager.connect(&replacement).await.unwrap();
+    assert_eq!(current.namespace, "original");
+    assert!(matches!(
+        attempt.await,
+        Err(opencode_integrations::mcp::McpError::TransportClosed { .. })
+    ));
+    assert_eq!(manager.servers().len(), 1);
+    assert_eq!(mock.recorded().len(), 1);
+    manager.shutdown().await;
+    second.stop().await;
+    manager.shutdown().await;
+    mock.stop().await;
+}

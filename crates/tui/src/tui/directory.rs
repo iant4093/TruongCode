@@ -414,6 +414,7 @@ impl Host {
         self.state
             .composer
             .replace_token(target.start, end, &format!("{quote}{label}{quote}"));
+        self.state.mark_directory_command(true);
         if expand && !quote.is_empty() {
             self.state.composer.move_left();
         }

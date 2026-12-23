@@ -5,11 +5,14 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { TerminalShortcutEvent } from '../lib/terminal';
+import { effectiveKeymap } from '../lib/keymap';
 import {
   EMPTY_TERMINAL_SEARCH_RESULT,
   TERMINAL_SEARCH_DEFAULT_FLAGS,
   TERMINAL_SEARCH_HIGHLIGHT_LIMIT,
   isTerminalSearchShortcut,
+  matchesTerminalFind,
+  terminalFindBindings,
   terminalSearchDecorations,
   terminalSearchDecorationsForPalette,
   terminalSearchDirectionForKey,
@@ -112,6 +115,67 @@ describe('visible terminal selection', () => {
       if (kind === 'unbounded') expect(getCell).not.toHaveBeenCalled();
     },
   );
+});
+
+describe('terminal Find bindings', () => {
+  const ctrl = { key: 'f', code: 'KeyF', ctrlKey: true, altKey: false, shiftKey: false, metaKey: false };
+  const cmd = { ...ctrl, ctrlKey: false, metaKey: true };
+  it.each([false, true])('keeps terminal and toolbar shortcuts distinct (Mac %s)', (mac) => {
+    const map = terminalFindBindings(mac, effectiveKeymap({}, mac));
+    const primary = mac ? cmd : ctrl;
+    expect(matchesTerminalFind(primary, map, 'normal')).toBe(true);
+    expect(matchesTerminalFind(primary, map, 'controls')).toBe(true);
+    expect(matchesTerminalFind(ctrl, map, 'alternate')).toBe(false);
+    expect(matchesTerminalFind({ ...primary, key: 'а' }, map, 'normal')).toBe(true);
+    for (const surface of ['alternate', 'normal', 'controls'] as const) {
+      expect(matchesTerminalFind({ ...primary, shiftKey: true }, map, surface)).toBe(true);
+      for (const input of [{ isComposing: true }, { key: 'Dead' }, { keyCode: 229 },
+        { key: 'Process' }, { getModifierState: () => true }, { altKey: true }]) {
+        expect(matchesTerminalFind({ ...primary, shiftKey: true, ...input }, map, surface)).toBe(false);
+      }
+    }
+    expect(terminalSearchShortcutLabel(mac, map.alternate)).toBe(mac ? '⇧⌘F' : 'Ctrl+Shift+F');
+  });
+
+  it('honors explicit, disabled and multi-stroke bindings without leaking to the default action', () => {
+    const custom = terminalFindBindings(false, effectiveKeymap({ findInSession: ['F8'] }, false));
+    const disabled = terminalFindBindings(false, effectiveKeymap({ findInSession: [] }, false));
+    const sequence = terminalFindBindings(false, effectiveKeymap({ findInSession: ['F8 F9'] }, false));
+    const stroke = { ...ctrl, ctrlKey: false, key: 'F8', code: 'F8' };
+    for (const surface of ['normal', 'alternate', 'controls'] as const) {
+      expect(matchesTerminalFind(stroke, custom, surface)).toBe(true);
+      expect(terminalSearchShortcutLabel(false, custom[surface])).toBe('F8');
+      for (const map of [custom, disabled, sequence]) {
+        expect(matchesTerminalFind(ctrl, map, surface)).toBe(false);
+        expect(matchesTerminalFind({ ...ctrl, shiftKey: true }, map, surface)).toBe(false);
+      }
+      expect(terminalSearchShortcutLabel(false, disabled[surface])).toBe('');
+      expect(matchesTerminalFind(stroke, sequence, surface)).toBe(false);
+    }
+  });
+
+  it('respects explicit reassignment and the terminal leader without using shell editing chords', () => {
+    const reassigned = terminalFindBindings(false, effectiveKeymap({
+      searchSessions: [], newTerminal: ['Mod+Shift+F'],
+    }, false));
+    expect(matchesTerminalFind({ ...ctrl, shiftKey: true }, reassigned, 'alternate')).toBe(false);
+    const leader = terminalFindBindings(false, effectiveKeymap({ terminalLeader: ['F2'] }, false));
+    expect(matchesTerminalFind(ctrl, leader, 'normal')).toBe(false);
+    expect(matchesTerminalFind({ ...ctrl, shiftKey: true }, leader, 'normal')).toBe(true);
+    expect(matchesTerminalFind(ctrl, leader, 'controls')).toBe(true);
+    const control = terminalFindBindings(true, effectiveKeymap({ findInSession: ['Ctrl+F'] }, true));
+    expect(matchesTerminalFind(ctrl, control, 'normal')).toBe(false);
+  });
+
+  it.each([false, true])('does not advertise character-entry bindings as terminal commands (Mac %s)', (mac) => {
+    const input = mac ? 'Alt+F' : 'Mod+Alt+F';
+    const map = effectiveKeymap({ findInSession: [input, 'F8'] }, mac);
+    expect(map.bindings.findInSession).toContain(input);
+    const keys = terminalFindBindings(mac, map);
+    expect(keys.alternate).toEqual(['F8']);
+    expect(keys.normal).toEqual(['F8']);
+    expect(matchesTerminalFind({ ...ctrl, ctrlKey: !mac, altKey: true }, keys, 'normal')).toBe(false);
+  });
 });
 
 describe('terminalSearch — T103 pure helpers', () => {

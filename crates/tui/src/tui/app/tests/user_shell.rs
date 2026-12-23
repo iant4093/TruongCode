@@ -227,3 +227,106 @@ async fn granting_a_local_shell_rechecks_the_visible_command_and_agent() {
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn manual_shell_rechecks_new_rules_and_literals_before_grant_and_before_launch() {
+    use opencode_core::{PermissionAction as Action, PermissionEffect as Effect};
+    use opencode_integrations::env_secrets::{EnvSecretScope, EnvSecretStore};
+    let provider = MockAnthropic::start().await;
+    let mut launched = Vec::new();
+    for when in [Timing::Submit, Timing::Grant, Timing::Launch] {
+        for cause in ["deny", "component", "all", "env", "auth", "unrelated"] {
+            let f = TuiFixture::new(&provider.base_url);
+            f.write_global_config(if when == Timing::Submit {
+                "[permissions]\nbash='allow'\n"
+            } else {
+                "[permissions]\nbash='ask'\n"
+            });
+            f.write_workspace_file("my folder/initial", "ok");
+            let mut h = test_host(&f).await;
+            let root = h.runtime.workspace_key.clone();
+            let repo = h.runtime.repository.clone();
+            assert!(repo
+                .set_manual_directory(h.session_id, &root, "my folder")
+                .unwrap());
+            let command = "echo LITERAL_PENDING > output.txt";
+            let target = format!("{command}\n[workdir: {root}/my folder]");
+            let mutate = |h: &Host| match cause {
+                "deny" | "component" | "all" | "unrelated" => {
+                    // Approvals are glob patterns. Escape the brackets in
+                    // exactly the form the permission engine persists.
+                    let exact = format!("{command}\n[[]workdir: {root}/my folder[]]");
+                    let pattern = match cause {
+                        "deny" => exact.as_str(),
+                        "component" => command,
+                        "all" => "*",
+                        _ => "never run this",
+                    };
+                    let row = repo
+                        .upsert_approval(&root, Action::Shell, pattern, Effect::Deny)
+                        .unwrap();
+                    let rule = opencode_core::permission::engine::PermissionEngine::new(
+                        h.runtime.events.clone(),
+                        [row.to_rule()],
+                        h.runtime.permission_engine.mode(),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        rule.evaluate(Action::Shell, &target) == Effect::Deny,
+                        cause != "unrelated"
+                    );
+                }
+                "env" => {
+                    EnvSecretStore::from_paths(&h.runtime.loaded.paths)
+                        .set(
+                            &h.runtime.workspace_root,
+                            "VALUE_FOR_PENDING",
+                            "LITERAL_PENDING",
+                            EnvSecretScope::Project,
+                        )
+                        .unwrap();
+                }
+                "auth" => {
+                    h.runtime
+                        .loaded
+                        .auth_store()
+                        .save_api_key("anthropic", "LITERAL_PENDING")
+                        .unwrap();
+                }
+                _ => unreachable!(),
+            };
+            if when == Timing::Submit {
+                mutate(&h);
+            }
+            submit_draft(&mut h, &format!("!{command}")).await;
+            if when != Timing::Submit {
+                answer_read_prompt(&mut h, &target, 'x').await;
+                if when == Timing::Grant {
+                    mutate(&h);
+                }
+                host_key_plain(&mut h, KeyCode::Char('y')).await;
+                if when == Timing::Launch {
+                    mutate(&h);
+                }
+            }
+            if h.active_job.is_some() {
+                let notice = finish_local_command(&mut h).await;
+                assert!(!notice.contains("LITERAL_PENDING"));
+            }
+            if f.workspace.join("my folder/output.txt").exists() != (cause == "unrelated") {
+                launched.push((when, cause));
+            }
+            assert!(h.shell_access.is_none() && h.state.pending_permission.is_none());
+            assert!(h.state.composer.history().is_empty());
+            assert!(repo.load_messages(h.session_id).unwrap().is_empty());
+            assert!(!repo
+                .list_approvals(&root)
+                .unwrap()
+                .iter()
+                .any(|r| r.effect == Effect::Allow));
+        }
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+    assert!(launched.is_empty(), "unexpected launch state {launched:?}");
+}

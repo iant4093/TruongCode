@@ -21,7 +21,13 @@ fn wait(name: &str, index: usize) -> ScriptedTurn {
 async fn start(
     main: &MockProvider,
     child: &MockProvider,
-) -> (WorkspaceFixture, Arc<AppRuntime>, Arc<RecordingSink>, Value) {
+) -> (
+    WorkspaceFixture,
+    Arc<AppRuntime>,
+    Arc<RecordingSink>,
+    Value,
+    Uuid,
+) {
     // Use a separate loopback endpoint for the gated child streams so parent
     // requests and child scheduling cannot contend for the same fixture.
     let fixture = general_provider_fixture(main, main, child, main, Some("agent-model"), None);
@@ -32,8 +38,13 @@ async fn start(
             "agent":parent.agent,"model":parent.model_id},
         "created_at":parent.session.created_at, "model_id":parent.session.model_id,"mode":parent.mode,
     });
-    runtime.send_prompt("delegate").await.unwrap();
-    (fixture, runtime, sink, target)
+    let id = runtime
+        .send_prompt("delegate")
+        .await
+        .unwrap()
+        .turn_id
+        .unwrap();
+    (fixture, runtime, sink, target, id)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -49,7 +60,7 @@ async fn worker_activity_ipc_stops_only_the_reviewed_launch_and_keeps_the_parent
     let (one, release_one) = ScriptedTurn::gated(text_turn("private child output"));
     let (two, release_two) = ScriptedTurn::gated(text_turn("private sibling output"));
     let child = MockProvider::start(vec![one, two]).await;
-    let (fixture, runtime, sink, target) = start(&main, &child).await;
+    let (fixture, runtime, sink, target, turn) = start(&main, &child).await;
     wait_for_turn_requests(&child, 2, EVENT_TIMEOUT).await;
     let parent = serde_json::from_value::<Uuid>(target["chat"]["session_id"].clone()).unwrap();
     let workspace = workspace_key(&fixture.workspace);
@@ -68,6 +79,45 @@ async fn worker_activity_ipc_stops_only_the_reviewed_launch_and_keeps_the_parent
         json!({"target":target,"reviewId":review["review_id"],
         "id":review["rows"][0]["id"],"ticket":review["rows"][0]["ticket"]})
     };
+    let poll = || {
+        invoke_ipc(
+            &view,
+            "session_worker_launches",
+            json!({"target":target,"turnId":turn}),
+        )
+    };
+    let status = poll().unwrap();
+    let entries = status.as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    for item in entries {
+        assert_eq!(item.as_object().unwrap().len(), 2);
+        let id = serde_json::from_value::<Uuid>(item["message_id"].clone()).unwrap();
+        assert!(sink.events().iter().any(|e|matches!(e,AgentEvent::ToolCallStarted{session_id,message_id,call_id,name,..}
+            if *session_id==parent && *message_id==id && name=="subagent" && item["call_id"]==*call_id)));
+    }
+    let other = WebviewWindowBuilder::new(&app, "side", Default::default())
+        .build()
+        .unwrap();
+    assert!(invoke_ipc(
+        &other,
+        "session_worker_launches",
+        json!({"target":target,"turnId":turn})
+    )
+    .is_err());
+    assert!(invoke_ipc(
+        &view,
+        "session_worker_launches",
+        json!({"target":target,"turnId":Uuid::new_v4()})
+    )
+    .is_err());
+    let mut wrong = target.clone();
+    wrong["created_at"] = json!(0);
+    assert!(invoke_ipc(
+        &view,
+        "session_worker_launches",
+        json!({"target":wrong,"turnId":turn})
+    )
+    .is_err());
     let initial = list();
     assert_eq!(initial.as_object().unwrap().len(), 3);
     assert_eq!(initial["rows"].as_array().unwrap().len(), 2);
@@ -92,6 +142,7 @@ async fn worker_activity_ipc_stops_only_the_reviewed_launch_and_keeps_the_parent
     let before_switch = list();
     runtime.load_session(&nested.to_string()).await.unwrap();
     assert!(invoke_ipc(&view, "list_session_workers", json!({"target":target})).is_err());
+    assert!(poll().is_err());
     runtime.load_session(&parent.to_string()).await.unwrap();
     assert!(stop(args(&before_switch)).is_err());
     let changed = list();
@@ -129,6 +180,9 @@ async fn worker_activity_ipc_stops_only_the_reviewed_launch_and_keeps_the_parent
         json!({"reviewId":initial["review_id"]}),
     )
     .unwrap();
+    // Passive reads must never disrupt a held confirmation.
+    assert_eq!(poll().unwrap(), status);
+    assert_eq!(poll().unwrap(), status);
     assert_eq!(stop(valid.clone()).unwrap(), true);
     assert!(stop(valid).is_err());
     assert!(matches!(
@@ -154,6 +208,7 @@ async fn worker_activity_ipc_stops_only_the_reviewed_launch_and_keeps_the_parent
     .unwrap();
     assert_eq!(remaining["rows"].as_array().unwrap().len(), 1);
     assert_eq!(remaining["rows"][0]["id"], sibling.to_string());
+    assert_eq!(poll().unwrap().as_array().unwrap().len(), 1);
     let _ = release_one.send(());
     let _ = release_two.send(());
     assert!(matches!(
@@ -172,6 +227,7 @@ async fn worker_activity_ipc_stops_only_the_reviewed_launch_and_keeps_the_parent
     ));
     wait_until_idle(&runtime, EVENT_TIMEOUT).await;
     assert!(stop(args(&remaining)).is_err());
+    assert!(poll().is_err());
     runtime.shutdown().await;
     main.shutdown().await;
     child.shutdown().await;
@@ -190,11 +246,17 @@ async fn worker_activity_never_retargets_a_resumed_worker_in_the_same_turn() {
     let (one, release_one) = ScriptedTurn::gated(text_turn("first answer"));
     let (two, release_two) = ScriptedTurn::gated(text_turn("second answer"));
     let child = MockProvider::start(vec![one, two]).await;
-    let (_fixture, runtime, sink, target) = start(&main, &child).await;
+    let (_fixture, runtime, sink, target, turn) = start(&main, &child).await;
     let target: Target = serde_json::from_value(target).unwrap();
     wait_for_turn_requests(&child, 1, EVENT_TIMEOUT).await;
     let first = runtime.list_session_workers(target.clone()).await.unwrap();
     let worker = &first.rows[0];
+    let initial = runtime
+        .session_worker_launches(target.clone(), turn)
+        .await
+        .unwrap();
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0].call_id, "launch_task_false");
     release_one.send(()).unwrap();
     wait_for_turn_requests(&child, 2, EVENT_TIMEOUT).await;
     assert!(runtime
@@ -206,6 +268,13 @@ async fn worker_activity_never_retargets_a_resumed_worker_in_the_same_turn() {
         )
         .await
         .is_err());
+    let current = runtime
+        .session_worker_launches(target.clone(), turn)
+        .await
+        .unwrap();
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].call_id, "launch_task_true");
+    assert_ne!(current[0].message_id, initial[0].message_id);
     let second = runtime.list_session_workers(target).await.unwrap();
     assert_eq!(second.rows[0].id, worker.id);
     assert_ne!(second.rows[0].ticket, worker.ticket);
@@ -232,12 +301,17 @@ async fn worker_activity_foreground_child_is_visible_without_a_stop_ticket() {
     .await;
     let (one, release) = ScriptedTurn::gated(text_turn("answer"));
     let child = MockProvider::start(vec![one]).await;
-    let (_fixture, runtime, sink, target) = start(&main, &child).await;
+    let (_fixture, runtime, sink, target, turn) = start(&main, &child).await;
     wait_for_turn_requests(&child, 1, EVENT_TIMEOUT).await;
     let target: Target = serde_json::from_value(target).unwrap();
     let review = runtime.list_session_workers(target.clone()).await.unwrap();
     assert_eq!(review.rows.len(), 1);
     assert!(review.rows[0].ticket.is_none());
+    assert!(runtime
+        .session_worker_launches(target.clone(), turn)
+        .await
+        .unwrap()
+        .is_empty());
     assert!(runtime
         .stop_session_worker(target, review.review_id, review.rows[0].id, Uuid::new_v4())
         .await

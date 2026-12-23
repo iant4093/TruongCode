@@ -210,6 +210,41 @@ export function saveSessionUpdate(
   }
 }
 
+/** A completion adds one mark to the current list. Only a mark that was
+ * actually added here can be cleared automatically. Reject an intervening
+ * read, manual edit or malformed list instead of replacing another window's
+ * data. Other fields, including ones this version doesn't know, are retained. */
+export function saveCompletionMark(
+  before: SessionUiState, id: string, action: 'finish' | 'view',
+  storage: SessionStateStorage | null = defaultStorage(),
+): SessionUiState | null {
+  if (!storage || !id || id.trim() !== id) return null;
+  const mark = action === 'finish';
+  if (before.unread.includes(id) === mark) return null;
+  try {
+    const raw = storage.getItem(SESSION_STATE_STORAGE_KEY);
+    const source: unknown = raw === null ? {} : JSON.parse(raw);
+    if (!isRecord(source)) return null;
+    const list = source.unread === undefined ? [] : source.unread;
+    if (!Array.isArray(list) || list.length > MAX_SESSION_STATE_IDS) return null;
+    const unread = normalizeIds(list);
+    if (unread.length !== list.length || unread.some((entry, index) => entry !== list[index]) ||
+        unread.includes(id) === mark) return null;
+    // A failed earlier save may exist only in this window. Don't drop
+    // those local marks or write them back over another window's choice.
+    if (mark && before.unread.some((entry) => !unread.includes(entry))) return null;
+    if (!mark && (unread.length !== before.unread.length ||
+        unread.some((entry, index) => entry !== before.unread[index]))) return null;
+    const next = mark ? markSessionUnread({ ...before, unread }, id) : markSessionRead(before, id);
+    const body = JSON.stringify({ ...source, unread: next.unread });
+    if (storage.getItem(SESSION_STATE_STORAGE_KEY) !== raw) return null;
+    storage.setItem(SESSION_STATE_STORAGE_KEY, body);
+    return next;
+  } catch {
+    return null;
+  }
+}
+
 /** A project read action is all-or-nothing. Recheck the raw unread list and
  * visibility at commit time and preserve unrelated fields from other windows. */
 export function saveHomeRead(
@@ -409,9 +444,10 @@ export function shouldMarkUnreadOnTurnFinish(options: {
   reason: string;
   view: string;
   documentHidden: boolean;
+  windowFocused?: boolean;
 }): boolean {
   if (options.reason === 'cancelled') return false;
-  return options.documentHidden || options.view !== 'workbench';
+  return options.documentHidden || options.windowFocused === false || options.view !== 'workbench';
 }
 
 /**

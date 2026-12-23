@@ -74,6 +74,9 @@ pub(super) type SessionSender = watch::Sender<Option<WorkerSession>>;
 
 #[derive(Clone)]
 pub(super) struct Job {
+    // A label or a child session may be reused later in this very turn.
+    // Bind passive activity to the exact parent call, never the output.
+    origin: Option<(Uuid, String)>,
     notify_parent: bool,
     deferred: bool,
     session: watch::Receiver<Option<WorkerSession>>,
@@ -297,6 +300,11 @@ impl Delegation {
         turn.jobs.insert(
             label.to_owned(),
             Job {
+                origin: (!ctx.message_id.is_nil()
+                    && ctx.call_id.len() <= 256
+                    && !ctx.call_id.trim().is_empty()
+                    && !ctx.call_id.chars().any(char::is_control))
+                .then(|| (ctx.message_id, ctx.call_id.clone())),
                 notify_parent,
                 // An opted-in result is owed before the last allowed answer,
                 // even when the parent spent every earlier step on tools.
@@ -320,6 +328,55 @@ impl Delegation {
             .iter()
             .find(|(_, job)| job.session_id() == Some(id))
             .map(|(k, v)| (k.clone(), v.clone()))
+    }
+
+    // The child can be registered before its first provider poll. During
+    // that interval the parent may already have received launch success,
+    // but the steering and cancellation controls must still stay closed.
+    pub(super) fn launches(
+        &self,
+        parent: Uuid,
+        workspace: &std::path::Path,
+    ) -> Vec<(Uuid, Uuid, String)> {
+        let guard = self.lock();
+        let Some(turn) = guard
+            .as_ref()
+            .filter(|t| t.parent == parent && t.workspace == workspace)
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for job in turn.jobs.values() {
+            let (Some((message, call)), Some(child)) = (&job.origin, job.session_id()) else {
+                continue;
+            };
+            if child == parent
+                || child.is_nil()
+                || job.cancel.is_cancelled()
+                || job.progress.has_changed().is_err()
+                || turn
+                    .jobs
+                    .values()
+                    .filter(|other| other.origin == job.origin || other.session_id() == Some(child))
+                    .count()
+                    != 1
+            {
+                continue;
+            }
+            let live = match &*job.progress.borrow() {
+                State::Starting => true,
+                State::Running(runner) => {
+                    runner.session_id() == child
+                        && runner.config().workspace_root == workspace
+                        && !runner.is_cancelled()
+                }
+                State::Done(_) => false,
+            };
+            if live {
+                out.push((child, *message, call.clone()));
+            }
+        }
+        out
     }
 
     /// Verify the direct binding, without trusting a label or session ID
@@ -826,6 +883,69 @@ mod report_tests {
     }
 
     #[test]
+    fn passive_launches_require_unique_bounded_calls_and_open_channels() {
+        let f = Fixture::new();
+        let mut ctx = f.ctx.clone();
+        let child = Uuid::new_v4();
+        let active = || f.owner.launches(f.ctx.session_id, &f.ctx.workspace_root);
+        ctx.call_id = "调用-1".into();
+        let (_, progress, link) = f
+            .owner
+            .register("hidden", &mut ctx, "general", false, false, |_| Ok(()))
+            .unwrap();
+        assert!(active().is_empty());
+        link.send_replace(Some(WorkerSession {
+            id: child,
+            model: None,
+        }));
+        assert_eq!(active(), [(child, ctx.message_id, ctx.call_id.clone())]);
+        assert!(f
+            .owner
+            .launches(Uuid::new_v4(), &ctx.workspace_root)
+            .is_empty());
+        assert!(f
+            .owner
+            .launches(ctx.session_id, std::path::Path::new("/other"))
+            .is_empty());
+        assert!(f
+            .owner
+            .worker_cancel(ctx.session_id, ctx.workspace_root.clone(), child)
+            .is_none());
+        let (_, other, link) = f
+            .owner
+            .register("reused", &mut ctx.clone(), "explore", false, false, |_| {
+                Ok(())
+            })
+            .unwrap();
+        link.send_replace(Some(WorkerSession {
+            id: Uuid::new_v4(),
+            model: None,
+        }));
+        assert!(active().is_empty(), "ambiguous pair");
+        drop(other);
+        f.owner.lock().as_mut().unwrap().jobs.remove("reused");
+        assert_eq!(active().len(), 1);
+        drop(progress);
+        assert!(active().is_empty(), "stale starting channel");
+
+        for id in [" ".into(), "bad\nid".into(), "é".repeat(129)] {
+            let mut invalid = f.ctx.clone();
+            invalid.call_id = id;
+            let (_, progress, link) = f
+                .owner
+                .register("invalid", &mut invalid, "explore", false, false, |_| Ok(()))
+                .unwrap();
+            link.send_replace(Some(WorkerSession {
+                id: Uuid::new_v4(),
+                model: None,
+            }));
+            assert!(active().is_empty());
+            drop(progress);
+            f.owner.lock().as_mut().unwrap().jobs.remove("invalid");
+        }
+    }
+
+    #[test]
     fn reviewed_worker_handle_rechecks_parent_workspace_and_running_channel() {
         use crate::agent::{AgentRunnerConfig, InMemoryMessageStore};
         struct Inert;
@@ -872,6 +992,8 @@ mod report_tests {
         )
         .with_workspace(root.clone(), root.clone());
         tx.send_replace(State::Running(Box::new(AgentRunner::new(config))));
+        let running = || f.owner.launches(parent, &f.ctx.workspace_root);
+        assert_eq!(running(), [(child, ctx.message_id, ctx.call_id.clone())]);
         let stop = request().unwrap();
         assert!(f
             .owner
@@ -890,6 +1012,7 @@ mod report_tests {
         assert!(!ctx.cancel.is_cancelled());
         tx.send_replace(done("answer"));
         assert!(!stop() && !ctx.cancel.is_cancelled());
+        assert!(running().is_empty());
     }
 
     fn done(text: &str) -> State {

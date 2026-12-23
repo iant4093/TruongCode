@@ -5429,6 +5429,7 @@ impl AppState {
                     }
                     BuiltinCommand::Cd => {
                         self.composer.set_text("/cd ");
+                        self.mark_directory_command(false);
                         self.refresh_completion_overlay();
                         self.suppress_repeat = true;
                         Vec::new()

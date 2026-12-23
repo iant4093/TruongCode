@@ -18,6 +18,8 @@ use super::protocol::{self, SseDecoder};
 use super::transport::{NotificationHandler, RpcTransport};
 use super::{McpError, McpServerConfig, MCP_PROTOCOL_VERSION};
 
+mod startup;
+
 const SESSION_HEADER: &str = "mcp-session-id";
 const PROTOCOL_HEADER: &str = "mcp-protocol-version";
 const SESSION_DELETE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -358,6 +360,7 @@ impl HttpTransport {
         let body = serde_json::to_vec(message).map_err(|error| {
             McpError::Protocol(format!("failed to encode `{method}` request: {error}"))
         })?;
+        let mut probe = startup::Probe::new(message, method);
         let mut forced_token: Option<String> = None;
         let mut refreshed_once = false;
         loop {
@@ -395,19 +398,31 @@ impl HttpTransport {
             } else {
                 None
             };
+            // Retry at the transport boundary while connection causes and
+            // response headers are still available. This never retries
+            // an established session or a refreshed credential.
+            let first = !refreshed_once && !headers.contains_key(SESSION_HEADER);
             let response = self
                 .client
                 .post(self.url.clone())
                 .headers(headers)
                 .body(body.clone())
                 .send()
-                .await
-                .map_err(|error| {
-                    McpError::Http(format!(
-                        "`{method}` request failed: {}",
-                        error.without_url()
-                    ))
-                })?;
+                .await;
+            if first {
+                if let Some(delay) = probe.as_mut().and_then(|p| p.retry(&response)) {
+                    drop(response);
+                    tokio::time::sleep(delay).await;
+                    if self.closed.load(Ordering::SeqCst) {
+                        return Err(McpError::TransportClosed {
+                            server: self.server.clone(),
+                            message: "transport is closed".into(),
+                        });
+                    }
+                    continue;
+                }
+            }
+            let response = response.map_err(|error| startup::failure(method, error))?;
             if response.status().is_redirection() {
                 return Err(McpError::Http(format!(
                     "MCP redirect refused (HTTP {}). Configure the final server URL.",

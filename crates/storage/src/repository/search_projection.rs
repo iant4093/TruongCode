@@ -8,6 +8,9 @@ use opencode_core::recording::{recording_kind, sanitize_recording_name};
 use rusqlite::{params, types::ValueRef, Row};
 use uuid::Uuid;
 
+mod saved;
+pub use saved::SavedText;
+
 // Guard the SQLite JSON parser separately from the much smaller returned
 // fields. This covers the largest supported recording after base64 encoding.
 const MAX_PART_BYTES: usize = 32 * 1024 * 1024;
@@ -41,6 +44,9 @@ pub struct SearchBudget {
     bytes: usize,
     chars: usize,
     rows: usize,
+    // Bound JSON work separately: a malformed or synthetic body must
+    // consume budget even though none of its text leaves storage.
+    encoded: usize,
 }
 
 impl SearchBudget {
@@ -51,12 +57,17 @@ impl SearchBudget {
             bytes: bytes.min(8_000_000),
             chars: chars_per_part.min(MAX_CHARS),
             rows: MAX_ROWS,
+            encoded: bytes.min(8_000_000) * 6 + messages.min(20_000) * 64,
         }
     }
 
     /// Stop before visiting another candidate when any budget is consumed.
     pub fn exhausted(&self) -> bool {
-        self.messages == 0 || self.bytes == 0 || self.chars == 0 || self.rows == 0
+        self.messages == 0
+            || self.bytes == 0
+            || self.chars == 0
+            || self.rows == 0
+            || self.encoded == 0
     }
 
     fn field(

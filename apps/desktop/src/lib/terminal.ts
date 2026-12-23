@@ -139,7 +139,8 @@ export function isTerminalToggleShortcut(event: TerminalShortcutEvent): boolean 
 
 /**
  * Copy chord while the terminal has focus: ⌘C on macOS (Ctrl+C is always
- * SIGINT there); Ctrl+Shift+C on Windows/Linux (Ctrl+C stays SIGINT).
+ * SIGINT there); Ctrl+Shift+C on Windows/Linux. The conditional Windows
+ * copy-and-clear shortcut is handled separately when a selection exists.
  */
 export function isTerminalCopyShortcut(
   event: TerminalShortcutEvent,

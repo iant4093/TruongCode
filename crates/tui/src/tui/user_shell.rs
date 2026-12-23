@@ -7,7 +7,7 @@ use opencode_core::permission::{PermissionAction, PermissionDecision};
 use opencode_storage::repository::SessionRecord;
 
 impl Host {
-    fn shell_owner(&self) -> Option<SessionRecord> {
+    pub(super) fn local_owner(&self) -> Option<SessionRecord> {
         let session = self.session_id;
         let config = self.runner.config();
         if self.quitting
@@ -18,8 +18,7 @@ impl Host {
             || self.runner.is_cancelled()
             || self.state.session_id != Some(session)
             || self.state.worker_parent.is_some()
-            || self.state.mode != AgentMode::Build
-            || self.runner.mode() != AgentMode::Build
+            || self.state.mode != self.runner.mode()
             || self.state.active_agent != self.active_agent
             || self.state.displayed_model() != config.model.id
             || config.session_id != session
@@ -29,26 +28,44 @@ impl Host {
             return None;
         }
         let row = self.runtime.repository.get_session(session).ok()??;
-        (row.model_id == self.state.model_id && self.state.tabs.find(session)?.owns(&row))
-            .then_some(row)
+        (row.mode == self.state.mode
+            && row.model_id == self.state.model_id
+            && self.state.tabs.find(session)?.owns(&row))
+        .then_some(row)
     }
 
     pub(super) fn can_grant_user_shell(&self, request: Uuid, decision: PermissionDecision) -> bool {
-        decision == PermissionDecision::Allow
-            && self.state.user_shell == UserShell::Running
-            && self.state.busy
-            && self.active_job.is_some()
-            && self.state.pending_permission.as_ref().is_some_and(|modal| {
-                modal.request.id == request
-                    && modal.request.session_id == self.session_id
+        let Some(modal) = self.state.pending_permission.as_ref() else {
+            return false;
+        };
+        if !self.state.busy
+            || self.active_job.is_none()
+            || modal.request.id != request
+            || modal.request.session_id != self.session_id
+            || modal.answered != Some(decision)
+            || self.local_owner().is_none()
+        {
+            return false;
+        }
+        match self.state.user_shell {
+            UserShell::Running => {
+                decision == PermissionDecision::Allow
+                    && self.state.mode == AgentMode::Build
                     && modal.request.action == PermissionAction::Shell
-                    && modal.answered == Some(decision)
-            })
-            && self.shell_owner().is_some()
-            && self
-                .shell_access
-                .as_ref()
-                .is_some_and(|access| access.current())
+                    && self
+                        .shell_access
+                        .as_ref()
+                        .is_some_and(|access| access.current())
+            }
+            UserShell::ChangingDirectory => {
+                modal.request.action == PermissionAction::Read
+                    && self
+                        .directory_access
+                        .as_ref()
+                        .is_some_and(|access| access.current())
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn start_user_shell(&mut self, session: Uuid) {
@@ -73,7 +90,7 @@ impl Host {
         }
         let command = self.state.composer.text();
         let execute = self
-            .shell_owner()
+            .local_owner()
             .ok_or("The active chat changed. Reopen it before running a command.")
             .and_then(|owner| {
                 self.runtime.prepare_user_shell(
@@ -85,6 +102,13 @@ impl Host {
             });
         self.state.composer.clear();
         let execute = match execute {
+            Ok(_) if !self.workspace_identity_matches() => {
+                self.state.push_notice(
+                    NoticeKind::Warning,
+                    "The project changed. Reopen it before running a command.",
+                );
+                return;
+            }
             Ok(prepared) => {
                 self.shell_access = Some(prepared.access);
                 prepared.execute
@@ -134,6 +158,7 @@ impl Host {
         self.drain_events();
         self.active_job = None;
         self.shell_access = None;
+        self.directory_access = None;
         self.state.busy = false;
         self.state.cancelling = false;
         self.state.user_shell = UserShell::Off;

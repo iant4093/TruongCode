@@ -577,6 +577,22 @@ describe('usage telemetry and turn_finished states', () => {
     expect(streamingLabel(state)).toBe('');
   });
 
+  it('uses active agents only ahead of the waiting placeholder, below primary progress and alerts', () => {
+    let state = beginOptimisticTurn(baseState(), 'Do it', NOW);
+    expect(streamingLabel(state, 1)).toBe('1 agent running');
+    expect(streamingLabel(state, 3)).toBe('3 agents running');
+    expect(streamingLabel({ ...state, retryStatus: 'Retry soon' }, 2)).toBe('Retry soon');
+    state = apply(state, reasoningDelta('thinking'), NOW + 1);
+    expect(streamingLabel(state, 1)).toBe('Thinking…');
+    state = apply(state, started('call_1', 'bash', { command: 'cargo test' }), NOW + 2);
+    expect(streamingLabel(state, 1)).toBe('Running bash…');
+    state = apply(state, completed('call_1', 'bash', 'ok'), NOW + 3);
+    state = apply(state, textDelta('answer'), NOW + 4);
+    expect(streamingLabel(state, 2)).toBe('Responding…');
+    expect(streamingLabel(setCancelling(state, true), 2)).toBe('Stopping…');
+    expect(streamingLabel(baseState(), 1)).toBe('');
+  });
+
   it('derives streaming labels for reasoning and running tools', () => {
     let state = beginOptimisticTurn(baseState(), 'Do it', NOW);
     state = apply(state, reasoningDelta('thinking'), NOW + 1);

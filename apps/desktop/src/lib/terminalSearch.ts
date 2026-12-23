@@ -1,6 +1,6 @@
 // T103 — pure helpers for in-panel terminal search (xterm `SearchAddon`).
 //
-// No React, DOM or Tauri imports here: the fixed Mod+F chord, the regex
+// No React, DOM or Tauri imports here: the effective Find shortcuts, the regex
 // validation, the result-count status copy, the addon options (including the
 // Dark/Light highlight decorations) and the input key mapping are unit-testable
 // in isolation and shared by `TerminalPanel.tsx`.
@@ -12,6 +12,7 @@ import type { ISearchOptions } from '@xterm/addon-search';
 import type { Terminal } from '@xterm/xterm';
 import type { ResolvedScheme } from './themes';
 import type { TerminalShortcutEvent } from './terminal';
+import { eventMatchesChords, formatChord, parseChord, type EffectiveKeymap } from './keymap';
 import {
   resolveTerminalPaletteId,
   type TerminalPalettePreference,
@@ -98,18 +99,13 @@ export interface TerminalSearchDecorations {
   activeMatchColorOverviewRuler: string;
 }
 
-/** Compact fixed shortcut label for tooltips (`⌘F` on macOS, `Ctrl+F` elsewhere). */
-export function terminalSearchShortcutLabel(isMac: boolean): string {
-  return isMac ? '⌘F' : 'Ctrl+F';
+/** Show only a shortcut available in the current shell. */
+export function terminalSearchShortcutLabel(isMac: boolean, keys: readonly string[] = ['Mod+F']): string {
+  return keys.length ? formatChord(keys[0], isMac) : '';
 }
 
-/**
- * T103: fixed Mod+F while the terminal owns focus. On macOS only ⌘F opens the
- * panel search (Ctrl+F stays the shell's emacs-style forward-char, like Ctrl+C
- * stays SIGINT); on Windows/Linux Ctrl+F is the chord. Alt/Shift variants and
- * Ctrl+F on macOS keep reaching the shell. Mirrors the copy/paste chord style in
- * `lib/terminal.ts` — not an editable app keymap action.
- */
+/** The unshifted, default Find chord. Physical Control+F on macOS remains
+ * the shell's forward-character command. */
 export function isTerminalSearchShortcut(
   event: TerminalShortcutEvent,
   isMac: boolean,
@@ -119,6 +115,47 @@ export function isTerminalSearchShortcut(
   if (!isF) return false;
   if (isMac) return event.metaKey && !event.ctrlKey;
   return event.ctrlKey && !event.metaKey;
+}
+
+/** Workbench sequences stay outside the terminal. Never turn the first
+ * stroke of a compound binding into an action, or steal a copy/paste key. */
+export function terminalFindBindings(mac: boolean, map?: EffectiveKeymap) {
+  const requested = map?.bindings.findInSession ?? ['Mod+F'];
+  const standard = requested.length === 1 && requested[0] === 'Mod+F';
+  const leader = map?.bindings.terminalLeader[0];
+  const taken = map?.byChord['Mod+Shift+F'];
+  const shifted = standard && (!taken || taken === 'searchSessions') && leader !== 'Mod+Shift+F'
+    ? ['Mod+Shift+F'] : [];
+  const primary = requested.filter((key) => {
+    if (key.includes(' ') || key === leader || (map && map.byChord[key] !== 'findInSession')) return false;
+    if (['Mod+C', 'Mod+V', 'Mod+Insert', 'Shift+Insert'].includes(key) ||
+        (mac ? ['Ctrl+F', 'Ctrl+C', 'Ctrl+V'] : ['Mod+Shift+C', 'Mod+Shift+V']).includes(key)) return false;
+    // Don't advertise chords reserved for Option and AltGr character entry.
+    const chord = parseChord(key);
+    return !!chord && !(chord.alt && (chord.key.length === 1 || chord.key === 'space') &&
+      (mac ? !chord.ctrl && !chord.mod && !chord.meta : chord.ctrl || chord.mod));
+  });
+  const controls = [...primary, ...shifted];
+  // With a configured leader on Windows, the direct chord belongs to the
+  // shell. The leader still resolves its own navigation and Find commands.
+  const normal = leader && !mac ? shifted : controls;
+  return { mac, controls, normal, alternate: standard ? shifted : normal };
+}
+
+export function matchesTerminalFind(
+  event: Pick<KeyboardEvent, 'ctrlKey' | 'shiftKey' | 'metaKey' | 'altKey' | 'key' | 'code'> &
+    Partial<Pick<KeyboardEvent, 'keyCode' | 'isComposing' | 'getModifierState'>>,
+  bindings: ReturnType<typeof terminalFindBindings>,
+  surface: 'normal' | 'alternate' | 'controls',
+): boolean {
+  const { mac } = bindings;
+  if (event.isComposing || event.keyCode === 229 || event.getModifierState?.('AltGraph') ||
+      /^(Dead|Process|Compose|Unidentified)$/.test(event.key) ||
+      (event.altKey && event.key.length === 1 &&
+        (mac ? !event.ctrlKey && !event.metaKey : event.ctrlKey))) return false;
+  const keys = bindings[surface];
+  if (keys.includes('Mod+F') && isTerminalSearchShortcut(event, mac)) return true;
+  return eventMatchesChords(event, keys, mac);
 }
 
 /**

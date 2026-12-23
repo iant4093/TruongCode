@@ -1830,6 +1830,16 @@ export interface WorkerActivity {
   truncated: boolean;
 }
 
+/** Parent launch identities only. This does not create a worker review. */
+export interface WorkerLaunch {
+  message_id: string;
+  call_id: string;
+}
+
+export function sessionWorkerLaunches(target: WorkerActivityTarget, turnId: string): Promise<WorkerLaunch[]> {
+  return invoke<WorkerLaunch[]>('session_worker_launches', { target, turnId });
+}
+
 export function listSessionWorkers(target: WorkerActivityTarget): Promise<WorkerActivity> {
   return invoke<WorkerActivity>('list_session_workers', { target });
 }

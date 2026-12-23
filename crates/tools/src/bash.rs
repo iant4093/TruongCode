@@ -71,6 +71,18 @@ tokio::task_local! {
     static FOREGROUND_ACCESS: Box<dyn Fn() -> bool + Send + Sync>;
 }
 
+/// Build the exact target shared by the tool and the final local approval
+/// check. The logical path must already have passed the workspace guard.
+pub fn permission_target(command: &str, selected_dir: Option<&Path>) -> String {
+    match selected_dir {
+        Some(path) => format!(
+            "{command}\n[workdir: {}]",
+            opencode_core::normalize_path(path)
+        ),
+        None => command.to_owned(),
+    }
+}
+
 /// Observe a foreground shell spawn through the normal tool registry and
 /// permission checks. The hook is scoped to this future, so concurrent
 /// commands cannot signal each other's observers. It runs synchronously
@@ -364,15 +376,11 @@ impl Tool for BashTool {
                 workdir.display()
             )));
         }
-        let permission_target = if args.workdir.is_some() || ctx.working_dir != ctx.workspace_root {
-            format!(
-                "{}\n[workdir: {}]",
-                args.command,
-                opencode_core::path_util::normalize_path(&guarded_workdir.logical)
-            )
-        } else {
-            args.command.clone()
-        };
+        let permission_target = permission_target(
+            &args.command,
+            (args.workdir.is_some() || ctx.working_dir != ctx.workspace_root)
+                .then_some(guarded_workdir.logical.as_path()),
+        );
         ctx.check_permission(PermissionAction::Shell, permission_target)
             .await?;
         check_foreground_launch(&ctx.cancel)?;

@@ -109,6 +109,12 @@ impl SkillInfo {
     }
 }
 
+/// Prose can close a mention with punctuation. Callers must try an exact
+/// registered ID first. Never remove opening delimiters or path separators.
+pub fn mention_stem(token: &str) -> &str {
+    token.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}', '\'', '"'])
+}
+
 /// Inspect read denials without granting a permission or opening a skill.
 /// Suggestions, prompt entries and explicit requests use the same identity.
 pub fn skill_denied(
@@ -178,7 +184,16 @@ impl SkillTool {
             return Some(skill);
         }
         let without_prefix = without_at.strip_prefix("skill:").unwrap_or(without_at);
-        self.skills.get(without_prefix)
+        self.skills.get(without_prefix).or_else(|| {
+            // Only a single explicit mention gets prose handling. Bare
+            // IDs, paths and compound input keep strict lookup semantics.
+            let token = trimmed.strip_prefix('@')?;
+            let stem = mention_stem(token);
+            if stem.is_empty() || stem == token || stem.contains(char::is_whitespace) {
+                return None;
+            }
+            self.skills.get(stem)
+        })
     }
 
     fn unknown_skill_message(&self, requested: &str, ctx: &ToolContext) -> String {

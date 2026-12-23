@@ -191,6 +191,16 @@ impl Composer {
         );
     }
 
+    pub(in crate::tui) fn skill_completion_available(&self, span: Range<usize>) -> bool {
+        self.selection().is_none()
+            && !self.command_prefix()
+            && !self
+                .marks
+                .entries
+                .iter()
+                .any(|mark| mark.span.start < span.end && span.start < mark.span.end)
+    }
+
     fn command_prefix(&self) -> bool {
         matches!(
             self.chars.iter().find(|c| !c.is_whitespace()),

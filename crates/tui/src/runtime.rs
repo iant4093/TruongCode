@@ -1859,6 +1859,13 @@ impl Runtime {
                 config.tools.push(self.redacted_tool(lookup));
             }
         }
+        let explicit_skills = root_mode.is_some()
+            && primary_chat.is_some()
+            && config
+                .tools
+                .iter()
+                .any(|tool| tool.name() == SKILL_TOOL_NAME);
+        let mention_policy = config.permission_requester.clone();
         AgentRunner::new_with_children_and_compaction(
             config,
             Arc::new(self.repository.clone()),
@@ -1866,6 +1873,13 @@ impl Runtime {
             || Arc::new(InMemoryFileTracker::new()),
             self.compaction_options(),
         )
+        .with_skill_mentions(move |text| {
+            if explicit_skills {
+                skills.mentioned(text, mention_policy.as_ref())
+            } else {
+                Vec::new()
+            }
+        })
         .with_primary_mode_hint(root_mode.is_some())
         .with_primary_effort(reasoning_effort)
         .with_background_compaction(self.loaded.config.background_compaction)

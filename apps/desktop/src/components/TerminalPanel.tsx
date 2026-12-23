@@ -15,9 +15,10 @@
 // Keyboard ownership: while focus is inside `.terminal-panel`, the app-level
 // keymap is suspended (see `lib/terminal.ts` + `App.handleKeydown`) except
 // ⌘J/Ctrl+J. Copy/paste chords are handled here explicitly (⌘C/⌘V on macOS;
-// Ctrl+Shift+C/V elsewhere), and the terminal's own right-click menu provides
+// Ctrl+Shift+C/V elsewhere, plus Ctrl+C with a selection on Windows).
+// The terminal's own right-click menu provides
 // Copy / Quote / Paste / Select All / Clear / New terminal / Close terminal.
-// T49: Quote captures the live xterm selection (`term.getSelection()`) into
+// T49: Quote captures verified, visible terminal output into
 // the composer's shared quote cards (App `handleAddQuote`), clears the xterm
 // selection, and hands focus to the composer; existing Copy/Paste/menu/keyboard
 // ownership is unchanged.
@@ -29,8 +30,9 @@
 // position of scrolled-up views where possible.
 // T103: each xterm instance also owns a `SearchAddon` (search, highlight all
 // matches, active-match decoration, scroll-to-match and match count). A
-// compact in-panel search bar opens with ⌘F/Ctrl+F while the terminal owns
-// focus (or the toolbar Search button / right-click Find in terminal), runs a
+// compact in-panel search bar opens by default with ⌘F/Ctrl+F in the main
+// buffer, or with Shift added in either buffer. The toolbar and right-click
+// menu also offer Find in terminal. The bar runs a
 // live search as you type, exposes Case sensitive / Regex / Whole word
 // toggles, Enter/↓ next, Shift+Enter/↑ previous and Esc/X close (focus goes
 // back to the terminal). Search only covers the active tab's xterm buffer and
@@ -119,6 +121,10 @@ import {
   type TerminalOutputEvent,
 } from '../contract';
 import { copyToClipboard, readClipboardText } from '../lib/clipboard';
+import { isWindowsPlatform } from '../lib/tray';
+import {
+  selectionIntersectsTerminal, terminalSelection, windowsSelectionCopy, type TerminalSelection,
+} from '../lib/terminalSelection';
 import { ariaKeyshortcuts, eventMatchesChords, type EffectiveKeymap } from '../lib/keymap';
 import {
   promptBindingFree, promptShortcut, terminalPrompts, type TerminalPrompts,
@@ -183,7 +189,8 @@ import {
   EMPTY_TERMINAL_SEARCH_RESULT,
   TERMINAL_SEARCH_DEFAULT_FLAGS,
   TERMINAL_SEARCH_HIGHLIGHT_LIMIT,
-  isTerminalSearchShortcut,
+  matchesTerminalFind,
+  terminalFindBindings,
   terminalSearchDirectionForKey,
   terminalSearchOptions,
   terminalSearchShortcutLabel,
@@ -213,7 +220,7 @@ export interface TerminalPanelProps {
    * them into the shell; defaults to the historical Mod+J when omitted.
    */
   toggleChords?: readonly string[];
-  /** Unassigned platform chords can navigate shell-reported prompt marks. */
+  /** Effective Find shortcuts and availability of shell prompt navigation. */
   keymap?: EffectiveKeymap;
   /** Only mounted panels with existing tabs handle extra tab requests. */
   newTabRef?: Ref<(workspace: string) => void>;
@@ -267,6 +274,7 @@ interface TerminalRuntime {
   nativePasteFallback: boolean;
   textInput?: ReturnType<typeof terminalTextInput>;
   launch: number;
+  selectionRevision: number;
 }
 
 function focusedTerminalInput(runtime: TerminalRuntime, target: EventTarget | null) {
@@ -290,7 +298,8 @@ interface TerminalMenuState {
   x: number;
   y: number;
   key: number;
-  hasSelection: boolean;
+  selection: TerminalSelection | null;
+  selectionBlocked: boolean;
   previousPrompt: boolean;
   nextPrompt: boolean;
 }
@@ -439,6 +448,7 @@ function TerminalPanelImpl({
   const [tabs, setTabs] = useState<TerminalTab[]>([]);
   const [ringing, setRinging] = useState<ReadonlySet<string>>(() => new Set());
   const [clearEnabled, setClearEnabled] = useState(false);
+  const [, refreshFindHint] = useState(0);
   const [activeKey, setActiveKeyState] = useState<number | null>(null);
   const [split, setSplitState] = useState<TerminalSplit | null>(null);
   const [width, setWidth] = useState(0);
@@ -505,6 +515,9 @@ function TerminalPanelImpl({
   const splitRef = useRef<TerminalSplit | null>(null);
   // Changing focus or shell invalidates an outstanding clipboard or file action.
   const actionRevision = useRef(0);
+  // The PTY must not receive a held Ctrl+C once an async copy clears the
+  // selection, even if the next keydown arrives on the other split pane.
+  const copyHeld = useRef<string | null>(null);
   const pasteBlockedRef = useRef(pasteBlocked);
   const pendingPaste = useRef<PendingTerminalPaste | null>(null);
   const [pasteReview, setPasteReview] = useState<PendingTerminalPaste | null>(null);
@@ -562,6 +575,23 @@ function TerminalPanelImpl({
   toggleChordsRef.current = toggleChords;
   const keymapRef = useRef(keymap);
   keymapRef.current = keymap;
+  const mac = isMacPlatform();
+  const findKeys = useMemo(() => terminalFindBindings(mac, keymap ?? leader?.keymap), [mac, keymap, leader?.keymap]);
+  const findKeysRef = useRef(findKeys);
+  findKeysRef.current = findKeys;
+  const findHeld = useRef<string | null>(null);
+  const findPress = useCallback((event: KeyboardEvent, surface: 'normal' | 'alternate' | 'controls') => {
+    const code = event.code || event.key.toLowerCase();
+    if (event.repeat && code === findHeld.current) {
+      return !event.isComposing && event.keyCode !== 229 && !event.getModifierState?.('AltGraph');
+    }
+    if (!event.repeat && code === findHeld.current) findHeld.current = null;
+    if (!matchesTerminalFind(event, findKeysRef.current, surface)) return false;
+    // Never change a held key from a search into shell input or vice versa,
+    // including when an application changes buffers during key repeat.
+    findHeld.current = code;
+    return true;
+  }, []);
   const mountedRef = useRef(true);
   const startingRef = useRef(new WeakSet<TerminalRuntime>());
   const suppressCreateRef = useRef(false);
@@ -679,6 +709,85 @@ function TerminalPanelImpl({
       // Focus can fail transiently while a pane is being hidden.
     }
   }, []);
+
+  const captureSelection = useCallback((key: number, runtime: TerminalRuntime): TerminalSelection | null => {
+    const selection = terminalSelection(runtime.term);
+    const tab = tabsRef.current.find((row) => row.key === key);
+    if (!selection || !tab) return null;
+    const { launch, selectionRevision } = runtime;
+    const owner = ownerRef.current;
+    const current = () => !document.hidden && openRef.current && visibleRef.current && !pendingPaste.current &&
+      !pasteBlockedRef.current && activeKeyRef.current === key && owner === ownerRef.current &&
+      runtimesRef.current.get(key) === runtime && runtime.launch === launch &&
+      runtime.selectionRevision === selectionRevision && runtime.container.isConnected &&
+      !runtime.container.closest('[inert], [hidden], [aria-hidden="true"]') &&
+      tabsRef.current.some((row) => row.key === key && row.id === tab.id && row.status === tab.status) &&
+      selection.current();
+    return current() ? { current, read: () => current() ? selection.read() : null } : null;
+  }, []);
+
+  const copySelection = useCallback((key: number, selection: TerminalSelection | null, clear: boolean) => {
+    const runtime = runtimesRef.current.get(key);
+    const text = selection?.read();
+    if (!selection || !text || !runtime) {
+      setNotice('Cannot copy hidden or changed terminal text. Select visible text again.');
+      return;
+    }
+    const field = runtime.term.textarea;
+    const revision = ++actionRevision.current;
+    let fallbackFocused = false;
+    const current = (fallback?: HTMLTextAreaElement) => {
+      // The shared helper can move focus once into its temporary textarea.
+      // Keep the existing blur guard for all other focus changes.
+      if (fallback && field) {
+        if (selection.read() !== text || fallback.value !== text.replace(/\r\n?/g, '\n') || fallback.selectionStart !== 0 ||
+            fallback.selectionEnd !== fallback.value.length || fallback !== document.activeElement) return false;
+        fallbackFocused = true;
+      }
+      return actionRevision.current === revision + Number(fallbackFocused) && selection.current() &&
+        !menuValueRef.current && (!field || (field.isConnected && document.hasFocus() &&
+          runtime.container.contains(field) && document.activeElement === (fallback ?? field)));
+    };
+    if (!current()) return;
+    void copyToClipboard(text, current, field).then((copied) => {
+      if (!current()) return;
+      if (!copied) setNotice('Could not copy the terminal selection.');
+      else if (clear && selection.read() === text) runtime.term.clearSelection();
+    });
+  }, [setNotice]);
+
+  useLayoutEffect(() => {
+    // Native Edit > Copy does not necessarily dispatch a keydown. Intercept
+    // both xterm's own copy listener and DOM selections crossing its renderer.
+    const transfer = (event: ClipboardEvent) => {
+      for (const [key, runtime] of runtimesRef.current) {
+        if (!selectionIntersectsTerminal(runtime.container, event.target)) continue;
+        const allowed = !event.defaultPrevented && event.type === 'copy' && !menuValueRef.current &&
+          focusedTerminalInput(runtime, event.target);
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        if (!allowed) return;
+        const text = captureSelection(key, runtime)?.read();
+        if (!text) {
+          if (runtime.term.hasSelection()) setNotice('Select visible terminal text to copy.');
+          return;
+        }
+        try {
+          if (!event.clipboardData) throw new Error();
+          event.clipboardData.setData('text/plain', text);
+        } catch {
+          setNotice('Could not copy the terminal selection.');
+        }
+        return;
+      }
+    };
+    document.addEventListener('copy', transfer, true);
+    document.addEventListener('cut', transfer, true);
+    return () => {
+      document.removeEventListener('copy', transfer, true);
+      document.removeEventListener('cut', transfer, true);
+    };
+  }, [captureSelection, setNotice]);
 
   const fitActive = useCallback(() => {
     if (!openRef.current || !visibleRef.current) return;
@@ -991,6 +1100,7 @@ function TerminalPanelImpl({
         container,
         pendingInput: '',
         launch: 0,
+        selectionRevision: 0,
         nativePasteFallback: false,
         linkGestures: terminalLinkGestures(term, container, isMacPlatform(), () => {
           const id = running();
@@ -1040,11 +1150,25 @@ function TerminalPanelImpl({
           owner === ownerRef.current && activeKeyRef.current === key && openRef.current &&
           visibleRef.current && !pendingPaste.current && !pasteBlockedRef.current;
       }, (text) => { void pasteFromClipboard(key, text); });
+      // Output can replace a range in place. Never transfer new text through
+      // a stale context menu or clear it when an older copy resolves.
+      const changed = () => { runtime.selectionRevision++; };
+      term.onSelectionChange?.(changed);
+      let bufferType = term.buffer?.active.type;
+      term.onWriteParsed?.(() => {
+        changed();
+        if (runtimesRef.current.get(key) !== runtime) return;
+        const next = term.buffer?.active.type;
+        if (bufferType === next) return;
+        bufferType = next;
+        if (activeKeyRef.current === key) refreshFindHint((revision) => revision + 1);
+      });
       term.onData((data) => {
         if (runtimesRef.current.get(key) !== runtime || runtime.textInput?.consume(data)) return;
         handleTerminalData(key, data);
       });
       term.onResize(({ cols, rows }) => {
+        changed();
         if (runtimesRef.current.get(key) !== runtime) return;
         const tab = tabsRef.current.find((candidate) => candidate.key === key);
         if (tab?.id && tab.status === 'running') {
@@ -1052,9 +1176,17 @@ function TerminalPanelImpl({
         }
       });
       term.attachCustomKeyEventHandler((event) => {
+        const code = event.code || event.key.toLowerCase();
+        if (code === copyHeld.current && (event.type === 'keyup' || (event.type === 'keydown' && !event.repeat))) {
+          copyHeld.current = null;
+        }
         if (event.type !== 'keydown') return true;
         if (runtimesRef.current.get(key) !== runtime || activeKeyRef.current !== key ||
             !openRef.current || !visibleRef.current) return false;
+        if (event.repeat && copyHeld.current === code) {
+          event.preventDefault();
+          return false;
+        }
         if (event.getModifierState?.('AltGraph') || event.isComposing || event.keyCode === 229 ||
             /^(Dead|Process|Unidentified|Compose)$/.test(event.key)) return true;
         // The effective panel chords (toggle and new terminal) must reach
@@ -1067,23 +1199,27 @@ function TerminalPanelImpl({
           event.preventDefault();
           return false;
         }
-        if (isTerminalSearchShortcut(event, mac)) {
-          // T103: ⌘F/Ctrl+F opens the in-panel search and never reaches the
-          // PTY (no ^F to the shell). preventDefault also keeps the App-level
-          // keymap from opening the transcript find bar or the WebView find.
+        if (findPress(event, term.buffer?.active.type ?? 'normal')) {
+          const blocked = event.defaultPrevented || event.repeat || menuValueRef.current ||
+            pendingPaste.current || pasteBlockedRef.current ||
+            (term.textarea && !focusedTerminalInput(runtime, event.target));
           event.preventDefault();
-          openSearchRef.current();
+          if (!blocked) openSearchRef.current();
           return false;
         }
-        if (isTerminalCopyShortcut(event, mac)) {
-          const selection = term.getSelection();
-          if (selection.length > 0) {
+        const copy = isTerminalCopyShortcut(event, mac);
+        const clear = !mac && isWindowsPlatform() && windowsSelectionCopy(event);
+        if (copy || clear) {
+          if (term.hasSelection()) {
+            const suppressed = event.defaultPrevented;
             event.preventDefault();
-            void copyToClipboard(selection).then((copied) => {
-              if (!copied) setNotice('Could not copy the terminal selection.');
-            });
+            copyHeld.current = code;
+            if (!suppressed && !event.repeat && !menuValueRef.current && focusedTerminalInput(runtime, event.target)) {
+              copySelection(key, captureSelection(key, runtime), clear);
+            }
+            return false;
           }
-          return false;
+          if (copy) return false;
         }
         const insert = !mac && event.key === 'Insert' && event.shiftKey &&
           !event.altKey && !event.ctrlKey && !event.metaKey;
@@ -1118,7 +1254,7 @@ function TerminalPanelImpl({
       // Measure once mounted (the pane is visible on creation).
       requestAnimationFrame(() => fitRuntime(key));
     },
-    [fitRuntime, handleTerminalData, pasteFromClipboard, setNotice],
+    [captureSelection, copySelection, findPress, fitRuntime, handleTerminalData, pasteFromClipboard, setNotice],
   );
 
   const startTab = useCallback(
@@ -1480,7 +1616,8 @@ function TerminalPanelImpl({
       }
       enterPane(key);
       if (activeKeyRef.current !== key) return;
-      const hasSelection = runtime?.term.hasSelection() ?? false;
+      const selected = runtime?.term.hasSelection() ?? false;
+      const selection = selected && runtime ? captureSelection(key, runtime) : null;
       const previousPrompt = runtime?.prompts?.canJump(-1) ?? false;
       const nextPrompt = runtime?.prompts?.canJump(1) ?? false;
       const width = 208;
@@ -1499,9 +1636,9 @@ function TerminalPanelImpl({
       }
       const x = Math.max(8, Math.min(anchorX / zoom, viewportWidth - width - 8));
       const y = Math.max(8, Math.min(anchorY / zoom, viewportHeight - height - 8));
-      setMenu({ x, y, key, hasSelection, previousPrompt, nextPrompt });
+      setMenu({ x, y, key, selection, selectionBlocked: selected && !selection, previousPrompt, nextPrompt });
     },
-    [enterPane, setMenu],
+    [captureSelection, enterPane, setMenu],
   );
 
   const handleMenuAction = useCallback(
@@ -1510,28 +1647,27 @@ function TerminalPanelImpl({
       if (current === null || current.key !== activeKeyRef.current) return;
       const runtime = runtimesRef.current.get(current.key);
       setMenu(null);
+      if ((action === 'copy' || action === 'quote') && !current.selection?.current()) {
+        setNotice('Terminal selection changed. Select the text again.');
+        return;
+      }
       switch (action) {
         case 'copy': {
-          const selection = runtime?.term.getSelection() ?? '';
-          if (selection.length > 0) {
-            void copyToClipboard(selection).then((copied) => {
-              if (!copied) setNotice('Could not copy the terminal selection.');
-            });
-          }
           focusRuntime(current.key);
+          copySelection(current.key, current.selection, false);
           return;
         }
         case 'quote': {
-          const draft = terminalQuoteDraft(runtime?.term.getSelection() ?? '');
+          const draft = terminalQuoteDraft(current.selection?.read() ?? '');
           if (draft !== null && onQuote !== undefined) {
             // App's shared quote handler adds the card (cap/dedupe/limit) and
             // focuses the composer for terminal/review sources; do not steal
             // focus back into xterm here.
             onQuote(draft);
+            runtime?.term.clearSelection();
           } else {
             focusRuntime(current.key);
           }
-          runtime?.term.clearSelection();
           return;
         }
         case 'paste':
@@ -1587,6 +1723,7 @@ function TerminalPanelImpl({
     [
       closeTab,
       closeSearch,
+      copySelection,
       createTab,
       focusRuntime,
       onQuote,
@@ -2179,18 +2316,15 @@ function TerminalPanelImpl({
 
   const handlePanelKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLElement>) => {
-      if (event.defaultPrevented) return;
-      if (!isTerminalSearchShortcut(event, isMacPlatform())) return;
-      // ⌘F/Ctrl+F anywhere inside the terminal panel (tab buttons, toolbar,
-      // context menu) opens the panel search. Focus outside the panel never
-      // reaches this handler, so the transcript find bar keeps working there;
-      // xterm's own handler above already opens it without sending ^F to the
-      // shell and marks the event defaultPrevented.
+      // xterm has already decided which keys to send to the application.
+      // Never reinterpret a fullscreen program's Ctrl+F as a toolbar press.
+      if (event.defaultPrevented || (event.target instanceof Element && event.target.closest('.terminal-xterm')) ||
+          !findPress(event.nativeEvent, 'controls')) return;
       event.preventDefault();
       event.stopPropagation();
-      openSearch();
+      if (!event.repeat && !pendingPaste.current && !pasteBlockedRef.current) openSearch();
     },
-    [openSearch],
+    [findPress, openSearch],
   );
 
   const handleSearchQueryChange = useCallback((event: ChangeEvent<HTMLInputElement>) => {
@@ -2217,11 +2351,11 @@ function TerminalPanelImpl({
 
   const handleSearchInputKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLInputElement>) => {
-      if (isTerminalSearchShortcut(event, isMacPlatform())) {
-        // ⌘F/Ctrl+F while typing in the query refreshes like browser find.
+      if (findPress(event.nativeEvent, 'controls')) {
+        // Pressing Find inside the query selects it again.
         event.preventDefault();
         event.stopPropagation();
-        event.currentTarget.select();
+        if (!event.repeat) event.currentTarget.select();
         return;
       }
       // Let an IME composition own its keys (Enter/arrow/Escape cancel the
@@ -2240,7 +2374,7 @@ function TerminalPanelImpl({
         runSearchRef.current(direction);
       }
     },
-    [closeSearch],
+    [closeSearch, findPress],
   );
 
   const handleSearchBarKeyDown = useCallback(
@@ -2263,10 +2397,12 @@ function TerminalPanelImpl({
   }, []);
 
   const shown = open && visible;
-  const mac = isMacPlatform();
   const copyHint = mac ? '⌘C' : 'Ctrl+Shift+C';
+  const blockedHint = menu?.selectionBlocked ? 'Select visible terminal text only.' : undefined;
   const pasteHint = pasteShortcutLabel(mac);
-  const findHint = terminalSearchShortcutLabel(mac);
+  const findBuffer = activeKey === null ? undefined : runtimesRef.current.get(activeKey)?.term.buffer?.active.type;
+  const shortcuts = findKeys[findBuffer ?? 'normal'];
+  const findHint = terminalSearchShortcutLabel(mac, shortcuts);
   const selectionHint = selection
     ? 'Temporary selection search. Close to restore your last search or clear to start a new one.'
     : undefined;
@@ -2360,7 +2496,8 @@ function TerminalPanelImpl({
             className="terminal-panel-action"
             aria-label="Find in terminal"
             aria-pressed={search.open}
-            title={`Find in terminal · ${findHint}`}
+            title={findHint ? `Find in terminal · ${findHint}` : 'Find in terminal'}
+            aria-keyshortcuts={shortcuts.length ? ariaKeyshortcuts(shortcuts, mac) : undefined}
             data-testid="terminal-search-button"
             disabled={tabs.length === 0}
             onClick={() => {
@@ -2705,7 +2842,8 @@ function TerminalPanelImpl({
             type="button"
             role="menuitem"
             className="terminal-menu-item"
-            disabled={!menu.hasSelection}
+            disabled={!menu.selection}
+            title={blockedHint ?? (isWindowsPlatform() ? 'Ctrl+C copies and clears a selection' : undefined)}
             data-testid="terminal-menu-copy"
             onClick={() => handleMenuAction('copy')}
           >
@@ -2717,9 +2855,9 @@ function TerminalPanelImpl({
             type="button"
             role="menuitem"
             className="terminal-menu-item"
-            disabled={!menu.hasSelection || onQuote === undefined}
+            disabled={!menu.selection || onQuote === undefined}
             data-testid="terminal-menu-quote"
-            title="Quote selection into chat"
+            title={blockedHint ?? 'Quote selection into chat'}
             onClick={() => handleMenuAction('quote')}
           >
             <QuoteIcon size={13} strokeWidth={1.8} aria-hidden="true" />
@@ -2755,7 +2893,7 @@ function TerminalPanelImpl({
           >
             <Search size={13} strokeWidth={1.8} aria-hidden="true" />
             <span className="terminal-menu-label">Find in terminal</span>
-            <kbd className="terminal-menu-shortcut">{findHint}</kbd>
+            {findHint && <kbd className="terminal-menu-shortcut">{findHint}</kbd>}
           </button>
           {(menu.previousPrompt || menu.nextPrompt) && ([-1, 1] as const).map((direction) => {
             const previous = direction === -1;

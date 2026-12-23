@@ -40,6 +40,7 @@ function previewFor(output: string): { text: string; truncated: boolean } {
 export function ToolTimeline({
   tools,
   allTools = tools,
+  activeLaunches,
   placement = 'grouped',
   appViews,
   selectedCallId,
@@ -50,6 +51,7 @@ export function ToolTimeline({
   tools: readonly ToolStepView[];
   /** Keep duplicate checks scoped to the complete turn when a run is split. */
   allTools?: readonly ToolStepView[];
+  activeLaunches?: ReadonlySet<ToolStepView>;
   placement?: Placement;
   appViews?: readonly McpAppLink[];
   selectedCallId: string | null;
@@ -61,7 +63,7 @@ export function ToolTimeline({
   const [override, setOpen] = useState<boolean | null>(null);
   const open = override ?? (placement === 'separate' || placement === 'expanded');
   const [previews, setPreviews] = useState<Record<string, boolean>>({});
-  const summary = summarizeTools(tools);
+  const summary = summarizeTools(tools, activeLaunches);
   const rows = visibleToolRows(tools);
   const latest = newestDiffTool(rows);
   const targets = useMemo(() => {
@@ -128,6 +130,7 @@ export function ToolTimeline({
         <button
           type="button"
           className="tool-summary-toggle"
+          data-active-workers={summary.workers || undefined}
           aria-expanded={open}
           aria-controls={listId}
           title={open ? 'Hide tool calls' : 'Show tool calls'}
@@ -184,6 +187,8 @@ export function ToolTimeline({
             const { file, change, choices } = targets.get(tool) ?? {};
             const callSummary = summarizeToolCall(tool.name, tool.arguments);
             const selected = selectedTool ? selectedTool === tool : selectedCallId === tool.callId;
+            const workerRunning = activeLaunches?.has(tool);
+            const status = workerRunning ? 'running' : tool.status;
             const row = JSON.stringify([tool.messageId, tool.callId]);
             const previewOpen = previews[row] ?? placement === 'expanded';
             const app = views?.get(tool);
@@ -209,8 +214,8 @@ export function ToolTimeline({
                     onClick={() => onSelectTool(tool.callId, tool)}
                     title="Open this tool call in the inspector"
                   >
-                    <span className={`tool-status tool-status-${tool.status}`} aria-hidden="true">
-                      {tool.status === 'running' ? (
+                    <span className={`tool-status tool-status-${status}`} aria-hidden="true">
+                      {status === 'running' ? (
                         <Loader2 size={14} className="spin" />
                       ) : tool.status === 'error' ? (
                         <CircleX size={14} />
@@ -218,7 +223,11 @@ export function ToolTimeline({
                         <CircleCheck size={14} />
                       )}
                     </span>
-                    <span className="tool-name">{tool.name}</span>
+                    {workerRunning ? (
+                      <span className="tool-name tool-worker-running" title="Launch completed. The background agent is still running.">
+                        Agent running
+                      </span>
+                    ) : <span className="tool-name">{tool.name}</span>}
                     {callSummary && (
                       <span className="tool-summary mono" title={callSummary}>
                         {callSummary}
@@ -235,7 +244,7 @@ export function ToolTimeline({
                         {tool.images.length === 1 ? 'Image' : `${tool.images.length} images`}
                       </span>
                     )}
-                    {tool.status === 'running' ? <ToolElapsed start={tool.startedAt} /> : (
+                    {tool.status === 'running' ? <ToolElapsed start={tool.startedAt} /> : !workerRunning && (
                       <span className="tool-duration tabular">{formatDuration(tool.durationMs)}</span>
                     )}
                   </button>

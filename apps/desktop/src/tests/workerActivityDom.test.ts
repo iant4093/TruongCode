@@ -32,6 +32,7 @@ const activity: WorkerActivity = {
   review_id: reviewId, truncated: false, rows: [row, { id: SESSION_ID_2, mode: 'plan', ticket: null }],
 };
 const list = vi.fn();
+const launches = vi.fn();
 const stop = vi.fn();
 const scroll = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollIntoView');
 let root: Root;
@@ -63,6 +64,7 @@ beforeEach(() => {
   active = snapshot({ messages: [userMessage(MESSAGE_ID, 'Review this', NOW)],
     busy: true, running_session_id: chat.id, running_session_ids: [chat.id] });
   list.mockReset().mockResolvedValue(activity);
+  launches.mockReset().mockResolvedValue([]);
   stop.mockReset().mockResolvedValue(true);
   host.invoke.mockReset().mockImplementation(async (name: string, args: unknown) => {
     switch (name) {
@@ -71,6 +73,7 @@ beforeEach(() => {
       case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
       case 'list_projects': case 'list_empty_sessions': case 'pending_questions': case 'pending_secret_requests': return [];
       case 'list_session_workers': return list(args);
+      case 'session_worker_launches': return launches(args);
       case 'stop_session_worker': return stop(args);
       case 'dismiss_session_workers': return;
       default: throw new Error('Unexpected request ' + name);
@@ -249,5 +252,105 @@ describe('Active worker review', () => {
       { workspacePath: '/different' }, { streamingTurnId: 'next' }, { runningSessionIds: [SESSION_ID_2] },
       { activeSession: { ...chat, parent_id: SESSION_ID_2 } }, { activeSession: { ...chat, created_at: 0 } },
     ]) expect(sameWorkerOwner(owner, workerOwner({ ...board, ...change }, 1, 'tab'))).toBe(false);
+  });
+});
+
+describe('Background status in the transcript', () => {
+  const turnId = '8b173e9d-4433-4755-8d1a-702075694d21';
+  const first = { message_id: '30f31289-f6c6-444e-93fd-52cd500ba00b', call_id: 'a"] + demo' };
+  const second = { ...first, message_id: '30f31289-f6c6-444e-93fd-52cd500ba00c' };
+  const begin = (id = first) => emit({ type: 'tool_call_started', session_id: chat.id, ...id, name: 'subagent',
+    arguments: { thread: 'review', background: true, description: 'Check references', prompt: 'private' } });
+  const complete = (id = first) => emit({ type: 'tool_call_completed', session_id: chat.id, ...id, name: 'subagent',
+    output: 'Started background Explore thread review. sessionID=' + CHILD_SESSION_ID, is_error: false, truncated: false });
+  const summary = () => get('.tool-summary-toggle');
+
+  it('tracks the exact launch while preserving the parent result, manual review, selection and focus', async () => {
+    active.steer_turn_id = turnId;
+    launches.mockResolvedValue([first]);
+    await mount();
+    await begin();
+    expect(launches).not.toHaveBeenCalled();
+    await complete();
+    expect(launches.mock.calls).toEqual([[{ target, turnId }]]);
+    expect(summary().textContent).toBe('1 agent running');
+    expect(get('.composer-status').textContent).toBe('1 agent running');
+    expect(summary().querySelector('.tool-summary-spinner')).not.toBeNull();
+    expect(container.textContent).not.toContain(first.call_id);
+    await click(summary());
+    const selected = get('.tool-step-main');
+    expect(selected.querySelector('.tool-status-running')).not.toBeNull();
+    expect(selected.querySelector('.tool-worker-running')?.textContent).toBe('Agent running');
+    expect(selected.querySelector('.tool-duration')).toBeNull();
+    expect(list).not.toHaveBeenCalled();
+    selected.focus();
+    await emit({ type: 'text_delta', session_id: chat.id, message_id: second.message_id, delta: 'Checking' });
+    await tick(48);
+    expect(get('.composer-status').textContent).toBe('Responding…');
+    expect(launches).toHaveBeenCalledTimes(1);
+    launches.mockResolvedValue([]);
+    await tick(1300);
+    expect(summary().textContent).toBe('Used 1 tool · Background Explore');
+    expect(get('.tool-step-main')).toBe(selected);
+    expect(document.activeElement).toBe(selected);
+    expect(selected.querySelector('.tool-status-completed')).not.toBeNull();
+    expect(selected.querySelector('.tool-duration')).not.toBeNull();
+    await tick(10_000);
+    expect(launches).toHaveBeenCalledTimes(2);
+    expect(list).not.toHaveBeenCalled();
+    expect(stop).not.toHaveBeenCalled();
+  });
+
+  it('distinguishes repeated call ids and never replaces an open stop confirmation with a passive poll', async () => {
+    active.steer_turn_id = turnId;
+    launches.mockResolvedValueOnce([first]).mockResolvedValueOnce([second, first]).mockResolvedValue([second]);
+    await mount();
+    await begin();
+    await complete();
+    await begin(second);
+    await complete(second);
+    expect(summary().textContent).toBe('2 agents running');
+    await click(summary());
+    const rows = [...container.querySelectorAll('.tool-step-main')];
+    expect(rows).toHaveLength(2);
+    await click(trigger());
+    await click(choose());
+    const prior = confirm();
+    await tick(1300);
+    expect(launches).toHaveBeenCalledTimes(3);
+    expect(summary().textContent).toBe('1 agent running');
+    expect(rows[0].querySelector('.tool-worker-running')).toBeNull();
+    expect(rows[1].querySelector('.tool-worker-running')).not.toBeNull();
+    expect(confirm()).toBe(prior);
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(stop).not.toHaveBeenCalled();
+    expect(host.invoke).not.toHaveBeenCalledWith('dismiss_session_workers', expect.anything());
+  });
+
+  it('preserves a still-live background launch across a delivered steer and releases it on turn finish', async () => {
+    active.steer_turn_id = turnId;
+    launches.mockResolvedValue([first]);
+    await mount();
+    await begin();
+    await complete();
+    await emit({ type: 'steer_injected', session_id: chat.id, message_id: second.message_id, text: 'While here' });
+    expect(summary().textContent).toBe('1 agent running');
+    active = snapshot();
+    await emit({ type: 'turn_finished', session_id: chat.id, reason: 'completed', steps: 3 });
+    expect(get('[data-active-workers]')).toBeNull();
+    const count = launches.mock.calls.length;
+    await tick(10_000);
+    expect(launches).toHaveBeenCalledTimes(count);
+    expect(get('[data-active-workers]')).toBeNull();
+  });
+
+  it('uses neither textual output nor a worker review as a substitute for missing native turn identity', async () => {
+    await mount();
+    await begin();
+    await complete();
+    await tick(6000);
+    expect(summary().textContent).toBe('Used 1 tool · Background Explore');
+    expect(launches).not.toHaveBeenCalled();
+    expect(list).not.toHaveBeenCalled();
   });
 });

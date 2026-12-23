@@ -100,6 +100,7 @@ export function presentTimeline(
   views: readonly McpAppLink[] | undefined,
   reveal: boolean,
   finding: boolean,
+  activeLaunches?: ReadonlySet<ToolStepView>,
 ) {
   const settled = turn.status === 'completed';
   let hidden = 0;
@@ -132,7 +133,7 @@ export function presentTimeline(
       if (isTimelineHiddenTool(tool.name)) continue;
       let placement = toolPlacement(tool, settings);
       if (placement === 'hidden') {
-        const protectedRow = !settled || tool.status !== 'completed' || tool.isError ||
+        const protectedRow = !settled || tool.status !== 'completed' || tool.isError || activeLaunches?.has(tool) ||
           tool.truncated || tool.images.length > 0 || tool === selected || tool.callId === selected ||
           views?.some(view => view.call_id === tool.callId && view.message_id === tool.messageId);
         if (!protectedRow) {

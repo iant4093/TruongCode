@@ -18,6 +18,59 @@ pub(super) struct SkillMenu {
     keys: RandomState,
     owner: u64,
     rows: Vec<u64>,
+    completion: Option<SkillCompletion>,
+}
+
+// Captured only on the explicit switch from file suggestions. Never
+// replace another token when editing a filter or moving between chats.
+struct SkillCompletion {
+    start: usize,
+    end: usize,
+    filter: String,
+    punctuation: String,
+}
+
+impl SkillCompletion {
+    fn current(state: &AppState) -> Option<Self> {
+        let Overlay::Files {
+            token_start, query, ..
+        } = &state.overlay
+        else {
+            return None;
+        };
+        let start = *token_start;
+        let end = state.composer.cursor();
+        let chars = state.composer.chars();
+        if state.file_menu.directory
+            || query.len() > 128
+            || !state.composer.skill_completion_available(start..end)
+            || chars.get(start) != Some(&'@')
+            || (start > 0 && !chars[start - 1].is_whitespace())
+            || chars.get(end).is_some_and(|ch| !ch.is_whitespace())
+            || !chars.get(start + 1..end)?.iter().copied().eq(query.chars())
+        {
+            return None;
+        }
+        let prefix = opencode_tools::skill::mention_stem(query);
+        if prefix.len() > 64
+            || (!query.is_empty()
+                && !prefix
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphanumeric))
+            || !prefix
+                .bytes()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.'))
+        {
+            return None;
+        }
+        Some(Self {
+            start,
+            end,
+            filter: prefix.to_owned(),
+            punctuation: query[prefix.len()..].to_owned(),
+        })
+    }
 }
 
 impl std::fmt::Debug for SkillMenu {
@@ -33,9 +86,14 @@ impl SkillMenu {
             ticket: Uuid::new_v4(),
             painted: None,
             owner: Self::owner(&keys, state),
+            completion: SkillCompletion::current(state),
             keys,
             rows: Vec::new(),
         }
+    }
+
+    pub(super) fn filter(&self) -> Option<&str> {
+        self.completion.as_ref().map(|c| c.filter.as_str())
     }
 
     fn owner(keys: &RandomState, state: &AppState) -> u64 {
@@ -106,6 +164,14 @@ pub(super) fn skill_label(skill: &SkillDefinition) -> String {
 
 const QUERY_LIMIT: usize = 256;
 
+fn directory_path(raw: &str) -> Option<&str> {
+    if let Some(quote @ ('\'' | '"')) = raw.chars().next() {
+        raw[1..].strip_suffix(quote)
+    } else {
+        Some(raw)
+    }
+}
+
 impl AppState {
     pub(super) fn local_alias(&self, name: &str) -> Option<&'static str> {
         let mapped = match name.to_ascii_lowercase().as_str() {
@@ -136,6 +202,32 @@ impl AppState {
                 .iter()
                 .any(|row| row.is_builtin() && row.name == mapped))
         .then_some(mapped)
+    }
+
+    /// The reducer describes a possible navigation. Only the original,
+    /// literal draft can authorize the host to perform it.
+    pub(super) fn owns_directory_argument(&self, path: Option<&str>) -> bool {
+        if self.direct_command_id().is_none()
+            || self.composer.selection().is_some()
+            || self.composer.has_recall_draft()
+        {
+            return false;
+        }
+        let draft = self.composer.text();
+        let Some((verb, args)) = draft.split_once(char::is_whitespace) else {
+            return false;
+        };
+        if !verb.eq_ignore_ascii_case("/cd") || draft.contains(char::is_control) {
+            return false;
+        }
+        let raw = args.trim();
+        if raw == "--reset" {
+            return path.is_none();
+        }
+        let Some(value) = directory_path(raw) else {
+            return false;
+        };
+        !value.is_empty() && path == Some(value)
     }
 
     pub(super) fn typed_navigation(&mut self) -> Option<Vec<Effect>> {
@@ -310,18 +402,14 @@ impl AppState {
                 self.push_notice(NoticeKind::Warning, "Wait for this turn to finish first.")
             }
             "cd" => {
+                self.suppress_repeat = true;
                 let raw = args.trim();
-                let path = if let Some(quote @ ('\'' | '"')) = raw.chars().next() {
-                    let Some(path) = raw[1..].strip_suffix(quote) else {
-                        self.push_notice(
-                            NoticeKind::Warning,
-                            "Close the quote around the directory first.",
-                        );
-                        return Some(Vec::new());
-                    };
-                    path
-                } else {
-                    raw
+                let Some(path) = directory_path(raw) else {
+                    self.push_notice(
+                        NoticeKind::Warning,
+                        "Close the quote around the directory first.",
+                    );
+                    return Some(Vec::new());
                 };
                 if path.is_empty() || args.chars().any(char::is_control) {
                     self.push_notice(
@@ -524,6 +612,7 @@ impl AppState {
     }
 
     pub(super) fn insert_skill(&mut self, id: String) {
+        let completion = self.skill_menu.take().and_then(|menu| menu.completion);
         self.close_overlay();
         self.suppress_repeat = true;
         if self.worker_parent.is_some()
@@ -536,13 +625,32 @@ impl AppState {
             .composer
             .text()
             .split_whitespace()
-            .any(|token| token == mention)
+            .any(|token| opencode_tools::skill::mention_stem(token) == mention)
         {
             self.push_notice(NoticeKind::Info, format!("{mention} already in draft."));
             return;
         }
         let cursor = self.composer.cursor();
         let chars = self.composer.chars();
+        if let Some(edit) = completion {
+            if !self
+                .composer
+                .skill_completion_available(edit.start..edit.end)
+            {
+                return;
+            }
+            let space = if chars.get(edit.end).is_some_and(|c| c.is_whitespace()) {
+                ""
+            } else {
+                " "
+            };
+            self.composer.replace_token(
+                edit.start,
+                edit.end,
+                &format!("{mention}{}{space}", edit.punctuation),
+            );
+            return;
+        }
         let before = if cursor > 0 && !chars[cursor - 1].is_whitespace() {
             " "
         } else {

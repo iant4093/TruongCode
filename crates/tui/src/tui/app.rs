@@ -371,6 +371,7 @@ pub(crate) struct Host {
     lagged_turn: Option<(Uuid, u64, u64)>,
     active_job: Option<u64>,
     shell_access: Option<Arc<crate::runtime::user_shell::ShellAccess>>,
+    directory_access: Option<Arc<crate::runtime::user_shell::DirectoryAccess>>,
     /// T98: session's persisted primary agent (`None` = Build).
     active_agent: Option<String>,
     /// T98: runner executing the current turn/subtask. Differs from
@@ -722,6 +723,7 @@ impl Host {
             lagged_turn: None,
             active_job: None,
             shell_access: None,
+            directory_access: None,
             active_agent: agent,
             turn_runner: None,
             pending_turn: None,
@@ -2430,8 +2432,9 @@ impl Host {
                         PermissionDecision::Deny
                     }
                     _ if decision != PermissionDecision::Deny
-                        && (self.state.user_shell == UserShell::Running
-                            || self.shell_access.is_some())
+                        && (self.state.user_shell.running()
+                            || self.shell_access.is_some()
+                            || self.directory_access.is_some())
                         && !self.can_grant_user_shell(request_id, decision) =>
                     {
                         PermissionDecision::Deny
@@ -5062,6 +5065,7 @@ mod tests {
     mod debug;
     mod diagnostics;
     mod diff;
+    mod directory_owner;
     mod display;
     mod editor_context;
     mod excerpt;
