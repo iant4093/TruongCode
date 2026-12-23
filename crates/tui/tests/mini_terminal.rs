@@ -3526,12 +3526,25 @@ async fn mini_usage_history_opens_only_on_the_alternate_screen_and_never_submits
     term.send(b"/usage history\r");
     term.wait(ENTER);
     term.wait("Step usage");
+    term.wait("Tab for estimate");
     term.wait("Context");
+    term.wait("\x1b[?25l");
+    term.send(b"\t");
+    term.wait("\x1b[?25l");
+    // The smaller modal can reuse cells from the usage table. Check
+    // a full repaint, including the title and its complete visible rows.
+    term.resize(32, 114);
+    term.wait("Estimated input");
+    term.wait("Instructions");
+    term.wait("Conversation");
+    term.wait("Tab");
+    term.wait("usage");
     term.send(b"\x1b");
     term.wait("Scrollback on");
     let public = term.quit();
     assert!(public.contains("All done"));
     assert!(!public.contains("Step usage"));
+    assert!(!public.contains("Estimated input") && !public.contains("Tab usage"));
     assert_eq!(server.request_count(), 1);
     server.shutdown().await;
 }
@@ -7628,6 +7641,94 @@ fn tool_control(term: &mut Pty, rows: u16, cols: u16, label: &str) -> (u16, u16)
         column += ratatui::text::Span::raw(text).width();
     }
     panic!("painted control missing: {label}")
+}
+
+#[test]
+fn terminal_summary_controls_toggle_only_the_bound_compaction_after_fresh_clicks() {
+    use opencode_core::MessagePart;
+    for mini in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root, url, &["--replay-limit", "20"])
+        } else {
+            Pty::launch_mode(root, url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let local = canonicalize_workspace(&paths.workspace_root).unwrap();
+        let session = db
+            .create_session(
+                &NewSession::new(normalize_path(&local), "fixture").with_title("CLICK_SUMMARY"),
+            )
+            .unwrap();
+        let prefix = Message::text(
+            session.id,
+            Role::User,
+            "summary fixture",
+            session.created_at,
+        );
+        db.append_message(&prefix).unwrap();
+        let summary = format!("{}PRIVATE_SUMMARY_END", "context row\n".repeat(16));
+        let compacted = Message::new(
+            session.id,
+            Role::Assistant,
+            vec![MessagePart::compaction(summary, prefix.id)],
+            session.created_at,
+        );
+        db.append_message(&compacted).unwrap();
+        let stored = db.load_messages(session.id).unwrap();
+        term.send(if mini { b"\x12" } else { b"\x0c" });
+        term.wait("sessions ·");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[200~CLICK_SUMMARY\x1b[201~");
+        term.wait("CLICK_SUMMARY");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        term.wait("\x1b[?25h");
+
+        let hint = "Ctrl+X C to expand";
+        let (x, y) = tool_control(&mut term, 35, 108, hint);
+        term.send(format!("\x1b[<0;{x};{y}M").as_bytes());
+        term.wait("\x1b[?25h");
+        term.send(format!("\x1b[<32;{};{y}M\x1b[<0;{x};{y}ma", x + 3).as_bytes());
+        term.wait_for_draft_frame("a");
+        let (x, y) = tool_control(&mut term, 36, 109, hint);
+        term.send(format!("\x1b[<0;{x};{y}M").as_bytes());
+        term.wait("\x1b[?25h");
+        let (x, y) = tool_control(&mut term, 37, 110, hint);
+        term.send(format!("\x1b[<0;{x};{y}mb").as_bytes());
+        term.wait_for_draft_frame("b");
+        let (x, y) = tool_control(&mut term, 38, 111, hint);
+        assert!(!String::from_utf8_lossy(&term.bytes[..term.mark]).contains("PRIVATE_SUMMARY_END"));
+        term.send(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m").as_bytes());
+        term.wait_for_draft_frame("PRIVATE_SUMMARY_END");
+        let (x, y) = tool_control(&mut term, 39, 112, "context compacted");
+        term.send(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m").as_bytes());
+        term.wait_for_draft_frame("summary folded");
+        let start = term.mark;
+        tool_control(&mut term, 40, 113, "summary folded");
+        let closed = String::from_utf8_lossy(&term.bytes[start..term.mark]);
+        assert!(closed.contains("ab") && !closed.contains("PRIVATE_SUMMARY_END"));
+        term.send(b"\x18c");
+        term.wait_for_draft_frame("PRIVATE_SUMMARY_END");
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for private in [
+            "CLICK_SUMMARY",
+            "PRIVATE_SUMMARY_END",
+            "context row",
+            "summary folded",
+            hint,
+        ] {
+            assert!(!public.contains(private));
+        }
+        assert_eq!(db.load_messages(session.id).unwrap(), stored);
+    }
 }
 
 #[test]

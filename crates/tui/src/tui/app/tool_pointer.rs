@@ -1,4 +1,4 @@
-//! A tool gesture starts and ends on a painted control. Transcript
+//! A transcript disclosure starts and ends on a painted control. Transcript
 //! selection, approval prompts and image activation take precedence.
 
 use super::{Guard, Host, NoticeKind};
@@ -28,28 +28,28 @@ impl Host {
                 MouseEventKind::Up(MouseButton::Left) => {
                     if let Some(target) = pointer.release(&self.state, point, &self.checkout_owner)
                     {
-                        let (source, inspect) = match target {
+                        match target {
                             Target::Group(header) => {
                                 self.state.activity_target = Some(Box::new(header.clone()));
                                 self.toggle_activity(header);
-                                return true;
                             }
-                            Target::Tool(source, inspect) => (source, inspect),
-                        };
-                        if inspect {
-                            // Reuse the exact keyboard owner, size, credential and
-                            // one-shot pairing checks for the visible shortcut.
-                            self.state.output_target = Some(Box::new(source.clone()));
-                            self.inspect_tool_output(source);
-                        } else if self.owns_tool_output() {
-                            let result = source.disclose(&mut self.state, || {
-                                Guard::new(&self.runtime, &self.secret_store).map_err(|_| {
-                                    "Could not check protected values. Output withheld."
-                                })
-                            });
-                            if let Err(reason) = result {
-                                self.state.push_notice(NoticeKind::Warning, reason);
+                            Target::Tool(source, true) => {
+                                // Reuse the exact keyboard checks for the
+                                // visible inspection shortcut.
+                                self.state.output_target = Some(Box::new(source.clone()));
+                                self.inspect_tool_output(source);
                             }
+                            target if self.owns_tool_output() => {
+                                let result = target.disclose(&mut self.state, || {
+                                    Guard::new(&self.runtime, &self.secret_store).map_err(|_| {
+                                        "Could not check protected values. Output withheld."
+                                    })
+                                });
+                                if let Err(reason) = result {
+                                    self.state.push_notice(NoticeKind::Warning, reason);
+                                }
+                            }
+                            _ => {}
                         }
                         return true;
                     }

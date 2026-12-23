@@ -983,8 +983,7 @@ impl AppState {
             .or_else(|| self.transcript.iter().rposition(summary));
         if let Some(index) = target {
             let fold = !self.summary_preview(index) && !self.summary_folded(index);
-            self.folded_summaries.insert(index, fold);
-            self.jump_to_entry(index);
+            self.set_summary_folded(index, fold);
         } else {
             self.push_notice(
                 super::state::NoticeKind::Info,
@@ -997,6 +996,11 @@ impl AppState {
         if !self.follow_latest {
             self.pending_jump = self.navigation_cursor.or(self.viewport_entry);
         }
+    }
+
+    pub(super) fn set_summary_folded(&mut self, index: usize, fold: bool) {
+        self.folded_summaries.insert(index, fold);
+        self.jump_to_entry(index);
     }
 
     /// Group only completed entries. Failures, user questions, running

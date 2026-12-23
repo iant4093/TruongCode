@@ -43,6 +43,7 @@ impl Input {
         adapter: &str,
         current_header: u64,
         previous: Option<Header>,
+        breakdown: Option<&mut ContextEstimate>,
     ) -> Option<Self> {
         // Some compatible gateways omit usage intermittently. Keep the
         // earlier valid reading and estimate all unmeasured messages since.
@@ -68,9 +69,20 @@ impl Input {
             .filter(|header| header.assistant == row.id)
             .map_or(prompt, |header| header.tokens);
         let added = current_header.saturating_sub(old_header);
+        let mut tail = ContextEstimate::default();
+        tail.add_messages(&request.messages[index + 1..]);
+        let estimated = added.saturating_add(tail.total());
+        if let Some(report) = breakdown {
+            // The usage reading provides the cost of this prefix, not its
+            // composition. Scan it only for a host that displays estimates.
+            tail.add_messages(&request.messages[..=index]);
+            tail.instructions = report.instructions;
+            tail.tool_definitions = report.tool_definitions;
+            *report = tail;
+        }
         Some(Self {
             measured,
-            estimated: added.saturating_add(messages(&request.messages[index + 1..])),
+            estimated,
         })
     }
 
@@ -118,13 +130,31 @@ pub(super) fn fit_step(
     history: &[Message],
     previous: Option<Header>,
     assistant: Uuid,
+    breakdown: Option<&mut ContextEstimate>,
 ) -> Header {
+    let mut current = ContextEstimate::header(request);
     let header = Header {
         assistant,
-        tokens: header_tokens(request),
+        tokens: current.total(),
     };
-    let input = Input::since_step(request, history, adapter, header.tokens, previous)
-        .unwrap_or_else(|| Input::whole(request, header.tokens));
+    let input = Input::since_step(
+        request,
+        history,
+        adapter,
+        header.tokens,
+        previous,
+        breakdown.is_some().then_some(&mut current),
+    )
+    .unwrap_or_else(|| {
+        current.add_messages(&request.messages);
+        Input {
+            measured: 0,
+            estimated: current.total(),
+        }
+    });
+    if let Some(report) = breakdown {
+        *report = current;
+    }
     let maximum = ceiling(model, request);
     request.max_tokens = input.fit(model.context_window, maximum, false);
     // Manual Claude thinking needs at least 1,024 thinking tokens and one
@@ -197,53 +227,128 @@ fn json_units(value: &Value) -> u64 {
     count.0
 }
 
-fn header_tokens(request: &CompletionRequest) -> u64 {
-    request
-        .tools
-        .iter()
-        .fold(tokens(units(&request.system_prompt)), |total, tool| {
+/// Estimated input tokens in the finalized request, using the same local
+/// allowances as prompt fitting. This is independent of provider metering.
+/// Only aggregate counts may leave the runner.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ContextEstimate {
+    /// System prompt including current instructions.
+    pub instructions: u64,
+    /// Names, descriptions and input schemas of available tools.
+    pub tool_definitions: u64,
+    /// Chat text and model reasoning, excluding replay signatures.
+    pub conversation: u64,
+    /// Previously emitted tool calls.
+    pub tool_inputs: u64,
+    /// Read, search, edit and language-server output.
+    pub file_results: u64,
+    /// Subagent and worker control output.
+    pub worker_results: u64,
+    /// Output of remaining tools, including shell commands.
+    pub tool_results: u64,
+    /// Allowances for attachments, including tool images.
+    pub media: u64,
+    /// Compaction summaries and native checkpoints.
+    pub summaries: u64,
+}
+
+impl ContextEstimate {
+    /// Sum for this request. Never used in place of a reported usage reading.
+    pub fn total(&self) -> u64 {
+        [
+            self.instructions,
+            self.tool_definitions,
+            self.conversation,
+            self.tool_inputs,
+            self.file_results,
+            self.worker_results,
+            self.tool_results,
+            self.media,
+            self.summaries,
+        ]
+        .into_iter()
+        .fold(0_u64, u64::saturating_add)
+    }
+
+    fn header(request: &CompletionRequest) -> Self {
+        let mut report = Self {
+            instructions: tokens(units(&request.system_prompt)),
+            ..Self::default()
+        };
+        for tool in &request.tools {
             let chars = units(&tool.name)
                 .saturating_add(units(&tool.description))
                 .saturating_add(json_units(&tool.parameters));
-            total.saturating_add(tokens(chars))
-        })
+            report.tool_definitions = report.tool_definitions.saturating_add(tokens(chars));
+        }
+        report
+    }
+
+    fn add_messages(&mut self, rows: &[Message]) {
+        for row in rows {
+            for part in &row.parts {
+                let (bucket, count) = match part {
+                    MessagePart::Text { text } | MessagePart::Reasoning { text, .. } => {
+                        (&mut self.conversation, tokens(units(text)))
+                    }
+                    MessagePart::Compaction { summary, .. } => {
+                        (&mut self.summaries, tokens(units(summary)))
+                    }
+                    MessagePart::ToolCall {
+                        name, arguments, ..
+                    } => (
+                        &mut self.tool_inputs,
+                        tokens(units(name).saturating_add(json_units(arguments))),
+                    ),
+                    MessagePart::ToolResult {
+                        name,
+                        output,
+                        images,
+                        ..
+                    } => {
+                        self.media = self
+                            .media
+                            .saturating_add(IMAGE_TOKENS.saturating_mul(images.len() as u64));
+                        let bucket = match name.as_str() {
+                            "read" | "glob" | "grep" | "list" | "lsp" | "write" | "edit"
+                            | "apply_patch" => &mut self.file_results,
+                            "subagent" | "session_control" => &mut self.worker_results,
+                            _ => &mut self.tool_results,
+                        };
+                        (bucket, tokens(units(output)))
+                    }
+                    MessagePart::Image { .. } => (&mut self.media, IMAGE_TOKENS),
+                    MessagePart::Document { .. } => (&mut self.media, PDF_TOKENS),
+                    // Encoded bytes are not text. Reserve a rough allowance
+                    // for each clip without decoding its potentially large body.
+                    MessagePart::Recording { media_type, .. } => (
+                        &mut self.media,
+                        if media_type.starts_with("video/") {
+                            16_384
+                        } else {
+                            4_096
+                        },
+                    ),
+                    // Only a native checkpoint replaces ordinary visible text.
+                    MessagePart::ProviderReplay(state) if super::view::native_row(row) => {
+                        (&mut self.summaries, tokens(json_units(&state.data)))
+                    }
+                    MessagePart::StepMeta { .. } | MessagePart::ProviderReplay(_) => continue,
+                };
+                *bucket = bucket.saturating_add(count);
+            }
+        }
+    }
+}
+
+fn header_tokens(request: &CompletionRequest) -> u64 {
+    ContextEstimate::header(request).total()
 }
 
 pub(super) fn messages(rows: &[Message]) -> u64 {
-    rows.iter()
-        .flat_map(|row| row.parts.iter().map(move |part| (row, part)))
-        .fold(0_u64, |total, (row, part)| {
-            let count = match part {
-                MessagePart::Text { text } | MessagePart::Reasoning { text, .. } => {
-                    tokens(units(text))
-                }
-                MessagePart::Compaction { summary, .. } => tokens(units(summary)),
-                MessagePart::ToolCall {
-                    name, arguments, ..
-                } => tokens(units(name).saturating_add(json_units(arguments))),
-                MessagePart::ToolResult { output, images, .. } => tokens(units(output))
-                    .saturating_add(IMAGE_TOKENS.saturating_mul(images.len() as u64)),
-                MessagePart::Image { .. } => IMAGE_TOKENS,
-                MessagePart::Document { .. } => PDF_TOKENS,
-                // Encoded bytes are not text. Duration and the provider's
-                // sample rate affect usage, so reserve a rough per-clip
-                // allowance until measured prompt tokens are available.
-                MessagePart::Recording { media_type, .. } => {
-                    if media_type.starts_with("video/") {
-                        16_384
-                    } else {
-                        4_096
-                    }
-                }
-                // The compacted input replaces the visible conversation, unlike
-                // ordinary reasoning receipts which accompany already-counted text.
-                MessagePart::ProviderReplay(state) if super::view::native_row(row) => {
-                    tokens(json_units(&state.data))
-                }
-                MessagePart::StepMeta { .. } | MessagePart::ProviderReplay(_) => 0,
-            };
-            total.saturating_add(count)
-        })
+    let mut report = ContextEstimate::default();
+    report.add_messages(rows);
+    report.total()
 }
 
 #[cfg(test)]
@@ -377,12 +482,125 @@ mod tests {
             &[],
             None,
             Uuid::from_u128(4),
+            None,
         );
         assert_eq!(
             u64::from(req.max_tokens),
             99_000 - (expected * 115).div_ceil(100)
         );
         assert_eq!(serde_json::to_value(&req.messages).unwrap(), before);
+    }
+
+    #[test]
+    fn context_estimates_match_the_visible_request_without_affecting_the_budget() {
+        let private = "private-payload".repeat(1000);
+        let args = json!({"key":"visible argument"});
+        let schema = json!({"type":"object","description":"private schema"});
+        let rows = vec![
+            row(
+                1,
+                Role::User,
+                vec![MessagePart::compaction("done", Uuid::new_v4())],
+            ),
+            row(
+                2,
+                Role::User,
+                vec![
+                    MessagePart::text("🌱🌱"),
+                    MessagePart::image("image/png", &private, None),
+                    MessagePart::document("application/pdf", &private, None),
+                ],
+            ),
+            row(
+                3,
+                Role::Assistant,
+                vec![
+                    MessagePart::reasoning("text", Some(private.clone())),
+                    MessagePart::ProviderReplay(ProviderReplay {
+                        provider: "opaque".into(),
+                        data: json!({"signature":private}),
+                    }),
+                    MessagePart::tool_call("call", "read", args.clone()),
+                    MessagePart::step_meta("model", 4567, 21, 200, 100, 0.8),
+                ],
+            ),
+            row(
+                4,
+                Role::Tool,
+                vec![
+                    MessagePart::tool_result_with_images(
+                        "call",
+                        "read",
+                        "file".repeat(5),
+                        false,
+                        false,
+                        vec![ToolResultImage::new("image/png", &private, None)],
+                    ),
+                    MessagePart::tool_result("worker", "subagent", "work".repeat(6), false, false),
+                    MessagePart::tool_result("command", "bash", "tool".repeat(8), false, true),
+                ],
+            ),
+            row(
+                5,
+                Role::User,
+                vec![
+                    MessagePart::recording("audio/wav", &private, None),
+                    MessagePart::recording("video/mp4", &private, None),
+                    MessagePart::text("ask!"),
+                ],
+            ),
+        ];
+        let empty = Vec::new();
+        let expected = ContextEstimate {
+            instructions: 12,
+            tool_definitions: tokens(8 + json_units(&schema)),
+            conversation: 3,
+            tool_inputs: tokens(4 + json_units(&args)),
+            file_results: 5,
+            worker_results: 6,
+            tool_results: 8,
+            media: 5_000 + 4_096 + 16_384,
+            summaries: 1,
+        };
+        for history in [&empty, &rows] {
+            let mut report = ContextEstimate {
+                conversation: u64::MAX,
+                ..ContextEstimate::default()
+            };
+            let mut inputs = Vec::new();
+            for observer in [None, Some(&mut report)] {
+                let mut req = request(rows.clone());
+                req.system_prompt = "test".repeat(12);
+                req.tools
+                    .push(ToolDefinition::new("read", "file", schema.clone()));
+                let header = fit_step(
+                    &mut req,
+                    &model(64000, 64000),
+                    "openai_compat",
+                    history,
+                    None,
+                    Uuid::from_u128(9),
+                    observer,
+                );
+                assert_eq!(req.messages, rows);
+                inputs.push((req.max_tokens, header.tokens));
+                assert_eq!(expected.total(), messages(&rows) + header.tokens);
+            }
+            assert_eq!(inputs[0], inputs[1]);
+            assert_eq!(report, expected);
+            let wire = serde_json::to_value(report).unwrap();
+            let counts = wire.as_object().unwrap();
+            assert_eq!(counts.len(), 9);
+            assert!(counts.values().all(Value::is_u64));
+        }
+        assert_eq!(
+            ContextEstimate {
+                media: u64::MAX,
+                ..expected
+            }
+            .total(),
+            u64::MAX
+        );
     }
 
     #[test]
@@ -420,11 +638,12 @@ mod tests {
                     assistant: prior.id,
                     tokens: 200,
                 }),
+                None,
             )
             .unwrap();
             assert_eq!(input.measured, measured);
             assert_eq!(input.estimated, 400);
-            let resumed = Input::since_step(&req, &history, adapter, 500, None).unwrap();
+            let resumed = Input::since_step(&req, &history, adapter, 500, None, None).unwrap();
             assert_eq!(resumed.estimated, 100);
         }
     }
@@ -448,15 +667,15 @@ mod tests {
             req.messages[1].id, anchor.id,
             "retained tail precedes the persisted summary"
         );
-        assert!(Input::since_step(&req, &history, "mock", 0, None).is_none());
+        assert!(Input::since_step(&req, &history, "mock", 0, None, None).is_none());
         req.model_id = "new-model".into();
-        assert!(Input::since_step(&req, &[anchor], "mock", 0, None).is_none());
+        assert!(Input::since_step(&req, &[anchor], "mock", 0, None, None).is_none());
         req.messages = vec![row(
             4,
             Role::Assistant,
             vec![MessagePart::step_meta("new-model", 0, 99, 0, 0, 0.0)],
         )];
-        assert!(Input::since_step(&req, &req.messages, "mock", 0, None).is_none());
+        assert!(Input::since_step(&req, &req.messages, "mock", 0, None, None).is_none());
     }
 
     #[test]
@@ -477,7 +696,7 @@ mod tests {
                 ],
             ),
         ]);
-        let estimate = Input::since_step(&req, &req.messages, "mock", 0, None).unwrap();
+        let estimate = Input::since_step(&req, &req.messages, "mock", 0, None, None).unwrap();
         assert_eq!(estimate.measured, 4_100);
         assert_eq!(estimate.estimated, 31);
     }
@@ -525,6 +744,7 @@ mod tests {
             &[],
             None,
             Uuid::from_u128(2),
+            None,
         );
         assert_eq!(req.max_tokens, 1_025);
     }

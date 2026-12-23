@@ -404,6 +404,15 @@ fn agent_event_wire_tags_and_round_trips_cover_every_variant() {
             delay_ms: 250,
             status: Some(429),
         },
+        AgentEvent::ContextEstimated {
+            session_id,
+            message_id,
+            estimate: opencode_core::agent::ContextEstimate {
+                instructions: 42,
+                file_results: 26,
+                ..Default::default()
+            },
+        },
         AgentEvent::StepFinished {
             session_id,
             message_id,
@@ -455,6 +464,7 @@ fn agent_event_wire_tags_and_round_trips_cover_every_variant() {
             "context_compacted",
             "todo_list_updated",
             "provider_retry",
+            "context_estimated",
             "step_finished",
             "turn_finished",
             "error",

@@ -313,6 +313,9 @@ impl AppState {
         if key.kind == KeyEventKind::Release {
             return Vec::new();
         }
+        // A keyboard edit between a press and release also cancels a
+        // disclosure when keys are routed directly through this reducer.
+        self.tool_pointer = None;
         self.status_typed = false;
         if self.status_folder.is_some() {
             let closing = self.status_location().is_some()

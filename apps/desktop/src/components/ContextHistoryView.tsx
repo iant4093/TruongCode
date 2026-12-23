@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import type { TurnView } from '../lib/ledger';
 import { formatCost } from '../lib/format';
+import { ContextEstimate } from './ContextEstimate';
 import {
   CONTEXT_VISIBLE_STEPS, contextIndex, contextTurn, type ContextEntry,
 } from '../lib/contextHistory';
@@ -99,6 +100,7 @@ export function ContextHistoryView({ entries, turns, onJump, onOverview }: Props
         {switched && <span>Model changed since the previous step.</span>}
       </div>
       {pinned < 0 && <p role="alert">The selected reading left this history. Choose a step or follow the latest.</p>}
+      {pinned >= 0 && entry.estimate && <ContextEstimate values={entry.estimate.values} />}
       {entry.kind === 'step' ? (
         <>
           <dl className="context-totals tabular">
@@ -118,7 +120,7 @@ export function ContextHistoryView({ entries, turns, onJump, onOverview }: Props
         </>
       ) : <p>{entry.kind === 'compacted'
         ? 'Earlier messages were summarized. The next model step starts a new context reading.'
-        : 'No usable token counts are available for this response.'}</p>}
+        : 'No usable provider counts are available for this response.'}</p>}
     </div>
   );
 }

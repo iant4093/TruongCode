@@ -4,6 +4,7 @@ import { getContextMenuRequest } from './ContextMenu';
 import { useDialogKeyboard } from '../lib/dialogKeyboard';
 import { formatCost, formatTokens } from '../lib/format';
 import { ContextHistoryView } from './ContextHistoryView';
+import { ContextEstimate } from './ContextEstimate';
 import type { ContextEntry } from '../lib/contextHistory';
 import type { TurnView } from '../lib/ledger';
 import type { UsageDetails } from '../lib/contextUsage';
@@ -75,6 +76,7 @@ export function UsageDialog({ details, entries, turns, onJump, onClose, onCompac
     back.current = inspect;
   }, [inspect]);
   const { policy, used, limit, last, changed } = details;
+  const estimate = entries.at(-1)?.estimate;
   const trigger = policy?.trigger_tokens;
   const showAuto = trigger !== undefined && trigger !== null && limit > 0;
   return (
@@ -123,6 +125,7 @@ export function UsageDialog({ details, entries, turns, onJump, onClose, onCompac
                   ? ' in a ' + count(policy.working_window) + '-token working window' : ''}.</p>
             )}
             {limit > 0 && trigger === null && <p>Automatic compaction is off.</p>}
+            {estimate?.model === details.active && !changed && <ContextEstimate values={estimate.values} latest />}
             <dl className="context-totals tabular">
               <div><dt>Session tokens</dt><dd>{count(details.total)}</dd></div>
               <div><dt>Input including cache</dt><dd>{count(details.input)}</dd></div>

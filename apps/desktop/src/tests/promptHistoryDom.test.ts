@@ -5,11 +5,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { ShellComposer } from '../components/ShellComposer';
 import type { AgentEvent } from '../contract';
-import { PROMPT_HISTORY_STORAGE_KEY } from '../lib/drafts';
+import { MAX_DRAFT_LENGTH, PROMPT_HISTORY_STORAGE_KEY, loadPromptHistory } from '../lib/drafts';
+import { enqueuePrompt, saveQueueStore } from '../lib/followups';
 import { setFieldValue } from '../lib/fieldEdit';
 import { effectiveKeymap } from '../lib/keymap';
+import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import { draftAt, loadWorkspaceDrafts } from '../lib/workspaceDrafts';
-import { SESSION_ID, session, snapshot } from './fixtures';
+import { SESSION_ID, SESSION_ID_2, session, snapshot } from './fixtures';
 
 const host = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -296,4 +298,194 @@ describe('Shift+Up sent-prompt browser', () => {
       expect(filter()).toBeNull();
       noSend();
     });
+});
+
+describe('plain Up and Down sent-prompt recall', () => {
+  it('leaves soft wraps, held movement, modifiers, selections and composition to the editor', async () => {
+    await mount();
+    const field = editor();
+    const text = 'Review the 🐈 changes. '.repeat(64);
+    type(field, text);
+    for (const pos of [1, 315, text.length]) {
+      field.setSelectionRange(pos, pos);
+      expect(key(field, 'ArrowUp')).toBe(false);
+      expect(key(field, 'ArrowDown')).toBe(false);
+    }
+    field.setSelectionRange(0, 50, 'backward');
+    expect(key(field, 'ArrowUp')).toBe(false);
+    expect([field.selectionStart, field.selectionEnd, field.selectionDirection]).toEqual([0, 50, 'backward']);
+    field.setSelectionRange(0, 0);
+    for (const extra of [{ repeat: true }, { isComposing: true }, { keyCode: 229 },
+      { shiftKey: true }, { altKey: true }, { ctrlKey: true }, { metaKey: true }]) {
+      expect(key(field, 'ArrowUp', extra)).toBe(false);
+    }
+    act(() => field.blur());
+    expect(key(field, 'ArrowUp')).toBe(false);
+    expect(field.value).toBe(text);
+    expect(saved()).toBe(text);
+    noSend();
+  });
+
+  it('restores the parked viewport and ignores middle-of-text arrows in multiline or wrapped previews', async () => {
+    await mount();
+    const field = editor();
+    const text = 'Untouched draft\n'.repeat(32);
+    type(field, text);
+    field.setSelectionRange(0, 0);
+    field.scrollTop = 137;
+    expect(key(field, 'ArrowUp')).toBe(true);
+    expect(field.value).toBe(recent[0]);
+    expect(field.selectionStart).toBe(field.value.length);
+    expect(key(field, 'ArrowUp')).toBe(true);
+    expect(field.value).toBe(recent[1]);
+    for (const offset of [1, field.value.length - 1]) {
+      field.setSelectionRange(offset, offset);
+      expect(key(field, 'ArrowDown')).toBe(false);
+      expect(key(field, 'ArrowUp')).toBe(false);
+    }
+    field.setSelectionRange(0, 0);
+    expect(key(field, 'ArrowDown')).toBe(true);
+    expect(field.value).toBe(recent[0]);
+    expect(key(field, 'ArrowDown')).toBe(true);
+    expect(field.value).toBe(text);
+    expect([field.selectionStart, field.selectionEnd, field.scrollTop]).toEqual([0, 0, 137]);
+    expect(saved()).toBe(text);
+    noSend();
+  });
+
+  it('restores an oversized draft and its offset without adding it to saved data', async () => {
+    await mount();
+    const field = editor();
+    const text = 'x'.repeat(MAX_DRAFT_LENGTH + 1);
+    type(field, text);
+    field.setSelectionRange(0, 0);
+    field.scrollTop = 899;
+    expect(key(field, 'ArrowUp')).toBe(true);
+    expect(field.value).toBe(recent[0]);
+    expect(key(field, 'ArrowDown')).toBe(true);
+    expect(field.value).toBe(text);
+    expect([field.selectionStart, field.selectionEnd, field.scrollTop]).toEqual([0, 0, 899]);
+    expect(saved()).toBeUndefined();
+    expect(loadPromptHistory()).toEqual(recent);
+    noSend();
+  });
+
+  it('lets the user pass an @mention without opening completions and keeps edits when recall ends', async () => {
+    await mount(['@unresolved', 'Next prompt']);
+    type(editor(), 'Original');
+    editor().setSelectionRange(0, 0);
+    expect(key(editor(), 'ArrowUp')).toBe(true);
+    expect(editor().value).toBe('@unresolved');
+    expect(editor().getAttribute('aria-expanded')).toBe('false');
+    expect(key(editor(), 'ArrowUp')).toBe(true);
+    expect(editor().value).toBe('Next prompt');
+    type(editor(), 'Next prompt plus edits');
+    expect(key(editor(), 'ArrowDown')).toBe(false);
+    expect(saved()).toBe('Next prompt plus edits');
+    expect(loadPromptHistory()).toEqual(['@unresolved', 'Next prompt']);
+    noSend();
+  });
+
+  it.each([false, true])('exits recall before a delayed tab switch and keeps the parked position (worker %s)', async worker => {
+    const shown = session();
+    const other = session({ id: SESSION_ID_2, title: 'Other', parent_id: worker ? shown.id : null });
+    const board = (selected: typeof shown) => snapshot({
+      workspace_path: workspace, session: selected, sessions: [shown, other],
+    });
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+      openTabs: [{ id: 'here', sessionId: shown.id }, { id: 'there', sessionId: other.id }],
+      activeTabId: 'here',
+    }));
+    const fallback = host.invoke.getMockImplementation()!;
+    let finish!: () => void;
+    host.invoke.mockImplementation(async (cmd: string, args: { sessionId: string }) => {
+      if (cmd === 'bootstrap') return board(shown);
+      if (cmd === 'load_session') {
+        if (args.sessionId === shown.id) return board(shown);
+        await new Promise<void>(resolve => { finish = resolve; });
+        return board(other);
+      }
+      return fallback(cmd);
+    });
+    const tab = (id: string) => act(async () => {
+      container.querySelector<HTMLButtonElement>('[role="tab"][data-tab-id="' + id + '"]')!.click();
+    });
+    await mount();
+    const text = 'Keep this draft\n'.repeat(50);
+    type(editor(), text);
+    editor().setSelectionRange(0, 0);
+    editor().scrollTop = 123;
+    expect(key(editor(), 'ArrowUp')).toBe(true);
+    expect(editor().value).toBe(recent[0]);
+    await tab('there');
+    expect(editor().value).toBe(text);
+    expect([editor().selectionStart, editor().scrollTop]).toEqual([0, 123]);
+    await act(async () => finish());
+    if (worker) expect(editor()).toBeNull();
+    else expect(editor().value).toBe('');
+    await tab('here');
+    expect(editor().value).toBe(text);
+    expect([editor().selectionStart, editor().scrollTop]).toEqual([0, 123]);
+    expect(key(editor(), 'ArrowDown')).toBe(false);
+    noSend();
+  });
+
+  it.each(['workspace', 'timestamp'])('discards the recalled entry and parked text on a different %s under the same id', async field => {
+    let shown = session();
+    const fallback = host.invoke.getMockImplementation()!;
+    host.invoke.mockImplementation(async (cmd: string) => cmd === 'bootstrap'
+      ? snapshot({ workspace_path: current, session: shown, sessions: [shown] })
+      : fallback(cmd));
+    await mount();
+    type(editor(), 'Unsaved in the old chat');
+    editor().setSelectionRange(0, 0);
+    expect(key(editor(), 'ArrowUp')).toBe(true);
+    expect(editor().value).toBe(recent[0]);
+    if (field === 'workspace') current = '/work/other';
+    else shown = { ...shown, created_at: shown.created_at + 1 };
+    await act(async () => { host.agent!({ payload: {
+      type: 'turn_finished', session_id: SESSION_ID, reason: 'completed', steps: 1,
+    } }); });
+    expect(editor().value).toBe('');
+    expect(key(editor(), 'ArrowDown')).toBe(false);
+    noSend();
+  });
+
+  it('holds the original order through a background queue delivery, then uses the new order on re-entry', async () => {
+    const shown = session();
+    const hidden = session({ id: SESSION_ID_2, title: 'Busy chat' });
+    const target = { kind: 'chat' as const, workspace, sessionId: hidden.id, createdAt: hidden.created_at };
+    saveQueueStore(enqueuePrompt({}, hidden.id, 'Background follow-up', { target }).store);
+    const fallback = host.invoke.getMockImplementation()!;
+    host.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'bootstrap') return snapshot({
+        workspace_path: workspace, session: shown, sessions: [shown, hidden], busy: true,
+        running_session_id: SESSION_ID, running_session_ids: [SESSION_ID, SESSION_ID_2],
+      });
+      if (cmd === 'send_prompt_to_session') return { session_id: hidden.id };
+      return fallback(cmd);
+    });
+    await mount();
+    type(editor(), 'Visible draft');
+    editor().setSelectionRange(0, 0);
+    expect(key(editor(), 'ArrowUp')).toBe(true);
+    expect(editor().value).toBe(recent[0]);
+    await act(async () => { host.agent!({ payload: {
+      type: 'turn_finished', session_id: SESSION_ID_2, reason: 'completed', steps: 1,
+    } }); });
+    expect(loadPromptHistory()).toEqual(['Background follow-up', ...recent]);
+    expect(editor().value).toBe(recent[0]);
+    expect(key(editor(), 'ArrowUp')).toBe(true);
+    expect(editor().value).toBe(recent[1]);
+    expect(key(editor(), 'ArrowDown')).toBe(true);
+    expect(editor().value).toBe(recent[0]);
+    expect(key(editor(), 'ArrowDown')).toBe(true);
+    expect(editor().value).toBe('Visible draft');
+    expect(editor().selectionStart).toBe(0);
+    expect(key(editor(), 'ArrowUp')).toBe(true);
+    expect(editor().value).toBe('Background follow-up');
+    expect(host.invoke.mock.calls.filter(([cmd]) => /^(send|steer)/.test(cmd))).toEqual([
+      ['send_prompt_to_session', { sessionId: SESSION_ID_2, prompt: 'Background follow-up', queueTarget: target }],
+    ]);
+  });
 });

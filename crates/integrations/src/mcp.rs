@@ -101,7 +101,9 @@
 //!   [`McpPromptResult::submission_text`].
 //! * [`McpManager::resource_catalog`] / [`McpManager::read_resource`] call `resources/list`,
 //!   `resources/templates/list` and `resources/read` live under the same timeout. Text and
-//!   blob payloads share a 64 KiB budget with explicit truncation notices.
+//!   blob previews share a 64 KiB budget with explicit truncation notices.
+//!   For the agent tool, eligible resource images use the same separate
+//!   attachment budget and metadata-stripping decoder as MCP tool results.
 //! * [`ListMcpResourcesTool`] (`list_mcp_resources`) and [`ReadMcpResourceTool`]
 //!   (`read_mcp_resource`) expose the catalog/reads as read-only agent tools gated by the
 //!   `Read` permission action (`mcp resources`, `mcp resources: <server>`,

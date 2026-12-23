@@ -39,6 +39,7 @@ import { restoreToolChanges } from './toolChangesSaved';
 import { resolveTool, type ToolOwner } from './toolSelection';
 import { recentReceipts, validExternalPrompt, type ExternalPrompt, type PromptReceipts } from './sessionHandoff';
 import { afterCompaction, emptyContext, measureStep, restoreContext, type ContextHistory } from './contextUsage';
+import { checkedEstimate, matchedEstimate, type PendingEstimate } from './contextEstimate';
 import {
   addUsage,
   buildTurnsFromMessages,
@@ -70,6 +71,7 @@ import { hydrateSteer, type Steering } from './steering';
 export interface WorkbenchState extends TodoView {
   steering?: Steering;
   contextHistory: ContextHistory;
+  pendingEstimate?: PendingEstimate;
   workspacePath: string;
   modelId: string;
   /** Pending chat selection before the active primary agent's override. */
@@ -566,7 +568,7 @@ export function commandFailed(state: WorkbenchState, message: string): Workbench
 }
 
 export function setCancelling(state: WorkbenchState, cancelling: boolean): WorkbenchState {
-  return state.cancelling === cancelling ? state : { ...state, cancelling };
+  return state.cancelling === cancelling ? state : { ...state, cancelling, pendingEstimate: undefined };
 }
 
 export function selectTool(state: WorkbenchState, callId: string | null, clicked?: ToolStepView): WorkbenchState {
@@ -658,6 +660,7 @@ function beginRequest(
     ...state,
     counter,
     busy: true,
+    pendingEstimate: undefined,
     steering: state.steering === undefined ? undefined : { kind: origin === 'optimistic' ? 'sending' : 'recover' },
     cancelling: false,
     retryStatus: null,
@@ -681,6 +684,7 @@ export function rollbackOptimisticTurn(state: WorkbenchState, turnId: string): W
     ...state,
     turns,
     busy: false,
+    pendingEstimate: undefined,
     steering: state.steering === undefined ? undefined : null,
     cancelling: false,
     retryStatus: null,
@@ -969,7 +973,10 @@ export function stateFromSnapshot(
       snapshot.messages,
     ),
     modelId: snapshot.model_id,
-    contextHistory: restoreContext(snapshot.session?.id ?? null, snapshot.messages, snapshot.models, snapshot.context_policy),
+    contextHistory: restoreContext(snapshot.session?.id ?? null, snapshot.messages, snapshot.models, snapshot.context_policy,
+      sameSession && previous.activeSession?.id === snapshot.session?.id &&
+        previous.activeSession?.parent_id === null && activeSession?.parent_id === null &&
+        activeSession.created_at === previous.activeSession.created_at ? previous.contextHistory.entries : undefined),
     draftModelId: snapshot.session ? undefined : snapshot.base_model_id,
     mode: snapshot.mode,
     agent: snapshot.agent ?? 'build',
@@ -1074,6 +1081,7 @@ export function stateFromSessionDetail(
     mode: detail.mode,
     modelId: detail.model_id,
     contextHistory: restoreContext(session.id, detail.messages, state.models, detail.context_policy),
+    pendingEstimate: undefined,
     agent: detail.agent ?? 'build',
     reasoningEffort: detail.reasoning_effort ?? null,
     reasoningVariants: detail.reasoning_variants ?? [],
@@ -1474,6 +1482,39 @@ function applySteerInjected(
   };
 }
 
+function acceptsEstimate(state: WorkbenchState, session: string, message: string) {
+  const owner = state.activeSession;
+  const { restored, recent, entries } = state.contextHistory;
+  return state.busy && !state.cancelling && !!state.workspacePath && owner?.id === session &&
+    state.activeSessionId === session && owner.parent_id === null && Number.isSafeInteger(owner.created_at) &&
+    owner.created_at >= 0 && runningSessionIdsOf(state).includes(session) &&
+    !state.sessions.some((row) => row.id === session && (row.parent_id !== null || row.created_at !== owner.created_at)) &&
+    !restored?.has(message) && recent?.message !== message &&
+    !entries.some((entry) => entry.estimate?.message === message || (entry.kind === 'step' && entry.message === message));
+}
+
+/** The app can hold a count-only event until its neighbouring step without
+ * flushing streaming deltas, scheduling a render or updating an activity
+ * timer. Reloading a history or switching owner makes that slot unreachable. */
+export function liveContextReducer() {
+  const pending = new WeakMap<ContextHistory, PendingEstimate>();
+  return (board: WorkbenchState, event: AgentEvent) => {
+    const original = board;
+    const key = board.contextHistory;
+    if ('session_id' in event && event.session_id === board.activeSessionId) {
+      const received = pending.get(key);
+      if (received) {
+        pending.delete(key);
+        board = { ...board, pendingEstimate: received };
+      }
+    }
+    const next = applyAgentEvent(board, event);
+    if (event.type !== 'context_estimated') return next;
+    if (next.pendingEstimate) pending.set(key, next.pendingEstimate);
+    return original;
+  };
+}
+
 /**
  * Fold one `agent-event` payload into the workbench state.
  *
@@ -1485,7 +1526,21 @@ export function applyAgentEvent(
   event: AgentEvent,
   now: number = Date.now(),
 ): WorkbenchState {
+  // Only the next event for this exact session may consume the estimate.
+  const pending = state.pendingEstimate;
+  if (pending && 'session_id' in event && event.session_id === pending.event.session_id) {
+    state = { ...state, pendingEstimate: undefined };
+  }
   switch (event.type) {
+    case 'context_estimated': {
+      const safe = checkedEstimate(event);
+      if (!safe || pending?.event.message_id === safe.message_id ||
+          !acceptsEstimate(state, safe.session_id, safe.message_id)) return state;
+      return { ...state, pendingEstimate: {
+        event: safe, workspace: state.workspacePath, created: state.activeSession!.created_at,
+        turn: state.streamingTurnId,
+      } };
+    }
     case 'session_created':
       return applySessionCreated(state, event);
     case 'session_handoff':
@@ -1643,11 +1698,14 @@ export function applyAgentEvent(
       const { restored, recent } = scoped.contextHistory;
       if (restored?.has(event.message_id) ||
           (recent?.message === event.message_id && recent.step === event.step)) return scoped;
+      const estimate = pending && pending.workspace === scoped.workspacePath &&
+        pending.created === scoped.activeSession?.created_at && (!pending.turn || pending.turn === scoped.streamingTurnId) &&
+        acceptsEstimate(scoped, event.session_id, event.message_id) ? matchedEstimate(pending, event) : undefined;
       const ensured = ensureStreamingTurn({
         ...scoped,
         contextHistory: {
           ...measureStep(scoped.contextHistory, event.model_id, event.usage, scoped.models,
-            event.message_id, event.cost_usd),
+            event.message_id, event.cost_usd, estimate),
           recent: { message: event.message_id, step: event.step },
         },
       }, now);

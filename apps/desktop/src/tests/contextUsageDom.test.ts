@@ -6,7 +6,7 @@ import { App } from '../App';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import type { AgentEvent, WorkspaceSnapshot } from '../contract';
 import { assistantMessage, compactionPart, model, session, snapshot, stepMetaPart, textPart, userMessage,
-  SESSION_ID, SESSION_ID_2 } from './fixtures';
+  SESSION_ID, SESSION_ID_2, MESSAGE_ID, MESSAGE_ID_2 } from './fixtures';
 
 const bridge = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -236,4 +236,115 @@ it.each([true, false])('jumps only while the exact owner retains focus, interrup
   expect(document.activeElement).toBe(interrupted ? newer : scroller);
   expect(scroller.scrollTop).toBe(interrupted ? before : before + 224);
   expect(bridge.invoke.mock.calls.some(([cmd]) => cmd === 'compact_now')).toBe(false);
+});
+
+const estimate: Extract<AgentEvent, { type: 'context_estimated' }> = {
+  type: 'context_estimated', message_id: MESSAGE_ID, session_id: SESSION_ID,
+  estimate: { instructions: 12, tool_definitions: 7, conversation: 400, tool_inputs: 3, file_results: 13000,
+    worker_results: 30, tool_results: 40, media: 8, summaries: 1 },
+};
+const report: Extract<AgentEvent, { type: 'step_finished' }> = {
+  type: 'step_finished', step: 1, session_id: SESSION_ID, message_id: MESSAGE_ID,
+  model_id: route.id, cost_usd: 0.05,
+  usage: { input_tokens: 150, output_tokens: 20, cache_read_tokens: 20, cache_write_tokens: 10 },
+};
+const toggle = () => dialog()!.querySelector<HTMLButtonElement>('.context-estimate button');
+const live = { messages: [userMessage('q', 'PRIVATE')], busy: true,
+  running_session_id: SESSION_ID, running_session_ids: [SESSION_ID] };
+
+it('shows only paired live estimates and preserves reported figures, history navigation and focus', async () => {
+  await mount(live);
+  // Empty chats have no header meter until their first reported step.
+  expect(button()).toBeNull();
+  await pressed('k', { code: 'KeyK', ctrlKey: true, shiftKey: true });
+  await click(container.querySelector<HTMLElement>('.palette-command-row[aria-label="View context usage"]')!);
+  const before = dialog()!.outerHTML;
+  const trigger = document.activeElement;
+  const calls = bridge.invoke.mock.calls.length;
+  await pulse({ ...estimate, session_id: SESSION_ID_2 });
+  await pulse(estimate);
+  expect(dialog()!.outerHTML).toBe(before);
+  expect(button()).toBeNull();
+  expect(document.activeElement).toBe(trigger);
+  expect(bridge.invoke.mock.calls).toHaveLength(calls);
+  await pulse(report);
+  expect(button().getAttribute('aria-label')).toContain('200 session tokens');
+  expect(dialog()!.textContent).toContain('200 of 1,000');
+  expect(toggle()?.textContent).toContain('13,501 tokens');
+  expect(toggle()?.getAttribute('aria-expanded')).toBe('false');
+  await pressed('Tab');
+  expect(document.activeElement).toBe(toggle());
+  await click(toggle()!);
+  expect(toggle()?.getAttribute('aria-expanded')).toBe('true');
+  const rows = dialog()!.querySelectorAll('.context-estimate dt');
+  expect(Array.from(rows, (item) => item.textContent)).toEqual([
+    'File results', 'Conversation', 'Other tool results', 'Worker results', 'Instructions',
+    'Media', 'Tool definitions', 'Tool arguments', 'Summaries',
+  ]);
+  expect(dialog()!.textContent).toContain('File results13,000');
+  expect(dialog()!.innerHTML).not.toContain('PRIVATE');
+  await click(named('Step history'));
+  expect(document.activeElement).toBe(chart());
+  expect(chart().getAttribute('aria-valuetext')).toContain('200 tokens');
+  expect(toggle()?.textContent).toContain('13,501 tokens');
+  await pulse({ type: 'context_compacted', session_id: SESSION_ID, compacted_up_to_message_id: MESSAGE_ID,
+    summary: 'PRIVATE summary' });
+  expect(toggle()).toBeNull();
+  await pressed('ArrowLeft');
+  expect(toggle()?.textContent).toContain('13,501 tokens');
+  await pressed('End');
+  expect(toggle()).toBeNull();
+  await click(named('Overview'));
+  expect(toggle()).toBeNull();
+  expect(document.activeElement).toBe(named('Step history'));
+  expect(JSON.stringify(localStorage)).not.toContain('tool_definitions');
+});
+
+it('retains unknown usage, rejects cross-session counts and expires absent or malformed pairs', async () => {
+  await mount(live);
+  await pulse(estimate);
+  await pulse({ ...report, cost_usd: 0,
+    usage: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 } });
+  await click(button());
+  expect(button().title).toContain('Context usage has not been reported');
+  expect(button().title).toContain('0 session tokens');
+  expect(dialog()!.querySelector('progress')).toBeNull();
+  expect(toggle()?.textContent).toContain('13,501 tokens');
+  toggle()!.focus();
+  await pulse({ ...estimate, session_id: SESSION_ID_2, message_id: MESSAGE_ID_2 });
+  await pulse({ ...estimate, message_id: MESSAGE_ID_2, estimate: { ...estimate.estimate, file_results: -1 } });
+  await pulse({ ...report, message_id: MESSAGE_ID_2, step: 2 });
+  expect(toggle()).toBeNull();
+  expect(document.activeElement?.getAttribute('aria-label')).toBe('Close usage details');
+  await click(named('Step history'));
+  expect(toggle()).toBeNull();
+  await pressed('Home');
+  expect(dialog()!.textContent).toContain('Usage unavailable');
+  expect(toggle()?.textContent).toContain('13,501 tokens');
+});
+
+it('replays an early pair only for a confirmed first send, without adopting a foreign root', async () => {
+  await mount({ session: null, sessions: [], messages: [] });
+  const invoke = bridge.invoke.getMockImplementation()!;
+  let sent!: (receipt: unknown) => void;
+  const waiting = new Promise((resolve) => { sent = resolve; });
+  bridge.invoke.mockImplementation((cmd, args) => cmd === 'send_prompt' ? waiting : invoke(cmd, args));
+  const field = container.querySelector<HTMLTextAreaElement>('.composer-input')!;
+  await act(async () => {
+    field.focus();
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, 'Start');
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await pressed('Enter', { code: 'Enter' });
+  expect(bridge.invoke.mock.calls.some(([cmd]) => cmd === 'send_prompt')).toBe(true);
+  await pulse({ ...estimate, session_id: SESSION_ID_2, estimate: { ...estimate.estimate, media: 1234567 } });
+  await pulse({ ...report, session_id: SESSION_ID_2 });
+  await pulse(estimate);
+  await pulse(report);
+  await act(async () => sent({ session_id: SESSION_ID, created_workspace: snapshot().workspace_path,
+    created_session_at: session().created_at }));
+  await click(button());
+  expect(button().title).toContain('200 session tokens');
+  expect(toggle()?.textContent).toContain('13,501 tokens');
+  expect(dialog()!.innerHTML).not.toContain('1,234,567');
 });

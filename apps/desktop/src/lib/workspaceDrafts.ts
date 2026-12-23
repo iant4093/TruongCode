@@ -157,10 +157,14 @@ export class WorkspaceDraftQueues {
     return draft.queue;
   }
 
-  patch(book: DraftBook, workspace: string, patch: Partial<Omit<WorkspaceDraft, 'workspace'>>) {
+  patch(
+    book: DraftBook, workspace: string, patch: Partial<Omit<WorkspaceDraft, 'workspace'>>,
+    commit?: (next: DraftBook) => boolean,
+  ) {
     const previous = draftAt(book, workspace);
     const queue = 'queue' in patch ? patch.queue : this.project(previous);
     const next = patchDraft(book, workspace, patch);
+    if (commit && !commit(next)) return book;
     if (previous) this.links.delete(previous);
     const draft = draftAt(next, workspace);
     if (queue && draft?.queue && queue.length === draft.queue.length) {
@@ -210,12 +214,29 @@ export function loadWorkspaceDrafts(storage = local()): DraftBook {
   }
 }
 
+function workspaceDraftWire(book: DraftBook): string {
+  const entries = book.entries.slice(-MAX_DRAFT_ENTRIES).map(entry).filter(Boolean);
+  const unassigned = content(book.unassigned, true);
+  return JSON.stringify({ version: 1, entries, unassigned });
+}
+
+/** A recovered queue must not replace a newer draft or evict another project. */
+export function replaceSavedDraftQueue(
+  current: DraftBook, next: DraftBook, workspace: string, storage = local(),
+): boolean {
+  if (!storage || current.entries.some(row => row.workspace !== workspace && !next.entries.includes(row))) return false;
+  try {
+    return storage.getItem(WORKSPACE_DRAFTS_KEY) === workspaceDraftWire(current) &&
+      saveWorkspaceDrafts(next, storage) && storage.getItem(WORKSPACE_DRAFTS_KEY) === workspaceDraftWire(next);
+  } catch {
+    return false;
+  }
+}
+
 export function saveWorkspaceDrafts(book: DraftBook, storage = local()): boolean {
   if (!storage) return false;
   try {
-    const entries = book.entries.slice(-MAX_DRAFT_ENTRIES).map(entry).filter(Boolean);
-    const unassigned = content(book.unassigned, true);
-    const value = JSON.stringify({ version: 1, entries, unassigned });
+    const value = workspaceDraftWire(book);
     if (value.length > MAX_BOOK_LENGTH) return false;
     storage.setItem(WORKSPACE_DRAFTS_KEY, value);
     return true;

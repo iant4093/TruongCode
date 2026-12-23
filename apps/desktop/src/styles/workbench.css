@@ -3890,14 +3890,14 @@ button.followup-queue-index:not(:disabled):is(:hover, :focus-visible, [aria-pres
 
 /* ----------------------------------------------------------------- modals -- */
 .permission-dialog {
-  width: min(540px, calc(100vw - 32px));
-  max-height: calc(100vh - 32px);
+  width: min(540px, calc(100% - 32px));
+  max-height: calc(100% - 32px);
   overflow-y: auto;
   padding: 20px;
 }
 
 .permission-dialog.permission-file {
-  width: min(760px, calc(100vw - 32px));
+  width: min(760px, calc(100% - 32px));
 }
 
 @media (max-width: 480px), (max-height: 680px) {
@@ -5875,12 +5875,14 @@ body:has(> .context-menu) .toast-stack:not([inert]) {
   -webkit-backdrop-filter: blur(3px);
 }
 
+/* The backdrop already reserves top and bottom space in the scaled
+   window. Size panels against its remaining area, including at 120%. */
 .palette-panel {
   display: flex;
   flex-direction: column;
   width: 640px;
   max-width: 100%;
-  max-height: calc(100vh - 11vh - 32px);
+  max-height: calc(100% - 8px);
   overflow: hidden;
   border: 1px solid var(--border-strong);
   border-radius: 14px;
@@ -6777,8 +6779,8 @@ body:has(> .context-menu) .toast-stack:not([inert]) {
 }
 
 .confirm-dialog.rewind-dialog {
-  width: min(520px, calc(100vw - 24px));
-  max-height: calc(100vh - 48px);
+  width: min(520px, calc(100% - 24px));
+  max-height: calc(100% - 48px);
   display: flex;
   flex-direction: column;
   overflow: auto;
@@ -6836,8 +6838,8 @@ body:has(> .context-menu) .toast-stack:not([inert]) {
 .terminal-paste-dialog {
   margin: auto;
   color: var(--text-primary);
-  width: min(520px, calc(100vw - 24px));
-  max-height: calc(100dvh - 24px);
+  width: min(520px, calc(100% - 24px));
+  max-height: calc(100% - 24px);
   overflow: auto;
   box-shadow: 0 12px 42px rgb(0 0 0 / 24%);
 }
@@ -6909,8 +6911,8 @@ body:has(> .context-menu) .toast-stack:not([inert]) {
 }
 
 .move-session-dialog {
-  width: min(600px, calc(100vw - 32px));
-  max-height: calc(100vh - 32px);
+  width: min(600px, calc(100% - 32px));
+  max-height: calc(100% - 32px);
   display: flex;
   flex-direction: column;
   padding: 20px;
@@ -7325,8 +7327,8 @@ html[data-resolved-scheme='light'] .move-target-glyph {
 
 .palette-panel.reference-picker {
   margin: auto;
-  width: min(480px, calc(100vw - 24px));
-  max-height: calc(100dvh - 88px);
+  width: min(480px, calc(100% - 24px));
+  max-height: calc(100% - 88px);
   padding: 0;
   color: var(--text-primary);
   overflow: auto;
@@ -7758,7 +7760,7 @@ html[data-resolved-scheme='light'] .move-target-glyph {
 #settings-panel-permissions .settings-error-row > span { flex: 1 1 180px; overflow-wrap: anywhere; }
 
 .permission-replace {
-  max-height: calc(100vh - 48px);
+  max-height: calc(100% - 48px);
   overflow: auto;
   overflow-wrap: anywhere;
 }
@@ -8317,8 +8319,8 @@ html[data-resolved-scheme='light'] .move-target-glyph {
   flex-direction: column;
   overflow: hidden;
   padding: 0;
-  width: min(800px, calc(100vw - 32px));
-  height: min(526px, calc(100vh - 36px));
+  width: min(800px, calc(100% - 32px));
+  height: min(526px, calc(100% - 36px));
   background: var(--surface-main);
 }
 
@@ -8468,8 +8470,8 @@ html[data-resolved-scheme='light'] .move-target-glyph {
   flex-direction: column;
   overflow: hidden;
   padding: 0;
-  width: min(940px, calc(100vw - 48px));
-  height: min(650px, calc(100vh - 56px));
+  width: min(940px, calc(100% - 48px));
+  height: min(650px, calc(100% - 56px));
   background: var(--surface-main);
   box-shadow: 0 14px 56px rgb(0 0 0 / 30%);
 }
@@ -10351,8 +10353,8 @@ html[data-resolved-scheme='light'] .windows-captions-layer .caption-button:not(.
 .context-meter:focus-visible { outline: 2px solid var(--accent-blue); }
 .context-ring { flex: none; }
 .confirm-dialog.context-usage-dialog {
-  width: min(416px, calc(100vw - 32px));
-  max-height: calc(100vh - 40px);
+  width: min(416px, calc(100% - 32px));
+  max-height: calc(100% - 40px);
   overflow-y: auto;
   overscroll-behavior: contain;
 }
@@ -10466,12 +10468,65 @@ html[data-resolved-scheme='light'] .windows-captions-layer .caption-button:not(.
   overflow-wrap: anywhere;
 }
 .context-history-caption strong { font-weight: 550; }
+.context-estimate {
+  margin: 10px 0;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-card);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.context-estimate button {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  padding: 9px 12px;
+  width: 100%;
+  text-align: left;
+  border: 0;
+  background: transparent;
+  border-radius: inherit;
+  color: var(--text-secondary);
+}
+.context-estimate button strong {
+  margin-left: auto;
+  color: var(--text-primary);
+  font-weight: 550;
+}
+.context-estimate button:hover { background: var(--surface-input); }
+.context-estimate button:focus-visible { outline: 1px solid var(--info-text); outline-offset: -2px; }
+.context-estimate button[aria-expanded="true"] svg { transform: rotate(180deg); }
+.context-estimate p { padding: 0 12px; margin: 0 0 10px; }
+.context-estimate dl { margin: 0; padding: 0 12px 12px; user-select: text; }
+.context-estimate dl > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 4px 10px;
+}
+.context-estimate dl > div + div { margin-top: 8px; }
+.context-estimate dt { color: var(--text-secondary); }
+.context-estimate dd { margin: 0; }
+.context-estimate dd[aria-hidden] {
+  grid-column: 1 / -1;
+  height: 3px;
+  background: var(--border-subtle);
+  border-radius: 2px;
+}
+.context-estimate i {
+  display: block;
+  min-width: 1px;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--info-text);
+}
 .context-history .context-totals { overflow-wrap: anywhere; }
 .context-history .context-totals dd { text-align: right; }
 
 .confirm-dialog.workspace-stats {
-  width: min(648px, calc(100vw - 32px));
-  height: min(712px, calc(100vh - 32px));
+  width: min(648px, calc(100% - 32px));
+  height: min(712px, calc(100% - 32px));
   display: flex;
   flex-direction: column;
   padding: 0;
@@ -11602,7 +11657,7 @@ html[data-resolved-scheme='light'] .windows-captions-layer .caption-button:not(.
 
 .confirm-dialog.conversation-import {
   min-width: 0;
-  max-height: calc(100dvh - 32px);
+  max-height: calc(100% - 32px);
   overflow-y: auto;
   overscroll-behavior: contain;
   overflow-wrap: anywhere;
@@ -11671,8 +11726,8 @@ html[data-resolved-scheme='light'] .windows-captions-layer .caption-button:not(.
 }
 
 .settings-import-dialog {
-  width: min(580px, calc(100vw - 32px));
-  max-height: min(680px, calc(100dvh - 32px));
+  width: min(580px, calc(100% - 32px));
+  max-height: min(680px, calc(100% - 32px));
   display: flex;
   flex-direction: column;
   padding: clamp(12px, 3vw, 20px);
@@ -12831,8 +12886,8 @@ html:is([data-text-rendering='legibility'], [data-text-rendering='precision'])
 
 /* Offline diagnostics */
 .confirm-dialog.diagnostics-dialog {
-  width: min(490px, calc(100vw - 32px));
-  max-height: calc(100vh - 40px);
+  width: min(490px, calc(100% - 32px));
+  max-height: calc(100% - 40px);
   overflow-y: auto;
   overscroll-behavior: contain;
 }
@@ -13193,7 +13248,7 @@ html:is([data-text-rendering='legibility'], [data-text-rendering='precision'])
 }
 
 .workspace-access-dialog {
-  max-height: calc(100vh - 32px);
+  max-height: calc(100% - 32px);
   overflow-y: auto;
   line-height: 1.45;
 }
@@ -15815,7 +15870,7 @@ html[data-resolved-scheme='light'] .find-match.is-current {
 
 @media (max-height: 470px) {
   .quick-open-backdrop { padding-block: 14px; }
-  .quick-open-panel { max-height: calc(100dvh - 28px); }
+  .quick-open-panel { max-height: 100%; }
   .quick-open-search { height: 42px; }
   .quick-open-scopes { padding-block: 6px 0; }
   .quick-open-meta { padding-block: 4px; }
@@ -18941,8 +18996,8 @@ html[data-resolved-scheme='light'] .top-tabs-menu-sep {
 .confirm-dialog.mcp-import-dialog {
   display: flex;
   flex-direction: column;
-  width: min(620px, calc(100vw - 32px));
-  max-height: min(calc(100vh - 48px), 640px);
+  width: min(620px, calc(100% - 32px));
+  max-height: min(calc(100% - 48px), 640px);
   overflow: hidden;
   padding: 20px;
 }
@@ -29177,8 +29232,8 @@ html[data-resolved-scheme='light'] .topbar-action-sep {
 
 /* Add/edit dialog */
 .confirm-dialog.commands-dialog {
-  width: min(680px, calc(100vw - 32px));
-  max-height: calc(100vh - 40px);
+  width: min(680px, calc(100% - 32px));
+  max-height: calc(100% - 40px);
   overflow-y: auto;
   padding: 20px;
 }
@@ -33443,8 +33498,8 @@ button.turn-document:focus-visible { outline: 2px solid var(--text-secondary); }
 }
 .confirm-dialog.fork-review {
   min-width: 0;
-  max-width: min(460px, calc(100vw - 32px));
-  max-height: calc(100dvh - 32px);
+  max-width: min(460px, calc(100% - 32px));
+  max-height: calc(100% - 32px);
   overflow-y: auto;
   overscroll-behavior: contain;
   overflow-wrap: anywhere;
@@ -33793,7 +33848,7 @@ button.turn-document:focus-visible { outline: 2px solid var(--text-secondary); }
 }
 
 .tab-snooze-dialog {
-  max-height: calc(100vh - 32px);
+  max-height: calc(100% - 32px);
   overflow: auto;
 }
 
@@ -33841,7 +33896,7 @@ button.turn-document:focus-visible { outline: 2px solid var(--text-secondary); }
 .tab-snooze-dialog [role="status"] { color: var(--text-muted); font-size: 12px; }
 
 .project-name-dialog {
-  max-height: calc(100vh - 32px);
+  max-height: calc(100% - 32px);
   overflow: auto;
 }
 
@@ -33859,7 +33914,7 @@ button.turn-document:focus-visible { outline: 2px solid var(--text-secondary); }
 #project-name-error { color: var(--danger-text); }
 
 .tab-section-dialog {
-  max-height: calc(100vh - 32px);
+  max-height: calc(100% - 32px);
   overflow: auto;
 }
 
@@ -34193,8 +34248,8 @@ button.turn-document:focus-visible { outline: 2px solid var(--text-secondary); }
 .confirm-dialog:is(.side-question, .goal-dialog) {
   display: flex;
   flex-direction: column;
-  width: min(480px, calc(100vw - 28px));
-  max-height: min(660px, calc(100dvh - 32px));
+  width: min(480px, calc(100% - 28px));
+  max-height: min(660px, calc(100% - 32px));
   min-height: 0;
   overflow: hidden;
   padding: 0;
@@ -34425,7 +34480,7 @@ button.turn-document:focus-visible { outline: 2px solid var(--text-secondary); }
   display: flex;
   flex-direction: column;
   padding: 0;
-  max-height: calc(100dvh - 32px);
+  max-height: calc(100% - 32px);
   overflow: hidden;
 }
 .worker-activity-head, .worker-activity-list li, .worker-activity-confirm > div {

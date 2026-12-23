@@ -5,7 +5,7 @@
 // reload). Auto-drain after a naturally finished turn is orchestrated by App;
 // this component is presentation + local edit state only.
 import { memo, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
-import type { KeyboardEvent } from 'react';
+import type { KeyboardEvent, MouseEvent } from 'react';
 import {
   ChevronDown,
   ChevronUp,
@@ -34,6 +34,10 @@ const COMPACT_QUEUE = '(max-height: 560px)';
 const EDIT_TOO_LONG = 'Prompt is too long to queue.';
 const EDIT_EMPTY = 'Prompt cannot be empty.';
 
+function keepComposerSelection(event: MouseEvent<HTMLButtonElement>) {
+  if (event.button === 0 && document.activeElement?.matches('.composer-input')) event.preventDefault();
+}
+
 export interface QueuedFollowUpsProps {
   items: readonly QueuedPrompt[];
   /** A turn is running (the strip says it sends after this turn). */
@@ -51,14 +55,14 @@ export interface QueuedFollowUpsProps {
     cancel: () => void;
     confirm: () => void;
   };
-  onRemove: (id: string) => void;
+  onRemove: (id: string, keyboard?: boolean) => void;
   /** Validate + save an edited prompt; returns an error message or null. */
   editor?: QueueEditor;
   onEdit: (id: string, text: string, edit?: QueueEdit) => string | null;
   onMove: (id: string, direction: QueueDirection) => void;
   onReorder?: (item: QueuedPrompt, position: number) => void;
   reorderLocked?: boolean;
-  onClear: () => void;
+  onClear: (keyboard?: boolean) => void;
   onSendNext: () => void;
 }
 
@@ -358,7 +362,8 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
           <button
             type="button"
             className="followup-queue-action followup-queue-clear"
-            onClick={onClear}
+            onMouseDown={keepComposerSelection}
+            onClick={event => onClear(event.detail === 0)}
             disabled={locked || editing}
             title="Remove all queued prompts"
             aria-label="Clear queued prompts"
@@ -520,7 +525,8 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
                   aria-label={`Remove queued prompt ${position}`}
                   title="Remove from queue"
                   disabled={locked || editing}
-                  onClick={() => onRemove(item.id)}
+                  onMouseDown={keepComposerSelection}
+                  onClick={event => onRemove(item.id, event.detail === 0)}
                 >
                   <X size={13} strokeWidth={1.9} aria-hidden="true" />
                 </button>

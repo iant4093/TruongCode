@@ -182,7 +182,7 @@ pub use file_commit::spawn_file_commit;
 pub use worker_snapshots::{snapshot_worker, WorkerSnapshots};
 
 pub use auxiliary::{AuxiliaryKind, AuxiliaryUsage, Meter as AuxiliaryMeter};
-pub use budget::fit_auxiliary_text;
+pub use budget::{fit_auxiliary_text, ContextEstimate};
 pub use compaction::{
     context_tokens, AutoCompaction, CompactionBudget, CompactionBuffer, CompactionOptions,
     CompactionResult, CompactionRoute, COMPACTION_SYSTEM_PROMPT, DEFAULT_COMPACTION_THRESHOLD,

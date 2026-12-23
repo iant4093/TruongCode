@@ -3322,6 +3322,13 @@ impl AppState {
             self.retrying = None;
         }
         match event {
+            AgentEvent::ContextEstimated {
+                session_id,
+                message_id,
+                estimate,
+            } => {
+                self.stage_estimate(*session_id, *message_id, *estimate);
+            }
             AgentEvent::ToolInputProgress {
                 session_id,
                 message_id,
@@ -3557,9 +3564,10 @@ impl AppState {
                         turn.step(*message_id, *step, model_id, *usage);
                     }
                 }
-                self.usage_step(*message_id, model_id, *usage, *cost_usd);
+                self.live_usage_step(*message_id, model_id, *usage, *cost_usd);
             }
             AgentEvent::TurnFinished { steps, reason, .. } => {
+                self.usage.clear_estimate();
                 if self.mini_replay.is_some()
                     && self.turn_finished_seen
                     && self.last_stop.is_some()
@@ -3720,6 +3728,7 @@ impl AppState {
     /// Finish the active turn after a fatal `AgentError` that came back from
     /// the runner without a `TurnFinished` event.
     pub fn finish_turn_with_error(&mut self, message: &str) {
+        self.usage.clear_estimate();
         self.usage.clear_rate();
         self.tool_input = None;
         self.retrying = None;
@@ -6110,6 +6119,7 @@ fn event_session(event: &AgentEvent) -> Option<Uuid> {
         | AgentEvent::SteerInjected { session_id, .. }
         | AgentEvent::ToolInputProgress { session_id, .. }
         | AgentEvent::ProviderRetry { session_id, .. }
+        | AgentEvent::ContextEstimated { session_id, .. }
         | AgentEvent::StepFinished { session_id, .. }
         | AgentEvent::TurnFinished { session_id, .. } => Some(*session_id),
         AgentEvent::PermissionRequested { request } => Some(request.session_id),

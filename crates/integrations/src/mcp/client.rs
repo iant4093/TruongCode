@@ -11,7 +11,7 @@ use super::limits::{
 };
 use super::prompts::{self, McpPromptInfo, McpPromptResult};
 use super::protocol::{self, McpToolDescriptor};
-use super::resources::{self, McpResourceInfo, McpResourceRead, McpResourceTemplateInfo};
+use super::resources::{self, McpResourceInfo, McpResourceTemplateInfo};
 use super::transport::RpcTransport;
 use super::{modern, McpError, McpTransport, MCP_PROTOCOL_VERSION, MODERN_PROTOCOL_VERSION};
 
@@ -414,12 +414,11 @@ impl McpClient {
         Ok(resources::parse_resource_templates(&self.server, &items))
     }
 
-    /// Call `resources/read` and parse the returned content parts.
-    pub(crate) async fn read_resource(&self, uri: &str) -> Result<McpResourceRead, McpError> {
-        let result = self
-            .request("resources/read", json!({ "uri": uri }), None)
-            .await?;
-        resources::parse_read_result(&self.server, uri, &result)
+    /// One bounded wire response. The caller chooses the preview or tool
+    /// projection before any blobs are truncated.
+    pub(super) async fn read_resource(&self, uri: &str) -> Result<Value, McpError> {
+        self.request("resources/read", json!({ "uri": uri }), None)
+            .await
     }
 
     /// Subscribe to change notifications for one resource URI (`resources/subscribe`, T87).

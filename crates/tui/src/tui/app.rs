@@ -596,6 +596,7 @@ impl Host {
             question_tx,
         ))));
         runtime.attach_question_tool(Arc::clone(&questions));
+        runtime.enable_context_estimates();
         runtime.attach_mcp_form_handler(questions.form_handler());
         // T111: only the interactive TUI host attaches the masked write-only
         // `request_secret` tool; headless `run` and plain `Runtime::build`
@@ -4122,6 +4123,7 @@ impl Host {
         // T101: the rebuilt runtime must keep the ask-user tool bound to the
         // host's long-lived broker (the old runtime is dropped below).
         new_runtime.attach_question_tool(Arc::clone(&self.questions));
+        new_runtime.enable_context_estimates();
         new_runtime.attach_mcp_form_handler(self.questions.form_handler());
         // T111: rebuilds keep the request_secret tool bound to the host's
         // long-lived broker and T107 store.

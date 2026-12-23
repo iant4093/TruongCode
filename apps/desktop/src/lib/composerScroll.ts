@@ -7,7 +7,8 @@ interface Position {
 
 export interface ComposerViewport {
   take: (field: HTMLTextAreaElement) => Position | undefined;
-  remember: (field: HTMLTextAreaElement) => void;
+  /** False if the active draft has no position that can survive a tab switch. */
+  remember: (field: HTMLTextAreaElement) => boolean;
 }
 
 const MAX_POSITIONS = 64;
@@ -39,14 +40,18 @@ export class ComposerScroll {
       !!workspace && !!field.value && field.value === this.draft(workspace, session);
     return {
       take: (field) => {
+        if (field.dataset.historyRecall) return;
         const row = this.saved.get(key);
         this.saved.delete(key);
         if (row && row.workspace === workspace && row.created === created &&
             row.length === field.value.length && matches(field)) return row.position;
       },
       remember: (field) => {
+        // Even an identical recalled prompt can have a different caret.
+        // A tab switch during recall must leave the parked position intact.
+        if (field.dataset.historyRecall) return false;
         this.saved.delete(key);
-        if (field.dataset.composing || !matches(field)) return;
+        if (field.dataset.composing || !matches(field)) return false;
         const top = field.scrollTop;
         this.saved.set(key, {
           workspace, created, length: field.value.length,
@@ -56,6 +61,7 @@ export class ComposerScroll {
           },
         });
         if (this.saved.size > MAX_POSITIONS) this.saved.delete(this.saved.keys().next().value!);
+        return true;
       },
     };
   }

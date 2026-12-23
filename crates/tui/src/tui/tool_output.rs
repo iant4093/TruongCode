@@ -188,9 +188,85 @@ fn private_line(line: &str) -> bool {
 /// inspection shortcut. No argument or output text is matched on screen.
 pub(super) struct Region {
     pub entry: usize,
-    pub ordinal: usize,
     pub cells: Rect,
-    pub inspect: bool,
+    pub control: Control,
+}
+
+pub(super) enum Control {
+    Tool { ordinal: usize, inspect: bool },
+    Summary { fold: bool },
+}
+
+/// Only transcript coordinates and an identity check survive the frame.
+/// Compaction entries do not have tool-call IDs, so also pin their text.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Summary {
+    owner: Identity,
+    epoch: u64,
+    entry: usize,
+    fold: bool,
+    stamp: u64,
+    display: TranscriptDisplay,
+}
+
+impl Summary {
+    fn capture(state: &AppState, entry: usize, fold: bool) -> Option<Self> {
+        let owner = state.tabs.find(state.session_id?)?.identity();
+        let TranscriptEntry::Compaction { summary } = state.transcript.get(entry)? else {
+            return None;
+        };
+        if state.summary_reflow_pending
+            || !state.bookmark_rows_valid
+            || summary.len() > MAX_BYTES
+            || summary.trim().is_empty()
+        {
+            return None;
+        }
+        let mut stamp = DefaultHasher::new();
+        summary.hash(&mut stamp);
+        state.summary_folded(entry).hash(&mut stamp);
+        state.summary_preview(entry).hash(&mut stamp);
+        state.transcript.len().hash(&mut stamp);
+        state.transcript_width.hash(&mut stamp);
+        state.viewport_entry.hash(&mut stamp);
+        state.viewport_line.hash(&mut stamp);
+        state.scroll_back.hash(&mut stamp);
+        state.follow_latest.hash(&mut stamp);
+        state.mini_replay.hash(&mut stamp);
+        state.mode.as_str().hash(&mut stamp);
+        state.active_agent.hash(&mut stamp);
+        state.displayed_model().hash(&mut stamp);
+        state.workspace_root.hash(&mut stamp);
+        Some(Self {
+            owner,
+            epoch: state.transcript_epoch,
+            entry,
+            fold,
+            stamp: stamp.finish(),
+            display: state.view,
+        })
+    }
+
+    fn disclose(
+        self,
+        state: &mut AppState,
+        check: impl FnOnce() -> Result<Guard, &'static str>,
+    ) -> Result<(), &'static str> {
+        if !self.fold {
+            let Some(TranscriptEntry::Compaction { summary }) = state.transcript.get(self.entry)
+            else {
+                return Err(STALE);
+            };
+            let guard = check()?;
+            if checked(summary, &guard)?.split('\n').any(private_line) {
+                return Err(PRIVATE);
+            }
+        }
+        state.set_summary_folded(self.entry, self.fold);
+        state.output_target = None;
+        state.activity_target = None;
+        Ok(())
+    }
 }
 
 // A group may refer to completed cards and folded thoughts. A disclosure
@@ -390,15 +466,31 @@ impl AppState {
 pub(super) enum Target {
     Tool(Source, bool),
     Group(ActivityTarget),
+    Summary(Summary),
 }
 
 impl Target {
+    pub(super) fn disclose(
+        self,
+        state: &mut AppState,
+        check: impl FnOnce() -> Result<Guard, &'static str>,
+    ) -> Result<(), &'static str> {
+        match self {
+            Self::Tool(source, false) => source.disclose(state, check),
+            Self::Summary(summary) => summary.disclose(state, check),
+            _ => Err(STALE),
+        }
+    }
+
     fn fresh(&self, state: &AppState) -> bool {
         match self {
             Self::Tool(source, inspect) => source.card(state).is_some_and(|card| {
                 !state.active_worker_at(source.entry) && (*inspect || card.images.is_empty())
             }),
             Self::Group(target) => target.fresh(state),
+            Self::Summary(target) => {
+                Summary::capture(state, target.entry, target.fold).as_ref() == Some(target)
+            }
         }
     }
 }
@@ -432,7 +524,6 @@ impl Pointer {
         state.selectable_chat()
             && !state.selection.active()
             && !state.quiet_mini()
-            && !state.view.hide_tool_details
             && state.worker_parent.is_none()
             && state.status_location().is_none()
             && state.restored_review().is_none()
@@ -481,6 +572,26 @@ impl Pointer {
         // terminal shows a long run of collapsed tool results.
         let mut remaining = 8 * MAX_BYTES;
         for region in regions {
+            let (ordinal, inspect) = match region.control {
+                Control::Summary { fold } => {
+                    let Some(TranscriptEntry::Compaction { summary }) =
+                        state.transcript.get(region.entry)
+                    else {
+                        continue;
+                    };
+                    if summary.len() <= remaining {
+                        if let Some(target) = Summary::capture(state, region.entry, fold) {
+                            remaining -= summary.len();
+                            hits.push(Hit {
+                                cells: region.cells,
+                                target: Target::Summary(target),
+                            });
+                        }
+                    }
+                    continue;
+                }
+                Control::Tool { ordinal, inspect } => (ordinal, inspect),
+            };
             let Some(TranscriptEntry::Tool(card)) = state.transcript.get(region.entry) else {
                 continue;
             };
@@ -494,17 +605,17 @@ impl Pointer {
                 || card.output.len() > MAX_BYTES
                 || card.diff.as_ref().is_some_and(|d| d.len() > MAX_BYTES)
                 || state.active_worker_at(region.entry)
-                || (!region.inspect && !card.images.is_empty())
+                || (!inspect && !card.images.is_empty())
             {
                 continue;
             }
-            let Some(source) = Source::snapshot(state, region.entry, region.ordinal) else {
+            let Some(source) = Source::snapshot(state, region.entry, ordinal) else {
                 continue;
             };
             remaining -= size;
             hits.push(Hit {
                 cells: region.cells,
-                target: Target::Tool(source, region.inspect),
+                target: Target::Tool(source, inspect),
             });
         }
         (!hits.is_empty()).then(|| {

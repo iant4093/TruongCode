@@ -13,9 +13,9 @@
 // dropdown live
 // inside the card, while the footer shows only the current project switcher
 // plus workspace path like OpenCode's `project ⌄ /path`.
-// Prompt history (T18): ArrowUp on the first line recalls older sent prompts
-// and ArrowDown on the last line walks forward again; multi-line caret
-// movement is never hijacked. Keyboard hints live in the textarea tooltip/aria
+// Prompt history (T18): ArrowUp at the beginning recalls sent prompts.
+// Navigate recalled prompts from either end and use ArrowDown to return
+// to the draft. Keyboard hints live in the textarea tooltip/aria
 // instead of persistent footer chatter; the footer's right side appears only
 // while a turn is busy or the view is syncing. While busy it also carries a
 // short `Enter steers · Alt+Enter queues` (or the Queue-preference equivalent)
@@ -189,7 +189,7 @@ import {
   accessModeLabel,
   type AccessMode,
 } from '../lib/accessMode';
-import { caretOnFirstLine, caretOnLastLine, type HistoryDirection } from '../lib/drafts';
+import type { HistoryDirection } from '../lib/drafts';
 import { describeError } from '../lib/format';
 import { goalCommand, isPrivateCommand, isPrivatePrefix, setupCommand, sideCommand } from '../lib/secretCommands';
 import { MAX_QUEUE_ITEMS, resolveComposerSubmitAction } from '../lib/followups';
@@ -915,8 +915,8 @@ function ComposerImpl({
   const [expandedOwner, setExpandedOwner] = useState<object | null>(null);
   const compact = !!draftInfo && expandedOwner !== pasteOwner;
   useLayoutEffect(() => {
-    if (!draftInfo || expandedOwner !== pasteOwner) setExpandedOwner(null);
-  }, [!!draftInfo, expandedOwner, pasteOwner]);
+    if ((!draftInfo && historyCursor === null) || expandedOwner !== pasteOwner) setExpandedOwner(null);
+  }, [!!draftInfo, expandedOwner, pasteOwner, historyCursor]);
   const contextEnabled = localContextEnabled && !!workspacePath && !locked && !composing && !editingComment &&
     !local && !attachmentBusy && !plusBusy && attachments.length < MAX_ATTACHMENT_COUNT;
   const canCompleteDirectory = /^\/cd[ \t]/i.test(value) && commands.some(c => c.builtin && c.name === 'cd');
@@ -924,7 +924,7 @@ function ComposerImpl({
   // menu is open. Keep a reviewed query guarded even when no rows remain.
   const directoryQuery = canCompleteDirectory || (popupChoice?.kind === 'directory' && popupChoice.value === value);
   const trigger = useMemo(() => {
-    if (dismissed || composing || locked || (setup && !setup.bare) ||
+    if (historyCursor !== null || dismissed || composing || locked || (setup && !setup.bare) ||
         (aside && value.toLowerCase() !== '/btw') ||
         (goal && value.toLowerCase() !== '/goal')) return null;
     if (directoryQuery) {
@@ -933,7 +933,7 @@ function ComposerImpl({
       return { kind: 'directory' as const, query, start: 0, end: value.length };
     }
     return detectComposerTrigger(value, caret);
-  }, [value, caret, dismissed, composing, locked, directoryQuery, workspacePath, setup, aside, goal]);
+  }, [value, caret, historyCursor, dismissed, composing, locked, directoryQuery, workspacePath, setup, aside, goal]);
 
   const completingDirectory = trigger?.kind === 'directory';
   const directories = useMemo(() => completingDirectory && canCompleteDirectory ? indexedDirectories(files) : [],
@@ -1255,23 +1255,34 @@ function ComposerImpl({
     }
   }, [focusSignal, resize, viewport]);
 
-  // After a prompt-history recall/restore, put the caret at the end of the
-  // swapped draft and close any stale slash/@ popup. Typing resets the App's
-  // history cursor without bumping this signal, so it never yanks the caret.
+  // A recalled prompt opens at the end, ready for further edits. Restore
+  // the parked draft at its original position. Typing exits recall without
+  // changing this signal, so it never moves the user's caret.
+  // A draft larger than the persistence limit has no saved viewport.
+  // Keep only its offset in this editor until recall ends.
+  const unsavedPosition = useRef<{ owner: object; length: number; top: number } | null>(null);
   const appliedHistorySignal = useRef(historySignal);
   useLayoutEffect(() => {
+    const pending = unsavedPosition.current;
+    if (historyCursor === null || pending?.owner !== pasteOwner) unsavedPosition.current = null;
     if (historySignal === appliedHistorySignal.current) return;
     appliedHistorySignal.current = historySignal;
     attachmentHistory.clear();
     const textarea = textareaRef.current;
-    if (!editablePrompt(textarea)) return;
-    textarea.focus();
-    const end = textarea.value.length;
-    textarea.setSelectionRange(end, end);
-    setCaret(end);
+    // Restoration can run while navigation is pending. Set the position
+    // without requesting focus, even if the outgoing editor is disabled.
+    if (!textarea || textarea.dataset.composing) return;
+    const restoring = historyCursor === null;
+    const saved = restoring ? viewport?.take(textarea) : undefined;
+    const fallback = restoring && pending?.owner === pasteOwner && pending.length === textarea.value.length
+      ? pending : null;
+    const position = saved?.start ?? (fallback ? 0 : textarea.value.length);
+    textarea.setSelectionRange(position, saved?.end ?? position, saved?.direction);
+    setCaret(position);
     setDismissed(false);
     resize();
-  }, [historySignal, resize, attachmentHistory]);
+    if (restoring) textarea.scrollTop = saved?.top ?? fallback?.top ?? 0;
+  }, [historySignal, historyCursor, pasteOwner, viewport, resize, attachmentHistory]);
 
   function syncCaret() {
     const textarea = textareaRef.current;
@@ -2404,42 +2415,28 @@ function ComposerImpl({
       }
     }
 
-    // Prompt history (T18): ArrowUp recalls older prompts only when the caret
-    // is on the first line (an empty composer included); ArrowDown moves
-    // forward only while browsing history and only from the last line. Inside
-    // multi-line text every other Up/Down keeps normal caret movement.
-    if (
-      (event.key === 'ArrowUp' || event.key === 'ArrowDown') &&
-      !event.shiftKey &&
-      !event.altKey &&
-      !event.metaKey &&
-      !event.ctrlKey
-    ) {
-      const textarea = event.currentTarget;
-      const start = textarea.selectionStart ?? textarea.value.length;
-      const end = textarea.selectionEnd ?? textarea.value.length;
-      if (start === end) {
-        if (
-          event.key === 'ArrowUp' &&
-          historyCount > 0 &&
-          caretOnFirstLine(textarea.value, start)
-        ) {
-          event.preventDefault();
-          onHistoryNavigate('older');
-          return;
-        }
-        if (
-          event.key === 'ArrowDown' &&
-          historyCursor !== null &&
-          caretOnLastLine(textarea.value, start)
-        ) {
-          event.preventDefault();
-          onHistoryNavigate('newer');
-          return;
-        }
+    // A logical line can span many visual rows. Only a fresh Up at the
+    // beginning enters recall. Holding Up from further down must stop at
+    // the beginning instead of replacing the draft on a repeated key.
+    const browsing = historyCursor !== null;
+    const field = event.currentTarget;
+    if ((event.key === 'ArrowUp' || (browsing && event.key === 'ArrowDown')) &&
+        historyCount > 0 && (browsing || !event.repeat) && !hasSelection &&
+        (field.selectionStart === 0 || (browsing && field.selectionStart === field.value.length)) &&
+        !binding && !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey &&
+        !event.getModifierState('AltGraph') && field === document.activeElement &&
+        editablePrompt(field) && !field.closest('[inert]') && !field.dataset.composing &&
+        !document.querySelector('[aria-modal="true"], [role="menu"]') &&
+        (field.value === value || field.value === value.replace(/\r\n?/g, '\n'))) {
+      event.preventDefault();
+      if (!browsing) {
+        unsavedPosition.current = viewport?.remember(field) ? null : {
+          owner: pasteOwner, length: field.value.length, top: field.scrollTop,
+        };
       }
+      onHistoryNavigate(event.key === 'ArrowUp' ? 'older' : 'newer');
+      return;
     }
-
     if (!binding) return;
     if (binding === 'composerNewline') {
       // Keep native textarea editing and undo for plain / Shift+Enter.
@@ -3102,6 +3099,7 @@ function ComposerImpl({
           id={sizeId + '-field'}
           className="composer-input"
           data-compact={compact || undefined}
+          data-history-recall={historyCursor !== null || undefined}
           onCopy={copyMentions}
           onCut={copyMentions}
           data-native-size={nativeSize || undefined}
@@ -3126,7 +3124,9 @@ function ComposerImpl({
           }
           aria-keyshortcuts={[keys.aria, canSearch && 'Shift+ArrowUp', reviewShortcut && 'F4',
             popupOpen && items.length > 0 && pickerAliases(keymap)].filter(Boolean).join(' ') || undefined}
-          title={[busy ? keys.promptBusy : keys.promptIdle, canSearch && 'Shift+↑ searches sent prompts'].filter(Boolean).join(' · ')}
+          title={[busy ? keys.promptBusy : keys.promptIdle, historyCount > 0 && !popupOpen &&
+            (historyCursor === null ? '↑ at the start recalls sent prompts' : '↑ or ↓ at either end moves through sent prompts'),
+            canSearch && 'Shift+↑ searches sent prompts'].filter(Boolean).join(' · ')}
           spellCheck={!local && spellcheck}
           autoComplete={local ? 'off' : undefined}
           autoCorrect={local ? 'off' : undefined}

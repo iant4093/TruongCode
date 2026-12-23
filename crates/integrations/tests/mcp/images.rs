@@ -105,3 +105,126 @@ async fn public_mcp_images_are_validated_normalized_and_paired_with_their_text()
     assert!(!err.to_string().contains(&padded()));
     manager.shutdown().await;
 }
+
+pub(super) fn resource_diagram() -> Value {
+    let mut large = decode_base64(PNG).unwrap();
+    large.extend_from_slice(HIDDEN.repeat(4400).as_bytes());
+    let uri = "fixture:///diagram";
+    json!({"contents":[
+        {"uri":uri,"text":"before diagram"},
+        {"uri":"ui://private","mimeType":"image/png","blob":PNG},
+        {"uri":uri,"mimeType":"image/png","blob":PNG,"_meta":{"ui":{"visibility":["app"]}}},
+        {"uri":uri,"mimeType":"image/png","blob":PNG,"annotations":{"audience":["user"]}},
+        {"uri":uri,"mimeType":"image/png","blob":PNG,"annotations":{"audience":["assistant",null]}},
+        {"uri":uri,"text":HIDDEN,"annotations":{"audience":["user"]}},
+        {"uri":uri,"mimeType":"image/jpeg","blob":PNG},
+        {"uri":uri,"mimeType":"image/svg+xml","blob":HIDDEN},
+        {"uri":uri,"mimeType":"image/png","blob":PNG,"text":HIDDEN},
+        {"uri":uri,"mimeType":"image/png","blob":encode_base64(&large),"_meta":{"hidden":HIDDEN}},
+        {"uri":uri,"text":"between diagrams"},
+        {"uri":uri,"mimeType":"IMAGE/PNG","blob":padded(),"annotations":{"audience":["assistant"]}},
+        {"uri":uri,"text":"after diagram"}
+    ]})
+}
+
+#[tokio::test]
+async fn resource_images_preserve_public_text_order_and_never_escape_as_raw_base64() {
+    let temp = TempDir::new().unwrap();
+    let (manager, _) = connected_manager(extras_config("demo", "extras"), SMALL_TIMEOUT).await;
+    let tool = ReadMcpResourceTool::new(manager.clone());
+    let (ctx, requests) = allowing_context(&temp);
+    let out = tool
+        .execute(json!({"server":"demo","uri":"fixture:///diagram"}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(requests.recorded().len(), 1);
+    assert_eq!(
+        requests.recorded()[0].target,
+        "mcp resource: demo:fixture:///diagram"
+    );
+    assert_eq!(out.images.len(), 2);
+    assert_eq!(out.images[0], out.images[1]);
+    assert_eq!(out.images[0].name, None);
+    assert!(validate_tool_result_images(&out.images).unwrap() > 0);
+    let bytes = decode_base64(&out.images[0].data).unwrap();
+    assert!(bytes.len() < 1024);
+    assert!(!bytes.windows(HIDDEN.len()).any(|w| w == HIDDEN.as_bytes()));
+    for secret in [HIDDEN, "ui://private", "iVBORw0KGgo", &padded()] {
+        assert!(!out.content.contains(secret));
+    }
+    let mut tail = out.content.as_str();
+    for marker in [
+        "before diagram",
+        "[Image unavailable",
+        "[Image 1:",
+        "between diagrams",
+        "[Image 2:",
+        "after diagram",
+    ] {
+        tail = tail
+            .split_once(marker)
+            .unwrap_or_else(|| panic!("missing {marker}"))
+            .1;
+    }
+    let preview = manager
+        .read_resource("demo", "fixture:///diagram")
+        .await
+        .unwrap();
+    assert!(preview.truncated);
+    assert!(
+        preview
+            .contents
+            .iter()
+            .filter_map(|part| part.blob_base64.as_ref())
+            .map(String::len)
+            .sum::<usize>()
+            <= 65536
+    );
+    ctx.cancel.cancel();
+    assert!(matches!(
+        tool.execute(json!({"server":"demo","uri":"fixture:///diagram"}), &ctx)
+            .await,
+        Err(ToolError::Cancelled)
+    ));
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn resource_image_approval_does_not_transfer_to_a_new_connection_with_the_same_name() {
+    #[derive(Default)]
+    struct Approval {
+        asked: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+    #[async_trait]
+    impl PermissionRequester for Approval {
+        async fn request(
+            &self,
+            _: PermissionRequest,
+        ) -> Result<PermissionDecision, PermissionError> {
+            self.asked.notify_one();
+            self.release.notified().await;
+            Ok(PermissionDecision::Allow)
+        }
+    }
+    let temp = TempDir::new().unwrap();
+    let gate = Arc::new(Approval::default());
+    let ctx = tool_context(&temp, gate.clone(), CancellationToken::new());
+    let config = extras_config("demo", "extras");
+    let (manager, _) = connected_manager(config.clone(), SMALL_TIMEOUT).await;
+    let tool = ReadMcpResourceTool::new(manager.clone());
+    let call = tokio::spawn(async move {
+        tool.execute(json!({"server":"demo","uri":"fixture:///diagram"}), &ctx)
+            .await
+    });
+    tokio::time::timeout(SMALL_TIMEOUT, gate.asked.notified())
+        .await
+        .unwrap();
+    assert!(manager.disconnect("demo").await);
+    manager.connect(&config).await.unwrap();
+    gate.release.notify_one();
+    assert!(
+        matches!(call.await.unwrap(),Err(ToolError::Other(message)) if message.contains("changed"))
+    );
+    manager.shutdown().await;
+}

@@ -60,8 +60,12 @@ export class QueueEdits {
    * immediate Save or Cancel cannot race that event and release the queue. */
   defer(rows: Rows) {
     if (!this.editing(rows) && !this.paused(rows)) return false;
-    for (const row of rows) this.missed.add(row);
+    this.pause(rows);
     return true;
+  }
+
+  pause(rows: Rows) {
+    for (const row of rows) this.missed.add(row);
   }
 
   resume(rows: Rows) {

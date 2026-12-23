@@ -2,6 +2,7 @@
 // aggregate token and cost counters keep accumulating across compactions.
 import type { ContextPolicy, MessageDto, ModelDto, TokenUsage } from '../contract';
 import { appendContext, contextReading, type ContextEntry } from './contextHistory';
+import { confirmedEstimates, type EstimatedInput } from './contextEstimate';
 import type { TokenTotalsView } from './ledger';
 
 type Measurement =
@@ -38,7 +39,7 @@ function tokens(value: number): number {
  * includes cache hits, even if an upstream breakdown exceeds that total. */
 function account(
   history: ContextHistory, model: string, usage: TokenUsage, route?: ModelDto,
-  message?: string, cost?: number, ambiguous = false,
+  message?: string, cost?: number, ambiguous = false, estimate?: EstimatedInput,
 ): ContextHistory {
   const input = tokens(usage.input_tokens);
   const cached = tokens(usage.cache_read_tokens) + tokens(usage.cache_write_tokens);
@@ -48,7 +49,8 @@ function account(
   return {
     ...history,
     additionalInput: history.additionalInput + extra,
-    entries: appendContext(history.entries, contextReading(usage, used, ambiguous ? undefined : route, message, cost)),
+    entries: appendContext(history.entries, contextReading(usage, used, ambiguous ? undefined : route, message, cost),
+      estimate),
     measurement: used > 0 && model
       ? { status: 'measured', model, used }
       : { status: 'unreported' },
@@ -57,16 +59,18 @@ function account(
 
 export function measureStep(
   history: ContextHistory, model: string, usage: TokenUsage, models: readonly ModelDto[],
-  message?: string, cost?: number,
+  message?: string, cost?: number, estimate?: EstimatedInput,
 ): ContextHistory {
   const routes = models.filter((entry) => entry.id === model);
-  return account(history, model, usage, routes[0], message, cost, routes.length > 1);
+  return account(history, model, usage, routes[0], message, cost, routes.length > 1, estimate);
 }
 
 export function restoreContext(
   session: string | null, messages: readonly MessageDto[], models: readonly ModelDto[], policy?: ContextPolicy,
+  live?: readonly ContextEntry[],
 ): ContextHistory {
   if (!session) return emptyContext();
+  const confirmed = live && confirmedEstimates(live, messages);
   const routes = new Map<string, ModelDto>();
   const ambiguous = new Set<string>();
   for (const model of models) {
@@ -86,7 +90,7 @@ export function restoreContext(
     if (report) {
       restored.add(message.id);
       history = account(history, report.model_id, report, routes.get(report.model_id),
-        message.id, report.cost_usd, ambiguous.has(report.model_id));
+        message.id, report.cost_usd, ambiguous.has(report.model_id), confirmed?.get(message.id));
     } else {
       history = {
         ...history, measurement: { status: 'unreported' },

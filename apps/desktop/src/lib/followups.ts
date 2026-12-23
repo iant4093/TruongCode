@@ -339,6 +339,14 @@ export function saveQueueAppend(
   }
 }
 
+/** Remove / Undo never overwrite another window's saved chat queues. */
+export function replaceSavedQueues(
+  current: QueueStore, next: QueueStore, storage: FollowUpStorage | null = defaultStorage(),
+): boolean {
+  return Object.keys(next).length <= MAX_QUEUE_BUCKETS && matchesSavedQueues(current, storage) &&
+    saveQueueStore(next, storage) && matchesSavedQueues(next, storage);
+}
+
 /** Persist the queue store; returns false when storage is unavailable/throws. */
 export function saveQueueStore(
   store: QueueStore,

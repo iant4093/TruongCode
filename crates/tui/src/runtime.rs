@@ -639,6 +639,7 @@ pub struct Runtime {
     pub mcp: McpManager,
     // A fresh terminal tab shares connections, never another chat's forms.
     mcp_form_handler: Option<Arc<dyn McpFormHandler>>,
+    context_estimates: bool,
     /// One outcome per requested MCP server, in config order. `Failed` entries
     /// should be surfaced as warnings on stderr by the frontend.
     pub mcp_outcomes: Vec<McpServerOutcome>,
@@ -761,6 +762,7 @@ impl Runtime {
             mcp_outcomes: self.mcp_outcomes.clone(),
             mcp_managed_tool_names: self.mcp_managed_tool_names.clone(),
             mcp_form_handler: None,
+            context_estimates: false,
             terminal_session_tool: None,
             tool_output_dir: self.tool_output_dir.clone(),
             env_secret_provider: self.env_secret_provider.clone(),
@@ -1067,6 +1069,7 @@ impl Runtime {
             mcp_outcomes,
             mcp_managed_tool_names,
             mcp_form_handler: None,
+            context_estimates: false,
             terminal_session_tool: None,
             tool_output_dir,
             env_secret_provider: Some(env_secret_provider),
@@ -1090,6 +1093,12 @@ impl Runtime {
             self.mcp_instructions_section().as_deref(),
             &self.model.id,
         );
+    }
+
+    /// Request live input counters for verified primary chats only. Each
+    /// interactive host enables them separately, including newly opened tabs.
+    pub fn enable_context_estimates(&mut self) {
+        self.context_estimates = true;
     }
 
     /// Route MCP form requests from future live tool inventories to this
@@ -1897,6 +1906,7 @@ impl Runtime {
             }
         })
         .with_primary_mode_hint(root_mode.is_some())
+        .with_context_estimates(self.context_estimates && root_mode.is_some())
         .with_primary_effort(reasoning_effort)
         .with_background_compaction(self.loaded.config.background_compaction)
         .with_subagent_depth(depth)

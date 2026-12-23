@@ -240,3 +240,177 @@ fn history_handles_paging_resizing_and_wide_model_labels_without_unbounded_rende
     key(&mut state, KeyCode::Esc);
     assert_eq!(state.pending_jump, None);
 }
+
+#[test]
+fn estimated_categories_are_separate_from_usage_and_follow_only_the_selected_visible_step() {
+    let mut s = chat();
+    reply(&mut s, "cached");
+    let id = reply(&mut s, "inclusive");
+    let estimate = opencode_core::agent::ContextEstimate {
+        instructions: 11,
+        tool_definitions: 12,
+        conversation: 13,
+        tool_inputs: 14,
+        file_results: 15,
+        worker_results: 16,
+        tool_results: 17,
+        media: 18,
+        summaries: 19,
+    };
+    s.usage.reports.get_mut(&id).unwrap().estimate = Some(Box::new(estimate));
+    let cost = s.tokens.cost_usd;
+    s.composer.set_text("/usage history");
+    key(&mut s, KeyCode::Enter);
+    let normal = screen(&mut s, 90, 25);
+    assert!(
+        normal.contains("Tab for estimate") && normal.contains("Context 25 / 100"),
+        "{normal}"
+    );
+    key(&mut s, KeyCode::Tab);
+    for width in [28, 40, 92] {
+        let details = screen(&mut s, width, 20);
+        for piece in [
+            "Estimated input",
+            "Instructions",
+            "Tool schemas",
+            "Conversation",
+            "Workers",
+            "Media",
+            "Summaries",
+            "135",
+            "Tab usage",
+        ] {
+            let piece = if piece == "Workers" && width >= 40 {
+                "Worker results"
+            } else {
+                piece
+            };
+            assert!(details.contains(piece), "{piece}: {details}");
+        }
+        // Billing remains visible in the underlying status bar, never in
+        // the input-only modal. Check the entire rendered panel.
+        let panel_width = usize::from((width - 2).min(56));
+        let panel = details
+            .lines()
+            .skip((20 - 15) / 2)
+            .take(15)
+            .map(|row| {
+                row.chars()
+                    .skip((usize::from(width) - panel_width) / 2)
+                    .take(panel_width)
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            panel.contains("Estimated input")
+                && panel.contains("Tab usage")
+                && !panel.contains('$'),
+            "{panel} on {details}"
+        );
+    }
+    assert!(screen(&mut s, 35, 8).contains("Resize"));
+    assert_eq!(s.tokens.cost_usd, cost);
+    assert_eq!(s.tokens.steps, 2);
+    key(&mut s, KeyCode::Down);
+    assert!(!view(&s).estimate_open);
+    assert!(view(&s).estimate(&s).is_none());
+    key(&mut s, KeyCode::Tab);
+    assert!(screen(&mut s, 90, 25).contains("Context 38 / 100"));
+    key(&mut s, KeyCode::Up);
+    key(&mut s, KeyCode::Tab);
+    assert!(view(&s).estimate_open);
+    s.transcript.clear();
+    assert!(!screen(&mut s, 90, 25).contains("Estimated input"));
+    assert!(view(&s).estimate(&s).is_none());
+}
+
+#[test]
+fn only_a_live_exact_success_can_adopt_request_estimates() {
+    use opencode_core::{agent::ContextEstimate, AgentEvent};
+    let estimate = ContextEstimate {
+        conversation: 18,
+        ..ContextEstimate::default()
+    };
+    for case in [
+        "live",
+        "cancel",
+        "foreign",
+        "restored",
+        "lag",
+        "compacted",
+        "miss",
+        "finished",
+        "idle",
+        "duplicate",
+        "changed",
+        "reset",
+    ] {
+        let mut s = chat();
+        let owner = s.session_id.unwrap();
+        let id = Uuid::new_v4();
+        let meta = AgentEvent::ContextEstimated {
+            session_id: if case == "foreign" {
+                Uuid::new_v4()
+            } else {
+                owner
+            },
+            message_id: if case == "miss" { Uuid::new_v4() } else { id },
+            estimate,
+        };
+        let finished = AgentEvent::StepFinished {
+            session_id: owner,
+            message_id: id,
+            model_id: "inclusive".into(),
+            step: 1,
+            usage: TokenUsage {
+                input_tokens: 9,
+                output_tokens: 1,
+                ..TokenUsage::default()
+            },
+            cost_usd: 0.25,
+        };
+        s.busy = case != "idle";
+        if case == "duplicate" {
+            s.apply_event(&finished);
+        }
+        s.apply_event(&meta);
+        if case != "duplicate" {
+            assert_eq!(s.tokens.steps, 0);
+            assert_eq!(s.tokens.cost_usd, 0.);
+            assert!(s.transcript.is_empty());
+        }
+        match case {
+            "cancel" => s.cancelling = true,
+            "restored" => {
+                let mut message = Message::text(owner, Role::Assistant, "reply", 0);
+                message.id = id;
+                message
+                    .parts
+                    .push(MessagePart::step_meta("inclusive", 9, 1, 0, 0, 0.25));
+                s.restore_usage(&message);
+            }
+            "lag" => s.usage.missed(),
+            "compacted" => s.usage.compacted(Uuid::new_v4()),
+            "finished" => {
+                s.finish_turn_with_error("interrupted");
+                s.busy = true;
+            }
+            "idle" => s.busy = true,
+            "changed" => s.usage.changed(),
+            "reset" => s.usage.reset(),
+            _ => {}
+        }
+        s.apply_event(&finished);
+        let report = s.usage.reports.get(&id).unwrap();
+        assert_eq!(
+            report.estimate.as_deref(),
+            (case == "live").then_some(&estimate),
+            "{case}"
+        );
+        assert_eq!(report.usage.input_tokens, 9);
+        assert_eq!(s.tokens.steps, 1);
+        assert_eq!(s.tokens.cost_usd, 0.25);
+        assert!(s.usage.pending_estimate.is_none(), "{case}");
+    }
+}

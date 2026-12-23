@@ -7,10 +7,8 @@
 //   map is capped so it can never grow into a multi-megabyte blob, and an
 //   empty draft removes its entry. The host never reads this store.
 // * Prompt history: newest-first sent prompts (global, max 50), trimmed,
-//   consecutive duplicates collapsed, persisted across restarts. Recall is
-//   boundary-aware: ArrowUp only leaves the composer on the first line and
-//   ArrowDown only while browsing history on the last line, so multi-line
-//   caret navigation is never hijacked.
+//   consecutive duplicates collapsed, persisted across restarts. The composer
+//   enters recall only at the start of the draft, including wrapped text.
 //
 // No React/DOM/Tauri here so the logic is unit-testable in isolation.
 

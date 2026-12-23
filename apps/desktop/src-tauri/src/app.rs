@@ -10948,6 +10948,7 @@ async fn build_runtime(
         runtime_options = runtime_options.with_state_root(state_root.clone());
     }
     let mut runtime = Runtime::build(runtime_options).await?;
+    runtime.enable_context_estimates();
     // T38: the browser tools talk to the desktop BrowserManager through a
     // direct in-process bridge; they are registered on every runtime build so
     // model switches, workspace switches and config reloads keep them live.

@@ -972,14 +972,23 @@ impl McpManager {
         server: Option<&str>,
     ) -> Result<McpResourceRead, McpError> {
         let (uri, target) = self.resource_target(server, uri)?;
-        self.read_from_target(&target, &uri).await
+        let raw = self.read_from_target(&target, &uri).await?;
+        super::resources::parse_read_result(&target.server, &uri, &raw)
+    }
+
+    pub(super) fn current_resource_target(&self, target: &CatalogTarget) -> bool {
+        self.lock_state().entries.iter().any(|entry| {
+            entry.info.name == target.server
+                && entry.capabilities.resources
+                && Arc::ptr_eq(&entry.client, &target.client)
+        })
     }
 
     pub(super) async fn read_from_target(
         &self,
         target: &CatalogTarget,
         uri: &str,
-    ) -> Result<McpResourceRead, McpError> {
+    ) -> Result<serde_json::Value, McpError> {
         let server = target.server.as_str();
         let timeout = self.inner.request_timeout;
         call_with_timeout(

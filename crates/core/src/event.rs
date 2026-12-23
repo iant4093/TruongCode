@@ -161,6 +161,13 @@ pub enum AgentEvent {
         delay_ms: u64,
         status: Option<u16>,
     },
+    /// Optional input-only estimate for the matching completed step.
+    /// Counts only, never persisted or used as provider usage.
+    ContextEstimated {
+        session_id: Uuid,
+        message_id: Uuid,
+        estimate: crate::agent::ContextEstimate,
+    },
     StepFinished {
         session_id: Uuid,
         message_id: Uuid,

@@ -1564,4 +1564,180 @@ mod pointer {
         assert!(endpoint.turn_requests().is_empty());
         endpoint.shutdown();
     }
+    fn summary(tail: &str) -> TranscriptEntry {
+        TranscriptEntry::Compaction {
+            summary: format!("{}{}", "summary line\n".repeat(16), tail),
+        }
+    }
+
+    #[tokio::test]
+    async fn clicking_the_compaction_header_or_hint_targets_only_that_summary() {
+        let endpoint = MockAnthropic::start().await;
+        for mini in [false, true] {
+            let fixture = TuiFixture::new(&endpoint.base_url);
+            let mut host = test_host(&fixture).await;
+            if mini {
+                host.state.mini_replay = Some(50);
+            }
+            host.state.view.hide_tool_details = true;
+            host.state.composer.set_text("draft kept");
+            let view = host.state.view;
+            let first = host.state.transcript.len();
+            host.state.transcript.extend([
+                summary("visible only after opening"),
+                TranscriptEntry::Compaction {
+                    summary: "small second summary".into(),
+                },
+                TranscriptEntry::Assistant {
+                    message_id: Uuid::new_v4(),
+                    text: "⟳ context compacted\nCtrl+X C to expand".into(),
+                },
+            ]);
+            let size = (100, 45);
+            let titles = paint(&mut host, size, "context compacted");
+            assert_eq!(titles.len(), 3);
+            let hints = paint(&mut host, size, "Ctrl+X C to expand");
+            assert_eq!(hints.len(), 2);
+            assert!(paint(&mut host, size, "visible only after opening").is_empty());
+            // The assistant's identical message is still plain text.
+            click(&mut host, titles[2]).await;
+            assert_eq!(paint(&mut host, size, "Ctrl+X C to expand"), hints);
+            click(&mut host, hints[1]).await;
+            assert!(host.state.folded_summaries.is_empty());
+            paint(&mut host, size, "context compacted");
+            host.state.navigation_cursor = Some(first + 1);
+            click(&mut host, hints[0]).await;
+            assert_eq!(host.state.navigation_cursor, Some(first));
+            assert!(!host.state.summary_preview(first) && !host.state.summary_folded(first));
+            assert!(host.state.summary_preview(first + 1));
+            assert_eq!(
+                paint(&mut host, size, "visible only after opening").len(),
+                1
+            );
+            let p = paint(&mut host, size, "context compacted")[0];
+            click(&mut host, p).await;
+            assert!(host.state.summary_folded(first));
+            assert!(paint(&mut host, size, "visible only after opening").is_empty());
+            let folded = paint(&mut host, size, "summary folded")[0];
+            click(&mut host, folded).await;
+            assert_eq!(
+                paint(&mut host, size, "visible only after opening").len(),
+                1
+            );
+            let second = paint(&mut host, size, "context compacted")[1];
+            click(&mut host, second).await;
+            assert!(host.state.summary_folded(first + 1));
+            assert!(paint(&mut host, size, "small second summary").is_empty());
+            host_key(&mut host, KeyCode::Char('x'), KeyModifiers::CONTROL).await;
+            host_key_plain(&mut host, KeyCode::Char('c')).await;
+            assert_eq!(paint(&mut host, size, "small second summary").len(), 1);
+            assert_eq!(host.state.composer.text(), "draft kept");
+            assert_eq!(host.state.view, view);
+            assert!(host.state.overlay.is_none());
+        }
+        assert!(endpoint.turn_requests().is_empty());
+        endpoint.shutdown();
+    }
+
+    #[tokio::test]
+    async fn summary_click_does_not_open_a_stale_private_or_unpainted_tail() {
+        let endpoint = MockAnthropic::start().await;
+        for cause in [
+            "wheel",
+            "resize",
+            "resize_event",
+            "drag",
+            "shift",
+            "stale",
+            "changed",
+            "same_size",
+            "owner",
+            "quiet",
+            "archive",
+            "draft",
+            "event",
+            "policy",
+            "secret",
+            "joined",
+            "controls",
+            "sensitive",
+            "worker",
+            "active",
+            "capture",
+            "clipped",
+            "large",
+        ] {
+            let fixture = TuiFixture::new(&endpoint.base_url);
+            if cause == "policy" {
+                fixture.write_global_config("[permissions.read]\n'history://search'='deny'\n");
+            }
+            let mut host = test_host(&fixture).await;
+            let index = host.state.transcript.len();
+            let private = match cause {
+                "secret" => "tui-test-key".into(),
+                "joined" => "tui-test\n-key".into(),
+                "sensitive" => "Authorization: PRIVATE_TAIL".into(),
+                "controls" => "unsafe\u{202e}tail".into(),
+                "large" => "x".repeat(129 * 1024),
+                _ => "PRIVATE_TAIL".to_owned(),
+            };
+            host.state.transcript.push(summary(&private));
+            let size = (95, 37);
+            let mut point = paint(&mut host, size, "Ctrl+X C to expand")[0];
+            if cause == "clipped" {
+                let small = (40, 37);
+                assert!(paint(&mut host, small, "Ctrl+X C to expand").is_empty());
+                point = paint(&mut host, small, "Ctrl+X")[0];
+            }
+            mouse(&mut host, DOWN, point).await;
+            match cause {
+                "wheel" => mouse(&mut host, MouseEventKind::ScrollUp, point).await,
+                "resize" => {
+                    paint(&mut host, (94, 37), "context");
+                    paint(&mut host, size, "context");
+                }
+                "resize_event" => {
+                    host.handle_terminal_event(Event::Resize(95, 36)).await;
+                }
+                "drag" => mouse(&mut host, MouseEventKind::Drag(MouseButton::Left), point).await,
+                "shift" => point.0 += 1,
+                "stale" => host.state.transcript_epoch += 1,
+                "changed" => host.state.view.markdown_source = true,
+                "same_size" => host.state.transcript[index] = summary("ANOTHER_TAIL"),
+                "owner" => host.checkout_owner = Arc::new(()),
+                "quiet" => {
+                    host.state.mini_replay = Some(10);
+                    host.state.mini_quiet = true;
+                }
+                "archive" => {
+                    host.runtime
+                        .repository
+                        .set_session_archived(host.session_id, true)
+                        .unwrap();
+                }
+                "draft" => host_key_plain(&mut host, KeyCode::Char('x')).await,
+                "event" => key(&mut host, KeyCode::Char('x')).await,
+                "worker" => host.state.worker_parent = Some(Uuid::new_v4()),
+                "active" => host.state.busy = true,
+                "capture" => host.state.view.mouse_capture = false,
+                _ => {}
+            }
+            mouse(&mut host, UP, point).await;
+            assert!(host.state.summary_preview(index), "{cause}");
+            assert!(host.state.folded_summaries.is_empty(), "{cause}");
+            assert!(
+                host.state.overlay.is_none() && host.state.navigation_cursor.is_none(),
+                "{cause}"
+            );
+            let screen = fork_picker::draw(&mut host, size.0, size.1);
+            assert!(
+                !screen.contains("PRIVATE_TAIL")
+                    && !screen.contains("ANOTHER_TAIL")
+                    && !screen.contains("tui-test"),
+                "{cause}"
+            );
+        }
+        assert!(endpoint.turn_requests().is_empty());
+        endpoint.shutdown();
+    }
 }

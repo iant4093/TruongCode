@@ -86,6 +86,15 @@ impl McpPromptInfo {
     }
 }
 
+fn visible(part: &Value) -> bool {
+    super::protocol::assistant_content(part)
+        && !part.as_object().is_some_and(super::resources::app_part)
+}
+
+fn visible_content(content: &Value) -> bool {
+    visible(content) && content.get("resource").is_none_or(visible)
+}
+
 /// Render one prompt message's content block as model-readable text.
 ///
 /// Text and embedded text resources are kept fully (subject to the caps applied by the
@@ -220,6 +229,9 @@ impl McpPromptResult {
 /// Parse one `prompts/list` entry into a definition, or `None` when it is malformed.
 pub(crate) fn parse_prompt_definition(server: &str, raw: &Value) -> Option<McpPromptInfo> {
     let object = raw.as_object()?;
+    if !visible(raw) {
+        return None;
+    }
     let name = valid_identifier(
         object.get("name").and_then(Value::as_str).unwrap_or(""),
         MAX_PROMPT_NAME_CHARS,
@@ -238,6 +250,11 @@ pub(crate) fn parse_prompt_definition(server: &str, raw: &Value) -> Option<McpPr
         for item in items {
             if arguments.len() >= MAX_PROMPT_ARGUMENTS {
                 break;
+            }
+            // Dropping a required argument would silently change the server
+            // contract. Suppress the command instead of exposing that name.
+            if !visible(item) {
+                return None;
             }
             let Some(argument) = item.as_object() else {
                 continue;
@@ -436,6 +453,14 @@ pub(crate) fn parse_prompt_result(
             "prompts/get result was not a JSON object".to_owned(),
         ));
     };
+    let unavailable = || McpError::Operation {
+        server: server.to_owned(),
+        operation: "prompts/get",
+        message: "No prompt messages are available to the assistant.".to_owned(),
+    };
+    if !visible(result) || result.get("isError").is_some_and(|flag| flag != false) {
+        return Err(unavailable());
+    }
     let Some(raw_messages) = object.get("messages").and_then(Value::as_array) else {
         return Err(McpError::Protocol(
             "prompts/get result is missing the `messages` array".to_owned(),
@@ -469,6 +494,10 @@ pub(crate) fn parse_prompt_result(
             truncated = true;
             continue;
         };
+        if !visible(raw) || !message.get("content").is_some_and(visible_content) {
+            truncated = true;
+            continue;
+        }
         let role = match message.get("role").and_then(Value::as_str) {
             Some("assistant") => McpPromptRole::Assistant,
             _ => McpPromptRole::User,
@@ -498,9 +527,14 @@ pub(crate) fn parse_prompt_result(
     if raw_messages.len() > messages.len() {
         truncated = true;
     }
+    if messages.is_empty() {
+        return Err(unavailable());
+    }
     let mut text = rendered.join("\n\n");
     if truncated {
-        text.push_str("\n\n[MCP prompt truncated: exceeds the size limit]");
+        text.push_str(
+            "\n\n[MCP prompt truncated: some content exceeded the limit or was unavailable]",
+        );
     }
     Ok(McpPromptResult {
         server: server.to_owned(),
@@ -635,6 +669,27 @@ mod tests {
             .submission_text()
             .starts_with("MCP prompt · demo/review\n\n"));
         assert!(!parsed.submission_text().contains("QUJDRA=="));
+    }
+
+    #[test]
+    fn prompt_metadata_never_exposes_restricted_commands_or_arguments() {
+        for mut restricted in [
+            json!({"_meta":{"ui":{"visibility":["app"]}}}),
+            json!({"annotations":{"audience":["user"]}}),
+            json!({"annotations":{"audience":["assistant",null]}}),
+        ] {
+            restricted["name"] = json!("private");
+            assert!(parse_prompt_definition("demo", &restricted).is_none());
+            assert!(parse_prompt_definition(
+                "demo",
+                &json!({"name":"safe","arguments":[restricted]})
+            )
+            .is_none());
+            let mut response = restricted;
+            response["messages"] = json!([{"role":"user","content":"private text"}]);
+            let err = parse_prompt_result("demo", "review", &response).unwrap_err();
+            assert!(!err.to_string().contains("private"));
+        }
     }
 
     #[test]

@@ -377,6 +377,11 @@ it('keeps file mentions, native undo and prompt history independent of dictated 
   await history(before, 'historyUndo');
   expect(input().value).toBe(before);
   await history(after, 'historyRedo');
+  await select(after.length);
+  await press('ArrowUp');
+  expect(input().value).toBe(after);
+  expect(input().selectionStart).toBe(after.length);
+  await select(0);
   await press('ArrowUp');
   expect(input().value).toBe('Previous prompt');
   await press('ArrowDown');

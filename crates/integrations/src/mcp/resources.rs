@@ -1,10 +1,9 @@
 //! MCP resource definitions, resource templates and `resources/read` result parsing (T57).
 //!
 //! Resources and templates are untrusted server data. Names, URIs, descriptions and MIME
-//! types are bounded; `resources/read` text and blob payloads share a single
-//! [`MAX_RESOURCE_READ_BYTES`] budget with a visible truncation notice. Binary content is
-//! returned as bounded base64 metadata/text (never executed or rendered), and no payload is
-//! ever logged.
+//! types are bounded. Text and blob previews share [`MAX_RESOURCE_READ_BYTES`].
+//! Eligible inline tool images use the separate image decoder budget. Never log
+//! the untrusted payloads or follow a URI from the response.
 
 use std::collections::BTreeSet;
 
@@ -16,6 +15,7 @@ use super::limits::{
     MAX_MIME_CHARS, MAX_NAME_CHARS, MAX_RESOURCES_PER_SERVER, MAX_RESOURCE_CONTENTS,
     MAX_RESOURCE_READ_BYTES, MAX_RESOURCE_TEMPLATES_PER_SERVER, MAX_RESOURCE_URI_CHARS,
 };
+use super::protocol::assistant_content;
 use super::McpError;
 
 /// One resource advertised by `resources/list`, namespaced by server.
@@ -146,7 +146,7 @@ pub(super) fn app_part(part: &serde_json::Map<String, Value>) -> bool {
 /// Parse one `resources/list` entry, or `None` when malformed.
 pub(crate) fn parse_resource_definition(server: &str, raw: &Value) -> Option<McpResourceInfo> {
     let object = raw.as_object()?;
-    if app_part(object) {
+    if app_part(object) || !assistant_content(raw) {
         return None;
     }
     let uri = valid_identifier(
@@ -187,7 +187,7 @@ pub(crate) fn parse_resource_template(
     raw: &Value,
 ) -> Option<McpResourceTemplateInfo> {
     let object = raw.as_object()?;
-    if app_part(object) {
+    if app_part(object) || !assistant_content(raw) {
         return None;
     }
     let uri_template = valid_identifier(
@@ -299,11 +299,48 @@ pub(crate) fn parse_read_result(
     requested_uri: &str,
     result: &Value,
 ) -> Result<McpResourceRead, McpError> {
+    parse_parts(server, requested_uri, result, None)
+}
+
+/// Keep the exact part ordering for the authorized tool projection. The
+/// preview API retains its bounded base64 representation. This path borrows
+/// candidate bytes until the shared decoder grants a slot.
+pub(super) async fn read_for_tool(
+    server: &str,
+    uri: &str,
+    result: &Value,
+) -> Result<opencode_core::ToolOutput, McpError> {
+    let mut slots = Vec::new();
+    let mut read = parse_parts(server, uri, result, Some(&mut slots))?;
+    let mut images = Vec::new();
+    for (index, image) in super::images::resource_stills(slots).await {
+        if let Some(part) = read.contents.get_mut(index) {
+            images.push(image);
+            part.text = Some(format!("[Image {}: normalized still]", images.len()));
+        }
+    }
+    Ok(opencode_core::ToolOutput::text(render_read_for_tool(&read)).with_images(images))
+}
+
+fn parse_parts<'a>(
+    server: &str,
+    requested_uri: &str,
+    result: &'a Value,
+    mut images: Option<&mut Vec<(usize, &'a Value)>>,
+) -> Result<McpResourceRead, McpError> {
     let Some(object) = result.as_object() else {
         return Err(McpError::Protocol(
             "resources/read result was not a JSON object".to_owned(),
         ));
     };
+    if !assistant_content(result)
+        || app_part(object)
+        || result.get("isError").is_some_and(|flag| flag != false)
+    {
+        return Err(McpError::Protocol(
+            "Resource content is unavailable to the assistant.".to_owned(),
+        ));
+    }
     let Some(raw_contents) = object.get("contents").and_then(Value::as_array) else {
         return Err(McpError::Protocol(
             "resources/read result is missing the `contents` array".to_owned(),
@@ -321,7 +358,7 @@ pub(crate) fn parse_read_result(
             truncated = true;
             continue;
         };
-        if app_part(item) || app_uri(requested_uri) {
+        if app_part(item) || app_uri(requested_uri) || !assistant_content(raw) {
             truncated = true;
             continue;
         }
@@ -329,18 +366,43 @@ pub(crate) fn parse_read_result(
             truncated = true;
             break;
         }
-        let uri = valid_identifier(
+        let part_uri = valid_identifier(
             item.get("uri").and_then(Value::as_str).unwrap_or(""),
             MAX_RESOURCE_URI_CHARS,
-        )
-        .unwrap_or(requested_uri)
-        .to_owned();
+        );
+        // A data URI can itself carry the original bytes and metadata.
+        let inline = part_uri.is_some_and(|uri| {
+            uri.get(..5)
+                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
+        });
+        let uri = if images.is_some() && inline {
+            "[inline resource]".into()
+        } else {
+            part_uri.unwrap_or(requested_uri).to_owned()
+        };
         let mime_type =
             bound_optional(item.get("mimeType").and_then(Value::as_str), MAX_MIME_CHARS);
         let mut part_truncated = false;
         let mut text = None;
         let mut blob_base64 = None;
-        if let Some(raw_text) = item.get("text").and_then(Value::as_str) {
+        // A rejected image must never fall back to the raw base64 text
+        // path. Decode the entire blob or omit it, even at the preview cap.
+        let image_blob = item.contains_key("blob")
+            && item
+                .get("mimeType")
+                .and_then(Value::as_str)
+                .is_some_and(|value| {
+                    value
+                        .trim()
+                        .get(..6)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("image/"))
+                });
+        if let Some(slots) = images.as_mut().filter(|_| image_blob) {
+            if part_uri.is_some() && !inline && !item.contains_key("text") {
+                slots.push((contents.len(), raw));
+            }
+            text = Some("[Image unavailable or over limit]".into());
+        } else if let Some(raw_text) = item.get("text").and_then(Value::as_str) {
             let (bounded, cut) = truncate_utf8(raw_text, remaining);
             remaining = remaining.saturating_sub(bounded.len());
             part_truncated = cut;
@@ -422,10 +484,10 @@ pub(crate) fn render_read_for_tool(read: &McpResourceRead) -> String {
     }
     if read.truncated {
         lines.push(String::new());
-        lines.push(format!(
-            "[MCP resource truncated: output exceeds the {}-byte read limit]",
-            MAX_RESOURCE_READ_BYTES
-        ));
+        lines.push(
+            "[MCP resource truncated: some parts were withheld or exceeded the read limits]"
+                .to_owned(),
+        );
     }
     lines.join("\n")
 }
@@ -543,5 +605,51 @@ mod tests {
         let read = parse_read_result("demo", "file:///x", &weird).expect("lenient");
         assert_eq!(read.contents.len(), 1);
         assert!(read.truncated);
+    }
+}
+
+#[cfg(test)]
+mod visibility_tests {
+    use super::*;
+    use serde_json::json;
+    #[tokio::test]
+    async fn private_resource_metadata_and_whole_responses_stay_out_of_model_context() {
+        for restriction in [
+            json!({"annotations":{"audience":["user"]}}),
+            json!({"annotations":{"audience":["assistant",0]}}),
+            json!({"_meta":{"ui":{"visibility":["app"]}}}),
+            json!({"_meta":false}),
+        ] {
+            let mut item = restriction.clone();
+            item["uri"] = json!("file:///hidden");
+            item["uriTemplate"] = json!("file:///hidden/{id}");
+            item["name"] = json!("hidden");
+            item["text"] = json!("hidden");
+            assert!(parse_resource_definition("m", &item).is_none());
+            assert!(parse_resource_template("m", &item).is_none());
+            let mut result = json!({"contents":[item,{"uri":"file:///v","text":"visible"}]});
+            let output = read_for_tool("m", "file:///visible", &result)
+                .await
+                .unwrap();
+            assert!(!output.content.contains("hidden") && output.content.contains("visible"));
+            let fields = restriction.as_object().unwrap();
+            result.as_object_mut().unwrap().extend(fields.clone());
+            assert!(read_for_tool("m", "file:///visible", &result)
+                .await
+                .is_err());
+        }
+        let output = read_for_tool(
+            "m",
+            "file:///visible",
+            &json!({"contents":[
+                {"uri":"Data:image/png;base64,original","mimeType":"image/png","blob":"hidden"},
+                {"mimeType":"image/png","blob":"hidden"},
+                {"uri":"file:///b","mimeType":"image/png","blob":"hidden","text":"hidden"}
+            ]}),
+        )
+        .await
+        .unwrap();
+        assert!(output.images.is_empty());
+        assert!(!output.content.contains("original") && !output.content.contains("hidden"));
     }
 }

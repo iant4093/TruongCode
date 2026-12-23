@@ -1520,6 +1520,39 @@ async fn send_prompt_streams_agent_events_and_completes_a_turn() {
         matches!(event, AgentEvent::StepFinished { step: 1, .. })
     })
     .expect("step_finished forwarded");
+    let estimates = events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| match event {
+            AgentEvent::ContextEstimated {
+                session_id,
+                message_id,
+                estimate,
+            } => Some((index, *session_id, *message_id, *estimate)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(estimates.len(), 1);
+    let (index, owner, reply, input) = estimates[0];
+    assert_eq!(owner, session_id);
+    assert_eq!(index + 1, step_index);
+    assert!(
+        matches!(&events[step_index],AgentEvent::StepFinished {message_id, ..} if *message_id==reply)
+    );
+    assert!(input.conversation > 0 && input.instructions > 0 && input.tool_definitions > 0);
+    let saved = snapshot
+        .messages
+        .iter()
+        .find(|row| row.id == reply)
+        .unwrap();
+    assert_eq!(saved.role, opencode_core::Role::Assistant);
+    assert_eq!(saved.session_id, session_id);
+    let wire = serde_json::to_value(&events[index]).unwrap();
+    assert_eq!(wire["type"], "context_estimated");
+    assert_eq!(wire["estimate"]["conversation"], input.conversation);
+    assert!(!wire.to_string().contains("say hello"));
+    let transcript = serde_json::to_string(&snapshot.messages).unwrap();
+    assert!(!transcript.contains("context_estimated") && !transcript.contains("tool_definitions"));
     let finish_index = event_index(&events, |event| {
         matches!(
             event,

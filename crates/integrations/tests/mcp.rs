@@ -772,6 +772,19 @@ fn mock_prompts_get_response(id: &Value, params: &Value, label: &str) -> Value {
     match name {
         "review" => {
             let topic = args.get("topic").and_then(Value::as_str).unwrap_or("");
+            if matches!(topic, "hidden-prompt" | "mixed-prompt") {
+                let mut messages = vec![
+                    json!({"role":"user","content":{"type":"text","text":"private content","annotations":{"audience":["user"]}}}),
+                    json!({"role":"assistant","_meta":{"ui":{"visibility":["app"]}},"content":{"type":"text","text":"private message"}}),
+                    json!({"role":"user","content":{"type":"resource","resource":{"uri":"file:///private","text":"private embedded notes","_meta":{"ui":{"visibility":["app"]}}}}}),
+                    json!({"role":"user","content":{"type":"resource_link","uri":"ui://private","name":"private view"}}),
+                    json!({"role":"user","content":{"type":"text","text":"private text","annotations":{"audience":["assistant",false]}}}),
+                ];
+                if topic == "mixed-prompt" {
+                    messages.push(json!({"role":"assistant","content":{"type":"text","text":"public","annotations":{"audience":["assistant"]},"_meta":{"hidden":"private metadata"}}}));
+                }
+                return rpc_result(id, json!({"messages":messages}));
+            }
             let style = args
                 .get("style")
                 .and_then(Value::as_str)
@@ -876,6 +889,7 @@ fn mock_resources_read_response(id: &Value, mode: &str, params: &Value) -> Value
     }
     let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
     match uri {
+        "fixture:///diagram" => rpc_result(id, images::resource_diagram()),
         "file:///notes.md" => rpc_result(
             id,
             json!({ "contents": [{ "uri": uri, "mimeType": "text/markdown", "text": "# Notes\nhello from demo" }] }),
@@ -6265,4 +6279,25 @@ async fn http_startup_shutdown_cancels_pending_discovery_without_losing_the_new_
     second.stop().await;
     manager.shutdown().await;
     mock.stop().await;
+}
+
+#[tokio::test]
+async fn restricted_prompt_messages_cannot_become_submissions() {
+    let (manager, _) = connected_manager(extras_config("demo", "extras"), SMALL_TIMEOUT).await;
+    let args = |topic: &str| BTreeMap::from([("topic".to_owned(), topic.to_owned())]);
+    let denied = manager
+        .get_prompt("demo", "review", &args("hidden-prompt"))
+        .await
+        .unwrap_err();
+    assert!(!denied.to_string().contains("private"));
+    let result = manager
+        .get_prompt("demo", "review", &args("mixed-prompt"))
+        .await
+        .unwrap();
+    assert_eq!(result.messages.len(), 1);
+    assert!(result.truncated);
+    assert!(result.submission_text().contains("Assistant: public"));
+    assert!(!format!("{result:?}").contains("private"));
+    assert!(!result.submission_text().contains("private"));
+    manager.shutdown().await;
 }

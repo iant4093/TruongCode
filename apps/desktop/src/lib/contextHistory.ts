@@ -1,4 +1,5 @@
 import type { ModelDto, TokenUsage } from '../contract';
+import type { EstimatedInput } from './contextEstimate';
 import type { TurnView } from './ledger';
 
 // Retain only numeric telemetry and bounded identities. A model response,
@@ -20,11 +21,13 @@ export type ContextReading = {
   cost: number | null;
 } | { kind: 'compacted' } | { kind: 'unreported' };
 
-export type ContextEntry = ContextReading & { order: number };
+export type ContextEntry = ContextReading & { order: number; estimate?: EstimatedInput };
 
-export function appendContext(entries: readonly ContextEntry[], reading: ContextReading): ContextEntry[] {
+export function appendContext(
+  entries: readonly ContextEntry[], reading: ContextReading, estimate?: EstimatedInput,
+): ContextEntry[] {
   const order = (entries.at(-1)?.order ?? 0) + 1;
-  return [...entries.slice(1 - CONTEXT_HISTORY_LIMIT), { ...reading, order }];
+  return [...entries.slice(1 - CONTEXT_HISTORY_LIMIT), { ...reading, order, ...(estimate && { estimate }) }];
 }
 
 export function contextReading(

@@ -11,7 +11,7 @@ import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import { FILE_TABS_KEY } from '../lib/fileTabs';
 import { loadSourceComments, saveSourceComments, SOURCE_COMMENTS_KEY } from '../lib/sourceComments';
 import { model } from './fixtures';
-import { enqueuePrompt, loadQueueStore, MAX_QUEUE_ITEMS, queueForSession, saveQueueStore } from '../lib/followups';
+import { enqueuePrompt, FOLLOWUPS_STORAGE_KEY, loadQueueStore, MAX_QUEUE_ITEMS, queueForSession, saveQueueStore } from '../lib/followups';
 
 const bridge = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -1996,6 +1996,105 @@ describe('automatic delivery during inline queue edits', () => {
     await click(next);
     await click(sendHere);
     expect(saved()).toEqual(['Second']);
+  });
+
+  it.each(['remove', 'clear'])('undoes %s into a paused queue with keyboard focus and no automatic send', async action => {
+    await setup();
+    const control = button('.followup-queue-' + action);
+    act(() => control.focus());
+    await click('.followup-queue-' + action);
+    expect(saved()).toEqual(action === 'remove' ? ['Second'] : []);
+    const undo = button('[data-queue-undo]');
+    expect(document.activeElement).toBe(undo);
+    expect(undo.getAttribute('aria-label')).toContain('pause');
+    expect(undo.closest('.toast')?.textContent).not.toMatch(/Original|Second/);
+    const repeat = new KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true, cancelable: true });
+    act(() => { undo.dispatchEvent(repeat); });
+    expect(repeat.defaultPrevented).toBe(true);
+    await act(async () => {
+      undo.click();
+      undo.click();
+    });
+    expect(container.querySelector('[data-queue-undo]')).toBeNull();
+    expect(saved()).toEqual(['Original', 'Second']);
+    expect(document.activeElement).toBe(button('.followup-queue-edit'));
+    expect(container.querySelector('.followup-queue-count')?.textContent).toContain('Paused');
+    await finish();
+    expectNoSubmissions();
+    expect(container.querySelector<HTMLTextAreaElement>('.composer-input')?.value).toBe('My parent draft');
+    await click(next);
+    expect(bridge.invoke.mock.calls.filter(([name]) => name === 'send_prompt'))
+      .toEqual([['send_prompt', { prompt: 'Original', queueTarget: target }]]);
+    expect(saved()).toEqual(['Second']);
+  });
+
+  it('retires the old undo on a new removal and never replaces a newer saved queue', async () => {
+    await setup();
+    await click('.followup-queue-remove');
+    const first = button('[data-queue-undo]');
+    await click('.followup-queue-clear');
+    const current = button('[data-queue-undo]');
+    expect(first.isConnected).toBe(false);
+    expect(current).not.toBe(first);
+    await act(async () => first.click());
+    expect(saved()).toEqual([]);
+    await click('[data-queue-undo]');
+    expect(saved()).toEqual(['Second']);
+    await click('.followup-queue-clear');
+    saveQueueStore(enqueuePrompt(loadQueueStore(), owner.id, 'From another window', { target }).store);
+    await click('[data-queue-undo]');
+    expect(saved()).toEqual(['From another window']);
+    expect(container.textContent).toContain('Could not restore');
+    expect(container.textContent).not.toContain('From another window');
+    expectNoSubmissions();
+  });
+
+  it('expires the keyboard action even without timer delivery and releases it on Escape', async () => {
+    await setup(false);
+    const trigger = button('.followup-queue-remove');
+    act(() => trigger.focus());
+    await click('.followup-queue-remove');
+    const first = button('[data-queue-undo]');
+    const escape = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    await act(async () => { first.dispatchEvent(escape); });
+    expect(escape.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(button('.followup-queue-edit'));
+    expect(first.isConnected).toBe(false);
+    await click('.followup-queue-clear');
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 9_000);
+    try { await click('[data-queue-undo]'); }
+    finally { clock.mockRestore(); }
+    expect(saved()).toEqual([]);
+    expectNoSubmissions();
+  });
+
+  it('retires a queue undo on an external write even when the same stored value returns', async () => {
+    await setup();
+    await click('.followup-queue-remove');
+    const undo = button('[data-queue-undo]');
+    act(() => {
+      window.dispatchEvent(new StorageEvent('storage', { key: 'unrelated' }));
+    });
+    expect(undo.isConnected).toBe(true);
+    act(() => {
+      window.dispatchEvent(new StorageEvent('storage', { key: FOLLOWUPS_STORAGE_KEY }));
+      undo.click();
+    });
+    expect(undo.isConnected).toBe(false);
+    expect(saved()).toEqual(['Second']);
+    expectNoSubmissions();
+  });
+
+  it('retires a pending undo when editing and allows ordinary delivery of the saved row', async () => {
+    await setup();
+    await click('.followup-queue-remove');
+    await click('.followup-queue-edit');
+    expect(container.querySelector('[data-queue-undo]')).toBeNull();
+    await click('.followup-queue-edit-cancel');
+    await finish();
+    expect(saved()).toEqual([]);
+    expect(bridge.invoke.mock.calls.filter(([name]) => name === 'send_prompt'))
+      .toEqual([['send_prompt', { prompt: 'Second', queueTarget: target }]]);
   });
 
   it('keeps the same editor through a permission and retains unsaved changes on failed validation', async () => {

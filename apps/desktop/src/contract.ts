@@ -195,6 +195,19 @@ export interface TokenUsage {
   cache_write_tokens: number;
 }
 
+/** Local input estimates for the fitted request. Never reported or billed tokens. */
+export interface ContextEstimate {
+  instructions: number;
+  tool_definitions: number;
+  conversation: number;
+  tool_inputs: number;
+  file_results: number;
+  worker_results: number;
+  tool_results: number;
+  media: number;
+  summaries: number;
+}
+
 export interface PermissionRequest {
   id: string;
   session_id: string;
@@ -1396,6 +1409,12 @@ export type AgentEvent =
       attempt: number;
       delay_ms: number;
       status: number | null;
+    }
+  | {
+      type: 'context_estimated';
+      session_id: string;
+      message_id: string;
+      estimate: ContextEstimate;
     }
   | {
       type: 'step_finished';

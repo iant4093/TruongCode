@@ -18,6 +18,7 @@ pub struct History {
     quiet: bool,
     rows: Arc<[(usize, Uuid)]>,
     pub(in crate::tui) selected: usize,
+    pub(in crate::tui) estimate_open: bool,
 }
 
 impl std::fmt::Debug for History {
@@ -54,7 +55,21 @@ impl History {
         self.rows.len()
     }
 
+    pub(in crate::tui) fn estimate(
+        &self,
+        state: &AppState,
+    ) -> Option<opencode_core::agent::ContextEstimate> {
+        if !self.valid(state) || state.worker_parent.is_some() {
+            return None;
+        }
+        let (_, id) = self.rows.get(self.selected)?;
+        let estimate = state.usage.reports.get(id)?.estimate.as_deref()?;
+        self.destination(state)?;
+        Some(*estimate)
+    }
+
     pub(in crate::tui) fn scroll(&mut self, delta: isize) {
+        self.estimate_open = false;
         self.selected = self
             .selected
             .saturating_add_signed(delta)
@@ -168,6 +183,7 @@ impl AppState {
             quiet,
             rows: rows.into(),
             selected: 0,
+            estimate_open: false,
         }));
     }
 
@@ -195,6 +211,15 @@ impl AppState {
             KeyCode::PageDown => 8,
             KeyCode::Home => isize::MIN,
             KeyCode::End => isize::MAX,
+            KeyCode::Tab if key.kind == KeyEventKind::Press => {
+                if menu.estimate_open || menu.estimate(self).is_some() {
+                    if let Overlay::UsageHistory(next) = &mut self.overlay {
+                        next.estimate_open = !next.estimate_open;
+                    }
+                    self.suppress_repeat = true;
+                }
+                return;
+            }
             KeyCode::Enter if key.kind == KeyEventKind::Press => {
                 if let Some(index) = menu.destination(self) {
                     self.close_overlay();

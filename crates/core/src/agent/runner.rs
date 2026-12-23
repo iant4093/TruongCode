@@ -810,6 +810,7 @@ pub struct AgentRunner {
     skill_mentions: Option<Arc<SkillMentions>>,
     one_shot_titles: bool,
     primary_mode_hint: bool,
+    context_estimates: bool,
     background_compaction: bool,
     pub(super) compaction: super::CompactionOptions,
     /// T55: mid-turn steering channel shared by clones of this runner.
@@ -1288,6 +1289,7 @@ impl AgentRunner {
             skill_mentions: None,
             one_shot_titles: false,
             primary_mode_hint: false,
+            context_estimates: false,
             background_compaction: false,
             compaction,
             steer: Arc::new(SteerChannel::new()),
@@ -1298,6 +1300,14 @@ impl AgentRunner {
             reserve_final_step: false,
             explore_budget: None,
         }
+    }
+
+    /// Opt this runner into ephemeral, per-step input estimates. Off by
+    /// default, including on independently constructed child runners.
+    #[must_use]
+    pub fn with_context_estimates(mut self, enabled: bool) -> Self {
+        self.context_estimates = enabled;
+        self
     }
 
     /// Identify a verified primary chat for the live Explore mode reminder.
@@ -2092,6 +2102,7 @@ impl AgentRunner {
                     fatal: false,
                 });
             }
+            let mut estimate = self.context_estimates.then(super::ContextEstimate::default);
             let header = super::budget::fit_step(
                 &mut request,
                 &config.model,
@@ -2099,6 +2110,7 @@ impl AgentRunner {
                 &history,
                 previous_header,
                 assistant_id,
+                estimate.as_mut(),
             );
             // Open the provider stream, racing cancellation so a stalled
             // provider cannot delay a cancelled turn.
@@ -2351,6 +2363,13 @@ impl AgentRunner {
                     };
                     if let Err(error) = self.save_turn_message(&assistant) {
                         return Err(self.abort_turn(steps, error));
+                    }
+                    if let Some(estimate) = estimate {
+                        self.emit(AgentEvent::ContextEstimated {
+                            session_id,
+                            message_id: assistant_id,
+                            estimate,
+                        });
                     }
                     self.emit(AgentEvent::StepFinished {
                         session_id,

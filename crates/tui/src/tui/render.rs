@@ -1160,6 +1160,7 @@ fn transcript_content(area: Rect, state: &AppState) -> Rect {
 #[derive(Default)]
 struct OutputRows {
     cards: Vec<OutputRow>,
+    summaries: Vec<SummaryControl>,
     groups: Vec<GroupHeader>,
     activity_open: bool,
     content: Rect,
@@ -1197,10 +1198,31 @@ struct OutputRow {
     inspect: Option<OutputHint>,
 }
 
+struct SummaryControl {
+    entry: usize,
+    hint: OutputHint,
+    fold: bool,
+}
+
 struct OutputHint {
     line: usize,
     offset: usize,
     width: usize,
+}
+
+impl OutputHint {
+    fn cells(&self, content: Rect, top: usize) -> Option<Rect> {
+        let y = self.line.checked_sub(top)?;
+        (y < usize::from(content.height) && self.offset + self.width <= usize::from(content.width))
+            .then(|| {
+                Rect::new(
+                    content.x + self.offset as u16,
+                    content.y + y as u16,
+                    self.width as u16,
+                    1,
+                )
+            })
+    }
 }
 
 impl OutputRow {
@@ -1211,29 +1233,30 @@ impl OutputRow {
         header: usize,
         areas: &mut Vec<super::tool_output::Region>,
     ) {
-        let mut add = |line: usize, column: usize, width: usize, inspect: bool| {
-            let Some(y) = line.checked_sub(top) else {
-                return;
-            };
-            if y < usize::from(content.height) && column + width <= usize::from(content.width) {
+        let mut add = |hint: &OutputHint, inspect: bool| {
+            if let Some(cells) = hint.cells(content, top) {
                 areas.push(super::tool_output::Region {
                     entry: self.entry,
-                    ordinal: self.ordinal,
-                    cells: Rect::new(
-                        content.x + column as u16,
-                        content.y + y as u16,
-                        width as u16,
-                        1,
-                    ),
-                    inspect,
+                    cells,
+                    control: super::tool_output::Control::Tool {
+                        ordinal: self.ordinal,
+                        inspect,
+                    },
                 });
             }
         };
         if content.width >= 10 {
-            add(header, 2, 1, false); // Exact ▸ or ▾ in the first header span.
+            add(
+                &OutputHint {
+                    line: header,
+                    offset: 2,
+                    width: 1,
+                },
+                false,
+            ); // Exact ▸ or ▾ in the first header span.
         }
         if let Some(hint) = &self.inspect {
-            add(hint.line, hint.offset, hint.width, true);
+            add(hint, true);
         }
     }
 }
@@ -1396,6 +1419,17 @@ fn render_transcript(
         }
         if pointer {
             row.regions(content, top, start, &mut regions);
+        }
+    }
+    if !outputs.summaries.is_empty() && state.selectable_chat() && !state.quiet_mini() {
+        for summary in outputs.summaries {
+            if let Some(cells) = summary.hint.cells(content, top) {
+                regions.push(super::tool_output::Region {
+                    entry: summary.entry,
+                    cells,
+                    control: super::tool_output::Control::Summary { fold: summary.fold },
+                });
+            }
         }
     }
     Some(Viewport {
@@ -1795,11 +1829,21 @@ fn transcript_layout(
                 render_notice(&mut out, *kind, text, width, theme);
             }
             TranscriptEntry::Compaction { summary } => {
+                let line = out.len();
+                let title = Span::raw("⟳ context compacted").width();
                 if state.summary_folded(entry_index) {
-                    out.push(Line::styled(
-                        "⟳ context compacted · summary folded · Ctrl+X C",
-                        theme.muted_style(),
-                    ));
+                    let label = "⟳ context compacted · summary folded · Ctrl+X C";
+                    let full = Span::raw(label).width();
+                    outputs.summaries.push(SummaryControl {
+                        entry: entry_index,
+                        fold: false,
+                        hint: OutputHint {
+                            line,
+                            offset: 0,
+                            width: if full <= width { full } else { title },
+                        },
+                    });
+                    out.push(Line::styled(label, theme.muted_style()));
                     continue;
                 }
                 out.push(Line::from(vec![
@@ -1817,11 +1861,35 @@ fn transcript_layout(
                     ),
                 ]));
                 let mut body = body_lines(summary, width);
-                if state.summary_preview(entry_index) && body.len() > MAX_COMPACTION_LINES {
+                let clipped =
+                    state.summary_preview(entry_index) && body.len() > MAX_COMPACTION_LINES;
+                // A complete short preview can already be folded by clicking
+                // its title. An omitted tail needs a first click to reveal it.
+                outputs.summaries.push(SummaryControl {
+                    entry: entry_index,
+                    fold: !clipped,
+                    hint: OutputHint {
+                        line,
+                        offset: 0,
+                        width: title,
+                    },
+                });
+                if clipped {
                     let hidden = body.len() - MAX_COMPACTION_LINES;
                     body.truncate(MAX_COMPACTION_LINES);
+                    let prefix = format!("  … {hidden} more summary lines · ");
+                    let action = "Ctrl+X C to expand";
+                    outputs.summaries.push(SummaryControl {
+                        entry: entry_index,
+                        fold: false,
+                        hint: OutputHint {
+                            line: out.len() + body.len(),
+                            offset: Span::raw(prefix.as_str()).width(),
+                            width: Span::raw(action).width(),
+                        },
+                    });
                     body.push(Line::from(Span::styled(
-                        format!("  … {hidden} more summary lines · Ctrl+X C to expand"),
+                        format!("{prefix}{action}"),
                         theme.muted_style(),
                     )));
                 }

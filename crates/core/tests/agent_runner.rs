@@ -949,6 +949,7 @@ fn event_tag(event: &AgentEvent) -> &'static str {
         AgentEvent::TodoListUpdated { .. } => "todo_list_updated",
         AgentEvent::SteerInjected { .. } => "steer_injected",
         AgentEvent::ProviderRetry { .. } => "provider_retry",
+        AgentEvent::ContextEstimated { .. } => "context_estimated",
         AgentEvent::StepFinished { .. } => "step_finished",
         AgentEvent::TurnFinished { .. } => "turn_finished",
         AgentEvent::Error { .. } => "error",
@@ -6003,4 +6004,82 @@ async fn display_only_changes_preserve_tool_ordinals_and_never_enter_provider_hi
         tool_completed(h.events())[1].diff.as_deref(),
         Some("verified draft")
     );
+}
+
+#[tokio::test]
+async fn context_estimates_are_optional_private_and_bound_to_each_saved_step() {
+    for opt_in in [false, true] {
+        let (tool, _) = mock_read_tool("read", "untrusted secret file output");
+        let mut h = harness(
+            Options::new(vec![
+                Script::ok(vec![
+                    call_start("c", "read"),
+                    call_args("c", "{}"),
+                    usage(30, 3),
+                    done(),
+                ]),
+                Script::ok(vec![text("answer"), usage(47, 5), done()]),
+            ])
+            .with_tools(vec![tool]),
+        );
+        if opt_in {
+            h.runner = h.runner.with_context_estimates(true);
+        }
+        h.run("private chat text").await.unwrap();
+        let steps = step_finished(h.events());
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].usage.input_tokens, 30);
+        assert_eq!(steps[1].usage.input_tokens, 47);
+        let mut counts = Vec::new();
+        for (i, event) in h.events().iter().enumerate() {
+            if let AgentEvent::ContextEstimated {
+                session_id,
+                message_id,
+                estimate,
+            } = event
+            {
+                assert!(opt_in);
+                let next = &h.events()[i + 1];
+                assert!(
+                    matches!(next,AgentEvent::StepFinished {session_id:s,message_id:m,..} if s==session_id && m==message_id)
+                );
+                assert_eq!(*session_id, h.session_id);
+                assert_eq!(*message_id, steps[counts.len()].message_id);
+                let report = serde_json::to_value(estimate).unwrap();
+                let fields = report.as_object().unwrap();
+                assert_eq!(fields.len(), 9);
+                assert!(fields.values().all(serde_json::Value::is_u64));
+                assert!(
+                    estimate.instructions > 0
+                        && estimate.tool_definitions > 0
+                        && estimate.conversation > 0
+                );
+                counts.push(*estimate);
+            }
+        }
+        assert_eq!(counts.len(), if opt_in { 2 } else { 0 });
+        if opt_in {
+            assert_eq!(counts[0].file_results, 0);
+            assert_eq!(counts[0].tool_inputs, 0);
+            assert!(counts[1].file_results > 0 && counts[1].tool_inputs > 0);
+            assert!(counts[1].total() > counts[0].total());
+        }
+    }
+}
+
+#[tokio::test]
+async fn context_estimates_ignore_failed_streams_even_after_a_usage_reading() {
+    let mut h = harness(Options::new(vec![Script::Items(vec![
+        Ok(text("partial")),
+        Ok(usage(120, 6)),
+        Err(ProviderError::Stream {
+            message: "reset".into(),
+        }),
+    ])]));
+    h.runner = h.runner.with_context_estimates(true);
+    assert!(h.run("do not count the interrupted request").await.is_err());
+    assert!(!h.events().iter().any(|event| matches!(
+        event,
+        AgentEvent::ContextEstimated { .. } | AgentEvent::StepFinished { .. }
+    )));
 }

@@ -26,6 +26,11 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, view: &History, state: &AppSta
     if !view.valid(state) {
         return;
     }
+    let estimate = view.estimate(state);
+    if let Some(estimate) = estimate.filter(|_| view.estimate_open) {
+        draw_estimate(frame, area, estimate, theme);
+        return;
+    }
     let total = view.len();
     let position = if total == 0 {
         String::new()
@@ -37,7 +42,16 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, view: &History, state: &AppSta
         area.width.saturating_sub(2).min(94),
         area.height.min(9 + total.min(16) as u16),
     );
-    let block = modal_block(format!("Step usage{position}"), theme.accent, theme);
+    let title = if estimate.is_some() {
+        if rect.width >= 46 {
+            format!("Step usage{position} · Tab for estimate")
+        } else {
+            "Usage · Tab estimate".to_owned()
+        }
+    } else {
+        format!("Step usage{position}")
+    };
+    let block = modal_block(title, theme.accent, theme);
     let inner = block.inner(rect);
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);
@@ -133,5 +147,93 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, view: &History, state: &AppSta
     for detail in details {
         lines.push(Line::styled(truncate_display(&detail, width), muted));
     }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_estimate(
+    frame: &mut Frame,
+    area: Rect,
+    estimate: opencode_core::agent::ContextEstimate,
+    theme: &Theme,
+) {
+    let rows = [
+        ("Instructions", estimate.instructions),
+        ("Tool schemas", estimate.tool_definitions),
+        ("Conversation", estimate.conversation),
+        ("Tool inputs", estimate.tool_inputs),
+        ("File results", estimate.file_results),
+        ("Worker results", estimate.worker_results),
+        ("Other tools", estimate.tool_results),
+        ("Media", estimate.media),
+        ("Summaries", estimate.summaries),
+    ];
+    let used = rows.iter().filter(|(_, n)| *n != 0).count();
+    let rect = centered_rect(
+        area,
+        area.width.saturating_sub(2).min(56),
+        area.height.min(used as u16 + 6),
+    );
+    let block = modal_block("Estimated input".to_owned(), theme.accent, theme);
+    let inner = block.inner(rect);
+    frame.render_widget(Clear, rect);
+    frame.render_widget(block, rect);
+    let width = usize::from(inner.width);
+    let height = usize::from(inner.height);
+    if width < 21 || height < used + 2 {
+        frame.render_widget(Paragraph::new("Resize · Tab back"), inner);
+        return;
+    }
+    let label_width = if width >= 25 { 14 } else { 12 };
+    let mut lines = Vec::new();
+    let accent = Style::new().fg(theme.accent).add_modifier(Modifier::BOLD);
+    for (label, value) in rows
+        .into_iter()
+        .filter(|(_, v)| *v > 0)
+        .chain([("Total", estimate.total())])
+    {
+        let label = if width < 25 && label == "Worker results" {
+            "Workers"
+        } else {
+            label
+        };
+        let mut count = value.to_string();
+        if count.len() + label_width + 1 > width {
+            count = format_tokens(value);
+            if count.len() + label_width + 1 > width {
+                count = format!("{:.1e}", value as f64);
+            }
+        }
+        let bar_width = width.saturating_sub(26);
+        let bar = if label != "Total" && bar_width >= 4 && estimate.total() > 0 {
+            let filled = (u128::from(value) * bar_width as u128)
+                .div_ceil(u128::from(estimate.total())) as usize;
+            format!("  {}", "━".repeat(filled.min(bar_width)))
+        } else {
+            String::new()
+        };
+        let text = format!("{label:<label_width$} {count:>7}{bar}");
+        lines.push(Line::styled(
+            truncate_display(&text, width),
+            if label == "Total" {
+                accent
+            } else {
+                Style::new().fg(theme.text)
+            },
+        ));
+    }
+    if height >= used + 3 && width >= 37 {
+        lines.push(Line::styled(
+            "Input estimate only · excludes output",
+            theme.muted_style(),
+        ));
+    }
+    lines.push(Line::styled(
+        if width >= 34 {
+            "Tab usage · Enter jump · Esc close"
+        } else {
+            "Tab usage · Esc close"
+        },
+        theme.muted_style(),
+    ));
     frame.render_widget(Paragraph::new(lines), inner);
 }

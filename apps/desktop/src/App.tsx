@@ -306,6 +306,7 @@ import { WorkspaceStatsDialog } from './components/WorkspaceStatsDialog';
 import type { WorkspaceStatsTarget } from './contract';
 import { ContextMeter, UsageDialog } from './components/ContextMeter';
 import { contextDetails } from './lib/contextUsage';
+import { checkedEstimate } from './lib/contextEstimate';
 import { contextTurn, type ContextEntry } from './lib/contextHistory';
 import { createDiagnosticCapture, type DiagnosticAction, type DiagnosticCapture } from './lib/diagnostics';
 import { FastModeDialog } from './components/FastModeDialog';
@@ -772,6 +773,7 @@ import {
   migrateWorkspaceDrafts,
   patchDraft,
   projectPending,
+  replaceSavedDraftQueue,
   saveWorkspaceDrafts,
   withoutPending,
   type DraftBook,
@@ -810,6 +812,7 @@ import {
   queueForSession,
   queueStorageKey,
   removeQueuedPrompt,
+  replaceSavedQueues,
   restoreQueuedPrompt,
   saveQueueStore,
   shouldAutoDrainFollowUp,
@@ -819,6 +822,7 @@ import {
   type QueuedPrompt,
 } from './lib/followups';
 import { QueueEdits, type QueueEdit } from './lib/queueEdits';
+import { QUEUE_UNDO_MS, removeForUndo } from './lib/queueUndo';
 import { ArchiveSync, mergeSessionArchives } from './lib/archive';
 import {
   ARCHIVE_TOAST_MS, ArchiveHistory, restoredArchiveTabs, type ArchiveBatch,
@@ -984,6 +988,7 @@ import {
   adoptSentSession,
   matchesFirstSend,
   applyAgentEvent,
+  liveContextReducer,
   beginOptimisticTurn,
   beginSteerTurn,
   removePendingSteer,
@@ -1049,6 +1054,7 @@ type ToastKind = NoticeKind;
 interface ToastAction {
   terminalLink?: { anchor: HTMLElement; current: () => boolean };
   queueReview?: true;
+  queueUndo?: { key: string; index: number };
   windowUndo?: boolean;
   archive?: boolean;
   label: string;
@@ -2375,6 +2381,9 @@ export function App() {
   // History rows are plain text, even when identical to the parked draft.
   // Keep offsets only, never a second copy of staged files.
   const historyMarks = useRef<SavedMarks>(new Map());
+  // Sends replace the bounded history array, even from a hidden chat. Keep
+  // the original order for this browse so an index always means the same row.
+  const recallRows = useRef<readonly string[] | null>(null);
   const contextRead = useRef<symbol | null>(null);
   const workspaceRead = useRef<symbol | null>(null);
   const fileMentionEpoch = useRef(0);
@@ -2614,8 +2623,7 @@ export function App() {
         ...next,
         worktrees: null, worktreesError: null, worktreeSettings: null,
         accessModes: projectPending(next.accessModes, pending?.access),
-        historyCursor: null, historyDraft: '', draftEffort: undefined,
-        newThreadBaselineModelId: null,
+        draftEffort: undefined, newThreadBaselineModelId: null,
       };
     }
     const enteringDraft = next.phase === 'ready' && workspace && next.board.activeSessionId === null &&
@@ -2629,7 +2637,7 @@ export function App() {
       }
       next = {
         ...next,
-        draft: pending?.text ?? '', draftEffort: undefined,
+        draft: pending?.text ?? '', draftEffort: undefined, historyCursor: null, historyDraft: '',
         newThreadBaselineModelId: pending?.choice?.baselineModelId ?? baseModel(next.board),
         selection: restore,
       };
@@ -2658,6 +2666,10 @@ export function App() {
     // Invalidate pending jumps synchronously, even on a round trip before paint.
     const promptOwnerChanged = changedOwner || previous.preferences.activeTabId !== next.preferences.activeTabId ||
       previous.board.activeSession?.created_at !== next.board.activeSession?.created_at;
+    if ((promptOwnerChanged || next.view !== 'workbench' || next.shellMode) &&
+        next.toasts.some(toast => toast.action?.queueUndo)) {
+      next = { ...next, toasts: next.toasts.filter(toast => !toast.action?.queueUndo) };
+    }
     if (promptOwnerChanged || previous.draft !== next.draft || previous.historyCursor !== next.historyCursor ||
         previous.board.mode !== next.board.mode || previous.board.agent !== next.board.agent ||
         previous.board.modelId !== next.board.modelId || previous.shellMode !== next.shellMode ||
@@ -2809,6 +2821,22 @@ export function App() {
         renameOpen: false, renameTarget: null, renameSuggest: false, renameBusy: false,
       };
     }
+    if (promptOwnerChanged && next.historyCursor !== null) {
+      // Duplicated tabs can share the saved draft but never a transient
+      // preview. A replacement chat with the same ID owns neither.
+      const same = sameComposerOrigin(previous.board, next.board) &&
+        previous.board.activeSession?.created_at === next.board.activeSession?.created_at;
+      next = {
+        ...next, historyCursor: null, historyDraft: '',
+        draft: same ? next.historyDraft : '',
+        // The active tab can change before its destination loads. Restore
+        // the parked position before detaching this editor in that interval.
+        historyNavSignal: same ? next.historyNavSignal + 1 : next.historyNavSignal,
+        pendingAttachments: same && historyMarks.current.size
+          ? restoreMarks(next.pendingAttachments, next.historyDraft, historyMarks.current)
+          : next.pendingAttachments,
+      };
+    }
     if (changedOwner || next.draft !== previous.draft || next.composerMenu !== previous.composerMenu) {
       const binding = changedOwner
         ? mcpDrafts.switch(previous.board, previous.mcpBinding, next.board, next.draft)
@@ -2821,7 +2849,10 @@ export function App() {
         next.pendingAttachments.some((file) => file.mentions?.length)) {
       next = { ...next, pendingAttachments: plainAttachments(next.pendingAttachments) };
     }
-    if (changedOwner || next.historyCursor === null) historyMarks.current.clear();
+    if (next.historyCursor === null) {
+      recallRows.current = null;
+      historyMarks.current.clear();
+    }
     if (next.renameTarget && ((!next.renameOpen && !next.renameBusy) ||
         next.view !== previous.view || !ownsRename(next, next.renameTarget))) {
       next = {
@@ -3206,12 +3237,17 @@ export function App() {
   const [queueEdits] = useState(() => new QueueEdits());
   const [, refreshQueueEdits] = useState(0);
   const queueTransferEpoch = useRef(0);
+  const queueFocus = useRef<{ controller: number; tab: string | null; index: number; notice?: number } | null>(null);
   const commitQueues = useCallback((next: QueueStore, persist = true) => {
     if (next === queuesRef.current) return true;
     const previous = queuesRef.current;
+    for (const toast of ref.current.toasts) {
+      const undo = toast.action?.queueUndo;
+      if (undo && previous[undo.key] !== next[undo.key]) dismissToast(toast.id);
+    }
     queuesRef.current = next;
     setQueues(next);
-    if (next.new !== previous.new) {
+    if (persist && next.new !== previous.new) {
       rememberDraft({ queue: next.new, held: heldQueuesRef.current.has(NEW_THREAD_QUEUE_KEY) || undefined });
     }
     return persist && saveQueueStore(withoutPending(next));
@@ -3753,6 +3789,11 @@ export function App() {
   }
 
   function dismissToast(id: number) {
+    const cur = ref.current;
+    const undo = cur.toasts.find(toast => toast.id === id)?.action?.queueUndo;
+    if (undo && document.activeElement?.closest('.toast')?.querySelector('[data-queue-undo="' + id + '"]')) {
+      queueFocus.current = { controller: cur.composerOwner, tab: cur.preferences.activeTabId, index: undo.index };
+    }
     const timer = toastTimersRef.current.get(id);
     if (timer !== undefined) {
       window.clearTimeout(timer);
@@ -5040,21 +5081,83 @@ export function App() {
     void sendQueuedPrompt(sessionId, first, { auto: false, focus: true });
   }
 
-  function handleRemoveQueued(id: string) {
-    const sessionId = ref.current.board.activeSessionId;
-    const store = removeQueuedPrompt(queuesRef.current, sessionId, id);
-    if (store === queuesRef.current) return;
-    commitQueues(store);
-    if (queueForSession(queuesRef.current, sessionId).length === 0) {
-      heldQueuesRef.current.delete(queueStorageKey(sessionId));
-      if (
-        pendingDrainRef.current !== null &&
-        pendingDrainRef.current.sessionId === sessionId
-      ) {
-        pendingDrainRef.current = null;
-        clearDrainTimer();
-      }
+  function queueRemovalAvailable(s: AppState) {
+    const session = s.board.activeSessionId;
+    const pending = pendingDrainRef.current;
+    return !s.shellMode && primaryComposerAvailable(s) && !getContextMenuRequest() &&
+      !queueControlsLocked(s) && !queueEdits.editing(queueForSession(queuesRef.current, session)) &&
+      drainingRef.current !== queueStorageKey(session) && !firstSendRef.current &&
+      (!session || (!hiddenDrainInFlightRef.current.has(session) && !queueSteersRef.current.has(session))) &&
+      !(pending && (session ? pending.sessionId === session : pending.awaitingAdoption));
+  }
+
+  // Verify storage immediately before each write. A draft and a saved chat
+  // live in separate stores and neither action should overwrite the other.
+  function changeRemovedQueue(next: QueueStore, target: QueueTarget, restoring = false) {
+    if (target.kind === 'draft') {
+      const book = draftBookRef.current;
+      const changed = draftQueues.patch(book, target.workspace, {
+        queue: next.new, held: restoring || heldQueuesRef.current.has(NEW_THREAD_QUEUE_KEY) || undefined,
+      }, candidate => replaceSavedDraftQueue(book, candidate, target.workspace));
+      if (changed === book) return false;
+      draftBookRef.current = changed;
+      setDraftBook(changed);
+      setDraftStorageFailed(false);
+    } else if (!replaceSavedQueues(withoutPending(queuesRef.current), withoutPending(next))) {
+      return false;
     }
+    commitQueues(next, false);
+    return true;
+  }
+
+  function handleRemoveQueued(id: string | undefined, keyboard = false) {
+    const cur = ref.current;
+    const owner = displayedQueueTarget(cur.board);
+    if (!owner || !queueRemovalAvailable(cur)) {
+      pushToast('info', 'Finish the current action before changing this queue.');
+      return;
+    }
+    const removal = removeForUndo(queuesRef.current, owner, id);
+    if (!removal) return;
+    const { key, index, count, restore } = removal;
+    if (!changeRemovedQueue(removal.next, owner)) {
+      pushToast('warning', 'Could not verify the saved queue. Reopen this chat before removing prompts.');
+      return;
+    }
+    if (!removal.next[key]) heldQueuesRef.current.delete(key);
+    queueTransferEpoch.current++;
+    for (const toast of ref.current.toasts) {
+      if (toast.action?.queueReview || toast.action?.queueUndo) dismissToast(toast.id);
+    }
+    const controller = cur.composerOwner;
+    const tab = cur.preferences.activeTabId;
+    const subject = count === 1 ? 'one queued prompt' : count + ' queued prompts';
+    const message = id === undefined ? 'Cleared ' + subject + '.' : 'Removed from queue.';
+    const notice = pushToast('info', message, {
+      duration: null,
+      action: {
+        queueUndo: { key, index },
+        label: 'Undo',
+        ariaLabel: 'Undo removing ' + subject + ' and pause the queue',
+        onClick: () => {
+          const now = ref.current;
+          if (!now.toasts.some(toast => toast.id === notice) || !queueRemovalAvailable(now)) return;
+          dismissToast(notice);
+          const destination = displayedQueueTarget(now.board);
+          const next = controller === now.composerOwner && tab === now.preferences.activeTabId
+            ? restore(queuesRef.current, destination) : undefined;
+          if (!next || !changeRemovedQueue(next, owner, true)) {
+            pushToast('warning', 'Could not restore the removed prompts. Check the saved queue.');
+            return;
+          }
+          queueEdits.pause(next[key]);
+          heldQueuesRef.current.add(key);
+          pushToast('success', 'Queue restored and paused. Choose Send next to resume.');
+        },
+      },
+    });
+    queueFocus.current = { controller, tab, index, notice: keyboard ? notice : undefined };
+    toastTimersRef.current.set(notice, window.setTimeout(() => dismissToast(notice), QUEUE_UNDO_MS));
   }
 
   function handleMoveQueued(id: string, direction: QueueDirection) {
@@ -5078,18 +5181,6 @@ export function App() {
     refreshQueueEdits(version => version + 1);
     commitQueues(result.store);
     return null;
-  }
-
-  function handleClearQueued() {
-    const sessionId = ref.current.board.activeSessionId;
-    const store = clearQueuedPrompts(queuesRef.current, sessionId);
-    commitQueues(store);
-    heldQueuesRef.current.delete(queueStorageKey(sessionId));
-    if (pendingDrainRef.current !== null && pendingDrainRef.current.sessionId === sessionId) {
-      pendingDrainRef.current = null;
-      clearDrainTimer();
-    }
-    update((s) => ({ ...s, focusSignal: s.focusSignal + 1 }));
   }
 
   // --- Composer menu (slash commands + @ workspace files) ------------------
@@ -8080,6 +8171,7 @@ export function App() {
     }
   }
 
+  const [projectContextEvent] = useState(liveContextReducer);
   function handleAgentEvent(event: AgentEvent, delivery: 'live' | 'buffered' = 'live') {
     if (ref.current.phase !== 'ready') return;
     // Observe an exact receipt even after the user has switched away. The
@@ -8147,9 +8239,26 @@ export function App() {
       const first = firstSendRef.current;
       if (first && !first.replaced && !first.known.has(event.session_id) &&
           !first.handoffs?.has(event.session_id) && (event.type !== 'session_created' || event.workspace_path === first.workspace)) {
+        if (event.type === 'context_estimated') {
+          const safe = checkedEstimate(event);
+          if (safe && first.early.length < 127) first.early.push(safe);
+          return;
+        }
+        // Optional counts must never displace a real event or force a sync.
+        if (first.early.length >= 128) {
+          const optional = first.early.findIndex((item) => item.type === 'context_estimated');
+          if (optional >= 0) first.early.splice(optional, 1);
+        }
         if (first.early.length < 128) first.early.push(event);
         else first.needsSync = true;
       }
+      return;
+    }
+    if (event.type === 'context_estimated') {
+      const cache = hiddenRunningRef.current.get(event.session_id);
+      if (board.activeSessionId === event.session_id) projectContextEvent(board, event);
+      else if (cache?.sessionId === event.session_id && cache.workspacePath === cache.board.workspacePath &&
+          cache.board.activeSessionId === event.session_id) projectContextEvent(cache.board, event);
       return;
     }
     if (isDeltaEvent(event)) {
@@ -8284,7 +8393,7 @@ export function App() {
       if (hiddenCache !== undefined) {
         hiddenRunningRef.current.set(eventSessionId, {
           ...hiddenCache,
-          board: applyAgentEvent(hiddenCache.board, event),
+          board: projectContextEvent(hiddenCache.board, event),
         });
       }
     }
@@ -8303,7 +8412,7 @@ export function App() {
       runningIdsAtEvent.includes(event.session_id)
       ? tabFailure(cur, event.session_id, permissionScope(cur.board, event.session_id)) : undefined;
 
-    let nextBoard = applyAgentEvent(ref.current.board, event);
+    let nextBoard = projectContextEvent(ref.current.board, event);
 
     // Do not replay pre-receipt notices into a recording that may have been
     // started later. Only the foreground reducer can accept a live retry.
@@ -16922,13 +17031,16 @@ export function App() {
    */
   function handleHistoryNavigate(direction: HistoryDirection) {
     const cur = ref.current;
-    const history = promptHistoryRef.current;
-    if (history.length === 0 || isPrivateCommand(cur.draft)) return;
+    const history = cur.historyCursor === null ? promptHistoryRef.current : recallRows.current;
+    if (!history?.length || isPrivateCommand(cur.draft)) return;
     if (direction === 'older') {
       const next = historyStep(cur.historyCursor, history.length, 'older');
       if (next === null) return;
       const inProgress = cur.historyCursor === null ? cur.draft : cur.historyDraft;
-      if (cur.historyCursor === null) historyMarks.current = saveMarks(cur.pendingAttachments);
+      if (cur.historyCursor === null) {
+        recallRows.current = history;
+        historyMarks.current = saveMarks(cur.pendingAttachments);
+      }
       update((s) => ({
         ...s,
         draft: history[next] ?? '',
@@ -18701,9 +18813,6 @@ export function App() {
     if (ref.current.selectionRevision === state.selectionRevision) openModelPicker();
   }, [state.selectionRevision]);
   const onCloseTerminalPanelStable = useCallback(closeTerminalPanel, [update]);
-  const onHistoryNavigateStable = useCallback((direction: HistoryDirection) => {
-    handleHistoryNavigate(direction);
-  }, []);
   const onSettingsTabStable = useCallback((tab: SettingsTabId) => {
     update((s) => (s.settingsTab === tab && !s.settingsReveal ? s :
       { ...s, settingsTab: tab, settingsReveal: undefined }));
@@ -18731,6 +18840,11 @@ export function App() {
     ownsAction() && state.preferences.activeTabId === ref.current.preferences.activeTabId &&
     primaryComposerAvailable(ref.current) && !sendInFlightRef.current && !mcpPromptBusyRef.current,
   [ownsAction, state.preferences.activeTabId]);
+  const onHistoryNavigateStable = useCallback((direction: HistoryDirection) => {
+    if (ownsPrimaryPrompt() && !ref.current.shellMode && ref.current.historyNavSignal === state.historyNavSignal) {
+      handleHistoryNavigate(direction);
+    }
+  }, [ownsPrimaryPrompt, state.historyNavSignal]);
   const beginWorkspaceContext = useCallback((): WorkspaceContextRead | null => {
     if (!ownsPrimaryPrompt() || !workspaceReviewAvailable(ref.current) || getContextMenuRequest()) return null;
     const read = beginAttachmentRead(true);
@@ -19381,6 +19495,9 @@ export function App() {
             return;
           }
           queueTransferEpoch.current++;
+          for (const toast of ref.current.toasts) {
+            if (toast.action?.queueUndo) dismissToast(toast.id);
+          }
           const edit = queueEdits.start(item, destination);
           const pending = pendingDrainRef.current;
           if (pending && (queueSession ? pending.sessionId === queueSession : pending.awaitingAdoption)) {
@@ -19422,7 +19539,7 @@ export function App() {
         confirm() { if (queueReview) void confirmQueueSteer(queueReview); },
         cancel() { if (queueReview && !queueReview.delivery) finishQueueSteer(queueReview, 'cancel'); },
       } : undefined,
-      onRemove(id: string) { if (current()) handleRemoveQueued(id); },
+      onRemove(id: string, keyboard?: boolean) { if (current()) handleRemoveQueued(id, keyboard); },
       onMove(id: string, direction: QueueDirection) { if (canMove()) handleMoveQueued(id, direction); },
       onReorder(item: QueuedPrompt, position: number) {
         if (canMove()) commitQueues(moveQueuedPromptTo(queuesRef.current, queueSession, item, position));
@@ -19432,7 +19549,7 @@ export function App() {
           queueEdits.matches(edit, activeQueue, displayedQueueTarget(ref.current.board))
           ? handleEditQueued(edit, text) : 'This queue changed. Review the prompt again.';
       },
-      onClear() { if (current()) handleClearQueued(); },
+      onClear(keyboard?: boolean) { if (current()) handleRemoveQueued(undefined, keyboard); },
       onSendNext() { if (current()) handleSendNext(); },
     };
   }, [activeQueue, queueOwner, queueTab, queueSession, queueTargetTurn, queueReview, queueTitle,
@@ -20371,6 +20488,41 @@ export function App() {
   // T27: context-menu modules (edit/link/message menus) emit toasts through a
   // tiny bridge; forward them to the existing toast stack (one subscription).
   useEffect(() => subscribeToasts((kind, text) => pushToast(kind, text)), []);
+
+  // A different window may write and then revert the same bytes before
+  // activation. Retire the action on the first observed external write.
+  const queueUndo = state.toasts.find(toast => toast.action?.queueUndo);
+  useEffect(() => {
+    const pending = queueUndo?.action?.queueUndo;
+    if (!queueUndo || !pending) return;
+    const key = pending.key === NEW_THREAD_QUEUE_KEY ? WORKSPACE_DRAFTS_KEY : FOLLOWUPS_STORAGE_KEY;
+    const changed = (event: StorageEvent) => {
+      if (event.key === key || event.key === null) dismissToast(queueUndo.id);
+    };
+    window.addEventListener('storage', changed);
+    return () => window.removeEventListener('storage', changed);
+  }, [queueUndo]);
+
+  // Keyboard removal moves directly to Undo. On undo, dismissal or timeout,
+  // return to a non-destructive nearby control if focus is still ours.
+  useLayoutEffect(() => {
+    const request = queueFocus.current;
+    if (!request) return;
+    queueFocus.current = null;
+    const cur = ref.current;
+    if (modalOpen || cur.composerOwner !== request.controller || cur.preferences.activeTabId !== request.tab ||
+        !primaryComposerAvailable(cur) || getContextMenuRequest() || document.activeElement !== document.body) return;
+    if (request.notice !== undefined) {
+      toastStackRef.current?.querySelector<HTMLButtonElement>('[data-queue-undo="' + request.notice + '"]')?.focus();
+      return;
+    }
+    const strip = document.querySelector<HTMLElement>('[data-testid="followup-queue"]');
+    const edits = strip?.querySelectorAll<HTMLButtonElement>('ol:not([hidden]) [data-queue-edit]');
+    const control = edits?.[Math.min(request.index, edits.length - 1)] ??
+      strip?.querySelector<HTMLButtonElement>('.followup-queue-toggle') ??
+      document.querySelector<HTMLTextAreaElement>('.composer-input');
+    control?.focus();
+  }, [state.toasts, modalOpen]);
 
   const showingToasts = state.toasts.length > 0;
   useLayoutEffect(() => {
@@ -22143,7 +22295,7 @@ export function App() {
               fastArmed={state.fast?.status === 'armed'}
               fastBlocked={speedBlocked}
               onToggleFast={offersFast ? toggleFast : undefined}
-              historyCount={promptHistoryRef.current.length}
+              historyCount={(recallRows.current ?? historyEntries).length}
               historyCursor={state.historyCursor}
               historySignal={state.historyNavSignal}
               onHistoryNavigate={onHistoryNavigateStable}
@@ -23464,18 +23616,25 @@ export function App() {
                   type="button"
                   className="toast-action"
                   data-archive-action={toast.action.archive || undefined}
+                  data-queue-undo={toast.action.queueUndo ? toast.id : undefined}
                   data-terminal-link={toast.action.terminalLink ? toast.id : undefined}
                   aria-label={toast.action.ariaLabel ?? toast.action.label}
-                  disabled={toast.action.archive ? archiveBlocked(state)
+                  disabled={toast.action.queueUndo ? !queueRemovalAvailable(state)
+                    : toast.action.archive ? archiveBlocked(state)
                     : toast.action.windowUndo && (state.paletteOpen || !!windowActionBlocked(state))}
                   onMouseDown={toast.action.terminalLink ? event => event.preventDefault() : undefined}
                   onFocus={toast.action.terminalLink ? event => {
                     if (event.relatedTarget !== toast.action?.terminalLink?.anchor) dismissToast(toast.id);
                   } : undefined}
                   onBlur={toast.action.terminalLink ? () => dismissToast(toast.id) : undefined}
-                  onKeyDown={toast.action.terminalLink ? event => {
+                  onKeyDown={toast.action.terminalLink || toast.action.queueUndo ? event => {
                     if ((event.key === 'Enter' || event.key === ' ') &&
-                        (event.repeat || event.nativeEvent.isComposing)) event.preventDefault();
+                        (event.repeat || event.nativeEvent.isComposing || event.keyCode === 229)) event.preventDefault();
+                    if (toast.action?.queueUndo && event.key === 'Escape') {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      if (!event.repeat && !event.nativeEvent.isComposing && event.keyCode !== 229) dismissToast(toast.id);
+                    }
                   } : undefined}
                   onClick={toast.action.terminalLink ? event => {
                     if (event.isTrusted && event.button === 0) toast.action?.onClick();

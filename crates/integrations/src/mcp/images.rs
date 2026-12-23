@@ -27,7 +27,9 @@ const ALLOC: u64 = 48 * 1024 * 1024;
 const ATTEMPTS: usize = MAX_TOOL_RESULT_IMAGES * 2;
 static SLOTS: Semaphore = Semaphore::const_new(2);
 
-fn candidate(part: &Value) -> Option<(&'static str, ImageFormat, &str)> {
+type Candidate<'a> = (&'static str, ImageFormat, &'a str);
+
+fn candidate(part: &Value) -> Option<Candidate<'_>> {
     if !assistant_content(part) || app_part(part.as_object()?) {
         return None;
     }
@@ -46,6 +48,10 @@ fn candidate(part: &Value) -> Option<(&'static str, ImageFormat, &str)> {
         }
         _ => return None,
     };
+    media(block, payload)
+}
+
+fn media<'a>(block: &'a Value, payload: &str) -> Option<Candidate<'a>> {
     let mime = block["mimeType"].as_str()?;
     if mime.len() > 32 {
         return None;
@@ -70,9 +76,29 @@ pub(super) async fn collect(result: &Value) -> Vec<ToolResultImage> {
     };
     let candidates = content
         .iter()
-        .filter_map(candidate)
+        .enumerate()
+        .filter_map(|(index, part)| Some((index, candidate(part)?)))
         .take(ATTEMPTS)
         .collect::<Vec<_>>();
+    normalize(candidates)
+        .await
+        .into_iter()
+        .map(|(_, image)| image)
+        .collect()
+}
+
+/// Preserve the exact content index even if an earlier blob was rejected.
+/// Callers supply only assistant-visible parts in the bounded read projection.
+pub(super) async fn resource_stills(parts: Vec<(usize, &Value)>) -> Vec<(usize, ToolResultImage)> {
+    let candidates = parts
+        .into_iter()
+        .filter_map(|(index, part)| Some((index, media(part, "blob")?)))
+        .take(ATTEMPTS)
+        .collect();
+    normalize(candidates).await
+}
+
+async fn normalize(candidates: Vec<(usize, Candidate<'_>)>) -> Vec<(usize, ToolResultImage)> {
     if candidates.is_empty() {
         return Vec::new();
     }
@@ -83,7 +109,7 @@ pub(super) async fn collect(result: &Value) -> Vec<ToolResultImage> {
     // slot only until the current bounded decode returns.
     let items = candidates
         .into_iter()
-        .map(|(mime, format, text)| (mime, format, text.to_owned()))
+        .map(|(index, (mime, format, text))| (index, mime, format, text.to_owned()))
         .collect::<Vec<_>>();
     let stop = CancellationToken::new();
     let _guard = stop.clone().drop_guard();
@@ -91,7 +117,7 @@ pub(super) async fn collect(result: &Value) -> Vec<ToolResultImage> {
         let _slot = slot;
         let mut budget = MAX_TOOL_RESULT_TOTAL_IMAGE_BYTES;
         let mut images = Vec::new();
-        for (mime, format, text) in items {
+        for (index, mime, format, text) in items {
             if stop.is_cancelled() || images.len() >= MAX_TOOL_RESULT_IMAGES || budget == 0 {
                 break;
             }
@@ -99,10 +125,9 @@ pub(super) async fn collect(result: &Value) -> Vec<ToolResultImage> {
                 still(mime, format, &text, budget.min(MAX_TOOL_RESULT_IMAGE_BYTES))
             {
                 budget -= bytes.len();
-                images.push(ToolResultImage::new(
-                    normalized,
-                    encode_base64(&bytes),
-                    None,
+                images.push((
+                    index,
+                    ToolResultImage::new(normalized, encode_base64(&bytes), None),
                 ));
             }
         }

@@ -8,7 +8,7 @@ import type { AgentEvent, DraftCheckout, NewThreadSelection, WorkspaceSnapshot, 
 import { CHECKOUT_CHOICES_KEY, checkoutChoices, saveCheckoutChoice } from '../lib/worktreeChoice';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import { ACCESS_MODE_STORAGE_KEY, loadAccessModes } from '../lib/accessMode';
-import { DRAFTS_STORAGE_KEY, loadDrafts } from '../lib/drafts';
+import { DRAFTS_STORAGE_KEY, loadDrafts, savePromptHistory } from '../lib/drafts';
 import { FOLLOWUPS_STORAGE_KEY, loadQueueStore } from '../lib/followups';
 import { setFieldValue } from '../lib/fieldEdit';
 import { NEW_THREAD_DRAFT_STORAGE_KEY } from '../lib/newThreadDraft';
@@ -220,6 +220,32 @@ describe('completed move proposals in an active chat', () => {
 });
 
 describe('pending project drafts', () => {
+  it('returns to the original draft position when switching projects during a history preview', async () => {
+    const text = 'Private draft here. '.repeat(48);
+    saveWorkspaceDrafts({ entries: [alpha, bravo].map(workspace => ({ workspace, text })) });
+    savePromptHistory(['Recalled entry']);
+    await mount();
+    const arrow = (key: string) => act(async () => {
+      input().focus();
+      input().dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+    });
+    input().setSelectionRange(0, 0);
+    input().scrollTop = 78;
+    await arrow('ArrowUp');
+    expect(input().value).toBe('Recalled entry');
+    await project(bravo);
+    expect(input().value).toBe(text);
+    expect([input().selectionStart, input().scrollTop]).toEqual([text.length, 0]);
+    await arrow('ArrowDown');
+    expect(input().value).toBe(text);
+    await project(alpha);
+    expect(input().value).toBe(text);
+    expect([input().selectionStart, input().scrollTop]).toEqual([0, 78]);
+    await arrow('ArrowDown');
+    expect(input().value).toBe(text);
+    expectNoSideEffects();
+  });
+
   it('restores each blank project’s offsets and selection even with identical text', async () => {
     const multiline = 'draft line\n'.repeat(40);
     const original = { entries: [alpha, bravo].map((workspace) => ({ workspace, text: multiline })) };
@@ -332,6 +358,40 @@ describe('pending project drafts', () => {
     expect(resumed()?.getAttribute('aria-label')).toBe('Edit queued prompt 2');
     expect(draftAt(loadWorkspaceDrafts(), bravo)?.queue).toEqual(items('Bravo'));
     expect(JSON.stringify(localStorage)).not.toMatch(/Only for Alpha|Unexpected|Stale/);
+    expectNoSideEffects();
+  });
+
+  it('restores a cleared queue to this draft without replacing newer text or touching saved chat queues', async () => {
+    saveWorkspaceDrafts({ entries: [{ workspace: alpha, text: 'Initial draft', queue }, { workspace: bravo, queue }] });
+    await mount();
+    const foreign = JSON.stringify({ version: 1, queues: { ['session:' + SESSION_ID]: queue } });
+    localStorage.setItem(FOLLOWUPS_STORAGE_KEY, foreign);
+    await click('.followup-queue-clear');
+    expect(draftAt(loadWorkspaceDrafts(), alpha)?.queue).toBeUndefined();
+    await type('More recent words');
+    await click('[data-queue-undo]');
+    expect(draftAt(loadWorkspaceDrafts(), alpha)).toMatchObject({ text: 'More recent words', queue, held: true });
+    expect(input().value).toBe('More recent words');
+    await click('.followup-queue-remove');
+    await project(bravo);
+    expect(container.querySelector('[data-queue-undo]')).toBeNull();
+    expect(draftAt(loadWorkspaceDrafts(), bravo)?.queue).toEqual(queue);
+    await project(alpha);
+    expect(input().value).toBe('More recent words');
+    expect(queueView()).toBeNull();
+    expect(localStorage.getItem(FOLLOWUPS_STORAGE_KEY)).toBe(foreign);
+    expectNoSideEffects();
+  });
+
+  it('refuses a queue removal or undo over changed workspace draft storage', async () => {
+    saveWorkspaceDrafts({ entries: [{ workspace: alpha, queue }] });
+    await mount();
+    await click('.followup-queue-clear');
+    const newer = { workspace: alpha, text: 'Changed elsewhere' };
+    saveWorkspaceDrafts({ entries: [newer] });
+    await click('[data-queue-undo]');
+    expect(draftAt(loadWorkspaceDrafts(), alpha)).toEqual(newer);
+    expect(queueView()).toBeNull();
     expectNoSideEffects();
   });
 

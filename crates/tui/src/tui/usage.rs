@@ -11,7 +11,7 @@ use std::{
 };
 
 use opencode_core::{
-    agent::{context_tokens, AgentRunner, CompactionBudget},
+    agent::{context_tokens, AgentRunner, CompactionBudget, ContextEstimate},
     Message, MessagePart, ModelCatalog, ProviderKind, Role, TokenUsage,
 };
 use uuid::Uuid;
@@ -46,6 +46,9 @@ impl Profile {
 }
 
 struct Report {
+    // Estimated input categories are live only. Never infer them from a
+    // transcript or include them in the counters used for billing.
+    estimate: Option<Box<ContextEstimate>>,
     profile: Option<Profile>,
     usage: TokenUsage,
     cost: Option<f64>,
@@ -110,6 +113,7 @@ pub(super) struct Usage {
     pub(super) providers: usize,
     current: Option<Route>,
     reports: HashMap<Uuid, Report>,
+    pending_estimate: Option<(Uuid, Uuid, Box<ContextEstimate>)>,
     summaries: HashSet<Uuid>,
     latest: Latest,
     // Only tokens counted outside the raw provider input are added here.
@@ -152,6 +156,7 @@ impl Usage {
     }
 
     pub(super) fn changed(&mut self) {
+        self.clear_estimate();
         self.clear_rate();
         self.current = None;
         if matches!(self.latest, Latest::Reading(_)) {
@@ -164,6 +169,7 @@ impl Usage {
     }
 
     pub(super) fn compacted(&mut self, cutoff: Uuid) {
+        self.clear_estimate();
         if self.summaries.insert(cutoff) {
             self.clear_rate();
             self.latest = Latest::Compacted;
@@ -171,6 +177,7 @@ impl Usage {
     }
 
     pub(super) fn missed(&mut self) {
+        self.clear_estimate();
         self.partial = true;
         self.clear_rate();
         self.latest = Latest::Lagged;
@@ -180,6 +187,10 @@ impl Usage {
         if !self.has_report(id) {
             self.latest = Latest::Missing;
         }
+    }
+
+    pub(super) fn clear_estimate(&mut self) {
+        self.pending_estimate = None;
     }
 
     pub(super) fn has_report(&self, id: Uuid) -> bool {
@@ -269,6 +280,41 @@ impl AppState {
         self.usage.current = Some(route);
     }
 
+    // A report can be restored while a turn is active. Attach counters only
+    // to the new live reading, never to a replay or a duplicate step.
+    pub(super) fn stage_estimate(&mut self, owner: Uuid, id: Uuid, estimate: ContextEstimate) {
+        if self.session_id == Some(owner)
+            && !id.is_nil()
+            && self.busy
+            && !self.cancelling
+            && self.worker_parent.is_none()
+            && !self.usage.has_report(id)
+            && estimate.total() != 0
+        {
+            self.usage.pending_estimate = Some((owner, id, Box::new(estimate)));
+        }
+    }
+
+    pub(super) fn live_usage_step(&mut self, id: Uuid, model: &str, usage: TokenUsage, cost: f64) {
+        let pending = self.usage.pending_estimate.take();
+        if self.usage.has_report(id) {
+            return;
+        }
+        self.usage_step(id, model, usage, cost);
+        if let Some((owner, message, estimate)) = pending {
+            if self.session_id == Some(owner)
+                && id == message
+                && self.busy
+                && !self.cancelling
+                && self.worker_parent.is_none()
+            {
+                if let Some(report) = self.usage.reports.get_mut(&id) {
+                    report.estimate = Some(estimate);
+                }
+            }
+        }
+    }
+
     pub(super) fn usage_step(&mut self, id: Uuid, model: &str, usage: TokenUsage, cost: f64) {
         // The same step may arrive on the event bus just after a saved chat
         // was opened. Step numbers restart each turn, so only IDs are safe.
@@ -301,6 +347,7 @@ impl AppState {
         self.usage.reports.insert(
             id,
             Report {
+                estimate: None,
                 profile,
                 usage,
                 cost: valid_cost,
