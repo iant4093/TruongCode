@@ -110,8 +110,8 @@ pub(crate) fn take_response_from_payload(
 
 /// Build a reply when `value` is a server-initiated JSON-RPC request.
 ///
-/// Only `ping` is supported (answered with an empty result); any other server request is rejected
-/// with `-32601 Method not found`, since sampling/roots/elicitation are deliberately out of scope.
+/// Answer ping and reject any other server request not already handled by
+/// the transport (such as roots/list on an explicitly configured child).
 pub(crate) fn server_request_reply(value: &Value) -> Option<Value> {
     let method = value.get("method").and_then(Value::as_str)?;
     let id = value.get("id")?;

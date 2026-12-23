@@ -7601,38 +7601,132 @@ async fn terminal_question_shortcuts_keep_the_custom_answer_and_require_a_separa
     }
 }
 
+// On a forced full redraw, find the actual painted cell. Keep absolute
+// cursor positioning and display widths, ignoring only styling.
+fn tool_control(term: &mut Pty, rows: u16, cols: u16, label: &str) -> (u16, u16) {
+    let start = term.mark;
+    term.resize(rows, cols);
+    term.wait_for_draft_frame(label);
+    let frame = String::from_utf8_lossy(&term.bytes[start..term.mark]);
+    let (mut column, mut row) = (1usize, 1usize);
+    for sequence in frame.split("\x1b[").skip(1) {
+        let Some(i) = sequence.find(|c: char| ('@'..='~').contains(&c)) else {
+            continue;
+        };
+        let command = sequence.as_bytes()[i];
+        if command == b'H' {
+            let (y, x) = sequence[..i].split_once(';').unwrap();
+            row = y.parse().unwrap();
+            column = x.parse().unwrap();
+        }
+        let text = &sequence[i + 1..];
+        if let Some((prefix, _)) = text.split_once(label) {
+            column += ratatui::text::Span::raw(prefix).width();
+            assert!(column <= usize::from(cols) && row <= usize::from(rows));
+            return (column as u16, row as u16);
+        }
+        column += ratatui::text::Span::raw(text).width();
+    }
+    panic!("painted control missing: {label}")
+}
+
+#[test]
+fn terminal_grouped_tools_open_only_their_headers_by_pointer_or_keyboard() {
+    use opencode_core::MessagePart;
+    for mini in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root, url, &["--replay-limit", "20"])
+        } else {
+            Pty::launch_mode(root, url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let local = canonicalize_workspace(&paths.workspace_root).unwrap();
+        let session = db
+            .create_session(
+                &NewSession::new(normalize_path(&local), "fixture").with_title("CLICK_GROUP"),
+            )
+            .unwrap();
+        for (name, filename) in [("read", "DISCLOSE_FILE.rs"), ("glob", "DISCLOSE_MASK.rs")] {
+            for (role, part) in [
+                (
+                    Role::Assistant,
+                    MessagePart::tool_call(filename, name, serde_json::json!({"path":filename})),
+                ),
+                (
+                    Role::Tool,
+                    MessagePart::tool_result(
+                        filename,
+                        name,
+                        "ACTIVITY_PRIVATE_OUTPUT",
+                        false,
+                        false,
+                    ),
+                ),
+            ] {
+                let mut msg = Message::text(session.id, role, "", session.created_at);
+                msg.parts = vec![part];
+                db.append_message(&msg).unwrap();
+            }
+        }
+        let stored = db.load_messages(session.id).unwrap();
+        term.send(if mini { b"\x12" } else { b"\x0c" });
+        term.wait("sessions ·");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[200~CLICK_GROUP\x1b[201~");
+        term.wait("CLICK_GROUP");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        term.wait("\x1b[?25h");
+
+        let (x, y) = tool_control(&mut term, 30, 108, "▸ Explored");
+        term.send(format!("\x1b[<0;{x};{y}M").as_bytes());
+        term.wait("\x1b[?25h");
+        term.send(format!("\x1b[<32;{};{y}M\x1b[<0;{x};{y}ma", x + 3).as_bytes());
+        term.wait_for_draft_frame("a");
+        let (x, y) = tool_control(&mut term, 31, 109, "▸ Explored");
+        term.send(format!("\x1b[<0;{x};{y}M").as_bytes());
+        term.wait("\x1b[?25h");
+        let (x, y) = tool_control(&mut term, 32, 110, "▸ Explored");
+        term.send(format!("\x1b[<0;{x};{y}mb").as_bytes());
+        term.wait_for_draft_frame("b");
+        let (x, y) = tool_control(&mut term, 33, 111, "▸ Explored");
+        assert!(!String::from_utf8_lossy(&term.bytes[..term.mark]).contains("DISCLOSE_FILE"));
+        term.send(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m").as_bytes());
+        term.wait("DISCLOSE_FILE.rs");
+        term.wait_for_draft_frame("DISCLOSE_MASK.rs");
+        term.send(b"\x18k");
+        term.wait_for_draft_frame("▸");
+        let before = term.mark;
+        tool_control(&mut term, 34, 112, "▸ Explored");
+        let closed = String::from_utf8_lossy(&term.bytes[before..term.mark]);
+        assert!(closed.contains("ab") && !closed.contains("DISCLOSE_FILE"));
+        term.send(b"\x18k");
+        term.wait("DISCLOSE_FILE.rs");
+        term.wait_for_draft_frame("DISCLOSE_MASK.rs");
+        let before = term.mark;
+        tool_control(&mut term, 35, 113, "▸ Explored");
+        let resized = String::from_utf8_lossy(&term.bytes[before..term.mark]);
+        assert!(resized.contains("ab") && !resized.contains("DISCLOSE_FILE"));
+        term.shutdown();
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("ACTIVITY_PRIVATE_OUTPUT"));
+        let public = Pty::primary(&term.bytes);
+        for private in ["CLICK_GROUP", "DISCLOSE_FILE", "DISCLOSE_MASK", "Explored"] {
+            assert!(!public.contains(private));
+        }
+        assert_eq!(db.load_messages(session.id).unwrap(), stored);
+    }
+}
+
 #[test]
 fn terminal_tool_disclosure_and_clipped_inspection_follow_only_deliberate_clicks() {
     use opencode_core::MessagePart;
-
-    // On a forced full redraw, find the actual painted cell. Keep absolute
-    // cursor positioning and display widths, ignoring only styling.
-    fn control(term: &mut Pty, rows: u16, cols: u16, label: &str) -> (u16, u16) {
-        let start = term.mark;
-        term.resize(rows, cols);
-        term.wait_for_draft_frame(label);
-        let frame = String::from_utf8_lossy(&term.bytes[start..term.mark]);
-        let (mut column, mut row) = (1usize, 1usize);
-        for sequence in frame.split("\x1b[").skip(1) {
-            let Some(i) = sequence.find(|c: char| ('@'..='~').contains(&c)) else {
-                continue;
-            };
-            let command = sequence.as_bytes()[i];
-            if command == b'H' {
-                let (y, x) = sequence[..i].split_once(';').unwrap();
-                row = y.parse().unwrap();
-                column = x.parse().unwrap();
-            }
-            let text = &sequence[i + 1..];
-            if let Some((prefix, _)) = text.split_once(label) {
-                column += ratatui::text::Span::raw(prefix).width();
-                assert!(column <= usize::from(cols) && row <= usize::from(rows));
-                return (column as u16, row as u16);
-            }
-            column += ratatui::text::Span::raw(text).width();
-        }
-        panic!("painted control missing: {label}")
-    }
 
     for mini in [false, true] {
         let temp = tempfile::tempdir().unwrap();
@@ -7683,27 +7777,27 @@ fn terminal_tool_disclosure_and_clipped_inspection_follow_only_deliberate_clicks
         term.send(b"\r");
         term.wait("\x1b[?25h");
 
-        let (x, y) = control(&mut term, 57, 108, "▸");
+        let (x, y) = tool_control(&mut term, 57, 108, "▸");
         term.send(format!("\x1b[<0;{x};{y}M").as_bytes());
         term.wait("\x1b[?25h");
         term.send(format!("\x1b[<32;{};{y}M\x1b[<0;{x};{y}ma", x + 4).as_bytes());
         term.wait_for_draft_frame("a");
-        let (x, y) = control(&mut term, 58, 109, "▸");
+        let (x, y) = tool_control(&mut term, 58, 109, "▸");
         term.send(format!("\x1b[<0;{x};{y}M").as_bytes());
         term.wait("\x1b[?25h");
         term.send(format!("\x1b[<65;{x};{y}M\x1b[<0;{x};{y}mb").as_bytes());
         term.wait_for_draft_frame("b");
-        let (x, y) = control(&mut term, 59, 110, "▸");
+        let (x, y) = tool_control(&mut term, 59, 110, "▸");
         term.send(format!("\x1b[<0;{x};{y}M").as_bytes());
         term.wait("\x1b[?25h");
-        let (x, y) = control(&mut term, 60, 111, "▸");
+        let (x, y) = tool_control(&mut term, 60, 111, "▸");
         term.send(format!("\x1b[<0;{x};{y}mc").as_bytes());
         term.wait_for_draft_frame("c");
-        let (x, y) = control(&mut term, 61, 112, "▸");
+        let (x, y) = tool_control(&mut term, 61, 112, "▸");
         assert!(!String::from_utf8_lossy(&term.bytes[..term.mark]).contains("POINTER_FIRST"));
         term.send(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m").as_bytes());
         term.wait_for_draft_frame("POINTER_FIRST");
-        let (x, y) = control(&mut term, 62, 113, "Ctrl+X O inspect");
+        let (x, y) = tool_control(&mut term, 62, 113, "Ctrl+X O inspect");
         assert!(!String::from_utf8_lossy(&term.bytes[..term.mark]).contains("POINTER_LAST"));
         term.send(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m").as_bytes());
         term.wait("Tool output");
@@ -7711,11 +7805,11 @@ fn terminal_tool_disclosure_and_clipped_inspection_follow_only_deliberate_clicks
         term.wait("\x1b[?25l");
         term.send(b"\x1b");
         term.wait_for_draft_frame("abc");
-        let (x, y) = control(&mut term, 61, 112, "▾");
+        let (x, y) = tool_control(&mut term, 61, 112, "▾");
         term.send(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m").as_bytes());
         term.wait_for_draft_frame("▸");
         let before = term.mark;
-        control(&mut term, 60, 111, "▸");
+        tool_control(&mut term, 60, 111, "▸");
         let end = String::from_utf8_lossy(&term.bytes[before..term.mark]);
         assert!(end.contains("abc") && !end.contains("POINTER_FIRST"));
         term.shutdown();

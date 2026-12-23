@@ -564,6 +564,12 @@ pub struct McpServerSettingDto {
     pub command: String,
     /// Exact stdio arguments (empty for HTTP servers).
     pub args: Vec<String>,
+    /// Working directory from the global stdio registration only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// The local child may request its fixed directory over roots/list.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub share_cwd: bool,
     /// Exact HTTP URL (empty for stdio servers).
     pub url: String,
     /// Sorted names of configured environment variables — **never** values.

@@ -145,6 +145,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+U", "Undo the latest snapshot for this session"),
     ("Ctrl+O", "Toggle the selected (or latest) tool card"),
     ("Ctrl+X O", "Inspect visible tool output · / find"),
+    ("Ctrl+X K", "Open or close the visible tool group"),
     (
         "Up / Down",
         "Move by row, recall at edges or select tools",
@@ -1225,6 +1226,10 @@ impl AppState {
             KeyCode::Char('f' | 'F') => return self.review_fast(false),
             KeyCode::Char('i' | 'I') => return self.request_media(false),
             KeyCode::Char('o' | 'O') => return self.request_tool_output(),
+            KeyCode::Char('k' | 'K') if key.kind == KeyEventKind::Press => {
+                self.suppress_repeat = true;
+                return self.request_activity();
+            }
             KeyCode::Char('y' | 'Y') => return self.request_paste_image(false),
             KeyCode::Char(ch @ ('a' | 'A' | 'n' | 'N' | 'h' | 'H'))
                 if key.kind == KeyEventKind::Press =>

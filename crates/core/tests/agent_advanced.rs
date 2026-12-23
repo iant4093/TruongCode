@@ -6304,6 +6304,58 @@ mod background_explore {
     }
 
     #[tokio::test]
+    async fn checkpoint_keeps_the_ten_most_recent_workers_including_a_resumed_name() {
+        let child = Arc::new(ScriptedProvider::new(
+            (0..13).map(|_| answer("private answer")).collect(),
+        ));
+        let mut scripts:Vec<_>=(0..12).map(|i|call(&format!("start_{i}"),"subagent",
+            json!({"thread":format!("private_{i:02}"),"prompt":format!("inspect {i}"),"background":false}))).collect();
+        scripts.push(call(
+            "again",
+            "subagent",
+            json!({"thread":"private_00","resume":true,"prompt":"continue","background":false}),
+        ));
+        scripts.push(answer("parent answer"));
+        let mut h = harness(
+            Options::new(scripts)
+                .with_subagent(SubagentConfig::new(child, cheap_model()))
+                .with_permission_requester(Arc::new(Permissions::default())),
+        );
+        let initial = Message::text(h.session_id, Role::User, "old", 1);
+        let checkpoint = Message::new(
+            h.session_id,
+            Role::User,
+            vec![MessagePart::compaction("checkpoint", initial.id)],
+            2,
+        );
+        h.store.save_message(&initial).unwrap();
+        h.store.save_message(&checkpoint).unwrap();
+        let results = finish(&mut h).await;
+        assert_eq!(results.len(), 13);
+        assert!(results.iter().all(|row| !row.is_error), "{results:?}");
+        let children = h.store.created_sessions();
+        assert_eq!(children.len(), 12);
+        let calls = h.requests();
+        assert_eq!(calls.len(), 14);
+        let header = &calls[13].system_prompt;
+        let ids: Vec<_> = header
+            .lines()
+            .filter_map(|line| line.strip_prefix("Worker sessionID="))
+            .map(|row| Uuid::parse_str(row.strip_suffix(" (resumable)").unwrap()).unwrap())
+            .collect();
+        let expected: Vec<_> = std::iter::once(0)
+            .chain((3..12).rev())
+            .map(|index| children[index].id)
+            .collect();
+        assert_eq!(ids, expected);
+        assert!(header.contains("include_session_ids=true"));
+        assert!(!header.contains("private_"));
+        assert!(!header.contains("private answer"));
+        assert!(header.ends_with(&h.runner.config().system_prompt));
+        assert!(!calls[10].system_prompt.contains("include_session_ids=true"));
+    }
+
+    #[tokio::test]
     async fn checkpoint_reflects_running_then_resumable_child_without_saving_private_state() {
         let gate = Arc::new(Gate::default());
         let permissions = Arc::new(Permissions::default());

@@ -193,11 +193,220 @@ pub(super) struct Region {
     pub inspect: bool,
 }
 
+// A group may refer to completed cards and folded thoughts. A disclosure
+// enumerates headings only, never their results or the text of a thought.
+const MAX_ACTIVITY: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct GroupLine {
+    pub entry: usize,
+    pub ordinal: usize,
+    pub end: usize,
+    pub content: Rect,
+    pub cells: Rect,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ActivityTarget {
+    pub(super) screen: Size,
+    line: GroupLine,
+    owner: Identity,
+    epoch: u64,
+    stamp: u64,
+    display: TranscriptDisplay,
+    viewport: (Option<usize>, usize, usize),
+    opened: bool,
+}
+
+impl fmt::Debug for ActivityTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActivityTarget").finish_non_exhaustive()
+    }
+}
+
+impl ActivityTarget {
+    fn capture(state: &AppState, screen: Size, line: GroupLine) -> Option<Self> {
+        use opencode_core::agent::MAX_TOOL_IDENTITY_BYTES;
+        if !state.tab_idle()
+            || !state.bookmark_rows_valid
+            || state.worker_parent.is_some()
+            || state.quiet_mini()
+            || state.view.hide_tool_details
+            || !state.tabs.running.is_empty()
+            || state.stream_assistant.is_some()
+            || state.selected_tool.is_some()
+            || state.quit_armed
+            || state.debug.panel
+            || state.status_location().is_some()
+            || state.restored_review().is_some()
+            || line.end.checked_sub(line.entry)? > MAX_ACTIVITY
+        {
+            return None;
+        }
+        let owner = state.tabs.find(state.session_id?)?.identity();
+        let entries = state.transcript.get(line.entry..line.end)?;
+        let mut stamp = DefaultHasher::new();
+        let mut ids = std::collections::HashSet::new();
+        for (offset, entry) in entries.iter().enumerate() {
+            let index = line.entry + offset;
+            match entry {
+                TranscriptEntry::Tool(card) => {
+                    let message = card.message_id?;
+                    if message.is_nil()
+                        || state.paired_outputs.get(&index) != Some(&message)
+                        || card.call_id.is_empty()
+                        || card.call_id.len() > MAX_TOOL_IDENTITY_BYTES
+                        || card.name.len() > MAX_TOOL_IDENTITY_BYTES
+                        || card.expanded
+                        || card.is_error
+                        || card.status != ToolStatus::Completed
+                        || state.active_worker_at(index)
+                        || matches!(
+                            card.name.as_str(),
+                            "question" | "request_secret" | "task" | "subagent"
+                        )
+                        || !ids.insert((message, card.call_id.as_str()))
+                    {
+                        return None;
+                    }
+                    message.hash(&mut stamp);
+                    card.call_id.hash(&mut stamp);
+                    card.name.hash(&mut stamp);
+                    card.argument_label.hash(&mut stamp);
+                }
+                TranscriptEntry::Reasoning { message_id, .. } if !state.view.thought_visible() => {
+                    message_id.hash(&mut stamp);
+                }
+                _ => return None,
+            }
+        }
+        if ids.is_empty() {
+            return None;
+        }
+        state.workspace_root.hash(&mut stamp);
+        state.transcript.len().hash(&mut stamp);
+        state.mini_replay.hash(&mut stamp);
+        state.mode.as_str().hash(&mut stamp);
+        state.active_agent.hash(&mut stamp);
+        state.displayed_model().hash(&mut stamp);
+        let opened = state
+            .open_activity
+            .as_ref()
+            .is_some_and(|current| current.line.entry == line.entry);
+        Some(Self {
+            screen,
+            line,
+            owner,
+            epoch: state.transcript_epoch,
+            stamp: stamp.finish(),
+            display: state.view,
+            viewport: (state.viewport_entry, state.viewport_line, state.scroll_back),
+            opened,
+        })
+    }
+
+    fn fresh(&self, state: &AppState) -> bool {
+        state.overlay.is_none() && !state.selection.active()
+            && Self::capture(state,self.screen,self.line).as_ref()==Some(self)
+            && state.activity_group(self.line.entry,self.line.ordinal).is_some_and(|group|group.end==self.line.end)
+            // A previously separate leading card could have finished after
+            // the frame. Do not open just the old suffix of a merged group.
+            && self.line.entry.checked_sub(1).is_none_or(|before|state
+                .activity_group(before,self.line.ordinal.saturating_sub(1))
+                .is_none_or(|previous|previous.end<=self.line.entry))
+    }
+
+    pub(super) fn covers(
+        &self,
+        state: &AppState,
+        screen: Size,
+        content: Rect,
+        entry: usize,
+        ordinal: usize,
+        end: usize,
+    ) -> bool {
+        if self.screen != screen
+            || self.line.content != content
+            || self.line.entry != entry
+            || self.line.ordinal != ordinal
+            || self.line.end != end
+        {
+            return false;
+        }
+        // Scrolling the revealed rows should not close the group. Keep the
+        // viewport and old toggle state out of the open group's identity.
+        Self::capture(state, screen, self.line).is_some_and(|mut current| {
+            current.viewport = self.viewport;
+            current.opened = self.opened;
+            current == *self
+        })
+    }
+
+    pub(super) fn toggle(self, state: &mut AppState) -> bool {
+        if state.activity_target.take().as_deref() != Some(&self) || !self.fresh(state) {
+            return false;
+        }
+        // A collapsed group shares one line for all its members. Keep the
+        // first row anchored when the old top referred to its final member.
+        let range = self.line.entry..self.line.end;
+        if state
+            .viewport_entry
+            .is_some_and(|index| range.contains(&index))
+        {
+            state.viewport_entry = Some(self.line.entry);
+            state.viewport_line = 0;
+        }
+        state.follow_latest = false;
+        state.tool_pointer = None;
+        state.output_target = None;
+        state.open_activity = (!self.opened).then(|| Box::new(self));
+        true
+    }
+}
+
+impl AppState {
+    pub(super) fn close_activity(&mut self) {
+        self.activity_target = None;
+        self.open_activity = None;
+    }
+
+    pub(super) fn request_activity(&mut self) -> Vec<Effect> {
+        if let Some(target) = self
+            .activity_target
+            .as_ref()
+            .filter(|target| target.fresh(self))
+        {
+            return vec![Effect::ToggleActivity(target.clone())];
+        }
+        self.push_notice(
+            NoticeKind::Info,
+            "Show a finished Explored or Activity group to toggle its headings.",
+        );
+        Vec::new()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum Target {
+    Tool(Source, bool),
+    Group(ActivityTarget),
+}
+
+impl Target {
+    fn fresh(&self, state: &AppState) -> bool {
+        match self {
+            Self::Tool(source, inspect) => source.card(state).is_some_and(|card| {
+                !state.active_worker_at(source.entry) && (*inspect || card.images.is_empty())
+            }),
+            Self::Group(target) => target.fresh(state),
+        }
+    }
+}
+
 #[derive(PartialEq, Eq)]
 struct Hit {
     cells: Rect,
-    inspect: bool,
-    source: Source,
+    target: Target,
 }
 
 struct Press {
@@ -229,7 +438,41 @@ impl Pointer {
             && state.restored_review().is_none()
     }
 
-    pub(super) fn paint(state: &AppState, screen: Size, regions: Vec<Region>) -> Option<Box<Self>> {
+    pub(super) fn bind(
+        state: &mut AppState,
+        screen: Size,
+        regions: Vec<Region>,
+        groups: Vec<GroupLine>,
+    ) {
+        let mut pointer = Self::paint(state, screen, regions);
+        if !groups.is_empty() && !state.selection.active() {
+            let clickable = Self::available(state);
+            for line in groups.into_iter().rev().take(MAX_ACTIVITY) {
+                let Some(target) = ActivityTarget::capture(state, screen, line) else {
+                    continue;
+                };
+                if state.activity_target.is_none() || target.opened {
+                    state.activity_target = Some(Box::new(target.clone()));
+                }
+                if clickable {
+                    let map = pointer.get_or_insert_with(|| {
+                        Box::new(Self {
+                            screen,
+                            hits: Vec::new(),
+                            press: None,
+                        })
+                    });
+                    map.hits.push(Hit {
+                        cells: line.cells,
+                        target: Target::Group(target),
+                    });
+                }
+            }
+        }
+        state.tool_pointer = pointer;
+    }
+
+    fn paint(state: &AppState, screen: Size, regions: Vec<Region>) -> Option<Box<Self>> {
         if !Self::available(state) || regions.is_empty() {
             return None;
         }
@@ -261,8 +504,7 @@ impl Pointer {
             remaining -= size;
             hits.push(Hit {
                 cells: region.cells,
-                inspect: region.inspect,
-                source,
+                target: Target::Tool(source, region.inspect),
             });
         }
         (!hits.is_empty()).then(|| {
@@ -301,7 +543,7 @@ impl Pointer {
         let Some(index) = self
             .hits
             .iter()
-            .position(|h| h.cells.contains(point.into()) && h.source.card(state).is_some())
+            .position(|h| h.cells.contains(point.into()) && h.target.fresh(state))
         else {
             return false;
         };
@@ -318,7 +560,7 @@ impl Pointer {
         state: &AppState,
         point: (u16, u16),
         owner: &Arc<()>,
-    ) -> Option<(Source, bool)> {
+    ) -> Option<Target> {
         let press = self.press.take()?;
         if !Self::available(state)
             || press.point != point
@@ -327,14 +569,7 @@ impl Pointer {
             return None;
         }
         let hit = self.hits.get(press.index)?;
-        if !hit.cells.contains(point.into()) || state.active_worker_at(hit.source.entry) {
-            return None;
-        }
-        let card = hit.source.card(state)?;
-        if !hit.inspect && !card.images.is_empty() {
-            return None;
-        }
-        Some((hit.source.clone(), hit.inspect))
+        (hit.cells.contains(point.into()) && hit.target.fresh(state)).then(|| hit.target.clone())
     }
 }
 

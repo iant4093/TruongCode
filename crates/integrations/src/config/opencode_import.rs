@@ -434,6 +434,8 @@ fn parse_server_entry(name: &str, value: &Value) -> Result<ImportedMcpServer, St
         args: Vec::new(),
         env: BTreeMap::new(),
         cwd: None,
+        // Importing a command never opts into sharing a directory.
+        share_cwd: false,
         url: None,
         headers: BTreeMap::new(),
         enabled,

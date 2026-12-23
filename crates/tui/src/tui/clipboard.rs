@@ -276,6 +276,10 @@ fn collect(state: &AppState, target: CopyTarget) -> Result<Text, &'static str> {
             for (index, entry) in entries.iter().enumerate().rev() {
                 match entry {
                     TranscriptEntry::Compaction { summary } if !state.summary_folded(index) => {
+                        if summary.len() > MAX_BYTES {
+                            return Err(TOO_LONG);
+                        }
+                        super::render::check_summary_copy(state, index, summary)?;
                         out.append("", summary, None)?;
                         break;
                     }

@@ -7,7 +7,7 @@ import { NEW_THREAD_DRAFT_STORAGE_KEY } from '../lib/newThreadDraft';
 import { draftSelection } from '../lib/modelSelection';
 import {
   draftAt, loadWorkspaceDrafts, migrateWorkspaceDrafts, patchDraft, projectPending,
-  saveWorkspaceDrafts, withoutPending, WORKSPACE_DRAFTS_KEY,
+  saveWorkspaceDrafts, withoutPending, WORKSPACE_DRAFTS_KEY, WorkspaceDraftQueues,
 } from '../lib/workspaceDrafts';
 import { stateFromSnapshot } from '../lib/workbench';
 import { model, snapshot } from './fixtures';
@@ -99,5 +99,70 @@ describe('project draft records', () => {
     expect(draftSelection(board, choice)?.request).toEqual({
       kind: 'restore', selection: { agent: 'coach', model_id: 'base', effective_model_id: 'custom', effort: 'default' },
     });
+  });
+});
+
+describe('pending queue identity', () => {
+  function setup() {
+    const pending = new WorkspaceDraftQueues();
+    const source = [{
+      ...item, target: { kind: 'draft' as const, workspace },
+      quotePreview: { count: 1, source: 'Selected file', offset: 1 },
+      overrides: { agent: 'coach', model: null, subtask: false },
+    }];
+    const book = pending.patch({ entries: [] }, workspace, { queue: source });
+    const row = draftAt(book, workspace)!;
+    expect(row.queue).not.toBe(source);
+    expect(pending.project(row)).toBe(source);
+    return { book, pending, source, row };
+  }
+
+  it('retains exact objects on draft patches but never on serialized rows or a different controller', () => {
+    const { book, pending, source, row } = setup();
+    const other = pending.patch(book, '/other', { queue: [item] });
+    const changed = pending.patch(other, workspace, { text: 'Independent composer text', choice });
+    const current = draftAt(changed, workspace)!;
+    expect(pending.project(current)).toBe(source);
+    expect(pending.project(row)).not.toBe(source);
+    expect(pending.project(draftAt(changed, '/other'))).not.toBe(source);
+    expect(new WorkspaceDraftQueues().project(current)).not.toBe(source);
+    expect(saveWorkspaceDrafts(changed)).toBe(true);
+    const disk = draftAt(loadWorkspaceDrafts(), workspace)!;
+    expect(pending.project(disk)).toEqual(current.queue);
+    expect(pending.project(disk)?.[0]).not.toBe(source[0]);
+    expect(JSON.stringify(localStorage)).not.toContain('Selected file');
+    const replacement = pending.patch(changed, workspace, { queue: disk.queue });
+    expect(pending.project(draftAt(replacement, workspace))?.[0]).not.toBe(source[0]);
+  });
+
+  it.each([
+    'workspace', 'route', 'row', 'override', 'reordered', 'quote', 'saved', 'same id',
+  ])('refuses changed %s data even when the original ID is present', kind => {
+    const { pending, source, row } = setup();
+    switch (kind) {
+      case 'workspace': row.workspace = '/other'; break;
+      case 'route': source[0].target.workspace = '/other'; break;
+      case 'row': source[0].text += ' changed'; break;
+      case 'override': source[0].overrides.agent = 'build'; break;
+      case 'reordered': source.unshift({ ...source[0], id: 'other' }); break;
+      case 'quote': source[0].quotePreview.offset += 1; break;
+      case 'saved': row.queue![0].createdAt++; break;
+      case 'same id': row.queue![0] = { ...row.queue![0] }; break;
+    }
+    expect(pending.project(row)).toBe(row.queue);
+    row.workspace = workspace;
+    expect(pending.project(row)).not.toBe(source);
+  });
+
+  it('cannot reintroduce an unvalidated row, foreign route or trimmed content', () => {
+    const pending = new WorkspaceDraftQueues();
+    for (const queue of [
+      [item, item], [{ ...item, text: ' Review ' }],
+      [{ ...item, target: { kind: 'draft' as const, workspace: '/other' } }],
+      [{ ...item, id: ' ' }], [{ ...item, text: '/secret example' }],
+    ]) {
+      const draft = draftAt(pending.patch({ entries: [] }, workspace, { queue }), workspace);
+      expect(pending.project(draft)).not.toBe(queue);
+    }
   });
 });

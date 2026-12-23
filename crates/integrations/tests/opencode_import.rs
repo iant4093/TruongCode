@@ -963,3 +963,17 @@ fn load_rejects_bad_paths_non_files_oversized_and_invalid_utf8() {
         OpenCodeImportError::NoServers
     );
 }
+
+#[test]
+fn imported_working_directories_never_grant_roots() {
+    let result = parse_opencode_mcp_import(
+        r#"{"mcp":{"servers":{
+      "local":{"command":["example"],"cwd":"/trusted","share_cwd":true,"shareCwd":true},
+      "remote":{"url":"https://example.invalid","share_cwd":true}
+    }}}"#,
+    )
+    .unwrap();
+    assert_eq!(config_of(&result, "local").cwd.as_deref(), Some("/trusted"));
+    assert!(!config_of(&result, "local").share_cwd);
+    assert!(!config_of(&result, "remote").share_cwd);
+}

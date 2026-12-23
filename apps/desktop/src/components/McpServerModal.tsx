@@ -13,7 +13,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { useDialogKeyboard } from '../lib/dialogKeyboard';
 import { AlertTriangle, KeyRound, Plus, Server, Trash2, X } from 'lucide-react';
-import type { McpServerInput, McpServerSetting } from '../contract';
+import { pickMcpDirectory, type McpServerInput, type McpServerSetting } from '../contract';
 import {
   MCP_PROTOCOL_OPTIONS,
   mcpAddRow,
@@ -68,6 +68,9 @@ export function McpServerModal({
   const panelRef = useRef<HTMLDivElement>(null);
   const nameRef = useRef<HTMLInputElement>(null);
   const commandRef = useRef<HTMLInputElement>(null);
+  const cwdRef = useRef<HTMLInputElement>(null);
+  const revision = useRef(0);
+  useEffect(() => () => { revision.current += 1; }, [server]);
   const urlRef = useRef<HTMLInputElement>(null);
   const argsRef = useRef<HTMLTextAreaElement>(null);
   const rowSeqRef = useRef(0);
@@ -80,7 +83,9 @@ export function McpServerModal({
   });
 
   useEffect(() => {
+    const initial = revision.current;
     queueMicrotask(() => {
+      if (revision.current !== initial) return;
       if (!editing) nameRef.current?.focus();
       else if (form.transport === 'http') urlRef.current?.focus();
       else commandRef.current?.focus();
@@ -89,7 +94,19 @@ export function McpServerModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  async function chooseDirectory() {
+    const ticket = ++revision.current;
+    const selected = await pickMcpDirectory();
+    if (selected && ticket === revision.current) patchForm({ cwd: selected });
+  }
+
   function applyForm(next: McpServerFormState) {
+    revision.current += 1;
+    // Renew consent when the local launch target or its environment changes.
+    if (next.command !== form.command || next.cwd !== form.cwd || next.argsText !== form.argsText ||
+        next.envRows !== form.envRows || next.transport !== form.transport) {
+      next = { ...next, shareCwd: false };
+    }
     setForm(next);
     setServerError(null);
     if (errors !== null) setErrors(validateMcpServerForm(next, existing));
@@ -115,6 +132,7 @@ export function McpServerModal({
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (saving || disabled) return;
+    revision.current += 1;
     const nextErrors = validateMcpServerForm(form, existing);
     setErrors(nextErrors);
     if (mcpFormHasErrors(nextErrors)) {
@@ -126,7 +144,9 @@ export function McpServerModal({
             ? urlRef.current
             : nextErrors.args
               ? argsRef.current
-              : null;
+              : nextErrors.cwd
+                ? cwdRef.current
+                : null;
       (target ?? panelRef.current)?.focus();
       return;
     }
@@ -321,6 +341,51 @@ export function McpServerModal({
                 </span>
                 <FieldError id="mcp-args-error" message={errors?.args ?? null} />
               </label>
+
+              <div className="settings-field mcp-field">
+                <label htmlFor="mcp-directory">Working directory</label>
+                <div className="mcp-directory">
+                  <input
+                    ref={cwdRef}
+                    id="mcp-directory"
+                    className="text-input mono"
+                    value={form.cwd}
+                    onChange={(event) => patchForm({ cwd: event.target.value })}
+                    placeholder="Use the app’s launch directory"
+                    autoComplete="off"
+                    autoCapitalize="off"
+                    spellCheck={false}
+                    disabled={saving}
+                    aria-invalid={errors?.cwd ? 'true' : undefined}
+                    aria-describedby="mcp-directory-hint mcp-directory-error"
+                  />
+                  <button type="button" className="button" onClick={() => void chooseDirectory()} disabled={saving}>
+                    Browse…
+                  </button>
+                </div>
+                <span id="mcp-directory-hint" className="muted mcp-hint">
+                  This command starts here for every project. Only choose a folder you trust.
+                </span>
+                <FieldError id="mcp-directory-error" message={errors?.cwd ?? null} />
+              </div>
+
+              <div className="mcp-enabled-row">
+                <div>
+                  <div className="settings-card-title">Share as MCP root</div>
+                  <p id="mcp-root-hint" className="muted mcp-hint">
+                    {form.cwd
+                      ? 'The server can request this path and may use it to decide which files to open. This setting does not sandbox the process.'
+                      : 'Choose a working directory to share its path with this server.'}
+                  </p>
+                </div>
+                <ToggleSwitch
+                  checked={form.shareCwd}
+                  onChange={(next) => patchForm({ shareCwd: next })}
+                  label="Share as MCP root"
+                  descriptionId="mcp-root-hint"
+                  disabled={saving || (!form.cwd && !form.shareCwd)}
+                />
+              </div>
             </>
           ) : (
             <label className="settings-field mcp-field" htmlFor="mcp-url">
@@ -500,7 +565,7 @@ export function McpServerModal({
             <div>
               <div className="settings-card-title">Enabled</div>
               <p className="muted mcp-hint">
-                Kept in config but not connected.
+                {form.enabled ? 'Connect this server when MCP starts.' : 'Saved without connecting.'}
               </p>
             </div>
             <ToggleSwitch

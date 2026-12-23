@@ -164,6 +164,7 @@ impl Drop for PendingGuard<'_> {
 
 /// Stdio JSON-RPC transport over a spawned child process.
 pub(crate) struct StdioTransport {
+    root: Option<Arc<super::roots::Root>>,
     cancellations: mpsc::Sender<u64>,
     shared: Arc<StdioShared>,
     child: StdMutex<Option<ServerChild>>,
@@ -189,6 +190,18 @@ impl StdioTransport {
             .as_deref()
             .filter(|value| !value.is_empty())
             .map(std::path::Path::new);
+        let root = if config.share_cwd {
+            Some(Arc::new(
+                cwd.and_then(super::roots::Root::open)
+                    .ok_or_else(|| McpError::InvalidConfig {
+                        server: server.to_owned(),
+                        message: "Sharing requires a direct, accessible local working directory."
+                            .to_owned(),
+                    })?,
+            ))
+        } else {
+            None
+        };
         let mut child = crate::child_command::spawn(command, &config.args, &config.env, cwd)
             .map_err(|error| McpError::Spawn {
                 server: server.to_owned(),
@@ -259,6 +272,7 @@ impl StdioTransport {
         });
 
         // Read stdout lines and dispatch JSON-RPC responses to waiting request futures.
+        let reader_root = root.clone();
         let reader_shared = shared.clone();
         let reader_task = tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
@@ -289,7 +303,11 @@ impl StdioTransport {
                             other => vec![other],
                         };
                         for candidate in candidates {
-                            if let Some(reply) = protocol::server_request_reply(candidate) {
+                            if let Some(reply) = reader_root
+                                .as_ref()
+                                .and_then(|root| root.reply(candidate))
+                                .or_else(|| protocol::server_request_reply(candidate))
+                            {
                                 if let Err(error) = reader_shared.write_value(&reply).await {
                                     tracing::debug!(
                                         target: "opencode_integrations::mcp",
@@ -310,6 +328,11 @@ impl StdioTransport {
                                 if let Some(handler) = handler {
                                     handler(notification);
                                 }
+                                continue;
+                            }
+                            // A malformed request is still not a response. Never
+                            // remove a waiter just because its ID collides.
+                            if candidate.get("method").is_some() {
                                 continue;
                             }
                             let Some(id) = protocol::response_id(candidate) else {
@@ -337,6 +360,7 @@ impl StdioTransport {
         });
 
         Ok(Self {
+            root,
             cancellations,
             shared,
             child: StdMutex::new(Some(child)),
@@ -426,14 +450,8 @@ impl Drop for StdioTransport {
     }
 }
 
-#[async_trait]
-impl RpcTransport for StdioTransport {
-    async fn request(
-        &self,
-        method: &str,
-        params: Option<Value>,
-        _schema: Option<&Value>,
-    ) -> Result<Value, McpError> {
+impl StdioTransport {
+    async fn exchange(&self, method: &str, params: &mut Option<Value>) -> Result<Value, McpError> {
         if self.shared.closed.load(Ordering::SeqCst) {
             return Err(self.shared.transport_closed("transport is closed"));
         }
@@ -445,11 +463,12 @@ impl RpcTransport for StdioTransport {
             id,
             sent: None,
         };
-        let message = protocol::request_message(id, method, params);
+        let mut message = protocol::request_message(id, method, params.take());
         if let Err(error) = self.shared.write_value(&message).await {
             self.shared.fail_pending(&error.to_string());
             return Err(error);
         }
+        *params = message.as_object_mut().and_then(|m| m.remove("params"));
         if method != "initialize" {
             guard.sent = Some(&self.cancellations);
         }
@@ -460,10 +479,53 @@ impl RpcTransport for StdioTransport {
                 .transport_closed(format!("connection closed before `{method}` completed"))),
         }
     }
+}
+
+#[async_trait]
+impl RpcTransport for StdioTransport {
+    async fn request(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        _schema: Option<&Value>,
+    ) -> Result<Value, McpError> {
+        let mut params = params;
+        let Some(root) = self.root.as_ref() else {
+            return self.exchange(method, &mut params).await;
+        };
+        if method == "initialize" {
+            if let Some(body) = params.as_mut() {
+                body["capabilities"]["roots"] = serde_json::json!({});
+            }
+        } else if let Some(body) = params
+            .as_mut()
+            .filter(|p| super::modern::is_modern_params(p))
+        {
+            body["_meta"]["io.modelcontextprotocol/clientCapabilities"]["roots"] =
+                serde_json::json!({});
+            let result = self.exchange(method, &mut params).await?;
+            // A second input request is returned to the normal policy check,
+            // never recursed through the local roots responder.
+            if !root.resume(
+                params
+                    .as_mut()
+                    .ok_or_else(|| McpError::Protocol("Missing MCP parameters".into()))?,
+                &result,
+            )? {
+                return Ok(result);
+            }
+        }
+        self.exchange(method, &mut params).await
+    }
 
     async fn notify(&self, method: &str, params: Option<Value>) -> Result<(), McpError> {
         if self.shared.closed.load(Ordering::SeqCst) {
             return Err(self.shared.transport_closed("transport is closed"));
+        }
+        if method == "notifications/initialized" {
+            if let Some(root) = &self.root {
+                root.initialized();
+            }
         }
         let message = protocol::notification_message(method, params);
         self.shared.write_value(&message).await

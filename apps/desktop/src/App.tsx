@@ -778,6 +778,7 @@ import {
   type DraftContent,
   type DraftChoice,
   type WorkspaceDraft,
+  WorkspaceDraftQueues,
 } from './lib/workspaceDrafts';
 import {
   draftSessionIdsFromDrafts,
@@ -2334,6 +2335,7 @@ export function App() {
   useEffect(() => () => keyboardTab.current?.load.cancel(), []);
   const [draftBook, setDraftBook] = useState(() => loadWorkspaceDrafts());
   const draftBookRef = useRef(draftBook);
+  const [draftQueues] = useState(() => new WorkspaceDraftQueues());
   const [draftStorageFailed, setDraftStorageFailed] = useState(false);
   useEffect(() => { migrateWorkspaceDrafts(draftBookRef.current); }, []);
 
@@ -2346,7 +2348,7 @@ export function App() {
 
   function rememberDraft(patch: Partial<Omit<WorkspaceDraft, 'workspace'>>, workspace = ref.current.board.workspacePath) {
     if ('text' in patch) composerScroll.forget(workspace, null);
-    commitDraftBook(patchDraft(draftBookRef.current, workspace, patch));
+    commitDraftBook(draftQueues.patch(draftBookRef.current, workspace, patch));
   }
 
   const newThreadMeta = draftAt(draftBook, state.board.workspacePath)?.choice ?? null;
@@ -2600,7 +2602,7 @@ export function App() {
       const pending = draftAt(draftBookRef.current, workspace);
       draftsRef.current = projectPending(draftsRef.current, pending?.text);
       setDraftsRevision((revision) => revision + 1);
-      queuesRef.current = projectPending(queuesRef.current, pending?.queue);
+      queuesRef.current = projectPending(queuesRef.current, draftQueues.project(pending));
       setQueues(queuesRef.current);
       heldQueuesRef.current.delete(NEW_THREAD_QUEUE_KEY);
       if (pending?.held) heldQueuesRef.current.add(NEW_THREAD_QUEUE_KEY);
@@ -3435,10 +3437,11 @@ export function App() {
         if (parked && ref.current.board.workspacePath !== first.workspace &&
             draftAt(draftBookRef.current, first.workspace) === parked) {
           if (parked.text) persistDraftForSession(id, parked.text);
-          if (parked.queue) {
+          const parkedQueue = draftQueues.project(parked);
+          if (parkedQueue) {
             const previous = queuesRef.current;
-            const moved = migrateNewThreadQueue(projectPending(previous, parked.queue), id, destination);
-            queueEdits.adopt(parked.queue, queueForSession(moved.store, id), destination);
+            const moved = migrateNewThreadQueue(projectPending(previous, parkedQueue), id, destination);
+            queueEdits.adopt(parkedQueue, queueForSession(moved.store, id), destination);
             commitQueues(projectPending(moved.store, previous.new));
           }
           rememberDraft({ text: undefined, choice: undefined, queue: undefined, access: undefined }, first.workspace);

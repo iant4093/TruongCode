@@ -326,3 +326,139 @@ async fn copy_chat_uses_only_explicitly_open_long_prompts() {
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+async fn retype_copy(host: &mut Host) -> Option<String> {
+    // Copy authorization was consumed by the refused attempt. Reopening a
+    // summary cannot confer authority on the old command.
+    assert_eq!(host.state.composer.text(), "/copy");
+    assert_eq!(copy(host, "").await, None);
+    host.state.composer.clear();
+    copy(host, "/copy").await
+}
+
+#[tokio::test]
+async fn summary_copy_refuses_unpainted_tail_until_expanded_in_both_layouts() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        if mini {
+            host.state.mini_replay = Some(18);
+        }
+        host.state
+            .transcript
+            .push(reply(Uuid::new_v4(), "Older visible answer"));
+        let index = host.state.transcript.len();
+        let summary = format!("{}HIDDEN_TAIL", "visible line\n".repeat(16));
+        host.state.transcript.push(TranscriptEntry::Compaction {
+            summary: summary.clone(),
+        });
+        let preview = fork_picker::draw(&mut host, 96, 38);
+        assert!(preview.contains("more summary lines") && !preview.contains("HIDDEN_TAIL"));
+        assert!(host.state.summary_preview(index));
+        let copied = copy(&mut host, "/copy").await;
+        assert_eq!(copied, None);
+        assert_eq!(host.state.composer.text(), "/copy");
+        let prompt = fork_picker::draw(&mut host, 96, 38);
+        assert!(
+            prompt.contains("Ctrl+X C") && !prompt.contains("HIDDEN_TAIL"),
+            "{prompt}"
+        );
+        host_key(&mut host, KeyCode::Char('x'), KeyModifiers::CONTROL).await;
+        host_key_plain(&mut host, KeyCode::Char('c')).await;
+        assert!(!host.state.summary_preview(index) && !host.state.summary_folded(index));
+        assert!(fork_picker::draw(&mut host, 96, 38).contains("HIDDEN_TAIL"));
+        assert_eq!(retype_copy(&mut host).await, Some(summary));
+        assert!(host.state.composer.is_empty());
+        assert_eq!(
+            copy(&mut host, "/copy chat").await.as_deref(),
+            Some("## Assistant\n\nOlder visible answer")
+        );
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn summary_copy_measures_wrapped_rows_and_waits_for_a_new_frame_on_resize() {
+    let provider = MockAnthropic::start().await;
+    for source in [false, true] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        let summary = format!("{}EDGE", "森林".repeat(142));
+        host.state.view.markdown_source = source;
+        host.state.transcript.push(TranscriptEntry::Compaction {
+            summary: summary.clone(),
+        });
+        let wide = fork_picker::draw(&mut host, 112, 36);
+        assert!(wide.contains("EDGE") && !wide.contains("more summary lines"));
+        assert_eq!(
+            copy(&mut host, "/copy").await.as_deref(),
+            Some(summary.as_str())
+        );
+        host_type(&mut host, "/copy").await;
+        let target = effect(&mut host, enter()).unwrap();
+        host.handle_terminal_event(Event::Resize(31, 36)).await;
+        assert_eq!(deliver(&mut host, enter(), target).await, None);
+        let narrow = fork_picker::draw(&mut host, 31, 36);
+        assert!(!narrow.contains("EDGE"), "{narrow}");
+        assert_eq!(retype_copy(&mut host).await, None);
+        let blocked = fork_picker::draw(&mut host, 31, 36);
+        assert!(blocked.contains("Ctrl+X C"), "{blocked}");
+        assert!(
+            matches!(host.state.transcript.last(), Some(TranscriptEntry::Notice{kind:NoticeKind::Warning,text}) if text.starts_with("Ctrl+X C") && text.contains("retype /copy"))
+        );
+        host.handle_terminal_event(Event::Resize(112, 36)).await;
+        assert!(fork_picker::draw(&mut host, 112, 36).contains("EDGE"));
+        assert_eq!(
+            retype_copy(&mut host).await.as_deref(),
+            Some(summary.as_str())
+        );
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn summary_copy_checks_horizontal_diff_clipping_and_keeps_short_source_and_credential_checks()
+{
+    use crate::tui::display::DiffWrap;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.view.diff_wrap = DiffWrap::Off;
+    for text in [
+        "short",
+        "~~~diff\n+ valid…\n~~~",
+        "**emphasis**",
+        "~~~diff\n+ visible\n~~~",
+        "plain\n\n~~~rust\nfn main() {}\n~~~",
+    ] {
+        host.state.transcript.push(TranscriptEntry::Compaction {
+            summary: text.to_owned(),
+        });
+        let _ = fork_picker::draw(&mut host, 76, 34);
+        assert_eq!(copy(&mut host, "/copy").await.as_deref(), Some(text));
+    }
+    let summary = format!("~~~diff\n+ {}TAIL_MARKER\n~~~", "x".repeat(94));
+    host.state.transcript.push(TranscriptEntry::Compaction {
+        summary: summary.clone(),
+    });
+    let clipped = fork_picker::draw(&mut host, 76, 34);
+    assert!(!clipped.contains("TAIL_MARKER") && !clipped.contains("more summary lines"));
+    assert_eq!(copy(&mut host, "/copy").await, None);
+    assert!(fork_picker::draw(&mut host, 76, 34).contains("diff wrapping"));
+    host.state.view.diff_wrap = DiffWrap::Column;
+    assert!(fork_picker::draw(&mut host, 76, 34).contains("TAIL_MARKER"));
+    assert_eq!(
+        retype_copy(&mut host).await.as_deref(),
+        Some(summary.as_str())
+    );
+    host.state.transcript.push(TranscriptEntry::Compaction {
+        summary: "tui-test-key".into(),
+    });
+    let _ = fork_picker::draw(&mut host, 76, 34);
+    assert_eq!(copy(&mut host, "/copy").await, None);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

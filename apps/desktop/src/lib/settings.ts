@@ -587,6 +587,10 @@ export interface McpServerFormState {
   transport: McpTransport;
   protocol: McpProtocol | undefined;
   command: string;
+  cwd: string;
+  originalCwd: string;
+  shareCwd: boolean;
+  originalShareCwd: boolean;
   /** One argument per line. */
   argsText: string;
   url: string;
@@ -614,6 +618,7 @@ export interface McpServerFormState {
 export interface McpFormErrors {
   name: string | null;
   command: string | null;
+  cwd?: string;
   url: string | null;
   args: string | null;
   env: string | null;
@@ -653,6 +658,10 @@ export function mcpFormFromServer(server?: McpServerSetting | null): McpServerFo
       protocol: 'auto',
       command: '',
       argsText: '',
+      cwd: '',
+      originalCwd: '',
+      shareCwd: false,
+      originalShareCwd: false,
       url: '',
       envRows: [],
       headerRows: [],
@@ -672,6 +681,10 @@ export function mcpFormFromServer(server?: McpServerSetting | null): McpServerFo
     transport: server.transport,
     protocol: server.protocol,
     command: server.command,
+    cwd: server.cwd ?? '',
+    originalCwd: server.cwd ?? '',
+    shareCwd: server.share_cwd === true,
+    originalShareCwd: server.share_cwd === true,
     argsText: server.args.join('\n'),
     url: server.url,
     envRows: server.env_keys.map((key, index) => ({
@@ -881,6 +894,11 @@ export function validateMcpServerForm(
     } else if (CONTROL_CHARS.test(command)) {
       errors.command = 'The command cannot contain control characters.';
     }
+    if (form.cwd.length > 2048 || CONTROL_CHARS.test(form.cwd) || form.cwd !== form.cwd.trim()) {
+      errors.cwd = 'Use at most 2048 characters, without control characters or outer spaces.';
+    } else if (form.shareCwd && !/^(?:\/(?!\/)|[A-Za-z]:[\\/])/.test(form.cwd)) {
+      errors.cwd = 'Choose an absolute local folder to share.';
+    }
     const args = splitMcpArgs(form.argsText);
     if (args.length > MCP_ARGS_MAX) {
       errors.args = `Add at most ${MCP_ARGS_MAX} arguments per server.`;
@@ -953,6 +971,8 @@ export function mcpServerInputFromForm(form: McpServerFormState): McpServerInput
     transport: form.transport,
     ...(form.protocol === undefined ? {} : { protocol: form.protocol }),
     command: stdio ? form.command.trim() : '',
+    ...(stdio && (form.cwd || form.originalCwd) ? { cwd: form.cwd } : {}),
+    ...(stdio && (form.shareCwd || form.originalShareCwd) ? { shareCwd: form.shareCwd } : {}),
     args: stdio ? splitMcpArgs(form.argsText) : [],
     url: stdio ? '' : form.url.trim(),
     env: stdio ? rowsToInput(form.envRows) : [],

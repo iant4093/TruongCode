@@ -7572,6 +7572,7 @@ fn mcp_http_input(
         remove_header_keys: Vec::new(),
         enabled,
         cwd: None,
+        share_cwd: None,
         oauth: None,
     }
 }

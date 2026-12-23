@@ -930,6 +930,7 @@ impl AppState {
     }
 
     fn view_changed(&mut self, option: Setting) {
+        self.close_activity();
         if option == Setting::FoldPrompts {
             self.clear_prompt_folds();
         }

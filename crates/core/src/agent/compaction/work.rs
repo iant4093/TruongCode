@@ -6,7 +6,8 @@ use crate::agent::{cwd::StepDirectory, subagent::SUBAGENT_TOOL_NAME, view, Agent
 use crate::{background_shells, AgentMode, CompletionRequest, Role};
 use uuid::Uuid;
 
-const MAX_WORKERS: usize = 12;
+const MAX_WORKERS: usize = 20;
+const MAX_RESUMABLE: usize = 10;
 
 impl AgentRunner {
     pub(in crate::agent) fn describe_checkpoint_work(
@@ -36,10 +37,17 @@ impl AgentRunner {
             if let Some(workers) = &self.checkpoint_workers {
                 let ctx = self.step_context(assistant_id, String::new(), mode, directory);
                 let rows = workers.checkpoint_threads(&ctx);
+                let mut idle = 0;
                 for (id, status) in rows.iter().take(MAX_WORKERS) {
+                    if *status == "resumable" {
+                        if idle == MAX_RESUMABLE {
+                            break;
+                        }
+                        idle += 1;
+                    }
                     lines.push(format!("Worker sessionID={id} ({status})"));
                 }
-                if rows.len() > MAX_WORKERS {
+                if rows.len() > lines.len() {
                     lines.push(
                         "For more workers, list subagents with include_session_ids=true."
                             .to_owned(),

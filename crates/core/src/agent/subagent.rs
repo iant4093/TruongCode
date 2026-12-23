@@ -424,6 +424,8 @@ impl AgentTarget {
 /// A follow-up can only use a completed child created by this live tool.
 /// The model supplies a local label, never an arbitrary stored session ID.
 struct CompletedChild {
+    /// Monotonic order for process-local bindings, including resumed names.
+    completed: std::time::Instant,
     id: Uuid,
     parent: Uuid,
     workspace: PathBuf,
@@ -1471,21 +1473,29 @@ impl SubagentTool {
             resolver.completed(ctx)?
         } else {
             let slots = self.threads.lock().unwrap_or_else(|e| e.into_inner());
-            slots
+            let mut rows: Vec<_> = slots
                 .iter()
                 .filter_map(|(label, slot)| {
                     let state = slot.try_lock().ok()?;
                     let child = state.as_ref()?;
                     (child.parent == ctx.session_id && child.workspace == ctx.workspace_root).then(
-                        || super::ChildThreadSummary {
-                            session_id: child.id,
-                            label: label.clone(),
-                            agent: child.agent.name().to_owned(),
-                            model: child.model.clone(),
+                        || {
+                            (
+                                child.completed,
+                                super::ChildThreadSummary {
+                                    session_id: child.id,
+                                    label: label.clone(),
+                                    agent: child.agent.name().to_owned(),
+                                    model: child.model.clone(),
+                                },
+                            )
                         },
                     )
                 })
-                .collect()
+                .collect();
+            drop(slots);
+            rows.sort_unstable_by_key(|(when, child)| (std::cmp::Reverse(*when), child.session_id));
+            rows.into_iter().map(|(_, child)| child).collect()
         })
     }
 
@@ -1505,8 +1515,9 @@ impl SubagentTool {
     /// user-chosen labels, prompts or routes to the system prompt.
     pub(super) fn checkpoint_threads(&self, ctx: &ToolContext) -> Vec<(Uuid, &'static str)> {
         use super::delegation::State;
-        let mut ready = self.completed(ctx).unwrap_or_default();
-        ready.sort_unstable_by_key(|row| row.session_id);
+        // The built-in resolvers return newest completions first. UUID order
+        // has no relationship to the worker the parent just consulted.
+        let ready = self.completed(ctx).unwrap_or_default();
         let mut rows = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut accept = |id: Uuid| !id.is_nil() && id != ctx.session_id && seen.insert(id);
@@ -1530,6 +1541,7 @@ impl SubagentTool {
                 }
             }
         }
+        rows.sort_by_key(|(_, status)| *status != "running");
         // The durable binding may already be complete while the background
         // result is waiting to be collected. The live entry takes precedence.
         for row in ready {
@@ -1719,6 +1731,7 @@ impl SubagentTool {
         let agent = agent.clone();
         Ok(super::ChildThreadClaim::new(existing, move |outcome| {
             *slot = outcome.map(|(id, _)| CompletedChild {
+                completed: std::time::Instant::now(),
                 id,
                 parent,
                 workspace,

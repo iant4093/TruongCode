@@ -187,6 +187,8 @@ pub enum PinSource {
 pub enum Effect {
     /// Review one completed tool result identified in a painted viewport.
     InspectToolOutput(Box<super::tool_output::Source>),
+    /// Toggle just the collapsed headings of a painted activity group.
+    ToggleActivity(Box<super::tool_output::ActivityTarget>),
     /// Revalidate both sides before switching or closing an open session.
     Tab { session: Uuid, action: TabAction },
     /// Browse this chat's fork links or visit the last displayed selection.
@@ -2253,6 +2255,7 @@ pub struct AppState {
     /// Resolve a logical message against the next frame's wrapped lines.
     pub(super) find_focus: Option<super::find::Focus>,
     pub(super) transcript_width: usize,
+    pub(super) summary_reflow_pending: bool,
     pub(super) pending_jump: Option<usize>,
     pub(super) navigation_cursor: Option<usize>,
     /// First entry in the rendered viewport, used after manual scrolling.
@@ -2277,6 +2280,8 @@ pub struct AppState {
     /// Selected tool-card ordinal, if any.
     pub selected_tool: Option<usize>,
     pub(super) output_target: Option<Box<super::tool_output::Source>>,
+    pub(super) activity_target: Option<Box<super::tool_output::ActivityTarget>>,
+    pub(super) open_activity: Option<Box<super::tool_output::ActivityTarget>>,
     pub(super) tool_pointer: Option<Box<super::tool_output::Pointer>>,
     /// Active popup/overlay.
     pub overlay: Overlay,
@@ -2530,6 +2535,7 @@ impl AppState {
             follow_latest: true,
             find_focus: None,
             transcript_width: 1,
+            summary_reflow_pending: false,
             pending_jump: None,
             navigation_cursor: None,
             viewport_entry: None,
@@ -2544,6 +2550,8 @@ impl AppState {
             interrupted_leader: None,
             selected_tool: None,
             output_target: None,
+            activity_target: None,
+            open_activity: None,
             tool_pointer: None,
             overlay: Overlay::None,
             pending_permission: None,
@@ -2914,6 +2922,7 @@ impl AppState {
         self.paired_outputs.clear();
         self.active_launches.clear();
         self.output_target = None;
+        self.close_activity();
         self.tool_pointer = None;
         self.restored_rows.clear();
         self.bookmark_rows_valid = true;

@@ -114,6 +114,68 @@ export function patchDraft(
   return { ...book, entries: entries.slice(-MAX_DRAFT_ENTRIES) };
 }
 
+// Each draft patch revalidates its queue for persistence. Associate that
+// exact in-memory result with the live objects used by the inline editor.
+// A deserialized book has no such association, even if its data is equal.
+type QueueLink = {
+  workspace: string;
+  queue: QueuedPrompt[];
+  saved: QueuedPrompt[];
+  unchanged: (() => boolean)[];
+};
+
+function routing(row: QueuedPrompt) {
+  return JSON.stringify([row.target, row.overrides]);
+}
+
+/** Snapshot by reference for the long strings. Only short metadata is encoded. */
+function linkRow(workspace: string, source: QueuedPrompt[], saved: QueuedPrompt[], i: number) {
+  const live = source[i];
+  const copy = saved[i];
+  if (live.target && (live.target.kind !== 'draft' || live.target.workspace !== workspace)) return;
+  const { id, text, createdAt } = live;
+  const route = routing(live);
+  const extra = JSON.stringify([live.inPlace, live.quotePreview]);
+  const same = (row: QueuedPrompt) => row.id === id && row.text === text &&
+    row.createdAt === createdAt && routing(row) === route;
+  if (!same(copy)) return;
+  return () => live === source[i] && copy === saved[i] && same(live) && same(copy) &&
+    JSON.stringify([live.inPlace, live.quotePreview]) === extra;
+}
+
+export class WorkspaceDraftQueues {
+  private readonly links = new WeakMap<WorkspaceDraft, QueueLink>();
+
+  project(draft: WorkspaceDraft | undefined): QueuedPrompt[] | undefined {
+    if (!draft) return;
+    const link = this.links.get(draft);
+    if (!link) return draft.queue;
+    if (link.workspace === draft.workspace && link.saved === draft.queue &&
+        link.unchanged.length === draft.queue.length && link.queue.length === draft.queue.length &&
+        link.unchanged.every(valid => valid())) return link.queue;
+    this.links.delete(draft);
+    return draft.queue;
+  }
+
+  patch(book: DraftBook, workspace: string, patch: Partial<Omit<WorkspaceDraft, 'workspace'>>) {
+    const previous = draftAt(book, workspace);
+    const queue = 'queue' in patch ? patch.queue : this.project(previous);
+    const next = patchDraft(book, workspace, patch);
+    if (previous) this.links.delete(previous);
+    const draft = draftAt(next, workspace);
+    if (queue && draft?.queue && queue.length === draft.queue.length) {
+      const unchanged: QueueLink['unchanged'] = [];
+      for (let i = 0; i < queue.length; i++) {
+        const valid = linkRow(workspace, queue, draft.queue, i);
+        if (!valid) return next;
+        unchanged.push(valid);
+      }
+      this.links.set(draft, { workspace, queue, saved: draft.queue, unchanged });
+    }
+    return next;
+  }
+}
+
 export function withoutPending<T>(source: Record<string, T>): Record<string, T> {
   if (!Object.hasOwn(source, 'new')) return source;
   const result = { ...source };

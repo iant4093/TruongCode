@@ -271,7 +271,7 @@ impl SqliteRepository {
 
 // Automatic compaction can append a user-role summary after the final
 // assistant. No other later message, even an empty one, is safe to resume.
-const VERIFIED: &str = "SELECT t.label,t.agent,t.model,t.lease,t.parent,t.workspace,t.child FROM child_threads t
+const VERIFIED: &str = "SELECT t.label,t.agent,t.model,t.lease,t.parent,t.workspace,t.child,t.updated_at,t.caller FROM child_threads t
              JOIN sessions s ON s.id=t.child AND s.workspace_path=t.workspace AND s.parent_id=t.parent
              JOIN messages a ON a.id=t.answer AND a.session_id=t.child AND a.role='assistant'
              WHERE t.parent<>t.child
@@ -303,7 +303,8 @@ impl SqliteRepository {
             "SELECT label,agent,model,child FROM ({VERIFIED})
              WHERE parent=?1 AND workspace=?2 AND lease IS NULL
              AND EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND workspace_path=?2)
-             ORDER BY label LIMIT ?3"
+             ORDER BY updated_at DESC,
+                (SELECT seq FROM messages WHERE id=caller) DESC, label LIMIT ?3"
         ))?;
         let names = query.query_map(params![parent.to_string(), workspace, MAX_NAMES], |row| {
             let raw: String = row.get(3)?;
@@ -657,6 +658,74 @@ mod tests {
         let lease = exact(child).unwrap();
         assert_eq!(lease.existing, Some(child));
         assert!(exact(child).is_none());
+    }
+
+    #[test]
+    fn newest_verified_completion_precedes_older_names_and_breaks_ties_by_caller() {
+        let db = SqliteRepository::open_in_memory().unwrap();
+        let parent = session(&db, None, "/project");
+        let mut ids = Vec::new();
+        let mut callers = Vec::new();
+        for label in ["middle", "alpha", "zulu"] {
+            let caller = turn(&db, parent);
+            let lease = db
+                .reserve_thread(
+                    parent,
+                    caller,
+                    "/project",
+                    (label, None),
+                    ("explore", None, None),
+                    false,
+                )
+                .unwrap()
+                .unwrap();
+            let child = session(&db, Some(parent), "/project");
+            let answer = turn(&db, child);
+            assert!(db
+                .finish_thread(&lease.token, Some((child, answer)))
+                .unwrap());
+            ids.push(child);
+            callers.push(caller);
+        }
+        let names = || {
+            db.completed_names(parent, "/project")
+                .unwrap()
+                .into_iter()
+                .map(|row| row.label)
+                .collect::<Vec<_>>()
+        };
+        db.lock()
+            .unwrap()
+            .execute("UPDATE child_threads SET updated_at=9", [])
+            .unwrap();
+        assert_eq!(names(), ["zulu", "alpha", "middle"]);
+        // Completion order, not launch time, wins across distinct timestamps.
+        db.lock()
+            .unwrap()
+            .execute(
+                "UPDATE child_threads SET updated_at=10 WHERE label='middle'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(names(), ["middle", "zulu", "alpha"]);
+        let lease = db
+            .reserve_thread(
+                parent,
+                callers[1],
+                "/project",
+                ("alpha", Some(ids[1])),
+                ("explore", None, None),
+                true,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(names(), ["middle", "zulu"]);
+        assert!(db
+            .finish_thread(&lease.token, Some((ids[1], turn(&db, ids[1]))))
+            .unwrap());
+        assert_eq!(names(), ["alpha", "middle", "zulu"]);
+        turn(&db, ids[1]);
+        assert_eq!(names(), ["middle", "zulu"]);
     }
 
     #[test]

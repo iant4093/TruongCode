@@ -28,6 +28,9 @@ pub struct McpAddArgs {
     /// Probe for stateless MCP, require that revision, or use legacy sessions.
     #[arg(long, value_parser = ["auto", "2026-07-28", "legacy"], default_value = "auto")]
     protocol: String,
+    /// Share this registration directory as the local server's fixed MCP root in every workspace.
+    #[arg(long)]
+    share_cwd: bool,
     /// Streamable HTTP endpoint.
     #[arg(long, value_name = "URL")]
     url: Option<String>,
@@ -77,6 +80,9 @@ fn prepare(args: &McpAddArgs) -> Result<McpServerConfig, CliError> {
     if !args.global {
         return Err(error("MCP registration requires --global."));
     }
+    if args.share_cwd && args.url.is_some() {
+        return Err(error("Only local commands can use --share-cwd."));
+    }
     let mut entry = match (&args.url, args.command.is_empty()) {
         (Some(url), true) if args.env.is_empty() => json!({
             "type":"remote", "url":url, "headers":pairs(&args.header,true)?, "enabled":!args.disabled
@@ -92,7 +98,7 @@ fn prepare(args: &McpAddArgs) -> Result<McpServerConfig, CliError> {
             }
             // A script, module, or config path can be embedded in any argument.
             // Pin the directory once instead of trying to interpret the argv.
-            let cwd = if args.command.len() > 1 {
+            let cwd = if args.command.len() > 1 || args.share_cwd {
                 let directory = runtime::current_workspace_root()
                     .map_err(|_| error("Could not resolve the registration directory."))?;
                 let text = directory.to_str()
@@ -130,6 +136,18 @@ fn prepare(args: &McpAddArgs) -> Result<McpServerConfig, CliError> {
             return Err(error("Invalid command or argument."));
         }
         config.args = argv.to_vec();
+        if args.share_cwd {
+            if !config
+                .cwd
+                .as_deref()
+                .is_some_and(|cwd| McpServerConfig::can_share_cwd(Path::new(cwd)))
+            {
+                return Err(error(
+                    "Choose a direct, accessible local directory to share.",
+                ));
+            }
+            config.share_cwd = true;
+        }
     }
     Ok(config)
 }

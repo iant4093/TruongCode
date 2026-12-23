@@ -25,7 +25,11 @@ pub(super) fn params(mut params: Value) -> Value {
 }
 
 pub(super) fn is_modern(message: &Value) -> bool {
-    message["params"]["_meta"][VERSION] == MODERN_PROTOCOL_VERSION
+    is_modern_params(&message["params"])
+}
+
+pub(super) fn is_modern_params(params: &Value) -> bool {
+    params["_meta"][VERSION] == MODERN_PROTOCOL_VERSION
 }
 
 pub(super) fn check_discovery(result: &Value) -> Result<(), McpError> {

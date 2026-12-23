@@ -366,6 +366,15 @@ pub fn mcp_server_settings(table: &toml::Table) -> Vec<McpServerSettingDto> {
             enabled,
             command: if http { String::new() } else { command },
             args: if http { Vec::new() } else { args },
+            cwd: if http {
+                None
+            } else {
+                entry
+                    .get("cwd")
+                    .and_then(toml::Value::as_str)
+                    .map(str::to_owned)
+            },
+            share_cwd: !http && entry.get("share_cwd").and_then(toml::Value::as_bool) == Some(true),
             url: if http { url } else { String::new() },
             env_keys: if http { Vec::new() } else { env_keys },
             header_keys: if http { header_keys } else { Vec::new() },
@@ -656,10 +665,12 @@ pub struct McpServerInput {
     pub remove_header_keys: Vec<String>,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
-    /// Optional stdio working directory (T29: persisted for imported servers;
-    /// the add/edit form omits it, and an edit preserves the existing value).
+    /// Missing preserves a legacy registration. Empty removes it.
     #[serde(default)]
     pub cwd: Option<String>,
+    /// Only a reviewed local server can request directory sharing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_cwd: Option<bool>,
     /// OAuth settings for a remote server (T67). `None` preserves the existing
     /// `oauth` key on edit (the form can omit OAuth entirely); a `Some` input
     /// replaces the listed fields and keeps omitted/blank-secret values.
@@ -1201,16 +1212,17 @@ fn prepare_mcp_server(
             if !args.is_empty() {
                 entry.insert("args".to_owned(), toml::Value::Array(args));
             }
-            // T29: an imported server may carry a `cwd`. The add/edit form
-            // does not expose it, so editing such a server preserves the
-            // existing value instead of silently dropping it.
-            let cwd = match input
-                .cwd
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-            {
-                Some(value) => Some(value.to_owned()),
+            let cwd = match input.cwd.as_deref() {
+                Some(text) => {
+                    validate_mcp_cwd(text)?;
+                    if !text.is_empty() && text != text.trim() {
+                        return Err(
+                            "Remove leading and trailing spaces from the working directory."
+                                .to_owned(),
+                        );
+                    }
+                    (!text.is_empty()).then(|| text.to_owned())
+                }
                 None => existing_entry
                     .and_then(|entry| entry.get("cwd"))
                     .and_then(toml::Value::as_str)
@@ -1238,8 +1250,41 @@ fn prepare_mcp_server(
                     ),
                 );
             }
+            // An older client may preserve the choice for an unchanged local
+            // command. Never transfer a grant to a changed command, directory
+            // or environment without deliberate renewal.
+            let retain = existing_entry.is_some_and(|old| {
+                old.get("share_cwd").and_then(toml::Value::as_bool) == Some(true)
+                    && old
+                        .get("transport")
+                        .and_then(toml::Value::as_str)
+                        .is_none_or(|kind| kind == "stdio")
+                    && ["command", "args", "cwd", "env"]
+                        .iter()
+                        .all(|key| old.get(*key) == entry.get(*key))
+            });
+            if input.share_cwd.unwrap_or(retain) {
+                if input.share_cwd == Some(true) && input.cwd.is_none() {
+                    return Err("Confirm the directory to share with this local server.".to_owned());
+                }
+                let valid = entry
+                    .get("cwd")
+                    .and_then(toml::Value::as_str)
+                    .is_some_and(|text| {
+                        opencode_integrations::mcp::McpServerConfig::can_share_cwd(
+                            std::path::Path::new(text),
+                        )
+                    });
+                if !valid {
+                    return Err("Sharing requires an accessible absolute local folder without links. Choose the folder again.".to_owned());
+                }
+                entry.insert("share_cwd".to_owned(), toml::Value::Boolean(true));
+            }
         }
         "http" => {
+            if input.share_cwd == Some(true) {
+                return Err("Only a local server can share its working directory.".to_owned());
+            }
             let url = validate_mcp_url(&input.url)?;
             entry.insert("url".to_owned(), toml::Value::String(url));
             let existing = existing_mcp_entries(existing_entry, "headers")?;
@@ -2593,6 +2638,7 @@ command = "demo"
             remove_header_keys: Vec::new(),
             enabled: true,
             cwd: None,
+            share_cwd: None,
             oauth: None,
         }
     }
@@ -2612,6 +2658,7 @@ command = "demo"
             remove_header_keys: Vec::new(),
             enabled: true,
             cwd: None,
+            share_cwd: None,
             oauth: None,
         }
     }
@@ -2620,6 +2667,68 @@ command = "demo"
         let mut next = target.clone();
         next.original_name = Some(target.name.clone());
         next
+    }
+
+    #[test]
+    fn stdio_root_requires_explicit_review_and_preserves_only_the_same_local_launch() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().canonicalize().unwrap();
+        let cwd = path.to_str().unwrap();
+        #[cfg(windows)]
+        let cwd = cwd.strip_prefix(r"\\?\").unwrap_or(cwd);
+        let mut parsed = table("");
+        let mut add = stdio_input("tool", "example", &["start"]);
+        add.cwd = Some(cwd.to_owned());
+        add.share_cwd = Some(true);
+        apply_mcp_server(&mut parsed, &add).unwrap();
+        let row = mcp_server_settings(&parsed).remove(0);
+        assert_eq!(row.cwd.as_deref(), Some(cwd));
+        assert!(row.share_cwd);
+        let enabled = serde_json::to_value(&row).unwrap();
+        assert_eq!(enabled["cwd"], cwd);
+        assert_eq!(enabled["share_cwd"], true);
+        assert!(!row.summary.contains(cwd));
+        let registered = parsed.clone();
+        let mut older = edit(&add);
+        older.cwd = None;
+        older.share_cwd = None;
+        older.enabled = false;
+        apply_mcp_server(&mut parsed, &older).unwrap();
+        assert!(mcp_server_settings(&parsed)[0].share_cwd);
+        older.command = "other".to_owned();
+        apply_mcp_server(&mut parsed, &older).unwrap();
+        assert!(!mcp_server_settings(&parsed)[0].share_cwd);
+        assert_eq!(mcp_server_settings(&parsed)[0].cwd.as_deref(), Some(cwd));
+
+        let mut off = edit(&add);
+        off.share_cwd = Some(false);
+        let mut stored = registered.clone();
+        apply_mcp_server(&mut stored, &off).unwrap();
+        assert_eq!(mcp_server_settings(&stored)[0].cwd.as_deref(), Some(cwd));
+        assert!(!mcp_server_settings(&stored)[0].share_cwd);
+        let disabled = serde_json::to_value(&mcp_server_settings(&stored)[0]).unwrap();
+        assert_eq!(disabled["cwd"], cwd);
+        assert!(disabled.get("share_cwd").is_none());
+        off.cwd = Some(String::new());
+        apply_mcp_server(&mut stored, &off).unwrap();
+        assert_eq!(mcp_server_settings(&stored)[0].cwd, None);
+
+        for path in [
+            None,
+            Some("".to_owned()),
+            Some("relative-sensitive".to_owned()),
+        ] {
+            let mut bad = edit(&add);
+            bad.cwd = path;
+            let mut saved = registered.clone();
+            assert!(!apply_mcp_server(&mut saved, &bad)
+                .unwrap_err()
+                .contains("sensitive"));
+            assert_eq!(saved, registered);
+        }
+        let mut remote = http_input("other", "https://example.invalid");
+        remote.share_cwd = Some(true);
+        assert!(apply_mcp_server(&mut parsed, &remote).is_err());
     }
 
     fn sample_config() -> toml::Table {
@@ -3299,6 +3408,7 @@ headers = { Authorization = "Bearer other-secret" }
             remove_header_keys: Vec::new(),
             enabled: false,
             cwd: Some("/work/imported".to_owned()),
+            share_cwd: None,
 
             oauth: None,
         };
@@ -3407,6 +3517,7 @@ headers = { Authorization = "Bearer other-secret" }
             remove_header_keys: Vec::new(),
             enabled: true,
             cwd: Some("/ignored/for-http".to_owned()),
+            share_cwd: None,
 
             oauth: None,
         };
@@ -3451,6 +3562,7 @@ headers = { Authorization = "Bearer other-secret" }
             remove_header_keys: Vec::new(),
             enabled: true,
             cwd: None,
+            share_cwd: None,
 
             oauth: None,
         };
@@ -3527,6 +3639,7 @@ cwd = "/work/imported"
             remove_header_keys: Vec::new(),
             enabled: true,
             cwd: None,
+            share_cwd: None,
 
             oauth: None,
         };
@@ -3565,6 +3678,7 @@ cwd = "/work/imported"
             remove_header_keys: Vec::new(),
             enabled: true,
             cwd: None,
+            share_cwd: None,
 
             oauth: None,
         };

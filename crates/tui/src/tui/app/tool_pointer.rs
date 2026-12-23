@@ -2,10 +2,19 @@
 //! selection, approval prompts and image activation take precedence.
 
 use super::{Guard, Host, NoticeKind};
-use crate::tui::tool_output::Pointer;
+use crate::tui::tool_output::{ActivityTarget, Pointer, Target};
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
 impl Host {
+    pub(super) fn toggle_activity(&mut self, target: ActivityTarget) {
+        if !self.owns_tool_output() || !target.toggle(&mut self.state) {
+            self.state.close_activity();
+            self.state.push_notice(
+                NoticeKind::Info,
+                "That tool group changed or is unavailable.",
+            );
+        }
+    }
     pub(super) fn tool_click(&mut self, mut pointer: Box<Pointer>, mouse: MouseEvent) -> bool {
         let point = (mouse.column, mouse.row);
         if mouse.modifiers.is_empty() {
@@ -17,9 +26,16 @@ impl Host {
                     return true;
                 }
                 MouseEventKind::Up(MouseButton::Left) => {
-                    if let Some((source, inspect)) =
-                        pointer.release(&self.state, point, &self.checkout_owner)
+                    if let Some(target) = pointer.release(&self.state, point, &self.checkout_owner)
                     {
+                        let (source, inspect) = match target {
+                            Target::Group(header) => {
+                                self.state.activity_target = Some(Box::new(header.clone()));
+                                self.toggle_activity(header);
+                                return true;
+                            }
+                            Target::Tool(source, inspect) => (source, inspect),
+                        };
                         if inspect {
                             // Reuse the exact keyboard owner, size, credential and
                             // one-shot pairing checks for the visible shortcut.

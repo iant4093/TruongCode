@@ -4,6 +4,7 @@ import type { WorkspaceFileContent } from '../contract';
 import { splitFileLines } from '../lib/files';
 import { searchFile, type FileFindPosition } from '../lib/fileSearch';
 import { indexMarkdown, type MarkdownIndex } from '../lib/markdownFind';
+import { indexMermaid, type MermaidSurface } from '../lib/mermaidFind';
 import { officePosition, type OfficeIndex } from '../lib/officeFind';
 import { indexTable, tablePosition, type TableFindScope } from '../lib/tableFind';
 import { stepFindIndex } from '../lib/find';
@@ -16,10 +17,10 @@ import type { FileTabControls } from './FileTabsBar';
 type Preview = () => HTMLElement | null;
 
 /** One document view owns its query. Source searches original lines.
- * Preview searches rendered Markdown, HTML Reader, decoded Office text or visible table cells. */
+ * Preview searches rendered Markdown, HTML Reader, diagram labels, Office text or visible table cells. */
 export function useFileFind(
   file: WorkspaceFileContent | null, tabs?: FileTabControls, preview?: Preview, office?: OfficeIndex | null,
-  table?: TableFindScope | null,
+  table?: TableFindScope | null, diagram?: MermaidSurface | null,
 ) {
   const isMac = tabs?.isMac ?? detectMacPlatform();
   const bindings = useMemo(() => effectiveKeymap(tabs?.overrides ?? {}, isMac), [tabs?.overrides, isMac]);
@@ -30,8 +31,8 @@ export function useFileFind(
   const rendered = !!preview;
   // Moving a neighboring tab must not dismiss Find in the same preview.
   const { workspace, root, active } = tabs?.tabs ?? {};
-  const owner = useMemo(() => rendered && file ? { file, workspace, root, active } : null,
-    [rendered, file, workspace, root, active]);
+  const owner = useMemo(() => rendered && file ? { file, workspace, root, active, diagram } : null,
+    [rendered, file, workspace, root, active, diagram]);
   const [search, setSearch] = useState<{ path: string; query: string; owner: typeof owner } | null>(null);
   const open = !!file && search?.path === file.path && search.owner === owner;
   const query = open ? search.query : '';
@@ -43,6 +44,12 @@ export function useFileFind(
   const tableIndex = useMemo(() => tableSource ? indexTable(tableSource) : null, [tableSource]);
   const indexing = owner && !office && !table && query ? owner : null;
   useLayoutEffect(() => {
+    if (indexing?.diagram) {
+      const surface = indexing.diagram;
+      setSnapshot(surface.root.parentElement === latest.current?.()
+        ? { owner: indexing, index: indexMermaid(surface) } : null);
+      return;
+    }
     const body = indexing && latest.current?.()?.querySelector<HTMLElement>('.md-body');
     if (!body) {
       setSnapshot(null);
@@ -140,12 +147,12 @@ export function useFileFind(
     setSearch({ path: file.path, query: '', owner });
   }
   function keepSelection() {
-    return !!table || priorSelection.current?.root.hasAttribute('data-html-reader');
+    return !!table || !!diagram || priorSelection.current?.root.hasAttribute('data-html-reader');
   }
   function close() {
     const saved = priorSelection.current;
     const selection = saved?.root.ownerDocument.getSelection();
-    // Returning focus itself can collapse a still-intact table or Reader selection.
+    // Returning focus itself can collapse a still-intact document selection.
     // Don't revive an old range over a new selection made in the meantime.
     const unchanged = keepSelection() && saved && selection && selection.anchorNode === saved.anchor &&
       selection.anchorOffset === saved.start && selection.focusNode === saved.focus && selection.focusOffset === saved.end;

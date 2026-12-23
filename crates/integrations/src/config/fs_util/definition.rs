@@ -23,6 +23,22 @@ mod windows;
 #[cfg(windows)]
 use windows::Directory;
 
+/// Read-only identity check for the explicitly shared directory of a local
+/// server. It grants no file access and exposes no write or creation methods.
+pub(crate) struct DirectoryPin(Directory);
+
+impl DirectoryPin {
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        Ok(Self(Directory::open(path)?))
+    }
+
+    pub(crate) fn matches(&self, path: &Path) -> bool {
+        Directory::open(path)
+            .and_then(|current| self.0.same(&current))
+            .unwrap_or(false)
+    }
+}
+
 #[cfg(windows)]
 pub(super) type FileId = (u32, u32, u32);
 #[cfg(unix)]

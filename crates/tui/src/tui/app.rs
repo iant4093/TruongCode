@@ -1085,6 +1085,7 @@ impl Host {
                 if native {
                     self.background_pointer = None;
                     self.state.tool_pointer = None;
+                    self.state.close_activity();
                     self.state.history_barrier = false;
                     self.state.clipboard_barrier = false;
                     self.state.selection.clear();
@@ -1193,6 +1194,11 @@ impl Host {
                             if let Overlay::Update(menu) = &mut self.state.overlay {
                                 menu.check_screen(terminal.size()?);
                             }
+                            if let Some(target)=self.state.activity_target.as_ref().or(self.state.open_activity.as_ref()) {
+                                if target.screen!=terminal.size()? {
+                                    self.state.close_activity();
+                                }
+                            }
                             if self.question_screen.drawn.is_some() {
                                 self.question_screen.verify(terminal.size()?, &mut self.state);
                             }
@@ -1240,6 +1246,7 @@ impl Host {
                             if mini.as_mut().is_some_and(|surface| surface.toggle(&mut self.state, &event))
                                 || self.state.toggle_quiet_review(&event) {
                                 self.interrupt_clipboard(&event);
+                                self.state.close_activity();
                                 self.background_pointer=None;
                                 self.state.tool_pointer=None;
                                 self.state.scrollbar_input = None;
@@ -1611,6 +1618,7 @@ impl Host {
         let tools = self.state.tool_pointer.take();
         if matches!(event, Event::Resize(_, _) | Event::FocusLost) {
             self.state.output_target = None;
+            self.state.close_activity();
         }
         if matches!(self.state.overlay, Overlay::ToolOutput(_))
             && (matches!(event, Event::FocusLost)
@@ -2047,6 +2055,7 @@ impl Host {
                 self.start_preview();
             }
             Event::Resize(_, _) => {
+                self.state.summary_reflow_pending = true;
                 self.state.invalidate_permission_frame();
                 if let Some(menu) = self.state.timeline_menu_mut() {
                     menu.invalidate_rows();
@@ -2471,6 +2480,7 @@ impl Host {
             Effect::Media { session, action } => self.media_action(session, action),
             Effect::Jobs(id) => self.authorize_jobs(id),
             Effect::InspectToolOutput(source) => self.inspect_tool_output(*source),
+            Effect::ToggleActivity(target) => self.toggle_activity(*target),
             Effect::Workers(id) => self.workers_action(id).await,
             Effect::DraftGitReview(ticket) => self.draft_git_review(ticket),
             Effect::Diff(ticket) => self.open_diff(ticket),

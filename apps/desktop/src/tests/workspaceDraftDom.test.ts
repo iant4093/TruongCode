@@ -300,6 +300,7 @@ describe('pending project drafts', () => {
     const field = container.querySelector<HTMLTextAreaElement>('.followup-queue-edit-input')!;
     act(() => { setFieldValue(field, 'Only for Alpha', 14); });
     expect(field.value).toBe('Only for Alpha');
+    await type('Other composer text for Alpha');
     await project(bravo);
     expect(field.isConnected).toBe(false);
     expect(container.querySelector('.followup-queue-edit-input')).toBeNull();
@@ -315,6 +316,9 @@ describe('pending project drafts', () => {
     expect(bridge.queue!.items).toEqual(items('Bravo'));
     await project(alpha);
     act(staleActions);
+    expect(input().value).toBe('Other composer text for Alpha');
+    const resumed = () => container.querySelector<HTMLTextAreaElement>('.followup-queue-edit-input');
+    expect(resumed()?.value).toBe('Only for Alpha');
     expect(bridge.queue!.items).toEqual(items('Alpha'));
     const beforeReorder = bridge.queue!;
     act(() => {
@@ -324,6 +328,8 @@ describe('pending project drafts', () => {
       expect(beforeReorder.onEdit('second', 'Stale')).toContain('queue changed');
     });
     expect(bridge.queue!.items).toEqual(items('Alpha').reverse());
+    expect(resumed()?.value).toBe('Only for Alpha');
+    expect(resumed()?.getAttribute('aria-label')).toBe('Edit queued prompt 2');
     expect(draftAt(loadWorkspaceDrafts(), bravo)?.queue).toEqual(items('Bravo'));
     expect(JSON.stringify(localStorage)).not.toMatch(/Only for Alpha|Unexpected|Stale/);
     expectNoSideEffects();

@@ -6,6 +6,7 @@ use super::error::ConfigError;
 use super::instructions::ConfigScope;
 
 pub(super) mod definition;
+pub(crate) use definition::DirectoryPin;
 pub(super) mod replacement;
 
 /// Junctions and other Windows reparse points need the same boundary checks

@@ -2231,6 +2231,10 @@ export interface McpServerSetting {
   enabled: boolean;
   /** Exact stdio command (empty for HTTP servers). */
   command: string;
+  /** Fixed stdio launch directory, when configured. */
+  cwd?: string;
+  /** Explicitly shared as the MCP root on this child connection. */
+  share_cwd?: boolean;
   /** Exact stdio arguments (empty for HTTP servers). */
   args: string[];
   /** Exact HTTP URL (empty for stdio servers). */
@@ -2338,8 +2342,9 @@ export interface McpServerInput {
   removeEnvKeys?: string[];
   removeHeaderKeys?: string[];
   enabled?: boolean;
-  /** Optional stdio working directory. The add/edit form omits it; imports set it. */
+  /** Missing preserves an existing directory. Empty clears it. */
   cwd?: string;
+  shareCwd?: boolean;
   /** T67: OAuth settings for a remote server (omitted = preserve on edit). */
   oauth?: McpOAuthInput;
 }
@@ -3972,6 +3977,14 @@ export function completeSetup(args: CompleteSetupArgs): Promise<WorkspaceSnapsho
  * keep the editable path field either way.
  */
 export async function pickWorkspaceDirectory(): Promise<string | null> {
+  return pickDirectory('Choose a workspace folder');
+}
+
+export async function pickMcpDirectory(): Promise<string | null> {
+  return pickDirectory('Choose a working directory for this local server');
+}
+
+async function pickDirectory(title: string): Promise<string | null> {
   if (!isTauri()) {
     return null;
   }
@@ -3980,7 +3993,7 @@ export async function pickWorkspaceDirectory(): Promise<string | null> {
     const selected = await open({
       directory: true,
       multiple: false,
-      title: 'Choose a workspace folder',
+      title,
     });
     return typeof selected === 'string' && selected.trim().length > 0 ? selected : null;
   } catch {

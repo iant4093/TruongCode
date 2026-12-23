@@ -178,6 +178,7 @@ pub fn imported_server_to_input(server: &ImportedMcpServer) -> McpServerInput {
         remove_header_keys: Vec::new(),
         enabled: server.config.enabled,
         cwd: server.config.cwd.clone(),
+        share_cwd: None,
         oauth,
     }
 }

@@ -142,6 +142,14 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     let prior_question = state.question_page.take();
     let prior_pointer = std::mem::take(&mut state.question_pointer);
     let prior_tools = state.tool_pointer.take();
+    state.activity_target = None;
+    if state
+        .open_activity
+        .as_ref()
+        .is_some_and(|target| target.screen != frame.area().as_size())
+    {
+        state.close_activity();
+    }
     state.painted_tool = None;
     state.painted_delete = None;
     if state.current_saved_search().is_none() {
@@ -637,6 +645,7 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState, prior_question: Option<Que
             frame.area().as_size(),
         );
         state.transcript_width = viewport.width;
+        state.summary_reflow_pending = false;
         if let Some(cache) = &mut state.session_images {
             cache.visible = viewport.images;
         }
@@ -655,8 +664,15 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState, prior_question: Option<Que
         state.pending_jump = None;
         state.scroll_back = viewport.offset;
         if state.overlay.is_none() {
-            state.tool_pointer =
-                super::tool_output::Pointer::paint(state, frame.area().as_size(), viewport.regions);
+            if !viewport.activity_open {
+                state.open_activity = None;
+            }
+            super::tool_output::Pointer::bind(
+                state,
+                frame.area().as_size(),
+                viewport.regions,
+                viewport.groups,
+            );
             state.output_target = viewport.output.and_then(|(entry, ordinal)| {
                 super::tool_output::Source::painted(state, entry, ordinal).map(Box::new)
             });
@@ -665,6 +681,8 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState, prior_question: Option<Que
 }
 
 struct Viewport {
+    groups: Vec<super::tool_output::GroupLine>,
+    activity_open: bool,
     regions: Vec<super::tool_output::Region>,
     output: Option<(usize, usize)>,
     selection: Option<TextProjection>,
@@ -1139,6 +1157,40 @@ fn transcript_content(area: Rect, state: &AppState) -> Rect {
     }
 }
 
+#[derive(Default)]
+struct OutputRows {
+    cards: Vec<OutputRow>,
+    groups: Vec<GroupHeader>,
+    activity_open: bool,
+    content: Rect,
+    screen: ratatui::layout::Size,
+}
+
+struct GroupHeader {
+    entry: usize,
+    ordinal: usize,
+    end: usize,
+    line: usize,
+}
+
+impl GroupHeader {
+    fn visible(self, top: usize, content: Rect) -> Option<super::tool_output::GroupLine> {
+        let y = self.line.checked_sub(top)?;
+        // Keep a complete title and its arrow in view before either input
+        // can act. Never match the words "Activity" in the message body.
+        if y >= usize::from(content.height) || content.width < 13 {
+            return None;
+        }
+        Some(super::tool_output::GroupLine {
+            entry: self.entry,
+            ordinal: self.ordinal,
+            end: self.end,
+            content,
+            cells: Rect::new(content.x + 2, content.y + y as u16, 1, 1),
+        })
+    }
+}
+
 struct OutputRow {
     entry: usize,
     ordinal: usize,
@@ -1203,7 +1255,11 @@ fn render_transcript(
     let height = usize::from(area.height);
     let mut starts = Vec::with_capacity(state.transcript.len());
     let mut images = session_images::Layout::default();
-    let mut outputs = Vec::new();
+    let mut outputs = OutputRows {
+        content,
+        screen: frame.area().as_size(),
+        ..Default::default()
+    };
     let (mut lines, card_ranges) =
         transcript_layout(state, width, theme, &mut starts, &mut images, &mut outputs);
     let total = lines.len();
@@ -1323,7 +1379,7 @@ fn render_transcript(
     let mut regions = Vec::new();
     let mut output = None;
     let pointer = state.selectable_chat() && !state.view.hide_tool_details && !state.quiet_mini();
-    for row in outputs.iter().rev() {
+    for row in outputs.cards.iter().rev() {
         let (start, end) = card_ranges[row.ordinal];
         if end <= top {
             break;
@@ -1343,6 +1399,12 @@ fn render_transcript(
         }
     }
     Some(Viewport {
+        groups: outputs
+            .groups
+            .into_iter()
+            .filter_map(|header| header.visible(top, content))
+            .collect(),
+        activity_open: outputs.activity_open,
         regions,
         output,
         selection,
@@ -1373,7 +1435,7 @@ pub fn transcript_lines(
         theme,
         &mut Vec::new(),
         &mut session_images::Layout::default(),
-        &mut Vec::new(),
+        &mut OutputRows::default(),
     )
 }
 
@@ -1388,6 +1450,52 @@ pub(super) fn message_body(
     } else {
         render_markdown_with(text, width, theme, state.view.diff_wrap)
     }
+}
+
+/// The clipboard preserves the original Markdown. A partial summary must
+/// therefore be opened before we can copy it, never silently shortened.
+pub(super) fn check_summary_copy(
+    state: &AppState,
+    index: usize,
+    text: &str,
+) -> Result<(), &'static str> {
+    use super::display::DiffWrap;
+    if state.summary_reflow_pending {
+        return Err("Wait for the summary to redraw, then retype /copy.");
+    }
+    let preview = state.summary_preview(index);
+    let check_diff = !state.view.markdown_source
+        && state.view.diff_wrap == DiffWrap::Off
+        && (text.contains("```") || text.contains("~~~"));
+    if !preview && !check_diff {
+        return Ok(());
+    }
+    let theme = Theme::default();
+    let width = state.transcript_width.max(1);
+    let body = message_body(state, text, width, &theme);
+    if preview && body.len() > MAX_COMPACTION_LINES {
+        return Err("Ctrl+X C opens the summary. Then retype /copy.");
+    }
+    // Truncated diff rows end in an ellipsis. Only compare these candidates
+    // with the wrapped form, since a literal ellipsis can be part of a patch.
+    if check_diff
+        && body
+            .iter()
+            .any(|line| line.spans.iter().any(|span| span.content.ends_with('…')))
+    {
+        let full = render_markdown_with(text, width, &theme, DiffWrap::Column);
+        if full.len() != body.len()
+            || full.iter().zip(&body).any(|(a, b)| {
+                a.spans
+                    .iter()
+                    .flat_map(|span| span.content.chars())
+                    .ne(b.spans.iter().flat_map(|span| span.content.chars()))
+            })
+        {
+            return Err("Turn on diff wrapping, then retype /copy.");
+        }
+    }
+    Ok(())
 }
 
 /// Neither a summary preview nor a clipped diff may match or quote
@@ -1442,7 +1550,7 @@ fn transcript_layout(
     theme: &Theme,
     starts: &mut Vec<usize>,
     images: &mut session_images::Layout,
-    outputs: &mut Vec<OutputRow>,
+    outputs: &mut OutputRows,
 ) -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
     let width = width.max(1);
     if state.transcript.is_empty() {
@@ -1482,13 +1590,55 @@ fn transcript_layout(
         if let Some(group) = group {
             let line = out.len();
             let title = if group.low { "Activity" } else { "Explored" };
-            let summary = format!("  ▸ {title} · {}", group.summary);
+            let ordinal = card_ranges.len();
+            let opened = state.open_activity.as_ref().is_some_and(|target| {
+                target.covers(
+                    state,
+                    outputs.screen,
+                    outputs.content,
+                    index,
+                    ordinal,
+                    group.end,
+                )
+            });
+            let mark = if opened { "▾" } else { "▸" };
+            let summary = format!("  {mark} {title} · {}", group.summary);
             out.push(Line::styled(
                 truncate_display(&summary, width),
                 theme.muted_style(),
             ));
-            starts.resize(group.end, line);
-            card_ranges.resize(card_ranges.len() + group.cards, (line, line + 1));
+            if group.cards > 0 && !state.view.hide_tool_details {
+                outputs.groups.push(GroupHeader {
+                    entry: index,
+                    ordinal,
+                    end: group.end,
+                    line,
+                });
+            }
+            if opened {
+                outputs.activity_open = true;
+                // Each card has already been verified as completed, paired
+                // and collapsed. Keep thoughts out of this projection.
+                for number in index..group.end {
+                    let start = out.len();
+                    starts.push(if number == index { line } else { start });
+                    let TranscriptEntry::Tool(card) = &state.transcript[number] else {
+                        continue;
+                    };
+                    render_tool_card(&mut out, card, state, false, number, width, theme);
+                    if !card.output.is_empty() {
+                        outputs.cards.push(OutputRow {
+                            entry: number,
+                            ordinal: card_ranges.len(),
+                            inspect: None,
+                        });
+                    }
+                    card_ranges.push((start, out.len()));
+                }
+            } else {
+                starts.resize(group.end, line);
+                card_ranges.resize(card_ranges.len() + group.cards, (line, line + 1));
+            }
             index = group.end;
             continue;
         }
@@ -1623,7 +1773,7 @@ fn transcript_layout(
                         theme,
                     );
                     if card.status != ToolStatus::Running && !card.output.is_empty() {
-                        outputs.push(OutputRow {
+                        outputs.cards.push(OutputRow {
                             entry: entry_index,
                             ordinal,
                             inspect,

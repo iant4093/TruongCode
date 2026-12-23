@@ -403,3 +403,39 @@ fn explicit_mcp_protocol_is_validated_and_project_cannot_override_it() {
         Some(McpProtocol::Legacy)
     );
 }
+
+#[test]
+fn shares_only_a_deliberately_registered_local_root() {
+    let lab = Lab::new();
+    lab.invoke(
+        &[
+            "remote",
+            "--global",
+            "--share-cwd",
+            "--url",
+            "https://secret.invalid",
+        ],
+        false,
+    );
+    assert!(!lab.paths.global_config.exists());
+    lab.invoke(
+        &["ordinary", "--global", "--", "program", "secret-script"],
+        true,
+    );
+    lab.invoke(
+        &["fixed", "--global", "--share-cwd", "--", "secret-program"],
+        true,
+    );
+    fs::write(&lab.paths.project_config, "[mcp.servers.ordinary]\nshare_cwd = true\n[mcp.servers.untrusted]\ncommand = 'project'\nshare_cwd = true\n").unwrap();
+    let loaded = load_config(&lab.paths).unwrap();
+    let ordinary = loaded.mcp_server("ordinary").unwrap();
+    let fixed = loaded.mcp_server("fixed").unwrap();
+    assert!(!ordinary.share_cwd);
+    assert!(fixed.share_cwd);
+    assert!(loaded.mcp_server("untrusted").is_none());
+    assert_eq!(ordinary.cwd, fixed.cwd);
+    assert_eq!(
+        fs::canonicalize(fixed.cwd.as_ref().unwrap()).unwrap(),
+        lab.paths.workspace_root.canonicalize().unwrap()
+    );
+}

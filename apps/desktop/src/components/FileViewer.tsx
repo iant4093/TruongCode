@@ -181,7 +181,8 @@ import { MarkdownFilePreview } from './MarkdownFilePreview';
 import { HtmlReader } from './HtmlReader';
 import { readHtml } from '../lib/htmlReader';
 import { scrollToMarkdownHeading } from '../lib/markdownHeadings';
-import { MermaidDiagram } from './MermaidDiagram';
+import { MermaidPreview, useMermaidSurface } from './MermaidPreview';
+import { currentDrawing } from '../lib/mermaidFind';
 import {
   getContextMenuRequest,
   showContextMenu,
@@ -580,14 +581,17 @@ export function FileViewer({
     ? file : null;
   const article = useMemo(() => readerFile && readHtml(readerFile.content, readerFile.truncated), [readerFile]);
   const readerFind = previewReady && !!article?.blocks.length;
+  const stage = useMermaidSurface(ready && mode === 'preview' && previewKind === 'mermaid' &&
+    file.path === path && !file.truncated ? file : null);
+  const diagram = previewReady && (!tabs || sourceReady) ? stage.drawing : null;
   const office = previewReady && previewKind === 'office' ? file.office : null;
   const officeIndex = useMemo(() => office ? indexOffice(office) : null, [office]);
   const tableFind = previewReady && !file.binary ? tableView : null;
   const find = useFileFind(
-    ready && (officeIndex || tableFind || (!file.binary && (mode === 'source' || markdownFind || readerFind))) ? file : null,
-    tabs, markdownFind ? currentMarkdown : readerFind ? currentReader :
+    ready && (officeIndex || tableFind || diagram || (!file.binary && (mode === 'source' || markdownFind || readerFind))) ? file : null,
+    tabs, markdownFind ? currentMarkdown : readerFind ? currentReader : diagram ? currentDiagram :
       officeIndex ? currentOffice : tableFind ? currentTable : undefined,
-    officeIndex, tableFind,
+    officeIndex, tableFind, diagram,
   );
   const cellMenu = useTableCellMenu({
     viewport: tableViewport, view: tableFind, match: find.tableMatch, file,
@@ -608,9 +612,13 @@ export function FileViewer({
 
   function currentMarkdown() { return currentPreview('markdown'); }
   function currentReader() { return readerFind ? currentPreview('html') : null; }
+  function currentDiagram() {
+    const region = currentPreview('mermaid');
+    return region && diagram && diagram.root.parentElement === region && currentDrawing(diagram) ? region : null;
+  }
   function currentOffice() { return currentPreview('office'); }
   function currentTable() { return currentPreview('table'); }
-  function currentPreview(kind: 'markdown' | 'office' | 'table' | 'html') {
+  function currentPreview(kind: 'markdown' | 'office' | 'table' | 'html' | 'mermaid') {
     if (!previewReady || previewKind !== kind || refreshInFlightRef.current || activePathRef.current !== path ||
         getContextMenuRequest() || (currentFile && !currentFile())) return null;
     const region = panelRef.current?.querySelector<HTMLElement>(
@@ -881,7 +889,8 @@ export function FileViewer({
     if (target.trim().length === 0) return undefined;
     const seq = ++watchProbeRef.current;
     let cancelled = false;
-    if (previewKind === 'markdown' || previewKind === 'html' || fileContext?.comments) setCheckingPreview(true);
+    if (previewKind === 'markdown' || previewKind === 'html' || previewKind === 'mermaid' ||
+        fileContext?.comments) setCheckingPreview(true);
     const apply = (reading: FileFreshness) => {
       if (cancelled || unavailableRef.current || seq !== watchProbeRef.current || activePathRef.current !== target) return;
       if (reading === 'removed') {
@@ -1265,11 +1274,8 @@ export function FileViewer({
     return (
       <div className="file-preview file-preview-mermaid-wrap" data-preview-kind="mermaid">
         {notices}
-        <div className="file-preview-scroll file-preview-mermaid-scroll">
-          <div className="file-preview-mermaid" data-mermaid-preview>
-            <MermaidDiagram code={model.content} label={`Mermaid diagram: ${loaded.name}`} />
-          </div>
-        </div>
+        <MermaidPreview stage={stage} code={model.content} label={`Mermaid diagram: ${loaded.name}`}
+          enabled={!!diagram} find={find.markdown} ready={() => currentDiagram() !== null} />
       </div>
     );
   }

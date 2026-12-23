@@ -47,6 +47,8 @@ use uuid::Uuid;
 mod cancellation;
 #[path = "mcp/progress.rs"]
 mod progress;
+#[path = "mcp/roots.rs"]
+mod roots;
 
 const MOCK_ENTRY_TEST: &str = "stdio_mock_server_entrypoint";
 const MOCK_MODE_ENV: &str = "OPENCODE_MCP_TEST_MODE";
@@ -94,6 +96,10 @@ fn run_mock_stdio_server(mode: &str) {
         .ok()
         .and_then(|address| std::net::TcpStream::connect(address).ok());
 
+    if mode.starts_with("roots_") {
+        roots::serve(mode, lifeline.unwrap());
+        return;
+    }
     if mode == "crash" {
         std::process::exit(1);
     }

@@ -1306,4 +1306,262 @@ mod pointer {
         assert!(endpoint.turn_requests().is_empty());
         endpoint.shutdown();
     }
+    fn grouped(host: &Host, name: &str, arg: &str) {
+        let args = serde_json::json!({"path":arg});
+        for (role, part) in [
+            (Role::Assistant, MessagePart::tool_call(arg, name, args)),
+            (
+                Role::Tool,
+                MessagePart::tool_result(arg, name, format!("HIDDEN_OUTPUT_{arg}"), false, false),
+            ),
+        ] {
+            let mut message = Message::text(host.session_id, role, "", opencode_core::now_millis());
+            message.parts = vec![part];
+            host.runtime.repository.append_message(&message).unwrap();
+        }
+    }
+    async fn shortcut(host: &mut Host, size: Point) {
+        if host.state.view.f11_leader {
+            host_key_plain(host, KeyCode::F(11)).await;
+        } else {
+            host_key(host, KeyCode::Char('x'), KeyModifiers::CONTROL).await;
+        }
+        paint(host, size, "▸");
+        host_key_plain(host, KeyCode::Char('k')).await;
+    }
+
+    #[tokio::test]
+    async fn grouped_tool_disclosure_opens_only_the_requested_headers_and_can_close_by_keyboard() {
+        let endpoint = MockAnthropic::start().await;
+        for mini in [false, true] {
+            let fixture = TuiFixture::new(&endpoint.base_url);
+            let mut host = test_host(&fixture).await;
+            if mini {
+                host.state.mini_replay = Some(20);
+            }
+            grouped(&host, "read", "first.rs");
+            grouped(&host, "grep", "second.rs");
+            append(&host, "separate", "SEPARATE_RESULT".into(), false);
+            grouped(&host, "glob", "third.rs");
+            grouped(&host, "list", "fourth.rs");
+            host.load_session(host.session_id).await;
+            let saved = host
+                .runtime
+                .repository
+                .load_messages(host.session_id)
+                .unwrap();
+            host.state.composer.set_text("keep unsent");
+            host.state.view.f11_leader = mini;
+            let view = host.state.view;
+            let size = (110, 36);
+            let groups = paint(&mut host, size, "▸ Explored");
+            assert_eq!(groups.len(), 2);
+            click(&mut host, groups[0]).await;
+            assert_eq!(paint(&mut host, size, "▾ Explored"), [groups[0]]);
+            assert_eq!(paint(&mut host, size, "first.rs").len(), 1);
+            assert_eq!(paint(&mut host, size, "second.rs").len(), 1);
+            assert!(paint(&mut host, size, "third.rs").is_empty());
+            assert!(paint(&mut host, size, "HIDDEN_OUTPUT").is_empty());
+            assert!((0..5).all(|i| !expanded(&host, i)));
+            shortcut(&mut host, size).await;
+            assert_eq!(paint(&mut host, size, "▸ Explored"), groups);
+            shortcut(&mut host, size).await;
+            assert_eq!(paint(&mut host, size, "▾ Explored"), [groups[1]]);
+            assert_eq!(paint(&mut host, size, "fourth.rs").len(), 1);
+            assert!(paint(&mut host, size, "HIDDEN_OUTPUT").is_empty());
+            click(&mut host, groups[0]).await;
+            assert_eq!(paint(&mut host, size, "▾ Explored"), [groups[0]]);
+            assert!(paint(&mut host, size, "third.rs").is_empty());
+            let read = paint(&mut host, size, "▸ ✓ read")[0];
+            click(&mut host, read).await;
+            assert!(expanded(&host, 0));
+            assert_eq!(paint(&mut host, size, "HIDDEN_OUTPUT_first.rs").len(), 1);
+            assert!(paint(&mut host, size, "HIDDEN_OUTPUT_second").is_empty());
+            assert_eq!(host.state.view, view);
+            assert_eq!(host.state.composer.text(), "keep unsent");
+            assert_eq!(
+                host.runtime
+                    .repository
+                    .load_messages(host.session_id)
+                    .unwrap(),
+                saved
+            );
+        }
+        assert!(endpoint.turn_requests().is_empty());
+        endpoint.shutdown();
+    }
+
+    #[tokio::test]
+    async fn mixed_activity_opens_without_thoughts_arguments_or_private_results_and_respects_keyboard_only_mode(
+    ) {
+        use crate::tui::display::Setting;
+        let endpoint = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        let mut host = test_host(&fixture).await;
+        grouped(&host, "read", "a.rs");
+        append(&host, "bash", "SECRET_RESULT".into(), false);
+        grouped(&host, "read", "tui-test-key");
+        host.load_session(host.session_id).await;
+        host.state.view.mouse_capture = false;
+        host.state.change_view(Setting::Verbosity, true);
+        host.state.transcript.push(TranscriptEntry::Reasoning {
+            message_id: Uuid::new_v4(),
+            text: "HIDDEN_THOUGHT".into(),
+        });
+        let size = (110, 36);
+        let p = paint(&mut host, size, "▸ Activity")[0];
+        assert!(host.state.tool_pointer.is_none());
+        click(&mut host, p).await;
+        assert!(host.state.open_activity.is_none());
+        shortcut(&mut host, size).await;
+        assert_eq!(paint(&mut host, size, "▾ Activity"), [p]);
+        assert_eq!(paint(&mut host, size, "▸ ✓ read").len(), 2);
+        assert_eq!(paint(&mut host, size, "▸ ✓ bash").len(), 1);
+        assert_eq!(paint(&mut host, size, "a.rs").len(), 1);
+        for hidden in [
+            "HIDDEN_THOUGHT",
+            "HIDDEN_OUTPUT",
+            "tui-test-key",
+            "SYNTHETIC_ARGUMENT",
+            "SECRET_RESULT",
+        ] {
+            assert!(paint(&mut host, size, hidden).is_empty(), "{hidden}");
+        }
+        assert_eq!(paint(&mut host, (109, 36), "▸ Activity"), [p]);
+        assert!(host.state.open_activity.is_none());
+        assert!(paint(&mut host, size, "a.rs").is_empty());
+        shortcut(&mut host, size).await;
+        assert_eq!(paint(&mut host, size, "a.rs").len(), 1);
+        host.state.change_view(Setting::Verbosity, false);
+        assert!(host.state.open_activity.is_none() && host.state.activity_target.is_none());
+        assert!(endpoint.turn_requests().is_empty());
+        endpoint.shutdown();
+    }
+
+    #[tokio::test]
+    async fn activity_ignores_stale_covered_unpaired_denied_and_oversized_groups() {
+        let endpoint = MockAnthropic::start().await;
+        let size = (110, 36);
+        for scenario in [
+            "drag",
+            "scroll",
+            "resize",
+            "settings",
+            "quiet",
+            "capture",
+            "epoch",
+            "owner",
+            "missing",
+            "changed",
+            "blocked",
+            "archive",
+            "policy",
+            "large",
+            "selection",
+            "repeat",
+            "release",
+            "worker",
+            "duplicate",
+            "merged",
+            "workspace",
+        ] {
+            let fixture = TuiFixture::new(&endpoint.base_url);
+            if scenario == "policy" {
+                fixture.write_global_config("[permissions.read]\n'history://search'='deny'\n");
+            }
+            let mut host = test_host(&fixture).await;
+            if scenario == "merged" {
+                append(&host, "before", "prior command".into(), false);
+            }
+            grouped(&host, "read", "a.rs");
+            grouped(&host, "glob", "b.rs");
+            if scenario == "large" {
+                for i in 2..65 {
+                    grouped(&host, "read", &format!("entry_{i}"));
+                }
+            }
+            host.load_session(host.session_id).await;
+            let point = paint(&mut host, size, "▸ Explored")[0];
+            mouse(&mut host, DOWN, point).await;
+            match scenario {
+                "drag" => {
+                    mouse(
+                        &mut host,
+                        MouseEventKind::Drag(MouseButton::Left),
+                        (point.0 + 1, point.1),
+                    )
+                    .await
+                }
+                "scroll" => mouse(&mut host, MouseEventKind::ScrollDown, point).await,
+                "resize" => {
+                    paint(&mut host, (111, 36), "▸");
+                    paint(&mut host, size, "▸");
+                }
+                "settings" => host.state.view.hide_tool_details = true,
+                "quiet" => {
+                    host.state.mini_replay = Some(20);
+                    host.state.mini_quiet = true;
+                }
+                "capture" => host.state.view.mouse_capture = false,
+                "epoch" => host.state.transcript_epoch += 1,
+                "owner" => host.checkout_owner = Arc::new(()),
+                "missing" => host.state.paired_outputs.clear(),
+                "changed" => {
+                    let TranscriptEntry::Tool(card) = &mut host.state.transcript[1] else {
+                        panic!("card")
+                    };
+                    card.argument_label = "different heading".into();
+                }
+                "blocked" => host.state.busy = true,
+                "archive" => {
+                    host.runtime
+                        .repository
+                        .set_session_archived(host.session_id, true)
+                        .unwrap();
+                }
+                "selection" => host.state.selected_tool = Some(0),
+                "worker" => host.state.worker_parent = Some(Uuid::new_v4()),
+                "duplicate" => {
+                    host.state.transcript[1] = host.state.transcript[0].clone();
+                    host.state
+                        .paired_outputs
+                        .insert(1, host.state.paired_outputs[&0]);
+                    paint(&mut host, size, "▸");
+                    mouse(&mut host, DOWN, point).await;
+                }
+                "workspace" => host.state.workspace_root.push("changed"),
+                "merged" => {
+                    let TranscriptEntry::Tool(card) = &mut host.state.transcript[0] else {
+                        panic!("card")
+                    };
+                    card.name = "read".into();
+                }
+                "repeat" | "release" => {
+                    use crossterm::event::KeyEventKind;
+                    host_key(&mut host, KeyCode::Char('x'), KeyModifiers::CONTROL).await;
+                    host.handle_terminal_event(Event::Key(KeyEvent::new_with_kind(
+                        KeyCode::Char('k'),
+                        KeyModifiers::NONE,
+                        if scenario == "repeat" {
+                            KeyEventKind::Repeat
+                        } else {
+                            KeyEventKind::Release
+                        },
+                    )))
+                    .await;
+                }
+                "policy" | "large" => {}
+                _ => unreachable!(),
+            }
+            mouse(&mut host, UP, point).await;
+            assert!(host.state.open_activity.is_none(), "{scenario}");
+            assert!(
+                (0..host.state.tool_count()).all(|i| !expanded(&host, i)),
+                "{scenario}"
+            );
+            assert!(host.state.composer.is_empty(), "{scenario}");
+        }
+        assert!(endpoint.turn_requests().is_empty());
+        endpoint.shutdown();
+    }
 }

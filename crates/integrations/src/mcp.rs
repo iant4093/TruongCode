@@ -157,6 +157,7 @@ mod prompts;
 mod protocol;
 mod resource_tool;
 mod resources;
+mod roots;
 mod stdio;
 mod tool;
 mod transport;
@@ -366,6 +367,10 @@ pub struct McpServerConfig {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub cwd: Option<String>,
+    /// Explicitly expose the registered local working directory via roots/list.
+    /// This never follows the active workspace or applies to a remote server.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub share_cwd: bool,
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default)]
@@ -379,6 +384,11 @@ pub struct McpServerConfig {
 }
 
 impl McpServerConfig {
+    /// Check a proposed stdio root locally, without starting a process.
+    pub fn can_share_cwd(directory: &std::path::Path) -> bool {
+        roots::Root::open(directory).is_some()
+    }
+
     /// True when OAuth may be used for this server: Streamable HTTP and not
     /// explicitly disabled with `oauth = false`. Stdio servers never use OAuth.
     pub fn oauth_enabled(&self) -> bool {
@@ -403,6 +413,7 @@ impl McpServerConfig {
             args: Vec::new(),
             env: BTreeMap::new(),
             cwd: None,
+            share_cwd: false,
             url: None,
             headers: BTreeMap::new(),
             enabled: true,
@@ -422,6 +433,7 @@ impl McpServerConfig {
             args: Vec::new(),
             env: BTreeMap::new(),
             cwd: None,
+            share_cwd: false,
             url: Some(url.into()),
             headers: BTreeMap::new(),
             enabled: true,
