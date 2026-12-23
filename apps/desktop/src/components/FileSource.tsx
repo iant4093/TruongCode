@@ -296,7 +296,9 @@ export function FileSource({
     const row = root.current?.querySelector<HTMLElement>('[data-line="' + jump + '"]');
     if (!row) return;
     row.scrollIntoView?.({ block: 'center', inline: 'nearest' });
-    (row.querySelector('button') ?? row).focus({ preventScroll: true });
+    if (!context?.comments?.reveal || !document.activeElement?.closest('[data-source-reveal]')) {
+      (row.querySelector('button') ?? row).focus({ preventScroll: true });
+    }
   }, []);
   // A symbol is a visual destination in this snapshot, never a quote,
   // comment selection, path to follow or reason to re-read the file.
@@ -340,7 +342,7 @@ export function FileSource({
     return () => { activeSelection.current = null; };
   }, [canAdd, selection, editingComment]);
   const notes = context?.comments?.items;
-  const fingerprint = useSourceFingerprint(file, notes !== undefined);
+  const fingerprint = useSourceFingerprint(file, notes !== undefined, context?.comments?.reveal?.fingerprint);
   const markers = useMemo(() => {
     // Keep a stable identity on unannotated files so completing the digest
     // never rebuilds hundreds of thousands of otherwise unchanged rows.

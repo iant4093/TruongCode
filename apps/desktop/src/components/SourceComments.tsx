@@ -9,16 +9,16 @@ import {
 } from '../lib/sourceComments';
 import { CHANGED_SOURCE_COMMENT } from '../lib/sourceCommentStorage';
 
-export function useSourceFingerprint(file: WorkspaceFileContent, enabled: boolean): string | null {
-  const [confirmed, setConfirmed] = useState<{ file: WorkspaceFileContent; value: string } | null>(null);
+export function useSourceFingerprint(file: WorkspaceFileContent, enabled: boolean, initial?: string): string | null {
+  const [confirmed, setConfirmed] = useState(() => initial ? { file, value: initial } : null);
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled || confirmed?.file === file) return;
     let active = true;
     void loadedSourceFingerprint(file).then((value) => {
       if (active) setConfirmed({ file, value });
     });
     return () => { active = false; };
-  }, [file, enabled]);
+  }, [file, enabled, confirmed]);
   return confirmed?.file === file ? confirmed.value : null;
 }
 
@@ -45,7 +45,9 @@ export function SourceComments({
   onEditing: (editing: boolean) => void;
   onAdd: (draft: QuoteDraft, note: SourceComment) => void;
 }) {
-  const [open, setOpen] = useState(false);
+  const reveal = actions.reveal;
+  const [open, setOpen] = useState(() => !!reveal && !suspended && currentSourceComment(reveal, fingerprint, file, lines) &&
+    actions.items.some(note => sameComment(note, reveal)));
   const [editor, setEditor] = useState<Editor | null>(null);
   const [removed, setRemoved] = useState<{ note: SourceComment; index: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -64,6 +66,16 @@ export function SourceComments({
   const count = reviewCommentBodyLength(draft?.body);
   const over = count > MAX_REVIEW_COMMENT_BODY;
   const editing = !!editor;
+
+  // Initial focus lands on the safe line button, never Edit, Delete or
+  // Add to chat. Opening the list again or refreshing must not replay it.
+  useLayoutEffect(() => {
+    if (!open || !reveal || busy) return;
+    const button = controls.current?.querySelector<HTMLButtonElement>('[data-source-reveal] .source-comment-location');
+    button?.closest('article')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    button?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    button?.focus({ preventScroll: true });
+  }, []);
 
   // While editing, keep the raw selection shortcut and button out of the
   // way. A typed note must never be lost to a different capture action.
@@ -242,10 +254,16 @@ export function SourceComments({
                 const attached = current(note);
                 const label = sourceLineLabel(note);
                 return (
-                  <article className="source-comment" key={note.id} data-source-current={attached}>
+                  <article className="source-comment" key={note.id} data-source-current={attached}
+                    data-source-reveal={reveal && sameComment(note, reveal) || undefined}>
                     <div className="source-comment-controls">
                       <button className="source-comment-location" type="button" disabled={busy || !attached}
-                        title="Show these lines" onClick={() => {
+                        aria-describedby={sectionId + '-text-' + index} title="Show these lines"
+                        onKeyDown={event => {
+                          // Holding Enter on Show in File must not also arm a line selection.
+                          if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+                        }}
+                        onClick={() => {
                           if (ready()) onLocate(note, true);
                         }}>{label}</button>
                       <button className="button button-quiet" type="button" data-source-focus={note.id}
@@ -256,7 +274,7 @@ export function SourceComments({
                         onClick={() => attach(note)}>Add to chat</button>
                     </div>
                     {!attached && !busy && <span>File changed. Edit to reattach this comment.</span>}
-                    <p>{note.body}</p>
+                    <p id={sectionId + '-text-' + index}>{note.body}</p>
                   </article>
                 );
               })}

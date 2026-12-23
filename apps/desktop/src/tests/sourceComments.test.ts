@@ -9,7 +9,7 @@ import { MAX_REVIEW_COMMENTS } from '../lib/reviewComments';
 import {
   SOURCE_COMMENTS_KEY, adoptSourceComments, commentsForSource, currentSourceComment,
   loadSourceComments, replaceSourceComments, saveSourceComments, sourceCommentQuote,
-  sourceFingerprint, type SourceComment, type StoredSourceComment,
+  sourceFingerprint, verifiesSourceQuote, type SourceComment, type StoredSourceComment,
 } from '../lib/sourceComments';
 
 const owner = { workspace: '/projects/demo', session: 'session-a', path: 'src/app.ts' };
@@ -93,6 +93,30 @@ it('rejects equal-size rewrites, shifted repeated lines and partial final lines,
   }
   expect(currentSourceComment({ ...saved, last: 4 }, fingerprint, { ...file, truncated: true }, lines)).toBe(false);
   expect(currentSourceComment(saved, null, file, lines)).toBe(false);
+});
+
+it('verifies a staged comment against the full preview and its exact normalized quote', async () => {
+  const original = { ...row, fingerprint: await sourceFingerprint(file) };
+  const draft = sourceCommentQuote(original, original.fingerprint, file, lines);
+  if (typeof draft === 'string') throw new Error(draft);
+  const [quote] = addMessageQuote([], draft, { id: 'q' }).quotes;
+  expect(await verifiesSourceQuote(file, original, quote)).toBe(true);
+  expect(await verifiesSourceQuote({ ...file, mtime_ms: 99 }, original, quote)).toBe(true);
+  for (const changed of [
+    { ...file, name: 'different.ts' }, { ...file, dir: 'elsewhere' }, { ...file, binary: true },
+    { ...file, content: file.content.replace('header', 'HEADER') },
+    { ...file, size: file.size + 1 }, { ...file, truncated: true },
+  ]) {
+    expect(await verifiesSourceQuote(changed, original, quote)).toBe(false);
+  }
+  for (const changed of [
+    { ...original, body: 'Modified' }, { ...original, first: 1 }, { ...original, last: 4 },
+    { ...original, path: 'elsewhere/app.ts' }, { ...original, fingerprint: 'live-' + '1'.repeat(32) },
+  ]) {
+    expect(await verifiesSourceQuote(file, changed, quote)).toBe(false);
+  }
+  expect(await verifiesSourceQuote(file, original, { ...quote, text: 'Edited' })).toBe(false);
+  expect(await verifiesSourceQuote(file, original, { ...quote, detail: 'other.ts:2-3' })).toBe(false);
 });
 
 it('requires manual reattachment in another preview when the webview cannot hash a file', async () => {

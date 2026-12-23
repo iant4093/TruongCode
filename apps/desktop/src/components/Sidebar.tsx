@@ -85,6 +85,7 @@ import { isTauri } from '../lib/tauri';
 import type { ContextMenuPoint } from '../lib/contextMenu';
 import { PROJECT_MENU_ID } from './ProjectMenu';
 import { SidebarSession, type SidebarSessionActions } from './SidebarSession';
+import { SidebarListAnchor } from './SidebarListAnchor';
 import { InboxList } from './Inbox';
 import {
   buildInboxModel,
@@ -982,6 +983,10 @@ function SidebarImpl({
             Session
           </div>
         )}
+        <SidebarListAnchor sidebar={asideRef} revision={inboxModel ?? model} resyncing={resyncing}
+          blocked={!ready || resizing || locked || projectMenuOpen || sessionMenuId !== null || pendingSessionId !== null}
+          scope={JSON.stringify([workspacePath, scope, layout, view, activeSessionId, collapseKey, reveal?.nonce,
+            draftRowShown, draftRowActive])}>
         {inboxMode && inboxModel !== null ? (
           <InboxList
             model={inboxModel}
@@ -1154,6 +1159,7 @@ function SidebarImpl({
           )}
         </div>
         )}
+        </SidebarListAnchor>
       </nav>
       {!onClosePreview && (<>
       <div className="sidebar-footer">

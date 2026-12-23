@@ -11,8 +11,9 @@ export function ContextEstimate({ values, latest = false }: { values: Counts; la
   const [expanded, setExpanded] = useState(false);
   const group = useRef<HTMLDivElement>(null);
   const id = useId();
-  const rows = inputCategories.filter((key) => values[key] > 0).sort((a, b) => values[b] - values[a]);
-  const total = rows.reduce((sum, key) => sum + values[key], 0);
+  const rows = inputCategories.map((key) => ({ key, tokens: values[key] ?? 0 }))
+    .filter((row) => row.tokens > 0).sort((a, b) => b.tokens - a.tokens);
+  const total = rows.reduce((sum, row) => sum + row.tokens, 0);
   useLayoutEffect(() => {
     if (expanded) group.current?.scrollIntoView?.({ block: 'nearest' });
   }, [expanded]);
@@ -39,11 +40,11 @@ export function ContextEstimate({ values, latest = false }: { values: Counts; la
       <div id={id} hidden={!expanded}>
         <p>Local estimate for {latest ? 'the last request' : 'this request'}. Provider usage and costs are separate.</p>
         {rows.length > 0 && <dl>
-          {rows.map((key) => (
+          {rows.map(({ key, tokens }) => (
             <div key={key}>
               <dt>{inputLabels[key]}</dt>
-              <dd>{count.format(values[key])}</dd>
-              <dd aria-hidden="true"><i style={{ width: (100 * values[key] / total) + '%' }} /></dd>
+              <dd>{count.format(tokens)}</dd>
+              <dd aria-hidden="true"><i style={{ width: (100 * tokens / total) + '%' }} /></dd>
             </div>
           ))}
         </dl>}

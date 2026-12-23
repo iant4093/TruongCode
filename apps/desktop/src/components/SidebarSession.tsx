@@ -51,6 +51,7 @@ export const SidebarSession = memo(function SidebarSession({
     <div
       className={`session-row-wrap${menuOpen ? ' is-menu-open' : ''}`}
       data-session-id={id}
+      data-session-owner={identity}
       data-project-path={path}
       data-moving-pin={dragging}
       data-pin-drop={drop}

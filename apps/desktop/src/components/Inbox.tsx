@@ -103,6 +103,7 @@ export function InboxList({
 
   function renderSessionRow(row: InboxSessionRow, section: 'needs' | 'working' | 'pinned' | 'recent' | 'archived') {
     const session = row.session;
+    const owner = JSON.stringify([row.workspacePath, session.id, session.created_at, session.parent_id]);
     const active = view === 'workbench' && session.id === activeSessionId;
     const loading = session.id === pendingSessionId;
     const menuOpen = sessionMenuId === session.id;
@@ -123,7 +124,8 @@ export function InboxList({
     }`;
     return (
       <div
-        key={session.id}
+        key={owner}
+        data-session-owner={owner}
         className={`session-row-wrap inbox-row-wrap${menuOpen ? ' is-menu-open' : ''}`}
         data-session-id={session.id}
         data-project-path={row.workspacePath}
@@ -263,6 +265,9 @@ export function InboxList({
   }
 
   function renderDraftRow(draft: InboxDraftRow) {
+    const owner = draft.session ? JSON.stringify([
+      draft.workspacePath, draft.session.id, draft.session.created_at, draft.session.parent_id,
+    ]) : undefined;
     const sessionId = draft.sessionId;
     const loading = sessionId !== null && sessionId === pendingSessionId;
     const active =
@@ -312,7 +317,8 @@ export function InboxList({
     );
     return (
       <div
-        key={draft.key}
+        key={owner ?? draft.key}
+        data-session-owner={owner}
         className={`session-row-wrap inbox-row-wrap${menuOpen ? ' is-menu-open' : ''}`}
         data-session-id={sessionId ?? undefined}
         data-draft-key={draft.key}

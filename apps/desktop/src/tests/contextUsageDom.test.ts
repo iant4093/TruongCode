@@ -348,3 +348,27 @@ it('replays an early pair only for a confirmed first send, without adopting a fo
   expect(toggle()?.textContent).toContain('13,501 tokens');
   expect(dialog()!.innerHTML).not.toContain('1,234,567');
 });
+
+it('separates reasoning, shell, skills, web and resource tokens without changing measured usage or saving totals', async () => {
+  await mount(live);
+  await pulse({ ...estimate, estimate: { ...estimate.estimate, reasoning: 245, shell_results: 1207,
+    skill_results: 164, web_results: 884, resource_results: 8500 } });
+  await pulse(report);
+  await click(button());
+  expect(dialog()!.textContent).toContain('200 of 1,000');
+  for (const tab of ['Overview', 'Step history']) {
+    if (tab === 'Step history') await click(named(tab));
+    expect(toggle()?.textContent).toContain('24,501 tokens');
+    await click(toggle()!);
+    const rows = dialog()!.querySelectorAll('.context-estimate dl > div');
+    expect(rows).toHaveLength(14);
+    expect(Array.from(rows).slice(0, 7).map((item) => item.textContent)).toEqual([
+      'File results13,000', 'MCP resources8,500', 'Shell output1,207', 'Web results884',
+      'Conversation400', 'Reasoning245', 'Skills164',
+    ]);
+    const shares = Array.from(rows, (row) => parseFloat(row.querySelector('i')!.style.width));
+    expect(shares.reduce((sum, n) => sum + n, 0)).toBeCloseTo(100, 3);
+    expect(dialog()!.textContent).not.toContain('PRIVATE');
+  }
+  expect(JSON.stringify(localStorage)).not.toContain('shell_results');
+});

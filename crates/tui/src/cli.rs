@@ -122,6 +122,7 @@ pub use discovery::DiscoveryFormat;
 mod display;
 pub mod distribution;
 mod export_pick;
+pub(crate) mod highlights;
 mod interactive;
 mod references;
 pub use interactive::{InteractiveArgs, MiniArgs};
@@ -199,6 +200,12 @@ pub enum Command {
     Mini(MiniArgs),
     /// Run one prompt headlessly and exit with a status code.
     Run(RunArgs),
+    /// Show the release highlights bundled with this CLI, offline.
+    Highlights {
+        /// Print this version and its list of changes as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// List visible local references without reading their contents.
     References {
         /// Print names, descriptions and scope as JSON.
@@ -840,7 +847,10 @@ pub async fn run(cli: Cli) -> i32 {
     // The root launch option never grants access to a subcommand.
     let auto = cli.auto && cli.command.is_none();
     let command = cli.command.unwrap_or(Command::Tui(cli.interactive));
-    if !matches!(&command, Command::Upgrade(_) | Command::Uninstall(_)) {
+    if !matches!(
+        &command,
+        Command::Upgrade(_) | Command::Uninstall(_) | Command::Highlights { .. }
+    ) {
         opencode_integrations::config::provider_roots::capture();
         init_logging();
     }
@@ -882,6 +892,7 @@ async fn dispatch(command: Command, auto: bool) -> Result<i32, CliError> {
         Command::Config(args) => config::command(args),
         Command::Debug(args) => debug::command(args).await,
         Command::Doctor(args) => doctor_command(args).await,
+        Command::Highlights { json } => highlights::command(json),
         Command::Upgrade(args) => distribution::upgrade(args).await,
         Command::Uninstall(args) => distribution::uninstall(args),
         Command::Models(args) => models_command(args).await,

@@ -156,24 +156,56 @@ fn draw_estimate(
     estimate: opencode_core::agent::ContextEstimate,
     theme: &Theme,
 ) {
-    let rows = [
-        ("Instructions", estimate.instructions),
-        ("Tool schemas", estimate.tool_definitions),
-        ("Conversation", estimate.conversation),
-        ("Tool inputs", estimate.tool_inputs),
-        ("File results", estimate.file_results),
-        ("Worker results", estimate.worker_results),
-        ("Other tools", estimate.tool_results),
-        ("Media", estimate.media),
-        ("Summaries", estimate.summaries),
-    ];
+    // On short terminals retain the original nine rows rather than
+    // cutting off the total when a request contains every source.
+    let rows_for = |mut e: opencode_core::agent::ContextEstimate, grouped: bool| {
+        if grouped {
+            e.conversation = e
+                .conversation
+                .saturating_add(std::mem::take(&mut e.reasoning));
+            for part in [
+                &mut e.shell_results,
+                &mut e.web_results,
+                &mut e.skill_results,
+                &mut e.resource_results,
+            ] {
+                e.tool_results = e.tool_results.saturating_add(std::mem::take(part));
+            }
+        }
+        [
+            ("Instructions", e.instructions),
+            ("Tool schemas", e.tool_definitions),
+            ("Conversation", e.conversation),
+            ("Reasoning", e.reasoning),
+            ("Tool inputs", e.tool_inputs),
+            ("File results", e.file_results),
+            ("Worker results", e.worker_results),
+            ("Shell output", e.shell_results),
+            ("Web results", e.web_results),
+            ("Skills", e.skill_results),
+            ("MCP resources", e.resource_results),
+            ("Other tools", e.tool_results),
+            ("Media", e.media),
+            ("Summaries", e.summaries),
+        ]
+    };
+    let mut rows = rows_for(estimate, false);
+    let grouped = rows.iter().filter(|(_, n)| *n > 0).count() + 4 > usize::from(area.height);
+    if grouped {
+        rows = rows_for(estimate, true);
+    }
     let used = rows.iter().filter(|(_, n)| *n != 0).count();
     let rect = centered_rect(
         area,
         area.width.saturating_sub(2).min(56),
         area.height.min(used as u16 + 6),
     );
-    let block = modal_block("Estimated input".to_owned(), theme.accent, theme);
+    let title = if grouped && rect.width >= 31 {
+        "Estimated input · grouped"
+    } else {
+        "Estimated input"
+    };
+    let block = modal_block(title.to_owned(), theme.accent, theme);
     let inner = block.inner(rect);
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);
@@ -191,10 +223,10 @@ fn draw_estimate(
         .filter(|(_, v)| *v > 0)
         .chain([("Total", estimate.total())])
     {
-        let label = if width < 25 && label == "Worker results" {
-            "Workers"
-        } else {
-            label
+        let label = match label {
+            "Worker results" if width < 25 => "Workers",
+            "MCP resources" if width < 25 => "MCP data",
+            _ => label,
         };
         let mut count = value.to_string();
         if count.len() + label_width + 1 > width {

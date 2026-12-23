@@ -2589,6 +2589,120 @@ describe('Session file tabs', () => {
     } }));
   }
 
+  const showFile = '[aria-label="Show in File"]';
+
+  it('opens the exact File quote and focuses its line control once without arming a second quote', async () => {
+    await mountReader();
+    const path = 'src/a.md';
+    await open(path);
+    await commentAction('Source');
+    await comment('Other comment', 1);
+    await comment('Chosen comment', 2, 3);
+    await commentAction('Add to chat', notes()[1]);
+    const input = await typeDraft('Protected draft');
+    const snapshot = text(path);
+    read.mockResolvedValueOnce(snapshot);
+    expect(read).toHaveBeenCalledOnce();
+    await click(showFile);
+    expect(bridge.invoke.mock.calls.filter(([name]) => name === 'read_workspace_file')).toEqual([
+      ['read_workspace_file', { path, viewerWorkspace: '/work/demo' }],
+      ['read_workspace_file', { path, viewerWorkspace: '/work/demo' }],
+    ]);
+    await commentsReady();
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(notes()).toHaveLength(2);
+    const location = notes()[1].querySelector('.source-comment-location')!;
+    expect(document.activeElement).toBe(location);
+    expect(location.textContent).toBe('Lines 2–3');
+    expect((await key('Enter', { ctrlKey: false, repeat: true }, location)).defaultPrevented).toBe(true);
+    expect((await key(' ', { ctrlKey: false, repeat: true }, location)).defaultPrevented).toBe(true);
+    expect(document.getElementById(location.getAttribute('aria-describedby')!)?.textContent).toBe('Chosen comment');
+    expect(container.querySelector('[data-jump]')?.getAttribute('data-line')).toBe('2');
+    expect(container.querySelectorAll('[data-jump-range]')).toHaveLength(2);
+    expect(container.querySelectorAll('.file-viewer-line[data-selected]')).toHaveLength(0);
+    expect(commentEditor()).toBeNull();
+    expect(container.querySelector('[data-source-reveal]')).toBeNull();
+    await commentAction('Comments (2)');
+    read.mockResolvedValueOnce(snapshot);
+    await click('[data-refresh-file]');
+    await commentsReady();
+    expect(notes()).toHaveLength(0);
+    expect(document.activeElement).not.toBe(location);
+    await esc();
+    expect(input.value).toBe('Protected draft');
+    expect(container.querySelectorAll('.composer-quote')).toHaveLength(1);
+    expectNoSubmissions();
+  });
+
+  it.each(['source', 'owner', 'binary', 'failure', 'moved', 'storage', 'deleted', 'watcher', 'edit', 'focus', 'timeout'])(
+    'abandons a delayed File quote jump when evidence or intent changes (%s)', async cause => {
+      const input = await stageSource();
+      const before = loadSourceComments()[0];
+      const anchor = container.querySelector<HTMLButtonElement>(showFile)!;
+      const original = text(sourcePath);
+      let finish!: () => void;
+      read.mockImplementationOnce(async () => {
+        await new Promise<void>(resolve => { finish = resolve; });
+        if (cause === 'failure') throw new Error('PRIVATE host detail');
+        if (cause === 'source') return text(sourcePath, 'FIRST\nprivate text\nlast');
+        if (cause === 'owner') return text('src/different.ts');
+        if (cause === 'binary') return { ...original, binary: true };
+        return original;
+      });
+      await click(showFile);
+      expect(finish).toBeTypeOf('function');
+      expect(active()).toBeNull();
+      if (cause === 'moved' || cause === 'deleted' || cause === 'storage') {
+        const record = cause === 'storage' ? '{' : JSON.stringify({
+          version: 2, comments: cause === 'moved' ? [{ ...before, first: 1 }] : [],
+        });
+        // Recheck even without receiving a storage event.
+        localStorage.setItem(SOURCE_COMMENTS_KEY, record);
+      }
+      if (cause === 'watcher') await watcher();
+      if (cause === 'edit') {
+        await typeDraft('New draft');
+        await typeDraft('Keep this draft.');
+      }
+      if (cause === 'focus') await act(async () => { input.focus(); anchor.focus(); });
+      if (cause === 'timeout') await act(async () => { await vi.advanceTimersByTimeAsync(5001); });
+      await act(async () => { finish(); });
+      await act(async () => { await Promise.all(fingerprints.mock.results.map(result => result.value)); });
+      expect(active()).toBeNull();
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(input.value).toBe('Keep this draft.');
+      expect(container.textContent).not.toContain('PRIVATE host detail');
+      expect(container.querySelector('.composer-quote-text')?.textContent).toContain('Original comment');
+      if (['edit', 'focus', 'timeout'].includes(cause)) expect(review()).toBeNull();
+      else expect(review()?.textContent).toContain('Keep quoted text');
+      expectNoSubmissions();
+    });
+
+  it('keeps the source closed when the staged File comment was deleted before the explicit click', async () => {
+    await stageSource();
+    localStorage.removeItem(SOURCE_COMMENTS_KEY);
+    await click(showFile);
+    expect(read).toHaveBeenCalledOnce();
+    expect(review()?.textContent).toContain('could not be verified');
+    expect(container.querySelector(showFile)).toBeNull();
+    expect(active()).toBeNull();
+    expectNoSubmissions();
+  });
+
+  it('re-verifies unmodified text after a watcher event and clears only that warning', async () => {
+    const input = await stageSource();
+    await watcher();
+    expect(review()).not.toBeNull();
+    read.mockResolvedValueOnce(text(sourcePath));
+    await click(showFile);
+    await commentsReady();
+    expect(notes()).toHaveLength(1);
+    await esc();
+    expect(review()).toBeNull();
+    expect(input.value).toBe('Keep this draft.');
+    expectNoSubmissions();
+  });
+
   it('invalidates only the matching File quote without reading a closed file, and consumes Keep on failure', async () => {
     const input = await stageSource();
     await watcher('src/unrelated.ts');

@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
+import { releaseHighlights } from './highlights.mjs';
 import { mac, windows, windowsArm, verifyWindowsArchitecture, manifest, platformKey, shouldPromote, stage, verifyRelease, verifyUpdater, verifyWindowsInstall } from './artifacts.mjs';
 
 const macCli = 'TruongCode-CLI-macOS-arm64.tar.gz';
@@ -318,4 +319,23 @@ test('Windows CLI and installed executable must match the actual runner architec
       assert.throws(() => check(expected), /architecture/);
     }
   }
+});
+
+test('CLI highlights are an ordered, bounded JSON line of inert commit subjects', () => {
+  assert.deepEqual(releaseHighlights(''), ['Maintenance release']);
+  const subjects = [
+    'Merge pull request #2', 'WIP: unfinished', 'bump version 0.1.234', '  merge menus ',
+    'Improve   tabs', 'Improve tabs', 'Fix "selection" and paths on C:\\', 'Wipe temporary clips',
+    'line\nresult=bad', 'look\u001b[2J', 'name\u202eexe', 'another\u2028line',
+    'fix $(echo BAD) && echo "literal"', '#50 & fix \x60quote\x60', '修正 🪴', '',
+  ];
+  assert.deepEqual(releaseHighlights(subjects.join('\0')), [
+    'Improve tabs', 'Fix "selection" and paths on C:\\', 'Wipe temporary clips',
+    'fix $(echo BAD) && echo "literal"', '#50 & fix \x60quote\x60', '修正 🪴',
+  ]);
+  const long = releaseHighlights(Array.from({length: 80}, (_, i) => i + ' 🪴'.repeat(250)).join('\0'));
+  assert.ok(long.length > 1 && long.length <= 60);
+  assert.ok(long.every((s) => [...s].length <= 200 && s.endsWith('…') && !s.includes('�')));
+  assert.ok(Buffer.byteLength(JSON.stringify(long)) <= 8192);
+  assert.equal(releaseHighlights(Array.from({length: 80}, (_, i) => 'Fix ' + i).join('\0')).length, 60);
 });

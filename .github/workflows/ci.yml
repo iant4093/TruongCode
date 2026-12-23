@@ -37,6 +37,7 @@ jobs:
     timeout-minutes: 20
     outputs:
       version: ${{ steps.version.outputs.version }}
+      highlights: ${{ steps.highlights.outputs.items }}
     defaults:
       run:
         working-directory: apps/desktop
@@ -44,6 +45,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
@@ -53,6 +55,17 @@ jobs:
         run: |
           base=$(node -p "require('./src-tauri/tauri.conf.json').version.split('.').slice(0,2).join('.')")
           echo "version=${base}.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+      - name: Prepare offline CLI release highlights
+        id: highlights
+        shell: bash
+        run: |
+          prev=$(git describe --tags --abbrev=0 --match 'v*' HEAD 2>/dev/null || true)
+          range="${prev:+$prev..}HEAD"
+          git log "$range" --no-merges -n 60 --pretty='%s' -z | node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            import { releaseHighlights } from "./scripts/highlights.mjs";
+            console.log("items=" + JSON.stringify(releaseHighlights(readFileSync(0, "utf8"))));
+          ' >> "$GITHUB_OUTPUT"
       - run: node --test scripts/artifacts.test.mjs
       - run: npm ci
       - name: Verify CLI signing with a disposable key
@@ -134,6 +147,8 @@ jobs:
 
       - name: Build and exercise standalone CLI
         shell: bash
+        env:
+          TRUONGCODE_CLI_HIGHLIGHTS: ${{ needs.checks.outputs.highlights }}
         run: |
           TRUONGCODE_CLI_VERSION="$VERSION" cargo build --release --locked -p opencode-tui --bin opencode-rs
           mkdir -p release-assets
@@ -144,6 +159,11 @@ jobs:
             echo "::error::Expected CLI version $VERSION, got $actual"
             exit 1
           fi
+          "$cli" highlights --json > cli-highlights.json
+          node -e 'const h = require("./cli-highlights.json");
+            const expected = JSON.parse(process.env.TRUONGCODE_CLI_HIGHLIGHTS);
+            if (h.version !== process.env.VERSION || !h.items.length ||
+                JSON.stringify(h.items) !== JSON.stringify(expected)) throw new Error("Incorrect release highlights");'
           "$cli" run --help
           "$cli" models --json > bundled-models.json
           node -e "if (!require('./bundled-models.json').models?.length) throw new Error('Empty built-in model catalog')"

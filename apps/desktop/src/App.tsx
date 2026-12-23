@@ -375,12 +375,13 @@ import {
 import { languageServerStatus } from './lib/languageServers';
 import {
   adoptSourceComments, commentsForSource, loadSourceComments, replaceSourceComments,
-  loadedSourceFingerprint, readSourceRecord, SOURCE_COMMENTS_KEY, LEGACY_SOURCE_COMMENTS_KEY,
+  loadedSourceFingerprint, readSourceRecord, SOURCE_COMMENTS_KEY, LEGACY_SOURCE_COMMENTS_KEY, verifiesSourceQuote,
   type SourceComment, type StoredSourceComment,
 } from './lib/sourceComments';
 import { useSourceCommentStorage } from './lib/sourceCommentStorage';
 import {
-  bindSourceQuote, checkSourceQuotes, hasSourceQuote, keepSourceQuote, needsSourceReview, type SourceQuoteChecks,
+  bindSourceQuote, checkSourceQuotes, hasSourceQuote, keepSourceQuote, needsSourceReview, sourceQuoteTarget,
+  type SourceQuoteChecks,
 } from './lib/sourceCommentQuotes';
 import {
   adoptDraftFiles, changeFileTabs, filesForBoard, loadFileTabs, putFileTabs,
@@ -1484,6 +1485,7 @@ interface AppState {
   fileViewerColumn?: number;
   fileViewerDiagnosticWorkspace?: string;
   fileViewerEndLine?: number;
+  fileViewerComment?: { note: StoredSourceComment; file: WorkspaceFileContent; checks: SourceQuoteChecks };
   /** One local Markdown jump, never part of persisted file tabs or scroll positions. */
   fileViewerHeading?: {
     heading: string;
@@ -2329,6 +2331,8 @@ export function App() {
   const [reviewFiles] = useState<ReviewFileMemory>(() => new Map());
   const [reviewDrafts] = useState<ReviewDraftMemory>(() => ({ entries: [] }));
   const [reviewCommentRequest, setReviewCommentRequest] = useState<ReviewCommentRequest | null>(null);
+  const pendingFileComment = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => pendingFileComment.current?.abort(), []);
   const pendingReviewComment = useRef<ReviewCommentRequest | null>(null);
   useLayoutEffect(() => () => pendingReviewComment.current?.finish(), []);
   const [permissionProgress, setPermissionProgress] = useState<ReplyProgress<PermissionRequest> | null>(null);
@@ -2943,6 +2947,11 @@ export function App() {
     if (next.quotes !== previous.quotes || next.sourceComments !== previous.sourceComments || promptOwnerChanged) {
       next = checkSourceQuotes(next);
     }
+    const reveal = next.fileViewerComment;
+    if (reveal && (!next.fileViewerOpen || next.fileViewerFile !== reveal.file ||
+        next.fileViewerPath !== reveal.note.path || reveal.checks !== next.sourceChecks)) {
+      next = { ...next, fileViewerComment: undefined };
+    }
     if (changedOwner || changedInputs(previous, next) ||
         previous.board.modelId !== next.board.modelId || previous.board.agent !== next.board.agent ||
         previous.board.reasoningEffort !== next.board.reasoningEffort || previous.board.mode !== next.board.mode ||
@@ -3290,6 +3299,13 @@ export function App() {
   useLayoutEffect(() => {
     const file = state.fileViewerFile;
     const path = file?.path ?? state.fileViewerPath;
+    if (state.fileViewerComment) {
+      // Consume the verified jump before paint. Neither a later Source
+      // toggle nor a refresh may inherit this fingerprint or focus target.
+      update(s => s.fileViewerComment === state.fileViewerComment
+        ? checkSourceQuotes({ ...s, fileViewerComment: undefined }, { verified: s.fileViewerComment?.note }) : s);
+      return;
+    }
     if (!state.fileViewerOpen || !hasSourceQuote(ref.current.quotes, path)) return;
     if (file?.binary || state.fileViewerError) {
       update(s => checkSourceQuotes(s, { fileChanged: name => name === path }));
@@ -15009,9 +15025,10 @@ export function App() {
 
   async function loadFileViewer(
     path: string, line?: number, changedTabs?: FileTabs,
-    { heading, endLine, column, preview, diagnosticWorkspace, search }: {
+    { heading, endLine, column, preview, diagnosticWorkspace, search, comment }: {
       search?: string;
       heading?: string; endLine?: number; column?: number; preview?: WorkspaceFileContent; diagnosticWorkspace?: string;
+      comment?: StoredSourceComment;
     } = {},
   ) {
     const cur = ref.current;
@@ -15039,6 +15056,7 @@ export function App() {
       fileViewerDiagnosticWorkspace: diagnosticWorkspace,
       fileViewerEndLine: endLine,
       fileViewerHeading: jump,
+      fileViewerComment: comment && preview ? { note: comment, file: preview, checks: s.sourceChecks } : undefined,
       fileViewerLoading: !preview,
       fileViewerError: null,
       fileViewerFile: preview ?? null,
@@ -17183,6 +17201,78 @@ export function App() {
     return true;
   }, [state.composerOwner, update]);
 
+  function cancelOnQuoteActivity(control: AbortController, cancel: () => void) {
+    for (const event of ['keydown', 'pointerdown', 'focusin', 'input', 'wheel', 'visibilitychange']) {
+      document.addEventListener(event, cancel, { capture: true, signal: control.signal });
+    }
+    window.addEventListener('blur', cancel, { signal: control.signal });
+  }
+
+  async function handleRevealSource(quote: MessageQuote, anchor: HTMLButtonElement) {
+    const start = ref.current;
+    const source = sourceQuoteTarget(start.sourceChecks, quote);
+    if (!source || source.checking || !validTabPath(source.note.path) || pendingReviewComment.current ||
+        state.sourceChecks !== start.sourceChecks || !sameFileOwner(state, start)) return;
+    const target = source.note;
+    const available = () => {
+      const cur = ref.current;
+      return anchor.isConnected && !anchor.disabled && !anchor.closest('[inert]') && availableBehindDock(anchor) &&
+        !getContextMenuRequest() && !document.querySelector('[aria-modal="true"], dialog[open]') &&
+        primaryComposerAvailable(cur) && !quoteCommentLocked(cur) && sameFileOwner(start, cur) &&
+        !editingQuoteComment(cur.quotes) && cur.quotes.includes(quote) && cur.sourceChecks === start.sourceChecks &&
+        cur.composerRevision === start.composerRevision && cur.workspaceDock === start.workspaceDock;
+    };
+    if (!available() || reviewCommentBlocksFiles()) return;
+    // Safari does not focus a pointer-activated button. Establish the
+    // original return target before waiting for the requested preview.
+    anchor.focus({ preventScroll: true });
+    if (document.activeElement !== anchor || !available()) return;
+    const token = ++fileViewerRequestRef.current;
+    const control = new AbortController();
+    const cancel = () => control.abort();
+    const cancelled = new Promise<null>(resolve => control.signal.addEventListener('abort', () => resolve(null)));
+    const current = () => !control.signal.aborted && token === fileViewerRequestRef.current &&
+      available() && document.activeElement === anchor && document.hasFocus();
+    const verify = () => {
+      if (!current()) return false;
+      const cur = ref.current;
+      const checked = checkSourceQuotes(cur, { saved: readSourceRecord });
+      if (checked === cur) return true;
+      update(() => checked);
+      pushToast('warning', 'The file comment changed. Review the quote.');
+      return false;
+    };
+    const timer = window.setTimeout(() => {
+      if (current()) pushToast('info', 'Opening the file took too long. Try again.');
+      cancel();
+    }, 5000);
+    const stale = () => {
+      if (!current()) return;
+      update(s => checkSourceQuotes(s, { fileChanged: path => path === target.path }));
+      pushToast('warning', 'Could not verify this file comment against the current source.');
+    };
+    pendingFileComment.current?.abort();
+    pendingFileComment.current = control;
+    cancelOnQuoteActivity(control, cancel);
+    try {
+      if (!verify()) return;
+      const file = await Promise.race([readViewerSnapshot(target.path, target.workspace), cancelled]);
+      if (!verify()) return;
+      if (!file) return stale();
+      const valid = await Promise.race([verifiesSourceQuote(file, target, quote), cancelled]);
+      if (!verify()) return;
+      if (!valid) return stale();
+      fileViewerReturnFocusRef.current = anchor;
+      void loadFileViewer(target.path, target.first, undefined, { preview: file, endLine: target.last, comment: target });
+    } catch {
+      stale();
+    } finally {
+      window.clearTimeout(timer);
+      cancel();
+      if (pendingFileComment.current === control) pendingFileComment.current = null;
+    }
+  }
+
   // A slow, explicitly requested refresh may not take focus from a later
   // edit or from another chat. Cancel on input even if the user returns to
   // the same control before the read finishes.
@@ -17228,10 +17318,7 @@ export function App() {
     };
     const timer = window.setTimeout(() => request.finish('Review took too long. Try again.'), 5000);
     const cancel = () => request.finish();
-    for (const event of ['keydown', 'pointerdown', 'focusin', 'input', 'wheel', 'visibilitychange']) {
-      document.addEventListener(event, cancel, { capture: true, signal: control.signal });
-    }
-    window.addEventListener('blur', cancel, { signal: control.signal });
+    cancelOnQuoteActivity(control, cancel);
     pendingReviewComment.current = request;
     setReviewCommentRequest(request);
   }
@@ -22619,6 +22706,7 @@ export function App() {
               onKeepSourceQuote={handleKeepSourceQuote}
               onQuoteComment={handleQuoteComment}
               onRevealReview={handleRevealReview}
+              onRevealSource={handleRevealSource}
               quoteCommentLocked={quoteCommentLocked(state, workerParent)}
               onRemoveQuote={handleRemoveQuote}
               onClearQuotes={handleClearQuotes}
@@ -23316,6 +23404,7 @@ export function App() {
                   },
                   comments: {
                     items: fileComments,
+                    reveal: state.fileViewerComment?.note,
                     draft: sourceOwner.session === null,
                     save: changeFileComments,
                     repair: sourceOwner.session && sourceStore.repair

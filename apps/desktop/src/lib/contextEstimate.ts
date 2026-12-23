@@ -1,6 +1,14 @@
 import type { AgentEvent, ContextEstimate, MessageDto, TokenUsage } from '../contract';
 import type { ContextEntry } from './contextHistory';
 
+const extraLabels = {
+  reasoning: 'Reasoning',
+  shell_results: 'Shell output',
+  web_results: 'Web results',
+  skill_results: 'Skills',
+  resource_results: 'MCP resources',
+};
+
 export const inputLabels = {
   instructions: 'Instructions',
   tool_definitions: 'Tool definitions',
@@ -8,6 +16,7 @@ export const inputLabels = {
   tool_inputs: 'Tool arguments',
   file_results: 'File results',
   worker_results: 'Worker results',
+  ...extraLabels,
   tool_results: 'Other tool results',
   media: 'Media',
   summaries: 'Summaries',
@@ -51,14 +60,18 @@ export function checkedEstimate(event: EstimateEvent): EstimateEvent | null {
       !['session_id', 'message_id', 'estimate', 'type'].every((key) => Object.hasOwn(event, key)) ||
       !uuid(event.session_id) || !uuid(event.message_id)) return null;
   const raw = event.estimate;
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).length !== inputCategories.length) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).some((key) => !Object.hasOwn(inputLabels, key))) {
     return null;
   }
   const values = {} as ContextEstimate;
   let total = 0;
   for (const key of inputCategories) {
+    if (!Object.hasOwn(raw, key)) {
+      if (Object.hasOwn(extraLabels, key)) continue;
+      return null;
+    }
     const value = raw[key];
-    if (!Object.hasOwn(raw, key) || !count(value)) return null;
+    if (typeof value !== 'number' || !count(value)) return null;
     values[key] = value;
     total += value;
   }

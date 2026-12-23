@@ -10342,6 +10342,9 @@ html[data-resolved-scheme='light'] .windows-captions-layer .caption-button:not(.
 
 .sidebar-nav .session-list {
   padding-top: 0;
+  /* A promoted row can pull the native scroll anchor to another section.
+     SidebarListAnchor keeps the visible session in place instead. */
+  overflow-anchor: none;
 }
 
 /* Active-session in-panel header. */
@@ -16706,6 +16709,22 @@ button.file-viewer-ln[aria-pressed="true"] {
   color: var(--text-muted);
 }
 
+/* Wrapped actions and the comments list must share the available height
+   with the source. Preserve the current line and a scrollable target even
+   in a short, zoomed window. The editor has its own sizing rules. */
+.file-context-bar:has(.source-comment-panel[data-editing='false']) {
+  flex: none;
+  min-height: 0;
+  max-height: clamp(52px, calc(100% - 72px), 65%);
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+.file-context-bar:has(.source-comment-panel[data-editing='false']) .source-comment-panel {
+  overscroll-behavior: auto;
+}
+
 .file-context-bar kbd {
   color: var(--text-muted);
   font: inherit;
@@ -16768,6 +16787,11 @@ button.file-viewer-ln[aria-pressed="true"] {
   border-radius: 9px;
 }
 
+.source-comment:focus-within {
+  border-color: var(--border-strong);
+  box-shadow: inset 3px 0 var(--text-secondary);
+}
+
 .source-comment + .source-comment {
   margin-top: 6px;
 }
@@ -16802,6 +16826,18 @@ button.file-viewer-ln[aria-pressed="true"] {
   min-height: 26px;
   height: auto;
   font-size: 12px;
+}
+
+@media (max-width: 420px) {
+  .file-context-bar:has(.source-comment-panel[data-editing='false']) {
+    padding-inline: 6px;
+  }
+  .source-comment {
+    padding-inline: 6px;
+  }
+  .source-comment-controls .button {
+    padding-inline: 4px;
+  }
 }
 
 .source-comment-location {

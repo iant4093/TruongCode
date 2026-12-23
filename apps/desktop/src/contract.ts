@@ -203,6 +203,13 @@ export interface ContextEstimate {
   tool_inputs: number;
   file_results: number;
   worker_results: number;
+  /** The host omits these disjoint counts when zero. Older estimates
+   * include them in conversation or other tool results. */
+  reasoning?: number;
+  shell_results?: number;
+  web_results?: number;
+  skill_results?: number;
+  resource_results?: number;
   tool_results: number;
   media: number;
   summaries: number;

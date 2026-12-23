@@ -2,7 +2,7 @@ import { expect, it, vi } from 'vitest';
 import { addMessageQuote, changeQuoteComment, composePromptWithQuotes, type MessageQuote } from '../lib/messageQuotes';
 import {
   bindSourceQuote, checkSourceQuotes, hasSourceQuote, keepSourceQuote, needsSourceReview,
-  sourceQuoteReview, type SourceQuoteChecks,
+  sourceQuoteReview, sourceQuoteTarget, type SourceQuoteChecks,
 } from '../lib/sourceCommentQuotes';
 import type { StoredSourceComment } from '../lib/sourceComments';
 
@@ -32,6 +32,8 @@ it('binds only real File comments and never serializes a target or infers one fr
   const copy = JSON.parse(JSON.stringify(quotes)) as MessageQuote[];
   expect(hasSourceQuote(copy, original.path)).toBe(false);
   expect(sourceQuoteReview(sourceChecks, copy[0])).toBeNull();
+  expect(sourceQuoteTarget(sourceChecks, copy[0])).toBeUndefined();
+  expect(sourceQuoteTarget(sourceChecks, quotes[0])).toEqual({ note: original, checking: false });
   expect(JSON.stringify(quotes)).not.toContain(original.id);
   expect(JSON.stringify(quotes)).not.toContain(original.workspace);
   expect(composePromptWithQuotes('Ask', copy)).toBe(composePromptWithQuotes('Ask', quotes));
@@ -45,6 +47,7 @@ it.each([
   expect(needsSourceReview(wrong)).toBe(true);
   expect(sourceQuoteReview(wrong.sourceChecks, wrong.quotes[0])?.canKeep).toBe(false);
   expect(keepSourceQuote(wrong, wrong.quotes[0])).toBe(wrong);
+  expect(sourceQuoteTarget(wrong.sourceChecks, wrong.quotes[0])).toBeUndefined();
 });
 
 it.each([
@@ -60,6 +63,7 @@ it.each([
   const kept = keepSourceQuote(stale, q);
   expect(needsSourceReview(kept)).toBe(false);
   expect(kept.quotes).toBe(initial.quotes);
+  expect(sourceQuoteTarget(kept.sourceChecks, q)).toBeUndefined();
   expect(checkSourceQuotes(kept)).toBe(kept);
   const undone = checkSourceQuotes({ ...kept, sourceComments: [{ ...original }] });
   expect(sourceQuoteReview(undone.sourceChecks, q)).toBeNull();
@@ -90,6 +94,7 @@ it('never lets an older preview overrule a second change, matching watch event o
   const preview = { path: original.path, digest: Promise.resolve(original.fingerprint) };
   const first = checkSourceQuotes(initial, { preview });
   expect(needsSourceReview(first)).toBe(true);
+  expect(sourceQuoteTarget(first.sourceChecks, q)?.checking).toBe(true);
   expect(keepSourceQuote(first, q)).toBe(first);
   const second = { ...preview, digest: Promise.resolve('second') };
   const loading = checkSourceQuotes(first, { preview: second });
@@ -99,6 +104,7 @@ it('never lets an older preview overrule a second change, matching watch event o
   const watched = checkSourceQuotes(loading, { fileChanged: path => path === original.path });
   expect(checkSourceQuotes(watched, { preview: { ...second, result: original.fingerprint } })).toBe(watched);
   const kept = keepSourceQuote(watched, q);
+  expect(sourceQuoteTarget(kept.sourceChecks, q)?.checking).toBe(false);
   expect(needsSourceReview(kept)).toBe(false);
   expect(needsSourceReview(checkSourceQuotes(kept, { fileChanged: () => true }))).toBe(true);
   expect(needsSourceReview(checkSourceQuotes(first, done))).toBe(false);

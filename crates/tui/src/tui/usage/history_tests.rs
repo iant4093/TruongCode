@@ -256,6 +256,7 @@ fn estimated_categories_are_separate_from_usage_and_follow_only_the_selected_vis
         tool_results: 17,
         media: 18,
         summaries: 19,
+        ..Default::default()
     };
     s.usage.reports.get_mut(&id).unwrap().estimate = Some(Box::new(estimate));
     let cost = s.tokens.cost_usd;
@@ -413,4 +414,65 @@ fn only_a_live_exact_success_can_adopt_request_estimates() {
         assert_eq!(s.tokens.cost_usd, 0.25);
         assert!(s.usage.pending_estimate.is_none(), "{case}");
     }
+}
+
+#[test]
+fn estimated_input_sources_fit_or_regroup_without_losing_a_token() {
+    let mut s = chat();
+    let id = reply(&mut s, "inclusive");
+    let estimate = opencode_core::agent::ContextEstimate {
+        instructions: 11,
+        tool_definitions: 12,
+        conversation: 13,
+        tool_inputs: 14,
+        file_results: 15,
+        worker_results: 16,
+        tool_results: 17,
+        media: 18,
+        summaries: 19,
+        reasoning: 20,
+        shell_results: 21,
+        web_results: 22,
+        skill_results: 23,
+        resource_results: 24,
+    };
+    s.usage.reports.get_mut(&id).unwrap().estimate = Some(Box::new(estimate));
+    s.composer.set_text("/usage history");
+    key(&mut s, KeyCode::Enter);
+    key(&mut s, KeyCode::Tab);
+    for (width, height) in [(28, 20), (40, 20), (90, 25), (70, 14), (38, 13), (41, 20)] {
+        let text = screen(&mut s, width, height);
+        let check = |name: &str, value: &str| {
+            assert!(
+                text.lines().any(|line| line
+                    .split_once(name)
+                    .is_some_and(|(_, tail)| tail.trim_start().starts_with(value))),
+                "missing {name} {value} in {text}"
+            );
+        };
+        check("Total", "245");
+        assert!(text.contains("Tab usage"), "{text}");
+        if height >= 18 {
+            check("Reasoning", "20");
+            check("Shell output", "21");
+            check("Web results", "22");
+            check("Skills", "23");
+            check(
+                if width < 29 {
+                    "MCP data"
+                } else {
+                    "MCP resources"
+                },
+                "24",
+            );
+            check("Conversation", "13");
+            check("Other tools", "17");
+        } else {
+            assert!(text.contains("grouped"), "{text}");
+            check("Conversation", "33");
+            check("Other tools", "107");
+            assert!(!text.contains("Shell output"), "{text}");
+        }
+    }
+    assert_eq!(view(&s).estimate(&s), Some(estimate));
 }

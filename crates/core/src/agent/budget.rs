@@ -244,20 +244,41 @@ pub struct ContextEstimate {
     pub instructions: u64,
     /// Names, descriptions and input schemas of available tools.
     pub tool_definitions: u64,
-    /// Chat text and model reasoning, excluding replay signatures.
+    /// Chat text.
     pub conversation: u64,
+    /// Model reasoning text, excluding replay signatures.
+    #[serde(default, skip_serializing_if = "zero_tokens")]
+    pub reasoning: u64,
     /// Previously emitted tool calls.
     pub tool_inputs: u64,
     /// Read, search, edit and language-server output.
     pub file_results: u64,
     /// Subagent and worker control output.
     pub worker_results: u64,
-    /// Output of remaining tools, including shell commands.
+    /// Shell output, including background command controls.
+    #[serde(default, skip_serializing_if = "zero_tokens")]
+    pub shell_results: u64,
+    /// Web searches and fetched pages.
+    #[serde(default, skip_serializing_if = "zero_tokens")]
+    pub web_results: u64,
+    /// Explicitly loaded skills.
+    #[serde(default, skip_serializing_if = "zero_tokens")]
+    pub skill_results: u64,
+    /// MCP resource discovery, subscription and read results.
+    #[serde(default, skip_serializing_if = "zero_tokens")]
+    pub resource_results: u64,
+    /// Remaining results, including arbitrary server-defined tools.
     pub tool_results: u64,
     /// Allowances for attachments, including tool images.
     pub media: u64,
     /// Compaction summaries and native checkpoints.
     pub summaries: u64,
+}
+
+// Older live events contain just the original nine counters. Missing
+// categories have no separate attribution. Never infer them from history.
+fn zero_tokens(count: &u64) -> bool {
+    *count == 0
 }
 
 impl ContextEstimate {
@@ -267,9 +288,14 @@ impl ContextEstimate {
             self.instructions,
             self.tool_definitions,
             self.conversation,
+            self.reasoning,
             self.tool_inputs,
             self.file_results,
             self.worker_results,
+            self.shell_results,
+            self.web_results,
+            self.skill_results,
+            self.resource_results,
             self.tool_results,
             self.media,
             self.summaries,
@@ -296,8 +322,9 @@ impl ContextEstimate {
         for row in rows {
             for part in &row.parts {
                 let (bucket, count) = match part {
-                    MessagePart::Text { text } | MessagePart::Reasoning { text, .. } => {
-                        (&mut self.conversation, tokens(units(text)))
+                    MessagePart::Text { text } => (&mut self.conversation, tokens(units(text))),
+                    MessagePart::Reasoning { text, .. } => {
+                        (&mut self.reasoning, tokens(units(text)))
                     }
                     MessagePart::Compaction { summary, .. } => {
                         (&mut self.summaries, tokens(units(summary)))
@@ -329,6 +356,15 @@ impl ContextEstimate {
                             "read" | "glob" | "grep" | "list" | "lsp" | "write" | "edit"
                             | "apply_patch" => &mut self.file_results,
                             "subagent" | "session_control" => &mut self.worker_results,
+                            "bash" | "bash_output" | "bash_wait" | "bash_kill" => {
+                                &mut self.shell_results
+                            }
+                            "webfetch" | "websearch" => &mut self.web_results,
+                            "skill" => &mut self.skill_results,
+                            "list_mcp_resources"
+                            | "read_mcp_resource"
+                            | "subscribe_mcp_resource"
+                            | "unsubscribe_mcp_resource" => &mut self.resource_results,
                             _ => &mut self.tool_results,
                         };
                         (bucket, tokens(units(output)))
@@ -565,11 +601,16 @@ mod tests {
         let expected = ContextEstimate {
             instructions: 12,
             tool_definitions: tokens(8 + json_units(&schema)),
-            conversation: 3,
+            conversation: 2,
+            reasoning: 1,
             tool_inputs: tokens(4 + json_units(&args)),
             file_results: 5,
             worker_results: 6,
-            tool_results: 8,
+            shell_results: 8,
+            tool_results: 0,
+            web_results: 0,
+            skill_results: 0,
+            resource_results: 0,
             media: 5_000 + 4_096 + 16_384,
             summaries: 1,
         };
@@ -601,8 +642,16 @@ mod tests {
             assert_eq!(report, expected);
             let wire = serde_json::to_value(report).unwrap();
             let counts = wire.as_object().unwrap();
-            assert_eq!(counts.len(), 9);
+            assert_eq!(report.conversation + report.reasoning, 3);
+            assert_eq!(report.tool_results + report.shell_results, 8);
+            assert_eq!(counts.len(), 11);
             assert!(counts.values().all(Value::is_u64));
+            assert_eq!(counts["reasoning"], 1);
+            assert_eq!(counts["shell_results"], 8);
+            assert_eq!(
+                serde_json::from_value::<ContextEstimate>(wire).unwrap(),
+                report
+            );
         }
         assert_eq!(
             ContextEstimate {
@@ -612,6 +661,78 @@ mod tests {
             .total(),
             u64::MAX
         );
+    }
+
+    #[test]
+    fn context_estimates_preserve_legacy_numeric_counts_without_fabricating_sources() {
+        let old = json!({
+            "instructions": 11, "tool_definitions": 12, "conversation": 13, "tool_inputs": 14,
+            "file_results": 15, "worker_results": 16, "tool_results": 17, "media": 18, "summaries": 19
+        });
+        let report = serde_json::from_value::<ContextEstimate>(old.clone()).unwrap();
+        assert_eq!(report.total(), 135);
+        let wire = serde_json::to_value(report).unwrap();
+        let counts = wire.as_object().unwrap();
+        assert_eq!(counts.len(), 9);
+        assert!(counts.values().all(Value::is_u64));
+        assert_eq!(wire, old);
+    }
+
+    #[test]
+    fn context_estimates_assign_each_fitted_part_once_without_copying_names_or_signatures() {
+        let tools = [
+            "bash",
+            "bash_output",
+            "bash_wait",
+            "bash_kill",
+            "websearch",
+            "webfetch",
+            "skill",
+            "read_mcp_resource",
+            "list_mcp_resources",
+            "subscribe_mcp_resource",
+            "unsubscribe_mcp_resource",
+            "project_websearch",
+            "custom_bash",
+            "server_read_mcp_resource",
+            "artifacts",
+        ];
+        let mut report = ContextEstimate::default();
+        let parts = tools
+            .into_iter()
+            .map(|name| MessagePart::tool_result("id", name, "data", false, false))
+            .collect();
+        report.add_messages(&[
+            row(
+                1,
+                Role::Assistant,
+                vec![
+                    MessagePart::text("test"),
+                    MessagePart::reasoning("plan", Some("private".repeat(1024))),
+                ],
+            ),
+            row(2, Role::Tool, parts),
+        ]);
+        assert_eq!(report.total(), 17);
+        assert_eq!(
+            serde_json::to_value(report).unwrap(),
+            json!({
+                "instructions": 0, "tool_definitions": 0, "conversation": 1, "reasoning": 1,
+                "tool_inputs": 0, "file_results": 0, "worker_results": 0, "media": 0, "summaries": 0,
+                "shell_results": 4, "web_results": 2, "skill_results": 1, "resource_results": 4,
+                "tool_results": 4
+            })
+        );
+        for count in [
+            &mut report.shell_results,
+            &mut report.web_results,
+            &mut report.resource_results,
+            &mut report.skill_results,
+            &mut report.reasoning,
+        ] {
+            *count = u64::MAX;
+        }
+        assert_eq!(report.total(), u64::MAX);
     }
 
     #[test]

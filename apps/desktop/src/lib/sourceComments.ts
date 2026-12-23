@@ -2,7 +2,11 @@
 // only read from the displayed file when the user adds a note to the prompt.
 import type { WorkspaceFileContent } from '../contract';
 import { validTabPath } from './fileTabs';
-import { fileQuoteDetail, MAX_FILE_CONTEXT_CHARS, normalizeQuoteDetail, type QuoteDraft } from './messageQuotes';
+import {
+  fileQuoteDetail, MAX_FILE_CONTEXT_CHARS, normalizeQuoteDetail, normalizeQuoteTextForSource, type QuoteDraft,
+} from './messageQuotes';
+import { matchesFileLabel } from './filePathCopy';
+import { splitFileLines } from './files';
 import { MAX_REVIEW_COMMENTS, validateReviewCommentBody } from './reviewComments';
 
 export const LEGACY_SOURCE_COMMENTS_KEY = 'truongcode.ui.sourceComments.v1';
@@ -30,6 +34,8 @@ export type StoredSourceComment = SourceOwner & SourceComment;
 export interface SourceCommentActions {
   draft: boolean;
   items: readonly SourceComment[];
+  /** A single verified initial location, never restored from file tabs. */
+  reveal?: SourceComment;
   /** Return a visible error if this snapshot is stale or storage is full. */
   save: (comments: readonly SourceComment[], id: string, ready: () => boolean) => string | null | Promise<string | null>;
   repair?: () => Promise<string | null>;
@@ -220,6 +226,21 @@ export function currentSourceComment(
 ): boolean {
   return !file.binary && note.fingerprint === fingerprint && validRange(note) && note.last <= lines.length &&
     !(file.truncated && note.last === lines.length && !file.content.endsWith('\n'));
+}
+
+/** Rebuild the exact capture from this one requested source snapshot. A
+ * matching line alone is insufficient when other lines have shifted. */
+export async function verifiesSourceQuote(file: WorkspaceFileContent, note: StoredSourceComment, quote: QuoteDraft) {
+  if (quote.role !== 'file-comment' || !matchesFileLabel(file) || file.path !== note.path ||
+      file.binary !== false || file.office !== undefined || typeof file.truncated !== 'boolean' ||
+      !Number.isSafeInteger(file.size) || file.size < 0 || typeof file.content !== 'string' ||
+      file.content.length > 512 * 1024 || /[\0\p{Cs}]/u.test(file.content) ||
+      note.fingerprint.startsWith('live-')) return false;
+  const fingerprint = await loadedSourceFingerprint(file);
+  if (fingerprint !== note.fingerprint) return false;
+  const draft = sourceCommentQuote(note, fingerprint, file, splitFileLines(file.content));
+  return typeof draft !== 'string' && normalizeQuoteDetail(draft.detail) === quote.detail &&
+    normalizeQuoteTextForSource(draft.role, draft.text) === quote.text;
 }
 
 /** Every attach is explicit and all or nothing, including the comment body. */

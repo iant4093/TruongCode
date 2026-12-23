@@ -8,6 +8,7 @@ type Check = {
   fileChanged?: (path: string) => boolean;
   preview?: { path: string; digest: Promise<string>; result?: string };
   retry?: boolean;
+  verified?: Row;
 };
 
 interface Origin {
@@ -74,6 +75,17 @@ export function sourceQuoteReview(checks: SourceQuoteChecks | undefined, quote: 
   return { message, approved: check.approved === quote, canKeep: !check.wrongChat && !check.pending };
 }
 
+/** File identity is usable only while the exact saved comment still
+ * belongs to this composer. A watcher notification alone still permits an
+ * explicit read, so an unchanged snapshot can be verified again. */
+export function sourceQuoteTarget(checks: SourceQuoteChecks | undefined, quote: MessageQuote) {
+  const origin = origins.get(quote);
+  const check = origin && checks?.get(origin);
+  if (!check || check.wrongChat || origin.original.fingerprint.startsWith('live-') ||
+      !sameSourceComment(check.current, origin.original) || !sameSourceComment(check.saved, origin.original)) return;
+  return { note: origin.original, checking: !!check.pending };
+}
+
 export function needsSourceReview({ sourceChecks, quotes }: Staged) {
   return quotes.some(quote => sourceQuoteReview(sourceChecks, quote)?.approved === false);
 }
@@ -127,6 +139,9 @@ export function checkSourceQuotes<S extends Staged>(state: S, check: Check = {})
     if (changed) {
       pending = undefined;
       fileChanged = true;
+    } else if (check.verified?.path === original.path) {
+      pending = undefined;
+      fileChanged = check.verified.fingerprint !== original.fingerprint;
     } else if (preview?.path === original.path) {
       if (preview.result === undefined) pending = preview.digest;
       else if (pending === preview.digest) {
@@ -134,7 +149,7 @@ export function checkSourceQuotes<S extends Staged>(state: S, check: Check = {})
         fileChanged = preview.result !== original.fingerprint;
       }
     }
-    if (before && !check.retry && !changed && pending === before.pending && fileChanged === before.fileChanged &&
+    if (before && !check.retry && !changed && pending === before.pending && !!fileChanged === !!before.fileChanged &&
         wrongChat === before.wrongChat && sameSourceComment(before.current, current) &&
         sameSourceComment(before.saved, saved) && (!before.approved || before.approved === quote)) continue;
     updated ??= new Map(sourceChecks);

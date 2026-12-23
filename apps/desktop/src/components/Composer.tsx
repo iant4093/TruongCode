@@ -214,7 +214,7 @@ import {
   type QuoteCommentAction,
 } from '../lib/messageQuotes';
 import { reviewQuoteTarget } from '../lib/reviewCommentReveal';
-import { sourceQuoteReview, type SourceQuoteChecks } from '../lib/sourceCommentQuotes';
+import { sourceQuoteReview, sourceQuoteTarget, type SourceQuoteChecks } from '../lib/sourceCommentQuotes';
 import { QuoteCommentEditor } from './QuoteCommentEditor';
 import type { FollowUpBehavior } from '../lib/preferences';
 import { useDictation } from '../lib/dictation';
@@ -276,6 +276,34 @@ interface PopupChoice {
   retiredSession?: string;
   /** Null after a refresh invalidates this choice, until a fresh gesture. */
   item: PopupItem | null;
+}
+
+type RevealQuote = (quote: MessageQuote, anchor: HTMLButtonElement) => void;
+
+function QuoteLocation({ quote, checks, onFile, onReview, disabled }: {
+  quote: MessageQuote;
+  checks?: SourceQuoteChecks;
+  onFile?: RevealQuote;
+  onReview?: RevealQuote;
+  disabled: boolean;
+}) {
+  if (quote.commentDraft !== undefined) return null;
+  const file = onFile && sourceQuoteTarget(checks, quote);
+  const reveal = file ? onFile : reviewQuoteTarget(quote) ? onReview : undefined;
+  if (!reveal) return null;
+  const label = file ? 'Show in File' : 'Show in Review';
+  const Icon = file ? FileText : FileDiff;
+  return (
+    <button type="button" className="composer-quote-action composer-quote-reveal"
+      title={label} aria-label={label} disabled={disabled} aria-disabled={file?.checking || undefined}
+      onMouseDown={event => { if (event.button === 0) event.preventDefault(); }}
+      onKeyDown={event => {
+        if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+      }}
+      onClick={event => { if (!file?.checking) reveal(quote, event.currentTarget); }}>
+      <Icon size={13} aria-hidden /><span>{label}</span>
+    </button>
+  );
 }
 
 function QuotePreview({ quote, checks, onKeep, disabled }: {
@@ -427,6 +455,7 @@ function ComposerImpl({
   quotes,
   onQuoteComment,
   onRevealReview,
+  onRevealSource,
   sourceChecks,
   sourceReviewSignal,
   onKeepSourceQuote,
@@ -619,7 +648,8 @@ function ComposerImpl({
   sourceChecks?: SourceQuoteChecks;
   sourceReviewSignal?: number;
   onKeepSourceQuote?: (quote: MessageQuote) => void;
-  onRevealReview?: (quote: MessageQuote, anchor: HTMLButtonElement) => void;
+  onRevealReview?: RevealQuote;
+  onRevealSource?: RevealQuote;
   quoteCommentLocked?: boolean;
   /** Remove one quote card by id. */
   onRemoveQuote: (id: string) => void;
@@ -2942,18 +2972,8 @@ function ComposerImpl({
                         {quoteSourceLabel(quote.role, quote.detail)}
                       </span>
                     </span>
-                    {onRevealReview && reviewQuoteTarget(quote) && quote.commentDraft === undefined && (
-                      <button type="button" className="composer-quote-action composer-quote-reveal"
-                        title="Show in Review" aria-label="Show in Review"
-                        disabled={locked || quoteCommentLocked || editingComment}
-                        onMouseDown={event => { if (event.button === 0) event.preventDefault(); }}
-                        onKeyDown={event => {
-                          if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
-                        }}
-                        onClick={event => onRevealReview(quote, event.currentTarget)}>
-                        <FileDiff size={13} aria-hidden /><span>Show in Review</span>
-                      </button>
-                    )}
+                    <QuoteLocation quote={quote} checks={sourceChecks} onFile={onRevealSource}
+                      onReview={onRevealReview} disabled={locked || quoteCommentLocked || editingComment} />
                     {onQuoteComment && quote.commentDraft === undefined && (
                       <button type="button" className="composer-quote-action composer-quote-note"
                         title={quote.comment ? 'Edit comment' : 'Add comment'}

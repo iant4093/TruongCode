@@ -175,3 +175,25 @@ it('keeps unknown usage unknown and bounds numeric history without synthesizing 
   expect(state.contextHistory.entries).toHaveLength(CONTEXT_HISTORY_LIMIT);
   expect(state.contextHistory.entries.every((entry) => entry.estimate && entry.estimate.message !== MESSAGE_ID)).toBe(true);
 });
+
+it('accepts only known numeric optional source counts and keeps them scoped to a single report', () => {
+  const original = running();
+  const additions = { reasoning: 1, shell_results: 2, web_results: 3, skill_results: 4, resource_results: 5 };
+  for (const [name, value] of Object.entries(additions)) {
+    for (const bad of [-1, 1.5, Number.MAX_SAFE_INTEGER, Infinity, undefined, null, 'secret', [], { value }]) {
+      const badEvent = { ...estimate, estimate: { ...buckets, [name]: bad } };
+      expect(checkedEstimate(badEvent)).toBeNull();
+      expect(applyAgentEvent(original, badEvent)).toBe(original);
+    }
+    const event = { ...estimate, estimate: { ...buckets, [name]: value } };
+    expect(checkedEstimate(event)).toEqual(event);
+    const after = applyAgentEvent(applyAgentEvent(original, event), step);
+    expect(last(after)?.values).toEqual(event.estimate);
+    expect(totalUsage(after.turns)).toEqual(totalUsage(applyAgentEvent(original, step).turns));
+  }
+  const bad = { ...buckets, ...additions, constructor: 5 };
+  expect(checkedEstimate({ ...estimate, estimate: bad })).toBeNull();
+  const stale = { ...buckets, shell_results: 1 };
+  Reflect.deleteProperty(stale, 'tool_results');
+  expect(checkedEstimate({ ...estimate, estimate: stale })).toBeNull();
+});
