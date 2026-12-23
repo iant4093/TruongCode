@@ -190,6 +190,13 @@ impl AppState {
             );
             return Some(Vec::new());
         }
+        if self.direct_command_id().is_none() {
+            self.push_notice(
+                NoticeKind::Warning,
+                "Type /paste-image or use Ctrl+X Y to paste an image.",
+            );
+            return Some(Vec::new());
+        }
         self.close_overlay();
         Some(self.request_paste_image(true))
     }

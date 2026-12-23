@@ -91,6 +91,27 @@ function noSend() {
 }
 
 describe('Shift+Up sent-prompt browser', () => {
+  it('cancels only on a fresh Ctrl+G and never replaces the draft during composition', async () => {
+    await mount();
+    open();
+    type(filter(), 'release');
+    const ctrl = { ctrlKey: true, code: 'KeyG' };
+    expect(key(filter(), 'g', { ...ctrl, repeat: true })).toBe(true);
+    expect(key(filter(), 'Escape', { repeat: true })).toBe(true);
+    expect(key(filter(), 'g', { ...ctrl, shiftKey: true })).toBe(false);
+    expect(document.activeElement).toBe(filter());
+    act(() => { filter().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
+    expect(key(filter(), 'g', ctrl)).toBe(false);
+    expect(document.activeElement).toBe(filter());
+    act(() => { filter().dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+    expect(key(filter(), 'g', ctrl)).toBe(true);
+    expect(filter()).toBeNull();
+    expect(document.activeElement).toBe(editor());
+    expect(editor().value).toBe('');
+    expect(saved()).toBeUndefined();
+    noSend();
+  });
+
   it('returns to editing on Escape without accepting the highlighted row on focus restoration', async () => {
     await mount();
     open();

@@ -3,6 +3,7 @@ import {
   type ChatWindowTarget, type HomeSession, type SessionDto,
 } from '../contract';
 import { goalCommand, isSetupCommand, sideCommand } from './secretCommands';
+import { compileLiteralSearch } from './textSearch';
 import { validAccessWorkspace } from './workspaceAccess';
 
 const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
@@ -209,23 +210,81 @@ export interface ChatMatch {
   index: number;
 }
 
-/** Literal case-insensitive matching. Preserve offsets in the original
- * string and cap markers even for a megabyte of repeated text. */
+// A loaded snapshot is at most 1 MiB, with each row at most 64 KiB. Store
+// the inclusive last offset so even a match ending at 65536 fits in 16 bits.
+// Four bytes per hit, allocated in blocks only for nonempty results.
+const BLOCK = 1024;
+
 export function chatMatches(messages: readonly ChatWindowMessage[], query: string) {
-  const matches: ChatMatch[] = [];
-  const grouped = new Map<string, ChatMatch[]>();
+  const blocks: Uint16Array[] = [];
+  const rows: { id: string; first: number; after: number }[] = [];
+  let total = 0;
   if (query && query.length <= QUERY_LIMIT) {
-    const pattern = new RegExp(query.replace(/[.*+?^$()|[\]{}\\]/g, '\\$&'), 'giu');
-    for (const message of messages) {
-      const group: ChatMatch[] = [];
-      for (const hit of message.text.matchAll(pattern)) {
-        if (matches.length >= FIND_LIMIT) return { matches, grouped, limited: true };
-        const mark = { id: message.id, start: hit.index, end: hit.index + hit[0].length, index: matches.length };
-        if (!group.length) grouped.set(message.id, group);
-        group.push(mark);
-        matches.push(mark);
-      }
+    const scan = compileLiteralSearch(query);
+    for (const { id, text } of messages) {
+      if (text.length > MAX_TEXT) continue;
+      const first = total;
+      scan(text, (start, end) => {
+        const pos = (total++ % BLOCK) * 2;
+        if (!pos) blocks.push(new Uint16Array(BLOCK * 2));
+        const block = blocks[blocks.length - 1];
+        block[pos] = start;
+        block[pos + 1] = end - 1;
+      });
+      if (total !== first) rows.push({ id, first, after: total });
     }
   }
-  return { matches, grouped, limited: false };
+
+  function hit(id: string, index: number): ChatMatch {
+    const block = blocks[Math.floor(index / BLOCK)];
+    const pos = (index % BLOCK) * 2;
+    return { id, index, start: block[pos], end: block[pos + 1] + 1 };
+  }
+
+  // Notices can add or evict earlier rows. Restore an exact message and
+  // source range, never an ordinal that now refers to a different message.
+  function locate(selected?: ChatMatch) {
+    if (!selected) return 0;
+    const row = rows.find(({ id }) => id === selected.id);
+    if (!row) return -1;
+    let lo = row.first;
+    let hi = row.after;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      const current = hit(row.id, mid);
+      if (current.start === selected.start) return current.end === selected.end ? mid : -1;
+      if (current.start < selected.start) lo = mid + 1;
+      else hi = mid;
+    }
+    return -1;
+  }
+
+  function step(selected: ChatMatch | undefined, direction: 1 | -1) {
+    if (!total) return;
+    const index = (Math.max(0, locate(selected)) + direction + total) % total;
+    const row = rows.find(({ after }) => index < after)!;
+    return hit(row.id, index);
+  }
+
+  // Limit DOM nodes, not navigation. Keep a slice on either side of the
+  // active hit and leave the surrounding message text intact.
+  function near(selected?: ChatMatch) {
+    const found = locate(selected);
+    const index = Math.max(0, found);
+    const first = Math.max(0, Math.min(index - FIND_LIMIT / 2, total - FIND_LIMIT));
+    const matches: ChatMatch[] = [];
+    const grouped = new Map<string, ChatMatch[]>();
+    for (const row of rows) {
+      const start = Math.max(first, row.first);
+      const end = Math.min(first + FIND_LIMIT, row.after);
+      if (start >= end) continue;
+      const group: ChatMatch[] = [];
+      for (let i = start; i < end; i++) group.push(hit(row.id, i));
+      grouped.set(row.id, group);
+      matches.push(...group);
+    }
+    return { matches, grouped, index, match: matches[index - first], stale: found < 0 };
+  }
+
+  return { total, limited: total > FIND_LIMIT, step, near, ...near() };
 }

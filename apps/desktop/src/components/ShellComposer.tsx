@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from
 import { History, Play, Square, SquareTerminal } from 'lucide-react';
 import { PromptHistory } from './PromptHistory';
 import { rememberCommand } from '../lib/shellHistory';
-import { resolveKeymapAction, type EffectiveKeymap } from '../lib/keymap';
+import { matchesFixedStopTurn, resolveKeymapAction, type EffectiveKeymap } from '../lib/keymap';
 import { cancelSessionShell, runSessionShell } from '../contract';
 
 interface Props {
@@ -12,6 +12,7 @@ interface Props {
   locked: boolean;
   denial?: string;
   keymap: EffectiveKeymap;
+  sessionFindOpen?: boolean;
   onExit: () => void;
 }
 
@@ -29,7 +30,7 @@ const safeErrors = new Set([
 
 // This composer owns its own short-lived recall list. Closing the shell
 // discards commands and output. Nothing enters the chat's prompt history.
-export function ShellComposer({ sessionId, workspace, focusSignal, locked, denial, keymap, onExit }: Props) {
+export function ShellComposer({ sessionId, workspace, focusSignal, locked, denial, keymap, onExit, sessionFindOpen }: Props) {
   const input = useRef<HTMLTextAreaElement>(null);
   const pending = useRef<{ id: string; cancelled: boolean } | null>(null);
   const [draft, setDraft] = useState('');
@@ -194,13 +195,18 @@ export function ShellComposer({ sessionId, workspace, focusSignal, locked, denia
           onCompositionStart={() => { composing.current = true; }}
           onCompositionEnd={() => { composing.current = false; }}
           onKeyDown={(event) => {
-            if (event.defaultPrevented || composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
+            if (event.defaultPrevented) return;
+            if (composing.current || event.nativeEvent.isComposing || event.keyCode === 229) {
+              event.stopPropagation();
+              return;
+            }
             if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
               recall(event);
             } else if (event.key === 'Enter') {
               event.preventDefault();
               if (!event.repeat && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) void run();
-            } else if (event.key === 'Escape' || (running && event.ctrlKey && event.key === 'g')) {
+            } else if (event.key === 'Escape' || (running && !sessionFindOpen && !event.getModifierState('AltGraph') &&
+                matchesFixedStopTurn(event.nativeEvent, keymap.isMac))) {
               event.preventDefault();
               if (!event.repeat) {
                 if (running) void stop();
@@ -213,7 +219,8 @@ export function ShellComposer({ sessionId, workspace, focusSignal, locked, denia
             }
           }}
         />
-        {searching && <PromptHistory shell entries={history} editor={input} keymap={keymap} onClose={closeSearch} />}
+        {searching && <PromptHistory shell entries={history} editor={input} keymap={keymap}
+          sessionFindOpen={sessionFindOpen} onClose={closeSearch} />}
         <div className="composer-toolbar">
           <span className="composer-toolbar-main">
             <SquareTerminal size={15} aria-hidden="true" />

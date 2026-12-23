@@ -130,6 +130,9 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     // Early returns for other screens revoke the old question viewport.
     if state.overlay.is_none() && state.prompt_available() {
         state.history_barrier = false;
+        if frame.area().width >= 24 && frame.area().height >= 8 {
+            state.clipboard_barrier = false;
+        }
     }
     state.enable_question_tabs();
     let prior_question = state.question_page.take();

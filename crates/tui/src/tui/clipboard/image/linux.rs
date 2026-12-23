@@ -1,4 +1,4 @@
-//! Request PNG only from the active desktop's clipboard. Use fixed
+//! Request only a selected clipboard format from the active desktop. Use fixed
 //! system executables with no PATH, shell, project cwd or inherited secrets.
 use super::{Result, EMPTY, TIMEOUT_MESSAGE, TOO_LARGE, UNAVAILABLE};
 #[cfg(target_os = "linux")]
@@ -10,24 +10,54 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn command(wayland: bool, x11: bool) -> Result<Command> {
-    let (path, args, vars): (&str, &[&str], &[&str]) = if wayland {
-        (
-            "/usr/bin/wl-paste",
-            &["--no-newline", "--type", "image/png"],
-            &["WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"],
+// Return a literal target. Never pass clipboard-provided names to a child.
+fn choose(types: &[u8]) -> Result<&'static str> {
+    let offered = std::str::from_utf8(types).map_err(|_| super::NO_PASTE)?;
+    if offered.lines().any(|line| {
+        matches!(
+            line,
+            "text/uri-list" | "x-special/gnome-copied-files" | "application/x-kde-cutselection"
         )
+    }) {
+        return Err(super::FILES);
+    }
+    [
+        "image/png",
+        "text/plain;charset=utf-8",
+        "text/plain;charset=UTF-8",
+        "UTF8_STRING",
+        "text/plain",
+    ]
+    .into_iter()
+    .find(|&name| offered.lines().any(|line| line == name))
+    .ok_or(super::NO_PASTE)
+}
+
+fn command(wayland: bool, x11: bool, target: Option<&'static str>) -> Result<Command> {
+    let (path, vars): (&str, &[&str]) = if wayland {
+        ("/usr/bin/wl-paste", &["WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"])
     } else if x11 {
-        (
-            "/usr/bin/xclip",
-            &["-selection", "clipboard", "-target", "image/png", "-out"],
-            &["DISPLAY", "XAUTHORITY", "HOME"],
-        )
+        ("/usr/bin/xclip", &["DISPLAY", "XAUTHORITY", "HOME"])
     } else {
         return Err(UNAVAILABLE);
     };
     let mut command = Command::new(path);
-    command.current_dir("/").env_clear().args(args);
+    command.current_dir("/").env_clear();
+    if wayland {
+        if let Some(target) = target {
+            command.args(["--no-newline", "--type", target]);
+        } else {
+            command.arg("--list-types");
+        }
+    } else {
+        command.args([
+            "-selection",
+            "clipboard",
+            "-target",
+            target.unwrap_or("TARGETS"),
+            "-out",
+        ]);
+    }
     for key in vars {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);
@@ -37,10 +67,27 @@ fn command(wayland: bool, x11: bool) -> Result<Command> {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn read(deadline: Instant) -> Result<Source> {
+pub(super) fn read(deadline: Instant, allow_text: bool) -> Result<Source> {
     let present = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
-    let mut helper = command(present("WAYLAND_DISPLAY"), present("DISPLAY"))?;
-    run(&mut helper, deadline, MAX_MESSAGE_IMAGE_BYTES).map(Source::Png)
+    let request = |target| command(present("WAYLAND_DISPLAY"), present("DISPLAY"), target);
+    let target = if allow_text {
+        choose(&run(&mut request(None)?, deadline, 16 * 1024)?)?
+    } else {
+        "image/png"
+    };
+    let mut helper = request(Some(target))?;
+    if target == "image/png" {
+        run(&mut helper, deadline, MAX_MESSAGE_IMAGE_BYTES).map(Source::Png)
+    } else {
+        let bytes = run(&mut helper, deadline, super::MAX_PASTE_BYTES).map_err(|msg| {
+            if msg == TOO_LARGE {
+                super::LARGE_TEXT
+            } else {
+                msg
+            }
+        })?;
+        super::utf8(bytes)
+    }
 }
 
 /// The same deadline covers reading, EOF and process exit. Keep the
@@ -55,6 +102,9 @@ impl Drop for Helper {
 }
 
 fn run(command: &mut Command, deadline: Instant, limit: usize) -> Result<Vec<u8>> {
+    if Instant::now() >= deadline {
+        return Err(TIMEOUT_MESSAGE);
+    }
     let child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -117,7 +167,7 @@ mod tests {
 
     #[test]
     fn desktop_commands_are_fixed_and_allowlist_the_environment() {
-        assert!(command(false, false).is_err());
+        assert!(command(false, false, Some("image/png")).is_err());
         for (wayland, binary, names) in [
             (
                 true,
@@ -130,13 +180,44 @@ mod tests {
                 &["DISPLAY", "XAUTHORITY", "HOME"][..],
             ),
         ] {
-            let helper = command(wayland, true).unwrap();
+            let helper = command(wayland, true, Some("image/png")).unwrap();
             assert_eq!(helper.get_program(), binary);
             assert_eq!(helper.get_current_dir().unwrap(), std::path::Path::new("/"));
             assert!(helper.get_args().any(|arg| arg == "image/png"));
             assert!(helper
                 .get_envs()
                 .all(|(key, _)| names.iter().any(|name| key == *name)));
+        }
+    }
+
+    #[test]
+    fn native_paste_only_requests_a_fixed_offered_type_without_file_aliases() {
+        assert_eq!(choose(b"text/plain\nimage/png\n"), Ok("image/png"));
+        assert_eq!(choose(b"UTF8_STRING\nSTRING\n"), Ok("UTF8_STRING"));
+        assert_eq!(
+            choose(b"text/plain;charset=utf-8\ntext/html\n"),
+            Ok("text/plain;charset=utf-8")
+        );
+        for types in [
+            "text/html",
+            "image/png --arg",
+            "UTF8_STRING -o",
+            "text/uri-list\ntext/plain",
+            "x-special/gnome-copied-files\nimage/png",
+            "application/x-kde-cutselection\nUTF8_STRING",
+        ] {
+            assert!(choose(types.as_bytes()).is_err());
+        }
+        for (wayland, target) in [(true, "--list-types"), (false, "TARGETS")] {
+            let list = command(wayland, true, None).unwrap();
+            assert!(list.get_args().any(|arg| arg == target));
+            let plain = command(wayland, true, Some("text/plain")).unwrap();
+            assert!(plain.get_args().any(|arg| arg == "text/plain"));
+            assert_eq!(plain.get_current_dir(), Some(std::path::Path::new("/")));
+            assert!(plain.get_envs().all(|(key, _)| !matches!(
+                key.to_str(),
+                Some("PATH" | "HOME_SECRET" | "OPENAI_API_KEY")
+            )));
         }
     }
 

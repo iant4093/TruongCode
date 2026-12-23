@@ -231,7 +231,7 @@ enum Background {
     },
     Clipboard {
         id: Uuid,
-        image: Result<crate::cli::attachments::ClipboardImage, &'static str>,
+        content: Result<super::clipboard::image::Paste, &'static str>,
     },
     Mcp {
         ticket: Uuid,
@@ -937,6 +937,7 @@ impl Host {
     /// cancellation. The next stage (or page) must earn its own fresh key.
     fn awaiting_confirmation_frame(&self) -> bool {
         if self.state.history_barrier
+            || self.state.clipboard_barrier
             || self.state.current_saved_search().is_some_and(|menu| {
                 !menu.painted && !menu.detail && menu.pending.is_none() && !menu.query.is_empty()
             })
@@ -1065,6 +1066,7 @@ impl Host {
                 };
                 if native {
                     self.state.history_barrier = false;
+                    self.state.clipboard_barrier = false;
                     self.state.selection.clear();
                     self.state.prompt_images = None;
                     self.state.tab_pointer.clear();
@@ -1196,6 +1198,7 @@ impl Host {
                             }
                             if mini.as_mut().is_some_and(|surface| surface.toggle(&mut self.state, &event))
                                 || self.state.toggle_quiet_review(&event) {
+                                self.interrupt_clipboard(&event);
                                 self.state.scrollbar_input = None;
                                 dirty = true;
                                 continue;
@@ -1739,6 +1742,11 @@ impl Host {
                 for effect in effects {
                     match effect {
                         Effect::ShowStatus if show_folder => Box::pin(self.status_from_key()).await,
+                        Effect::PasteClipboard(session)
+                            if local && !clipboard && !selected && clipboard::paste_key(key) =>
+                        {
+                            self.read_clipboard(session, None, super::clipboard::image::paste)
+                        }
                         Effect::Copy(target) if !clipboard => {
                             Box::pin(self.copy_from_key(
                                 key,
@@ -2341,6 +2349,8 @@ impl Host {
                     self.state.push_notice(NoticeKind::Info, notice);
                 }
             }
+            // Ctrl+V is only authorized by the direct key path above.
+            Effect::PasteClipboard(_) => {}
             Effect::PasteImage { session, slash } => {
                 self.start_clipboard(session, slash, super::clipboard::image::read);
             }
@@ -4812,7 +4822,7 @@ impl Host {
 
     async fn handle_background(&mut self, message: Background) {
         match message {
-            Background::Clipboard { id, image } => self.finish_clipboard(id, image),
+            Background::Clipboard { id, content } => self.finish_clipboard(id, content),
             Background::McpPrompt { ticket, reply } => self.finish_mcp_prompt(ticket, reply),
             Background::Mcp { ticket, outcome } => self.finish_mcp(ticket, *outcome),
             Background::SavedSearch(reply) => self.finish_saved(*reply),

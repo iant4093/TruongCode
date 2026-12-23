@@ -2723,6 +2723,9 @@ export function App() {
         (!next.paletteOpen && !next.sessionMenu))) {
       next = { ...next, chatWindowOrigin: null };
     }
+    // A search jump can adopt a tab after opening Find. Retire the
+    // previous preview immediately, preserving the verified chat's query.
+    if (promptOwnerChanged) findPreviews.current = null;
     if (next.findOpen && (changedOwner || next.view !== 'workbench' || next.phase !== 'ready' ||
         next.setupReconfigure || next.questions.pending.length || next.secretRequests.pending.length ||
         currentPermission(next.board.permissions))) {
@@ -3519,6 +3522,10 @@ export function App() {
   const pendingFindPosition = useRef<FindPosition | null>(null);
   const findFocusEpoch = useRef(0);
   const readFindDestination = useRef<(() => ReturnType<typeof findDestination>) | null>(null);
+  const findPreviews = useRef<{
+    page: (owner: FindPreview[], first: number) => FindPreview[];
+    accepts: (row: FindPreview) => boolean;
+  } | null>(null);
   const findCursor = useRef<{ anchor: boolean; previous?: FindPoint } | null>(null);
   const quickOpenReturnFocusRef = useRef<HTMLElement | null>(null);
   const fileViewerReturnFocusRef = useRef<HTMLElement | null>(null);
@@ -14546,9 +14553,13 @@ export function App() {
     }));
   }
 
+  function browseFindPreviews(owner: FindPreview[], first: number) {
+    return findPreviews.current?.page(owner, first) ?? [];
+  }
+
   function pickFindPreview(row: FindPreview) {
-    update((s) => s.findOpen && s.preferences.findPreviews && s.findPreviewRows.includes(row)
-      ? { ...s, findIndex: row.index, findVisit: s.findVisit + 1 } : s);
+    if (!findPreviews.current?.accepts(row)) return;
+    update((s) => ({ ...s, findIndex: row.index, findVisit: s.findVisit + 1 }));
   }
 
   function stepFind(delta: 1 | -1) {
@@ -17676,6 +17687,13 @@ export function App() {
         /^(Dead|Process|Unidentified|Compose)$/.test(event.key)) return;
     const mod = event.metaKey || event.ctrlKey;
     const key = event.key.toLowerCase();
+    // The original Escape can have dismissed a picker or restored focus
+    // from a dialog. A held key must never dismiss the next owner's input
+    // or interrupt the turn which was behind it.
+    if (event.repeat && event.key === 'Escape' && !mod && !event.altKey && !event.shiftKey) {
+      event.preventDefault();
+      return;
+    }
     if (key === 'escape' && event.target instanceof Element && event.target.closest('.composer-context-preview')) return;
     if (cur.importing) {
       if (key === 'escape' && !mod && !event.altKey && !event.shiftKey && !cur.importing.committing) {
@@ -17837,6 +17855,10 @@ export function App() {
         return;
       }
       if (inFindBar) {
+        // Only plain arrows and page keys browse previews. Preserve native
+        // word/line movement, selection and deletion in the query field.
+        if (event.target === findInputRef.current &&
+            /^(Arrow(Up|Down|Left|Right)|Home|End|PageUp|PageDown|Backspace|Delete)$/.test(event.key)) return;
         if (action !== null) {
           event.preventDefault();
           return;
@@ -18037,7 +18059,7 @@ export function App() {
     // Ctrl+G: OpenCode's Emacs-style prompt.stop on macOS, extended here to
     // every platform. Stops a running turn only when no modal/popup owns the
     // screen (the palette, composer popups, dropdowns and menus handle their
-    // own keys); it never opens or closes anything else. On non-mac platforms
+    // own keys). On non-mac platforms
     // Mod+G is the same physical chord (and find next takes precedence while
     // the find bar is open, handled above).
     if (matchesFixedStopTurn(event, IS_MAC_PLATFORM)) {
@@ -18063,7 +18085,7 @@ export function App() {
         return;
       }
       event.preventDefault();
-      if (cur.board.busy && !cur.board.cancelling) {
+      if (!event.repeat && cur.board.busy && !cur.board.cancelling) {
         void handleCancel();
       }
       return;
@@ -20318,14 +20340,29 @@ export function App() {
         return;
       }
       findCursor.current = { anchor: false, previous: scan.point };
-      readFindDestination.current = () => {
+      const currentScan = () => {
         const now = ref.current;
-        if (frame || !now.findOpen || now.findQuery !== state.findQuery || now.findIndex !== measured ||
-            now.findRects !== scan.rects || !scan.rects.some(rect => rect.index === measured) ||
-            content !== scrollContentRef.current || scroller !== scrollerRef.current ||
-            mutations.takeRecords().length) return null;
-        return findDestination(scroller, scan.point, scan.end);
+        // An event can arrive in the same task as a stream mutation.
+        // Always schedule the replacement scan if we drain its records.
+        if (mutations.takeRecords().length) schedule();
+        return !frame && now.findOpen && now.findQuery === state.findQuery && now.findIndex === measured &&
+          now.composerOwner === state.composerOwner && now.preferences.activeTabId === state.preferences.activeTabId &&
+          now.findRects === scan.rects && content === scrollContentRef.current && scroller === scrollerRef.current;
       };
+      readFindDestination.current = () => currentScan() && scan.rects.some(rect => rect.index === measured)
+        ? findDestination(scroller, scan.point, scan.end) : null;
+      let page = scan.previews;
+      const currentPreviews = () => currentScan() && canUseWorkbenchOverlay() &&
+        !ref.current.workspaceBusy && !ref.current.navigating && ref.current.preferences.findPreviews &&
+        ref.current.findPreviewRows === scan.previews;
+      findPreviews.current = scan.previews.length ? {
+        page(owner, first) {
+          if (owner !== scan.previews || !currentPreviews()) return [];
+          page = scan.previewPage?.(first) ?? [];
+          return page;
+        },
+        accepts: (row) => currentPreviews() && (scan.previews.includes(row) || page.includes(row)),
+      } : null;
       searchArrival.current = cur.findMessage || scan.anchor?.visible
         ? { rects: scan.rects, visible: !!scan.anchor?.visible } : null;
       measured = scan.targetIndex ?? scan.anchor?.index ?? Math.max(0, Math.min(scan.total - 1, cur.findIndex));
@@ -20353,6 +20390,7 @@ export function App() {
     return () => {
       navigateFind.current = null;
       readFindDestination.current = null;
+      findPreviews.current = null;
       mutations.disconnect();
       resize?.disconnect();
       content.removeEventListener('scroll', schedule, true);
@@ -20360,7 +20398,7 @@ export function App() {
       cancelAnimationFrame(frame);
     };
   }, [findScan, hasTranscript, state.preferences.findPreviews, state.preferences.zoom,
-    state.workspaceDock, update]);
+    state.workspaceDock, state.preferences.activeTabId, update]);
   useLayoutEffect(() => { navigateFind.current?.(); }, [state.findIndex]);
 
   // Bring the active match into view (centered in the transcript scroller).
@@ -21868,6 +21906,7 @@ export function App() {
                 locked={Boolean(shellModeBlocked(state)) || !workbenchInputAvailable(state)}
                 denial={state.shellDenial}
                 keymap={currentKeymap}
+                sessionFindOpen={state.findOpen}
                 onExit={exitShell}
               />
             ) : <Composer
@@ -21881,6 +21920,7 @@ export function App() {
               composeTarget={composeInput.target}
               ownsDictation={primaryAvailable ? ownsPrimaryPrompt : undefined}
               promptHistory={primaryAvailable ? promptHistory : undefined}
+              sessionFindOpen={state.findOpen}
               sessionId={board.activeSessionId}
               onShell={enterShell}
               value={state.draft}
@@ -22068,6 +22108,7 @@ export function App() {
                     current={state.findIndex}
                     total={state.findTotal}
                     previews={state.findPreviewRows}
+                    onBrowse={browseFindPreviews}
                     onPick={pickFindPreview}
                     inputRef={findInputRef}
                     onQueryChange={handleFindQuery}
@@ -22168,6 +22209,7 @@ export function App() {
                 current={state.findIndex}
                 total={state.findTotal}
                 previews={state.findPreviewRows}
+                onBrowse={browseFindPreviews}
                 onPick={pickFindPreview}
                 inputRef={findInputRef}
                 onQueryChange={handleFindQuery}

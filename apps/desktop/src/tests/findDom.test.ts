@@ -434,3 +434,52 @@ it.each(['replace', 'overwrite', 'scroll', 'selection', 'owner', 'detached', 'in
     expect(response.querySelector('[data-find-focus]')).toBeNull();
   },
 );
+
+it('reads distant pages from the exact scan without new highlights, selection or horizontal panning', () => {
+  const count = 100_000;
+  content.innerHTML = '<div class="turn-bubble">' + 'hit '.repeat(count) + '</div>' +
+    '<div class="turn-feed"><div class="md-body"><pre>💡 distant h<b>it</b></pre></div></div>' +
+    '<div class="tool-row">hit output</div><button>hit hidden</button>';
+  const pre = content.querySelector('pre')!;
+  Object.defineProperties(pre, { clientWidth: { value: 100 }, scrollWidth: { value: 600 } });
+  pre.getBoundingClientRect = () => new DOMRect(20, 50, 100, 50);
+  const scan = createTranscriptScanner('hit');
+  const visible = scan(content, scroller, 0, true);
+  expect(visible.total).toBe(count + 2);
+  expect(visible.previews).toHaveLength(FIND_PREVIEW_LIMIT);
+  const before = visible.rects.slice();
+  pre.scrollLeft = 190;
+  const selection = document.getSelection()!;
+  selection.selectAllChildren(pre);
+  measured.mockClear();
+  const rows = visible.previewPage!(count - 5);
+  expect(rows).toHaveLength(FIND_PREVIEW_LIMIT);
+  expect(rows.map(row => row.index)).toEqual(Array.from({ length: 7 }, (_, i) => count - 5 + i));
+  expect(rows[4]?.source).toBe('Prompt');
+  expect(rows[5]).toEqual({ index: count, source: 'Reply', before: '💡 distant ', match: 'hit', after: '' });
+  expect(rows[6]).toEqual({ index: count + 1, source: 'Tool', before: '', match: 'hit', after: ' output' });
+  expect(measured).not.toHaveBeenCalled();
+  expect(visible.rects).toEqual(before);
+  expect(visible.previews[0]?.index).toBe(0);
+  expect(pre.scrollLeft).toBe(190);
+  expect(selection.toString()).toBe('💡 distant hit');
+  selection.removeAllRanges();
+});
+
+it('offers no paging on opt-out or short lists and retires pages from a replaced scan', () => {
+  const scan = createTranscriptScanner('cat');
+  content.textContent = 'cat '.repeat(FIND_PREVIEW_LIMIT);
+  expect(scan(content, scroller, 0, true).previewPage).toBeUndefined();
+  content.textContent += 'cat';
+  expect(scan(content, scroller, 0, false).previewPage).toBeUndefined();
+  const previous = scan(content, scroller, 0, true).previewPage!;
+  scan(content, scroller, 1, false, 'navigate');
+  expect(previous(0)).toEqual([]);
+  const page = scan(content, scroller, 0, true).previewPage!;
+  for (const first of [-1, NaN, Infinity, 1.5, 8]) expect(page(first)).toEqual([]);
+  expect(page(7)).toHaveLength(1);
+  content.textContent = 'new cat '.repeat(8);
+  const current = scan(content, scroller, 0, true);
+  expect(page(0)).toEqual([]);
+  expect(current.previewPage!(0)[0]?.before).toBe('new ');
+});

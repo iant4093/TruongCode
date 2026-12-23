@@ -36,6 +36,8 @@ export interface TranscriptFindScan {
   targetIndex?: number;
   rects: FindOverlayRect[];
   previews: FindPreview[];
+  /** Only while the same opt-in scan is active. Does not measure or reveal matches. */
+  previewPage?: (first: number) => FindPreview[];
 }
 
 export const FIND_PREVIEW_LIMIT = 7;
@@ -127,7 +129,7 @@ function selectMatch(range: Range, { offsets, pieces, first }: Matches, index: n
   const right = pieceAt(pieces, end - 1);
   range.setStart(left.node, start - left.from);
   range.setEnd(right.node, end - right.from);
-  return { start, end, node: left.node };
+  return { node: left.node, last: right.node };
 }
 
 function ordinalAt(blocks: Matches[], point: FindPoint): number | undefined {
@@ -157,6 +159,19 @@ function blockAt(blocks: Matches[], index: number) {
     else high = mid;
   }
   return blocks[low]!;
+}
+
+function previewPage({ blocks, total }: Index, first: number) {
+  if (!Number.isSafeInteger(first) || first < 0 || first >= total) return [];
+  const rows: FindPreview[] = [];
+  for (let index = first; index < Math.min(total, first + FIND_PREVIEW_LIMIT); index++) {
+    const { pieces, offsets, text, first: base } = blockAt(blocks, index);
+    const offset = (index - base) * 2;
+    const start = offsets[offset]!;
+    const source = sourceFor(pieceAt(pieces, start).node);
+    rows.push({ index, source, ...findSnippet(text, start, offsets[offset + 1]!) });
+  }
+  return rows;
 }
 
 function revealMatch(port: HTMLElement, box: DOMRect, range: Range, zoom: number) {
@@ -192,6 +207,7 @@ export function createTranscriptScanner(query: string) {
   const find = compileLiteralSearch(needle);
   const cache = new WeakMap<Text, { text: string; offsets: number[] }>();
   let index: Index | undefined;
+  let scanId = 0;
   let revealed: { port: HTMLElement; ordinal: number } | undefined;
 
   function collect(root: HTMLElement): Index {
@@ -222,6 +238,7 @@ export function createTranscriptScanner(query: string) {
     targetMessage?: string,
     position?: { anchor: boolean; previous?: FindPoint },
   ): TranscriptFindScan => {
+    const currentScan = ++scanId;
     const results: TranscriptFindScan = { total: 0, rects: [], previews: [] };
     if (!needle) return results;
     if (mode !== 'navigate' || index?.root !== content) index = collect(content);
@@ -269,7 +286,12 @@ export function createTranscriptScanner(query: string) {
     const first = (limit: number) => Math.max(0,
       Math.min(total - limit, active - Math.floor(limit / 2)));
     const markFrom = first(FIND_HIGHLIGHT_LIMIT);
-    const previewFrom = first(FIND_PREVIEW_LIMIT);
+    if (preview) {
+      results.previews = previewPage(index, first(FIND_PREVIEW_LIMIT));
+      if (total > FIND_PREVIEW_LIMIT) {
+        results.previewPage = (from) => currentScan === scanId && index ? previewPage(index, from) : [];
+      }
+    }
     // Pan before measuring any highlights, so earlier hits in the same
     // table use the final coordinates. Passive rescans (including a reader
     // panning away) only clip to the current scrollport.
@@ -282,19 +304,16 @@ export function createTranscriptScanner(query: string) {
     }
     revealed = nested && { port: nested.port, ordinal: active };
     for (const block of blocks) {
-      const { text, offsets, first: base } = block;
+      const { offsets, first: base } = block;
       if (base >= markFrom + FIND_HIGHLIGHT_LIMIT) break;
       const through = Math.min(base + offsets.length / 2, markFrom + FIND_HIGHLIGHT_LIMIT);
       if (through <= markFrom) continue;
       const box = clip(block)?.box;
       for (let index = Math.max(markFrom, base); index < through; index++) {
-        const { node, start, end } = selectMatch(range, block, index);
+        const { node, last } = selectMatch(range, block, index);
         if (position && index === active) {
           results.point = { node, offset: range.startOffset };
-          results.end = { node: range.endContainer as Text, offset: range.endOffset };
-        }
-        if (preview && index >= previewFrom && index < previewFrom + FIND_PREVIEW_LIMIT) {
-          results.previews.push({ index, source: sourceFor(node), ...findSnippet(text, start, end) });
+          results.end = { node: last, offset: range.endOffset };
         }
         const boxes = range.getClientRects?.();
         if (!boxes) continue;

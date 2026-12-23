@@ -157,6 +157,27 @@ impl AppState {
         }
     }
 
+    pub(in crate::tui) fn prepare_image_command(&mut self, palette: bool) {
+        self.suppress_repeat = true;
+        // Completion can continue a typed prefix. A pasted or restored
+        // string can never acquire local clipboard authority via Tab.
+        let draft = self.composer.text();
+        if palette && draft.is_empty()
+            || self.direct_command_id().is_some()
+                && "/paste-image"
+                    .get(..draft.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&draft))
+        {
+            self.composer.set_text("/paste-image");
+            self.mark_local_command(self.composer.text());
+        } else {
+            self.push_notice(
+                NoticeKind::Warning,
+                "Type /paste-image or use Ctrl+X Y to paste an image.",
+            );
+        }
+    }
+
     pub(in crate::tui) fn prepare_approvals(&mut self) {
         self.suppress_repeat = true;
         let draft = self.composer.text();
@@ -250,6 +271,7 @@ impl AppState {
             "/init",
             "/review",
             "/attach",
+            "/paste-image",
             "/approvals",
             "/undo turn",
             "/redo turn",

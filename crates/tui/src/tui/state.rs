@@ -289,6 +289,8 @@ pub enum Effect {
     },
     /// Read an image only after an explicit user action in this prompt.
     PasteImage { session: Uuid, slash: bool },
+    /// Read local text or an image only on an explicit terminal Ctrl+V.
+    PasteClipboard(Uuid),
     /// T98: run a typed custom command's expanded prompt with its
     /// per-invocation agent/model/plan/subtask overrides.
     SendCommand(CommandInvocation),
@@ -970,6 +972,19 @@ impl Composer {
         self.note_file(start, label, true);
         self.cursor = cursor;
         self.edit.selection = selection;
+    }
+
+    pub(super) fn clipboard_command(&self) -> bool {
+        self.marks.native_command
+            && matches!(
+                self.chars.iter().find(|c| !c.is_whitespace()),
+                Some('/' | '!')
+            )
+    }
+
+    pub(super) fn mark_clipboard_command(&mut self) {
+        self.marks.native_command = true;
+        self.marks.memory_only = true;
     }
 
     pub(super) fn copy_origin(&self) -> bool {
@@ -2203,6 +2218,8 @@ pub struct AppState {
     // A public view can request a review but cannot hold the private receipt.
     pub(super) turn_redo: Option<Uuid>,
     pub(super) history_barrier: bool,
+    // A queued submit must not race an asynchronous paste or its rejection.
+    pub(super) clipboard_barrier: bool,
     rewind_through: usize,
     /// Whether the transcript sticks to the latest line.
     pub follow_latest: bool,
@@ -2479,6 +2496,7 @@ impl AppState {
             rewind_window: Default::default(),
             turn_redo: None,
             history_barrier: false,
+            clipboard_barrier: false,
             rewind_through: 0,
             follow_latest: true,
             find_focus: None,
@@ -2867,6 +2885,7 @@ impl AppState {
         self.rewind_window = Default::default();
         self.turn_redo = None;
         self.history_barrier = false;
+        self.clipboard_barrier = false;
         self.mini_turn = None;
         self.media_history = Default::default();
         self.partial_prompts.clear();
@@ -5621,6 +5640,7 @@ impl AppState {
                         | BuiltinCommand::Diff
                         | BuiltinCommand::Handoffs
                         | BuiltinCommand::Approvals
+                        | BuiltinCommand::PasteImage
                         | BuiltinCommand::Aside
                         | BuiltinCommand::Goal
                         | BuiltinCommand::Media
@@ -5734,8 +5754,7 @@ impl AppState {
                     BuiltinCommand::PasteImage => {
                         // Completion (including Tab and fuzzy matches) only
                         // prepares the command. It never reads the clipboard.
-                        self.composer.set_text("/paste-image");
-                        self.suppress_repeat = true;
+                        self.prepare_image_command(false);
                         Vec::new()
                     }
                     BuiltinCommand::Cd => {

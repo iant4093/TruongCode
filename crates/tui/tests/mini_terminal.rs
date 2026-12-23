@@ -97,6 +97,21 @@ impl Pty {
         editor: Option<&str>,
         image: Option<&str>,
     ) -> Self {
+        Self::attach(
+            Self::fixture_command(root, url, args, no_color, saved, editor, image),
+            false,
+        )
+    }
+
+    fn fixture_command(
+        root: &Path,
+        url: &str,
+        args: &[&str],
+        no_color: Option<&str>,
+        saved: Option<&str>,
+        editor: Option<&str>,
+        image: Option<&str>,
+    ) -> Command {
         let project = root.join("project");
         fs::create_dir(&project).unwrap();
         let project = canonicalize_workspace(&project).unwrap();
@@ -177,7 +192,7 @@ impl Pty {
         if let Some(no_color) = no_color {
             cmd.env("NO_COLOR", no_color);
         }
-        Self::attach(cmd, false)
+        cmd
     }
 
     fn attach(mut cmd: Command, capture_stdout: bool) -> Self {
@@ -7840,6 +7855,57 @@ fn terminal_short_message_jumps_repaint_each_target_and_return_to_the_live_promp
                 usize::from(mini),
                 "{primary}"
             );
+        }
+    }
+}
+
+#[test]
+fn terminal_native_paste_refuses_ssh_and_keeps_pasted_image_commands_private() {
+    for mini in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let args: &[&str] = if mini {
+            &["mini", "--scrollback", "--replay-limit", "1"]
+        } else {
+            &["tui"]
+        };
+        let mut cmd =
+            Pty::fixture_command(root, "http://127.0.0.1:1", args, None, None, None, None);
+        cmd.env("SSH_CONNECTION", "synthetic")
+            .env("SSH_TTY", "/dev/fake");
+        let mut term = Pty::attach(cmd, false);
+        term.wait("RECENT_REPLY");
+        term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let id = db.list_sessions().unwrap().pop().unwrap().id;
+        let before = db.load_messages(id).unwrap();
+        term.send(b"\x1b[200~/paste-image\x1b[201~");
+        if mini {
+            term.wait(ENTER);
+        }
+        term.wait_for_draft_frame("/paste-image");
+        term.send(b"\r");
+        term.wait_for_draft_frame("Type /paste-image or use Ctrl+X Y");
+        term.send(b"\x1b[200~PRIVATE_SUFFIX\x1b[201~");
+        term.wait_for_draft_frame("PRIVATE_SUFFIX");
+        term.send(b"\x16");
+        term.wait_for_draft_frame("unavailable over SSH");
+        term.resize(32, 122);
+        term.wait_for_draft_frame("/paste-imagePRIVATE_SUFFIX");
+        term.shutdown();
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        let all = String::from_utf8_lossy(&term.bytes);
+        assert!(!all.contains("Reading clipboard image") && !all.contains("\x1b]52;"));
+        let public = Pty::primary(&term.bytes);
+        for private in [
+            "/paste-image",
+            "PRIVATE_SUFFIX",
+            "SSH_CONNECTION",
+            "unavailable over SSH",
+        ] {
+            assert!(!public.contains(private), "mini={mini} leaked {private}");
         }
     }
 }

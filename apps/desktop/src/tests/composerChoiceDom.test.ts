@@ -252,6 +252,27 @@ it('rechecks the same highlighted command after editing was temporarily locked',
 const ctrlN = { ctrlKey: true, code: 'KeyN' };
 const ctrlP = { ctrlKey: true, code: 'KeyP' };
 
+it.each([false, true])('respects transcript Find before dismissing a stale menu with Ctrl+G (Mac %s)', mac => {
+  const { key, refresh, input, unchanged } = mount({
+    sessionFindOpen: true, keymap: effectiveKeymap({}, mac),
+  });
+  key('ArrowDown');
+  refresh({ files: [] });
+  const ctrl = { ctrlKey: true, code: 'KeyG' };
+  expect(key('g', ctrl)).toBe(false);
+  refresh({ sessionFindOpen: false });
+  expect(key('g', { ...ctrl, repeat: true })).toBe(true);
+  expect(key('Escape', { repeat: true })).toBe(true);
+  expect(key('g', { ...ctrl, altKey: true })).toBe(false);
+  expect(key('g', { ...ctrl, shiftKey: true })).toBe(false);
+  expect(input.getAttribute('aria-expanded')).toBe('true');
+  expect(key('g', ctrl)).toBe(true);
+  expect(input.getAttribute('aria-expanded')).toBe('false');
+  expect(input.value).toBe('@');
+  expect(document.activeElement).toBe(input);
+  unchanged();
+});
+
 it.each(['@', '/', '/cd '])('navigates %s options with unbound macOS picker keys only', value => {
   const { input, key, selected, unchanged } = mount({
     value, keymap: effectiveKeymap({}, true),

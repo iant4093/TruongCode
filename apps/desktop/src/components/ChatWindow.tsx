@@ -2,7 +2,7 @@ import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, use
 import { ArrowDown, ArrowUp, ArrowUpRight, MessagesSquare, Search, X } from 'lucide-react';
 import { chatWindowControl, chatWindowPrompt, type ChatWindowMessage, type ChatWindowSnapshot } from '../contract';
 import {
-  chatMatches, chatPromptError, QUERY_LIMIT, watchChatWindow, type ChatIdentity, type ChatMatch,
+  chatMatches, chatPromptError, FIND_LIMIT, QUERY_LIMIT, watchChatWindow, type ChatIdentity, type ChatMatch,
 } from '../lib/chatWindow';
 import { setupCommand } from '../lib/secretCommands';
 import { loadedLabel, moveTranscriptFocus, transcriptShortcuts } from '../lib/transcript';
@@ -93,17 +93,18 @@ function MessageText({ message, marks, selected }: {
 function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWorkbench: () => void }) {
   const log = useRef<HTMLDivElement>(null);
   const field = useRef<HTMLInputElement>(null);
+  const origin = useRef<HTMLTextAreaElement | null>(null);
+  const composing = useRef(false);
   const follow = useRef(true);
   const [earlier, setEarlier] = useState(false);
   const [find, setFind] = useState(false);
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState<ChatMatch>();
   const results = useMemo(() => chatMatches(data.messages, query), [data.messages, query]);
-  const { matches, grouped, limited } = results;
-  const index = selected
-    ? Math.max(0, matches.findIndex((hit) => hit.id === selected.id && hit.start === selected.start))
-    : 0;
-  const match = matches[index];
+  const { total, limited } = results;
+  const { grouped, index, match, stale } = useMemo(
+    () => selected ? results.near(selected) : results, [results, selected],
+  );
   const model = metadata(data.model_id);
   const mode = data.mode === 'plan' ? 'Plan' : data.mode === 'explore' ? 'Explore' : 'Build';
   const route = [data.agent, model, mode].filter(Boolean).join(' · ');
@@ -123,28 +124,51 @@ function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWor
     setEarlier(away);
   }
 
+  function activeDraft() {
+    const active = document.activeElement;
+    return active instanceof HTMLTextAreaElement && active.closest('.chat-window-prompt') &&
+      log.current?.closest('.chat-window')?.contains(active) ? active : null;
+  }
+
   function beginSearch() {
+    const draft = activeDraft();
+    if (!find || draft) origin.current = draft;
     setFind(true);
     field.current?.focus();
     field.current?.select();
   }
 
-  function closeSearch() {
+  function closeSearch(restore = true) {
+    const draft = origin.current;
+    origin.current = null;
+    composing.current = false;
     setFind(false);
     setQuery('');
     setSelected(undefined);
-    log.current?.focus({ preventScroll: true });
+    const active = document.activeElement;
+    if (restore && active && active !== document.body && !active.closest('.chat-window-find')) return;
+    if (restore && draft?.isConnected && log.current?.closest('.chat-window')?.contains(draft)) {
+      const { selectionStart, selectionEnd, selectionDirection } = draft;
+      draft.focus({ preventScroll: true });
+      draft.setSelectionRange(selectionStart, selectionEnd, selectionDirection);
+    } else {
+      log.current?.focus({ preventScroll: true });
+    }
   }
 
-  function step(direction: number) {
-    if (!matches.length) return;
-    setSelected(matches[(index + direction + matches.length) % matches.length]);
+  function step(direction: 1 | -1) {
+    if (!total) return;
+    setSelected((previous) => results.step(previous, direction));
     field.current?.focus({ preventScroll: true });
   }
 
   useLayoutEffect(() => {
     if (find) field.current?.focus();
   }, [find]);
+
+  useLayoutEffect(() => {
+    if (stale) setSelected(undefined);
+  }, [stale]);
 
   useLayoutEffect(() => {
     if (!match) scrollToLatest();
@@ -154,7 +178,7 @@ function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWor
     if (!match) return;
     log.current?.querySelector('mark[aria-current="true"]')?.scrollIntoView({ block: 'center' });
     scrolled();
-  }, [query, match?.id, match?.start]);
+  }, [query, match?.id, match?.start, match?.index]);
 
   useEffect(() => {
     window.addEventListener('resize', scrollToLatest);
@@ -168,7 +192,8 @@ function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWor
 
   useEffect(() => {
     function key(event: KeyboardEvent) {
-      if (event.defaultPrevented || event.isComposing || event.altKey || (event.metaKey && event.ctrlKey)) return;
+      if (event.defaultPrevented || event.isComposing || composing.current || event.keyCode === 229 ||
+          event.altKey || event.getModifierState('AltGraph') || (event.metaKey && event.ctrlKey)) return;
       if (!find && moveTranscriptFocus(event, log.current)) return;
       const mod = event.metaKey || event.ctrlKey;
       const letter = event.key.toLowerCase();
@@ -201,7 +226,7 @@ function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWor
         {earlier && (
           <button type="button" className="button chat-window-latest"
             aria-label="Jump to latest" title="Jump to latest" onClick={() => {
-            closeSearch();
+            closeSearch(false);
             follow.current = true;
             scrollToLatest();
           }}>
@@ -209,7 +234,8 @@ function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWor
           </button>
         )}
         <button type="button" className="find-button" onClick={beginSearch} title="Find in chat"
-          aria-label="Find in chat" aria-keyshortcuts="Control+F Meta+F" aria-expanded={find}>
+          aria-label="Find in chat" aria-keyshortcuts="Control+F Meta+F" aria-expanded={find}
+          onMouseDown={(event) => { if (activeDraft()) event.preventDefault(); }}>
           <Search size={15} aria-hidden />
         </button>
         <button className="button" type="button" onClick={showWorkbench}>
@@ -220,18 +246,23 @@ function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWor
         <div role="search" className="chat-window-find">
           <Search className="find-bar-icon" size={15} aria-hidden />
           <input ref={field} className="find-input" aria-label="Find in chat" placeholder="Find in chat"
+            onCompositionStart={() => { composing.current = true; }}
+            onCompositionEnd={() => { composing.current = false; }}
+            onBlur={() => { composing.current = false; }}
             value={query} maxLength={QUERY_LIMIT} autoComplete="off" spellCheck={false} onChange={(event) => {
               setQuery(event.currentTarget.value);
               setSelected(undefined);
             }} />
-          <span className="find-status" role="status">
-            {query && (matches.length ? (index + 1) + ' of ' + matches.length + (limited ? '+' : '') : 'No matches')}
+          <span className="find-status" role="status"
+            title={limited ? 'Highlighting ' + FIND_LIMIT + ' matches near the current result.' : undefined}>
+            {query && (total ? (index + 1) + ' of ' + total : 'No matches')}
           </span>
-          <button type="button" className="find-button" aria-label="Previous match" disabled={!matches.length}
+          <button type="button" className="find-button" aria-label="Previous match" disabled={!total}
             onClick={() => step(-1)}><ArrowUp size={15} aria-hidden /></button>
-          <button type="button" className="find-button" aria-label="Next match" disabled={!matches.length}
+          <button type="button" className="find-button" aria-label="Next match" disabled={!total}
             onClick={() => step(1)}><ArrowDown size={15} aria-hidden /></button>
-          <button type="button" className="find-button" aria-label="Close find" onClick={closeSearch}>
+          <button type="button" className="find-button" aria-label="Close find"
+            onMouseDown={(event) => { if (activeDraft()) event.preventDefault(); }} onClick={() => closeSearch()}>
             <X size={15} aria-hidden />
           </button>
         </div>

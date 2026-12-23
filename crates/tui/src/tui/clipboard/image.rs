@@ -1,5 +1,6 @@
-//! Read an image only in response to an explicit local prompt action.
-//! No shell, fallback to text/file URLs, temporary files or terminal queries.
+//! One local clipboard worker. Ctrl+V explicitly requests text or an image.
+//! Dedicated image actions never request text. No shell, file URLs, temporary
+//! files, arbitrary formats or terminal queries.
 use std::io::{self, Cursor, Write};
 use std::time::{Duration, Instant};
 
@@ -11,7 +12,11 @@ use opencode_core::document::MAX_MESSAGE_IMAGE_BYTES;
 use opencode_core::image::image_mime_for_bytes;
 use tokio::sync::{oneshot, Semaphore};
 
-use crate::cli::attachments::ClipboardImage;
+use crate::{
+    cli::attachments::ClipboardImage,
+    tui::paste::{normalize, MAX_PASTE_BYTES},
+};
+use zeroize::Zeroizing;
 
 #[cfg(any(windows, test))]
 mod dib;
@@ -42,14 +47,47 @@ const INVALID: &str = "Invalid or unsupported clipboard image. Try /attach with 
 const TOO_LARGE: &str = "Clipboard image too large. Use a smaller image or /detach.";
 static READS: Semaphore = Semaphore::const_new(1);
 
-pub(in crate::tui) async fn read(limit: usize) -> Result<ClipboardImage> {
-    if ["SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"]
+const BAD_TEXT: &str = "Clipboard text is invalid or contains unsafe controls. Draft unchanged.";
+const LARGE_TEXT: &str = "Clipboard text exceeds 64 KiB or 1,000 lines. Draft unchanged.";
+const NO_PASTE: &str = "No supported plain text or image on the clipboard.";
+const FILES: &str = "Use /attach for files. Clipboard files were not opened.";
+
+pub(in crate::tui) enum Paste {
+    Image(ClipboardImage),
+    Text(Zeroizing<String>),
+}
+
+fn remote() -> bool {
+    ["SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"]
         .iter()
         .any(|key| std::env::var_os(key).is_some())
-    {
+}
+
+pub(in crate::tui) async fn paste(limit: Result<usize>) -> Result<Paste> {
+    if remote() {
+        return Err("Local clipboard paste is unavailable over SSH. Use terminal paste.");
+    }
+    paste_with(&READS, TIMEOUT, limit, |deadline| platform(deadline, true)).await
+}
+
+async fn paste_with(
+    reads: &'static Semaphore,
+    timeout: Duration,
+    limit: Result<usize>,
+    fetch: impl FnOnce(Instant) -> Result<Source> + Send + 'static,
+) -> Result<Paste> {
+    receive(reads, timeout, fetch, move |source| match source {
+        Source::Text(text) => Ok(Paste::Text(text)),
+        image => prepare(image, limit?).map(Paste::Image),
+    })
+    .await
+}
+
+pub(in crate::tui) async fn read(limit: usize) -> Result<ClipboardImage> {
+    if remote() {
         return Err("Local image paste is unavailable over SSH. Use /attach.");
     }
-    read_with(&READS, TIMEOUT, limit, platform).await
+    read_with(&READS, TIMEOUT, limit, |deadline| platform(deadline, false)).await
 }
 
 /// OS pasteboards may block on the owner providing delayed data. Keep all
@@ -61,6 +99,15 @@ async fn read_with(
     limit: usize,
     fetch: impl FnOnce(Instant) -> Result<Source> + Send + 'static,
 ) -> Result<ClipboardImage> {
+    receive(reads, timeout, fetch, move |source| prepare(source, limit)).await
+}
+
+async fn receive<T: Send + 'static>(
+    reads: &'static Semaphore,
+    timeout: Duration,
+    fetch: impl FnOnce(Instant) -> Result<Source> + Send + 'static,
+    finish: impl FnOnce(Source) -> Result<T> + Send + 'static,
+) -> Result<T> {
     let permit = reads.try_acquire().map_err(|_| BUSY)?;
     let (tx, rx) = oneshot::channel();
     let deadline = Instant::now() + timeout;
@@ -72,15 +119,15 @@ async fn read_with(
             let _ = tx.send(Err(TIMEOUT_MESSAGE));
             return;
         }
-        let image = fetch(deadline).and_then(|source| {
+        let content = fetch(deadline).and_then(|source| {
             if tx.is_closed() || Instant::now() >= deadline {
                 return Err(TIMEOUT_MESSAGE);
             }
-            prepare(source, limit)
+            finish(source)
         });
         drop(permit);
         let _ = tx.send(if Instant::now() < deadline {
-            image
+            content
         } else {
             Err(TIMEOUT_MESSAGE)
         });
@@ -92,7 +139,7 @@ async fn read_with(
     drop(tokio::task::spawn_blocking(worker));
     #[cfg(not(target_os = "linux"))]
     std::thread::Builder::new()
-        .name("clipboard-image".into())
+        .name("clipboard-read".into())
         .spawn(worker)
         .map_err(|_| UNAVAILABLE)?;
     tokio::time::timeout_at(deadline.into(), rx)
@@ -101,7 +148,55 @@ async fn read_with(
         .map_err(|_| UNAVAILABLE)?
 }
 
+fn text_source(text: &str) -> Result<Source> {
+    if text.is_empty() {
+        return Err(NO_PASTE);
+    }
+    if text.len() > MAX_PASTE_BYTES {
+        return Err(LARGE_TEXT);
+    }
+    if text.chars().any(|ch| {
+        !matches!(ch, '\r' | '\n' | '\t') && crate::questions::unsupported_answer_char(ch)
+    }) {
+        return Err(BAD_TEXT);
+    }
+    normalize(text).map(Source::Text).ok_or(LARGE_TEXT)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn utf8(bytes: Vec<u8>) -> Result<Source> {
+    let bytes = Zeroizing::new(bytes);
+    text_source(std::str::from_utf8(&bytes).map_err(|_| BAD_TEXT)?)
+}
+
+#[cfg(any(windows, test))]
+const UTF16_LIMIT: usize = 2 * (MAX_PASTE_BYTES + 1);
+
+#[cfg(any(windows, test))]
+fn utf16(bytes: Vec<u8>) -> Result<Source> {
+    let bytes = Zeroizing::new(bytes);
+    if bytes.len() > UTF16_LIMIT {
+        return Err(LARGE_TEXT);
+    }
+    let units = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
+    // CF_UNICODETEXT is NUL terminated. GlobalSize includes possible
+    // allocator padding and cannot be used as the text length.
+    let end = units.clone().position(|unit| unit == 0).ok_or(BAD_TEXT)?;
+    let mut text = Zeroizing::new(String::with_capacity(end));
+    for decoded in char::decode_utf16(units.take(end)) {
+        let ch = decoded.map_err(|_| BAD_TEXT)?;
+        if text.len() + ch.len_utf8() > MAX_PASTE_BYTES {
+            return Err(LARGE_TEXT);
+        }
+        text.push(ch);
+    }
+    text_source(&text)
+}
+
 enum Source {
+    Text(Zeroizing<String>),
     Png(Vec<u8>),
     #[cfg(any(target_os = "macos", test))]
     Jpeg(Vec<u8>),
@@ -111,18 +206,18 @@ enum Source {
     Dib(Vec<u8>),
 }
 
-fn platform(_deadline: Instant) -> Result<Source> {
+fn platform(_deadline: Instant, _allow_text: bool) -> Result<Source> {
     #[cfg(target_os = "macos")]
     {
-        macos::read()
+        macos::read(_allow_text)
     }
     #[cfg(windows)]
     {
-        windows::read()
+        windows::read(_allow_text)
     }
     #[cfg(target_os = "linux")]
     {
-        linux::read(_deadline)
+        linux::read(_deadline, _allow_text)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
@@ -198,6 +293,7 @@ fn decode(bytes: &[u8], format: ImageFormat) -> Result<DynamicImage> {
 /// clipboard padding, file names and other pasteboard formats stay local.
 fn prepare(source: Source, limit: usize) -> Result<ClipboardImage> {
     let image = match source {
+        Source::Text(_) => return Err(EMPTY),
         Source::Png(bytes) => decode(&bytes, ImageFormat::Png)?,
         #[cfg(any(target_os = "macos", test))]
         Source::Jpeg(bytes) => decode(&bytes, ImageFormat::Jpeg)?,

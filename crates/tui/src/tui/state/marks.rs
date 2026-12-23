@@ -31,6 +31,9 @@ pub(super) struct Marks {
     // A range can disappear when edited even if most of its contents
     // remain. Keep file excerpts and MCP arguments out of saved copies.
     pub(super) memory_only: bool,
+    // Native paste provenance travels with undo, redo and stashed drafts.
+    // This command-shaped text can be edited, never run as a shortcut.
+    pub(super) native_command: bool,
     entries: Vec<Mark>,
     expand_new_pastes: bool,
 }

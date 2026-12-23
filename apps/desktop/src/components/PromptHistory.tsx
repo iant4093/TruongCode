@@ -4,14 +4,15 @@ import { createPortal } from 'react-dom';
 import { History } from 'lucide-react';
 import { promptHits } from '../lib/promptHistory';
 import { pickerAliases, pickerFieldStep } from '../lib/pickerNavigation';
-import type { EffectiveKeymap } from '../lib/keymap';
+import { matchesFixedStopTurn, type EffectiveKeymap } from '../lib/keymap';
 
 export function PromptHistory({
-  entries, editor, keymap, onPreview, onClose: finish, shell = false,
+  entries, editor, keymap, onPreview, onClose: finish, shell = false, sessionFindOpen = false,
 }: {
   entries: readonly string[];
   editor: RefObject<HTMLTextAreaElement | null>;
   keymap: EffectiveKeymap;
+  sessionFindOpen?: boolean;
   onPreview?: (text: string) => void;
   /** Shell recall requires an explicit selection. Refocusing the editor cancels. */
   shell?: boolean;
@@ -127,13 +128,15 @@ export function PromptHistory({
           onCompositionStart={() => { composing.current = true; }}
           onCompositionEnd={() => { composing.current = false; }}
           onKeyDown={(event) => {
+            const stop = !event.getModifierState('AltGraph') && matchesFixedStopTurn(event.nativeEvent, keymap.isMac);
+            if (sessionFindOpen && stop && !composing.current) return;
             event.stopPropagation();
             if (event.defaultPrevented || composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
             const field = event.currentTarget;
             const ready = field.value === query && field.selectionStart === field.selectionEnd;
-            if (event.key === 'Escape') {
+            if (event.key === 'Escape' || stop) {
               event.preventDefault();
-              onClose(null, true);
+              if (!event.repeat) onClose(null, true);
             } else if (event.key === 'Enter' || event.key === 'Tab') {
               event.preventDefault();
               if (event.repeat || !ready) return;

@@ -266,3 +266,102 @@ it('keeps a named standalone transcript and lets F6 cross the loaded subset in b
   expect(document.activeElement).toBe(transcript);
   expect(host.control).not.toHaveBeenCalled();
 });
+
+async function setFindQuery(query: string) {
+  const field = one('.find-input');
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, query);
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+it('reaches the last message past 500, preserves plain text and retires vanished selections on refresh', async () => {
+  const messages = [
+    { ...data.messages[0], text: 'é '.repeat(1500) },
+    { ...data.messages[1], text: 'Final E\u0301.' },
+  ];
+  const status = () => one('.find-status').textContent;
+  const active = () => one('mark[aria-current=true]');
+  host.subscribe.mockResolvedValueOnce({ ...data, messages });
+  await mount();
+  await key('f', { ctrlKey: true });
+  await setFindQuery('e');
+  expect(status()).toBe('1 of 1501');
+  expect(container.querySelectorAll('mark')).toHaveLength(500);
+  await key('g', { shiftKey: true, metaKey: true });
+  expect(status()).toBe('1501 of 1501');
+  expect(container.querySelectorAll('mark')).toHaveLength(500);
+  expect(active().textContent).toBe('E\u0301');
+  expect(active().closest('article')?.getAttribute('data-role')).toBe('assistant');
+  expect([...container.querySelectorAll('.chat-window-text')].map((el) => el.textContent))
+    .toEqual(messages.map((m) => m.text));
+  await click(label('Next match'));
+  expect(status()).toBe('1 of 1501');
+  await key('F3', { shiftKey: true });
+  expect(status()).toBe('1501 of 1501');
+  expect(host.read).not.toHaveBeenCalled();
+  host.read.mockResolvedValueOnce({ ...data, messages: messages.slice(0, 1) });
+  await focus();
+  expect(status()).toBe('1 of 1500');
+  host.read.mockResolvedValueOnce({ ...data, messages });
+  await focus();
+  expect(status()).toBe('1 of 1501');
+  expect(active().textContent).toBe('é');
+  expect(document.activeElement).toBe(one('.find-input'));
+  await setFindQuery('Full message available');
+  expect(status()).toBe('No matches');
+  expect(one(label('Next match'))).toHaveProperty('disabled', true);
+  expect(container.querySelectorAll('mark')).toHaveLength(0);
+});
+
+it('preserves draft focus and backward selection, ignores IME shortcuts and closes without submitting', async () => {
+  host.subscribe.mockResolvedValueOnce({ ...data, send_token: SESSION_ID_2 });
+  await mount();
+  const draft = one('textarea') as HTMLTextAreaElement;
+  await act(async () => {
+    draft.focus();
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(draft, 'Unsent proposal');
+    draft.dispatchEvent(new Event('input', { bubbles: true }));
+    draft.setSelectionRange(2, 11, 'backward');
+  });
+  for (const close of ['Escape', 'Close find']) {
+    await key('f', { metaKey: true, isComposing: true });
+    expect(document.activeElement).toBe(draft);
+    await key('f', { metaKey: true });
+    const field = one('.find-input');
+    await setFindQuery('review');
+    await key('f', { metaKey: true });
+    await act(async () => { field.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
+    await key('Enter');
+    await key('Escape');
+    expect(one('.find-status').textContent).toBe('1 of 3');
+    await act(async () => { field.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+    await key('Enter', { keyCode: 229 });
+    expect(one('.find-status').textContent).toBe('1 of 3');
+    await key('Enter');
+    expect(one('.find-status').textContent).toBe('2 of 3');
+    if (close === 'Escape') await key('Escape');
+    else await click(label(close));
+    expect(document.activeElement).toBe(draft);
+    expect([draft.value, draft.selectionStart, draft.selectionEnd, draft.selectionDirection])
+      .toEqual(['Unsent proposal', 2, 11, 'backward']);
+    expect(one('input, mark')).toBeNull();
+  }
+  expect(host.read).not.toHaveBeenCalled();
+});
+
+it('does not restore a prior draft selection or a query after a session mismatch', async () => {
+  host.subscribe.mockResolvedValue({ ...data, send_token: SESSION_ID_2 });
+  await mount();
+  const draft = one('textarea') as HTMLTextAreaElement;
+  draft.focus();
+  await key('f', { ctrlKey: true });
+  await setFindQuery('review');
+  host.read.mockResolvedValueOnce({ ...data, session_id: SESSION_ID_2 });
+  await focus();
+  expect(one('.find-input, mark')).toBeNull();
+  expect(one('[role="alert"]').textContent).toContain('Chat unavailable');
+  await retry();
+  expect(one('.find-input, mark')).toBeNull();
+  expect(document.activeElement).not.toBe(one('textarea'));
+});

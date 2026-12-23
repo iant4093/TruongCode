@@ -782,7 +782,7 @@ impl AppState {
             Action::Stash
                 | Action::StashPrompt
                 | Action::RestorePrompt
-                | Action::Native(Init | Review)
+                | Action::Native(Init | Review | PasteImage)
         ) && menu.stash != self.stash_stamp()
         {
             self.close_overlay();
@@ -802,6 +802,11 @@ impl AppState {
         }
         if row.action == Action::Native(Init) {
             return self.prepare_init(true);
+        }
+        if row.action == Action::Native(PasteImage) {
+            self.prepare_image_command(true);
+            self.refresh_completion_overlay();
+            return Vec::new();
         }
         if row.action == Action::Native(Attach) {
             self.prepare_attachment();

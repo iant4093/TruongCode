@@ -101,3 +101,52 @@ it('finds literal Unicode text without interpreting metacharacters or building u
   expect(saturated.limited).toBe(true);
   expect(saturated.grouped.get(MESSAGE_ID)).toHaveLength(FIND_LIMIT);
 });
+
+it('counts a full snapshot exactly and wraps across blocks and 64 KiB message ends', () => {
+  const messages = Array.from({ length: 16 }, (_, i) => ({
+    ...message, text: 'A'.repeat(65_536), id: String(i + 1).padStart(8, '0') + MESSAGE_ID.slice(8),
+  }));
+  expect(validChatSnapshot({ ...snapshot, messages }, snapshot)).toBe(true);
+  const find = chatMatches(messages, 'a');
+  expect(find.total).toBe(1_048_576);
+  expect(find.matches).toHaveLength(FIND_LIMIT);
+  const last = find.step(undefined, -1)!;
+  expect(last).toEqual({ index: find.total - 1, id: messages[15].id, start: 65_535, end: 65_536 });
+  expect(find.near(last).matches.at(-1)).toEqual(last);
+  expect(find.step(last, 1)).toEqual(find.match);
+  for (const start of [1023, 65_535]) {
+    const before = { id: messages[0].id, index: start, start, end: start + 1 };
+    const after = find.step(before, 1)!;
+    expect(after).toEqual({
+      id: messages[start === 1023 ? 0 : 1].id, index: start + 1,
+      start: (start + 1) % 65_536, end: (start + 1) % 65_536 + 1,
+    });
+    const page = find.near(after);
+    expect(page.matches).toHaveLength(FIND_LIMIT);
+    expect(page.matches[FIND_LIMIT / 2]).toEqual(after);
+    expect(page.match).toEqual(after);
+    expect(find.step(after, -1)).toEqual(before);
+  }
+});
+
+it('uses whole source graphemes, explicit accents, whitespace and literal query limits', () => {
+  const text = 'Cafe\u0301 CAFÉ cafe Straße ﬀ 👩‍💻';
+  const find = (q: string) => chatMatches([{ ...message, text }], q).matches.map((m) => text.slice(m.start, m.end));
+  expect(find('cafe')).toEqual(['Cafe\u0301', 'CAFÉ', 'cafe']);
+  expect(find('café')).toEqual(['Cafe\u0301', 'CAFÉ']);
+  expect(find('STRASSE')).toEqual(['Straße']);
+  expect(find('f')).toEqual(['f', 'F', 'f', 'ﬀ']);
+  expect(find('👩')).toEqual(['👩‍💻']);
+  expect(find(' ')).toHaveLength(5);
+  expect(chatMatches([{ ...message, text: 'x'.repeat(257) }], 'x'.repeat(257)).total).toBe(0);
+  expect(chatMatches([], 'a').step(undefined, -1)).toBeUndefined();
+});
+
+it('resolves the selected range by message identity, failing closed when it disappears or changes width', () => {
+  const another = { ...message, id: SESSION_ID_2, text: 'a'.repeat(1500) };
+  const row = { ...message, text: 'é e\u0301' };
+  const selected = chatMatches([another, row], 'e').step(undefined, -1)!;
+  expect(chatMatches([row], 'e').near(selected)).toMatchObject({ stale: false, index: 1 });
+  expect(chatMatches([{ ...row, text: 'é e' }], 'e').near(selected)).toMatchObject({ stale: true, index: 0 });
+  expect(chatMatches([{ ...row, id: another.id }], 'e').near(selected)).toMatchObject({ stale: true, index: 0 });
+});

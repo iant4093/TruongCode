@@ -135,6 +135,12 @@ impl Host {
     }
 
     pub(super) fn live_owner_matches(&self, row: &SessionRecord) -> bool {
+        self.live_tab_target(row) && self.foreground_owner_matches(row)
+    }
+
+    // An idle foreground composer can also belong to Explore. Switching a
+    // live chat keeps its stricter Build/Plan requirement above.
+    pub(super) fn foreground_owner_matches(&self, row: &SessionRecord) -> bool {
         let config = self.runner.config();
         let route = match self.active_agent.as_deref() {
             None => {
@@ -166,7 +172,8 @@ impl Host {
             && self.runner.mode() == row.mode
             && self.state.model_id == row.model_id
             && row.model_id == self.runtime.model.id
-            && self.live_tab_target(row)
+            && row.parent_id.is_none()
+            && row.workspace_path == self.runtime.workspace_key
             && self.workspace_identity_matches()
     }
 

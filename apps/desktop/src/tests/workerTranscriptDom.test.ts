@@ -2778,6 +2778,25 @@ describe('Local shell composer', () => {
     await enterDraft();
   };
 
+  it('does not exit the shell or replay a command when holding a history dismissal', async () => {
+    await mount(false, false, 'build');
+    await toggle();
+    await run('pwd');
+    for (const name of ['Escape', 'g']) {
+      expect(await press('ArrowUp', { shiftKey: true })).toBe(true);
+      expect(document.activeElement).toBe(historyInput());
+      const key = name === 'g' ? { ctrlKey: true, code: 'KeyG' } : {};
+      expect(await press(name, key)).toBe(true);
+      expect(historyInput()).toBeNull();
+      await press(name, { ...key, repeat: true });
+      expect(document.activeElement).toBe(prompt());
+      expect(prompt()?.value).toBe('');
+    }
+    expect(runs()).toHaveLength(1);
+    expect(bridge.invoke.mock.calls.some(([cmd]) => ['cancel_session_shell', 'cancel_turn'].includes(cmd))).toBe(false);
+    expectNoSubmissions();
+  });
+
   it('recalls only eligible successful commands, preserves the typed draft and never runs on selection', async () => {
     await mount(false, false, 'build');
     await toggle();

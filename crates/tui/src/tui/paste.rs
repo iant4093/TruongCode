@@ -5,8 +5,37 @@ use opencode_integrations::env_secrets::MAX_ENV_SECRET_VALUE_BYTES;
 use super::state::{AppState, NoticeKind};
 use crate::questions::MAX_CUSTOM_ANSWER_CHARS;
 
-const MAX_PASTE_BYTES: usize = 64 * 1024;
+pub(super) const MAX_PASTE_BYTES: usize = 64 * 1024;
 const MAX_PASTE_LINES: usize = 1000;
+
+// Share tab, newline and size semantics with an explicit Ctrl+V. Bound both
+// the raw data and the expanded text, without ever returning a partial paste.
+pub(super) fn normalize(text: &str) -> Option<zeroize::Zeroizing<String>> {
+    if text.len() > MAX_PASTE_BYTES {
+        return None;
+    }
+    let mut result = zeroize::Zeroizing::new(String::with_capacity(text.len()));
+    let mut lines = 1;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\n' | '\r' => {
+                if ch == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                lines += 1;
+                result.push('\n');
+            }
+            '\t' => result.push_str("    "),
+            ch if !ch.is_control() => result.push(ch),
+            _ => {}
+        }
+        if result.len() > MAX_PASTE_BYTES || lines > MAX_PASTE_LINES {
+            return None;
+        }
+    }
+    Some(result)
+}
 
 impl AppState {
     /// Insert pasted text into the focused editor. A paste cannot confirm a
@@ -260,18 +289,7 @@ impl AppState {
         if self.pending_permission.is_some() || self.overlay.is_modal() {
             return;
         }
-        // Bound both the raw event and the result after expanding tabs.
-        let normalized = (text.len() <= MAX_PASTE_BYTES).then(|| {
-            text.replace("\r\n", "\n")
-                .replace('\r', "\n")
-                .replace('\t', "    ")
-                .chars()
-                .filter(|ch| *ch == '\n' || !ch.is_control())
-                .collect::<String>()
-        });
-        let Some(text) = normalized
-            .filter(|s| s.len() <= MAX_PASTE_BYTES && s.split('\n').count() <= MAX_PASTE_LINES)
-        else {
+        let Some(text) = normalize(text) else {
             self.push_notice(
                 NoticeKind::Error,
                 "Paste exceeds 64 KiB or 1,000 lines. Paste a smaller selection.",

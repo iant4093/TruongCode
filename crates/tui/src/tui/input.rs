@@ -175,7 +175,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("F2 / Shift+F2", "Next / previous recent model"),
     ("Ctrl+X M or /model", "Find a model · Ctrl+F favorite · Ctrl+A connect"),
     ("Ctrl+X I or /media", "Gallery · click a preview or use ← / →"),
-    ("Ctrl+X Y or /paste-image", "Stage one local clipboard image · /detach to remove"),
+    ("Ctrl+X Y or /paste-image", "Image only · /detach · Ctrl+V text or image"),
     ("Ctrl+X X or /export", "Save visible prompts and replies · Ctrl+Y confirms"),
     ("Ctrl+X B or /fork", "Branch before a prompt · /fork N copies through N"),
     ("/timeline", "Enter jumps · Tab previews · Ctrl+Y copies · F forks · R reviews a rewind"),
@@ -350,6 +350,18 @@ impl AppState {
         let submits = (key.code == KeyCode::Enter && !shift && !alt)
             || (key.code == KeyCode::F(8) && key.modifiers.is_empty())
             || (ctrl && !alt && matches!(key.code, KeyCode::Char('s' | 'S' | 'q' | 'Q')));
+        if (submits || (key.code == KeyCode::Tab && self.overlay.is_completion()))
+            && !self.overlay.is_modal()
+            && self.prompt_available()
+        {
+            if self.clipboard_barrier {
+                return Vec::new();
+            }
+            if self.composer.clipboard_command() {
+                self.push_notice(NoticeKind::Warning,"Clipboard commands stay in the draft. Add a prompt before the text or clear it and type the command.");
+                return Vec::new();
+            }
+        }
         if submits
             && self.overlay.is_none()
             && self.prompt_available()
@@ -723,6 +735,36 @@ impl AppState {
         }
         if self.edit_draft(key, windows) {
             return Vec::new();
+        }
+
+        // When a terminal handles paste itself we receive Event::Paste
+        // instead. Only an actual unmodified Ctrl+V may query the OS.
+        if key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('v' | 'V')) {
+            if key.kind != KeyEventKind::Press
+                || self.clipboard_barrier
+                || !self.tab_idle()
+                || self.worker_parent.is_some()
+                || !(self.overlay.is_none()
+                    || self.file_menu.directory
+                        && matches!(self.overlay, Overlay::Files { .. })
+                        && self.accepts_directory_paste())
+                || self.composer.rejected_setup
+                || self.composer.has_recall_draft()
+            {
+                return Vec::new();
+            }
+            if !self.overlay.is_none() {
+                // Replace the visible /cd completion with a deliberate
+                // path paste, never with the highlighted suggestion.
+                self.close_overlay();
+                self.file_menu.reset();
+            }
+            self.suppress_repeat = true;
+            return self
+                .session_id
+                .map(Effect::PasteClipboard)
+                .into_iter()
+                .collect();
         }
 
         // 6. Global control shortcuts.

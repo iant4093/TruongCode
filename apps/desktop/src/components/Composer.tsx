@@ -103,7 +103,7 @@ import {
   isRecordingFile, MAX_RECORDINGS, RECORDING_ERRORS, recordingError, recordingKind, recordingMime,
 } from '../lib/recordings';
 import { composerKey, composerKeyHints, defaultComposerKeys, type DirectSubmit, type QueueIntent } from '../lib/composerKeys';
-import { resolveKeymapAction, type EffectiveKeymap } from '../lib/keymap';
+import { matchesFixedStopTurn, resolveKeymapAction, type EffectiveKeymap } from '../lib/keymap';
 import { pickerAliases, pickerFieldStep } from '../lib/pickerNavigation';
 import { AttachmentHistory, type MediaSelection } from '../lib/attachmentHistory';
 import { canReadTextDrop, contextPickError, CONTEXT_ERRORS, MAX_CONTEXT_BYTES } from '../lib/localContext';
@@ -322,6 +322,7 @@ function ComposerImpl({
   fastBlocked,
   onToggleFast,
   promptHistory,
+  sessionFindOpen = false,
   historyCount,
   historyCursor,
   historySignal,
@@ -430,6 +431,8 @@ function ComposerImpl({
   onToggleFast?: () => void;
   /** Primary editor only. Search never changes the saved draft until an explicit pick. */
   promptHistory?: PromptHistorySource;
+  /** While open, transcript Find owns Ctrl+G even if the prompt has focus. */
+  sessionFindOpen?: boolean;
   /** Number of sent prompts available for ArrowUp/ArrowDown recall. */
   historyCount: number;
   /** History cursor from the App: `null` = in-progress draft, 0 = newest prompt. */
@@ -2172,7 +2175,12 @@ function ComposerImpl({
 
   function handleKeydown(event: KeyboardEvent<HTMLTextAreaElement>) {
     directoryBefore.current = null;
-    if (event.defaultPrevented || composing || event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (event.defaultPrevented) return;
+    if (composing || event.nativeEvent.isComposing || event.keyCode === 229) {
+      // A WebView may omit isComposing on the key that cancels composition.
+      event.stopPropagation();
+      return;
+    }
     if (locked) {
       if (keepFocusWhileLocked) {
         event.stopPropagation();
@@ -2236,25 +2244,20 @@ function ComposerImpl({
       if (selectedDirectory && !event.repeat) onSelectedDirectory?.(event.currentTarget);
       return;
     }
-    if (popupOpen && (items.length > 0 || event.key === 'Escape')) {
-      if (items.length === 0) {
-        // Mention empty state: only Escape closes it; arrows/Enter fall
-        // through so the typed text can still be sent as a normal prompt.
-        event.preventDefault();
-        event.stopPropagation();
-        setDismissed(true);
-        return;
-      }
+    // Find takes priority over the fixed Ctrl+G stop gesture. Otherwise
+    // cancel only the visible list, including empty or stale results.
+    if (popupOpen && (event.key === 'Escape' || (!sessionFindOpen && !event.getModifierState('AltGraph') &&
+        matchesFixedStopTurn(event.nativeEvent, keymap.isMac)))) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) setDismissed(true);
+      return;
+    }
+    if (popupOpen && items.length > 0) {
       if (step) {
         event.preventDefault();
         const down = step === 'next';
         highlight(changedChoice ? down ? 0 : items.length - 1 : stepMentionIndex(active, down ? 1 : -1, items.length));
-        return;
-      }
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        event.stopPropagation();
-        setDismissed(true);
         return;
       }
       if (event.key === 'Tab' && !event.shiftKey) {
@@ -2592,6 +2595,7 @@ function ComposerImpl({
         <PromptHistory
           editor={textareaRef}
           keymap={keymap}
+          sessionFindOpen={sessionFindOpen}
           entries={historySearch.entries}
           onPreview={setHistoryPreview}
           onClose={closeHistory}

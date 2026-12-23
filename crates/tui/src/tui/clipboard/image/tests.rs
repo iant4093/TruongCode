@@ -235,6 +235,14 @@ async fn mock_worker_limits_concurrency_and_releases_slot_on_completion() {
             .err(),
         Some(BUSY)
     );
+    assert_eq!(
+        paste_with(&SLOTS, timeout, Ok(4096), |_| panic!(
+            "overlapping native read"
+        ))
+        .await
+        .err(),
+        Some(BUSY)
+    );
     first.abort();
     assert!(first.await.is_err());
     assert_eq!(SLOTS.available_permits(), 0);
@@ -254,6 +262,103 @@ async fn mock_worker_limits_concurrency_and_releases_slot_on_completion() {
         read_with(&SLOTS, Duration::ZERO, 4096, |_| panic!("expired read"))
             .await
             .err(),
+        Some(TIMEOUT_MESSAGE)
+    );
+}
+
+#[test]
+fn plain_paste_decodes_only_valid_bounded_unicode_and_applies_the_existing_line_limits() {
+    let decode = |source| match source {
+        Source::Text(text) => text,
+        _ => panic!("text expected"),
+    };
+    let wide = |text: &str| {
+        text.encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    let value = "ना\r\n👩‍🔬\tŁąka\r界e\u{301}";
+    for item in [utf8(value.as_bytes().to_vec()), utf16(wide(value))] {
+        assert_eq!(decode(item.unwrap()).as_str(), "ना\n👩‍🔬    Łąka\n界e\u{301}");
+    }
+    let mut padded = wide("first");
+    padded.extend(wide("unused"));
+    assert_eq!(decode(utf16(padded).unwrap()).as_str(), "first");
+    for bytes in [
+        vec![0],
+        vec![1, 0],
+        vec![1, 0xd8, 0, 0],
+        vec![0, 0xdc, 0, 0],
+    ] {
+        assert_eq!(utf16(bytes).err(), Some(BAD_TEXT));
+    }
+    assert_eq!(utf8(vec![0xff]).err(), Some(BAD_TEXT));
+    for text in [
+        "a\x1b]52;c;hidden\x07",
+        "ab\0c",
+        "\u{009b}fake",
+        "\u{202e}x",
+        "hide\u{2067}",
+        "\u{200b}",
+    ] {
+        assert_eq!(utf8(text.as_bytes().to_vec()).err(), Some(BAD_TEXT));
+    }
+    let exact = "😀".repeat(MAX_PASTE_BYTES / 4);
+    assert_eq!(
+        decode(utf8(exact.as_bytes().to_vec()).unwrap()).len(),
+        MAX_PASTE_BYTES
+    );
+    assert_eq!(decode(utf16(wide(&exact)).unwrap()).as_str(), exact);
+    assert_eq!(
+        utf8(format!("{exact}a").into_bytes()).err(),
+        Some(LARGE_TEXT)
+    );
+    assert_eq!(utf16(wide(&(exact + "a"))).err(), Some(LARGE_TEXT));
+    assert_eq!(utf16(vec![0; UTF16_LIMIT + 1]).err(), Some(LARGE_TEXT));
+    assert_eq!(
+        decode(text_source(&"\t".repeat(MAX_PASTE_BYTES / 4)).unwrap()).len(),
+        MAX_PASTE_BYTES
+    );
+    assert_eq!(
+        text_source(&"\t".repeat(MAX_PASTE_BYTES / 4 + 1)).err(),
+        Some(LARGE_TEXT)
+    );
+    assert!(text_source(&"\r\n".repeat(999)).is_ok());
+    assert_eq!(text_source(&"\r\n".repeat(1000)).err(), Some(LARGE_TEXT));
+}
+
+#[tokio::test]
+async fn text_only_models_can_receive_text_while_image_only_actions_refuse_it() {
+    static SLOT: Semaphore = Semaphore::const_new(1);
+    let unsupported = Err("No image support");
+    let result = paste_with(&SLOT, TIMEOUT, unsupported, |_| text_source("hello"))
+        .await
+        .unwrap();
+    assert!(matches!(result,Paste::Text(text) if text.as_str()=="hello"));
+    let image = || Ok(Source::Png(encode(ImageFormat::Png)));
+    assert_eq!(
+        paste_with(&SLOT, TIMEOUT, unsupported, move |_| image())
+            .await
+            .err(),
+        Some("No image support")
+    );
+    assert!(matches!(
+        paste_with(&SLOT, TIMEOUT, Ok(4096), move |_| image()).await,
+        Ok(Paste::Image(_))
+    ));
+    assert_eq!(
+        read_with(&SLOT, TIMEOUT, 4096, |_| text_source("not an image"))
+            .await
+            .err(),
+        Some(EMPTY)
+    );
+    assert_eq!(
+        paste_with(&SLOT, Duration::ZERO, Ok(4096), |_| panic!(
+            "deadline elapsed"
+        ))
+        .await
+        .err(),
         Some(TIMEOUT_MESSAGE)
     );
 }

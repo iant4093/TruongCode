@@ -322,3 +322,330 @@ async fn startup_prompt_cannot_authorize_clipboard_access() {
     assert!(rendered_screen(&host.state).contains("to read the clipboard"));
     provider.shutdown();
 }
+
+use crate::tui::clipboard::image::Paste;
+use zeroize::Zeroizing;
+
+fn native(state: &mut AppState) -> Vec<Effect> {
+    state.handle_key(
+        KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL),
+        Instant::now(),
+    )
+}
+
+async fn requested(host: &mut Host, paste: Paste) -> Background {
+    let command = native(&mut host.state);
+    assert_eq!(
+        command,
+        [Effect::PasteClipboard(host.session_id)],
+        "draft {:?}, popup {}, barrier {}",
+        host.state.composer.text(),
+        host.state.overlay.is_completion(),
+        host.state.clipboard_barrier
+    );
+    host.read_clipboard(host.session_id, None, move |_| async move { Ok(paste) });
+    assert!(host.active_clipboard.is_some());
+    let msg = tokio::time::timeout(Duration::from_secs(5), host.bg_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(msg, Background::Clipboard { .. }));
+    msg
+}
+
+async fn native_text(host: &mut Host, text: &str) -> Background {
+    requested(host, Paste::Text(Zeroizing::new(text.into()))).await
+}
+
+fn reveal(host: &mut Host) -> String {
+    let screen = super::fork_picker::draw(host, 106, 27);
+    assert!(!host.state.clipboard_barrier);
+    screen
+}
+
+#[tokio::test]
+async fn explicit_native_paste_stages_at_the_cursor_after_model_and_draft_validation() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.composer.set_text("ab");
+    press_key(&mut host.state, KeyCode::Left);
+    set_rules(
+        &mut host.state,
+        InputMedia {
+            images: Some(Default::default()),
+            ..Default::default()
+        },
+    );
+    assert!(host.state.clipboard_image_limit().is_err());
+    let first = native_text(&mut host, "你好\n🍋").await;
+    host.handle_background(first).await;
+    assert_eq!(host.state.composer.text(), "a你好\n🍋b");
+    assert!(host.state.clipboard_barrier);
+    assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+    assert!(native(&mut host.state).is_empty());
+    assert!(host.state.composer.history().is_empty());
+    super::fork_picker::draw(&mut host, 21, 6);
+    assert!(host.state.clipboard_barrier);
+    // TestBackend records the trailing cell of each wide glyph as a blank.
+    let screen = reveal(&mut host);
+    assert!(
+        screen.contains("a你 好 ") && screen.contains("🍋 b"),
+        "{screen}"
+    );
+    host.state.composer.select_all();
+    let msg = native_text(&mut host, "text only").await;
+    host.handle_background(msg).await;
+    assert_eq!(host.state.composer.text(), "text only");
+    assert!(reveal(&mut host).contains("text only"));
+    let msg = requested(&mut host, Paste::Image(image())).await;
+    host.handle_background(msg).await;
+    assert!(!host.state.has_files());
+    reveal(&mut host);
+    set_rules(&mut host.state, InputMedia::default());
+    let msg = requested(&mut host, Paste::Image(image())).await;
+    host.handle_background(msg).await;
+    assert!(host.state.has_files());
+    assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+    assert!(reveal(&mut host).contains("text only"));
+    assert!(!press_key(&mut host.state, KeyCode::Enter).is_empty());
+    assert!(provider.turn_requests().is_empty());
+}
+
+#[tokio::test]
+async fn native_paste_invalidates_on_queued_actions_and_late_owner_selection_and_file_changes() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.composer.set_text("keep");
+    for key in [KeyCode::Enter, KeyCode::Esc, KeyCode::Char('v')] {
+        let pending = native_text(&mut host, "do not insert").await;
+        let modifiers = if key == KeyCode::Char('v') {
+            KeyModifiers::CONTROL
+        } else {
+            KeyModifiers::NONE
+        };
+        assert!(host.interrupt_clipboard(&Event::Key(KeyEvent::new(key, modifiers))));
+        assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+        host.handle_background(pending).await;
+        assert!(!reveal(&mut host).contains("do not insert"));
+    }
+    let msg = native_text(&mut host, "old cursor").await;
+    press_key(&mut host.state, KeyCode::Left);
+    host.handle_background(msg).await;
+    reveal(&mut host);
+    host.state.composer.select_all();
+    let msg = native_text(&mut host, "old selection").await;
+    host.state.composer.deselect();
+    host.handle_background(msg).await;
+    reveal(&mut host);
+    let msg = native_text(&mut host, "old files").await;
+    host.state
+        .pending_files
+        .append_clipboard_image(image())
+        .unwrap();
+    host.handle_background(msg).await;
+    reveal(&mut host);
+    let msg = native_text(&mut host, "old runtime").await;
+    host.checkout_owner = Arc::new(());
+    host.handle_background(msg).await;
+    reveal(&mut host);
+    let msg = native_text(&mut host, "old session").await;
+    host.runtime
+        .repository
+        .set_session_archived(host.session_id, true)
+        .unwrap();
+    host.handle_background(msg).await;
+    reveal(&mut host);
+    host.read_clipboard(host.session_id, None, |_| async {
+        panic!("archived owner")
+    });
+    assert!(host.active_clipboard.is_none());
+    assert_eq!(host.state.composer.text(), "keep");
+    assert!(host.state.composer.history().is_empty());
+    assert!(provider.turn_requests().is_empty());
+}
+
+#[tokio::test]
+async fn native_paste_never_launders_a_command_via_undo_stash_or_a_fresh_enter() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    for command in ["/new", "/paste-image", "!pwd", "   /cd src"] {
+        host.state.composer.clear();
+        let msg = native_text(&mut host, command).await;
+        host.handle_background(msg).await;
+        reveal(&mut host);
+        assert!(host.state.composer.clipboard_command());
+        assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+        host.state.composer.undo_edit(false);
+        assert!(host.state.composer.is_empty());
+        host.state.composer.undo_edit(true);
+        assert!(host.state.composer.clipboard_command());
+        host.state.stash_draft();
+        assert!(host.state.composer.is_empty());
+        host.state.restore_stash(0);
+        assert!(host.state.composer.clipboard_command());
+        assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+        assert_eq!(host.state.composer.text(), command);
+        let draft = host.state.composer.take_accepted_steer(command.to_owned());
+        assert!(!draft.portable());
+        assert!(host.state.composer.history().is_empty());
+        assert!(host.state.overlay.is_none());
+    }
+    host.state.composer.clear();
+    type_into(&mut host.state, "/cd ");
+    assert!(host.state.accepts_directory_paste());
+    let msg = native_text(&mut host, "src").await;
+    host.handle_background(msg).await;
+    reveal(&mut host);
+    assert_eq!(host.state.composer.text(), "/cd src");
+    assert!(!host.state.composer.clipboard_command());
+    assert!(!press_key(&mut host.state, KeyCode::Enter).is_empty());
+    assert!(provider.turn_requests().is_empty());
+}
+
+#[tokio::test]
+async fn clipboard_shortcuts_need_a_keyboard_press_and_a_current_explicit_command() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    for (modifiers, kind) in [
+        (KeyModifiers::CONTROL, KeyEventKind::Repeat),
+        (KeyModifiers::CONTROL, KeyEventKind::Release),
+        (
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            KeyEventKind::Press,
+        ),
+        (
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+            KeyEventKind::Press,
+        ),
+    ] {
+        let key = KeyEvent::new_with_kind(KeyCode::Char('v'), modifiers, kind);
+        assert!(!host
+            .state
+            .handle_key(key, Instant::now())
+            .contains(&Effect::PasteClipboard(host.session_id)));
+    }
+    host.state.composer.clear();
+    host.state.handle_paste("/paste-image");
+    assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+    assert_eq!(host.state.composer.text(), "/paste-image");
+    host.state.composer.clear();
+    for stale in [true, false] {
+        host_key(&mut host, KeyCode::Char('p'), KeyModifiers::CONTROL).await;
+        host.state.handle_paste("paste-image");
+        assert!(native(&mut host.state).is_empty());
+        let Overlay::Palette(menu) = &host.state.overlay else {
+            panic!("palette expected")
+        };
+        assert_eq!(menu.rows[menu.selected].title, "Paste image from clipboard");
+        super::fork_picker::draw(&mut host, 106, 27);
+        if stale {
+            host.state.transcript_epoch = host.state.transcript_epoch.wrapping_add(1);
+        }
+        assert!(press_key(&mut host.state, KeyCode::Enter).is_empty());
+        if stale {
+            assert!(host.state.composer.is_empty());
+        } else {
+            assert_eq!(host.state.composer.text(), "/paste-image");
+            assert_eq!(
+                press_key(&mut host.state, KeyCode::Enter),
+                [Effect::PasteImage {
+                    session: host.session_id,
+                    slash: true
+                }]
+            );
+        }
+    }
+    assert!(host.active_clipboard.is_none());
+    assert!(provider.turn_requests().is_empty());
+}
+
+#[tokio::test]
+async fn native_paste_refuses_credentials_including_a_value_split_at_insertion() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.secret_store
+        .set(
+            &host.runtime.workspace_root,
+            "PASTE_TEST",
+            "NOLEAK-2345",
+            EnvSecretScope::Project,
+        )
+        .unwrap();
+    for (draft, text) in [
+        ("", "/secret name value"),
+        ("", "/connect unsafe"),
+        ("", "NOLEAK-2345"),
+        ("NOLEAK-", "2345"),
+    ] {
+        host.state.composer.set_text(draft);
+        let msg = native_text(&mut host, text).await;
+        host.handle_background(msg).await;
+        assert_eq!(host.state.composer.text(), draft);
+        let screen = reveal(&mut host);
+        assert!(screen.contains("may be sensitive") && !screen.contains(text));
+        assert!(host.state.composer.history().is_empty());
+    }
+    assert!(provider.turn_requests().is_empty());
+}
+
+#[tokio::test]
+async fn native_command_remains_inert_when_exposed_by_an_edit_to_recalled_prose() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.composer.set_text("explain ");
+    let msg = native_text(&mut host, "/new").await;
+    host.handle_background(msg).await;
+    reveal(&mut host);
+    assert!(!host.state.composer.clipboard_command());
+    assert_eq!(
+        host.state.composer.take_prompt().as_deref(),
+        Some("explain /new")
+    );
+    assert!(host.state.composer.history_prev());
+    host.state.composer.replace_token(0, 8, "");
+    assert_eq!(host.state.composer.text(), "/new");
+    assert!(host.state.composer.clipboard_command());
+    for key in [KeyCode::Enter, KeyCode::F(8)] {
+        assert!(press_key(&mut host.state, key).is_empty());
+    }
+    assert_eq!(host.state.composer.text(), "/new");
+    assert_eq!(host.state.composer.history(), ["explain /new"]);
+    assert!(provider.turn_requests().is_empty());
+}
+
+#[tokio::test]
+async fn explore_keeps_foreground_clipboard_but_never_acquires_live_navigation_or_a_stale_route() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.mode = AgentMode::Explore;
+    host.runner.set_mode(AgentMode::Explore);
+    let id = host.session_id;
+    let row = host.runtime.repository.get_session(id).unwrap().unwrap();
+    assert_eq!(row.mode, AgentMode::Explore);
+    assert!(!host.live_owner_matches(&row));
+    assert!(host.foreground_owner_matches(&row));
+    let first = pending(&mut host, false).await;
+    host.handle_background(first).await;
+    assert!(host.state.has_files());
+    let msg = native_text(&mut host, "allowed").await;
+    host.handle_background(msg).await;
+    assert_eq!(host.state.composer.text(), "allowed");
+    reveal(&mut host);
+    let msg = native_text(&mut host, "stale").await;
+    host.runtime
+        .repository
+        .set_session_agent(id, Some("changed"))
+        .unwrap();
+    host.handle_background(msg).await;
+    assert!(!host.foreground_owner_matches(&row));
+    assert_eq!(host.state.composer.text(), "allowed");
+    blocked(&mut host);
+    assert!(provider.turn_requests().is_empty());
+}

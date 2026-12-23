@@ -1038,3 +1038,134 @@ it('keeps the original editor selection and yields to a later editor, selection,
     expect(get('[data-find-focus]')).toBeNull();
   });
 });
+
+async function manyPreviews(worker = false) {
+  const text = Array.from({ length: 23 }, (_, index) => 'match ' + (index + 1)).join('\n');
+  await mount({ findPreviews: true, reduceMotion: 'on' }, { text, worker });
+  await key('f', { code: 'KeyF', ctrlKey: true });
+  await type('.find-input', 'match');
+  const input = get('.find-input');
+  const verify = (at: number) => {
+    const active = get('.find-previews [aria-selected=true]');
+    expect(input.getAttribute('aria-activedescendant')).toBe(active.id);
+    expect(active.getAttribute('aria-posinset')).toBe(String(at));
+    expect(active.getAttribute('aria-setsize')).toBe('23');
+    expect(container.querySelectorAll('.find-previews [role=option]')).toHaveLength(7);
+    expect(document.activeElement).toBe(input);
+    expect(get('[data-find-status]').textContent).toBe('1 of 23');
+  };
+  return { verify, input };
+}
+
+it.each([false, true])('browses the whole session by keyboard before jumping (worker %s)', async worker => {
+  const { input, verify } = await manyPreviews(worker);
+  const scroll = get('.workbench-scroll');
+  scroll.scrollTop = 152;
+  for (const init of [{ isComposing: true }, { keyCode: 229 }, { shiftKey: true }, { altKey: true },
+    { metaKey: true }, { ctrlKey: true }]) {
+    for (const name of ['ArrowDown', 'ArrowLeft', 'PageDown', 'End', 'Backspace']) {
+      const event = new KeyboardEvent('keydown', { ...init, key: name, bubbles: true, cancelable: true });
+      act(() => { input.dispatchEvent(event); });
+      expect(event.defaultPrevented).toBe(false);
+    }
+    expect(get('.find-previews')).toBeNull();
+  }
+  for (const [action, at] of [
+    ['ArrowUp', 23], ['ArrowDown', 1], ['PageDown', 8], ['ArrowUp', 7], ['PageDown', 14],
+    ['PageDown', 21], ['PageDown', 23], ['PageDown', 1], ['PageUp', 23], ['PageUp', 16],
+  ] as const) {
+    await key(action, {}, input);
+    verify(at);
+  }
+  expect(scroll.scrollTop).toBe(152);
+  await key('Enter', { isComposing: true }, input);
+  verify(16);
+  await key('Enter', {}, input);
+  expect(get('.find-previews')).toBeNull();
+  expect(get('[data-find-status]').textContent).toBe('16 of 23');
+  expect(document.activeElement).toBe(input);
+});
+
+it('pages with the pointer and keeps the query ready for typing after stepping', async () => {
+  const { input, verify } = await manyPreviews();
+  await click('.find-preview-trigger');
+  verify(1);
+  for (const [label, at] of [
+    ['Next preview page', 8], ['Last preview', 23], ['Previous preview page', 16], ['First preview', 1],
+  ] as const) {
+    await click('[aria-label="' + label + '"]');
+    verify(at);
+  }
+  await click('[aria-label="Last preview"]');
+  await click('.find-previews [aria-posinset="20"]');
+  expect(get('[data-find-status]').textContent).toBe('20 of 23');
+  for (const [label, at] of [['Next match', 21], ['Previous match', 20]] as const) {
+    const button = get('[aria-label="' + label + '"]');
+    const down = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+    button.dispatchEvent(down);
+    expect(down.defaultPrevented).toBe(true);
+    await act(async () => button.click());
+    expect(document.activeElement).toBe(input);
+    expect(get('[data-find-status]').textContent).toBe(at + ' of 23');
+  }
+  // A keyboard user who explicitly tabs to the button keeps that focus.
+  const next = get('[aria-label="Next match"]');
+  act(() => next.focus());
+  await act(async () => next.click());
+  expect(document.activeElement).toBe(next);
+});
+
+it('drops a paged click if the text changes during the same event task', async () => {
+  const { input, verify } = await manyPreviews();
+  await key('PageDown', {}, input);
+  verify(8);
+  const old = get('.find-previews [aria-selected=true]');
+  const flush = holdFocusFrames();
+  await act(async () => {
+    get('.turn-bubble-text').setAttribute('hidden', '');
+    old.click();
+  });
+  expect(get('[data-find-status]').textContent).toBe('1 of 23');
+  flush();
+  expect(get('[data-find-status]').textContent).toBe('No matches');
+  expect(get('.find-previews')).toBeNull();
+});
+
+it('does not commit a stale cursor after a refresh and closes its pages before a new query', async () => {
+  const { input, verify } = await manyPreviews();
+  await key('PageDown', {}, input);
+  verify(8);
+  const flush = holdFocusFrames();
+  act(() => { window.dispatchEvent(new Event('resize')); });
+  flush();
+  await key('Enter', {}, input);
+  expect(get('[data-find-status]').textContent).toBe('1 of 23');
+  expect(get('.find-previews')).toBeNull();
+  await key('ArrowUp', {}, input);
+  verify(23);
+  await key('Escape', {}, input);
+  expect(document.activeElement).toBe(input);
+  expect(get('.find-previews')).toBeNull();
+  await key('ArrowUp', {}, input);
+  await type('.find-input', 'match 15');
+  expect(get('[data-find-status]').textContent).toBe('1 of 1');
+  expect(get('.find-previews')).toBeNull();
+  expect(input.hasAttribute('aria-activedescendant')).toBe(false);
+});
+
+it('keeps fixed Find shortcuts and Shift+Enter independent of preview browsing', async () => {
+  const { input, verify } = await manyPreviews();
+  for (const [name, init, target] of [
+    ['g', { ctrlKey: true, code: 'KeyG' }, 2],
+    ['Enter', { shiftKey: true }, 1],
+    ['g', { ctrlKey: true, code: 'KeyG', shiftKey: true }, 23],
+  ] as const) {
+    await key('PageDown', {}, input);
+    if (target === 2) verify(8);
+    await key(name, init, input);
+    expect(get('.find-previews')).toBeNull();
+    expect(get('[data-find-status]').textContent).toBe(target + ' of 23');
+    expect(document.activeElement).toBe(input);
+  }
+  expect(bridge.invoke.mock.calls.some(([name]) => name === 'cancel_turn')).toBe(false);
+});

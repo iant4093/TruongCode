@@ -93,6 +93,55 @@ afterEach(() => {
     'steer_prompt', 'stop_session_turn', 'new_session']) expect(calls(name)).toHaveLength(0);
 });
 
+function dismiss(name: 'g' | 'Escape', repeat = false) {
+  const event = new KeyboardEvent('keydown', {
+    key: name, code: name === 'g' ? 'KeyG' : 'Escape', ctrlKey: name === 'g',
+    bubbles: true, cancelable: true, repeat,
+  });
+  return act(async () => { document.activeElement!.dispatchEvent(event); });
+}
+
+it.each(['Escape', 'g'] as const)('requires a fresh %s after dismissing a suggestion during admission', async name => {
+  await start(false);
+  await edit('@unlisted');
+  expect(container.querySelector('.composer-popup')).not.toBeNull();
+  await dismiss(name);
+  expect(container.querySelector('.composer-popup')).toBeNull();
+  await dismiss(name, true);
+  expect(input().value).toBe('@unlisted');
+  expect(button('Stop').disabled).toBe(false);
+  await act(async () => accept({ session_id: existing.id, turn_id: run }));
+  expect(calls('cancel_turn')).toEqual([]);
+  await dismiss(name, true);
+  expect(calls('cancel_turn')).toEqual([]);
+  await dismiss(name);
+  expect(calls('cancel_turn')).toEqual([['cancel_turn', { sessionId: existing.id }]]);
+  expect(calls('send_prompt')).toHaveLength(1);
+});
+
+it.each([true, false])('keeps dismissals local during IME and protects other running chats (active %s)', async active => {
+  const running = active ? existing.id : own.id;
+  displayed = snapshot({ sessions: [existing, own], session: existing, busy: true,
+    running_session_id: running, running_session_ids: [running] });
+  await act(async () => root.render(createElement(App)));
+  await edit('/');
+  await act(async () => { input().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
+  await dismiss('Escape');
+  await dismiss('g');
+  expect(calls('cancel_turn')).toEqual([]);
+  await act(async () => { input().dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+  expect(container.querySelector('.composer-popup')).not.toBeNull();
+  await dismiss('g');
+  expect(container.querySelector('.composer-popup')).toBeNull();
+  await dismiss('g', true);
+  await dismiss('Escape', true);
+  expect(calls('cancel_turn')).toEqual([]);
+  await dismiss('Escape');
+  expect(calls('cancel_turn')).toEqual(active ? [['cancel_turn', { sessionId: existing.id }]] : []);
+  expect(calls('send_prompt')).toEqual([]);
+  expect(input().value).toBe('/');
+});
+
 it.each(['click', 'shortcut'])('holds %s through first admission and keeps the migrated queue paused on a finish race', async (kind) => {
   localStorage.setItem('truongcode.ui.preferences.v2', JSON.stringify({ followUpBehavior: 'queue' }));
   await start();
