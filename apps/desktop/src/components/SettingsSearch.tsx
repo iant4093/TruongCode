@@ -3,7 +3,8 @@ import { Search } from 'lucide-react';
 import type { SettingsTabId } from '../lib/settings';
 import { searchSettings, settingsTarget, type SettingHit } from '../lib/settingsSearch';
 
-export function SettingsSearch({ activeTab, onSelectTab, reveal }: {
+export function SettingsSearch({ activeTab, onSelectTab, reveal, showLanguageServers }: {
+  showLanguageServers?: boolean;
   activeTab: SettingsTabId;
   reveal?: SettingHit;
   onSelectTab: (tab: SettingsTabId) => void;
@@ -13,7 +14,7 @@ export function SettingsSearch({ activeTab, onSelectTab, reveal }: {
   const [index, setIndex] = useState(0);
   const [target, setTarget] = useState<SettingHit | null>(null);
   const list = useRef<HTMLDivElement>(null);
-  const groups = searchSettings(query);
+  const groups = searchSettings(query, showLanguageServers);
   const hits = groups.flat();
   const open = focused && query.trim().length > 0;
   const selected = hits[index];

@@ -142,6 +142,8 @@ import {
   retryMcpAuth,
   removeWorktree,
   revealInFileManager,
+  discardSessionRewind,
+  prepareSessionRewind,
   rewindSessionToMessage,
   redoSnapshot,
   saveCustomAgent,
@@ -163,6 +165,7 @@ import {
   setOpenaiDecisions,
   setOpenaiDecisionsHere,
   setCompatibleSkills,
+  setLspNavigation,
   setLocalFeature,
   setSessionControl,
   setCloseToTray,
@@ -350,6 +353,7 @@ import { DeleteSessionModal } from './components/DeleteSessionModal';
 import {
   TOOL_OPT_INS, hasOptInState, scopedOptInMatches, usesDecisionWorkspaces, type ScopedOptIn, type ToolOptIn,
 } from './lib/localFeatures';
+import { languageServerStatus } from './lib/languageServers';
 import {
   adoptSourceComments, commentsForSource, loadSourceComments, replaceSourceComments,
   type SourceComment, type StoredSourceComment,
@@ -458,11 +462,17 @@ import {
   FORKED_TOAST,
   FORK_BUSY_MESSAGE,
   REWIND_BUSY_MESSAGE,
+  REWIND_CHANGED,
+  REWIND_QUEUE,
+  REWIND_RECOVERY,
   REWIND_WORKSPACE_BUSY_MESSAGE,
   REWOUND_TOAST,
   forkFailureMessage,
   rewindFailureMessage,
 } from './lib/messageHistory';
+import {
+  ownsRewind, rewindPreview, rewindSnapshotMatches, rewindTarget, validRewindTicket, type RewindTarget,
+} from './lib/rewind';
 import {
   QUOTE_DUPLICATE_TOAST,
   QUOTE_LIMIT_TOAST,
@@ -761,7 +771,9 @@ import {
   sameQueueTarget,
   canSteerQueued,
   matchesSavedQueues,
+  FOLLOWUPS_STORAGE_KEY,
   loadQueueStore,
+  parseQueueStore,
   migrateNewThreadQueue,
   moveQueuedPrompt,
   queueForSession,
@@ -1141,6 +1153,7 @@ interface AppState {
   googleDecisionsError: string | null;
   localFeatureError: string | null;
   compatibleSkillsError: string | null;
+  languageServersError: string | null;
   sessionControlError: string | null;
   artifactsError: string | null;
   autoResumeError: string | null;
@@ -1309,7 +1322,7 @@ interface AppState {
   tabFailures: readonly TabFailure[];
   backgroundTabs: readonly BackgroundTab[];
   /** T36: turn waiting for the rewind confirmation modal (null when closed). */
-  rewindTarget: { sessionId: string; messageId: string } | null;
+  rewindTarget: RewindTarget | null;
   rewinding: boolean;
   rewindError: string | null;
   /** T89: session whose Move to workspace… dialog is open (null when closed). */
@@ -1633,6 +1646,10 @@ function sessionImportBlocked(s: AppState): string | undefined {
   }
 }
 
+function discardRewind(ticket: unknown) {
+  if (validRewindTicket(ticket)) void discardSessionRewind(ticket).catch(() => { /* Also expires natively. */ });
+}
+
 function discardSessionImport(ticket?: string) {
   if (ticket) void cancelOpenCodeImport(ticket).catch(() => { /* The native review also expires. */ });
 }
@@ -1668,7 +1685,7 @@ function sameFileOwner(a: AppState, b: AppState) {
 }
 
 function displayTransitionLocked(cur: AppState, restoring = false): boolean {
-  return cur.phase !== 'ready' || cur.setupReconfigure || !!cur.pinFolderDialog || !!cur.projectNameTarget ||
+  return cur.phase !== 'ready' || cur.setupReconfigure || !!cur.rewindTarget || !!cur.pinFolderDialog || !!cur.projectNameTarget ||
     !!cur.workspaceAccessDialog || !!cur.tabSectionDialog || !!cur.snoozeDialog || !!cur.sessionJobs || !!cur.workerActivity || !!cur.workspaceStats || !!cur.sideQuestion || !!cur.goalSession ||
     (cur.navigating && !restoring) ||
     cur.pendingSessionId !== null || cur.resyncing || cur.workspaceBusy || cur.enablingEditing ||
@@ -2026,6 +2043,7 @@ function initialAppState(): AppState {
     googleDecisionsError: null,
     localFeatureError: null,
     compatibleSkillsError: null,
+    languageServersError: null,
     sessionControlError: null,
     artifactsError: null,
     autoResumeError: null,
@@ -2650,6 +2668,19 @@ export function App() {
         previous.workspaceBusy !== next.workspaceBusy || previous.pendingSessionId !== next.pendingSessionId) {
       next = { ...next, composerRevision: previous.composerRevision + 1 };
     }
+    // Invalidate even an A → B → A transition within a single React commit.
+    // Never restore a stale review after a draft edit, resync or another modal.
+    const rewind = next.rewindTarget;
+    if (rewind && (next.phase !== 'ready' || next.view !== 'workbench' ||
+        !ownsRewind(next, rewind, next.rewinding) || (!next.rewinding && !rewindAvailable(next)))) {
+      next = { ...next, rewindTarget: null, rewinding: false, rewindError: null };
+    } else if (rewind?.expires && !next.rewinding) {
+      const blocked = rewindBlock(next);
+      if (blocked) next = { ...next, rewindError: blocked,
+        rewindTarget: { ...rewind, preview: undefined, preparing: false, expires: undefined } };
+    }
+    const oldReview = previous.rewindTarget?.preview;
+    if (oldReview && !previous.rewinding && oldReview !== next.rewindTarget?.preview) discardRewind(oldReview.ticket);
     // Revoke on the first transition, including a trip away and back to
     // the same tab or draft while a native picker is still resolving.
     if (next.importing && (previous.composerRevision !== next.composerRevision ||
@@ -2982,6 +3013,46 @@ export function App() {
   const drainingRef = useRef<string | null>(null);
   /** T70: hidden sessions whose queue auto-drain RPC is in flight. */
   const hiddenDrainInFlightRef = useRef<Set<string>>(new Set());
+  const rewindMounted = useRef(false);
+  useLayoutEffect(() => {
+    rewindMounted.current = true;
+    return () => {
+      rewindMounted.current = false;
+      if (!ref.current.rewinding) discardRewind(ref.current.rewindTarget?.preview?.ticket);
+    };
+  }, []);
+  useLayoutEffect(() => {
+    const target = state.rewindTarget;
+    if (!target?.expires || state.rewinding) return;
+    const expires = target.expires;
+    const invalidate = (reason: string) => {
+      if (ref.current.rewindTarget === target && !ref.current.rewinding) failRewind(target, reason);
+    };
+    const check = () => {
+      if (Date.now() >= expires) return invalidate(REWIND_CHANGED);
+      const blocked = rewindBlock(ref.current, true);
+      if (blocked) invalidate(blocked);
+    };
+    const storage = (event: StorageEvent) => {
+      if (event.key !== FOLLOWUPS_STORAGE_KEY) return;
+      // Observe even a queued prompt that another window has since removed.
+      try {
+        if (event.newValue && queueForSession(parseQueueStore(JSON.parse(event.newValue)), target.sessionId).length) {
+          return invalidate(REWIND_QUEUE);
+        }
+      } catch { return invalidate(REWIND_CHANGED); }
+      check();
+    };
+    check();
+    const timer = window.setTimeout(() => invalidate(REWIND_CHANGED), Math.max(0, expires - Date.now()));
+    window.addEventListener('focus', check);
+    window.addEventListener('storage', storage);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('focus', check);
+      window.removeEventListener('storage', storage);
+    };
+  }, [state.rewindTarget, state.rewinding, queues, queueSteers]);
 
   /**
    * T23: once a new-thread prompt is adopted by a freshly created session,
@@ -5460,7 +5531,8 @@ export function App() {
         s.phase === 'ready' && s.board.workspacePath === workspace
           ? {
             ...s, settingsWorkspace: workspace, settingsOverview: overview, settingsLoading: false,
-            settingsError: null, permissionError: null, compatibleSkillsError: null, decisionsError: null, googleDecisionsError: null,
+            settingsError: null, permissionError: null, compatibleSkillsError: null, languageServersError: null,
+            decisionsError: null, googleDecisionsError: null,
           }
           : s,
       );
@@ -5945,9 +6017,11 @@ export function App() {
         cur.board.busy || runningSessionIdsOf(cur.board).length ||
         !hasOptInState(cur.settingsOverview, key) || cur.settingsOverview?.[key] === enabled) return;
 
-    const scoped = key === 'compatible_skills' || key === 'google_decisions' || key === 'openai_decisions';
+    const scoped = key === 'lsp_navigation' || key === 'compatible_skills' || key === 'google_decisions' || key === 'openai_decisions';
     if (scoped && (!review || review.workspace !== cur.board.workspacePath ||
         review.overview !== cur.settingsOverview || scopedOptInLocked(cur, key))) return;
+    if (key === 'lsp_navigation' &&
+        languageServerStatus(cur.settingsOverview, cur.board.workspacePath)?.locked !== false) return;
     const { veto, error, label } = TOOL_OPT_INS[key];
     if (error === 'localFeatureError' && (cur.settingsError || !cur.board.workspacePath)) return;
     const sequence = ++settingsSeqRef.current;
@@ -5957,6 +6031,7 @@ export function App() {
         : key === 'openai_decisions' && !cur.requireDecisionWorkspace ? setOpenaiDecisions(enabled)
         : key === 'openai_decisions' ? setOpenaiDecisionsHere(cur.board.workspacePath, enabled)
         : key === 'google_decisions' ? setGoogleDecisions(cur.board.workspacePath, enabled)
+        : key === 'lsp_navigation' ? setLspNavigation(cur.board.workspacePath, enabled)
         : key === 'compatible_skills' ? setCompatibleSkills(cur.board.workspacePath, enabled)
         : setLocalFeature(cur.board.workspacePath, key, enabled));
       if (!cur.requireDecisionWorkspace && usesDecisionWorkspaces(saved)) {
@@ -5972,6 +6047,9 @@ export function App() {
       if (!valid || saved[key] !== enabled ||
           (key === 'openai_decisions' && cur.settingsOverview?.decisions_blocked !== undefined &&
             saved.decisions_blocked === undefined)) throw new Error();
+      const language = key === 'lsp_navigation' ? languageServerStatus(saved, cur.board.workspacePath) : null;
+      if (key === 'lsp_navigation' &&
+          (!language || language.locked || saved.config_path !== cur.settingsOverview?.config_path)) throw new Error();
       if (key === 'compatible_skills') refreshSkillChoices(cur.board.workspacePath);
       if (settingsSeqRef.current !== sequence || ref.current.board.workspacePath !== cur.board.workspacePath ||
           (key === 'openai_decisions' && ref.current.requireDecisionWorkspace !== cur.requireDecisionWorkspace) ||
@@ -5986,13 +6064,22 @@ export function App() {
           ...s.settingsOverview,
           [key]: enabled,
           ...(saved[veto] === undefined ? {} : { [veto]: saved[veto] }),
+          ...(language ? { language_servers: language.servers } : {}),
           ...(key === 'compatible_skills'
             ? { compatible_skill_rows: enabled && !saved[veto] ? saved.compatible_skill_rows : [] } : {}),
         },
       }));
-    } catch {
+    } catch (reason) {
       if (ref.current.board.workspacePath === cur.board.workspacePath &&
           (!scoped || settingsSeqRef.current === sequence)) {
+        if (key === 'lsp_navigation') {
+          if (ref.current.settingsOverview !== review?.overview) return;
+          const message = reason === 'Language settings changed. Reload the workspace before saving.'
+            ? 'Language settings changed. Reload the workspace before saving.'
+            : 'Could not save language navigation. Finish running chats and check your global settings.';
+          update((s) => ({ ...s, languageServersError: message }));
+          return;
+        }
         const hint = error === 'localFeatureError' || key === 'compatible_skills'
           ? 'Finish any running chats and check your global config before trying again.'
           : 'Finish any running turns and try again.';
@@ -10195,110 +10282,133 @@ export function App() {
     }
   }
 
-  // T36: "Rewind to here…" opens the short destructive confirmation. A turn
-  // that is running/cancelling (or a pending permission/resync) keeps Confirm
-  // disabled with the refusal inline; the host refuses identically and never
-  // cancels the turn.
+  function rewindAvailable(s: AppState): boolean {
+    // The review itself covers inputs, but should not count as another dialog.
+    const idle = s.rewindTarget ? { ...s, rewindTarget: null } : s;
+    return workbenchInputAvailable(idle) && !idle.shellMode && !idle.secretReview && !idle.attachmentRead &&
+      !idle.setupFromComposer && !idle.pendingDelete && !idle.compacting && !idle.undoing && !idle.redoing &&
+      !idle.forkingMessageId && !idle.sendingTurnId;
+  }
+
+  function rewindBlock(s: AppState, checkStored = false, displayedRuns?: readonly string[]): string | undefined {
+    const board = s.board;
+    const session = board.activeSessionId;
+    if (!session || !rewindAvailable(s) || firstSendRef.current || sendInFlightRef.current ||
+        mcpPromptBusyRef.current || s.stoppingSessionIds.includes(session)) return REWIND_CHANGED;
+    if (board.busy || board.cancelling) return REWIND_BUSY_MESSAGE;
+    const runningSessionIds = runningSessionIdsOf(board);
+    // The rendered status already has a fresh owner list. Recompute again
+    // at dispatch so an older render can never authorize a restore.
+    const runs = displayedRuns ?? (runningSessionIds.length ? sameWorkspaceRunningIdsFor({
+      runningSessionIds, workspacePath: board.workspacePath,
+      boardSessionIds: board.sessions.map(row => row.id), activeSessionId: session,
+      overviewSessions: s.overview?.sessions, hidden: hiddenRunningRef.current,
+    }) : NO_SESSION_IDS);
+    if (runs.length) return REWIND_WORKSPACE_BUSY_MESSAGE;
+    if (queueForSession(queuesRef.current, session).length || queueSteersRef.current.has(session) ||
+        drainingRef.current === queueStorageKey(session) || hiddenDrainInFlightRef.current.has(session) ||
+        pendingDrainRef.current?.sessionId === session ||
+        (checkStored && queueForSession(loadQueueStore(), session).length)) return REWIND_QUEUE;
+  }
+
   function handleRewindToMessage(messageId: string) {
     const cur = ref.current;
-    const sessionId = cur.board.activeSessionId;
-    if (sessionId === null) return;
-    if (
-      cur.phase !== 'ready' ||
-      cur.rewinding ||
-      cur.forkingMessageId !== null ||
-      cur.pendingSessionId !== null ||
-      cur.resyncing ||
-      cur.renameOpen ||
-      cur.deleteTarget !== null ||
-      cur.rewindTarget !== null ||
-      cur.moveTarget !== null ||
-      cur.workspaceOpen ||
-      isUpdateInFlight(cur.update.phase)
-    ) {
+    if (cur.rewindTarget || cur.rewinding || !rewindAvailable(cur)) return;
+    const target = rewindTarget(cur, messageId);
+    if (!target) {
+      pushToast('info', 'Choose a saved message in the current primary chat.');
       return;
     }
-    update((s) => ({
-      ...s,
-      rewindTarget: { sessionId, messageId },
-      rewindError: null,
-    }));
+    update(s => ({ ...s, rewindTarget: target, rewindError: null }));
+    void reviewRewind(target);
   }
 
-  function closeRewindModal() {
-    const cur = ref.current;
-    if (cur.rewinding) return;
-    update((s) => ({ ...s, rewindTarget: null, rewindError: null }));
-  }
-
-  async function confirmRewind() {
-    const cur = ref.current;
-    const target = cur.rewindTarget;
-    if (target === null || cur.rewinding) return;
-    const sameWorkspaceRunning = sameWorkspaceRunningIdsFor({
-      runningSessionIds: runningSessionIdsOf(cur.board),
-      workspacePath: cur.board.workspacePath,
-      boardSessionIds: cur.board.sessions.map((session) => session.id),
-      activeSessionId: cur.board.activeSessionId,
-      overviewSessions: cur.overview?.sessions,
-      hidden: hiddenRunningRef.current,
+  function closeRewindModal(target: RewindTarget) {
+    update(s => s.rewinding || s.rewindTarget !== target ? s : {
+      ...s, rewindTarget: null, rewindError: null,
+      focusSignal: s.focusSignal + (rewindAvailable(s) && ownsRewind(s, target) ? 1 : 0),
     });
-    if (
-      cur.board.busy ||
-      cur.board.cancelling ||
-      sameWorkspaceRunning.length > 0 ||
-      cur.resyncing ||
-      cur.pendingSessionId !== null ||
-      currentPermission(cur.board.permissions) !== null
-    ) {
-      update((s) => ({
-        ...s,
-        rewindError:
-          cur.board.busy || cur.board.cancelling
-            ? REWIND_BUSY_MESSAGE
-            : sameWorkspaceRunning.length > 0
-              ? REWIND_WORKSPACE_BUSY_MESSAGE
-              : REWIND_BUSY_MESSAGE,
-      }));
+  }
+
+  function failRewind(target: RewindTarget, message: string) {
+    if (!rewindMounted.current) return;
+    update(s => s.rewindTarget !== target ? s : {
+      ...s, rewinding: false, rewindError: message,
+      rewindTarget: { ...target, preparing: false, preview: undefined, expires: undefined },
+    });
+  }
+
+  async function reviewRewind(target: RewindTarget) {
+    const cur = ref.current;
+    if (cur.rewindTarget !== target || target.preparing || target.preview || cur.rewinding ||
+        cur.rewindError === REWIND_RECOVERY || !ownsRewind(cur, target)) return;
+    const blocked = rewindBlock(cur, true);
+    if (blocked) {
+      if (!rewindBlock(cur)) failRewind(target, blocked);
       return;
     }
-    flushPendingDeltas();
-    update((s) => ({ ...s, rewinding: true, rewindError: null }));
+    // Start the local timer before IPC. A delayed response cannot extend
+    // the host's five-minute window or take over a newer modal.
+    const checking = { ...target, preparing: true, expires: Date.now() + 5 * 60_000 };
+    update(s => ({ ...s, rewindTarget: checking, rewindError: null }));
+    if (ref.current.rewindTarget !== checking) return;
     try {
-      const snapshot = await rewindSessionToMessage(target.sessionId, target.messageId);
+      const reply = await prepareSessionRewind(target.sessionId, target.messageId, target.workspace);
+      const now = ref.current;
+      if (!rewindMounted.current || now.rewindTarget !== checking) return discardRewind(reply?.ticket);
+      const preview = rewindPreview(reply, target.workspace);
+      const blocked = rewindBlock(now, true);
+      if (!preview || blocked || !ownsRewind(now, checking) || Date.now() >= checking.expires) {
+        discardRewind(reply?.ticket);
+        failRewind(checking, blocked ?? REWIND_CHANGED);
+        return;
+      }
+      update(s => ({ ...s, rewindTarget: { ...checking, preparing: false, preview } }));
+    } catch (reason) {
+      const message = rewindFailureMessage(reason);
+      failRewind(checking, message === 'Could not rewind.' ? 'Could not review this rewind. Try again.' : message);
+    }
+  }
+
+  async function confirmRewind(target: RewindTarget) {
+    const cur = ref.current;
+    if (cur.rewindTarget !== target || cur.rewinding || cur.rewindError || !target.preview ||
+        !target.expires || target.preparing || getContextMenuRequest()) return;
+    flushPendingDeltas();
+    const now = ref.current;
+    if (now.rewindTarget !== target) return;
+    const blocked = rewindBlock(now, true);
+    if (blocked || !ownsRewind(now, target) || Date.now() >= target.expires) {
+      failRewind(target, blocked ?? REWIND_CHANGED);
+      return;
+    }
+    update(s => ({ ...s, rewinding: true, rewindError: null }));
+    try {
+      const snapshot = await rewindSessionToMessage(target.sessionId, target.messageId, target.preview.ticket);
+      if (!rewindMounted.current || ref.current.rewindTarget !== target) return;
+      if (!ownsRewind(ref.current, target, true) || !rewindSnapshotMatches(snapshot, target)) {
+        failRewind(target, REWIND_CHANGED);
+        return;
+      }
       lastResyncAtRef.current = Date.now();
       lastTurnCountRef.current = 0;
       lastSessionKeyRef.current = null;
-      // Queued follow-ups were composed for the conversation state that is
-      // being removed; drop them for the rewound session only (drafts stay).
-      const store = queuesRef.current;
-      const cleared = clearQueuedPrompts(store, target.sessionId);
-      if (cleared !== store) commitQueues(cleared);
-      update((s) => {
-        if (s.board.activeSessionId !== target.sessionId) {
-          return { ...s, rewinding: false, rewindTarget: null, rewindError: null };
-        }
-        return {
-          ...s,
-          board: { ...stateFromSnapshot(snapshot, s.board, { resetTodos: true }), diagnostics: {} },
-          rewinding: false,
-          rewindTarget: null,
-          rewindError: null,
-          historyCursor: null,
-          historyDraft: '',
-          followLatest: true,
-          showJump: false,
-          focusSignal: s.focusSignal + 1,
-          reviewRefreshKey: dockTabOpen(s.workspaceDock, 'review')
-            ? s.reviewRefreshKey + 1
-            : s.reviewRefreshKey,
-        };
-      });
+      // Leave the unsent composer, parked history draft and every queue
+      // untouched. The active chat had to be free of queued follow-ups.
+      update(s => ({
+        ...s,
+        board: { ...stateFromSnapshot(snapshot, s.board, { resetTodos: true }), diagnostics: {} },
+        rewinding: false,
+        rewindTarget: null,
+        rewindError: null,
+        followLatest: true,
+        showJump: false,
+        focusSignal: s.focusSignal + 1,
+        reviewRefreshKey: dockTabOpen(s.workspaceDock, 'review') ? s.reviewRefreshKey + 1 : s.reviewRefreshKey,
+      }));
       pushToast('success', REWOUND_TOAST);
     } catch (reason) {
-      const message = rewindFailureMessage(describeError(reason));
-      update((s) => ({ ...s, rewinding: false, rewindError: message }));
-      pushToast('error', message);
+      failRewind(target, rewindFailureMessage(reason));
     }
   }
 
@@ -15480,9 +15590,15 @@ export function App() {
   const handleForkHere = useCallback((messageId: string) => {
     actionsRef.current.handleForkFromMessage(messageId);
   }, []);
+  // A stale menu cannot reuse an anchor in a different chat or tab.
+  const historyOwner = state.composerOwner;
+  const historyTab = state.preferences.activeTabId;
+  const historyCreatedAt = state.board.activeSession?.created_at;
   const handleRewindHere = useCallback((messageId: string) => {
-    actionsRef.current.handleRewindToMessage(messageId);
-  }, []);
+    const cur = ref.current;
+    if (cur.composerOwner === historyOwner && cur.preferences.activeTabId === historyTab &&
+        cur.board.activeSession?.created_at === historyCreatedAt) actionsRef.current.handleRewindToMessage(messageId);
+  }, [historyOwner, historyTab, historyCreatedAt]);
   function workingPlanBlocked(s: AppState): string | undefined {
     if (s.view !== 'workbench' || !s.board.workspacePath ||
         (s.board.activeSession?.id ?? null) !== s.board.activeSessionId) return 'Open a workspace chat';
@@ -18343,12 +18459,6 @@ export function App() {
       onSendNext() { if (current()) handleSendNext(); },
     };
   }, [activeQueue, queueOwner, queueTab, queueSession, queueTargetTurn, queueReview, queueTitle]);
-  // T36: a rewind is refused while a turn is running or cancelling, while a
-  // permission prompt is pending, during a resync/session switch or fork.
-  // T78: rewind restores files in the DISPLAYED workspace, so it is also
-  // blocked while any running turn shares that workspace — other workspaces'
-  // turns keep running and do not block it. Unknown running ids are treated
-  // conservatively as same-workspace (the host is authoritative).
   const runningSessionIds = runningSessionIdsOf(board);
   const hasRunning = runningSessionIds.length > 0;
   // Index only the immutable local list. Running ownership and the mutable
@@ -18363,20 +18473,8 @@ export function App() {
     overviewSessions: state.overview?.sessions,
     hidden: hiddenRunningRef.current,
   }) : NO_SESSION_IDS;
-  const rewindBlockedNow =
-    board.busy ||
-    board.cancelling ||
-    sameWorkspaceRunningIds.length > 0 ||
-    state.resyncing ||
-    state.pendingSessionId !== null ||
-    state.forkingMessageId !== null ||
-    currentPermission(board.permissions) !== null;
-  const rewindBlockedMessage =
-    board.busy || board.cancelling
-      ? REWIND_BUSY_MESSAGE
-      : sameWorkspaceRunningIds.length > 0
-        ? REWIND_WORKSPACE_BUSY_MESSAGE
-        : REWIND_BUSY_MESSAGE;
+  const rewind = state.rewindTarget;
+  const rewindBlockedMessage = rewind && !state.rewinding ? rewindBlock(state, false, sameWorkspaceRunningIds) : undefined;
   // T31: the target tree stays optimistically hidden from every list while its
   // 8 s Undo window is open (never persisted: a reload shows the thread again).
   const pendingDeletedIds = state.pendingDelete?.hiddenIds ?? NO_SESSION_IDS;
@@ -19517,6 +19615,12 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state.phase, board.workspacePath]);
 
+  const languageStatus = useMemo(
+    () => !state.settingsError && state.settingsWorkspace === board.workspacePath
+      ? languageServerStatus(state.settingsOverview, board.workspacePath) : null,
+    [board.workspacePath, state.settingsWorkspace, state.settingsOverview, state.settingsError],
+  );
+
   const syncTray = useMemo(() => trayPreferenceSync(setCloseToTray), []);
   useEffect(() => {
     if (!windowsCaption) return;
@@ -20489,6 +20593,16 @@ export function App() {
             workspace: board.workspacePath, overview: state.settingsOverview,
           }),
         }}
+        languageServers={languageStatus ? {
+          ...languageStatus,
+          disabled: toolOptInLocked || scopedOptInLocked(state, 'lsp_navigation'),
+          busy: board.busy || runningSessionIds.length > 0,
+          pending: state.toolOptInPending,
+          error: state.languageServersError,
+          onSet: (enabled) => void saveToolOptIn('lsp_navigation', enabled, {
+            workspace: board.workspacePath, overview: state.settingsOverview,
+          }),
+        } : undefined}
         localFeatures={{
           pending: toolOptInLocked || !board.workspacePath || !!state.settingsError,
           error: state.localFeatureError,
@@ -21365,6 +21479,7 @@ export function App() {
         )}
         {(showSidebar || sidebarPeek.visible) && (
           <Sidebar
+            reserveDock={state.view === 'workbench' && state.workspaceDock.open && !coveredWorkbench}
             onClosePreview={sidebarPeek.visible ? sidebarPeek.close : undefined}
             tabSections={tabSectionControls}
             pinControls={pinControls}
@@ -21755,15 +21870,18 @@ export function App() {
         />
       )}
 
-      {state.rewindTarget !== null && state.phase === 'ready' && (
+      {rewind && state.phase === 'ready' && (
         <RewindConfirmModal
-          key={`${state.rewindTarget.sessionId}:${state.rewindTarget.messageId}`}
+          key={`${rewind.sessionId}:${rewind.messageId}`}
           busy={state.rewinding}
-          blocked={rewindBlockedNow}
+          preparing={!!rewind.preparing}
+          preview={rewind.preview ?? null}
+          blocked={!!rewindBlockedMessage}
           blockedMessage={rewindBlockedMessage}
-          error={state.rewindError}
-          onCancel={closeRewindModal}
-          onConfirm={() => void confirmRewind()}
+          error={rewindBlockedMessage === state.rewindError ? null : state.rewindError}
+          onCancel={() => closeRewindModal(rewind)}
+          onReview={() => void reviewRewind(rewind)}
+          onConfirm={() => void confirmRewind(rewind)}
         />
       )}
 
@@ -21982,6 +22100,7 @@ export function App() {
           pickerKeymap={currentKeymap}
           workspacePath={board.workspacePath}
           recentFiles={recentFiles}
+          showLanguageServers={!!languageStatus}
           settingsBlocked={settingsActionLocked(state) ? 'Another action is in progress' : undefined}
           onOpenSetting={revealPaletteSetting}
           mode={state.paletteMode}

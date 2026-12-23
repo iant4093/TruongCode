@@ -225,6 +225,30 @@ function editablePrompt(field: HTMLTextAreaElement | null): field is HTMLTextAre
   return !!field && !field.disabled && !field.readOnly;
 }
 
+// Reveal the focused control or completion inside its own list. Scrolling
+// the viewport would move the transcript or take the editor off screen.
+function revealInComposer(list: HTMLElement | null, control: Element | null) {
+  if (!control || !list?.contains(control) || !list.clientHeight ||
+      list.scrollHeight <= list.clientHeight || list.closest('[hidden], [inert]')) return;
+  const range = list.getBoundingClientRect();
+  const target = control.getBoundingClientRect();
+  if (!range.height || !target.height) return;
+  const scale = list.currentCSSZoom || range.height / (list.offsetHeight || list.clientHeight);
+  const top = range.top + list.clientTop * scale;
+  const height = list.clientHeight * scale;
+  const delta = target.top < top || target.height > height
+    ? target.top - top : Math.max(0, target.bottom - top - height);
+  if (delta) list.scrollTop += delta / scale;
+}
+
+// A preview can stay focused when the window, dock or app zoom changes.
+function observeStaged(list: HTMLDivElement | null) {
+  if (!list || typeof ResizeObserver !== 'function') return;
+  const observer = new ResizeObserver(() => revealInComposer(list, document.activeElement));
+  observer.observe(list);
+  return () => observer.disconnect();
+}
+
 type ReferenceCommand = ((anchor: HTMLElement | null) => boolean) | null;
 
 type PopupItem =
@@ -978,23 +1002,35 @@ function ComposerImpl({
 
   useLayoutEffect(() => {
     if (!popupOpen) return;
+    const wrap = wrapRef.current;
+    if (!wrap) return;
+    const viewport = wrap.closest('.new-thread-stage, .workbench-viewport, .content-viewport');
     const place = () => {
-      const wrap = wrapRef.current;
-      const top = wrap?.getBoundingClientRect().top ?? window.innerHeight;
-      // The popup is anchored inside the composer wrap, but the workbench
-      // content viewport clips it (`overflow: hidden`). Keep the popup's top
-      // below that viewport's top edge, otherwise the Skills/Files section
-      // headers (or the first slash rows) get cut off on short windows such as
-      // 940×640 — the popup must scroll internally instead of losing its top.
-      const viewportTop =
-        wrap?.closest('.content-viewport')?.getBoundingClientRect().top ?? 0;
-      const available = Math.round(top - viewportTop - 14);
-      setPopupMaxHeight(Math.max(160, Math.min(440, available)));
+      const rect = wrap.getBoundingClientRect();
+      const scale = wrap.currentCSSZoom || (wrap.offsetWidth && rect.width / wrap.offsetWidth) || 1;
+      // CSS zoom scales client rectangles, but maxHeight and the gap above
+      // the field are logical pixels. Keep at least one selectable row.
+      const top = Math.max(0, viewport?.getBoundingClientRect().top ?? 0);
+      const available = Math.floor((rect.top - top) / scale - 10);
+      setPopupMaxHeight(Math.max(40, Math.min(440, available)));
     };
     place();
+    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(place) : null;
+    observer?.observe(wrap);
+    if (viewport) observer?.observe(viewport);
+    viewport?.addEventListener('scroll', place);
     window.addEventListener('resize', place);
-    return () => window.removeEventListener('resize', place);
+    return () => {
+      observer?.disconnect();
+      viewport?.removeEventListener('scroll', place);
+      window.removeEventListener('resize', place);
+    };
   }, [popupOpen, items.length]);
+
+  useLayoutEffect(() => {
+    const popup = popupRef.current;
+    if (popup) revealInComposer(popup, popup.querySelector('[aria-selected="true"]'));
+  }, [popupOpen, itemSignature, popupMaxHeight]);
 
   // The workspace file list is live: refresh it when a popup opens.
   useEffect(() => {
@@ -2098,14 +2134,11 @@ function ComposerImpl({
         setDismissed(true);
         return;
       }
-      if (event.key === 'ArrowDown') {
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
         event.preventDefault();
-        setActiveIndex(stepMentionIndex(active, 1, items.length));
-        return;
-      }
-      if (event.key === 'ArrowUp') {
-        event.preventDefault();
-        setActiveIndex(stepMentionIndex(active, -1, items.length));
+        const next = stepMentionIndex(active, event.key === 'ArrowDown' ? 1 : -1, items.length);
+        revealInComposer(popupRef.current, document.getElementById(`${listId}-option-${next}`));
+        setActiveIndex(next);
         return;
       }
       if (event.key === 'Escape') {
@@ -2528,271 +2561,274 @@ function ComposerImpl({
             Drop text, images, PDFs, audio or video to attach
           </div>
         )}
-        {quotes.length > 0 && (
-          <div
-            className="composer-quotes"
-            role="group"
-            aria-label={`${QUOTE_COPY.context} (${quotes.length} of ${MAX_QUOTES})`}
-            data-testid="composer-quotes"
-          >
-            <div className="composer-quotes-head">
-              <span className="composer-quotes-title">
-                <QuoteIcon size={12} strokeWidth={1.9} aria-hidden="true" />
-                {QUOTE_COPY.context}
-              </span>
-              <span
-                className="composer-quotes-count"
-                data-testid="composer-quotes-count"
-                aria-hidden="true"
-              >
-                {quotes.length}/{MAX_QUOTES}
-              </span>
-              <button
-                type="button"
-                className="composer-quotes-clear"
-                onClick={onClearQuotes}
-                disabled={locked}
-                aria-label={QUOTE_COPY.clearAll}
-                title="Remove all quotes"
-              >
-                {QUOTE_COPY.clearAll}
-              </button>
-            </div>
-            {quotes.map((quote) => (
-              <div
-                key={quote.id}
-                className="composer-quote"
-                data-editing={quote.commentDraft !== undefined || undefined}
-                data-testid="composer-quote"
-                data-quote-role={quote.role}
-                data-quote-detail={quote.detail}
-                data-quote-id={quote.id}
-                role="group"
-                aria-label={quoteSourceLabel(quote.role, quote.detail)}
-              >
-                <div className="composer-quote-head">
-                  <span className="composer-quote-source">
-                    <QuoteIcon size={11} strokeWidth={1.9} aria-hidden="true" />
-                    <span title={quoteSourceLabel(quote.role, quote.detail)}>
-                      {quoteSourceLabel(quote.role, quote.detail)}
-                    </span>
-                  </span>
-                  {onRevealReview && reviewQuoteTarget(quote) && quote.commentDraft === undefined && (
-                    <button type="button" className="composer-quote-action composer-quote-reveal"
-                      title="Show in Review" aria-label="Show in Review"
-                      disabled={locked || quoteCommentLocked || editingComment}
-                      onMouseDown={event => { if (event.button === 0) event.preventDefault(); }}
-                      onKeyDown={event => {
-                        if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
-                      }}
-                      onClick={event => onRevealReview(quote, event.currentTarget)}>
-                      <FileDiff size={13} aria-hidden /><span>Show in Review</span>
-                    </button>
-                  )}
-                  {onQuoteComment && quote.commentDraft === undefined && (
-                    <button type="button" className="composer-quote-action composer-quote-note"
-                      title={quote.comment ? 'Edit comment' : 'Add comment'}
-                      aria-label={quote.comment ? 'Edit comment' : 'Add comment'}
-                      disabled={locked || quoteCommentLocked || editingComment}
-                      onClick={() => {
-                        if (onQuoteComment(quote, { type: 'open' })) setDismissed(true);
-                      }}>
-                      {quote.comment ? <Pencil size={13} aria-hidden /> : <MessageSquare size={13} aria-hidden />}
-                      <span>{quote.comment ? 'Edit comment' : 'Add comment'}</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="composer-quote-remove"
-                    aria-label={QUOTE_COPY.remove}
-                    title={QUOTE_COPY.remove}
-                    data-testid="composer-quote-remove"
-                    disabled={locked}
-                    onClick={() => onRemoveQuote(quote.id)}
-                  >
-                    <X size={12} strokeWidth={2} aria-hidden="true" />
-                  </button>
-                </div>
-                <div
-                  className="composer-quote-text"
-                  title={quote.text}
-                  data-testid="composer-quote-preview"
+        <div className="composer-staged" ref={observeStaged}
+          onFocusCapture={(event) => revealInComposer(event.currentTarget, document.activeElement)}>
+          {quotes.length > 0 && (
+            <div
+              className="composer-quotes"
+              role="group"
+              aria-label={`${QUOTE_COPY.context} (${quotes.length} of ${MAX_QUOTES})`}
+              data-testid="composer-quotes"
+            >
+              <div className="composer-quotes-head">
+                <span className="composer-quotes-title">
+                  <QuoteIcon size={12} strokeWidth={1.9} aria-hidden="true" />
+                  {QUOTE_COPY.context}
+                </span>
+                <span
+                  className="composer-quotes-count"
+                  data-testid="composer-quotes-count"
+                  aria-hidden="true"
                 >
-                  {quote.text}
-                </div>
-                {onQuoteComment && quote.commentDraft !== undefined ? (
-                  <QuoteCommentEditor
-                    quote={quote}
-                    disabled={locked || quoteCommentLocked}
-                    spellcheck={spellcheck}
-                    onChange={(action) => {
-                      if (onQuoteComment(quote, action) && (action.type === 'save' || action.type === 'cancel')) {
-                        textareaRef.current?.focus({ preventScroll: true });
-                      }
-                    }}
-                  />
-                ) : quote.comment && (
-                  <div className="composer-quote-comment" title={quote.comment}>{quote.comment}</div>
-                )}
+                  {quotes.length}/{MAX_QUOTES}
+                </span>
+                <button
+                  type="button"
+                  className="composer-quotes-clear"
+                  onClick={onClearQuotes}
+                  disabled={locked}
+                  aria-label={QUOTE_COPY.clearAll}
+                  title="Remove all quotes"
+                >
+                  {QUOTE_COPY.clearAll}
+                </button>
               </div>
-            ))}
-          </div>
-        )}
-        {attachmentBusy !== null && (
-          <div
-            className="composer-image-busy"
-            role="status"
-            data-testid="composer-image-busy"
-          >
-            <span className="thinking-dots" aria-hidden="true">
-              <span />
-              <span />
-              <span />
-            </span>
-            <span>{attachmentBusy === 'context' ? 'Reading local context…' :
-              attachmentBusy === 'recording' ? 'Checking recording…' :
-              attachmentBusy === 'document' ? 'Reading PDF…' : 'Optimizing image…'}</span>
-          </div>
-        )}
-        {attachments.length > 0 && (
-          <div
-            className="composer-attachments"
-            role="group"
-            aria-label={`Attached files (${attachments.length} of ${MAX_ATTACHMENT_COUNT})`}
-            data-testid="composer-attachments"
-          >
-            {choices.map(({ attachment, label, position }) =>
-              !isPendingImage(attachment) ? (
+              {quotes.map((quote) => (
                 <div
-                  className="composer-attachment composer-attachment-document"
-                  key={attachment.id}
-                  data-testid={isPendingContext(attachment) ? 'composer-local-context' :
-                    isPendingRecording(attachment) ? 'composer-recording' : 'composer-document'}
-                  data-kind={isPendingContext(attachment) ? 'context' :
-                    isPendingRecording(attachment) ? recordingKind(attachment.media_type) : 'document'}
-                  data-pasted={isPendingContext(attachment) && attachment.pasted || undefined}
+                  key={quote.id}
+                  className="composer-quote"
+                  data-editing={quote.commentDraft !== undefined || undefined}
+                  data-testid="composer-quote"
+                  data-quote-role={quote.role}
+                  data-quote-detail={quote.detail}
+                  data-quote-id={quote.id}
+                  role="group"
+                  aria-label={quoteSourceLabel(quote.role, quote.detail)}
                 >
-                  {isPendingContext(attachment) ? (
-                    <button type="button" className="composer-context-button"
-                      aria-label={'Review ' + label} title={'Review ' + attachment.name}
-                      aria-expanded={previewFile === attachment}
-                      aria-controls={previewFile === attachment ? previewId : undefined}
-                      onClick={(event) => setPreview(previewFile === attachment ? null :
-                        { id: attachment.id, button: event.currentTarget })}>
-                      {attachment.media_type === 'text/plain' ? <FileText size={14} /> : <Folder size={14} />}
-                      Review
+                  <div className="composer-quote-head">
+                    <span className="composer-quote-source">
+                      <QuoteIcon size={11} strokeWidth={1.9} aria-hidden="true" />
+                      <span title={quoteSourceLabel(quote.role, quote.detail)}>
+                        {quoteSourceLabel(quote.role, quote.detail)}
+                      </span>
+                    </span>
+                    {onRevealReview && reviewQuoteTarget(quote) && quote.commentDraft === undefined && (
+                      <button type="button" className="composer-quote-action composer-quote-reveal"
+                        title="Show in Review" aria-label="Show in Review"
+                        disabled={locked || quoteCommentLocked || editingComment}
+                        onMouseDown={event => { if (event.button === 0) event.preventDefault(); }}
+                        onKeyDown={event => {
+                          if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+                        }}
+                        onClick={event => onRevealReview(quote, event.currentTarget)}>
+                        <FileDiff size={13} aria-hidden /><span>Show in Review</span>
+                      </button>
+                    )}
+                    {onQuoteComment && quote.commentDraft === undefined && (
+                      <button type="button" className="composer-quote-action composer-quote-note"
+                        title={quote.comment ? 'Edit comment' : 'Add comment'}
+                        aria-label={quote.comment ? 'Edit comment' : 'Add comment'}
+                        disabled={locked || quoteCommentLocked || editingComment}
+                        onClick={() => {
+                          if (onQuoteComment(quote, { type: 'open' })) setDismissed(true);
+                        }}>
+                        {quote.comment ? <Pencil size={13} aria-hidden /> : <MessageSquare size={13} aria-hidden />}
+                        <span>{quote.comment ? 'Edit comment' : 'Add comment'}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="composer-quote-remove"
+                      aria-label={QUOTE_COPY.remove}
+                      title={QUOTE_COPY.remove}
+                      data-testid="composer-quote-remove"
+                      disabled={locked}
+                      onClick={() => onRemoveQuote(quote.id)}
+                    >
+                      <X size={12} strokeWidth={2} aria-hidden="true" />
                     </button>
-                  ) : (
-                    <span className="composer-document-icon" aria-hidden="true">
-                      {isPendingRecording(attachment) ?
-                        recordingKind(attachment.media_type) === 'audio' ? <FileAudio size={18} /> : <FileVideo size={18} /> :
-                        <FileText size={18} strokeWidth={1.7} />}
-                    </span>
-                  )}
-                  <span className="composer-attachment-meta">
-                    {attachmentButton(choices[position - 1])}
-                    <span className="composer-attachment-size">
-                      {isPendingContext(attachment) && attachment.pasted ? 'Pasted text' : attachmentKind(attachment)}
-                      {' · '}{formatImageSize(attachment.size)}
-                    </span>
-                  </span>
-                  <button
-                    type="button"
-                    className="composer-attachment-remove"
-                    aria-label={`Remove ${label}`}
-                    title={'Remove ' + attachmentKind(attachment)}
-                    disabled={locked || composing || attachmentBusy !== null}
-                    onMouseDown={(event) => event.preventDefault()}
-                    onClick={() => removeAttachment(attachment.id)}
+                  </div>
+                  <div
+                    className="composer-quote-text"
+                    title={quote.text}
+                    data-testid="composer-quote-preview"
                   >
-                    <X size={12} strokeWidth={2} aria-hidden="true" />
-                  </button>
+                    {quote.text}
+                  </div>
+                  {onQuoteComment && quote.commentDraft !== undefined ? (
+                    <QuoteCommentEditor
+                      quote={quote}
+                      disabled={locked || quoteCommentLocked}
+                      spellcheck={spellcheck}
+                      onChange={(action) => {
+                        if (onQuoteComment(quote, action) && (action.type === 'save' || action.type === 'cancel')) {
+                          textareaRef.current?.focus({ preventScroll: true });
+                        }
+                      }}
+                    />
+                  ) : quote.comment && (
+                    <div className="composer-quote-comment" title={quote.comment}>{quote.comment}</div>
+                  )}
                 </div>
-              ) : (
-                <div
-                  className="composer-attachment"
-                  key={attachment.id}
-                  data-testid="composer-attachment"
-                  data-kind="image"
-                >
-                  <img
-                    className="composer-attachment-thumb"
-                    src={attachment.previewUrl}
-                    alt={attachment.name}
-                    draggable={false}
-                  />
-                  <span className="composer-attachment-meta">
-                    {attachmentButton(choices[position - 1])}
-                    <span className="composer-attachment-size">
-                      {formatImageSize(attachment.size)}
-                    </span>
-                    {attachment.optimization && (
-                      <span
-                        className="composer-attachment-note"
-                        data-testid="composer-attachment-note"
-                        title={imageOptimizationSummary(
-                          attachment.optimization,
-                          attachment.size,
-                          attachment.media_type,
-                        )}
-                      >
-                        {imageOptimizationNote(attachment.optimization, attachment.size)}
+              ))}
+            </div>
+          )}
+          {attachmentBusy !== null && (
+            <div
+              className="composer-image-busy"
+              role="status"
+              data-testid="composer-image-busy"
+            >
+              <span className="thinking-dots" aria-hidden="true">
+                <span />
+                <span />
+                <span />
+              </span>
+              <span>{attachmentBusy === 'context' ? 'Reading local context…' :
+                attachmentBusy === 'recording' ? 'Checking recording…' :
+                attachmentBusy === 'document' ? 'Reading PDF…' : 'Optimizing image…'}</span>
+            </div>
+          )}
+          {attachments.length > 0 && (
+            <div
+              className="composer-attachments"
+              role="group"
+              aria-label={`Attached files (${attachments.length} of ${MAX_ATTACHMENT_COUNT})`}
+              data-testid="composer-attachments"
+            >
+              {choices.map(({ attachment, label, position }) =>
+                !isPendingImage(attachment) ? (
+                  <div
+                    className="composer-attachment composer-attachment-document"
+                    key={attachment.id}
+                    data-testid={isPendingContext(attachment) ? 'composer-local-context' :
+                      isPendingRecording(attachment) ? 'composer-recording' : 'composer-document'}
+                    data-kind={isPendingContext(attachment) ? 'context' :
+                      isPendingRecording(attachment) ? recordingKind(attachment.media_type) : 'document'}
+                    data-pasted={isPendingContext(attachment) && attachment.pasted || undefined}
+                  >
+                    {isPendingContext(attachment) ? (
+                      <button type="button" className="composer-context-button"
+                        aria-label={'Review ' + label} title={'Review ' + attachment.name}
+                        aria-expanded={previewFile === attachment}
+                        aria-controls={previewFile === attachment ? previewId : undefined}
+                        onClick={(event) => setPreview(previewFile === attachment ? null :
+                          { id: attachment.id, button: event.currentTarget })}>
+                        {attachment.media_type === 'text/plain' ? <FileText size={14} /> : <Folder size={14} />}
+                        Review
+                      </button>
+                    ) : (
+                      <span className="composer-document-icon" aria-hidden="true">
+                        {isPendingRecording(attachment) ?
+                          recordingKind(attachment.media_type) === 'audio' ? <FileAudio size={18} /> : <FileVideo size={18} /> :
+                          <FileText size={18} strokeWidth={1.7} />}
                       </span>
                     )}
-                  </span>
-                  <button
-                    type="button"
-                    className="composer-attachment-remove"
-                    aria-label={`Remove ${label}`}
-                    title="Remove image"
-                    disabled={locked || composing || attachmentBusy !== null}
-                    onMouseDown={(event) => event.preventDefault()}
-                    onClick={() => removeAttachment(attachment.id)}
+                    <span className="composer-attachment-meta">
+                      {attachmentButton(choices[position - 1])}
+                      <span className="composer-attachment-size">
+                        {isPendingContext(attachment) && attachment.pasted ? 'Pasted text' : attachmentKind(attachment)}
+                        {' · '}{formatImageSize(attachment.size)}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      className="composer-attachment-remove"
+                      aria-label={`Remove ${label}`}
+                      title={'Remove ' + attachmentKind(attachment)}
+                      disabled={locked || composing || attachmentBusy !== null}
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => removeAttachment(attachment.id)}
+                    >
+                      <X size={12} strokeWidth={2} aria-hidden="true" />
+                    </button>
+                  </div>
+                ) : (
+                  <div
+                    className="composer-attachment"
+                    key={attachment.id}
+                    data-testid="composer-attachment"
+                    data-kind="image"
                   >
-                    <X size={12} strokeWidth={2} aria-hidden="true" />
-                  </button>
-                </div>
-              ),
-            )}
-            <span
-              className="composer-attachments-count"
-              aria-hidden="true"
-              data-testid="composer-attachments-count"
-            >
-              {attachments.length}/{MAX_ATTACHMENT_COUNT}
-            </span>
-          </div>
-        )}
-        {previewFile && isPendingContext(previewFile) &&
-          <AttachmentContext key={previewFile.id} file={previewFile} id={previewId} close={closePreview}
-            controls={previewFile.pasted ? <PastedTextTools text={previewFile.data}
-              disabled={locked || composing || !!attachmentBusy || !!plusBusy || local || editingComment || dictation.recording}
-              linked={!!previewFile.mentions?.length}
-              insert={() => {
-                const field = textareaRef.current;
-                if (!pasteReady(field) || !attachments.includes(previewFile) || previewFile.mentions?.length) return;
-                insertPaste(field, previewFile.data, { start: field.selectionStart, end: field.selectionEnd }, previewFile);
-              }} /> : undefined} />}
-        {media && (media.blocked || media.warning) && (
-          <div id={mediaId} className="composer-media-review" role={media.blocked ? 'alert' : 'status'}>
-            <div>
-              {media.blocked && <span className="composer-media-conflict">{media.blocked}</span>}
-              {media.warning && <span className="composer-media-warning">{media.warning}</span>}
+                    <img
+                      className="composer-attachment-thumb"
+                      src={attachment.previewUrl}
+                      alt={attachment.name}
+                      draggable={false}
+                    />
+                    <span className="composer-attachment-meta">
+                      {attachmentButton(choices[position - 1])}
+                      <span className="composer-attachment-size">
+                        {formatImageSize(attachment.size)}
+                      </span>
+                      {attachment.optimization && (
+                        <span
+                          className="composer-attachment-note"
+                          data-testid="composer-attachment-note"
+                          title={imageOptimizationSummary(
+                            attachment.optimization,
+                            attachment.size,
+                            attachment.media_type,
+                          )}
+                        >
+                          {imageOptimizationNote(attachment.optimization, attachment.size)}
+                        </span>
+                      )}
+                    </span>
+                    <button
+                      type="button"
+                      className="composer-attachment-remove"
+                      aria-label={`Remove ${label}`}
+                      title="Remove image"
+                      disabled={locked || composing || attachmentBusy !== null}
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => removeAttachment(attachment.id)}
+                    >
+                      <X size={12} strokeWidth={2} aria-hidden="true" />
+                    </button>
+                  </div>
+                ),
+              )}
+              <span
+                className="composer-attachments-count"
+                aria-hidden="true"
+                data-testid="composer-attachments-count"
+              >
+                {attachments.length}/{MAX_ATTACHMENT_COUNT}
+              </span>
             </div>
-            {!media.command && visibleModels.length > 1 && (
-              <button type="button" className="button button-quiet"
-                disabled={!!selectionBlocked || selectionBusy || cancelling || locked || modelBusy || modelPickerOpen}
-                onClick={onOpenModelPicker}>
-                Change model
-              </button>
-            )}
-          </div>
-        )}
-        {draftInfo && <ComposerDraftSize id={sizeId} info={draftInfo} value={value} expanded={!compact}
-          toggle={() => {
-            setExpandedOwner(compact ? pasteOwner : null);
-            textareaRef.current?.focus({ preventScroll: true });
-          }} />}
+          )}
+          {previewFile && isPendingContext(previewFile) &&
+            <AttachmentContext key={previewFile.id} file={previewFile} id={previewId} close={closePreview}
+              controls={previewFile.pasted ? <PastedTextTools text={previewFile.data}
+                disabled={locked || composing || !!attachmentBusy || !!plusBusy || local || editingComment || dictation.recording}
+                linked={!!previewFile.mentions?.length}
+                insert={() => {
+                  const field = textareaRef.current;
+                  if (!pasteReady(field) || !attachments.includes(previewFile) || previewFile.mentions?.length) return;
+                  insertPaste(field, previewFile.data, { start: field.selectionStart, end: field.selectionEnd }, previewFile);
+                }} /> : undefined} />}
+          {media && (media.blocked || media.warning) && (
+            <div id={mediaId} className="composer-media-review" role={media.blocked ? 'alert' : 'status'}>
+              <div>
+                {media.blocked && <span className="composer-media-conflict">{media.blocked}</span>}
+                {media.warning && <span className="composer-media-warning">{media.warning}</span>}
+              </div>
+              {!media.command && visibleModels.length > 1 && (
+                <button type="button" className="button button-quiet"
+                  disabled={!!selectionBlocked || selectionBusy || cancelling || locked || modelBusy || modelPickerOpen}
+                  onClick={onOpenModelPicker}>
+                  Change model
+                </button>
+              )}
+            </div>
+          )}
+          {draftInfo && <ComposerDraftSize id={sizeId} info={draftInfo} value={value} expanded={!compact}
+            toggle={() => {
+              setExpandedOwner(compact ? pasteOwner : null);
+              textareaRef.current?.focus({ preventScroll: true });
+            }} />}
+        </div>
         <textarea
           ref={bindEditor}
           id={sizeId + '-field'}

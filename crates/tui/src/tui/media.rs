@@ -387,6 +387,15 @@ impl AppState {
     }
 
     pub(super) fn open_media(&mut self, session: Uuid, slash: bool) {
+        self.open_media_at(session, slash, None);
+    }
+
+    pub(super) fn open_media_at(
+        &mut self,
+        session: Uuid,
+        slash: bool,
+        clicked: Option<(Source, Arc<Thumbnail>)>,
+    ) {
         if self.overlay.is_modal() {
             return;
         }
@@ -412,17 +421,27 @@ impl AppState {
             );
             return;
         }
-        let selected = if matches!(rows[0].source, Source::Staged(_)) {
-            0
+        let (selected, preview) = if let Some((source, image)) = clicked {
+            let Some(index) = rows
+                .iter()
+                .position(|row| row.source == source && row.mime.starts_with("image/"))
+            else {
+                // Never fall through to the default item if this one has
+                // left the gallery's bounded visible history.
+                return;
+            };
+            (index, Preview::Ready(image))
+        } else if matches!(rows[0].source, Source::Staged(_)) {
+            (0, Preview::Pending)
         } else {
-            rows.len() - 1
+            (rows.len() - 1, Preview::Pending)
         };
         self.overlay = Overlay::Media(MediaViewer {
             session,
             selection: Uuid::new_v4(),
             rows,
             selected,
-            preview: Preview::Pending,
+            preview,
             removing: None,
             confirmation_visible: false,
         });

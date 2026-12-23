@@ -2572,6 +2572,10 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
   background: rgba(255, 255, 255, 0.05);
 }
 
+.composer-staged {
+  display: contents;
+}
+
 .composer-input {
   flex: none;
   width: 100%;
@@ -6625,6 +6629,55 @@ body:has(> .context-menu) .toast-stack:not([inert]) {
 
 .delete-dialog .workspace-actions {
   margin-top: 16px;
+}
+
+.confirm-dialog.rewind-dialog {
+  width: min(520px, calc(100vw - 24px));
+  max-height: calc(100vh - 48px);
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+}
+.rewind-dialog .rewind-count {
+  font-weight: 500;
+  color: var(--text-primary);
+}
+.rewind-dialog .rewind-files {
+  margin: 0 0 12px;
+  padding: 0;
+  max-height: min(38vh, 320px);
+  min-height: 56px;
+  list-style: none;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.rewind-files:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: 1px;
+}
+.rewind-files li {
+  display: grid;
+  grid-template-columns: minmax(84px, auto) minmax(0, 1fr);
+  gap: 6px;
+  padding: 8px 10px;
+}
+.rewind-files li + li { border-top: 1px solid var(--border-subtle); }
+.rewind-files li > span { color: var(--text-secondary); }
+.rewind-files li:is([data-action='remove'], [data-action='restore']) > span { color: var(--danger-text); }
+.rewind-files bdi {
+  font-family: var(--font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.rewind-dialog .workspace-actions { flex-wrap: wrap; }
+
+@media (max-width: 460px) {
+  .confirm-dialog.rewind-dialog { padding: 14px; }
+  .rewind-files li { grid-template-columns: minmax(0, 1fr); gap: 1px; }
 }
 
 /* The clipboard stays in the terminal component. A native modal prevents
@@ -11549,23 +11602,84 @@ html:is([data-text-rendering='legibility'], [data-text-rendering='precision'])
   max-width: 62%;
 }
 
-.settings-view.is-compact .settings-classification {
+.settings-view.is-compact :is(.settings-classification, .settings-language-switch) {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   gap: 2px 10px;
 }
 
-.settings-view.is-compact .settings-classification .settings-pref-copy {
+.settings-view.is-compact :is(.settings-classification, .settings-language-switch) .settings-pref-copy {
   display: contents;
 }
 
-.settings-view.is-compact .settings-classification .settings-pref-control {
+.settings-view.is-compact :is(.settings-classification, .settings-language-switch) .settings-pref-control {
   grid-area: 1 / 2;
   max-width: none;
 }
 
-.settings-view.is-compact .settings-classification .settings-pref-desc {
+.settings-view.is-compact :is(.settings-classification, .settings-language-switch) .settings-pref-desc {
   grid-column: 1 / -1;
+}
+
+.settings-language-switch {
+  align-items: flex-start;
+  border-bottom: none;
+  padding-bottom: 4px;
+}
+
+.settings-language-switch.settings-search-highlight {
+  outline-offset: -2px;
+}
+
+.settings-language-servers {
+  padding: 5px 16px 9px;
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.settings-language-servers summary {
+  cursor: pointer;
+  padding: 4px 0;
+}
+
+.settings-language-servers summary:hover {
+  color: var(--text-primary);
+}
+
+.settings-language-servers summary:focus-visible {
+  outline: 2px solid var(--text-secondary);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.settings-language-servers p,
+.settings-language-servers ul {
+  padding: 0;
+  margin: 4px 0;
+}
+
+.settings-language-servers li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 2px 10px;
+  padding: 7px 0;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.settings-language-servers bdi {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.settings-language-servers .muted {
+  grid-column: 1 / -1;
+}
+
+@media (max-width: 1050px) {
+  .settings-language-servers { padding-inline: 12px; }
 }
 
 .settings-pref-row .segmented-control {
@@ -21805,8 +21919,8 @@ html[data-resolved-scheme='light'] .settings-worktree-startup-output > pre {
     min-height: 46px;
   }
 
-  .composer-card > .composer-attachments,
-  .composer-card > .composer-quotes {
+  .composer-staged > .composer-attachments,
+  .composer-staged > .composer-quotes {
     min-height: 0;
     overflow-y: auto;
     scrollbar-width: thin;
@@ -21818,7 +21932,7 @@ html[data-resolved-scheme='light'] .settings-worktree-startup-output > pre {
 }
 
 @media (max-height: 460px) {
-  .composer-card > .composer-attachments {
+  .composer-staged > .composer-attachments {
     flex: none;
     flex-wrap: nowrap;
     padding: 0;
@@ -21964,7 +22078,7 @@ html[data-resolved-scheme='light'] .settings-worktree-startup-output > pre {
   outline-offset: -2px;
 }
 
-.composer-card > .composer-attachments:has(.composer-context-button) {
+.composer-staged > .composer-attachments:has(.composer-context-button) {
   max-height: max(54px, 16dvh);
   overflow-y: auto;
   scrollbar-width: thin;
@@ -27124,7 +27238,8 @@ body.sidebar-resizing {
 }
 
 body.sidebar-resizing .app-sidebar,
-body.sidebar-resizing .workspace.panel-shell {
+body.sidebar-resizing .workspace.panel-shell,
+body.sidebar-resizing .workbench-shell {
   transition: none;
 }
 
@@ -27338,11 +27453,13 @@ html[data-resolved-scheme='light'] .inbox-row-wrap .inbox-row-draft.is-active {
    `.browser-slot` / `.inspector-slot` rules above are no longer emitted. */
 
 .workspace-body {
+  /* The dock and its margin must agree even while the sidebar is moving
+     and before ResizeObserver has updated the separator's numeric limits. */
   --workspace-dock-width: 520px;
 }
 
 .with-dock .workbench-shell {
-  margin-right: var(--workspace-dock-width, 520px);
+  margin-right: min(var(--workspace-dock-width, 520px), max(360px, 100% - 320px));
 }
 
 .with-dock-expanded .workbench-shell {
@@ -27359,7 +27476,7 @@ html[data-resolved-scheme='light'] .inbox-row-wrap .inbox-row-draft.is-active {
   inset: 0 0 0 auto;
   z-index: 20;
   display: flex;
-  width: min(var(--workspace-dock-width, 520px), 100%);
+  width: min(var(--workspace-dock-width, 520px), max(360px, 100% - 320px), 100%);
   max-width: 100%;
   overflow: visible;
   visibility: hidden;
@@ -27868,8 +27985,118 @@ html[data-resolved-scheme='light'] .inbox-row-wrap .inbox-row-draft.is-active {
 }
 
 .workbench-shell {
-  container-type: inline-size;
+  container-type: size;
   container-name: workbench-shell;
+}
+
+/* Account for the chat column's actual height after tabs, title bar, zoom
+   and terminal. Keep the transcript, context and editor independently
+   scrollable without moving the field or covering Send and Stop. */
+@container workbench-shell (max-height: 640px) {
+  .workbench-scroll-wrap:has(~ .composer-stage .composer-plus):not(:has(~ .composer-stage .question-dock)) {
+    flex: 1 0 56px;
+  }
+
+  .composer-dock:has(.composer-plus),
+  .composer-dock:has(.composer-plus) > .view-content {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    flex: 0 1 auto;
+  }
+
+  .composer-dock:has(.composer-plus) > .view-content {
+    width: 100%;
+  }
+
+  .composer-wrap:has(.composer-plus),
+  .composer-card:has(.composer-plus) {
+    min-height: 0;
+    flex: 0 1 auto;
+  }
+
+  .composer-card:has(.composer-plus) > .composer-input {
+    min-height: 35px;
+    flex: 0 1 auto;
+    /* Older WebViews set an inline overflow rule at the normal editor cap. */
+    overflow-y: auto !important;
+  }
+
+  .composer-card > .composer-toolbar {
+    flex: none;
+  }
+
+  .composer-card .composer-staged:not(:empty) {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-height: 26px;
+    min-width: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+  }
+
+  .composer-card .composer-staged > * {
+    flex-shrink: 0;
+  }
+
+  .composer-card .composer-staged:has(.composer-attachments) { min-height: 38px; }
+  .composer-card .composer-staged:has(.composer-quotes) { min-height: 58px; }
+
+  .composer-card .composer-staged > .composer-quotes {
+    max-height: none;
+    overflow-y: visible;
+  }
+
+  .new-thread-inner { max-height: 100%; }
+  .new-thread-stage:has(.composer-wrap > .composer-popup) { padding-block-start: 58px; }
+}
+
+@container workbench-shell (max-height: 520px) {
+  .new-thread-stage {
+    align-items: safe center;
+    padding-block: 8px;
+  }
+
+  .new-thread-inner { gap: 12px; }
+}
+
+@container workbench-shell (max-height: 285px) {
+  .new-thread-stage .brand-wordmark { display: none; }
+  .session-panel-header { min-height: 34px; padding-block: 1px; }
+  .workbench-scroll-wrap:has(~ .composer-stage .composer-plus):not(:has(~ .composer-stage .question-dock)) {
+    flex-basis: 24px;
+  }
+
+  .composer-dock:has(.composer-plus) { padding-block: 3px; }
+  .composer-dock .composer-card:has(.composer-plus) { gap: 2px; padding-block: 3px; }
+  .composer-dock .composer-card:has(.composer-plus) > .composer-input { min-height: 27px; padding-block: 3px; }
+  .composer-card .composer-staged > .composer-quotes { gap: 1px; padding-block: 0; }
+  .composer-card .composer-quote { padding-block: 1px; }
+  .composer-card .composer-staged:has(.composer-attachments, .composer-quotes) { min-height: 44px; }
+  .composer-wrap:has(.composer-meta) .composer-card .composer-staged:not(:empty) { min-height: 24px; }
+
+  /* Keep the last line visible when End scrolls a focused preview. */
+  .composer-staged .composer-context-preview pre {
+    max-height: 42px;
+    padding-block: 2px;
+  }
+
+  .composer-wrap:has(.composer-meta) .composer-context-preview pre {
+    min-height: 22px;
+    max-height: 22px;
+  }
+
+  .composer-wrap:has(.composer-meta) .composer-context-button {
+    min-height: 24px;
+    padding-block: 2px;
+  }
+}
+
+/* Extra status rows or a queue can still exceed a very small display. */
+@media (max-height: 640px) {
+  .workbench-viewport { overflow-y: auto; scrollbar-width: thin; }
 }
 
 @container workbench-shell (max-width: 660px) {

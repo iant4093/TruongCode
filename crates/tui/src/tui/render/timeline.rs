@@ -69,7 +69,7 @@ pub(super) fn draw(frame: &mut Frame, review: &Review) -> Option<Page> {
         if review.paste_blocked {
             "Paste ignored"
         } else if review.fork.is_none() && review.source.message.is_some() && page.complete() {
-            "⇥ Tab · ↵ Line break · R Rewind"
+            "⇥ Tab · ↵ Line break · R Rewind · J Jump"
         } else {
             "⇥ Tab · ↵ Line break"
         },

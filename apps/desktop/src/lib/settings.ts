@@ -356,6 +356,7 @@ export function hasPermissionRevision(overview: SettingsOverview | null): boolea
 export function permissionWorkspaceMatches(overview: SettingsOverview, workspace: string): boolean {
   return (overview.openai_decisions_workspace === undefined || overview.openai_decisions_workspace === workspace) &&
     (overview.google_decisions_workspace === undefined || overview.google_decisions_workspace === workspace) &&
+    (overview.lsp_navigation_workspace === undefined || overview.lsp_navigation_workspace === workspace) &&
     (overview.compatible_skills_workspace === undefined || overview.compatible_skills_workspace === workspace);
 }
 

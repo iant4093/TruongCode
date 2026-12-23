@@ -209,6 +209,7 @@ fn resolve_with_tool(
                 if !assigned.insert(key) {
                     return Err(invalid("Duplicate built-in LSP server definition."));
                 }
+                config.server_names.insert(key, name.clone());
                 if disabled(&value) {
                     config.servers.remove(&key);
                     continue;
@@ -228,12 +229,17 @@ fn resolve_with_tool(
             ))
         }
     }
+    config.navigation_requested = config.navigation_enabled;
     match project {
-        Some(Value::Boolean(false)) => config.servers.clear(),
+        Some(Value::Boolean(false)) => {
+            config.servers.clear();
+            config.navigation_veto = true;
+        }
         Some(Value::Table(entries)) => {
             // Never deserialize any project command, arguments or environment.
             if entries.get("tool").and_then(Value::as_bool) == Some(false) {
                 config.navigation_enabled = false;
+                config.navigation_veto = true;
             }
             for (name, value) in entries {
                 if let Some(key) = builtin(&name)
@@ -262,6 +268,69 @@ mod tests {
             settings(project),
             Path::new("config.toml"),
         )
+    }
+
+    #[test]
+    fn language_server_settings_preserve_explicit_ownership_without_exposing_commands() {
+        let global = r#"
+            [lsp]
+            tool = true
+            pyright = false
+            unused = false
+            [lsp.rust-analyzer]
+            extensions = ["RS", ".metal"]
+            [lsp.deno]
+            command = ["private-program", "private-argument"]
+            extensions = [".ts", "jsx"]
+            env = { PRIVATE = "private-value" }
+            initialization = { token = "private-token" }
+        "#;
+        let project = r#"
+            [lsp]
+            tool = false
+            deno = false
+            [lsp.private-rogue]
+            command = ["private-program"]
+            extensions = ["go"]
+        "#;
+        let config = load(global, project).unwrap();
+        assert!(config.navigation_requested() && config.navigation_vetoed());
+        assert!(!config.navigation_enabled);
+        let rows = config.server_routes();
+        assert_eq!(rows.len(), 5);
+        assert!(!serde_json::to_string(&rows).unwrap().contains("private"));
+        let row = |name: &str| rows.iter().find(|r| r.id == name).unwrap();
+        assert!(row("deno").disabled && row("pyright").disabled && row("unused").disabled);
+        assert_eq!(row("deno").extensions, ["jsx", "ts"]);
+        assert_eq!(row("rust-analyzer").extensions, ["metal", "rs"]);
+        assert_eq!(
+            row("typescript").extensions,
+            ["cjs", "cts", "js", "mjs", "mts", "tsx"]
+        );
+        assert_eq!(row("pyright").extensions, ["py", "pyi", "pyw"]);
+        assert!(row("unused").extensions.is_empty());
+        for r in &rows {
+            for suffix in &r.extensions {
+                let file = format!("x.{}", suffix.to_ascii_uppercase());
+                assert_eq!(config.route(Path::new(&file)).is_none(), r.disabled);
+            }
+        }
+    }
+
+    #[test]
+    fn language_server_settings_keep_veto_independent_of_opt_in() {
+        for (pref, project, requested, vetoed) in [
+            (Some("1"), "[lsp]\ntool=false", true, true),
+            (None, "lsp=false", false, true),
+            (None, "[lsp]\ntool=true", false, false),
+        ] {
+            let config =
+                resolve_with_tool(None, settings(project), Path::new("config.toml"), pref).unwrap();
+            assert_eq!(config.navigation_requested(), requested);
+            assert_eq!(config.navigation_vetoed(), vetoed);
+            assert_eq!(config.navigation_enabled, requested && !vetoed);
+            assert_eq!(config.server_routes().len(), 3);
+        }
     }
 
     #[test]

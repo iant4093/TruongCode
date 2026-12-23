@@ -42,7 +42,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -572,67 +571,7 @@ impl Inner {
             }
         };
         let plan = self.restore_targets(&record)?;
-        for RestoreTarget {
-            name: relative,
-            path: absolute,
-            entry,
-        } in plan
-        {
-            match entry {
-                Some(entry) => {
-                    let content = self.run_git(&["cat-file", "blob", &entry.oid])?;
-                    let Some(parent) = absolute.parent() else {
-                        return Err(SnapshotError::Io(format!(
-                            "snapshot path `{relative}` has no parent directory"
-                        )));
-                    };
-                    // The parent chain may contain a workspace symlink that
-                    // resolves outside. Check the nearest existing ancestor
-                    // BEFORE creating directories (create_dir_all would follow
-                    // a symlinked parent and create directories outside the
-                    // workspace), then verify again after creation.
-                    ensure_restore_parent_inside(parent, &self.canonical_workspace_root)?;
-                    std::fs::create_dir_all(parent).map_err(|error| {
-                        SnapshotError::Io(format!("create directory {}: {error}", parent.display()))
-                    })?;
-                    let canonical_parent = std::fs::canonicalize(parent).map_err(|error| {
-                        SnapshotError::Io(format!(
-                            "resolve parent directory {}: {error}",
-                            parent.display()
-                        ))
-                    })?;
-                    if !canonical_parent.starts_with(&self.canonical_workspace_root) {
-                        return Err(SnapshotError::Other(format!(
-                            "refusing to restore `{relative}`: its parent {} resolves outside the workspace {}",
-                            canonical_parent.display(),
-                            self.canonical_workspace_root.display()
-                        )));
-                    }
-                    write_restored_file(&absolute, &content, &relative, &entry)?;
-                }
-                None => {
-                    // A recorded path missing from the tree is removed. If its
-                    // parent resolves outside the workspace (for example via a
-                    // symlinked directory inside the workspace), refuse instead
-                    // of letting remove_file follow the symlink and delete an
-                    // outside file.
-                    if let Some(parent) = absolute.parent() {
-                        ensure_restore_parent_inside(parent, &self.canonical_workspace_root)?;
-                    }
-                    match std::fs::remove_file(&absolute) {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => {
-                            return Err(SnapshotError::Io(format!(
-                                "remove {}: {error}",
-                                absolute.display()
-                            )))
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
+        self.restore_batch(plan)
     }
 
     /// Resolve a complete, unambiguous set of tree entries before either
@@ -1476,69 +1415,6 @@ fn ensure_restore_parent_inside(parent: &Path, root: &Path) -> Result<(), Snapsh
             }
         }
     }
-}
-
-/// Write restored bytes without ever following a symlink in the final path
-/// component. Existing regular files are unlinked first and recreated with
-/// `create_new` (preserving their permissions); an existing symlink is unlinked
-/// and replaced by a regular file inside the workspace, so undo can never write
-/// through a symlink to an outside target.
-fn write_restored_file(
-    absolute: &Path,
-    content: &[u8],
-    relative: &str,
-    entry: &TreeEntry,
-) -> Result<(), SnapshotError> {
-    let existing_permissions = match std::fs::symlink_metadata(absolute) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            std::fs::remove_file(absolute).map_err(|error| {
-                SnapshotError::Io(format!("remove symlink {}: {error}", absolute.display()))
-            })?;
-            None
-        }
-        Ok(metadata) if metadata.is_dir() => {
-            return Err(SnapshotError::Io(format!(
-                "restore target `{relative}` is a directory: {}",
-                absolute.display()
-            )));
-        }
-        Ok(metadata) => {
-            let permissions = metadata.permissions();
-            std::fs::remove_file(absolute).map_err(|error| {
-                SnapshotError::Io(format!("replace {}: {error}", absolute.display()))
-            })?;
-            Some(permissions)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(SnapshotError::Io(format!(
-                "inspect restore target {}: {error}",
-                absolute.display()
-            )));
-        }
-    };
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        // Keep bytes private and non-executable until the write is complete.
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(absolute)
-        .map_err(|error| SnapshotError::Io(format!("write {}: {error}", absolute.display())))?;
-    file.write_all(content)
-        .map_err(|error| SnapshotError::Io(format!("write {}: {error}", absolute.display())))?;
-    entry
-        .restore_permissions(&file, existing_permissions)
-        .map_err(|error| {
-            SnapshotError::Io(format!(
-                "restore permissions on {}: {error}",
-                absolute.display()
-            ))
-        })?;
-    Ok(())
 }
 
 /// Validate a stored normalized workspace-relative path before joining it to

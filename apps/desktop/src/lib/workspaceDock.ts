@@ -7,6 +7,8 @@
 // is showing?". Everything here is pure so the App shell, `WorkspaceDock` and
 // the unit tests share the exact same transitions, clamping and persistence.
 
+import { SIDEBAR_MIN_WORKBENCH_WIDTH } from './sidebarLayout';
+
 /** Tabs in their fixed visual order (top-right triggers and the dock strip). */
 export const WORKSPACE_DOCK_TABS = ['files', 'review', 'browser', 'inspector'] as const;
 
@@ -57,11 +59,8 @@ export const MAX_WORKSPACE_DOCK_WIDTH = 860;
 export const WORKSPACE_DOCK_WIDTH_STEP = 24;
 export const WORKSPACE_DOCK_WIDTH_STEP_LARGE = 64;
 /**
- * Space kept for the sidebar + transcript at desktop widths: the dock can never
- * grow past `viewport - 720px` (capped at 860px), so the transcript/composer
- * always keep ~500px beside the dock (1440 → 720px max, 1280 → 560px max,
- * 1101 → 381px max; 1600+ reaches the 860px ceiling). The transcript header
- * reflows via the `.workbench-shell` container query in workbench.css.
+ * Traditional desktop cap, before accounting for the width left by the
+ * sidebar and UI zoom. The measured column can narrow the dock further.
  */
 export const WORKSPACE_DOCK_VIEWPORT_RESERVE = 720;
 /** At or below this viewport width the dock is a full-workbench overlay (CSS). */
@@ -94,7 +93,7 @@ export function isWorkspaceDockTab(value: unknown): value is WorkspaceDockTab {
  * At/below the overlay breakpoint the dock is full width (CSS), so the stored
  * preference simply clamps to the absolute maximum there.
  */
-export function maxWorkspaceDockWidth(viewportWidth: number): number {
+export function maxWorkspaceDockWidth(viewportWidth: number, room?: number): number {
   if (!Number.isFinite(viewportWidth) || viewportWidth <= WORKSPACE_DOCK_OVERLAY_BREAKPOINT) {
     return MAX_WORKSPACE_DOCK_WIDTH;
   }
@@ -103,16 +102,17 @@ export function maxWorkspaceDockWidth(viewportWidth: number): number {
     Math.min(
       MAX_WORKSPACE_DOCK_WIDTH,
       Math.floor(viewportWidth - WORKSPACE_DOCK_VIEWPORT_RESERVE),
+      room !== undefined && Number.isFinite(room)
+        ? Math.floor(room) - SIDEBAR_MIN_WORKBENCH_WIDTH : MAX_WORKSPACE_DOCK_WIDTH,
     ),
   );
 }
 
 /** Clamp a width (finite, integer, min..max for this viewport); garbage → default. */
-export function clampWorkspaceDockWidth(width: number, viewportWidth = 1440): number {
-  if (!Number.isFinite(width)) return DEFAULT_WORKSPACE_DOCK_WIDTH;
+export function clampWorkspaceDockWidth(width: number, viewportWidth = 1440, room?: number): number {
   return Math.min(
-    maxWorkspaceDockWidth(viewportWidth),
-    Math.max(MIN_WORKSPACE_DOCK_WIDTH, Math.round(width)),
+    maxWorkspaceDockWidth(viewportWidth, room),
+    clampStoredWorkspaceDockWidth(width),
   );
 }
 
@@ -140,8 +140,10 @@ export function dragWorkspaceDockWidth(
   startClientX: number,
   clientX: number,
   viewportWidth = 1440,
+  room?: number,
+  scale = 1,
 ): number {
-  return clampWorkspaceDockWidth(startWidth + (startClientX - clientX), viewportWidth);
+  return clampWorkspaceDockWidth(startWidth + (startClientX - clientX) / scale, viewportWidth, room);
 }
 
 export type WorkspaceDockResizeKey = 'ArrowLeft' | 'ArrowRight' | 'Home' | 'End';
@@ -156,17 +158,18 @@ export function stepWorkspaceDockWidth(
   key: string,
   viewportWidth = 1440,
   largeStep = false,
+  room?: number,
 ): number | null {
   const step = largeStep ? WORKSPACE_DOCK_WIDTH_STEP_LARGE : WORKSPACE_DOCK_WIDTH_STEP;
   switch (key as WorkspaceDockResizeKey) {
     case 'ArrowLeft':
-      return clampWorkspaceDockWidth(width + step, viewportWidth);
+      return clampWorkspaceDockWidth(width + step, viewportWidth, room);
     case 'ArrowRight':
-      return clampWorkspaceDockWidth(width - step, viewportWidth);
+      return clampWorkspaceDockWidth(width - step, viewportWidth, room);
     case 'Home':
       return MIN_WORKSPACE_DOCK_WIDTH;
     case 'End':
-      return maxWorkspaceDockWidth(viewportWidth);
+      return maxWorkspaceDockWidth(viewportWidth, room);
     default:
       return null;
   }

@@ -165,7 +165,10 @@ describe('rewindBlocked', () => {
 describe('T36 copy', () => {
   it('uses the short explicit rewind confirmation wording', () => {
     expect(REWIND_CONFIRM.heading).toBe('Rewind to this message?');
-    expect(REWIND_CONFIRM.body).toBe('Later messages and their file changes will be removed.');
+    expect(REWIND_CONFIRM.body).toBe('This turn and all later messages will be removed.');
+    expect(REWIND_CONFIRM.footnote).toBe(
+      'Only the files listed here will change. Any current edits in those files may be lost. This cannot be undone.',
+    );
     expect(REWIND_CONFIRM.confirm).toBe('Rewind');
     expect(REWIND_CONFIRM.cancel).toBe('Cancel');
     expect(REWIND_CONFIRM.busy).toBe('Turn is running. Stop it first, then rewind.');
@@ -183,6 +186,8 @@ describe('T36 copy', () => {
       'Could not rewind: snapshot restore failed',
     );
     expect(rewindFailureMessage('   ')).toBe('Could not rewind.');
+    expect(rewindFailureMessage('Unknown path /private')).toBe('Could not rewind.');
+    expect(rewindFailureMessage(new Error('/private'))).toBe('Could not rewind.');
     expect(forkFailureMessage('message was not found')).toBe(
       'Could not fork from this message: message was not found',
     );

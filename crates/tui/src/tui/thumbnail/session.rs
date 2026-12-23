@@ -10,7 +10,11 @@ use crate::tui::{
 use opencode_core::image::{
     ALLOWED_IMAGE_TYPES, MAX_ENCODED_TOOL_IMAGE_LEN, MAX_TOOL_RESULT_IMAGES,
 };
-use std::{fmt, path::PathBuf, sync::Arc};
+use std::{
+    fmt,
+    path::PathBuf,
+    sync::{Arc, Weak},
+};
 use uuid::Uuid;
 
 // Tool bytes are retained for exact revalidation, at most four bounded
@@ -93,7 +97,7 @@ impl AppState {
 
 pub(in crate::tui) enum Status {
     Pending(Uuid),
-    Ready(Thumbnail),
+    Ready(Arc<Thumbnail>),
     Unavailable,
 }
 
@@ -208,7 +212,101 @@ impl SessionImages {
             .iter_mut()
             .find(|entry| matches!(entry.status, Status::Pending(id) if id == selection))
         {
-            entry.status = preview.map_or(Status::Unavailable, Status::Ready);
+            entry.status =
+                preview.map_or(Status::Unavailable, |image| Status::Ready(Arc::new(image)));
         }
+    }
+}
+
+// The row, call and visible label can change even if two tools returned
+// the same image. Bound retained text and never include it in Debug.
+#[derive(PartialEq)]
+enum Origin {
+    User(String),
+    Tool(Option<Uuid>, String, Option<String>),
+}
+
+fn origin(state: &AppState, source: Source) -> Option<Origin> {
+    match source {
+        Source::User(index) => {
+            let TranscriptEntry::User { text } = state.transcript.get(index)? else {
+                return None;
+            };
+            (text.len() <= 1024 && state.media_history.contains(index))
+                .then(|| Origin::User(text.clone()))
+        }
+        Source::Tool(index, image) => {
+            let TranscriptEntry::Tool(card) = state.transcript.get(index)? else {
+                return None;
+            };
+            let name = &card.images.get(image)?.name;
+            if card.is_error
+                || card.call_id.len() > 1024
+                || name.as_ref().is_some_and(|label| label.len() > 1024)
+            {
+                return None;
+            }
+            Some(Origin::Tool(
+                card.message_id,
+                card.call_id.clone(),
+                name.clone(),
+            ))
+        }
+        Source::Staged(_) => None,
+    }
+}
+
+/// Exact cells that contain visible pixels on an unobscured frame. A hit
+/// cannot retain an evicted thumbnail, and never reloads an attachment.
+pub(in crate::tui) struct Painted {
+    source: Source,
+    pixels: Weak<Thumbnail>,
+    origin: Origin,
+    cells: Vec<(u16, u16)>,
+}
+
+impl Painted {
+    pub(in crate::tui) fn new(
+        state: &AppState,
+        source: Source,
+        image: &Arc<Thumbnail>,
+        cells: Vec<(u16, u16)>,
+    ) -> Option<Self> {
+        if cells.is_empty() {
+            return None;
+        }
+        Some(Self {
+            source,
+            pixels: Arc::downgrade(image),
+            origin: origin(state, source)?,
+            cells,
+        })
+    }
+
+    pub(in crate::tui) fn contains(&self, point: (u16, u16)) -> bool {
+        self.cells.contains(&point)
+    }
+
+    pub(in crate::tui) fn same(&self, other: &Self) -> bool {
+        self.source == other.source
+            && self.pixels.ptr_eq(&other.pixels)
+            && self.origin == other.origin
+            && self.cells == other.cells
+    }
+
+    pub(in crate::tui) fn current(&self, state: &AppState) -> Option<(Source, Arc<Thumbnail>)> {
+        let cache = state.session_images.as_ref()?;
+        if !cache.current(state)
+            || !cache.visible.contains(&self.source)
+            || self.origin != origin(state, self.source)?
+        {
+            return None;
+        }
+        let Status::Ready(image) = cache.preview(state, self.source)? else {
+            return None;
+        };
+        self.pixels
+            .ptr_eq(&Arc::downgrade(image))
+            .then(|| (self.source, image.clone()))
     }
 }

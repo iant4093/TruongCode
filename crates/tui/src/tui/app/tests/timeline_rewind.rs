@@ -677,3 +677,49 @@ async fn live_prompt_receipts_never_cross_simultaneous_tabs_with_the_same_text()
     assert_eq!(provider.turn_requests().len(), 2);
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn prompt_click_keeps_fork_and_rewind_separate_and_stale_review_cannot_commit() {
+    let provider = MockAnthropic::start().await;
+    for mini in [true, false] {
+        let (f, mut host, rows) = fixture(&provider, mini, true).await;
+        let session = host.session_id;
+        super::selection::prompt_click(&mut host, "edit two").await;
+        assert_eq!(
+            host.state.visible_timeline_review().unwrap().source.message,
+            Some(rows[2].id)
+        );
+        let frame = draw(&mut host, 98, 22);
+        assert!(frame.contains("F Fork") && frame.contains("R Rewind"));
+        plain(&mut host, KeyCode::Char('f')).await;
+        assert!(host.awaiting_confirmation_frame());
+        assert!(draw(&mut host, 98, 22).contains("Ctrl+Y Fork"));
+        plain(&mut host, KeyCode::Esc).await;
+        assert!(host.awaiting_confirmation_frame());
+        assert!(draw(&mut host, 98, 22).contains("R Rewind"));
+        plain(&mut host, KeyCode::Char('r')).await;
+        let result = reply(&mut host).await;
+        host.handle_background(result).await;
+        assert!(host.awaiting_confirmation_frame());
+        confirm(&mut host).await;
+        assert_eq!(stored(&host), rows);
+        let frame = draw(&mut host, 98, 22);
+        assert!(frame.contains("2 file paths") && frame.contains("Ctrl+R Rewind"));
+        host.runtime.repository.save_message(&rows[2]).unwrap();
+        confirm(&mut host).await;
+        assert_eq!(stored(&host), rows);
+        assert_eq!(host.runtime.repository.list_sessions().unwrap().len(), 1);
+        assert_eq!(host.session_id, session);
+        assert!(host.state.composer.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(f.workspace.join(PATH)).unwrap(),
+            "edited"
+        );
+        assert_eq!(
+            std::fs::read_to_string(f.workspace.join("new.txt")).unwrap(),
+            "created"
+        );
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

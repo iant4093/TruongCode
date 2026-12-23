@@ -186,6 +186,79 @@ it('restores a compact draft, expands and copies every character without moving 
   expect(send()).toHaveLength(0);
 });
 
+it('reveals a compact preview and its returning trigger without scrolling the draft', async () => {
+  await mount();
+  await edit('keep this draft');
+  field().setSelectionRange(5, 9, 'backward');
+  expect(await dispatch('paste', clipboard(large))).toBe(true);
+  const list = get('.composer-staged');
+  const button = get('.composer-context-button');
+  const outer = get('.workbench-viewport');
+  Object.defineProperties(list, {
+    clientHeight: { value: 40 }, scrollHeight: { value: 220 }, currentCSSZoom: { value: 1.2 },
+  });
+  const bounds = Element.prototype.getBoundingClientRect;
+  vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
+    if (this === list) return new DOMRect(0, 80, 320, 48);
+    if (this === button) return new DOMRect(0, 80 - list.scrollTop * 1.2, 120, 24);
+    if (this.matches('.composer-context-preview pre')) {
+      return new DOMRect(0, 200 - list.scrollTop * 1.2, 300, 24);
+    }
+    return bounds.call(this);
+  });
+  outer.scrollTop = 14;
+  field().scrollTop = 23;
+  await click('.composer-context-button');
+  const preview = get('.composer-context-preview pre');
+  expect(document.activeElement).toBe(preview);
+  expect(list.scrollTop).toBeCloseTo(80);
+  await act(async () => {
+    preview.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  });
+  expect(document.activeElement).toBe(button);
+  expect(list.scrollTop).toBeCloseTo(0);
+  expect(outer.scrollTop).toBe(14);
+  expect(field().scrollTop).toBe(23);
+  expect(field().value).toBe('keep this draft');
+  expect([field().selectionStart, field().selectionEnd, field().selectionDirection]).toEqual([5, 9, 'backward']);
+  expect(send()).toEqual([]);
+});
+
+it('fits completions to a zoomed chat and scrolls only their list on keyboard navigation', async () => {
+  await mount();
+  const wrap = get('.composer-wrap');
+  const viewport = wrap.closest('.new-thread-stage, .workbench-viewport, .content-viewport')!;
+  Object.defineProperty(wrap, 'currentCSSZoom', { value: 1.2 });
+  const size = vi.spyOn(wrap, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 158, 360, 112));
+  vi.spyOn(viewport, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 50, 400, 240));
+  await edit('/');
+  const popup = get('.composer-popup');
+  expect(popup.style.maxHeight).toBe('80px');
+  Object.defineProperties(popup, {
+    clientHeight: { value: 80 }, scrollHeight: { value: 420 }, currentCSSZoom: { value: 1.2 },
+  });
+  vi.spyOn(popup, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 54, 360, 96));
+  const choices = popup.querySelectorAll<HTMLElement>('[role="option"]');
+  const last = choices[choices.length - 1]!;
+  vi.spyOn(last, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 522, 360, 36));
+  await key('ArrowUp');
+  expect(last.getAttribute('aria-selected')).toBe('true');
+  expect(field().getAttribute('aria-activedescendant')).toBe(last.id);
+  expect(popup.scrollTop).toBeCloseTo(340);
+  vi.spyOn(choices[0]!, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, -354, 360, 36));
+  await key('ArrowDown');
+  expect(popup.scrollTop).toBeCloseTo(0);
+  size.mockReturnValue(new DOMRect(0, 122, 360, 112));
+  await act(async () => { window.dispatchEvent(new Event('resize')); });
+  expect(popup.style.maxHeight).toBe('50px');
+  expect(viewport.scrollTop).toBe(0);
+  await key('Escape');
+  expect(get('.composer-popup')).toBeNull();
+  expect(document.activeElement).toBe(field());
+  expect(field().value).toBe('/');
+  expect(send()).toEqual([]);
+});
+
 it.each([[0, 0], [5, 9], [12, 12]])('reviews and reverses oversized paste at [%i,%i]', async (start, end) => {
   await mount();
   const value = 'left KEEP 🪴';

@@ -7,9 +7,9 @@ import type { TurnView } from './ledger';
 /** Copy for the destructive rewind confirmation (short, explicit, accessible). */
 export const REWIND_CONFIRM = {
   heading: 'Rewind to this message?',
-  body: 'Later messages and their file changes will be removed.',
+  body: 'This turn and all later messages will be removed.',
   footnote:
-    'The workspace is restored to how it was at the start of this turn. This cannot be undone.',
+    'Only the files listed here will change. Any current edits in those files may be lost. This cannot be undone.',
   confirm: 'Rewind',
   cancel: 'Cancel',
   busy: 'Turn is running. Stop it first, then rewind.',
@@ -93,10 +93,21 @@ export function rewindBlocked(options: {
   );
 }
 
-/** Error copy shown inline in the confirm modal and as the failure toast. */
-export function rewindFailureMessage(reason: string): string {
-  const trimmed = reason.trim();
-  return trimmed.length > 0 ? `Could not rewind: ${trimmed}` : 'Could not rewind.';
+export const REWIND_CHANGED = 'The chat, files or permissions changed. Review the rewind again.';
+export const REWIND_QUEUE = 'Finish or clear this chat’s queued follow-ups before rewinding.';
+export const REWIND_RECOVERY =
+  'Some files could not be restored. Keep the recovery folder in the workspace and check the files before trying again.';
+
+const rewindErrors = new Set([
+  REWIND_CHANGED, REWIND_BUSY_MESSAGE, REWIND_WORKSPACE_BUSY_MESSAGE, REWIND_RECOVERY,
+  'Close running terminals and jobs in this workspace before rewinding files.',
+  'Rewind is unavailable for one or more protected files.',
+]);
+
+/** Storage and IPC errors may contain private paths or message content. */
+export function rewindFailureMessage(reason: unknown): string {
+  if (reason === 'snapshot restore failed') return 'Could not rewind: snapshot restore failed';
+  return typeof reason === 'string' && rewindErrors.has(reason) ? reason : 'Could not rewind.';
 }
 
 /** Error copy for a failed fork-from-here. */

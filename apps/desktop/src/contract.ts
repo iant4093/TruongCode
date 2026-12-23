@@ -2307,6 +2307,13 @@ export interface CompactionOverview {
   model_available: boolean;
 }
 
+/** Configured routes only. Never receive launch commands or initialization options. */
+export interface LanguageServerRoute {
+  id: string;
+  extensions: string[];
+  disabled: boolean;
+}
+
 /** Settings overview returned by `get_settings_overview` / `set_permission` / MCP mutations. */
 export interface SettingsOverview {
   /** Opaque native revision of the global permissions. Absent on older hosts. */
@@ -2342,6 +2349,12 @@ export interface SettingsOverview {
   google_decisions?: boolean;
   google_decisions_blocked?: boolean;
   google_decisions_workspace?: string;
+  /** Global choice before a project veto or an empty server set. */
+  lsp_navigation?: boolean;
+  lsp_navigation_workspace?: string;
+  lsp_navigation_blocked?: boolean;
+  lsp_navigation_locked?: boolean;
+  language_servers?: LanguageServerRoute[];
   /** Explicit global preferences and the active project's restrictions. */
   anthropic_thinking_titles?: boolean;
   thinking_titles_blocked?: boolean;
@@ -2944,6 +2957,10 @@ export function setOpenaiDecisions(enabled: boolean): Promise<SettingsOverview> 
 
 export type LocalFeature = 'anthropic_thinking_titles' | 'mcp_app_views';
 
+export function setLspNavigation(workspacePath: string, enabled: boolean): Promise<SettingsOverview> {
+  return invoke<SettingsOverview>('set_lsp_navigation', { workspacePath, enabled });
+}
+
 export function setCompatibleSkills(workspacePath: string, enabled: boolean): Promise<SettingsOverview> {
   return invoke<SettingsOverview>('set_compatible_skills', { workspacePath, enabled });
 }
@@ -3297,19 +3314,32 @@ export function forkSessionFromMessage(
   return invoke<WorkspaceSnapshot>('fork_session_from_message', { sessionId, messageId });
 }
 
-/**
- * T36: rewind the active session to the start of the turn that contains
- * `messageId` — removes that turn and every later message, restores the
- * workspace to the matching pre-edit snapshot and prunes the removed span's
- * snapshot rows. The host refuses while a turn is running, for a non-active
- * session and for unknown/foreign messages; resolves with the refreshed
- * snapshot carrying the truncated transcript.
- */
+export type RewindAction = 'restore' | 'recreate' | 'remove' | 'absent';
+
+export interface SessionRewindPreview {
+  ticket: string;
+  removed_messages: number;
+  files: { path: string; action: RewindAction }[];
+}
+
+/** A review carries the exact saved row count and visible project-relative
+ * paths. File contents, snapshots and messages stay in the host. */
+export function prepareSessionRewind(
+  sessionId: string, messageId: string, expectedWorkspace: string,
+): Promise<SessionRewindPreview> {
+  return invoke<SessionRewindPreview>('prepare_session_rewind', { sessionId, messageId, expectedWorkspace });
+}
+
+export function discardSessionRewind(ticket: string): Promise<void> {
+  return invoke<void>('discard_session_rewind', { ticket });
+}
+
+/** Remove this turn and all later history, restoring only the reviewed
+ * paths. The host rechecks ownership and consumes the single-use ticket. */
 export function rewindSessionToMessage(
-  sessionId: string,
-  messageId: string,
+  sessionId: string, messageId: string, ticket: string,
 ): Promise<WorkspaceSnapshot> {
-  return invoke<WorkspaceSnapshot>('rewind_session_to_message', { sessionId, messageId });
+  return invoke<WorkspaceSnapshot>('rewind_session_to_message', { sessionId, messageId, ticket });
 }
 
 /** Metadata only. The exact members of a deletion and their ownership

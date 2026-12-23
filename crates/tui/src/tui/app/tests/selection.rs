@@ -443,3 +443,322 @@ async fn markdown_tables_select_only_painted_cells_and_discard_stale_ranges() {
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+async fn saved_prompt_fixture(
+    provider: &MockAnthropic,
+    mini: bool,
+    text: &str,
+) -> (TuiFixture, Host, opencode_core::Message) {
+    use opencode_core::{Message, Role};
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let id = host.session_id;
+    let now = opencode_core::now_millis();
+    let saved = Message::text(id, Role::User, text, now);
+    let rows = [
+        Message::text(id, Role::User, "OMITTED_PROMPT", now - 2),
+        Message::text(id, Role::Assistant, "OMITTED_REPLY", now - 1),
+        saved.clone(),
+        Message::text(id, Role::Assistant, "INTERLEAVED_REPLY", now + 1),
+        Message::text(id, Role::User, text, now + 2),
+    ];
+    for row in &rows {
+        host.runtime.repository.append_message(row).unwrap();
+    }
+    let owner = host.runtime.repository.get_session(id).unwrap().unwrap();
+    host.state.mini_replay = mini.then_some(3);
+    host.state.begin_session(&owner, &rows);
+    host.state.view.fold_prompts = false;
+    (fixture, host, saved)
+}
+
+pub(super) async fn prompt_click(host: &mut Host, needle: &str) {
+    let point = at(&paint(host, 98), needle);
+    assert!(host.handle_terminal_event(mouse(Down(Left), point)).await);
+    paint(host, 98);
+    assert!(host.handle_terminal_event(mouse(Up(Left), point)).await);
+}
+
+#[tokio::test]
+async fn prompt_click_opens_exact_earlier_message_with_fresh_actions_and_preserves_draft() {
+    let provider = MockAnthropic::start().await;
+    for mini in [true, false] {
+        let text = "review source 東京";
+        let (_fixture, mut host, saved) = saved_prompt_fixture(&provider, mini, text).await;
+        host.state.composer.set_text("keep this draft");
+        host.state.composer.move_left();
+        let cursor = host.state.composer.cursor();
+        let index = host.state.prompt_times[&saved.id].0;
+        if mini {
+            assert_eq!(index, 0);
+            assert!(!format!("{:?}", paint(&mut host, 98)).contains("OMITTED_PROMPT"));
+        } else {
+            assert_eq!(index, 2);
+        }
+        prompt_click(&mut host, "review").await;
+        assert!(host.awaiting_confirmation_frame());
+        let review = host.state.visible_timeline_review().unwrap();
+        assert_eq!(review.source.index, index);
+        assert_eq!(review.source.message, Some(saved.id));
+        assert!(!review.visible && review.fork.is_none() && review.rewind.is_none());
+        let copy = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
+        let mut sent = None;
+        assert!(
+            host.timeline_from_key(copy, async |_| panic!("unpainted clipboard"))
+                .await
+        );
+        for key in ['f', 'r', 'j'] {
+            host.handle_terminal_event(Event::Key(KeyEvent::new(
+                KeyCode::Char(key),
+                KeyModifiers::NONE,
+            )))
+            .await;
+        }
+        let review = host.state.visible_timeline_review().unwrap();
+        assert!(!review.visible && review.fork.is_none() && review.rewind.is_none());
+        let mut terminal = Terminal::new(TestBackend::new(44, 8)).unwrap();
+        let painted = terminal
+            .draw(|f| render::draw_interactive(f, &mut host.state))
+            .unwrap();
+        let mut frame = String::new();
+        for y in 0..painted.area.height {
+            let mut x = 0;
+            while x < painted.area.width {
+                let symbol = painted.buffer[(x, y)].symbol();
+                let advance = ratatui::text::Span::raw(symbol).width().max(1) as u16;
+                for filler in 1..advance {
+                    assert_eq!(painted.buffer[(x + filler, y)].symbol(), " ");
+                }
+                frame.push_str(symbol);
+                x += advance;
+            }
+            frame.push('\n');
+        }
+        for marker in [
+            "Timeline · Prompt",
+            text,
+            "Ctrl+Y Copy",
+            "F Fork",
+            "R Rewind",
+            "J Jump",
+        ] {
+            assert!(frame.contains(marker), "{marker}: {frame}");
+        }
+        for hidden in ["INTERLEAVED_REPLY", "OMITTED_PROMPT", "keep this draft"] {
+            assert!(!frame.contains(hidden), "{frame}");
+        }
+        assert!(!host.awaiting_confirmation_frame());
+        assert!(
+            host.timeline_from_key(copy, async |payload| {
+                assert!(sent.replace(payload.to_owned()).is_none());
+                Ok("Copied")
+            })
+            .await
+        );
+        assert_eq!(sent.as_deref(), Some(text));
+        assert!(host.state.overlay.is_none());
+        prompt_click(&mut host, "review").await;
+        paint(&mut host, 98);
+        host.handle_terminal_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)))
+            .await;
+        assert!(
+            matches!(&host.state.overlay,Overlay::Navigation{matches,selected,..} if matches.get(*selected)==Some(&index))
+        );
+        host.handle_terminal_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)))
+            .await;
+        assert!(host.state.overlay.is_none());
+        prompt_click(&mut host, "review").await;
+        paint(&mut host, 98);
+        host.handle_terminal_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('j'),
+            KeyModifiers::NONE,
+        )))
+        .await;
+        assert_eq!(host.state.pending_jump, Some(index));
+        assert!(host.state.overlay.is_none());
+        assert_eq!(host.state.composer.text(), "keep this draft");
+        assert_eq!(host.state.composer.cursor(), cursor);
+        assert_eq!(
+            host.runtime
+                .repository
+                .load_messages(host.session_id)
+                .unwrap()
+                .len(),
+            5
+        );
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn prompt_click_requires_same_owner_and_visible_gesture_without_links_or_drags() {
+    let provider = MockAnthropic::start().await;
+    for case in [
+        "link",
+        "moved",
+        "drag back",
+        "modified",
+        "no paint",
+        "reflow",
+        "resize",
+        "physical resize",
+        "scroll",
+        "busy",
+        "permission",
+        "archived",
+        "same id rewrite",
+        "changed bytes",
+        "stale time",
+        "unverified",
+        "partial",
+        "same text new id",
+        "epoch",
+        "assistant",
+        "other workspace",
+        "other session",
+        "capture off",
+        "hidden",
+    ] {
+        let (fixture, mut host, mut saved) =
+            saved_prompt_fixture(&provider, true, "check https://example.invalid/docs now").await;
+        let index = host.state.prompt_times[&saved.id].0;
+        let needle = match case {
+            "link" => "invalid",
+            "assistant" => "INTERLEAVED",
+            _ => "check",
+        };
+        let point = at(&paint(&mut host, 98), needle);
+        let adjacent = (point.0 + 1, point.1);
+        assert!(event(&mut host, mouse(Down(Left), point)).await.is_none());
+        if case != "no paint" {
+            paint(&mut host, 98);
+        }
+        let mut release = mouse(Up(Left), point);
+        match case {
+            "moved" => {
+                event(&mut host, mouse(MouseEventKind::Moved, adjacent)).await;
+            }
+            "drag back" => {
+                event(&mut host, mouse(Drag(Left), adjacent)).await;
+                paint(&mut host, 98);
+                event(&mut host, mouse(Drag(Left), point)).await;
+                paint(&mut host, 98);
+            }
+            "modified" => {
+                if let Event::Mouse(mouse) = &mut release {
+                    mouse.modifiers = KeyModifiers::ALT;
+                }
+            }
+            "reflow" => {
+                paint(&mut host, 61);
+            }
+            "resize" => {
+                host.handle_terminal_event(Event::Resize(60, 12)).await;
+            }
+            "physical resize" => assert!(host
+                .state
+                .selection
+                .moved_screen(ratatui::layout::Size::new(98, 25))),
+            "scroll" => host.state.scroll_back += 1,
+            "busy" => host.state.busy = true,
+            "permission" => host.state.present_permission(PermissionRequest {
+                id: Uuid::new_v4(),
+                session_id: host.session_id,
+                action: PermissionAction::Read,
+                target: "held".into(),
+                description: None,
+            }),
+            "archived" => host
+                .runtime
+                .repository
+                .set_session_archived(host.session_id, true)
+                .unwrap(),
+            "same id rewrite" => {
+                saved.parts = vec![opencode_core::MessagePart::Text {
+                    text: "different prompt".into(),
+                }];
+                host.runtime.repository.save_message(&saved).unwrap();
+            }
+            "changed bytes" => host.state.transcript[index] = user("replacement"),
+            "stale time" => host.state.prompt_times.get_mut(&saved.id).unwrap().1 += 1,
+            "unverified" => {
+                host.state.prompt_times.remove(&saved.id);
+            }
+            "partial" => {
+                host.state.partial_prompts.insert(index);
+            }
+            "same text new id" => {
+                let id = host.state.prompt_rows[&(index + 2)];
+                host.state.prompt_rows.insert(index, id);
+                host.state
+                    .prompt_times
+                    .insert(id, (index, saved.created_at + 2));
+                host.state.prompt_rows.remove(&(index + 2));
+            }
+            "epoch" => host.state.transcript_epoch += 1,
+            "other workspace" => host.state.workspace_root = fixture.workspace.join("other"),
+            "other session" => host.state.session_id = Some(Uuid::new_v4()),
+            "capture off" => host.state.view.mouse_capture = false,
+            "hidden" => host.active_job = Some(3),
+            "link" | "assistant" | "no paint" => {}
+            _ => unreachable!(),
+        }
+        assert!(event(&mut host, release).await.is_none(), "{case}");
+        assert!(host.state.timeline_menu().is_none(), "{case}");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn prompt_click_keeps_copy_on_select_for_a_real_drag_only() {
+    let provider = MockAnthropic::start().await;
+    let (_fixture, mut host, _) =
+        saved_prompt_fixture(&provider, false, "check this message").await;
+    host.state.view.copy_on_select = true;
+    let point = at(&paint(&mut host, 90), "check");
+    let end = (point.0 + 4, point.1);
+    drag(&mut host, 90, point, end).await;
+    assert_eq!(
+        event(&mut host, mouse(Up(Left), end)).await.as_deref(),
+        Some("check")
+    );
+    assert!(host.state.overlay.is_none());
+    let point = at(&paint(&mut host, 90), "check");
+    assert!(event(&mut host, mouse(Down(Left), point)).await.is_none());
+    paint(&mut host, 90);
+    assert!(event(&mut host, mouse(Up(Left), point)).await.is_none());
+    assert!(host.state.visible_timeline_review().is_some());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn prompt_click_never_previews_protected_generated_or_shell_text() {
+    let provider = MockAnthropic::start().await;
+    for text in [
+        "test-value-123",
+        "token=FAKE_KEY",
+        "<background-result>details</background-result>",
+        "!echo status",
+        "/new",
+    ] {
+        let (_fixture, mut host, _) = saved_prompt_fixture(&provider, true, text).await;
+        host.secret_store
+            .set(
+                &host.runtime.workspace_root,
+                "EXTRA_API_KEY",
+                "test-value-123",
+                EnvSecretScope::Project,
+            )
+            .unwrap();
+        let point = at(&paint(&mut host, 98), text);
+        event(&mut host, mouse(Down(Left), point)).await;
+        paint(&mut host, 98);
+        assert!(event(&mut host, mouse(Up(Left), point)).await.is_none());
+        assert!(host.state.overlay.is_none());
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

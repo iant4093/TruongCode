@@ -623,6 +623,19 @@ pub struct SettingsOverview {
     /// commands, arguments or environment values cross the IPC boundary.
     #[serde(default)]
     pub format_on_edit: bool,
+    /// Trusted opt-in, before project opt-outs. Absent on offline or stale overviews.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lsp_navigation: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lsp_navigation_workspace: Option<String>,
+    /// Project veto or no enabled language routes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lsp_navigation_blocked: Option<bool>,
+    /// Do not replace a disabled LSP config or a custom server named tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lsp_navigation_locked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language_servers: Option<Vec<opencode_integrations::lsp::LanguageServerRoute>>,
     /// Whether the model can save versioned files in a local chat.
     pub local_artifacts: bool,
     /// Global user preference, independent of this workspace's veto.

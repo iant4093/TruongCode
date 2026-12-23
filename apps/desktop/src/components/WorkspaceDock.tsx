@@ -40,6 +40,7 @@ import {
   writeWorkspaceDockWidth,
   type WorkspaceDockTab,
 } from '../lib/workspaceDock';
+import { useWorkspaceDockLayout } from '../lib/workspaceDockLayout';
 
 const TAB_ICONS: Record<WorkspaceDockTab, typeof FolderTree> = {
   files: FolderTree,
@@ -72,12 +73,6 @@ export interface WorkspaceDockProps {
   children: ReactNode;
 }
 
-function currentViewportWidth(): number {
-  return typeof window === 'undefined' || !Number.isFinite(window.innerWidth)
-    ? 1440
-    : window.innerWidth;
-}
-
 export function WorkspaceDock({
   open,
   tab,
@@ -96,32 +91,16 @@ export function WorkspaceDock({
   // dock chrome and updates the shared CSS var directly — the transcript never
   // re-renders while the user resizes. The value is persisted on commit.
   const [width, setWidth] = useState<number>(() => readWorkspaceDockWidth());
-  const [viewportWidth, setViewportWidth] = useState<number>(() => currentViewportWidth());
+  const [dragWidth, setDragWidth] = useState<number | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
-  const widthRef = useRef(width);
-  const effectiveWidth = clampWorkspaceDockWidth(width, viewportWidth);
-  const effectiveWidthRef = useRef(effectiveWidth);
-  effectiveWidthRef.current = effectiveWidth;
-  const viewportWidthRef = useRef(viewportWidth);
-  viewportWidthRef.current = viewportWidth;
+  const { viewport, room, scale } = useWorkspaceDockLayout(rootRef, 'dock');
+  const effectiveWidth = clampWorkspaceDockWidth(dragWidth ?? width, viewport, room);
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const tabRefs = useRef(new Map<WorkspaceDockTab, HTMLButtonElement>());
 
   const commitWidth = useCallback((next: number) => {
-    const clamped = clampWorkspaceDockWidth(next, viewportWidthRef.current);
-    widthRef.current = clamped;
-    setWidth(clamped);
-    writeWorkspaceDockWidth(clamped);
-  }, []);
-
-  // Track the viewport so the effective width (and the separator's max) stays
-  // inside the window; a stored preference is never overwritten just because
-  // the window got smaller — it comes back when there is room again.
-  useEffect(() => {
-    if (typeof window === 'undefined') return undefined;
-    const onResize = () => setViewportWidth(currentViewportWidth());
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
+    setWidth(next);
+    writeWorkspaceDockWidth(next);
   }, []);
 
   // Opening the dock from outside (top-right trigger / shortcut / palette /
@@ -160,20 +139,21 @@ export function WorkspaceDock({
     };
   }, [effectiveWidth]);
 
-  // Abort a drag if the dock unmounts mid-pointer (e.g. leaving the workbench).
-  useEffect(() => () => dragCleanupRef.current?.(), []);
+  // A live gesture belongs to one layout. A changed scale, narrower column
+  // or overlay cancels it before another pointer event can write a width.
+  useLayoutEffect(() => () => dragCleanupRef.current?.(), [open, expanded, viewport, room, scale]);
 
   const beginResize = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (event.button !== undefined && event.button !== 0) return;
+    if ((event.button !== undefined && event.button !== 0) || dragCleanupRef.current || event.isPrimary === false) return;
     event.preventDefault();
     event.stopPropagation();
-    dragCleanupRef.current?.();
     const root = rootRef.current;
     const host = root?.closest<HTMLElement>('.workspace-body') ?? root?.parentElement ?? null;
     const handle = event.currentTarget;
     const pointerId = event.pointerId;
     const startX = event.clientX;
-    const startWidth = effectiveWidthRef.current;
+    const startWidth = effectiveWidth;
+    let currentWidth = startWidth;
     host?.classList.add('is-dock-resizing');
     try {
       handle.setPointerCapture?.(pointerId);
@@ -184,6 +164,7 @@ export function WorkspaceDock({
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', finish);
       window.removeEventListener('pointercancel', finish);
+      handle.removeEventListener('lostpointercapture', finish);
       host?.classList.remove('is-dock-resizing');
       try {
         if (pointerId !== undefined) handle.releasePointerCapture?.(pointerId);
@@ -191,47 +172,52 @@ export function WorkspaceDock({
         // Already released / not captured.
       }
       dragCleanupRef.current = null;
+      setDragWidth(null);
     };
     const onMove = (moveEvent: PointerEvent) => {
+      if (moveEvent.pointerId !== pointerId) return;
       const next = dragWorkspaceDockWidth(
         startWidth,
         startX,
         moveEvent.clientX,
-        viewportWidthRef.current,
+        viewport, room, scale,
       );
-      widthRef.current = next;
-      setWidth((current) => (current === next ? current : next));
+      currentWidth = next;
+      setDragWidth(next);
       // Zero-latency feedback: the var is what moves both the dock and the
       // workbench margin, before React commits the new state.
       host?.style.setProperty('--workspace-dock-width', `${next}px`);
     };
-    const finish = () => {
+    const finish = (event: PointerEvent) => {
+      if (event.pointerId !== pointerId) return;
       cleanup();
-      host?.style.setProperty('--workspace-dock-width', `${widthRef.current}px`);
-      writeWorkspaceDockWidth(widthRef.current);
+      if (event.type === 'pointerup' && currentWidth !== startWidth) commitWidth(currentWidth);
+      else host?.style.setProperty('--workspace-dock-width', `${startWidth}px`);
     };
     dragCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', finish);
     window.addEventListener('pointercancel', finish);
+    handle.addEventListener('lostpointercapture', finish);
   };
 
   const onResizerKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    if (event.metaKey || event.ctrlKey || event.altKey || dragCleanupRef.current) return;
     const next = stepWorkspaceDockWidth(
-      effectiveWidthRef.current,
+      effectiveWidth,
       event.key,
-      viewportWidthRef.current,
+      viewport,
       event.shiftKey,
+      room,
     );
     if (next === null) return;
     event.preventDefault();
     event.stopPropagation();
-    commitWidth(next);
+    if (next !== effectiveWidth) commitWidth(next);
   };
 
   const activeTab = open ? tab : null;
-  const maxWidth = maxWorkspaceDockWidth(viewportWidth);
+  const maxWidth = maxWorkspaceDockWidth(viewport, room);
 
   const onTabKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>, current: WorkspaceDockTab) => {
     if (event.metaKey || event.ctrlKey || event.altKey) return;

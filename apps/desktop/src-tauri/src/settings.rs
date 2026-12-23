@@ -21,6 +21,7 @@
 //! * none of these writes ever touch project config.
 
 pub(crate) mod compaction;
+pub(crate) mod language_servers;
 pub(crate) mod references;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -1596,6 +1597,11 @@ pub fn build_settings_overview(config_path: &Path, table: &toml::Table) -> Setti
     SettingsOverview {
         permission_revision: None,
         compaction: None,
+        lsp_navigation: None,
+        lsp_navigation_workspace: None,
+        lsp_navigation_blocked: None,
+        lsp_navigation_locked: None,
+        language_servers: None,
         config_path: config_path.display().to_string(),
         title_model: title_model_setting(table),
         auto_resume: auto_resume_setting(table),

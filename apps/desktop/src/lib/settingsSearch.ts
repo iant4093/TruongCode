@@ -14,6 +14,7 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
     ['Follow-up behavior', 'composer steer queue follow up messages'],
     ['Submit question answers with', 'enter keyboard return shortcut'],
     ['Spellcheck', 'spelling editor'],
+    ['Language server navigation', 'lsp tool language servers editor files outline symbols go to definition source project trusted routes extensions'],
     ['Format on edit', 'formatter auto format after changes rustfmt prettier gofmt ruff'],
     ['OpenAI classifications', 'decisions gpt-6 luna classify tool billed permission'],
     ['Google classifications', 'google_decisions Gemini Decision 2 1 classify tool billed permission subagent'],
@@ -118,11 +119,12 @@ const catalog = SETTINGS_TABS.flatMap(({ id, label: group }) =>
 );
 
 /** Keep each tab together and put exact label hits ahead of keyword hits. */
-export function searchSettings(raw: string): SettingHit[][] {
+export function searchSettings(raw: string, showLanguageServers = false): SettingHit[][] {
   const query = normalize(raw);
   if (!query) return [];
   const words = query.split(' ');
   const matches = catalog.filter(({ fields, hit }) =>
+    (hit.label !== 'Language server navigation' || showLanguageServers) &&
     (hit.label !== 'Close to tray' || trayAvailable()) && words.every((word) => fields.includes(word)),
   );
   const rank = (name: string) => name === query ? 0 : name.startsWith(query) ? 1 : name.includes(query) ? 2 : 3;
@@ -138,13 +140,13 @@ export function searchSettings(raw: string): SettingHit[][] {
 
 /** The switcher offers up to five static pages or sections. Include the page
  * itself when its title matches, even if it has many individual controls. */
-export function paletteSettings(raw: string): SettingHit[] {
+export function paletteSettings(raw: string, showLanguageServers = false): SettingHit[] {
   const query = normalize(raw).replace(/^settings /, '');
   if (!query) return [];
   const pages = SETTINGS_TABS
     .filter(({ label }) => normalize(label).includes(query))
     .map(({ id, label }) => ({ tab: id, label, group: label }));
-  const sections = searchSettings(query).flat().filter((section) =>
+  const sections = searchSettings(query, showLanguageServers).flat().filter((section) =>
     !pages.some((page) => page.tab === section.tab && page.label === section.label));
   const rank = ({ label }: SettingHit) => {
     const name = normalize(label);

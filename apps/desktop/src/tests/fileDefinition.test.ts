@@ -34,7 +34,7 @@ it('requires a bounded visible project label on this platform and rejects protec
     for (const value of ['.env', '.git/a.rs', '.secrets/a', '../private', 'src/../a.rs', 'src/./a.rs',
       'x//a', 'x/ y/a', 'x/other. /file', 'x/foo.', 'x/cred.PEM.js', 'x/AUTH.YML', 'Lpt7.rs',
       '/absolute', 'C:/Other/a.rs', 'file://foo', 's:1:2', 'x\\evil', 'a\u202e.rs', 'a\u0000b', 'X\uFFFD',
-      'foo/node_modules/index.ts', 'f.docx', 'PDF.Pdf', 'x/known_hosts', '皮'.repeat(1400), 'a/'.repeat(128) + 'b']) {
+      'foo/node_modules/index.ts', 'f.docx', 'PDF.Pdf', 'table.xlsx', 'work.ods', 'x/known_hosts', '皮'.repeat(1400), 'a/'.repeat(128) + 'b']) {
       expect(definitionPath(project, value), value).toBe(false);
     }
   }

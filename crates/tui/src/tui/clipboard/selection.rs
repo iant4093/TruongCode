@@ -7,16 +7,19 @@ mod text;
 use super::{Guard, MAX_BYTES, PRIVATE};
 use crate::tui::{
     display::TranscriptDisplay,
+    find::timeline::Source,
+    media,
     state::{AppState, TranscriptEntry},
+    thumbnail::{session::Painted, Thumbnail},
 };
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
 use ratatui::{
-    layout::Rect,
+    layout::{Rect, Size},
     style::{Modifier, Style},
     text::{Line, Span},
     Frame,
 };
-use std::{fmt, path::PathBuf};
+use std::{fmt, path::PathBuf, sync::Arc};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -29,6 +32,7 @@ const STALE: &str = "Select text in the current chat again.";
 struct Row {
     entry: usize,
     reply: Option<Uuid>,
+    prompt: Option<(Uuid, i64)>,
     code: bool,
     line: usize,
     y: u16,
@@ -45,7 +49,30 @@ struct Hit {
     to: usize,
 }
 
+fn saved_prompt(state: &AppState, entry: usize) -> Option<(Uuid, i64)> {
+    let id = *state.prompt_rows.get(&entry)?;
+    let (row, created) = *state.prompt_times.get(&id)?;
+    (row == entry && !id.is_nil() && !state.partial_prompts.contains(&entry))
+        .then_some((id, created))
+}
+
 impl Row {
+    // Leave links to the terminal. The clicked piece can be just one
+    // soft-wrapped fragment of the URL, without the scheme in this row.
+    fn link(&self, hit: Hit, raw: &str) -> bool {
+        let left = self.text[..hit.from]
+            .trim_end_matches(|c: char| !c.is_whitespace())
+            .len();
+        let right = self.text[hit.to..]
+            .find(char::is_whitespace)
+            .map_or(self.text.len(), |n| n + hit.to);
+        let fragment = &self.text[left..right];
+        raw.split_whitespace().any(|part| {
+            (part.contains("://") || part.contains("www.") || part.contains("mailto:"))
+                && part.contains(fragment)
+        })
+    }
+
     fn hit(&self, row: usize, column: u16) -> Option<Hit> {
         let mut x = self.x;
         let mut from = 0;
@@ -178,6 +205,7 @@ impl Projection {
             rows.push(Row {
                 entry: index,
                 reply,
+                prompt: saved_prompt(state, index),
                 code,
                 line: body,
                 y: area.y + y as u16,
@@ -223,6 +251,7 @@ struct Gesture {
     end: Hit,
     released: bool,
     painted: bool,
+    moved: bool,
     raw: Zeroizing<String>,
 }
 
@@ -236,10 +265,19 @@ impl Gesture {
     }
 }
 
+struct ImagePress {
+    index: usize,
+    point: (u16, u16),
+    painted: bool,
+}
+
 #[derive(Default)]
 pub(in crate::tui) struct Selection {
     map: Option<Projection>,
     gesture: Option<Gesture>,
+    screen: Option<Size>,
+    images: Vec<Painted>,
+    image_press: Option<ImagePress>,
 }
 
 impl fmt::Debug for Selection {
@@ -254,6 +292,8 @@ pub(in crate::tui) enum Action {
     Skip,
     Changed,
     Copy,
+    Prompt(Source, i64),
+    Image(media::Source, Arc<Thumbnail>),
 }
 
 fn source<'a>(state: &'a AppState, row: &Row) -> Option<&'a str> {
@@ -278,13 +318,45 @@ impl Selection {
     pub(in crate::tui) fn active(&self) -> bool {
         self.gesture.as_ref().is_some_and(|g| g.start != g.end)
     }
-    pub(in crate::tui) fn bind(&mut self, map: Option<Projection>) {
-        if map != self.map {
+    pub(in crate::tui) fn bind(
+        &mut self,
+        map: Option<Projection>,
+        images: Vec<Painted>,
+        screen: Size,
+    ) {
+        if map != self.map || self.screen != Some(screen) {
             self.gesture = None;
-        } else if let Some(gesture) = &mut self.gesture {
-            gesture.painted = true;
+            self.image_press = None;
+        } else {
+            if let Some(gesture) = &mut self.gesture {
+                gesture.painted = true;
+            }
+            // A different thumbnail becoming ready need not disturb a
+            // text drag. The pressed image itself must still be identical.
+            if let Some(press) = &mut self.image_press {
+                if self
+                    .images
+                    .get(press.index)
+                    .zip(images.get(press.index))
+                    .is_some_and(|(a, b)| a.same(b))
+                {
+                    press.painted = true;
+                } else {
+                    self.image_press = None;
+                }
+            }
         }
+        self.screen = map.as_ref().map(|_| screen);
         self.map = map;
+        self.images = images;
+    }
+
+    pub(in crate::tui) fn moved_screen(&mut self, physical: Size) -> bool {
+        if self.screen.is_some_and(|drawn| drawn != physical) {
+            self.clear();
+            return true;
+        }
+        false
     }
     pub(in crate::tui) fn highlight(&self, state: &AppState, frame: &mut Frame, map: &Projection) {
         let Some(gesture) = &self.gesture else { return };
@@ -319,6 +391,23 @@ impl Selection {
             self.clear();
             return Action::Skip;
         }
+        if let (Some(press), Event::Mouse(mouse)) = (self.image_press.take(), event) {
+            if mouse.kind == Up(MouseButton::Left) {
+                if mouse.modifiers.is_empty()
+                    && press.painted
+                    && press.point == (mouse.column, mouse.row)
+                {
+                    if let Some((source, image)) = self
+                        .images
+                        .get(press.index)
+                        .and_then(|target| target.current(state))
+                    {
+                        return Action::Image(source, image);
+                    }
+                }
+                return Action::Changed;
+            }
+        }
         match event {
             Event::Key(key) if key.kind == KeyEventKind::Release => Action::Skip,
             Event::Key(key)
@@ -343,11 +432,29 @@ impl Selection {
                     Action::Changed
                 }
             }
-            Event::Mouse(mouse) if mouse.kind == Moved => Action::Skip,
+            Event::Mouse(mouse) if mouse.kind == Moved => {
+                if let Some(gesture) = &mut self.gesture {
+                    gesture.moved = true;
+                }
+                Action::Skip
+            }
             Event::Mouse(mouse)
                 if mouse.kind == Down(MouseButton::Left) && mouse.modifiers.is_empty() =>
             {
                 self.gesture = None;
+                let point = (mouse.column, mouse.row);
+                if let Some(index) = self
+                    .images
+                    .iter()
+                    .position(|target| target.contains(point) && target.current(state).is_some())
+                {
+                    self.image_press = Some(ImagePress {
+                        index,
+                        point,
+                        painted: false,
+                    });
+                    return Action::Changed;
+                }
                 let Some(hit) = map.hit(mouse.column, mouse.row) else {
                     return Action::Skip;
                 };
@@ -360,6 +467,7 @@ impl Selection {
                     end: hit,
                     released: false,
                     painted: false,
+                    moved: false,
                     raw: Zeroizing::new(raw.to_owned()),
                 });
                 Action::Changed
@@ -385,8 +493,25 @@ impl Selection {
                 }
                 if matches!(mouse.kind, Drag(_)) {
                     g.end = hit;
+                    g.moved = true;
                     g.painted = false;
                 } else {
+                    if !g.moved && g.painted && hit == g.start && row.reply.is_none() {
+                        if let Some((message, created)) = row.prompt.filter(|&prompt| {
+                            Some(prompt) == saved_prompt(state, row.entry)
+                                && source(state, row) == Some(g.raw.as_str())
+                                && !row.link(hit, &g.raw)
+                        }) {
+                            return Action::Prompt(
+                                Source {
+                                    index: row.entry,
+                                    message: Some(message),
+                                    text: g.raw,
+                                },
+                                created,
+                            );
+                        }
+                    }
                     if hit != g.end || g.start == g.end || !g.painted {
                         return Action::Changed;
                     }

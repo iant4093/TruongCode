@@ -53,13 +53,13 @@ use opencode_core::event::TurnStopReason;
 use opencode_core::message::{Message, MessagePart, Role};
 use opencode_core::mode::AgentMode;
 use opencode_core::model::ModelSpec;
+use opencode_core::normalize_path;
 use opencode_core::permission::engine::PermissionMode;
 use opencode_core::permission::{
     PermissionAction, PermissionDecision, PermissionEffect, PermissionRequest, PermissionRule,
     PermissionScope,
 };
 use opencode_core::provider::ReasoningEffort;
-use opencode_core::{normalize_path, FileTracker};
 use opencode_integrations::config::{
     apply_websearch_provider, catalog_for, delete_custom_agent as delete_custom_agent_file,
     delete_custom_skill as delete_custom_skill_file, load_config, load_custom_agent_manager,
@@ -101,6 +101,7 @@ pub(crate) mod file_outline;
 mod file_search;
 pub(crate) mod goal;
 pub(crate) mod jobs;
+mod language_servers;
 pub(crate) mod markdown_export;
 pub(crate) mod opencode_settings;
 pub(crate) mod permission_settings;
@@ -115,6 +116,7 @@ pub(crate) mod model_setup;
 mod move_review;
 pub(crate) mod request_draft;
 pub(crate) mod review_export;
+pub(crate) mod rewind;
 mod session_control;
 mod session_delete;
 pub(crate) mod session_imports;
@@ -749,6 +751,7 @@ struct Inner {
     review_export: review_export::Slot,
     tree_owner: Option<FilesScope>,
     outlines: file_outline::Tickets,
+    rewind: Option<rewind::Slot>,
     tree_inventory: Option<Arc<crate::workspace_files::Inventory>>,
     tree_inventory_request: Uuid,
     context_picker: std::sync::Weak<local_context::Owner>,
@@ -861,6 +864,7 @@ impl Inner {
             review_export: Default::default(),
             tree_owner: None,
             outlines: Default::default(),
+            rewind: None,
             tree_inventory: None,
             tree_inventory_request: Uuid::nil(),
             context_picker: std::sync::Weak::new(),
@@ -949,6 +953,9 @@ impl Inner {
     /// the per-session registry and the displayed session. Call after any
     /// change to `running`, `pending_turns`, `pending_new_session` or `session`.
     fn sync_running_summary(&mut self) {
+        if self.rewind.as_ref().is_some_and(|slot| !slot.current(self)) {
+            self.rewind = None;
+        }
         if !self.outlines.current(self) {
             self.outlines = Default::default();
         }
@@ -1387,6 +1394,7 @@ fn apply_display(
 pub struct AppRuntime {
     activity: crate::activity::Activity,
     review_window: std::sync::atomic::AtomicU64,
+    rewind_previews: tokio::sync::Semaphore,
     recording_save: Mutex<()>,
     pub(crate) searches: crate::session_search::SearchGate,
     pub(crate) file_searches: crate::session_search::SearchGate,
@@ -1476,8 +1484,14 @@ fn overview_with_custom_agents(runtime: &Runtime, raw: &toml::Table) -> Settings
     // same guarded read, including any edits since the display was loaded.
     overview.openai_decisions_workspace = Some(runtime.workspace_key.clone());
     overview.google_decisions_workspace = Some(runtime.workspace_key.clone());
+    let policy = load_config(&runtime.loaded.paths).ok();
+    if policy
+        .as_ref()
+        .is_some_and(|p| p.lsp == runtime.loaded.config.lsp)
+    {
+        crate::settings::language_servers::attach(runtime, raw, &mut overview);
+    }
     if overview.openai_decisions || overview.google_decisions {
-        let policy = load_config(&runtime.loaded.paths).ok();
         overview.decisions_blocked =
             overview.openai_decisions && !policy.as_ref().is_some_and(|c| c.openai_decisions);
         overview.google_decisions_blocked =
@@ -2375,6 +2389,7 @@ impl AppRuntime {
         let app = Arc::new_cyclic(|handle| Self {
             activity,
             review_window: std::sync::atomic::AtomicU64::new(0),
+            rewind_previews: tokio::sync::Semaphore::new(2),
             recording_save: Mutex::new(()),
             searches: crate::session_search::SearchGate::default(),
             file_searches: crate::session_search::SearchGate::default(),
@@ -5880,110 +5895,6 @@ impl AppRuntime {
         self.snapshot().await
     }
 
-    /// T36: rewind the active session to the start of the turn that contains
-    /// `message_id`.
-    ///
-    /// Removes the selected message's turn and every later message, and
-    /// restores each affected file from its own first pre-edit snapshot
-    /// across the removed span. The checked transaction prunes that span's
-    /// history only after all files are restored. Without snapshots the
-    /// workspace remains untouched.
-    ///
-    /// The target must be the active session (otherwise the shared workspace
-    /// could be restored underneath a different thread). T78 policy: rewind
-    /// restores workspace files, so it refuses while **any running/starting
-    /// turn shares the displayed workspace** with `A turn is running in this
-    /// workspace. Stop it first, then rewind.` — this includes the displayed
-    /// session and other sessions in the same workspace. The turn is never
-    /// cancelled silently. Turns in other workspaces own separate snapshot
-    /// managers/repositories and keep running; rewind is allowed while they
-    /// run. Unknown, foreign and malformed ids are clean errors. The title,
-    /// mode, model and workspace are kept; `updated_at` is bumped. Returns the
-    /// ready snapshot with the truncated transcript so the caller can refresh
-    /// the board, tabs and Review.
-    pub async fn rewind_session_to_message(
-        &self,
-        session_id: &str,
-        message_id: &str,
-    ) -> Result<WorkspaceSnapshot, String> {
-        let target_id = parse_session_id(session_id)?;
-        let target_message_id = parse_message_id(message_id)?;
-        self.begin_workspace_idle_transition(
-            "A turn is running in this workspace. Stop it first, then rewind.",
-        )
-        .await?;
-        let result: Result<(), String> = async {
-            let runtime = self.require_runtime().await?;
-            let active = {
-                let state = self.inner.lock().await;
-                state
-                    .session
-                    .clone()
-                    .ok_or_else(|| "There is no active session to rewind.".to_owned())?
-            };
-            require_primary(Some(&active))?;
-            if active.id != target_id {
-                return Err(format!(
-                    "session `{target_id}` is not the active session; open it before rewinding"
-                ));
-            }
-            if active.workspace_path != runtime.workspace_key {
-                return Err(format!(
-                    "session `{}` belongs to a different workspace (`{}`)",
-                    active.id, active.workspace_path
-                ));
-            }
-            let owner = SessionOwner::capture(&active);
-            let source = owner.read(&runtime)?;
-            let review = runtime
-                .repository
-                .review_rewind(&source, target_message_id)
-                .map_err(|error| match error {
-                    HistoryError::MessageNotInSession { .. } => format!(
-                        "message `{target_message_id}` was not found in the active session"
-                    ),
-                    other => format!("failed to prepare the rewind: {other}"),
-                })?;
-            owner.read(&runtime)?;
-            let rewind = runtime
-                .snapshot_manager
-                .rewind(&runtime.repository, review)
-                .await;
-            // Any attempted restore invalidates prior file-freshness records,
-            // including an interrupted install that had to be rolled back.
-            runtime.file_tracker.clear();
-            let outcome = rewind.map_err(|error| {
-                format!(
-                    "Could not restore the workspace snapshot; the transcript was not changed: {error}"
-                )
-            })?;
-            self.sink.refresh_session(target_id);
-            // T58: snapshot rows of the removed span are gone and the workspace
-            // was restored outside the undo/redo flow — start a fresh branch.
-            runtime
-                .snapshot_history
-                .clear_session(&runtime.snapshot_manager, target_id);
-            {
-                let mut state = self.inner.lock().await;
-                if state.retired {
-                    return Err("the TruongCode runtime has been shut down".to_owned());
-                }
-                if state
-                    .session
-                    .as_ref()
-                    .is_some_and(|session| session.id == outcome.session.id)
-                {
-                    state.session = Some(outcome.session.clone());
-                }
-            }
-            Ok(())
-        }
-        .await;
-        self.end_transition().await;
-        result?;
-        self.snapshot().await
-    }
-
     /// Resolve an absolute (or workspace-relative) file path chosen by the
     /// native picker into a `/`-separated path relative to the active
     /// workspace (T6.2 composer "Attach file…"). The target is canonicalized
@@ -6488,6 +6399,11 @@ impl AppRuntime {
             .is_some_and(|active| std::ptr::eq(active, runtime.as_ref()))
         {
             overview.compaction = None;
+            overview.lsp_navigation = None;
+            overview.lsp_navigation_workspace = None;
+            overview.lsp_navigation_blocked = None;
+            overview.lsp_navigation_locked = None;
+            overview.language_servers = None;
             overview.openai_decisions_workspace = None;
             overview.google_decisions_workspace = None;
             return;

@@ -7,6 +7,9 @@ export const TOOL_OPT_INS = {
   google_decisions: {
     veto: 'google_decisions_blocked', error: 'googleDecisionsError', label: 'Google classifications',
   },
+  lsp_navigation: {
+    veto: 'lsp_navigation_blocked', error: 'languageServersError', label: 'Language server navigation',
+  },
   compatible_skills: {
     veto: 'compatible_skills_blocked', error: 'compatibleSkillsError', label: 'compatible project skills',
   },
@@ -35,7 +38,7 @@ export type LocalFeatureControls = {
   onSet: (key: LocalFeature, enabled: boolean) => void;
 };
 
-export type ScopedOptIn = 'compatible_skills' | 'google_decisions' | 'openai_decisions';
+export type ScopedOptIn = 'lsp_navigation' | 'compatible_skills' | 'google_decisions' | 'openai_decisions';
 
 // Both new consent commands shipped together. Even a partial overview or a
 // missing runtime identifies a host that must never use the old unbound save.
@@ -61,5 +64,7 @@ export function hasOptInState(settings: SettingsOverview | null, key: ToolOptIn)
   if (key === 'openai_decisions' && !usesDecisionWorkspaces(settings) &&
       !Object.hasOwn(settings, 'decisions_blocked')) return true;
   const blocked = settings[TOOL_OPT_INS[key].veto];
+  // A project can veto navigation or have no routes even with the global switch off.
+  if (key === 'lsp_navigation') return typeof blocked === 'boolean' && typeof settings.lsp_navigation_locked === 'boolean';
   return typeof blocked === 'boolean' && (enabled || !blocked);
 }

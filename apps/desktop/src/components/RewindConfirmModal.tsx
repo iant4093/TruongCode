@@ -1,153 +1,120 @@
-// T36: destructive confirmation for "Rewind to here…" on a transcript turn.
-// Accessible alertdialog with the template dialog styling: initial focus is on
-// Cancel so Enter never rewinds by accident; Escape/backdrop cancel when idle.
-// A running/cancelling turn, a pending permission or a resync blocks the
-// Confirm button and explains the refusal inline (the backend enforces the
-// same refusal and never cancels the turn). A failed rewind keeps the dialog
-// open with the error inline; the caller also raises an error toast.
-import { useEffect, useRef } from 'react';
+// Rewind stays unavailable until the native host has produced a review.
+// Only the explicit Rewind button consumes it. Cancel owns initial focus.
+import { useLayoutEffect, useRef } from 'react';
 import { AlertTriangle, RotateCcw } from 'lucide-react';
-import { REWIND_BUSY_MESSAGE, REWIND_CONFIRM } from '../lib/messageHistory';
+import type { RewindAction, SessionRewindPreview } from '../contract';
+import { REWIND_BUSY_MESSAGE, REWIND_CONFIRM, REWIND_RECOVERY } from '../lib/messageHistory';
 import { Spinner } from './ui';
 
+const fileAction: Record<RewindAction, string> = {
+  restore: 'Overwrite', recreate: 'Recreate', remove: 'Delete', absent: 'Keep absent',
+};
+
 export function RewindConfirmModal({
-  busy,
-  blocked,
-  blockedMessage = REWIND_BUSY_MESSAGE,
-  error,
-  onCancel,
-  onConfirm,
+  busy, blocked, blockedMessage = REWIND_BUSY_MESSAGE, error, preview, preparing,
+  onCancel, onConfirm, onReview,
 }: {
-  /** True while the rewind IPC is in flight. */
   busy: boolean;
-  /** True while a turn is running or another lifecycle operation blocks it. */
   blocked: boolean;
-  /** T78: exact refusal copy for the current block (displayed vs same-workspace turn). */
   blockedMessage?: string;
   error: string | null;
+  preview: SessionRewindPreview | null;
+  preparing: boolean;
   onCancel: () => void;
   onConfirm: () => void;
+  onReview: () => void;
 }) {
   const panelRef = useRef<HTMLDivElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
-  const busyRef = useRef(busy);
-  busyRef.current = busy;
+  const reviewed = !preparing && !blocked && !error && preview;
+  const changesFiles = reviewed && reviewed.files.some(file => file.action !== 'absent');
+  const canReview = !reviewed && !preparing && !blocked && !busy && error !== REWIND_RECOVERY;
+  const disabled = busy || !reviewed;
 
-  function focusable(): HTMLElement[] {
-    const panel = panelRef.current;
-    if (!panel) return [];
-    return Array.from(
-      panel.querySelectorAll<HTMLElement>(
-        'button:not([disabled]), input:not([disabled]), [href], select:not([disabled]), textarea:not([disabled])',
-      ),
-    );
-  }
+  useLayoutEffect(() => {
+    // A checked review never moves focus to the destructive action.
+    if (busy) panelRef.current?.focus();
+    else cancelRef.current?.focus();
+  }, [busy, preparing, error]);
 
-  useEffect(() => {
-    // Safe default: focus Cancel, never Rewind.
-    queueMicrotask(() => cancelRef.current?.focus());
+  useLayoutEffect(() => {
     const handleWindowKeydown = (event: KeyboardEvent) => {
+      const panel = panelRef.current;
+      if (!panel || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Escape') {
-        if (!busyRef.current) {
-          event.preventDefault();
-          event.stopPropagation();
-          onCancel();
-        }
+        event.preventDefault();
+        event.stopPropagation();
+        if (!busy && !event.repeat) onCancel();
         return;
       }
       if (event.key !== 'Tab') return;
-      const items = focusable();
-      if (items.length === 0) {
-        event.preventDefault();
-        panelRef.current?.focus();
-        return;
-      }
-      const first = items[0] as HTMLElement;
-      const last = items[items.length - 1] as HTMLElement;
+      const items = panel.querySelectorAll<HTMLElement>('button:not([disabled]), [tabindex="0"]');
+      const first = items[0];
+      const last = items[items.length - 1];
       const active = document.activeElement;
-      const inside =
-        panelRef.current !== null && active instanceof Node && panelRef.current.contains(active);
-      if (event.shiftKey) {
-        if (!inside || active === first) {
-          event.preventDefault();
-          last.focus();
-        }
-      } else if (!inside || active === last) {
+      if (!first || !last) {
         event.preventDefault();
-        first.focus();
+        panel.focus();
+      } else if (!panel.contains(active) || (event.shiftKey ? active === first : active === last)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
       }
     };
     window.addEventListener('keydown', handleWindowKeydown, true);
     return () => window.removeEventListener('keydown', handleWindowKeydown, true);
-    // Mounted for one confirmation; callbacks are read fresh from this render.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  const confirmDisabled = busy || blocked;
+  }, [busy, onCancel]);
 
   return (
-    <div
-      className="modal-backdrop"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !busy) onCancel();
-      }}
-    >
-      <div
-        ref={panelRef}
-        className="panel confirm-dialog delete-dialog rewind-dialog"
-        role="alertdialog"
-        aria-modal="true"
-        aria-labelledby="rewind-message-title"
-        aria-describedby="rewind-message-desc rewind-message-footnote"
-        tabIndex={-1}
-      >
+    <div className="modal-backdrop" onMouseDown={event => {
+      if (event.button === 0 && event.target === event.currentTarget && !busy) onCancel();
+    }}>
+      <div ref={panelRef} className="panel confirm-dialog delete-dialog rewind-dialog"
+        role="alertdialog" aria-modal="true" aria-labelledby="rewind-message-title"
+        aria-describedby={'rewind-message-desc rewind-message-footnote' + (reviewed ? ' rewind-message-count' : '')}
+        tabIndex={-1}>
         <div className="delete-dialog-heading">
-          <span className="delete-dialog-icon" aria-hidden="true">
-            <AlertTriangle size={16} />
-          </span>
+          <span className="delete-dialog-icon" aria-hidden="true"><AlertTriangle size={16} /></span>
           <h3 id="rewind-message-title">{REWIND_CONFIRM.heading}</h3>
         </div>
         <p id="rewind-message-desc">{REWIND_CONFIRM.body}</p>
+        {reviewed && (
+          <>
+            <p className="rewind-count" role="status" id="rewind-message-count">
+              Permanently removes {reviewed.removed_messages} saved {reviewed.removed_messages === 1 ? 'message' : 'messages'}.
+              {!changesFiles && ' No files will change.'}
+            </p>
+            {!!reviewed.files.length && (
+              <ul className="rewind-files" aria-label="Files in this project" role="list" tabIndex={busy ? -1 : 0}>
+                {reviewed.files.map(({ path, action }) => (
+                  <li key={path} data-action={action}>
+                    <span>{fileAction[action]}</span>
+                    <bdi>{path}</bdi>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </>
+        )}
         <p id="rewind-message-footnote" className="delete-dialog-footnote">
-          {REWIND_CONFIRM.footnote}
+          {changesFiles ? REWIND_CONFIRM.footnote : 'This cannot be undone.'}
         </p>
-        {blocked && !busy && (
-          <p className="muted workspace-busy rewind-busy" role="status">
-            {blockedMessage}
-          </p>
-        )}
-        {error !== null && (
-          <div className="error-banner workspace-inline-error delete-inline-error" role="alert">
-            {error}
-          </div>
-        )}
-        {busy && (
-          <p className="muted workspace-busy" role="status">
-            <Spinner size={13} />
-            Rewinding…
-          </p>
-        )}
+        {blocked && !busy && <p className="muted workspace-busy rewind-busy" role="status">{blockedMessage}</p>}
+        {error && <div className="error-banner workspace-inline-error delete-inline-error" role="alert">{error}</div>}
+        {(busy || preparing) && <p className="muted workspace-busy" role="status">
+          <Spinner size={13} /> {busy ? 'Rewinding…' : 'Checking saved messages and files…'}
+        </p>}
         <div className="confirm-actions workspace-actions">
-          <button
-            ref={cancelRef}
-            type="button"
-            className="button"
-            onClick={onCancel}
-            disabled={busy}
-          >
+          <button ref={cancelRef} type="button" className="button" onClick={onCancel} disabled={busy}>
             {REWIND_CONFIRM.cancel}
           </button>
-          <button
-            type="button"
-            className="button button-danger"
-            onClick={onConfirm}
-            disabled={confirmDisabled}
-            title={
-              blocked && !busy
-                ? blockedMessage
-                : 'Remove this turn and later messages, restoring files'
-            }
-          >
+          {canReview && <button type="button" className="button" onClick={onReview}>Review again</button>}
+          <button type="button" className="button button-danger" disabled={disabled}
+            onClick={() => { if (!disabled) onConfirm(); }}
+            onKeyDown={event => {
+              if ((event.repeat || event.nativeEvent.isComposing || event.keyCode === 229) &&
+                  (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+            }}
+            title={blocked && !busy ? blockedMessage : 'Remove this turn and later messages and apply the reviewed file changes'}>
             {busy ? <Spinner size={14} /> : <RotateCcw size={14} aria-hidden="true" />}
             {busy ? 'Rewinding…' : REWIND_CONFIRM.confirm}
           </button>

@@ -88,3 +88,254 @@ async fn rewind_restores_every_write_in_a_single_desktop_turn() {
     );
     runtime.shutdown().await;
 }
+
+struct ReviewHost {
+    provider: MockProvider,
+    fixture: WorkspaceFixture,
+    app: Arc<AppRuntime>,
+    repository: opencode_storage::repository::SqliteRepository,
+    session: Uuid,
+    prompt: Uuid,
+    workspace: String,
+}
+
+impl ReviewHost {
+    async fn start(files: &[&str]) -> Self {
+        use opencode_core::SnapshotManager;
+        let provider = MockProvider::start(vec![]).await;
+        let fixture = WorkspaceFixture::new(&provider.base_url);
+        fixture.write_workspace_file("edited.txt", "before\n");
+        fixture.write_workspace_file("deleted.txt", "deleted content\n");
+        let (app, _sink) = start_runtime(&fixture).await;
+        let workspace = app.bootstrap().await.unwrap().workspace_path;
+        let session = app.new_session().await.unwrap().session.id;
+        let db = fixture
+            .paths
+            .data_dir
+            .join(opencode_tui::runtime::DB_FILENAME);
+        let repository = opencode_storage::repository::SqliteRepository::open(&db).unwrap();
+        let prompt = test_message(
+            session,
+            Role::User,
+            vec![MessagePart::text("change the project")],
+            1,
+        );
+        let answer = test_message(
+            session,
+            Role::Assistant,
+            vec![MessagePart::text("changed")],
+            2,
+        );
+        repository.append_message(&prompt).unwrap();
+        repository.append_message(&answer).unwrap();
+        let manager = opencode_storage::snapshots::GitSnapshotManager::new(
+            fixture.workspace.clone(),
+            fixture.state_root.clone(),
+            db,
+        )
+        .unwrap();
+        let paths = files
+            .iter()
+            .map(|name| fixture.workspace.join(name))
+            .collect::<Vec<_>>();
+        manager.snapshot(session, answer.id, &paths).await.unwrap();
+        fixture.write_workspace_file("edited.txt", "after\n");
+        fixture.write_workspace_file("new.txt", "created content\n");
+        std::fs::remove_file(fixture.workspace.join("deleted.txt")).unwrap();
+        Self {
+            provider,
+            fixture,
+            app,
+            repository,
+            session,
+            prompt: prompt.id,
+            workspace,
+        }
+    }
+    async fn preview(&self) -> Result<Value, String> {
+        self.app
+            .prepare_rewind(
+                &self.session.to_string(),
+                &self.prompt.to_string(),
+                Some(&self.workspace),
+            )
+            .await
+            .map(|p| serde_json::to_value(p).unwrap())
+    }
+    async fn ticket(&self) -> Uuid {
+        Uuid::parse_str(self.preview().await.unwrap()["ticket"].as_str().unwrap()).unwrap()
+    }
+    async fn apply(&self, ticket: Uuid) -> Result<(), String> {
+        self.app
+            .confirm_rewind(
+                &self.session.to_string(),
+                &self.prompt.to_string(),
+                Some(ticket),
+            )
+            .await
+            .map(|_| ())
+    }
+    fn unchanged(&self, edited: &str, rows: usize) {
+        assert_eq!(self.fixture.read_workspace_file("edited.txt"), edited);
+        assert_eq!(
+            self.fixture.read_workspace_file("new.txt"),
+            "created content\n"
+        );
+        assert!(!self.fixture.workspace.join("deleted.txt").exists());
+        assert_eq!(
+            self.repository.load_messages(self.session).unwrap().len(),
+            rows
+        );
+        assert_eq!(
+            self.repository.list_snapshots(self.session).unwrap().len(),
+            1
+        );
+    }
+    async fn stop(self) {
+        self.app.shutdown().await;
+        self.provider.shutdown().await;
+    }
+}
+
+const SPAN: &[&str] = &["edited.txt", "deleted.txt", "new.txt", "absent.txt"];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rewind_previews_all_four_file_actions_and_refuses_a_changed_working_file() {
+    let f = ReviewHost::start(SPAN).await;
+    let preview = f.preview().await.unwrap();
+    assert_eq!(preview["removed_messages"], 2);
+    let files = preview["files"].as_array().unwrap();
+    assert_eq!(files.len(), 4);
+    for (path, action) in [
+        ("edited.txt", "restore"),
+        ("deleted.txt", "recreate"),
+        ("new.txt", "remove"),
+        ("absent.txt", "absent"),
+    ] {
+        assert!(
+            files.contains(&json!({"path":path,"action":action})),
+            "{preview}"
+        );
+    }
+    f.unchanged("after\n", 2);
+    let ticket = Uuid::parse_str(preview["ticket"].as_str().unwrap()).unwrap();
+    // A same-length in-place write leaves both the filename and inode intact.
+    f.fixture.write_workspace_file("edited.txt", "other\n");
+    assert!(f.apply(ticket).await.is_err());
+    f.unchanged("other\n", 2);
+    f.fixture.write_workspace_file("edited.txt", "after\n");
+    assert!(f.apply(ticket).await.is_err());
+    f.unchanged("after\n", 2);
+    f.apply(f.ticket().await).await.unwrap();
+    assert_eq!(f.fixture.read_workspace_file("edited.txt"), "before\n");
+    assert_eq!(
+        f.fixture.read_workspace_file("deleted.txt"),
+        "deleted content\n"
+    );
+    for name in ["new.txt", "absent.txt"] {
+        assert!(!f.fixture.workspace.join(name).exists());
+    }
+    assert!(f.repository.load_messages(f.session).unwrap().is_empty());
+    assert!(f.repository.list_snapshots(f.session).unwrap().is_empty());
+    f.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rewind_checks_job_claims_replaced_previews_and_new_project_denials() {
+    use opencode_core::background_shells::BackgroundShells;
+    let f = ReviewHost::start(SPAN).await;
+    let first = f.ticket().await;
+    let second = f.ticket().await;
+    assert_ne!(first, second);
+    assert!(f.apply(first).await.is_err());
+    let claim = BackgroundShells::global()
+        .claim_workdir(&f.fixture.workspace)
+        .unwrap();
+    assert_eq!(
+        f.apply(second).await.unwrap_err(),
+        "Close running terminals and jobs in this workspace before rewinding files."
+    );
+    assert!(f.preview().await.is_err());
+    drop(claim);
+    assert!(f.apply(second).await.is_err());
+    let ticket = f.ticket().await;
+    std::fs::write(
+        &f.fixture.paths.project_config,
+        "[permissions]\nedit='deny'\n",
+    )
+    .unwrap();
+    assert!(f.apply(ticket).await.is_err());
+    assert!(f.preview().await.is_err());
+    f.unchanged("after\n", 2);
+    f.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rewind_revokes_reviews_on_reload_owner_change_and_later_history() {
+    let f = ReviewHost::start(SPAN).await;
+    let first = f.ticket().await;
+    f.app.disconnect_reviews(false);
+    assert!(f.apply(first).await.is_err());
+    let second = f.ticket().await;
+    f.app.new_session().await.unwrap();
+    f.app
+        .open_session_anywhere(&f.session.to_string())
+        .await
+        .unwrap();
+    assert!(f.apply(second).await.is_err());
+    let third = f.ticket().await;
+    f.repository
+        .append_message(&test_message(
+            f.session,
+            Role::User,
+            vec![MessagePart::text("keep this later prompt")],
+            3,
+        ))
+        .unwrap();
+    assert!(f.apply(third).await.is_err());
+    f.unchanged("after\n", 3);
+    f.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rewind_refuses_the_entire_span_before_disclosing_protected_paths() {
+    let f = ReviewHost::start(&["edited.txt", "credentials.json"]).await;
+    assert_eq!(
+        f.preview().await.unwrap_err(),
+        "Rewind is unavailable for one or more protected files."
+    );
+    f.unchanged("after\n", 2);
+    f.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rewind_rejects_an_external_archive_after_or_before_preview() {
+    let f = ReviewHost::start(SPAN).await;
+    let ticket = f.ticket().await;
+    f.repository.set_session_archived(f.session, true).unwrap();
+    assert!(f.apply(ticket).await.is_err());
+    assert!(f.preview().await.is_err());
+    f.unchanged("after\n", 2);
+    f.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rewind_refuses_to_disclose_or_follow_a_replacement_link() {
+    let f = ReviewHost::start(SPAN).await;
+    let ticket = f.ticket().await;
+    let original = f.fixture.workspace.join("edited.txt");
+    let other = f.fixture.workspace.parent().unwrap().join("outside.txt");
+    std::fs::write(&other, b"outside").unwrap();
+    std::fs::remove_file(&original).unwrap();
+    std::os::unix::fs::symlink(&other, &original).unwrap();
+    assert!(f.apply(ticket).await.is_err());
+    assert!(original.is_symlink());
+    assert_eq!(std::fs::read(&other).unwrap(), b"outside");
+    assert_eq!(
+        f.preview().await.unwrap_err(),
+        "Rewind is unavailable for one or more protected files."
+    );
+    assert_eq!(f.repository.load_messages(f.session).unwrap().len(), 2);
+    f.stop().await;
+}

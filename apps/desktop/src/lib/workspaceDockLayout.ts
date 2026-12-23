@@ -1,0 +1,51 @@
+import { useLayoutEffect, useState, type RefObject } from 'react';
+
+type Rail = 'sidebar' | 'preview' | 'dock';
+
+function windowWidth() {
+  return typeof window === 'undefined' || !Number.isFinite(window.innerWidth) ? 1440 : window.innerWidth;
+}
+
+/**
+ * Pointer coordinates are in viewport pixels. The grid and both stored
+ * widths are in logical CSS pixels inside the zoomed app frame. Measure the
+ * available column instead of guessing the cost of captions, gutters or the
+ * current sidebar. The overlay breakpoint still uses the window's width.
+ */
+export function useWorkspaceDockLayout(ref: RefObject<HTMLElement | null>, rail: Rail, workbench?: boolean) {
+  const [layout, setLayout] = useState(() => ({ viewport: windowWidth(), room: windowWidth(), scale: 1 }));
+  useLayoutEffect(() => {
+    const element = ref.current;
+    if (!element) return;
+    const frame = element.closest<HTMLElement>('.app-window-frame');
+    const column = element.closest<HTMLElement>('.workspace-body');
+    const measure = () => {
+      const viewport = windowWidth();
+      const root = frame ?? element;
+      const scale = root.currentCSSZoom ||
+        (root.offsetWidth && root.getBoundingClientRect().width / root.offsetWidth) || 1;
+      // The sidebar also exists before the chat mounts, and survives when
+      // switching views. Never hold the previous view's column across resizes.
+      const body = column ?? frame?.querySelector<HTMLElement>('.workspace-body');
+      const available = body?.getBoundingClientRect().width;
+      // Include the actual rail when computing its own maximum so dragging
+      // it cannot feed its changing width back into that maximum.
+      const width = available && rail !== 'preview'
+        ? available + (rail === 'sidebar' ? element.getBoundingClientRect().width : 0)
+        : frame?.getBoundingClientRect().width || viewport;
+      const room = Math.floor(width / scale + 0.001);
+      setLayout((last) => last.viewport === viewport && last.room === room && last.scale === scale
+        ? last : { viewport, room, scale });
+    };
+    measure();
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
+    if (frame) observer?.observe(frame);
+    if (column) observer?.observe(column);
+    window.addEventListener('resize', measure);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', measure);
+    };
+  }, [ref, rail, workbench]);
+  return layout;
+}

@@ -8,31 +8,47 @@ import { RewindConfirmModal } from '../components/RewindConfirmModal';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
+const review = {
+  ticket: '359485fd-9c1d-4135-9e00-7f38a7626730',
+  removed_messages: 5,
+  files: [
+    { path: 'src/a b.rs', action: 'restore' }, { path: 'src/b.rs', action: 'recreate' },
+    { path: 'src/c.rs', action: 'remove' }, { path: 'src/d.rs', action: 'absent' },
+  ],
+} satisfies import('../contract').SessionRewindPreview;
+type Props = {
+  busy: boolean;
+  blocked: boolean;
+  error: string | null;
+  preparing?: boolean;
+  preview?: typeof review | null;
+};
+
 interface Harness {
   root: Root;
   container: HTMLDivElement;
   onCancel: ReturnType<typeof vi.fn>;
   onConfirm: ReturnType<typeof vi.fn>;
-  rerender: (props: {
-    busy: boolean;
-    blocked: boolean;
-    error: string | null;
-  }) => void;
+  onReview: ReturnType<typeof vi.fn>;
+  rerender: (props: Props) => void;
 }
 
 const harnesses: Harness[] = [];
 
-function renderModal(initial: { busy: boolean; blocked: boolean; error: string | null }): Harness {
+function renderModal(initial: Props): Harness {
   const container = document.createElement('div');
   document.body.appendChild(container);
   const root = createRoot(container);
   const onCancel = vi.fn();
   const onConfirm = vi.fn();
-  const render = (props: { busy: boolean; blocked: boolean; error: string | null }) => {
+  const onReview = vi.fn();
+  const render = (props: Props) => {
     act(() => {
       root.render(
         createElement(RewindConfirmModal, {
+          preview: review, preparing: false,
           ...props,
+          onReview,
           onCancel,
           onConfirm,
         }),
@@ -40,7 +56,7 @@ function renderModal(initial: { busy: boolean; blocked: boolean; error: string |
     });
   };
   render(initial);
-  const harness: Harness = { root, container, onCancel, onConfirm, rerender: render };
+  const harness: Harness = { root, container, onCancel, onConfirm, onReview, rerender: render };
   harnesses.push(harness);
   return harness;
 }
@@ -90,7 +106,7 @@ describe('RewindConfirmModal', () => {
     const title = harness.container.querySelector('#rewind-message-title');
     expect(title?.textContent).toBe('Rewind to this message?');
     expect(harness.container.querySelector('#rewind-message-desc')?.textContent).toBe(
-      'Later messages and their file changes will be removed.',
+      'This turn and all later messages will be removed.',
     );
     expect(harness.container.querySelector('#rewind-message-footnote')?.textContent).toContain(
       'cannot be undone',
@@ -172,6 +188,39 @@ describe('RewindConfirmModal', () => {
     expect(harness.container.textContent).toContain('Rewinding…');
   });
 
+  it('never confirms a missing or preparing preview and shows an exact count for history-only changes', () => {
+    const harness = renderModal({ busy: false, blocked: false, error: null, preparing: true, preview: null });
+    const confirm = button(harness.container, 'Rewind');
+    expect(confirm.disabled).toBe(true);
+    click(confirm);
+    expect(harness.onConfirm).not.toHaveBeenCalled();
+    expect(harness.container.querySelector('[role=status]')?.textContent).toContain('Checking saved messages');
+    harness.rerender({ busy: false, blocked: false, error: null, preview: null });
+    expect(button(harness.container, 'Rewind').disabled).toBe(true);
+    harness.rerender({ busy: false, blocked: false, error: null, preview: { ...review, files: [], removed_messages: 1 } });
+    expect(harness.container.textContent).toContain('Permanently removes 1 saved message. No files will change.');
+    expect(harness.container.querySelector('li')).toBeNull();
+    expect(document.activeElement).toBe(button(harness.container, 'Cancel'));
+  });
+
+  it('lists every reviewed path and its exact impact, with no ticket or implicit confirmation', () => {
+    const harness = renderModal({ busy: false, blocked: false, error: null });
+    const { container } = harness;
+    expect(container.querySelector('[role=status]')?.textContent).toBe('Permanently removes 5 saved messages.');
+    expect(Array.from(container.querySelectorAll('li'), li =>
+      [li.querySelector('span')?.textContent, li.querySelector('bdi')?.textContent],
+    )).toEqual([['Overwrite', 'src/a b.rs'], ['Recreate', 'src/b.rs'], ['Delete', 'src/c.rs'], ['Keep absent', 'src/d.rs']]);
+    expect(container.querySelector('ul')?.tabIndex).toBe(0);
+    expect(container.textContent).toContain('Any current edits in those files may be lost.');
+    expect(container.innerHTML).not.toContain(review.ticket);
+    for (const init of [{ repeat: true }, { isComposing: true }]) {
+      const key = new KeyboardEvent('keydown', { key: 'Enter', ...init, bubbles: true, cancelable: true });
+      button(container, 'Rewind').dispatchEvent(key);
+      expect(key.defaultPrevented).toBe(true);
+    }
+    expect(harness.onConfirm).not.toHaveBeenCalled();
+  });
+
   it('keeps the dialog open with the inline error when the rewind fails', async () => {
     const harness = renderModal({
       busy: false,
@@ -181,7 +230,13 @@ describe('RewindConfirmModal', () => {
     await flushMicrotasks();
     const alert = harness.container.querySelector('.error-banner[role="alert"]');
     expect(alert?.textContent).toBe('Could not rewind: workspace snapshot restore failed');
-    // Retry stays possible (Confirm enabled, Cancel available).
+    // A failed commit requires a fresh review, never an automatic retry.
+    expect(button(harness.container, 'Rewind').disabled).toBe(true);
+    click(button(harness.container, 'Rewind'));
+    expect(harness.onConfirm).not.toHaveBeenCalled();
+    click(button(harness.container, 'Review again'));
+    expect(harness.onReview).toHaveBeenCalledOnce();
+    harness.rerender({ busy: false, blocked: false, error: null, preview: { ...review, ticket: review.ticket.replace(/0$/, '1') } });
     expect(button(harness.container, 'Rewind').disabled).toBe(false);
     click(button(harness.container, 'Rewind'));
     expect(harness.onConfirm).toHaveBeenCalledTimes(1);

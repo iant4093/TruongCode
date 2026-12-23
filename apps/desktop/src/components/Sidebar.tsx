@@ -101,6 +101,8 @@ import {
   saveSidebarWidth,
   sidebarWidthForKey,
 } from '../lib/sidebarLayout';
+import { MIN_WORKSPACE_DOCK_WIDTH } from '../lib/workspaceDock';
+import { useWorkspaceDockLayout } from '../lib/workspaceDockLayout';
 import {
   type CollapsedGroups,
   type InboxGroupKey,
@@ -126,10 +128,6 @@ export interface SidebarNewThreadDraft {
   /** The ephemeral new-thread composer is the displayed workbench thread. */
   active: boolean;
   projectName: string;
-}
-
-function viewportWidth(): number {
-  return typeof window === 'undefined' ? 0 : window.innerWidth;
 }
 
 /** Apply the resizable width to the document root (the CSS grid reads it). */
@@ -197,8 +195,10 @@ function SidebarImpl({
   onRetryOverview,
   onProjectContextMenu,
   reveal = null,
+  reserveDock = false,
   onClosePreview,
 }: {
+  reserveDock?: boolean;
   onClosePreview?: () => void;
   /** Effective shortcut hints (follows user rebinds); defaults when omitted. */
   hints?: ShortcutHints;
@@ -307,15 +307,18 @@ function SidebarImpl({
     sessionId: onClosePreview ? activeSessionId : null,
     view: onClosePreview ? view : 'home',
   });
-  // T71 resizable sidebar: `width` is the applied (viewport-clamped) value;
-  // `desiredWidthRef` keeps the user's persisted preference so a temporarily
-  // narrow window never overwrites it.
-  const [sidebarWidth, setSidebarWidth] = useState<number>(() =>
-    loadSidebarWidth(undefined, viewportWidth()),
+  const { room, scale } = useWorkspaceDockLayout(
+    asideRef, onClosePreview ? 'preview' : 'sidebar', view === 'workbench' && phase === 'ready',
   );
-  const desiredWidthRef = useRef(sidebarWidth);
+  const available = Math.max(1, room - (reserveDock && !onClosePreview ? MIN_WORKSPACE_DOCK_WIDTH : 0));
+  // Load the absolute preference once, including on a narrow first launch.
+  // Only a deliberate resize commits a new width.
+  const [desiredWidth, setDesiredWidth] = useState(() => loadSidebarWidth());
+  const sidebarWidth = clampSidebarWidth(desiredWidth, available);
   const [resizing, setResizing] = useState(false);
-  const dragRef = useRef<{ pointerId: number; startX: number; startWidth: number } | null>(null);
+  const dragRef = useRef<{
+    handle: HTMLDivElement; pointerId: number; startX: number; startWidth: number; desired: number; width: number;
+  } | null>(null);
   const model = useMemo(
     () =>
       buildSidebarModel({
@@ -469,23 +472,17 @@ function SidebarImpl({
   const showOverviewLoading = isAllScope && overviewLoading && overview === null;
   const showOverviewError = isAllScope && overviewError !== null;
   const overviewTruncated = isAllScope && overviewMayBeTruncated(overview);
-  const resizerMax = maxSidebarWidthForViewport(viewportWidth());
+  const resizerMax = maxSidebarWidthForViewport(available);
 
   // --- T71 resizable sidebar ------------------------------------------------
   useLayoutEffect(() => {
     if (!onClosePreview) applySidebarWidthVar(sidebarWidth);
   }, [sidebarWidth, onClosePreview]);
 
-  useEffect(() => {
-    function handleWindowResize() {
-      // Clamp for the new window size without overwriting the persisted
-      // preference: growing the window again restores the user's width.
-      const next = clampSidebarWidth(desiredWidthRef.current, viewportWidth());
-      setSidebarWidth((current) => (current === next ? current : next));
-    }
-    window.addEventListener('resize', handleWindowResize);
-    return () => window.removeEventListener('resize', handleWindowResize);
-  }, []);
+  useLayoutEffect(() => {
+    const drag = dragRef.current;
+    if (drag) endResize(drag.pointerId, true);
+  }, [available, scale]);
 
   useEffect(
     () => () => {
@@ -609,10 +606,13 @@ function SidebarImpl({
   }, [draftRowShown, draftRowActive, view, collapseKey]);
 
   function handleResizePointerDown(event: ReactPointerEvent<HTMLDivElement>): void {
-    if (event.button !== 0) return;
+    if (event.button !== 0 || dragRef.current || event.isPrimary === false) return;
     event.preventDefault();
     const pointerId = event.pointerId ?? 0;
-    dragRef.current = { pointerId, startX: event.clientX, startWidth: sidebarWidth };
+    dragRef.current = {
+      handle: event.currentTarget, pointerId, startX: event.clientX, startWidth: sidebarWidth,
+      desired: desiredWidth, width: sidebarWidth,
+    };
     try {
       event.currentTarget.setPointerCapture?.(pointerId);
     } catch {
@@ -624,46 +624,50 @@ function SidebarImpl({
 
   function handleResizePointerMove(event: ReactPointerEvent<HTMLDivElement>): void {
     const drag = dragRef.current;
-    if (drag === null) return;
-    const left = asideRef.current?.getBoundingClientRect().left ?? 0;
-    const next = clampSidebarWidth(event.clientX - left, viewportWidth());
-    desiredWidthRef.current = next;
-    setSidebarWidth((current) => (current === next ? current : next));
-    applySidebarWidthVar(next);
+    if (!drag || drag.pointerId !== (event.pointerId ?? 0)) return;
+    const next = clampSidebarWidth(drag.startWidth + (event.clientX - drag.startX) / scale, available);
+    drag.width = next;
+    setDesiredWidth(next);
+    if (!onClosePreview) applySidebarWidthVar(next);
   }
 
   function finishResize(event: ReactPointerEvent<HTMLDivElement>): void {
-    if (dragRef.current === null) return;
+    endResize(event.pointerId ?? 0, event.type !== 'pointerup');
+  }
+
+  function endResize(pointerId: number, cancel: boolean): void {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== pointerId) return;
     dragRef.current = null;
     try {
-      event.currentTarget.releasePointerCapture?.(event.pointerId ?? 0);
+      drag.handle.releasePointerCapture?.(pointerId);
     } catch {
       // no active capture — nothing to release.
     }
     setResizing(false);
     if (typeof document !== 'undefined') document.body.classList.remove('sidebar-resizing');
-    saveSidebarWidth(desiredWidthRef.current);
+    if (cancel || drag.width === drag.startWidth) {
+      setDesiredWidth(drag.desired);
+      if (!onClosePreview) applySidebarWidthVar(clampSidebarWidth(drag.desired, available));
+    } else saveSidebarWidth(drag.width);
   }
 
   function resetSidebarWidth(): void {
-    const next = clampSidebarWidth(SIDEBAR_DEFAULT_WIDTH, viewportWidth());
-    desiredWidthRef.current = next;
-    setSidebarWidth(next);
-    applySidebarWidthVar(next);
-    saveSidebarWidth(next);
+    setDesiredWidth(SIDEBAR_DEFAULT_WIDTH);
+    saveSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
   }
 
   function handleResizeKeyDown(event: ReactKeyboardEvent<HTMLDivElement>): void {
+    if (dragRef.current) return;
     const next = sidebarWidthForKey(sidebarWidth, event.key, {
       shiftKey: event.shiftKey,
-      viewportWidth: viewportWidth(),
+      viewportWidth: available,
     });
     if (next === null) return;
     event.preventDefault();
     event.stopPropagation();
-    desiredWidthRef.current = next;
-    setSidebarWidth(next);
-    applySidebarWidthVar(next);
+    if (next === sidebarWidth) return;
+    setDesiredWidth(next);
     saveSidebarWidth(next);
   }
 
@@ -1190,6 +1194,7 @@ function SidebarImpl({
         onPointerMove={handleResizePointerMove}
         onPointerUp={finishResize}
         onPointerCancel={finishResize}
+        onLostPointerCapture={finishResize}
         onDoubleClick={resetSidebarWidth}
         onKeyDown={handleResizeKeyDown}
       />

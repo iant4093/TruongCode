@@ -1004,3 +1004,324 @@ async fn a_deleted_session_drops_a_completed_archived_preview_before_paint() {
     assert!(frame.contains("preview unavailable") && !frame.contains("12×4"));
     endpoint.shutdown();
 }
+
+mod thumbnail_click {
+    use super::*;
+    use crate::tui::thumbnail::session::Status;
+    use crossterm::event::{
+        MouseButton::Left,
+        MouseEvent,
+        MouseEventKind::{self, Down, Drag, Up},
+    };
+    use ratatui::{backend::TestBackend, buffer::Buffer, layout::Size, Terminal};
+
+    fn frame(host: &mut Host) -> Buffer {
+        host.prepare_session_images();
+        let mut term = Terminal::new(TestBackend::new(90, 32)).unwrap();
+        term.draw(|f| render::draw_interactive(f, &mut host.state))
+            .unwrap();
+        host.request_session_image();
+        term.backend().buffer().clone()
+    }
+    fn point(frame: &Buffer) -> (u16, u16) {
+        let cell = frame
+            .content()
+            .iter()
+            .position(|cell| cell.symbol() == "▀")
+            .unwrap();
+        let w = usize::from(frame.area.width);
+        ((cell % w) as u16, (cell / w) as u16)
+    }
+    fn mouse(kind: MouseEventKind, (column, row): (u16, u16)) -> Event {
+        Event::Mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+    async fn ready(host: &mut Host, n: usize) -> Buffer {
+        host.state.view.session_images = true;
+        let mut screen = frame(host);
+        for _ in 0..n {
+            let next = session_image_event(host).await;
+            host.handle_background(next).await;
+            screen = frame(host);
+        }
+        screen
+    }
+
+    #[tokio::test]
+    async fn opens_the_first_cached_image_with_no_second_decode_or_draft_change() {
+        let _permit = MEDIA_TEST.lock().await;
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        sent_images(&mut host, &["first.png", "last.png"]);
+        host.state.composer.set_text("leave my draft");
+        host.state.composer.move_left();
+        let cursor = host.state.composer.cursor();
+        let slot = point(&ready(&mut host, 2).await);
+        let Some(Status::Ready(image)) = host
+            .state
+            .session_images
+            .as_ref()
+            .unwrap()
+            .preview(&host.state, Source::User(0))
+        else {
+            panic!("first image missing")
+        };
+        let image = image.clone();
+        assert!(host.handle_terminal_event(mouse(Down(Left), slot)).await);
+        assert_eq!(point(&frame(&mut host)), slot);
+        assert!(host.handle_terminal_event(mouse(Up(Left), slot)).await);
+        let Overlay::Media(menu) = &host.state.overlay else {
+            panic!("gallery not opened")
+        };
+        assert_eq!(menu.selected, 0);
+        assert_eq!(menu.item().unwrap().name, "first.png");
+        assert!(matches!(&menu.preview,Preview::Ready(shown) if Arc::ptr_eq(shown,&image)));
+        assert!(host.active_preview.is_none() && host.bg_rx.try_recv().is_err());
+        let screen = session_frame(&mut host, 90, 32);
+        assert!(
+            screen.contains("Attachments · 1 of 2") && screen.contains("Your prompt · first.png")
+        );
+        host_key_plain(&mut host, KeyCode::Right).await;
+        finish_preview(&mut host).await;
+        assert!(display(&mut host, 90, 32).contains("Your prompt · last.png"));
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert!(host.state.overlay.is_none());
+        assert_eq!(host.state.composer.text(), "leave my draft");
+        assert_eq!(host.state.composer.cursor(), cursor);
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn denies_changed_permission_archive_owner_geometry_capture_drag_and_replacement() {
+        let _permit = MEDIA_TEST.lock().await;
+        let provider = MockAnthropic::start().await;
+        for case in [
+            "margin",
+            "no repaint",
+            "motion",
+            "drag",
+            "other pixel",
+            "modified",
+            "resize",
+            "physical size",
+            "screen change",
+            "evicted",
+            "label",
+            "same bytes",
+            "owner",
+            "workspace",
+            "permission",
+            "policy",
+            "archive",
+            "job",
+            "busy",
+            "scroll",
+            "capture disabled",
+            "mono",
+            "mini",
+        ] {
+            let fixture = TuiFixture::new(&provider.base_url);
+            let mut host = test_host(&fixture).await;
+            sent_images(&mut host, &["selected.png"]);
+            let screen = ready(&mut host, 1).await;
+            let mut p = point(&screen);
+            if case == "margin" {
+                p.0 -= 1;
+                assert_ne!(screen[p].symbol(), "▀");
+            }
+            host.handle_terminal_event(mouse(Down(Left), p)).await;
+            if case != "no repaint" {
+                frame(&mut host);
+            }
+            let mut up = mouse(Up(Left), p);
+            match case {
+                "motion" => {
+                    host.handle_terminal_event(mouse(MouseEventKind::Moved, p))
+                        .await;
+                }
+                "drag" => {
+                    host.handle_terminal_event(mouse(Drag(Left), p)).await;
+                }
+                "other pixel" => up = mouse(Up(Left), (p.0 + 1, p.1)),
+                "modified" => {
+                    if let Event::Mouse(ev) = &mut up {
+                        ev.modifiers = KeyModifiers::ALT;
+                    }
+                }
+                "resize" => {
+                    host.handle_terminal_event(Event::Resize(65, 20)).await;
+                }
+                "physical size" => assert!(host.state.selection.moved_screen(Size::new(90, 33))),
+                "screen change" => {
+                    session_frame(&mut host, 104, 32);
+                }
+                "evicted" => host.state.session_images = None,
+                "label" => {
+                    host.state.transcript[0] = TranscriptEntry::User {
+                        text: "[image: changed.png]".into(),
+                    }
+                }
+                "same bytes" => host.state.media_history.record(
+                    0,
+                    Some("selected.png"),
+                    "image/png",
+                    &opencode_core::encode_base64(&png(5, 3)),
+                    false,
+                ),
+                "owner" => host.state.session_id = Some(Uuid::new_v4()),
+                "workspace" => host.state.workspace_root = fixture.workspace.join("other"),
+                "permission" => host.state.present_permission(PermissionRequest {
+                    id: Uuid::new_v4(),
+                    session_id: host.session_id,
+                    action: PermissionAction::Read,
+                    target: "held".into(),
+                    description: None,
+                }),
+                "policy" => fixture.write_global_config("[permissions]\nread=\"deny\"\n"),
+                "archive" => host
+                    .runtime
+                    .repository
+                    .set_session_archived(host.session_id, true)
+                    .unwrap(),
+                "job" => host.active_job = Some(7),
+                "busy" => host.state.busy = true,
+                "scroll" => host.state.scroll_back += 1,
+                "capture disabled" => host.state.view.mouse_capture = false,
+                "mono" => host.state.colors.choice = Some(crate::tui::theme::ColorMode::Never),
+                "mini" => host.state.mini_replay = Some(100),
+                "margin" | "no repaint" => {}
+                _ => unreachable!(),
+            }
+            host.handle_terminal_event(up).await;
+            assert!(!matches!(host.state.overlay, Overlay::Media(_)), "{case}");
+            assert!(
+                host.active_preview.is_none() && host.bg_rx.try_recv().is_err(),
+                "{case}"
+            );
+        }
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn newly_ready_and_transparent_thumbnails_cannot_finish_an_earlier_press() {
+        let _permit = MEDIA_TEST.lock().await;
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        sent_images(&mut host, &["visible.png"]);
+        let p = point(&ready(&mut host, 1).await);
+        host.state.session_images = None;
+        assert_ne!(frame(&mut host)[p].symbol(), "▀");
+        host.handle_terminal_event(mouse(Down(Left), p)).await;
+        let next = session_image_event(&mut host).await;
+        host.handle_background(next).await;
+        assert_eq!(point(&frame(&mut host)), p);
+        host.handle_terminal_event(mouse(Up(Left), p)).await;
+        assert!(host.state.overlay.is_none());
+        let image = image::RgbaImage::new(5, 3);
+        let mut output = std::io::Cursor::new(Vec::new());
+        image
+            .write_to(&mut output, image::ImageFormat::Png)
+            .unwrap();
+        host.state.media_history.record(
+            0,
+            Some("invisible.png"),
+            "image/png",
+            &opencode_core::encode_base64(&output.into_inner()),
+            false,
+        );
+        let transparent = point(&ready(&mut host, 1).await);
+        host.handle_terminal_event(mouse(Down(Left), transparent))
+            .await;
+        frame(&mut host);
+        host.handle_terminal_event(mouse(Up(Left), transparent))
+            .await;
+        assert!(host.state.overlay.is_none());
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn tool_image_click_matches_the_completed_call_and_only_the_visible_bytes() {
+        let _permit = MEDIA_TEST.lock().await;
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        let id = host.session_id;
+        let row = host.runtime.repository.get_session(id).unwrap().unwrap();
+        let image = opencode_core::encode_base64(&png(4, 3));
+        let messages = [
+            Message::new(
+                id,
+                Role::Assistant,
+                vec![MessagePart::tool_call("shot", "read", json!({}))],
+                1,
+            ),
+            Message::new(
+                id,
+                Role::Tool,
+                vec![MessagePart::tool_result_with_images(
+                    "shot",
+                    "read",
+                    "",
+                    false,
+                    false,
+                    vec![
+                        ToolResultImage::new("image/png", &image, Some("first.png".into())),
+                        ToolResultImage::new("image/png", &image, Some("second.png".into())),
+                    ],
+                )],
+                2,
+            ),
+        ];
+        for case in [
+            "call", "owner", "data", "error", "hidden", "folded", "name", "valid",
+        ] {
+            host.state.begin_session(&row, &messages);
+            host.state.colors.choice = Some(crate::tui::theme::ColorMode::Always);
+            host.state.view.hide_tool_details = false;
+            let p = point(&ready(&mut host, 2).await);
+            host.handle_terminal_event(mouse(Down(Left), p)).await;
+            frame(&mut host);
+            let Some(TranscriptEntry::Tool(card)) = host
+                .state
+                .transcript
+                .iter_mut()
+                .find(|row| matches!(row, TranscriptEntry::Tool(_)))
+            else {
+                panic!("tool missing")
+            };
+            match case {
+                "call" => card.call_id = "replacement".into(),
+                "owner" => card.message_id = Some(Uuid::new_v4()),
+                "data" => card.images[0].data = opencode_core::encode_base64(&png(3, 4)),
+                "error" => card.is_error = true,
+                "hidden" => host.state.view.hide_tool_details = true,
+                "folded" => card.expanded = false,
+                "name" => card.images[0].name = Some("new.png".into()),
+                "valid" => {}
+                _ => unreachable!(),
+            }
+            host.handle_terminal_event(mouse(Up(Left), p)).await;
+            if case == "valid" {
+                let screen = display(&mut host, 90, 32);
+                assert!(
+                    screen.contains("Tool result · first.png")
+                        && screen.contains("Attachments · 1 of 2")
+                );
+            } else {
+                assert!(host.state.overlay.is_none(), "{case}");
+            }
+            assert!(host.active_preview.is_none());
+        }
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+}

@@ -139,7 +139,11 @@ impl Tickets {
 }
 
 fn viewer_path(workspace: &str, path: &str) -> bool {
-    if !visible_path(path)
+    visible_path(path) && displayable_path(workspace, path)
+}
+
+pub(super) fn displayable_path(workspace: &str, path: &str) -> bool {
+    if !super::review_export::context::visible_name(path)
         || workspace.encode_utf16().count() + 1 + path.encode_utf16().count() > 8192
         || workspace
             .chars()

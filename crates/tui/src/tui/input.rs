@@ -170,10 +170,10 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     #[cfg(unix)]
     ("Ctrl+Z", "Suspend · return with fg"),
     ("F5 or /skills", "Search and insert a skill at the cursor"),
-    ("Mouse wheel", "Scroll the transcript · drag, Ctrl+Y to copy"),
+    ("Mouse wheel", "Scroll · drag, Ctrl+Y to copy · click prompt"),
     ("F2 / Shift+F2", "Next / previous recent model"),
     ("Ctrl+X M or /model", "Find a model · Ctrl+F favorite · Ctrl+A connect"),
-    ("Ctrl+X I or /media", "View attachments · ← / → to browse"),
+    ("Ctrl+X I or /media", "Gallery · click a preview or use ← / →"),
     ("Ctrl+X Y or /paste-image", "Stage one local clipboard image · /detach to remove"),
     ("Ctrl+X X or /export", "Save visible prompts and replies · Ctrl+Y confirms"),
     ("Ctrl+X B or /fork", "Branch before a prompt · /fork N copies through N"),

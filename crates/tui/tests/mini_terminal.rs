@@ -464,47 +464,51 @@ fn mini_pty_cursor_stays_inside_each_private_screen() {
     assert_eq!(public.matches("RECENT_REPLY").count(), 1);
 }
 
-#[test]
-fn session_thumbnails_only_render_inside_the_opted_in_regular_alternate_screen() {
+fn terminal_image(root: &tempfile::TempDir, mode: &str) -> Pty {
     let image = image::RgbaImage::from_pixel(5, 4, image::Rgba([122, 30, 80, 255]));
     let mut output = std::io::Cursor::new(Vec::new());
     image
         .write_to(&mut output, image::ImageFormat::Png)
         .unwrap();
     let data = opencode_core::encode_base64(&output.into_inner());
+    let paths = ConfigPaths::from_roots(
+        root.path().join("config"),
+        root.path().join("data"),
+        root.path().join("project"),
+    );
+    fs::create_dir_all(&paths.data_dir).unwrap();
+    fs::write(
+        paths.data_dir.join("tui-view.json"),
+        r#"{"session_images":true}"#,
+    )
+    .unwrap();
+    let args: &[&str] = match mode {
+        "regular" => &["tui", "--color=always"],
+        "mono" => &["tui", "--mono"],
+        _ => &[
+            "mini",
+            "--scrollback",
+            "--color=always",
+            "--replay-limit",
+            "2",
+        ],
+    };
+    Pty::launch_fixture(
+        root.path(),
+        "http://127.0.0.1:1",
+        args,
+        None,
+        None,
+        None,
+        Some(&data),
+    )
+}
+
+#[test]
+fn session_thumbnails_only_render_inside_the_opted_in_regular_alternate_screen() {
     for mode in ["regular", "mono", "mini"] {
         let root = tempfile::tempdir().unwrap();
-        let paths = ConfigPaths::from_roots(
-            root.path().join("config"),
-            root.path().join("data"),
-            root.path().join("project"),
-        );
-        fs::create_dir_all(&paths.data_dir).unwrap();
-        fs::write(
-            paths.data_dir.join("tui-view.json"),
-            r#"{"session_images":true}"#,
-        )
-        .unwrap();
-        let args: &[&str] = match mode {
-            "regular" => &["tui", "--color=always"],
-            "mono" => &["tui", "--mono"],
-            _ => &[
-                "mini",
-                "--scrollback",
-                "--color=always",
-                "--replay-limit",
-                "2",
-            ],
-        };
-        let mut term = Pty::launch_fixture(
-            root.path(),
-            "http://127.0.0.1:1",
-            args,
-            None,
-            None,
-            None,
-            Some(&data),
-        );
+        let mut term = terminal_image(&root, mode);
         if mode == "mini" {
             term.wait("RECENT_REPLY");
             term.wait("Scrollback on");
@@ -529,6 +533,63 @@ fn session_thumbnails_only_render_inside_the_opted_in_regular_alternate_screen()
                 && !public.contains("private-shot")
                 && !public.contains("private_title")
         );
+    }
+}
+
+#[test]
+fn terminal_thumbnail_click_selects_only_painted_pixels_and_mini_keeps_keyboard_fallback() {
+    for mode in ["regular", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let mut term = terminal_image(&root, mode);
+        if mode == "mini" {
+            term.wait("RECENT_REPLY");
+            term.wait("Scrollback on");
+            term.send(F12);
+        }
+        term.wait(ENTER);
+        term.wait("private-shot.png");
+        if mode == "regular" {
+            term.wait("▀");
+        }
+        term.wait("\x1b[?25h");
+        // The cached 5×4 preview is centred beneath the last prompt.
+        // Mini deliberately paints no thumbnail, even inside F12.
+        term.send(b"\x1b[<0;10;17M\x1b[<0;10;17m");
+        if mode == "mini" {
+            term.send(b"\x1b[200~still_editing\x1b[201~");
+            term.wait_for_draft_frame("still_editing");
+            let painted = String::from_utf8_lossy(&term.bytes[..term.mark]);
+            assert!(!painted.contains("Attachments · ") && !painted.contains('▀'));
+            term.send(b"\x18i");
+        }
+        term.wait("Attachments · 1 of 1");
+        term.wait("Your prompt · private-shot.png");
+        term.wait("5×4");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b");
+        term.wait("\x1b[?25h");
+        if mode == "mini" {
+            // A nonempty composer keeps F12 inside the private screen.
+            term.resize(32, 122);
+            term.wait_for_draft_frame("still_editing");
+            term.send(b"\x17"); // clear the single word
+            term.send(F12);
+            term.wait(LEAVE);
+            term.wait("Scrollback on");
+        }
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for hidden in [
+            "▀",
+            "private-shot",
+            "private_title",
+            "Attachments · ",
+            "5×4",
+            "still_editing",
+        ] {
+            assert!(!public.contains(hidden), "{mode}: {hidden}");
+        }
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("iVBOR"));
     }
 }
 
@@ -1868,6 +1929,69 @@ async fn timeline_live_prompt_offers_the_saved_clock_fork_and_rewind_without_reo
         }
         assert_eq!(server.request_count(), 1);
         server.shutdown().await;
+    }
+}
+
+#[test]
+fn terminal_saved_prompt_click_previews_the_exact_message_and_only_jumps_on_a_fresh_key() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            let mut term = Pty::launch(root.path(), url, &["--quiet", "--replay-limit", "2"]);
+            term.wait("RECENT_REPLY");
+            term.wait("Scrollback on");
+            term.send(F12);
+            term
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait(ENTER);
+        term.wait("private_followup");
+        term.wait_for_draft_frame("RECENT_REPLY");
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let row = db.list_sessions().unwrap().pop().unwrap();
+        let before = db.load_messages(row.id).unwrap();
+        // The same follow-up is the third full-screen message and the
+        // first in the bounded Mini replay. Target its first glyph.
+        let y = if mini { 2 } else { 9 };
+        term.send(format!("\x1b[<0;3;{y}M\x1b[<0;3;{y}mj").as_bytes());
+        term.wait(if mini { "Prompt 1" } else { "Prompt 3" });
+        term.wait("private_followup");
+        term.wait("J Jump");
+        term.wait("F Fork");
+        term.wait("Ctrl+Y Copy");
+        term.wait("\x1b[?25l");
+        term.send(b"j");
+        term.wait_for_draft_frame("private_followup");
+        if mini {
+            term.send(F12);
+            term.wait("Scrollback on");
+        }
+        term.shutdown();
+        assert_eq!(db.list_sessions().unwrap().len(), 1);
+        assert_eq!(db.load_messages(row.id).unwrap(), before);
+        let all = String::from_utf8_lossy(&term.bytes);
+        assert!(!all.contains("\x1b]52;") && !all.contains("Copied to clipboard"));
+        if mini {
+            assert!(!all.contains("private_question") && !all.contains("older_reply"));
+        }
+        let public = Pty::primary(&term.bytes);
+        for marker in [
+            "private_question",
+            "private_followup",
+            "J Jump",
+            "Ctrl+Y Copy",
+            "F Fork",
+            "Timeline",
+        ] {
+            assert!(!public.contains(marker), "{public}");
+        }
     }
 }
 

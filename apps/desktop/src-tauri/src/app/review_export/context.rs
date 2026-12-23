@@ -28,7 +28,7 @@ pub(crate) struct ContextReply {
     diff: Option<String>,
 }
 
-pub(in crate::app) fn visible_path(path: &str) -> bool {
+pub(in crate::app) fn visible_name(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= 4096
         && !path.contains(['\\', ':', '\u{fffd}'])
@@ -43,6 +43,10 @@ pub(in crate::app) fn visible_path(path: &str) -> bool {
                 && name.trim() == name
                 && !protected_component(name)
         })
+}
+
+pub(in crate::app) fn visible_path(path: &str) -> bool {
+    visible_name(path)
         && !path.rsplit_once('.').is_some_and(|(_, ext)| {
             matches!(
                 ext.to_ascii_lowercase().as_str(),
@@ -93,11 +97,19 @@ struct Image {
 
 // A non-dot name can still be hidden by Finder or Explorer. Reject links
 // and alternate spellings before opening any part of the requested path.
-pub(in crate::app) fn visible_file(root: &Path, path: &str) -> Option<String> {
+// Restore previews may name a deleted file or missing parent, but any
+// ancestor that still exists must pass the regular viewer's visibility rules.
+pub(in crate::app) fn visible_target(root: &Path, path: &str, allow_missing: bool) -> Option<()> {
     let mut current = root.to_owned();
     for part in path.split('/') {
         current.push(part);
-        let meta = current.symlink_metadata().ok()?;
+        let meta = match current.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(error) if allow_missing && error.kind() == std::io::ErrorKind::NotFound => {
+                return Some(())
+            }
+            Err(_) => return None,
+        };
         if !meta.is_dir() && !meta.is_file() {
             return None;
         }
@@ -125,7 +137,12 @@ pub(in crate::app) fn visible_file(root: &Path, path: &str) -> Option<String> {
     if current.canonicalize().ok()? != current || !current.is_file() {
         return None;
     }
-    stamp(&current, false, true)
+    Some(())
+}
+
+pub(in crate::app) fn visible_file(root: &Path, path: &str) -> Option<String> {
+    visible_target(root, path, false)?;
+    stamp(&root.join(path), false, true)
 }
 
 impl Plan {

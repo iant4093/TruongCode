@@ -1625,3 +1625,133 @@ fn steer_receipts_require_exact_primary_owner_and_single_persisted_text() {
     assert!(repo.delete_session(root.id).unwrap());
     assert_eq!(check(&root, steer.id, text), None);
 }
+
+#[test]
+fn saved_prompt_checks_timestamp_archive_exact_owner_and_canonical_single_text() {
+    let (_dir, path, repo) = open_temp_repository();
+    let owner = repo
+        .create_session(&NewSession::new("same", "model"))
+        .unwrap();
+    let other = repo
+        .create_session(&NewSession::new("same", "model"))
+        .unwrap();
+    let child = repo
+        .create_session(&NewSession::new("same", "model").with_parent_id(owner.id))
+        .unwrap();
+    let text = "  keep spaces\n雪 and \"quotes\"  ";
+    let mut row = Message::text(owner.id, Role::User, text, now_millis());
+    let id = row.id;
+    let at = row.created_at;
+    let check = |owner: &opencode_storage::repository::SessionRecord, id, at, text: &str| {
+        repo.matches_saved_prompt(owner, id, at, text).unwrap()
+    };
+    assert!(!check(&owner, id, at, text));
+    repo.append_message(&row).unwrap();
+    assert!(check(&owner, id, at, text));
+    assert!(!check(&owner, id, at + 1, text));
+    assert!(!check(&owner, id, at, text.trim()));
+    assert!(!check(&other, id, at, text));
+    let mut stale = owner.clone();
+    stale.workspace_path = "other".into();
+    assert!(!check(&stale, id, at, text));
+    stale = owner.clone();
+    stale.created_at += 1;
+    assert!(!check(&stale, id, at, text));
+    for (session, role) in [(child.id, Role::User), (owner.id, Role::Assistant)] {
+        let invalid = Message::text(session, role, text, at);
+        repo.append_message(&invalid).unwrap();
+        let mut forged = if session == child.id {
+            child.clone()
+        } else {
+            owner.clone()
+        };
+        forged.parent_id = None;
+        assert!(!check(&forged, invalid.id, at, text));
+    }
+    let steer = Message::text(owner.id, Role::User, "steer", at);
+    let absent = Uuid::new_v4();
+    repo.append_message(&steer).unwrap();
+    repo.set_session_archived(owner.id, true).unwrap();
+    assert!(!check(&owner, id, at, text));
+    assert_eq!(
+        repo.steer_delivered(&owner, steer.id, "steer").unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        repo.steer_delivered(&owner, absent, "steer").unwrap(),
+        Some(false)
+    );
+    assert_eq!(
+        repo.steer_delivered(&owner, steer.id, "other").unwrap(),
+        None
+    );
+    repo.set_session_archived(owner.id, false).unwrap();
+    assert!(check(&owner, id, at, text));
+    row.parts.push(MessagePart::text("second"));
+    repo.save_message(&row).unwrap();
+    assert!(!check(&owner, id, at, text));
+    row.parts.pop();
+    repo.save_message(&row).unwrap();
+    let db = Connection::open(path).unwrap();
+    db.execute(
+        "UPDATE message_parts SET payload_json=' ' || payload_json WHERE message_id=?1",
+        [id.to_string()],
+    )
+    .unwrap();
+    assert!(!check(&owner, id, at, text));
+    // Even a corrupt oversized replacement of the requested part or an
+    // unrelated row cannot trigger JSON or media decoding.
+    db.execute("UPDATE message_parts SET kind='recording', payload_json=zeroblob(4194304) WHERE message_id=?1",[id.to_string()]).unwrap();
+    assert!(!check(&owner, id, at, text));
+    assert!(check(&owner, steer.id, at, "steer"));
+    db.execute("UPDATE message_parts SET kind='text', payload_json=CAST(payload_json AS TEXT) WHERE message_id=?1",[id.to_string()]).unwrap();
+    assert!(!check(&owner, id, at, text));
+}
+
+#[test]
+fn saved_prompt_limit_is_bytes_and_never_changes_steering_character_limits() {
+    let (_dir, _path, repo) = open_temp_repository();
+    let owner = repo
+        .create_session(&NewSession::new("root", "model"))
+        .unwrap();
+    let text = "🙂".repeat(16 * 1024);
+    for (text, allowed) in [(text.clone(), true), (text + "x", false)] {
+        let row = Message::text(owner.id, Role::User, &text, now_millis());
+        repo.append_message(&row).unwrap();
+        assert_eq!(
+            repo.matches_saved_prompt(&owner, row.id, row.created_at, &text)
+                .unwrap(),
+            allowed
+        );
+        assert_eq!(
+            repo.steer_delivered(&owner, row.id, &text).unwrap(),
+            Some(true)
+        );
+    }
+}
+
+#[test]
+fn saved_prompt_checks_and_steering_remain_read_only_on_older_databases() {
+    let (_dir, path, repo) = open_temp_repository();
+    let owner = repo
+        .create_session(&NewSession::new("root", "model"))
+        .unwrap();
+    let message = Message::text(owner.id, Role::User, "approved", now_millis());
+    repo.append_message(&message).unwrap();
+    drop(repo);
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("DROP TABLE session_archives;").unwrap();
+    drop(db);
+    let readonly =
+        || Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let repo = SqliteRepository::from_connection(readonly()).unwrap();
+    assert_eq!(
+        repo.steer_delivered(&owner, message.id, "approved")
+            .unwrap(),
+        Some(true)
+    );
+    assert!(repo
+        .matches_saved_prompt(&owner, message.id, message.created_at, "approved")
+        .unwrap());
+    assert!(!readonly().table_exists(None, "session_archives").unwrap());
+}

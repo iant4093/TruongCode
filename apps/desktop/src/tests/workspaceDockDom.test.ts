@@ -1083,6 +1083,40 @@ describe('WorkspaceDock — one panel, real tabs, real tab bodies', () => {
 });
 
 describe('WorkspaceDock — resizable, persisted width + separator keyboard', () => {
+  it('uses the measured column, preserves user width and cancels an interrupted drag', async () => {
+    const key = 'truongcode.ui.workspaceDockWidth.v1';
+    localStorage.setItem(key, '700');
+    container.className = 'app-window-frame';
+    Object.defineProperty(container, 'currentCSSZoom', { value: 1.2 });
+    await renderHarness({ open: true, tab: 'files', expanded: false });
+    const sep = separator();
+    let pixels = 900;
+    vi.spyOn(host(), 'getBoundingClientRect').mockImplementation(() => new DOMRect(0, 0, pixels, 660));
+    const resize = () => act(() => { window.dispatchEvent(new Event('resize')); });
+    resize();
+    expect(sep.getAttribute('aria-valuemax')).toBe('430');
+    expect(sep.getAttribute('aria-valuenow')).toBe('430');
+    press(sep, 'End');
+    pointer(sep, 'pointerdown', { clientX: 1000 });
+    pointer(window, 'pointerup');
+    expect(localStorage.getItem(key)).toBe('700');
+    pointer(sep, 'pointerdown', { clientX: 1000 });
+    pointer(window, 'pointermove', { clientX: 1060 });
+    expect(sep.getAttribute('aria-valuenow')).toBe('380');
+    pointer(window, 'pointercancel');
+    expect(sep.getAttribute('aria-valuenow')).toBe('430');
+    expect(localStorage.getItem(key)).toBe('700');
+    pointer(sep, 'pointerdown', { clientX: 1000 });
+    pointer(window, 'pointermove', { clientX: 1060 });
+    pixels = 1300;
+    resize();
+    pointer(window, 'pointerup');
+    expect(host().classList.contains('is-dock-resizing')).toBe(false);
+    expect(sep.getAttribute('aria-valuemax')).toBe('720');
+    expect(sep.getAttribute('aria-valuenow')).toBe('700');
+    expect(localStorage.getItem(key)).toBe('700');
+  });
+
   it('defaults to 520px, exposes separator semantics and writes the CSS var', async () => {
     await renderHarness({ open: true, tab: 'files', expanded: false });
     const sep = separator();

@@ -6,7 +6,7 @@ use super::{
 };
 use crate::tui::{
     media::Source,
-    thumbnail::session::{Status, MAX_VISIBLE},
+    thumbnail::session::{Painted, Status, MAX_VISIBLE},
 };
 use opencode_core::image::MAX_TOOL_RESULT_IMAGES;
 
@@ -69,14 +69,15 @@ impl Layout {
         state: &AppState,
         theme: &Theme,
         top: usize,
-    ) -> Vec<Source> {
+    ) -> (Vec<Source>, Vec<Painted>) {
         let mut visible = Vec::new();
+        let mut hits = Vec::new();
         let Some(cache) = state
             .session_images
             .as_ref()
             .filter(|cache| cache.current(state))
         else {
-            return visible;
+            return (visible, hits);
         };
         let end = top.saturating_add(usize::from(area.height));
         let first = self.0.partition_point(|slot| slot.row < top);
@@ -95,6 +96,24 @@ impl Layout {
                 match cache.preview(state, slot.source) {
                     Some(Status::Ready(image)) => {
                         render_thumbnail(frame, rect, image, theme);
+                        if state.selectable_chat() {
+                            // Inspect at most 15 by 4 cells per ready image.
+                            // Centering margins and transparent padding stay inert.
+                            let mut cells = Vec::new();
+                            for y in rect.top()..rect.bottom() {
+                                for x in rect.left()..rect.right() {
+                                    let cell = &frame.buffer_mut()[(x, y)];
+                                    if cell.symbol() == "▀"
+                                        && (cell.fg != theme.surface || cell.bg != theme.surface)
+                                    {
+                                        cells.push((x, y));
+                                    }
+                                }
+                            }
+                            if let Some(hit) = Painted::new(state, slot.source, image, cells) {
+                                hits.push(hit);
+                            }
+                        }
                         continue;
                     }
                     None | Some(Status::Pending(_)) => continue,
@@ -103,6 +122,6 @@ impl Layout {
             }
             frame.render_widget(Paragraph::new("Ctrl+X I").style(theme.muted_style()), rect);
         }
-        visible
+        (visible, hits)
     }
 }

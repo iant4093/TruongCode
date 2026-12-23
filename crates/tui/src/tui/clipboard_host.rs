@@ -149,6 +149,11 @@ impl Host {
             return Box::pin(self.rewind_key(key)).await;
         }
         let open = menu.review.is_none() && key.code == KeyCode::Tab && key.modifiers.is_empty();
+        let jump = matches!(key.code, KeyCode::Char('j' | 'J'))
+            && (key.modifiers.is_empty() || key.modifiers == crossterm::event::KeyModifiers::SHIFT)
+            && menu.review.as_ref().is_some_and(|r| {
+                r.fork.is_none() && r.source.message.is_some() && !r.paste_blocked
+            });
         let fork = matches!(key.code, KeyCode::Char('f' | 'F'))
             && (key.modifiers.is_empty() || key.modifiers == crossterm::event::KeyModifiers::SHIFT)
             && menu
@@ -156,7 +161,7 @@ impl Host {
                 .as_ref()
                 .is_some_and(|r| r.fork.is_none() && r.source.message.is_some());
         let confirm = menu.review.is_some() && DirectoryCopy::confirms(key);
-        if !open && !fork && !confirm {
+        if !open && !jump && !fork && !confirm {
             return false;
         }
         if key.kind != KeyEventKind::Press {
@@ -179,6 +184,11 @@ impl Host {
                 NoticeKind::Warning,
                 "Timeline changed or unavailable. No action taken.",
             );
+            return true;
+        }
+        if jump {
+            self.state.jump_to_entry(source.index);
+            self.state.suppress_repeat = true;
             return true;
         }
         if fork {
@@ -271,6 +281,35 @@ impl Host {
         Guard::new(&self.runtime, &self.secret_store)
     }
 
+    /// A click selects one persisted prompt. It never authorizes an action
+    /// or resolves a different row by matching the prompt's text.
+    fn review_clicked_prompt(&mut self, source: Source, created: i64) {
+        let (Some(id), Some(owner)) = (source.message, self.prompt_owner(self.session_id)) else {
+            return;
+        };
+        if !self.state.selectable_chat() || self.active_clipboard.is_some() {
+            return;
+        }
+        self.state.open_navigation(true, "");
+        self.bind_timeline();
+        let saved = self.state.select_timeline_prompt(&source)
+            && self.timeline_authorized(&source)
+            && self
+                .runtime
+                .repository
+                .matches_saved_prompt(&owner, id, created, &source.text)
+                .unwrap_or(false)
+            && self.timeline_revision_current();
+        if !saved {
+            self.state.close_overlay();
+            return;
+        }
+        if let Some(menu) = self.state.timeline_menu_mut() {
+            menu.review = Some(Review::new(source));
+            self.state.suppress_repeat = true;
+        }
+    }
+
     pub(super) async fn selection_event(
         &mut self,
         event: &Event,
@@ -279,6 +318,16 @@ impl Host {
         match self.state.selection_action(event) {
             Action::Skip => return false,
             Action::Changed => return true,
+            Action::Prompt(source, created) => {
+                self.state.selection.clear();
+                self.review_clicked_prompt(source, created);
+                return true;
+            }
+            Action::Image(source, image) => {
+                self.state.selection.clear();
+                self.open_clicked_image(source, image);
+                return true;
+            }
             Action::Copy => {}
         }
         let text = self

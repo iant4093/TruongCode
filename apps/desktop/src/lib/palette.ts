@@ -867,6 +867,7 @@ export interface PaletteScope {
   closedSearch?: ClosedSearch;
   includeSettings?: boolean;
   settingsBlocked?: string;
+  showLanguageServers?: boolean;
   /** Active root chat's open files, shown before a search is entered. */
   recentFiles?: readonly WorkspaceFileMatch[];
   mode?: PaletteMode;
@@ -953,7 +954,7 @@ export function paletteResults(
   }));
   const fileEntries = matchedFiles.map((file) => ({ kind: 'file' as const, file }));
   const settingEntries = needle && scope.includeSettings && (mode === 'all' || mode === 'quick')
-    ? paletteSettings(query).map((setting) => ({ kind: 'setting' as const, setting, disabledReason: scope.settingsBlocked }))
+    ? paletteSettings(query, scope.showLanguageServers).map((setting) => ({ kind: 'setting' as const, setting, disabledReason: scope.settingsBlocked }))
     : [];
   const commandEntries = matchedCommands.map((command) => ({ kind: 'command' as const, command }));
   const order: PaletteGroup[] = mode === 'quick' || mode === 'projects'

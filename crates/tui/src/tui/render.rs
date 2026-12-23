@@ -537,7 +537,11 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState, prior_question: Option<Que
         state.selection.clear();
     }
     if let Some(viewport) = viewport {
-        state.selection.bind(viewport.selection);
+        state.selection.bind(
+            viewport.selection,
+            viewport.image_hits,
+            frame.area().as_size(),
+        );
         state.transcript_width = viewport.width;
         if let Some(cache) = &mut state.session_images {
             cache.visible = viewport.images;
@@ -562,6 +566,7 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState, prior_question: Option<Que
 struct Viewport {
     selection: Option<TextProjection>,
     images: Vec<super::media::Source>,
+    image_hits: Vec<super::thumbnail::session::Painted>,
     track: Option<Track>,
     width: usize,
     height: usize,
@@ -1105,7 +1110,7 @@ fn render_transcript(
     if let Some(map) = &selection {
         state.selection.highlight(state, frame, map);
     }
-    let visible_images = images.paint(frame, content, state, theme, top);
+    let (visible_images, image_hits) = images.paint(frame, content, state, theme, top);
     // Selection and thumbnails above see only actual content. The scrollbar
     // uses the current viewport extent, including any space after the tail.
     let extent = if top == 0 {
@@ -1142,6 +1147,7 @@ fn render_transcript(
     Some(Viewport {
         selection,
         images: visible_images,
+        image_hits,
         track,
         width,
         height,

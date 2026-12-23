@@ -256,6 +256,7 @@ export function CommandPalette({
   watchTick = 0,
   onOpenSetting,
   settingsBlocked,
+  showLanguageServers,
   recentFiles,
   mode = 'all',
   projects,
@@ -416,10 +417,10 @@ export function CommandPalette({
         pinnedIds,
         fileQuery ? fileResults : [],
         { mode: currentMode, projects, projectBlocked, archived: restoreChat ? scoped.filtered : archived,
-          recentFiles, closedSearch, workers, workerBlocked, includeSettings, settingsBlocked, inventory, verifySelection, showQuickActions },
+          recentFiles, closedSearch, workers, workerBlocked, includeSettings, settingsBlocked, showLanguageServers, inventory, verifySelection, showQuickActions },
       ),
     [chats.results, commands, sessions, pinnedIds, trimmedQuery, fileQuery, fileResults, currentMode, projects, projectBlocked,
-      archived, recentFiles, closedSearch, workers, workerBlocked, includeSettings, settingsBlocked, inventory,
+      archived, recentFiles, closedSearch, workers, workerBlocked, includeSettings, settingsBlocked, showLanguageServers, inventory,
       verifySelection, scoped.filtered, restoreChat, showQuickActions],
   );
   const entries = results.entries;

@@ -12935,7 +12935,28 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
     let overview = invoke_ipc(&webview, "get_settings_overview", json!({}))
         .expect("get_settings_overview IPC ok");
     let object = overview.as_object().expect("overview object");
-    assert_eq!(object.len(), 38, "exact overview keys: {object:?}");
+    assert_eq!(object.len(), 43, "exact overview keys: {object:?}");
+    assert_eq!(
+        overview["lsp_navigation"],
+        load_config(&fixture.paths)
+            .unwrap()
+            .lsp
+            .navigation_requested()
+    );
+    assert_eq!(
+        overview["lsp_navigation_workspace"],
+        workspace_key(&fixture.workspace)
+    );
+    assert_eq!(overview["lsp_navigation_blocked"], false);
+    assert_eq!(overview["lsp_navigation_locked"], false);
+    assert_eq!(
+        overview["language_servers"],
+        json!([
+            {"id":"rust","extensions":["rs"],"disabled":false},
+            {"id":"typescript","extensions":["cjs","cts","js","jsx","mjs","mts","ts","tsx"],"disabled":false},
+            {"id":"python","extensions":["py","pyi","pyw"],"disabled":false},
+        ])
+    );
     let revision = object["permission_revision"]
         .as_str()
         .expect("permission receipt");
@@ -21170,10 +21191,18 @@ async fn fork_from_message_and_rewind_ipc_commands_are_registered_with_the_docum
         .as_str()
         .expect("copied message id")
         .to_owned();
+    let workspace = runtime.bootstrap().await.unwrap().workspace_path;
+    let proposed =
+        json!({"sessionId":fork_id,"messageId":copied_last_id,"expectedWorkspace":workspace});
+    assert!(invoke_ipc(&webview, "rewind_session_to_message", proposed.clone()).is_err());
+    let fork_preview = invoke_ipc(&webview, "prepare_session_rewind", proposed).unwrap();
+    assert_eq!(fork_preview["removed_messages"], 2);
+    assert_eq!(fork_preview["files"], json!([]));
+    assert!(fork_preview["ticket"].is_string());
     let rewound_fork = invoke_ipc(
         &webview,
         "rewind_session_to_message",
-        json!({"sessionId": fork_id, "messageId": copied_last_id}),
+        json!({"sessionId": fork_id, "messageId": copied_last_id,"ticket":fork_preview["ticket"]}),
     )
     .expect("rewind_session_to_message on fork IPC ok");
     assert_eq!(rewound_fork["session"]["id"], fork_id.as_str());
@@ -21188,12 +21217,33 @@ async fn fork_from_message_and_rewind_ipc_commands_are_registered_with_the_docum
         json!({"sessionId": source_id}),
     )
     .expect("reactivate source over IPC");
-    let rewound = invoke_ipc(
-        &webview,
-        "rewind_session_to_message",
-        json!({"sessionId": source_id, "messageId": m4.id.to_string()}),
-    )
-    .expect("rewind_session_to_message IPC ok");
+    let args = json!({"sessionId":source_id,"messageId":m4.id,"expectedWorkspace":workspace});
+    let settings = WebviewWindowBuilder::new(&app, "settings", Default::default())
+        .build()
+        .unwrap();
+    assert!(invoke_ipc(&settings, "prepare_session_rewind", args.clone()).is_err());
+    let mut wrong_workspace = args.clone();
+    wrong_workspace["expectedWorkspace"] = json!("elsewhere");
+    assert!(invoke_ipc(&webview, "prepare_session_rewind", wrong_workspace).is_err());
+    let preview = invoke_ipc(&webview, "prepare_session_rewind", args.clone()).unwrap();
+    assert_eq!(
+        preview["files"],
+        json!([{"path":"ipc.txt","action":"restore"}])
+    );
+    assert_eq!(preview["removed_messages"], 2);
+    let discard = json!({"ticket":preview["ticket"]});
+    assert!(invoke_ipc(&settings, "discard_session_rewind", discard.clone()).is_err());
+    invoke_ipc(&webview, "discard_session_rewind", discard).unwrap();
+    let apply =
+        |review: &Value| json!({"sessionId":source_id,"messageId":m4.id,"ticket":review["ticket"]});
+    assert!(invoke_ipc(&webview, "rewind_session_to_message", apply(&preview)).is_err());
+    let approved = invoke_ipc(&webview, "prepare_session_rewind", args).unwrap();
+    assert_ne!(preview["ticket"], approved["ticket"]);
+    assert!(invoke_ipc(&settings, "rewind_session_to_message", apply(&approved)).is_err());
+    assert_eq!(fixture.read_workspace_file("ipc.txt"), "after ipc\n");
+    let rewound = invoke_ipc(&webview, "rewind_session_to_message", apply(&approved))
+        .expect("rewind_session_to_message IPC ok");
+    assert!(invoke_ipc(&webview, "rewind_session_to_message", apply(&approved)).is_err());
     assert_eq!(rewound["session"]["id"], source_id.as_str());
     assert_eq!(rewound["messages"].as_array().map(Vec::len), Some(2));
     assert_eq!(
@@ -37251,6 +37301,7 @@ mod file_viewer;
 mod fork_origin;
 mod goal;
 mod jobs;
+mod language_servers;
 mod local_context;
 mod local_features;
 mod markdown_export;

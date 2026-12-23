@@ -252,6 +252,23 @@ impl AppState {
         }
     }
 
+    pub(in crate::tui) fn select_timeline_prompt(&mut self, source: &Source) -> bool {
+        let Overlay::Navigation {
+            prompts_only: true,
+            matches,
+            selected,
+            ..
+        } = &mut self.overlay
+        else {
+            return false;
+        };
+        let Some(choice) = matches.iter().position(|&index| index == source.index) else {
+            return false;
+        };
+        *selected = choice;
+        source.current(self)
+    }
+
     pub(in crate::tui) fn timeline_can_preview(&self) -> bool {
         Source::visible(self).is_some()
     }

@@ -380,6 +380,13 @@ impl AppRuntime {
         let clear = move |state: &mut Inner| {
             state.outlines.disconnect(previous);
             if state
+                .rewind
+                .as_ref()
+                .is_some_and(|slot| slot.document() == previous)
+            {
+                state.rewind = None;
+            }
+            if state
                 .pending_import
                 .as_ref()
                 .is_some_and(|review| review.document() == previous)

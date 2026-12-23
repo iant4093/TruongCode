@@ -80,6 +80,39 @@ mod platform {
         pub(in crate::snapshots) fn identity(&self) -> io::Result<Identity> {
             Identity::of(&self.0)
         }
+        /// Identify the link itself relative to the pinned parent. No open
+        /// of the referent is needed, including for dangling links.
+        pub(in crate::snapshots) fn link_identity(&self, name: &str) -> io::Result<Identity> {
+            let name = component(name.as_ref())?;
+            let mut info = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: the parent, component and writable stat buffer are live.
+            if unsafe {
+                libc::fstatat(
+                    self.0.as_raw_fd(),
+                    name.as_ptr(),
+                    info.as_mut_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: fstatat succeeded and initialized the buffer.
+            let info = unsafe { info.assume_init() };
+            if info.st_mode & libc::S_IFMT != libc::S_IFLNK {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            fn identity(
+                device: impl TryInto<u64>,
+                inode: impl TryInto<u64>,
+            ) -> io::Result<Identity> {
+                Ok(Identity(
+                    device.try_into().map_err(|_| io::ErrorKind::InvalidData)?,
+                    inode.try_into().map_err(|_| io::ErrorKind::InvalidData)?,
+                ))
+            }
+            identity(info.st_dev, info.st_ino)
+        }
         fn open(&self, name: &OsStr, flags: i32) -> io::Result<File> {
             let name = component(name)?;
             // SAFETY: the parent descriptor and the single NUL-terminated
@@ -217,6 +250,28 @@ mod platform {
             Err(io::ErrorKind::Unsupported.into())
         }
 
+        #[cfg(windows)]
+        pub(in crate::snapshots) fn link_identity(&self, name: &str) -> io::Result<Identity> {
+            use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            };
+            let link = File::options()
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(self.path.join(name))?;
+            let meta = link.metadata()?;
+            if !meta.file_type().is_symlink()
+                || meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Identity::of(&link)
+        }
+        #[cfg(not(windows))]
+        pub(in crate::snapshots) fn link_identity(&self, _name: &str) -> io::Result<Identity> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
         pub(in crate::snapshots) fn file(&self, name: &str, create: bool) -> io::Result<File> {
             let mut options = File::options();
             #[cfg(windows)]

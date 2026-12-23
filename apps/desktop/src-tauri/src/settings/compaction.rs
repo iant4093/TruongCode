@@ -224,7 +224,7 @@ pub(crate) fn overview(runtime: &Runtime, raw: &toml::Table) -> Option<Compactio
 
 // Work on individual scalar values. Existing keys and their annotations
 // survive a value change, including inline tables and dotted assignments.
-fn put(
+pub(super) fn put(
     table: &mut dyn TableLike,
     parents: &[&str],
     key: &str,

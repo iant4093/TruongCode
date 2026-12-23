@@ -949,3 +949,126 @@ async fn restore_deleted_script_recovers_owner_execute_without_publishing_privat
         );
     }
 }
+
+#[tokio::test]
+async fn undo_stages_every_blob_before_removing_or_overwriting_a_live_file() {
+    let fixture = fixture().await;
+    let first = fixture.write("first", "before first");
+    let created = fixture.workspace.join("created");
+    let last = fixture.write("last", "missing object");
+    let record = fixture
+        .manager
+        .snapshot(fixture.session_id, Uuid::new_v4(), &[first, created, last])
+        .await
+        .unwrap();
+    fixture.write("first", "manual change");
+    fixture.write("created", "new file");
+    fixture.write("last", "last change");
+    let before = dir_snapshot(&fixture.workspace);
+    // Delete just the final loose test blob in this fixture's hidden store.
+    // Its tree and the earlier objects stay readable.
+    let git = fixture.manager.git_dir();
+    let reply = Command::new("git")
+        .arg("--git-dir")
+        .arg(git)
+        .args([
+            "rev-parse",
+            "--verify",
+            &format!("{}:last", record.git_tree_oid),
+        ])
+        .output()
+        .unwrap();
+    assert!(reply.status.success(), "{reply:?}");
+    let oid = std::str::from_utf8(&reply.stdout).unwrap().trim();
+    assert!(matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()));
+    let object = git.join("objects").join(&oid[..2]).join(&oid[2..]);
+    // Git marks loose objects read-only on Windows. Moving one away
+    // simulates loss without changing permissions or relying on unlink.
+    std::fs::rename(&object, fixture.root.path().join("unavailable-object")).unwrap();
+    let failed = fixture.manager.restore(record.id).await.unwrap_err();
+    assert!(matches!(failed, SnapshotError::Git(_)), "{failed}");
+    assert_eq!(dir_snapshot(&fixture.workspace), before);
+    assert_eq!(
+        fixture
+            .manager
+            .latest(fixture.session_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        record.id
+    );
+    assert!(std::fs::read_dir(&fixture.workspace)
+        .unwrap()
+        .all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".truongcode-rewind-")));
+}
+
+#[tokio::test]
+async fn undo_keeps_earlier_paths_intact_when_the_final_leaf_is_now_a_directory() {
+    let fixture = fixture().await;
+    let created = fixture.workspace.join("created.txt");
+    let nested = fixture.write("sub/file.txt", "original");
+    let last = fixture.write("last", "last");
+    let record = fixture
+        .manager
+        .snapshot(
+            fixture.session_id,
+            Uuid::new_v4(),
+            &[created, nested.clone(), last.clone()],
+        )
+        .await
+        .unwrap();
+    fixture.write("created.txt", "created");
+    std::fs::remove_file(&nested).unwrap();
+    std::fs::remove_dir(nested.parent().unwrap()).unwrap();
+    std::fs::remove_file(&last).unwrap();
+    fixture.write("last/keep", "current folder");
+    let before = dir_snapshot(&fixture.workspace);
+    assert!(fixture.manager.restore(record.id).await.is_err());
+    assert_eq!(dir_snapshot(&fixture.workspace), before);
+    assert!(!fixture.workspace.join("sub").exists());
+}
+
+#[tokio::test]
+async fn ordinary_undo_rejects_a_different_directory_at_the_same_workspace_name() {
+    let fixture = fixture().await;
+    let file = fixture.write("notes", "first");
+    let record = fixture
+        .manager
+        .snapshot(fixture.session_id, Uuid::new_v4(), &[file])
+        .await
+        .unwrap();
+    fixture.write("notes", "edited");
+    let previous = fixture.root.path().join("previous");
+    std::fs::rename(&fixture.workspace, &previous).unwrap();
+    fixture.write("notes", "different project");
+    assert!(fixture.manager.restore(record.id).await.is_err());
+    assert_eq!(fixture.read("notes"), "different project");
+    assert_eq!(std::fs::read(previous.join("notes")).unwrap(), b"edited");
+}
+
+#[tokio::test]
+async fn undo_replaces_a_hard_link_and_leaves_the_other_name_unchanged() {
+    let fixture = fixture().await;
+    let file = fixture.write("file", "original");
+    let record = fixture
+        .manager
+        .snapshot(
+            fixture.session_id,
+            Uuid::new_v4(),
+            std::slice::from_ref(&file),
+        )
+        .await
+        .unwrap();
+    let outside = fixture.root.path().join("outside");
+    std::fs::write(&outside, "kept").unwrap();
+    std::fs::remove_file(&file).unwrap();
+    std::fs::hard_link(&outside, &file).unwrap();
+    fixture.manager.restore(record.id).await.unwrap();
+    assert_eq!(fixture.read("file"), "original");
+    assert_eq!(std::fs::read(outside).unwrap(), b"kept");
+}

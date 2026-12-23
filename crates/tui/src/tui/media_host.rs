@@ -2,7 +2,7 @@
 //! A fast sequence of arrow keys coalesces into the most recent selection.
 use super::{Background, Host, NoticeKind, Overlay, Uuid};
 use crate::tui::{
-    media::{Item, MediaAction, Preview},
+    media::{Item, MediaAction, Preview, Source},
     render,
     thumbnail::{self, session::SessionImages, PromptImages, Thumbnail},
 };
@@ -33,6 +33,25 @@ impl Host {
             && matches!(self.runtime.repository.get_session(session),
                 Ok(Some(row)) if row.workspace_path == self.runtime.workspace_key
                     && row.parent_id == self.state.worker_parent)
+    }
+
+    pub(super) fn open_clicked_image(&mut self, source: Source, image: Arc<Thumbnail>) {
+        let session = self.session_id;
+        if self.active_preview.is_some()
+            || self.active_clipboard.is_some()
+            || !self.live_tabs.is_empty()
+            || !self.state.selectable_chat()
+            || !self.image_owner(session)
+            || !self.media_owner(session)
+            || !self.directory_owner()
+            || !self.directory_policy_current()
+        {
+            return;
+        }
+        // Reuse the exact decoded pixels. No file, attachment, history
+        // lookup or asynchronous selection may replace the clicked item.
+        self.state
+            .open_media_at(session, false, Some((source, image)));
     }
 
     pub(super) fn media_action(&mut self, session: Uuid, action: MediaAction) {

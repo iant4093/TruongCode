@@ -67,6 +67,7 @@ async function mount(overrides: Partial<WorkspaceSnapshot> = {}) {
       case 'check_update_feed': return checkRelease();
       case 'install_native_update': return installRelease(args);
       case 'get_settings_overview': return settings;
+      case 'set_lsp_navigation':
       case 'set_compatible_skills':
       case 'set_local_feature':
       case 'set_compaction': return save(args);
@@ -100,6 +101,142 @@ afterEach(() => {
 const skillLabel = 'Compatible project skills';
 const source = { id: 'Ship.v2', name: 'Ship safely', path: '.claude/skills/Ship.v2/SKILL.md', autoinvoke: true };
 const project = snapshot().workspace_path;
+const languageLabel = 'Language server navigation';
+const language = {
+  lsp_navigation_workspace: project, lsp_navigation: false, lsp_navigation_blocked: false, lsp_navigation_locked: false,
+  language_servers: [
+    { id: 'custom-rust', disabled: false, extensions: ['rs'], command: 'private-command', init: 'private-token' },
+    { id: 'python', disabled: true, extensions: ['py', 'pyi'] },
+    { id: 'unused', disabled: true, extensions: [] },
+  ],
+};
+
+it('shows project routes on demand and changes only global language access after confirmation', async () => {
+  settings = { ...settings, ...language };
+  await mount();
+  const button = toggle(languageLabel);
+  expect(checked(languageLabel)).toBe('false');
+  expect(settingsTarget(container, languageLabel)).toBe(button.closest('.settings-pref-row'));
+  for (const copy of ['Outline', 'Go to definition', 'lsp tool', 'across projects', 'start and read project files',
+    'trusted projects and servers', 'Reopen files']) expect(note(languageLabel)).toContain(copy);
+  const detail = container.querySelector<HTMLDetailsElement>('.settings-language-servers')!;
+  expect(detail.textContent).not.toContain('custom-rust');
+  await act(async () => {
+    detail.open = true;
+    detail.dispatchEvent(new Event('toggle'));
+  });
+  for (const text of ['custom-rust', '.rs', 'Configured', 'python', 'Disabled', '.py, .pyi', 'No file types assigned']) {
+    expect(detail.textContent).toContain(text);
+  }
+  expect(container.innerHTML).not.toMatch(/private-command|private-token/);
+  expect(host.invoke.mock.calls.map(([cmd]) => cmd).filter((cmd) => /lsp|language_server|workspace_file/.test(cmd))).toEqual([]);
+  let finish!: (result: SettingsOverview) => void;
+  save.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+  button.focus();
+  await click(languageLabel);
+  await click(languageLabel);
+  expect(save).toHaveBeenCalledExactlyOnceWith({ workspacePath: project, enabled: true });
+  expect(host.invoke).toHaveBeenCalledWith('set_lsp_navigation', { workspacePath: project, enabled: true });
+  expect(button.disabled).toBe(true);
+  expect(toggle(titles).disabled).toBe(true);
+  expect(checked(languageLabel)).toBe('false');
+  button.blur();
+  await act(async () => finish({
+    ...settings, lsp_navigation: true, lsp_navigation_blocked: true, anthropic_thinking_titles: true,
+    language_servers: [{ id: 'newname', extensions: ['js'], disabled: false }],
+  }));
+  expect(document.activeElement).toBe(button);
+  expect(checked(languageLabel)).toBe('true');
+  expect(checked(titles)).toBe('false');
+  expect(note(languageLabel)).toContain('project blocks navigation');
+  expect(detail.textContent).toContain('newname');
+  expect(detail.textContent).not.toContain('custom-rust');
+  expect(JSON.stringify(localStorage)).not.toMatch(/newname|custom-rust|private-command|private-token/);
+  save.mockResolvedValueOnce(settings);
+  await click(languageLabel);
+  expect(save).toHaveBeenLastCalledWith({ workspacePath: project, enabled: false });
+  expect(checked(languageLabel)).toBe('false');
+  expect(note(languageLabel)).not.toContain('project blocks');
+});
+
+it('does not expose language errors, accept a stale save or retry without another click', async () => {
+  settings = { ...settings, ...language };
+  await mount();
+  const accepted = { ...settings, lsp_navigation: true };
+  const bad = [
+    { ...accepted, config_path: '/private' },
+    { ...accepted, lsp_navigation_workspace: '/private' },
+    { ...accepted, lsp_navigation_locked: true },
+    { ...accepted, language_servers: [{ id: '/private', extensions: ['c'], disabled: false }] },
+    settings,
+  ];
+  save.mockRejectedValueOnce(new Error('/private'));
+  for (const value of bad) save.mockResolvedValueOnce(value);
+  for (let index = 0; index <= bad.length; index++) {
+    await click(languageLabel);
+    expect(checked(languageLabel)).toBe('false');
+    expect(container.textContent).not.toContain('/private');
+    expect(container.textContent).toContain('Could not save language navigation.');
+    expect(save).toHaveBeenCalledTimes(index + 1);
+  }
+  const hint = 'Language settings changed. Reload the workspace before saving.';
+  save.mockRejectedValueOnce(hint);
+  await click(languageLabel);
+  expect(container.textContent).toContain(hint);
+  save.mockResolvedValueOnce(accepted);
+  await click(languageLabel);
+  expect(checked(languageLabel)).toBe('true');
+  expect(container.textContent).not.toContain(hint);
+});
+
+it('retains the newer project veto and focus after a deferred language save', async () => {
+  settings = { ...settings, ...language };
+  await mount();
+  let finish!: (result: SettingsOverview) => void;
+  save.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+  const stale = { ...settings, lsp_navigation: true };
+  toggle(languageLabel).focus();
+  await click(languageLabel);
+  settings = { ...settings, lsp_navigation_blocked: true };
+  await open();
+  const search = container.querySelector<HTMLInputElement>('[aria-label="Search settings"]')!;
+  act(() => search.focus());
+  await act(async () => finish(stale));
+  expect(document.activeElement).toBe(search);
+  expect(checked(languageLabel)).toBe('false');
+  expect(note(languageLabel)).toContain('project blocks navigation');
+  expect(save).toHaveBeenCalledTimes(1);
+});
+
+it.each(['old', 'missing', 'other', 'malformed', 'managed', 'busy', 'other chat', 'no routes'])(
+  'guards language navigation for %s', async (mode) => {
+    if (mode !== 'old') settings = { ...settings, ...language };
+    if (mode === 'missing') delete settings.lsp_navigation_workspace;
+    if (mode === 'other') settings.lsp_navigation_workspace = '/different';
+    if (mode === 'malformed') delete settings.language_servers;
+    if (mode === 'managed') settings = { ...settings, lsp_navigation: true, lsp_navigation_locked: true };
+    if (mode === 'no routes') settings = { ...settings, lsp_navigation_blocked: true, language_servers: [] };
+    await mount(mode === 'other chat' ? {
+      sessions: [session(), session({ id: SESSION_ID_2 })], running_session_ids: [SESSION_ID_2], running_session_id: SESSION_ID_2,
+    } : { busy: mode === 'busy' });
+    if (['old', 'missing', 'other', 'malformed'].includes(mode)) {
+      expect(toggle(languageLabel)).toBeNull();
+      expect(container.querySelector('.settings-language-servers')).toBeNull();
+    } else if (mode === 'no routes') {
+      expect(toggle(languageLabel).disabled).toBe(false);
+      expect(note(languageLabel)).toContain('No language servers are enabled');
+    } else {
+      expect(toggle(languageLabel).disabled).toBe(true);
+      await click(languageLabel);
+      if (mode === 'managed') {
+        expect(checked(languageLabel)).toBe('true');
+        expect(note(languageLabel)).toContain('global configuration controls');
+      } else expect(note(languageLabel)).toContain('Finish running chats');
+    }
+    expect(save).not.toHaveBeenCalled();
+  },
+);
+
 const discovery = {
   compatible_skills_workspace: project, compatible_skills: false,
   compatible_skills_blocked: false, compatible_skill_rows: [source],

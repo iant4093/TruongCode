@@ -364,6 +364,18 @@ describe('Workspace dock — width clamp, drag, keyboard and persistence', () =>
     );
   });
 
+  it('preserves 320 logical pixels of chat inside the measured column at a larger zoom', () => {
+    expect(maxWorkspaceDockWidth(1440, 770.9)).toBe(450);
+    expect(maxWorkspaceDockWidth(1440, 1300)).toBe(720);
+    expect(maxWorkspaceDockWidth(1101, 680)).toBe(360);
+    expect(maxWorkspaceDockWidth(1100, 555)).toBe(MAX_WORKSPACE_DOCK_WIDTH);
+    expect(clampWorkspaceDockWidth(Number.NaN, 1440, 770)).toBe(450);
+    expect(stepWorkspaceDockWidth(400, 'End', 1440, false, 770)).toBe(450);
+    expect(stepWorkspaceDockWidth(425, 'ArrowLeft', 1440, true, 770)).toBe(450);
+    expect(dragWorkspaceDockWidth(400, 801, 741, 1440, 800, 1.2)).toBe(450);
+    expect(dragWorkspaceDockWidth(450, 812, 848, 1440, 800, 0.9)).toBe(410);
+  });
+
   it('pointer drag: moving the left-edge handle left grows the dock, right shrinks it', () => {
     // Handle starts at clientX 1000 with a 520px dock.
     expect(dragWorkspaceDockWidth(520, 1000, 900, 1440)).toBe(620);

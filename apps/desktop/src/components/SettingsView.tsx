@@ -13,6 +13,7 @@ import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } fro
 import { SettingsSearch } from './SettingsSearch';
 import type { SettingHit } from '../lib/settingsSearch';
 import type { GoogleDecisionControls, LocalFeatureControls } from '../lib/localFeatures';
+import type { LanguageServerControls } from '../lib/languageServers';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
   ArrowLeft,
@@ -145,6 +146,7 @@ export function SettingsView({
   onSetOpenaiDecisions,
   googleDecisions,
   localFeatures,
+  languageServers,
   sessionControlPending,
   sessionControlError,
   onSetSessionControl,
@@ -280,6 +282,7 @@ export function SettingsView({
   decisionsError?: string | null;
   onSetOpenaiDecisions?: (enabled: boolean) => void;
   googleDecisions?: GoogleDecisionControls;
+  languageServers?: LanguageServerControls;
   localFeatures?: Omit<LocalFeatureControls, 'overview'>;
   sessionControlPending?: boolean;
   sessionControlError?: string | null;
@@ -620,7 +623,8 @@ export function SettingsView({
 
       <div className="settings-main">
         <header className="settings-heading">
-          <SettingsSearch activeTab={activeTab} onSelectTab={selectTab} reveal={reveal} />
+          <SettingsSearch activeTab={activeTab} onSelectTab={selectTab} reveal={reveal}
+            showLanguageServers={!!languageServers} />
           <h2>Settings</h2>
           <p className="settings-subtitle">
             {current ? `TruongCode ${current}` : 'TruongCode desktop'}
@@ -662,6 +666,7 @@ export function SettingsView({
               decisionsError={decisionsError}
               onSetOpenaiDecisions={onSetOpenaiDecisions}
               googleDecisions={googleDecisions}
+              languageServers={languageServers}
               localFeatures={localFeatures && {
                 ...localFeatures, overview, pending: localFeatures.pending || overviewLoading,
               }}

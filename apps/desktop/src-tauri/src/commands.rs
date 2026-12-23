@@ -748,27 +748,41 @@ const INVALID_CLASSIFICATION: &str = "Review the classification setting and try 
 
 /// Exact request shapes prevent the old command from silently ignoring a
 /// workspace guard and the new commands from accepting an unbound request.
-fn classification_choice(
-    body: &tauri::ipc::InvokeBody,
-) -> Result<(Option<&str>, bool), &'static str> {
+fn workspace_choice<'a>(
+    invalid: &'static str,
+    body: &'a tauri::ipc::InvokeBody,
+) -> Result<(Option<&'a str>, bool), &'static str> {
     let tauri::ipc::InvokeBody::Json(serde_json::Value::Object(fields)) = body else {
-        return Err(INVALID_CLASSIFICATION);
+        return Err(invalid);
     };
     let enabled = fields
         .get("enabled")
         .and_then(|value| value.as_bool())
-        .ok_or(INVALID_CLASSIFICATION)?;
+        .ok_or(invalid)?;
     if fields.len() == 1 {
         return Ok((None, enabled));
     }
     let workspace = fields
         .get("workspacePath")
         .and_then(|value| value.as_str())
-        .ok_or(INVALID_CLASSIFICATION)?;
+        .ok_or(invalid)?;
     if fields.len() != 2 || workspace.is_empty() {
-        return Err(INVALID_CLASSIFICATION);
+        return Err(invalid);
     }
     Ok((Some(workspace), enabled))
+}
+
+/// Opt into explicit navigation. No server is probed by this command.
+#[tauri::command]
+pub(crate) async fn set_lsp_navigation(
+    state: State<'_, Arc<AppRuntime>>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<SettingsOverview, String> {
+    const INVALID: &str = "Review the language navigation setting and try again.";
+    let (Some(workspace), enabled) = workspace_choice(INVALID, request.body())? else {
+        return Err(INVALID.into());
+    };
+    state.inner().set_lsp_navigation(workspace, enabled).await
 }
 
 /// Compatibility for clients that only supply an explicit boolean.
@@ -777,7 +791,7 @@ pub async fn set_openai_decisions(
     state: State<'_, Arc<AppRuntime>>,
     request: tauri::ipc::Request<'_>,
 ) -> Result<SettingsOverview, String> {
-    let (None, enabled) = classification_choice(request.body())? else {
+    let (None, enabled) = workspace_choice(INVALID_CLASSIFICATION, request.body())? else {
         return Err(INVALID_CLASSIFICATION.into());
     };
     state.inner().set_openai_decisions(enabled).await
@@ -788,7 +802,8 @@ async fn set_classification_here(
     request: tauri::ipc::Request<'_>,
     feature: crate::settings::LocalFeature,
 ) -> Result<SettingsOverview, String> {
-    let (Some(workspace), enabled) = classification_choice(request.body())? else {
+    let (Some(workspace), enabled) = workspace_choice(INVALID_CLASSIFICATION, request.body())?
+    else {
         return Err(INVALID_CLASSIFICATION.into());
     };
     host.set_local_feature(workspace, feature, enabled).await
@@ -1148,18 +1163,49 @@ pub async fn fork_session_from_message(
         .await
 }
 
-/// T36: rewind the active session to the start of a selected message's turn
-/// (remove that turn and later messages, restore the matching snapshot).
+/// The renderer can select a message, never a snapshot or a path.
 #[tauri::command]
-pub async fn rewind_session_to_message(
+pub(crate) async fn prepare_session_rewind<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
     state: State<'_, Arc<AppRuntime>>,
     session_id: String,
     message_id: String,
-) -> Result<WorkspaceSnapshot, String> {
+    expected_workspace: String,
+) -> Result<crate::app::rewind::Preview, String> {
+    if webview.label() != "main" {
+        return Err("Review this rewind in the main window.".into());
+    }
     state
-        .inner()
-        .rewind_session_to_message(&session_id, &message_id)
+        .prepare_rewind(&session_id, &message_id, Some(&expected_workspace))
         .await
+}
+
+#[tauri::command]
+pub(crate) async fn discard_session_rewind<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    ticket: uuid::Uuid,
+) -> Result<(), String> {
+    if webview.label() != "main" {
+        return Err("Review this rewind in the main window.".into());
+    }
+    state.discard_rewind(ticket).await;
+    Ok(())
+}
+
+/// Only the exact reviewed turn and files may be restored.
+#[tauri::command]
+pub async fn rewind_session_to_message<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    session_id: String,
+    message_id: String,
+    ticket: Option<uuid::Uuid>,
+) -> Result<WorkspaceSnapshot, String> {
+    if webview.label() != "main" {
+        return Err("Review this rewind in the main window.".into());
+    }
+    state.confirm_rewind(&session_id, &message_id, ticket).await
 }
 
 /// Pin the reviewed session family before enabling confirmation.

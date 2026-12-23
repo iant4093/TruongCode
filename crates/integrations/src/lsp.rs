@@ -153,21 +153,29 @@ impl Language {
         }
     }
 
+    // This table is also the single source of default routes for Settings.
+    const DOCUMENTS: &'static [(&'static str, Self, &'static str)] = &[
+        ("rs", Self::Rust, "rust"),
+        ("ts", Self::TypeScript, "typescript"),
+        ("tsx", Self::TypeScript, "typescriptreact"),
+        ("jsx", Self::TypeScript, "javascriptreact"),
+        ("mts", Self::TypeScript, "typescript"),
+        ("cts", Self::TypeScript, "typescript"),
+        ("js", Self::TypeScript, "javascript"),
+        ("mjs", Self::TypeScript, "javascript"),
+        ("cjs", Self::TypeScript, "javascript"),
+        ("py", Self::Python, "python"),
+        ("pyi", Self::Python, "python"),
+        ("pyw", Self::Python, "python"),
+    ];
+
     /// Resolve the server family separately from the editor document type.
     /// React and JS documents reuse one TypeScript project and process.
     pub fn for_document(path: &Path) -> Option<(Self, &'static str)> {
-        let route = match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
-            "tsx" => (Self::TypeScript, "typescriptreact"),
-            "jsx" => (Self::TypeScript, "javascriptreact"),
-            "mts" | "cts" => (Self::TypeScript, "typescript"),
-            "js" | "mjs" | "cjs" => (Self::TypeScript, "javascript"),
-            "pyi" | "pyw" => (Self::Python, "python"),
-            _ => {
-                let language = Self::from_path(path)?;
-                (language, language.language_id())
-            }
-        };
-        Some(route)
+        let ext = path.extension()?.to_str()?;
+        Self::DOCUMENTS
+            .iter()
+            .find_map(|&(suffix, slot, id)| ext.eq_ignore_ascii_case(suffix).then_some((slot, id)))
     }
 
     /// Default document type for this server family.
@@ -261,6 +269,11 @@ pub struct LspConfig {
     /// Trusted opt-in for explicit navigation in tools and file previews.
     /// Diagnostics do not depend on this flag.
     pub navigation_enabled: bool,
+    // Keep the original choice separate from workspace restrictions. Only
+    // trusted global identifiers are recorded, never project-supplied names.
+    pub(crate) navigation_requested: bool,
+    pub(crate) navigation_veto: bool,
+    pub(crate) server_names: BTreeMap<Language, String>,
     /// Explicit routes take precedence, even when a project disables the
     /// chosen server. Never fall back to another executable in that case.
     pub(crate) routes: BTreeMap<String, (Language, String)>,
@@ -289,6 +302,9 @@ impl Default for LspConfig {
         Self {
             servers,
             navigation_enabled: false,
+            navigation_requested: false,
+            navigation_veto: false,
+            server_names: BTreeMap::new(),
             routes: BTreeMap::new(),
             restricted: Default::default(),
             wait_timeout: DEFAULT_WAIT_TIMEOUT,
@@ -298,7 +314,63 @@ impl Default for LspConfig {
     }
 }
 
+/// Inert routing information for the settings UI. A route is a
+/// configuration, not a probe of the executable or running process.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LanguageServerRoute {
+    /// Short trusted config key, or the built-in language name.
+    pub id: String,
+    /// Lowercase extensions reserved for this process slot.
+    pub extensions: Vec<String>,
+    /// Disabled by user or workspace, or all extensions reassigned.
+    pub disabled: bool,
+}
+
 impl LspConfig {
+    /// Global preference before a project veto or an empty server set.
+    pub fn navigation_requested(&self) -> bool {
+        self.navigation_requested
+    }
+
+    /// Whether the workspace explicitly disables the tool.
+    pub fn navigation_vetoed(&self) -> bool {
+        self.navigation_veto
+    }
+
+    /// Configured file types including disabled routes. Do not reveal
+    /// commands, arguments, environment, paths or initialization options.
+    pub fn server_routes(&self) -> Vec<LanguageServerRoute> {
+        let mut names = self.server_names.clone();
+        for slot in Language::ALL {
+            names
+                .entry(slot)
+                .or_insert_with(|| slot.language_id().to_owned());
+        }
+        let mut rows = Vec::with_capacity(names.len());
+        for (slot, id) in names {
+            let mut extensions = self
+                .routes
+                .iter()
+                .filter(|(_, (owner, _))| *owner == slot)
+                .map(|(extension, _)| extension.clone())
+                .collect::<Vec<_>>();
+            if !self.restricted.contains(&slot) {
+                for &(extension, owner, _) in Language::DOCUMENTS {
+                    if owner == slot && !self.routes.contains_key(extension) {
+                        extensions.push(extension.to_owned());
+                    }
+                }
+            }
+            extensions.sort_unstable();
+            rows.push(LanguageServerRoute {
+                id,
+                disabled: !self.servers.contains_key(&slot) || extensions.is_empty(),
+                extensions,
+            });
+        }
+        rows
+    }
+
     /// Return the effective process slot and LSP document language ID.
     /// A disabled route never activates the default fallback.
     pub fn route(&self, path: &Path) -> Option<(Language, &str)> {

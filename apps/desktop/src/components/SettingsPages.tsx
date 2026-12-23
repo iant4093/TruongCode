@@ -19,6 +19,7 @@ import type {
 } from '../contract';
 import { WebSearchSettings } from './WebSearchSettings';
 import { TOOL_OPT_INS, hasOptInState, type GoogleDecisionControls, type LocalFeatureControls } from '../lib/localFeatures';
+import type { LanguageServerControls } from '../lib/languageServers';
 import type { ContextMenuPoint } from '../lib/contextMenu';
 import { pointFromElement } from '../lib/fieldEdit';
 import type { WorkbenchState } from '../lib/workbench';
@@ -263,6 +264,58 @@ function Row({
       </div>
       <div className="settings-pref-control">{children}</div>
     </div>
+  );
+}
+
+function LanguageServers({ controls, locked }: { controls: LanguageServerControls; locked: boolean }) {
+  const { enabled, blocked, servers, pending, busy, onSet, error } = controls;
+  const { label } = TOOL_OPT_INS.lsp_navigation;
+  const [expanded, setExpanded] = useState(false);
+  const disabled = locked || controls.disabled || controls.locked || busy;
+  const remember = useSwitchFocusRestore(pending, disabled);
+  const descriptionId = 'language-navigation-note';
+  const availability = !blocked ? '' : servers.some((row) => !row.disabled)
+    ? ' This project blocks navigation.' : ' No language servers are enabled for this project.';
+  const policy = controls.locked ? ' Your global configuration controls this setting.'
+    : busy ? ' Finish running chats to change this setting.' : '';
+  return (
+    <>
+      <Row
+        className="settings-language-switch"
+        title={label}
+        descriptionId={descriptionId}
+        description={'Enable Outline, Go to definition and the agent’s lsp tool across projects. ' +
+          'Local servers can start and read project files. Use only with trusted projects and servers. ' +
+          'Reopen files after changing this setting.' + availability + policy}
+      >
+        <ToggleSwitch label={label} descriptionId={descriptionId} checked={enabled} disabled={disabled || pending}
+          onChange={(next) => {
+            remember(descriptionId);
+            onSet(next);
+          }} />
+      </Row>
+      {error && <div className="error-banner settings-error-row" role="alert"><span>{error}</span></div>}
+      <details className="settings-language-servers" onToggle={(event) => setExpanded(event.currentTarget.open)}>
+        <summary>Language servers for this project ({servers.length})</summary>
+        {expanded && (
+          <>
+            <p className="muted">These file types come from your configuration. This list does not start servers or check installation.</p>
+            {servers.length > 0 && (
+              <ul>
+                {servers.map(({ id, disabled, extensions }) => (
+                  <li key={id}>
+                    <bdi>{id}</bdi>
+                    <span>{disabled ? 'Disabled' : 'Configured'}</span>
+                    <span className="muted">{extensions.length
+                      ? extensions.map((ext) => '.' + ext).join(', ') : 'No file types assigned'}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </>
+        )}
+      </details>
+    </>
   );
 }
 
@@ -770,6 +823,7 @@ export function PreferencesPanel({
   onSetOpenaiDecisions,
   googleDecisions,
   localFeatures,
+  languageServers,
   sessionControl,
   sessionControlBlocked,
   sessionControlPending,
@@ -816,6 +870,7 @@ export function PreferencesPanel({
   onSetOpenaiDecisions?: (enabled: boolean) => void;
   googleDecisions?: GoogleDecisionControls;
   localFeatures?: LocalFeatureControls;
+  languageServers?: LanguageServerControls;
   sessionControl?: boolean;
   sessionControlBlocked?: boolean;
   sessionControlPending?: boolean;
@@ -929,6 +984,7 @@ export function PreferencesPanel({
             onChange={(enabled) => onSetFormatOnEdit?.(enabled)}
           />
         </Row>
+        {languageServers && <LanguageServers key={languageServers.workspace} controls={languageServers} locked={locked} />}
         <Row
           className="settings-classification"
           title="OpenAI classifications"

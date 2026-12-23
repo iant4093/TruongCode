@@ -928,7 +928,10 @@ impl Host {
             || self.state.restored_review().is_some_and(|r| !r.painted)
             || self.state.visible_timeline_review().is_some_and(|review| {
                 !review.visible
-                    && matches!(review.rewind, Some(super::find::timeline::Rewind::Ready(_)))
+                    && !matches!(
+                        review.rewind,
+                        Some(super::find::timeline::Rewind::Checking(_))
+                    )
             })
         {
             return true;
@@ -1133,6 +1136,20 @@ impl Host {
                             bell.input(&event);
                             if self.question_screen.drawn.is_some() {
                                 self.question_screen.verify(terminal.size()?, &mut self.state);
+                            }
+                            if let Event::Mouse(mouse) = &event {
+                                // The backend may have changed size before the
+                                // corresponding resize event reached this stream.
+                                use crossterm::event::MouseEventKind::{Down, Drag, Up};
+                                if mouse_capture
+                                    && matches!(mouse.kind, Down(_) | Drag(_) | Up(_))
+                                    && self.state.selection.moved_screen(terminal.size()?)
+                                {
+                                    self.state.tab_pointer.clear();
+                                    self.state.scrollbar_input = None;
+                                    dirty = true;
+                                    continue;
+                                }
                             }
                             if !mouse_capture && matches!(event, Event::Mouse(_)) {
                                 self.state.tab_pointer.clear();

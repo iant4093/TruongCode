@@ -600,6 +600,65 @@ describe('Sidebar — resizable separator (T71)', () => {
     render({ scope: 'current' });
     expect(resizer().getAttribute('aria-valuenow')).toBe('208');
   });
+
+  it('charges only a side-by-side dock and restores the original width after a constrained mount', () => {
+    container.className = 'app-window-frame';
+    Object.defineProperty(container, 'currentCSSZoom', { value: 1.2 });
+    let width = 1128;
+    vi.spyOn(container, 'getBoundingClientRect').mockImplementation(() => new DOMRect(0, 0, width, 660));
+    window.localStorage.setItem('truongcode.ui.sidebarWidth.v1', '420');
+    render({ reserveDock: true });
+    expect(resizer().getAttribute('aria-valuemax')).toBe('260');
+    expect(resizer().getAttribute('aria-valuenow')).toBe('260');
+    dispatchKey('End');
+    dispatchPointer('pointerdown', 309);
+    dispatchPointer('pointerup', 309);
+    expect(storedWidth()).toBe(420);
+    render({ reserveDock: false });
+    expect(resizer().getAttribute('aria-valuenow')).toBe('420');
+    render({ reserveDock: true });
+    expect(resizer().getAttribute('aria-valuenow')).toBe('260');
+    width = 1480;
+    act(() => { window.dispatchEvent(new Event('resize')); });
+    expect(resizer().getAttribute('aria-valuenow')).toBe('420');
+    expect(storedWidth()).toBe(420);
+  });
+
+  it('tracks the initial grab offset in zoomed pixels and restores cancelled pointer moves', () => {
+    container.className = 'app-window-frame';
+    Object.defineProperty(container, 'currentCSSZoom', { value: 1.2 });
+    render({ scope: 'current' });
+    dispatchPointer('pointerdown', 246);
+    dispatchPointer('pointermove', 247);
+    expect(resizer().getAttribute('aria-valuenow')).toBe('209');
+    dispatchPointer('pointermove', 306);
+    expect(resizer().getAttribute('aria-valuenow')).toBe('258');
+    dispatchPointer('pointercancel', 306);
+    expect(resizer().getAttribute('aria-valuenow')).toBe('208');
+    expect(storedWidth()).toBeNull();
+    dispatchPointer('pointerdown', 253);
+    dispatchPointer('pointermove', 313);
+    dispatchPointer('pointerup', 313);
+    expect(storedWidth()).toEqual({ version: 1, width: 258 });
+    expect(document.documentElement.style.getPropertyValue('--sidebar-width')).toBe('258px');
+  });
+
+  it('accounts for gutters when the workbench mounts after the sidebar', () => {
+    container.className = 'app-window-frame';
+    Object.defineProperty(container, 'currentCSSZoom', { value: 1.2 });
+    vi.spyOn(container, 'getBoundingClientRect').mockImplementation(() => new DOMRect(0, 0, 1280, 660));
+    render({ reserveDock: true });
+    const sidebar = container.querySelector<HTMLElement>('.app-sidebar')!;
+    vi.spyOn(sidebar, 'getBoundingClientRect').mockImplementation(() => new DOMRect(0, 0, 249.6, 660));
+    const column = document.createElement('div');
+    column.className = 'workspace-body';
+    vi.spyOn(column, 'getBoundingClientRect').mockImplementation(() => new DOMRect(0, 0, 1018.8, 660));
+    container.appendChild(column);
+    act(() => { window.dispatchEvent(new Event('resize')); });
+    expect(resizer().getAttribute('aria-valuemax')).toBe('377');
+    expect(resizer().getAttribute('aria-valuenow')).toBe('208');
+    expect(storedWidth()).toBeNull();
+  });
 });
 
 describe('Sidebar — remembered DSH-like tree (T71)', () => {
