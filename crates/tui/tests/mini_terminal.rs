@@ -4598,43 +4598,114 @@ async fn terminal_direct_steer_recovery_needs_a_fresh_visible_send_and_keeps_min
     }
 }
 
+async fn held_queue_turn(
+    mini: bool,
+    name: &str,
+) -> (
+    tempfile::TempDir,
+    MockCassetteServer,
+    Pty,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let cassette = root.path().join(name);
+    let answer = include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+        .lines()
+        .nth(3)
+        .unwrap();
+    fs::write(&cassette, format!("{answer}\n{answer}\n")).unwrap();
+    let (arrived, ready) = tokio::sync::oneshot::channel();
+    let (release, held) = tokio::sync::oneshot::channel();
+    let server = MockCassetteServer::start_with_gate(cassette, Some((arrived, held))).await;
+    let mut term = if mini {
+        Pty::launch(root.path(), server.base_url(), &["--replay-limit", "1"])
+    } else {
+        Pty::launch_mode(root.path(), server.base_url(), &["tui"], None, None)
+    };
+    term.wait("RECENT_REPLY");
+    if mini {
+        term.wait("Scrollback on");
+    }
+    term.send(b"hold this response\r");
+    // A whole series of composer frames can fill the slave before the
+    // submit key is decoded. Drain them while waiting for actual I/O.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while server.request_count() == 0 {
+        term.pump();
+        assert!(
+            Instant::now() < deadline && term.child.try_wait().unwrap().is_none(),
+            "No request in Mini={mini}"
+        );
+    }
+    tokio::time::timeout(Duration::from_secs(10), ready)
+        .await
+        .unwrap()
+        .unwrap();
+    (root, server, term, release)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_queue_append_and_undo_keep_both_prompts_private_in_both_layouts() {
+    for mini in [true, false] {
+        let (_root, server, mut term, release) = held_queue_turn(mini, "queued-append.jsonl").await;
+        // Type both prompts. Bracketed paste deliberately cannot grant
+        // append, even when the pasted text would fit on one line.
+        term.send(b"APPEND_WAITING\x11ORIGINAL_DRAFT\x18q");
+        term.wait("Queued prompts");
+        term.wait("APPEND_WAITING");
+        term.wait("Ctrl+U Append");
+        term.wait("\x1b[?25l");
+        term.send(b"\x15\r\x11\x13\x15");
+        term.wait("\x1b[?25h");
+        let start = term.mark;
+        term.resize(32, 114);
+        term.wait("ORIGINAL_DRAFT");
+        term.wait_for_draft_frame("APPEND_WAITING");
+        let screen = String::from_utf8_lossy(&term.bytes[start..term.mark]);
+        assert!(!screen.contains("1 paused") && !screen.contains("1 queued"));
+        assert_eq!(server.request_count(), 1);
+        release.send(()).unwrap();
+        term.wait_for_draft_frame(if mini { "1 step" } else { "Turn complete" });
+        // An ordinary editor Undo must park the same item back into
+        // the queue. It cannot replay it on the completed turn.
+        term.send(b"\x1b-");
+        term.wait_for_draft_frame("1 paused");
+        term.resize(31, 112);
+        term.wait("1 paused");
+        term.wait("APPEND_WAITING");
+        term.wait_for_draft_frame("ORIGINAL_DRAFT");
+        term.send(b"\x18q");
+        term.wait("Queued prompts");
+        term.wait("APPEND_WAITING");
+        term.wait("Ctrl+U Append");
+        term.wait("\x1b[?25l");
+        // Enter straight after Ctrl+U must not spend on the idle chat.
+        term.send(b"\x15\r");
+        term.wait("\x1b[?25h");
+        term.resize(32, 114);
+        term.wait("ORIGINAL_DRAFT");
+        term.wait_for_draft_frame("APPEND_WAITING");
+        term.shutdown();
+        let requests = server.recorded_requests();
+        assert_eq!(requests.len(), 1);
+        let public = Pty::primary(&term.bytes);
+        for hidden in [
+            "APPEND_WAITING",
+            "ORIGINAL_DRAFT",
+            "Queued prompts",
+            "Ctrl+U Append",
+        ] {
+            assert!(!requests[0].body.contains(hidden));
+            assert!(!public.contains(hidden), "{hidden}");
+        }
+        server.shutdown().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn terminal_queue_label_click_only_opens_private_review_in_both_layouts() {
     for mini in [true, false] {
-        let root = tempfile::tempdir().unwrap();
-        let cassette = root.path().join("queued-click.jsonl");
-        let answer = include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
-            .lines()
-            .nth(3)
-            .unwrap();
-        fs::write(&cassette, format!("{answer}\n{answer}\n")).unwrap();
-        let (arrived, ready) = tokio::sync::oneshot::channel();
-        let (release, held) = tokio::sync::oneshot::channel();
-        let server = MockCassetteServer::start_with_gate(cassette, Some((arrived, held))).await;
-        let mut term = if mini {
-            Pty::launch(root.path(), server.base_url(), &["--replay-limit", "1"])
-        } else {
-            Pty::launch_mode(root.path(), server.base_url(), &["tui"], None, None)
-        };
-        term.wait("RECENT_REPLY");
-        if mini {
-            term.wait("Scrollback on");
-        }
-        term.send(b"hold this response\r");
-        // A whole series of composer frames can fill the slave before the
-        // submit key is decoded. Drain them while waiting for actual I/O.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while server.request_count() == 0 {
-            term.pump();
-            assert!(
-                Instant::now() < deadline && term.child.try_wait().unwrap().is_none(),
-                "No request in Mini={mini}"
-            );
-        }
-        tokio::time::timeout(Duration::from_secs(10), ready)
-            .await
-            .unwrap()
-            .unwrap();
+        let (_root, server, mut term, release) = held_queue_turn(mini, "queued-click.jsonl").await;
         term.send(b"Q_CLICK_PRIVATE\x11\x1b[200~QUEUE_DRAFT\x1b[201~");
         term.wait_for_draft_frame("QUEUE_DRAFT");
         let (x, y) = tool_control(&mut term, 32, 114, "1 queued");
@@ -4688,40 +4759,7 @@ async fn terminal_queue_label_click_only_opens_private_review_in_both_layouts() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn terminal_queue_steer_keeps_review_private_and_dispatches_once_on_the_current_turn() {
     for mini in [true, false] {
-        let root = tempfile::tempdir().unwrap();
-        let cassette = root.path().join("queued-steer.jsonl");
-        let answer = include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
-            .lines()
-            .nth(3)
-            .unwrap();
-        fs::write(&cassette, format!("{answer}\n{answer}\n")).unwrap();
-        let (arrived, ready) = tokio::sync::oneshot::channel();
-        let (release, held) = tokio::sync::oneshot::channel();
-        let server = MockCassetteServer::start_with_gate(cassette, Some((arrived, held))).await;
-        let mut term = if mini {
-            Pty::launch(root.path(), server.base_url(), &["--replay-limit", "1"])
-        } else {
-            Pty::launch_mode(root.path(), server.base_url(), &["tui"], None, None)
-        };
-        term.wait("RECENT_REPLY");
-        if mini {
-            term.wait("Scrollback on");
-        }
-        term.send(b"hold this response\r");
-        // A whole series of composer frames can fill the slave before the
-        // submit key is decoded. Drain them while waiting for actual I/O.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while server.request_count() == 0 {
-            term.pump();
-            assert!(
-                Instant::now() < deadline && term.child.try_wait().unwrap().is_none(),
-                "No request in Mini={mini}"
-            );
-        }
-        tokio::time::timeout(Duration::from_secs(10), ready)
-            .await
-            .unwrap()
-            .unwrap();
+        let (_root, server, mut term, release) = held_queue_turn(mini, "queued-steer.jsonl").await;
         term.send(b"Q_STEER_PRIVATE\x11\x18q");
         term.wait("Queued prompts");
         term.wait("Q_STEER_PRIVATE");
@@ -8720,6 +8758,101 @@ fn terminal_tabs_return_to_the_selected_prompt_after_other_writes_and_resize() {
             assert!(!public.contains(private), "{public}");
         }
         assert_eq!(db.load_messages(row.id).unwrap(), expected);
+    }
+}
+
+#[test]
+fn terminal_jump_latest_click_returns_to_live_output_but_drag_keeps_the_view_and_draft() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let args: &[&str] = if mini {
+            &["mini", "--scrollback", "--replay-limit", "8"]
+        } else {
+            &["tui"]
+        };
+        let cmd = Pty::fixture_command(path, "http://127.0.0.1:1", args, None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(path.join("config"), path.join("data"), path.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let owner = db.list_sessions().unwrap().pop().unwrap();
+        let long = (1..=78)
+            .map(|i| format!("HIDDEN_QUESTION_{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        db.append_message(&Message::text(
+            owner.id,
+            Role::User,
+            long,
+            owner.created_at + 5,
+        ))
+        .unwrap();
+        db.append_message(&Message::text(
+            owner.id,
+            Role::Assistant,
+            "LATEST_VISIBLE_REPLY",
+            owner.created_at + 6,
+        ))
+        .unwrap();
+        let before = db.load_messages(owner.id).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        term.wait("LATEST_VISIBLE_REPLY");
+        term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+        term.send(b"\x1b[1;5H");
+        term.wait_for_draft_frame("Jump to latest");
+        let (x, y) = tool_control(&mut term, 32, 114, "Jump to latest");
+        assert_eq!(y, 1);
+        term.send(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m").as_bytes());
+        if mini {
+            term.wait(LEAVE);
+            term.wait("Scrollback on");
+            term.wait("Type to edit");
+        } else {
+            // Screen diffs can skip unchanged cells within the last
+            // reply. Observe movement first and assert its complete text
+            // on the next forced repaint.
+            term.wait_for_draft_frame("HIDDEN_QUESTION_5");
+            term.resize(31, 112);
+            term.wait_for_draft_frame("LATEST_VISIBLE_REPLY");
+        }
+        term.send(b"\x1b[1;5H");
+        term.wait_for_draft_frame("Jump to latest");
+        let (x, y) = tool_control(&mut term, 30, 109, "Jump to latest");
+        term.send(
+            format!(
+                "\x1b[<0;{x};{y}M\x1b[<32;{x};{y}M\x1b[<0;{x};{y}m\x1b[200~JUMP_DRAFT\x1b[201~"
+            )
+            .as_bytes(),
+        );
+        term.wait_for_draft_frame("JUMP_DRAFT");
+        let head = term.mark;
+        let (x, y) = tool_control(&mut term, 31, 111, "Jump to latest");
+        let rendered = String::from_utf8_lossy(&term.bytes[head..term.mark]);
+        assert!(rendered.contains("private_question") && rendered.contains("JUMP_DRAFT"));
+        assert!(!rendered.contains("LATEST_VISIBLE_REPLY"));
+        term.send(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m").as_bytes());
+        term.wait_for_draft_frame("HIDDEN_QUESTION_5");
+        let tail = term.mark;
+        term.resize(32, 114);
+        term.wait("LATEST_VISIBLE_REPLY");
+        term.wait_for_draft_frame("JUMP_DRAFT");
+        let rendered = String::from_utf8_lossy(&term.bytes[tail..term.mark]);
+        assert!(!rendered.contains("Jump to latest") && !rendered.contains("private_question"));
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for private in [
+            "private_question",
+            "HIDDEN_QUESTION_",
+            "JUMP_DRAFT",
+            "Jump to latest",
+        ] {
+            assert!(!public.contains(private), "{private}");
+        }
+        assert_eq!(
+            public.matches("LATEST_VISIBLE_REPLY").count(),
+            usize::from(mini)
+        );
+        assert_eq!(db.load_messages(owner.id).unwrap(), before);
     }
 }
 

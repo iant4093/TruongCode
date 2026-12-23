@@ -1237,6 +1237,7 @@ impl Host {
                     self.background_pointer = None;
                     self.queue_pointer = None;
                     self.state.queue_labels = Default::default();
+                    self.state.latest_pointer = None;
                     self.state.tool_pointer = None;
                     self.state.tab_mention = None;
                     self.state.close_activity();
@@ -1354,6 +1355,13 @@ impl Host {
                                     link.screen=None;
                                 }
                             }
+                            if let Overlay::Queue(menu)=&mut self.state.overlay {
+                                if let Some(frame)=&menu.merge {
+                                    if frame.screen!=terminal.size()? {
+                                        menu.merge=None;
+                                    }
+                                }
+                            }
                             if let Overlay::ToolOutput(menu)=&mut self.state.overlay{
                                 menu.check_screen(terminal.size()?);
                             }
@@ -1404,10 +1412,12 @@ impl Host {
                                         || self.state.tab_pointer.moved_screen(size)
                                         || self.background_pointer.as_ref().is_some_and(|target| target.screen!=size)
                                         || self.queue_pointer.as_ref().is_some_and(|target| target.screen!=size)
+                                        || self.state.latest_pointer.as_ref().is_some_and(|target|target.screen!=size)
                                         || self.state.tool_pointer.as_ref().is_some_and(|target| target.screen!=size)
                                     {
                                         self.background_pointer=None;
                                         self.queue_pointer=None;
+                                        self.state.latest_pointer=None;
                                         self.state.tool_pointer=None;
                                         self.state.tab_pointer.clear();
                                         self.state.scrollbar_input = None;
@@ -1419,6 +1429,7 @@ impl Host {
                             if !mouse_capture && matches!(event, Event::Mouse(_)) {
                                 self.background_pointer=None;
                                 self.queue_pointer=None;
+                                self.state.latest_pointer=None;
                                 self.state.tool_pointer=None;
                                 self.state.tab_pointer.clear();
                                 self.state.scrollbar_input = None;
@@ -1430,6 +1441,7 @@ impl Host {
                                 self.state.close_activity();
                                 self.background_pointer=None;
                                 self.queue_pointer=None;
+                                self.state.latest_pointer=None;
                                 self.state.tool_pointer=None;
                                 self.state.scrollbar_input = None;
                                 dirty = true;
@@ -1844,6 +1856,14 @@ impl Host {
         // selection) breaks a background gesture, even between frames.
         let background = self.background_pointer.take();
         let queue = self.queue_pointer.take();
+        let latest_press = self
+            .state
+            .latest_pointer
+            .as_mut()
+            .and_then(|p| p.pressed.take());
+        if !matches!(event, Event::Mouse(_)) {
+            self.state.latest_pointer = None;
+        }
         let tools = self.state.tool_pointer.take();
         let confirm_tabs=self.state.tabs.memory_frame.take().is_some_and(|frame|{
             use crossterm::event::{KeyCode,KeyEventKind};
@@ -2240,6 +2260,9 @@ impl Host {
                     || self.state.session_id != Some(self.session_id)
                     || self.state.workspace_root != self.runtime.workspace_root;
                 if !blocked && !wheel && !selected {
+                    if self.state.latest_click(mouse, latest_press) {
+                        return true;
+                    }
                     let clicked = queue
                         .and_then(|target| self.queue_click(target, mouse))
                         .or_else(|| {
@@ -2565,7 +2588,11 @@ impl Host {
         if matches!(self.state.overlay, Overlay::Queue(_))
             && !matches!(
                 effect,
-                Effect::Queue(_) | Effect::QueueSteer(_) | Effect::Quit | Effect::CancelTurn
+                Effect::Queue(_)
+                    | Effect::QueueSteer(_)
+                    | Effect::AppendQueued(_)
+                    | Effect::Quit
+                    | Effect::CancelTurn
             )
         {
             // A stale send, palette selection or Fast approval must not slip
@@ -2803,6 +2830,7 @@ impl Host {
             Effect::Aside(ticket) => self.aside_action(ticket),
             Effect::Goal(ticket) => self.goal_action(ticket),
             Effect::QueueSteer(ticket) => self.queued_steer(ticket),
+            Effect::AppendQueued(ticket) => self.append_queued(ticket),
             Effect::Queue(request) => {
                 if self.prompt_owner(request.session).is_some() {
                     self.state.apply_queue_request(request, self.active_job);
@@ -3421,6 +3449,35 @@ impl Host {
                 "Could not withdraw. Check delivery before sending again.",
             );
         }
+    }
+
+    fn append_queued(&mut self, ticket: Uuid) {
+        let Some(frame) = self.state.take_queue_merge(ticket) else {
+            return;
+        };
+        let current = || {
+            frame.current(&self.state, self.active_job)
+                && self.active_job.is_none_or(|id| id == self.job_seq)
+                && self.active_clipboard.is_none()
+                && self.state.workspace_root == self.runtime.workspace_root
+                && self.prompt_owner(self.session_id).is_some_and(|row| {
+                    self.visible_copy_owner(&row) && self.foreground_owner_matches(&row)
+                })
+                && self
+                    .turn_runner
+                    .as_ref()
+                    .is_none_or(|runner| self.same_tab_route(runner))
+        };
+        if current() {
+            if let Ok(guard) = crate::runtime::aside::Guard::new(&self.runtime, &self.secret_store)
+            {
+                if current() && self.state.merge_waiting(&frame, &guard) {
+                    return;
+                }
+            }
+        }
+        self.state
+            .reject_queue_steer("Can't safely append. Draft and waiting prompts were kept.");
     }
 
     fn queued_steer(&mut self, ticket: Uuid) {

@@ -429,3 +429,209 @@ async fn message_jump_padding_yields_to_the_painted_track_and_session_refresh() 
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+mod latest {
+    use super::*;
+    use ratatui::{backend::TestBackend, buffer::Buffer, style::Modifier, Terminal};
+
+    fn paint(host: &mut Host, width: u16, height: u16) -> Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| render::draw_interactive(frame, &mut host.state))
+            .unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn row(screen: &Buffer, y: u16) -> String {
+        (0..screen.area.width)
+            .map(|x| screen[(x, y)].symbol())
+            .collect()
+    }
+
+    fn point(host: &mut Host) -> u16 {
+        let screen = paint(host, 112, 26);
+        let p = host
+            .state
+            .latest_pointer
+            .as_ref()
+            .expect("scrolled control");
+        assert_eq!(p.hit.y, 0);
+        assert_eq!(p.hit.height, 1);
+        let label = (p.hit.x..p.hit.right())
+            .map(|x| {
+                let cell = &screen[(x, 0)];
+                assert!(cell.modifier.contains(Modifier::UNDERLINED));
+                cell.symbol()
+            })
+            .collect::<String>();
+        assert_eq!(label, "Jump to latest ↓");
+        p.hit.x + 1
+    }
+
+    #[tokio::test]
+    async fn latest_click_matches_ctrl_end_and_tracks_new_output_without_moving_the_draft() {
+        let endpoint = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        let mut host = test_host(&fixture).await;
+        rows(&mut host, 65);
+        host.state.composer.set_text("private question");
+        host.state.composer.move_left();
+        let cursor = host.state.composer.cursor();
+        assert!(!row(&paint(&mut host, 112, 26), 0).contains("latest"));
+        assert!(host.state.latest_pointer.is_none());
+        host_key(&mut host, KeyCode::Home, KeyModifiers::CONTROL).await;
+        let x = point(&mut host);
+        let offset = host.state.scroll_back;
+        assert!(pointer(&mut host, DOWN, x, 0).await);
+        assert_eq!(offset, host.state.scroll_back);
+        assert_eq!(point(&mut host), x);
+        assert!(pointer(&mut host, UP, x, 0).await);
+        assert!(host.state.follow_latest && host.state.latest_pointer.is_none());
+        assert!(host.state.navigation_cursor.is_none() && host.state.selected_tool.is_none());
+        let clicked = paint(&mut host, 112, 26);
+        assert!(row(&clicked, 0).contains("ready") && !row(&clicked, 0).contains("latest"));
+        host_key(&mut host, KeyCode::Home, KeyModifiers::CONTROL).await;
+        point(&mut host);
+        host_key(&mut host, KeyCode::End, KeyModifiers::CONTROL).await;
+        let keyboard = paint(&mut host, 112, 26);
+        assert_eq!(clicked, keyboard);
+        host.state.transcript.push(TranscriptEntry::Assistant {
+            message_id: Uuid::new_v4(),
+            text: "LIVE_TAIL".into(),
+        });
+        let grown = paint(&mut host, 112, 26);
+        assert!((1..26).any(|y| row(&grown, y).contains("LIVE_TAIL")));
+        assert_eq!(host.state.composer.cursor(), cursor);
+        assert_eq!(host.state.composer.text(), "private question");
+        assert!(endpoint.turn_requests().is_empty());
+        endpoint.shutdown();
+    }
+
+    #[tokio::test]
+    async fn latest_hit_needs_the_same_visible_anchor_after_press_and_release() {
+        let endpoint = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        for case in [
+            "drag",
+            "out",
+            "move",
+            "right",
+            "shift",
+            "wheel",
+            "resize",
+            "repaint",
+            "focus",
+            "anchor",
+            "owner",
+            "epoch",
+            "changed",
+            "capture",
+            "debug",
+            "help",
+            "permission",
+            "leader",
+            "pane",
+            "quiet",
+        ] {
+            let mut host = test_host(&fixture).await;
+            rows(&mut host, 46);
+            host.state.scroll_up(30);
+            let x = point(&mut host);
+            let down = if case == "right" {
+                MouseEventKind::Down(MouseButton::Right)
+            } else {
+                DOWN
+            };
+            let mods = if case == "shift" {
+                KeyModifiers::SHIFT
+            } else {
+                KeyModifiers::NONE
+            };
+            host.handle_terminal_event(mouse(down, x, 0, mods)).await;
+            match case {
+                "drag" => {
+                    pointer(&mut host, DRAG, x, 0).await;
+                }
+                "move" => {
+                    pointer(&mut host, MouseEventKind::Moved, x, 0).await;
+                }
+                "wheel" => {
+                    pointer(&mut host, MouseEventKind::ScrollDown, x, 0).await;
+                }
+                "resize" => {
+                    host.handle_terminal_event(Event::Resize(112, 26)).await;
+                }
+                "repaint" => {
+                    paint(&mut host, 112, 24);
+                }
+                "focus" => {
+                    host.handle_terminal_event(Event::FocusLost).await;
+                }
+                "anchor" => host.state.viewport_line += 1,
+                "owner" => host.state.session_id = Some(Uuid::new_v4()),
+                "epoch" => host.state.transcript_epoch += 1,
+                "changed" => host.state.transcript.push(TranscriptEntry::User {
+                    text: "later".into(),
+                }),
+                "capture" => host.state.view.mouse_capture = false,
+                "debug" => host.state.debug.panel = true,
+                "help" => host.state.open_help(),
+                "permission" => host.state.present_permission(PermissionRequest {
+                    id: Uuid::new_v4(),
+                    session_id: host.session_id,
+                    action: PermissionAction::Read,
+                    target: "request".into(),
+                    description: None,
+                }),
+                "leader" => host_key(&mut host, KeyCode::Char('x'), KeyModifiers::CONTROL).await,
+                "pane" => host.state.workspace_root.push("other"),
+                "quiet" => host.state.view.hide_thinking = !host.state.view.hide_thinking,
+                _ => {}
+            }
+            let before = host.state.scroll_back;
+            let end = if case == "out" { x + 1 } else { x };
+            pointer(&mut host, UP, end, 0).await;
+            assert_eq!(host.state.scroll_back, before, "{case}");
+            assert!(before > 0 && !host.state.follow_latest, "{case}");
+        }
+        assert!(endpoint.turn_requests().is_empty());
+        endpoint.shutdown();
+    }
+
+    #[tokio::test]
+    async fn latest_cue_fits_beside_priority_badges_and_disappears_when_content_fits() {
+        let endpoint = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        let mut host = test_host(&fixture).await;
+        rows(&mut host, 55);
+        host.state.scroll_up(16);
+        host.state.auto_approve = true;
+        let compact = paint(&mut host, 27, 21);
+        assert!(row(&compact, 0).contains("AUTO") && row(&compact, 0).contains("ready"));
+        assert!(
+            row(&compact, 0).contains("Latest ↓"),
+            "{}",
+            row(&compact, 0)
+        );
+        assert_eq!(host.state.latest_pointer.as_ref().unwrap().hit.width, 8);
+        let tiny = paint(&mut host, 19, 21);
+        assert!(row(&tiny, 0).contains("AUTO") && row(&tiny, 0).contains("ready"));
+        assert!(host.state.latest_pointer.is_none());
+        host.state.quit_armed = true;
+        let warning = paint(&mut host, 52, 21);
+        assert!(row(&warning, 0).contains("Esc again to quit"));
+        assert!(host.state.latest_pointer.is_none());
+        host.state.quit_armed = false;
+        host.state.view.mouse_capture = false;
+        assert!(row(&paint(&mut host, 98, 21), 0).contains("Ctrl+End latest"));
+        assert!(host.state.latest_pointer.is_none());
+        host.state.view.mouse_capture = true;
+        point(&mut host);
+        host.state.transcript.truncate(1);
+        let fits = paint(&mut host, 112, 26);
+        assert!(host.state.latest_pointer.is_none());
+        assert!(!row(&fits, 0).contains("latest"));
+        assert!(endpoint.turn_requests().is_empty());
+        endpoint.shutdown();
+    }
+}

@@ -3,6 +3,30 @@
 
 use crate::ProviderError;
 
+mod count;
+
+fn lower_detail(message: &str) -> String {
+    let detail = serde_json::from_str::<serde_json::Value>(message)
+        .ok()
+        .filter(serde_json::Value::is_object)
+        .map(|body| {
+            let error = body.get("error").unwrap_or(&body);
+            if let Some(text) = error.as_str() {
+                return text.to_owned();
+            }
+            ["code", "type", "message", "detail", "error_description"]
+                .iter()
+                .filter_map(|key| error[*key].as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        });
+    detail
+        .as_deref()
+        .unwrap_or(message)
+        .to_ascii_lowercase()
+        .replace('_', " ")
+}
+
 /// An input limit we can recover from by changing the outbound projection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputLimit {
@@ -51,25 +75,7 @@ impl InputLimit {
         }
         // A relay may echo the entire prompt or tool schema next to an
         // unrelated error. Prefer the provider error fields when available.
-        let detail = serde_json::from_str::<serde_json::Value>(message)
-            .ok()
-            .filter(serde_json::Value::is_object)
-            .map(|body| {
-                let error = body.get("error").unwrap_or(&body);
-                if let Some(text) = error.as_str() {
-                    return text.to_owned();
-                }
-                ["code", "type", "message", "detail", "error_description"]
-                    .iter()
-                    .filter_map(|key| error[*key].as_str())
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            });
-        let lower = detail
-            .as_deref()
-            .unwrap_or(message)
-            .to_ascii_lowercase()
-            .replace('_', " ");
+        let lower = lower_detail(message);
         let contains = |markers: &[&str]| markers.iter().any(|s| lower.contains(s));
         if contains(&[
             "rate limit",
@@ -111,6 +117,13 @@ impl InputLimit {
         }
         if contains(&["video too large", "too many video"]) {
             return Some(Self::Video);
+        }
+        if contains(&["at most ", "may include ", "maximum "]) {
+            for kind in [Self::Audio, Self::Video, Self::Images, Self::Documents] {
+                if kind.count_bound(&lower).is_some() {
+                    return Some(kind);
+                }
+            }
         }
         let mut words = lower.split(|c: char| !c.is_ascii_alphanumeric());
         if contains(&[

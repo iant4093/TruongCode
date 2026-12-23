@@ -1,5 +1,7 @@
 //! Retry a rejected request with historical binary content omitted from the
 //! wire projection. All original parts stay in the store for replay/export.
+mod limits;
+
 use super::request::prompt_cache_breakpoints;
 use super::UserAttachment;
 use crate::document::{MAX_MESSAGE_ATTACHMENTS, MAX_MESSAGE_TOTAL_ATTACHMENT_BYTES};
@@ -170,12 +172,12 @@ impl Kinds {
 
 pub(super) struct MediaWindow {
     previous: HashSet<Uuid>,
-    reduced: Option<Kinds>,
+    limits: limits::Limits,
     notified: bool,
 }
 
 impl MediaWindow {
-    pub(super) fn new(history: &[Message]) -> Self {
+    pub(super) fn new(history: &[Message], config: &super::AgentRunnerConfig) -> Self {
         let previous = history
             .iter()
             .filter(|m| {
@@ -191,18 +193,18 @@ impl MediaWindow {
             .collect();
         Self {
             previous,
-            reduced: None,
+            limits: limits::Limits::new(config, history),
             notified: false,
         }
     }
 
     /// Trigger at most once per turn and only when visible data changes.
     pub(super) fn recover(&mut self, visible: Kinds, error: &ProviderError) -> bool {
-        if self.reduced.is_some() {
-            return false;
-        }
-        self.reduced = visible.retry(error);
-        self.reduced.is_some()
+        self.limits.recover(visible, error)
+    }
+
+    pub(super) fn accepted(&mut self, config: &super::AgentRunnerConfig) {
+        self.limits.accepted(&config.provider, &config.model);
     }
 
     // Keep small histories intact. When more than four clips or 60 MiB of
@@ -372,91 +374,21 @@ impl MediaWindow {
     pub(super) fn prepare(
         &mut self,
         request: &mut CompletionRequest,
-        model: &ModelSpec,
+        config: &super::AgentRunnerConfig,
+        history: &[Message],
     ) -> (Kinds, bool) {
+        self.limits.refresh(config, history);
+        let model = &config.model;
         let defaults = InputMedia::default();
         let rules = model.input_media.as_ref().unwrap_or(&defaults);
         let mut changed = self.project_recordings(&mut request.messages, rules);
         if model.input_media.is_some() {
             changed |= self.project(&mut request.messages, rules);
         }
-        let notify = changed && !self.notified;
-        self.notified |= changed;
-        let mut visible = Kinds::default();
-        let remove = self.reduced.unwrap_or_default();
-        for message in &mut request.messages {
-            let earlier = self.previous.contains(&message.id);
-            for part in &mut message.parts {
-                // A live resource can be dropped independently from an explicit
-                // file in the current user prompt. Keep its paired tool text.
-                if let MessagePart::ToolResult {
-                    documents,
-                    recordings,
-                    output,
-                    ..
-                } = part
-                {
-                    let before = recordings.len();
-                    recordings.retain(|clip| {
-                        let video = clip.media_type.starts_with("video/");
-                        if video {
-                            visible.video |= !remove.video;
-                            !remove.video
-                        } else {
-                            visible.audio |= !remove.audio;
-                            !remove.audio
-                        }
-                    });
-                    if recordings.len() < before {
-                        output.push_str("\n[Tool recording omitted after provider media limit]");
-                    }
-                    if remove.documents && !documents.is_empty() {
-                        documents.clear();
-                        output.push_str("\n[Tool PDF omitted after provider media limit]");
-                    }
-                    visible.documents |= !documents.is_empty();
-                }
-                if !earlier {
-                    continue;
-                }
-                match part {
-                    MessagePart::Image { .. } if remove.images => {
-                        *part =
-                            MessagePart::text("[Earlier image omitted after provider media limit]");
-                    }
-                    MessagePart::Document { .. } if remove.documents => {
-                        *part =
-                            MessagePart::text("[Earlier PDF omitted after provider media limit]");
-                    }
-                    MessagePart::ToolResult { images, output, .. }
-                        if remove.images && !images.is_empty() =>
-                    {
-                        images.clear();
-                        output
-                            .push_str("\n[Earlier tool images omitted after provider media limit]");
-                    }
-                    MessagePart::Recording { media_type, .. } => {
-                        let video = media_type.starts_with("video/");
-                        if (video && remove.video) || (!video && remove.audio) {
-                            *part = MessagePart::text(if video {
-                                "[Earlier video omitted after provider media limit]"
-                            } else {
-                                "[Earlier audio omitted after provider media limit]"
-                            });
-                        } else if video {
-                            visible.video = true;
-                        } else {
-                            visible.audio = true;
-                        }
-                    }
-                    MessagePart::Image { .. } => visible.images = true,
-                    MessagePart::Document { .. } => visible.documents = true,
-                    MessagePart::ToolResult { images, .. } => visible.images |= !images.is_empty(),
-                    _ => {}
-                }
-            }
-        }
-        if changed || self.reduced.is_some() {
+        let (visible, trimmed) = self.limits.project(&mut request.messages, &self.previous);
+        let notify = (changed || (trimmed && !self.limits.retried())) && !self.notified;
+        self.notified |= notify;
+        if changed || trimmed {
             request.prompt_cache_breakpoints =
                 prompt_cache_breakpoints(model, request.tools.len(), &request.messages);
         }

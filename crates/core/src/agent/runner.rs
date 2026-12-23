@@ -1843,7 +1843,7 @@ impl AgentRunner {
         self.restore_native_context(&mut history);
         // Freeze the set before persisting this turn's prompt. Steers and
         // screenshots returned by tools in this turn are protected as well.
-        let mut media = super::media::MediaWindow::new(&history);
+        let mut media = super::media::MediaWindow::new(&history, config);
         let mut tool_documents = super::tool_documents::ToolDocuments::default();
         // `prompt = None` is the T90 background-resume turn: no user prompt is
         // persisted (the only user-role messages it may add are the synthetic
@@ -2118,7 +2118,7 @@ impl AgentRunner {
                     message.role == Role::Assistant && message.parts.iter().any(responses_replay)
                 });
             tool_documents.project(&mut request, config);
-            let (visible_media, omitted) = media.prepare(&mut request, &config.model);
+            let (visible_media, omitted) = media.prepare(&mut request, config, &history);
             if omitted {
                 self.emit(AgentEvent::Error {
                     session_id: Some(session_id),
@@ -2200,7 +2200,7 @@ impl AgentRunner {
                     if steps < max_steps && media.recover(visible_media, &error) {
                         self.emit(AgentEvent::Error{
                             session_id:Some(session_id),
-                            message:"Provider media limit reached. Retrying without earlier attachments of the affected type. The saved conversation is unchanged.".into(),
+                            message:"Provider media limit reached. Retrying with fewer history or tool attachments. The saved conversation is unchanged.".into(),
                             fatal:false,
                         });
                         continue;
@@ -2388,6 +2388,7 @@ impl AgentRunner {
                     if let Err(error) = self.save_turn_message(&assistant) {
                         return Err(self.abort_turn(steps, error));
                     }
+                    media.accepted(config);
                     if let Some(estimate) = estimate {
                         self.emit(AgentEvent::ContextEstimated {
                             session_id,

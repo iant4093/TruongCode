@@ -1633,6 +1633,16 @@ fn private_attachment_requests() -> Vec<CompletionRequest> {
 async fn anthropic_private_attachments_hide_http_and_malformed_body_without_enabling_thinking() {
     for (status, detail, visible) in [
         (400, "too many images PRIVATE", "Too many images"),
+        (
+            400,
+            "at most 3 images per message PRIVATE",
+            "Too many images (at most 3 images per message)",
+        ),
+        (
+            422,
+            r#"{"error":{"message":"Maximum number of PDFs is 2 PRIVATE"},"input":"at most 8 images"}"#,
+            "Too many documents (at most 2 documents per request)",
+        ),
         (422, "prompt too long PRIVATE", "context_length_exceeded"),
         (401, "PRIVATE", "HTTP 401"),
         (413, "PRIVATE", "Request body too large"),

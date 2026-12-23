@@ -6736,3 +6736,382 @@ mod tool_recordings {
         }
     }
 }
+
+mod observed_media_limits {
+    use super::*;
+
+    fn rejected(message: &str) -> Script {
+        Script::launch_error(ProviderError::Http {
+            status: 400,
+            message: message.into(),
+            retry_after: None,
+        })
+    }
+
+    fn upload(name: &str) -> ImageAttachment {
+        ImageAttachment {
+            media_type: "image/png".into(),
+            data: SHOT_PNG_B64.into(),
+            name: Some(name.into()),
+        }
+    }
+
+    fn history(id: Uuid) -> Vec<Message> {
+        vec![
+            Message::new(
+                id,
+                Role::User,
+                vec![
+                    MessagePart::text("prior question"),
+                    MessagePart::image("image/png", SHOT_PNG_B64, Some("first".into())),
+                    MessagePart::document("application/pdf", "keep-pdf", None),
+                ],
+                1,
+            ),
+            Message::new(
+                id,
+                Role::Assistant,
+                vec![MessagePart::tool_call("old", "read", json!({}))],
+                2,
+            ),
+            Message::new(
+                id,
+                Role::Tool,
+                vec![MessagePart::tool_result_with_images(
+                    "old",
+                    "read",
+                    "caption",
+                    false,
+                    false,
+                    vec![shot_image(Some("second")), shot_image(Some("third"))],
+                )],
+                3,
+            ),
+        ]
+    }
+
+    fn names(request: &CompletionRequest) -> Vec<&str> {
+        let mut names = vec![];
+        for part in request.messages.iter().flat_map(|m| &m.parts) {
+            match part {
+                MessagePart::Image { name, .. } => names.extend(name.as_deref()),
+                MessagePart::ToolResult { images, .. } => {
+                    names.extend(images.iter().filter_map(|im| im.name.as_deref()))
+                }
+                _ => {}
+            }
+        }
+        names
+    }
+
+    #[tokio::test]
+    async fn explicit_bound_keeps_latest_and_current_then_reuses_count_without_replaying_tools() {
+        let mut h = harness(Options::new(vec![
+            rejected("Too many images (at most 2 images per request)"),
+            Script::ok(vec![text("received"), done()]),
+            Script::ok(vec![text("again"), done()]),
+        ]));
+        let old = history(h.session_id);
+        h.seed(&old);
+        h.run_with_images("current", vec![upload("fourth")])
+            .await
+            .unwrap();
+        h.run("later").await.unwrap();
+        let requests = h.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(names(&requests[0]), ["first", "second", "third", "fourth"]);
+        for request in &requests[1..] {
+            assert_tool_calls_paired(&request.messages);
+            assert_eq!(names(request), ["third", "fourth"]);
+            assert!(
+                matches!(&request.messages[0].parts[2],MessagePart::Document{data,..} if data=="keep-pdf")
+            );
+            assert!(
+                matches!(&request.messages[2].parts[0],MessagePart::ToolResult{call_id,output,..} if call_id=="old" && output.contains("caption") && output.contains("omitted"))
+            );
+        }
+        assert_eq!(&h.messages()[..3], &old);
+    }
+
+    #[tokio::test]
+    async fn a_limit_below_the_current_prompt_cannot_start_a_paid_retry() {
+        let mut h = harness(Options::new(vec![
+            rejected("Too many images (at most 1 image per request)"),
+            Script::ok(vec![text("unexpected"), done()]),
+        ]));
+        h.seed(&history(h.session_id));
+        assert!(h
+            .run_with_images("current", vec![upload("a"), upload("b")])
+            .await
+            .is_err());
+        assert_eq!(h.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_repair_does_not_restrict_the_next_turn() {
+        let mut h = harness(Options::new(vec![
+            rejected("Too many images (at most 1 image per request)"),
+            rejected("Invalid credentials"),
+            Script::ok(vec![text("complete"), done()]),
+        ]));
+        h.seed(&history(h.session_id));
+        assert!(h.run("question").await.is_err());
+        h.run("new question").await.unwrap();
+        let requests = h.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(names(&requests[1]), ["third"]);
+        assert_eq!(names(&requests[2]), ["first", "second", "third"]);
+    }
+
+    fn additional_session(h: &Harness, model: Option<&str>) -> AgentRunner {
+        let mut config = h.runner.config().clone();
+        config.session_id = Uuid::new_v4();
+        if let Some(model) = model {
+            config.model.id = model.into();
+        }
+        h.seed(&history(config.session_id));
+        AgentRunner::new(config)
+    }
+
+    #[tokio::test]
+    async fn only_explicit_request_caps_cross_sessions_on_the_exact_provider_and_model() {
+        for (reason, expected) in [
+            (
+                "Too many images (at most 1 image per request)",
+                vec!["third"],
+            ),
+            (
+                "Too many images (at most 1 image per message)",
+                vec!["first", "second", "third"],
+            ),
+            ("Too many images", vec!["first", "second", "third"]),
+        ] {
+            let mut h = harness(Options::new(vec![
+                rejected(reason),
+                Script::ok(vec![text("ok"), done()]),
+                Script::ok(vec![text("next"), done()]),
+                Script::ok(vec![text("alternate"), done()]),
+            ]));
+            h.seed(&history(h.session_id));
+            let other_session = additional_session(&h, None);
+            let other_model = additional_session(&h, Some("alternate"));
+            h.run("learn").await.unwrap();
+            other_session.run_turn("same route").await.unwrap();
+            other_model.run_turn("alternate model").await.unwrap();
+            let calls = h.requests();
+            assert_eq!(names(&calls[2]), expected, "{reason}");
+            assert_eq!(names(&calls[3]), ["first", "second", "third"]);
+            let mut other_provider = harness(Options::new(vec![Script::ok(vec![
+                text("separate"),
+                done(),
+            ])]));
+            other_provider.seed(&history(other_provider.session_id));
+            other_provider.run("different account").await.unwrap();
+            assert_eq!(
+                names(&other_provider.requests()[0]),
+                ["first", "second", "third"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn new_tool_images_can_be_reduced_without_rerunning_the_tool_or_removing_the_upload() {
+        let mut output = ToolOutput::text("two images, one call");
+        output.images = vec![
+            shot_image(Some("first.png")),
+            shot_image(Some("second.png")),
+        ];
+        let (tool, _) = mock_tool_with_output("read", true, vec![], output);
+        let mut h = harness(
+            Options::new(vec![
+                Script::ok(vec![
+                    call_start("once", "read"),
+                    call_args("once", "{}"),
+                    done(),
+                ]),
+                rejected("Maximum number of images is 2"),
+                Script::ok(vec![text("complete"), done()]),
+            ])
+            .with_tools(vec![tool]),
+        );
+        h.run_with_images("compare", vec![upload("current.png")])
+            .await
+            .unwrap();
+        let requests = h.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            names(&requests[1]),
+            ["current.png", "first.png", "second.png"]
+        );
+        assert_eq!(names(&requests[2]), ["current.png", "second.png"]);
+        assert_tool_calls_paired(&requests[2].messages);
+        let saved = h.messages();
+        let results: Vec<_> = saved
+            .iter()
+            .flat_map(|m| &m.parts)
+            .filter_map(|p| {
+                if let MessagePart::ToolResult {
+                    call_id, images, ..
+                } = p
+                {
+                    Some((call_id.as_str(), images.len()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(results, [("once", 2)]);
+    }
+
+    fn screenshots(id: Uuid, at: i64) -> Message {
+        let mut parts = vec![MessagePart::text("four reference frames")];
+        for n in ["a", "b", "c", "d"] {
+            parts.push(MessagePart::image(
+                "image/png",
+                SHOT_PNG_B64,
+                Some(n.into()),
+            ));
+        }
+        Message::new(id, Role::User, parts, at)
+    }
+
+    #[tokio::test]
+    async fn uncertain_caps_survive_turns_but_expire_at_a_compaction_boundary() {
+        for (reason, after) in [
+            ("Too many images", vec!["a", "b", "c", "d"]),
+            (
+                "Too many images (at most 2 images per message)",
+                vec!["a", "b", "c", "d"],
+            ),
+            ("Request body too large", vec!["a", "b", "c", "d"]),
+            ("At most 2 images per request", vec!["c", "d"]),
+        ] {
+            let mut h = harness(Options::new(vec![
+                rejected(reason),
+                Script::ok(vec![text("ok"), done()]),
+                Script::ok(vec![text("stable"), done()]),
+                Script::ok(vec![text("fresh"), done()]),
+            ]));
+            let id = h.session_id;
+            h.seed(&[screenshots(id, 1)]);
+            h.run("first").await.unwrap();
+            h.run("unchanged").await.unwrap();
+            let previous = h.messages().last().unwrap().id;
+            h.seed(&[
+                Message::new(
+                    id,
+                    Role::System,
+                    vec![MessagePart::compaction("summary", previous)],
+                    opencode_core::now_millis(),
+                ),
+                screenshots(id, opencode_core::now_millis()),
+            ]);
+            h.run("after summary").await.unwrap();
+            let requests = h.requests();
+            assert_eq!(requests.len(), 4);
+            assert_eq!(names(&requests[0]), ["a", "b", "c", "d"]);
+            assert_eq!(names(&requests[1]), ["c", "d"], "{reason}");
+            assert_eq!(names(&requests[2]), ["c", "d"], "{reason}");
+            assert_eq!(names(&requests[3]), after, "{reason}");
+        }
+    }
+
+    #[tokio::test]
+    async fn payload_budget_uses_encoded_sizes_keeps_explicit_uploads_and_does_not_spill_into_other_chats(
+    ) {
+        let mut h = harness(Options::new(vec![
+            Script::launch_error(ProviderError::Http {
+                status: 413,
+                message: "request entity too large".into(),
+                retry_after: None,
+            }),
+            Script::ok(vec![text("ok"), done()]),
+            Script::ok(vec![text("new chat"), done()]),
+        ]));
+        let prior = Message::new(
+            h.session_id,
+            Role::User,
+            vec![
+                MessagePart::document("application/pdf", "Q".repeat(12 * 1024), None),
+                MessagePart::image("image/png", SHOT_PNG_B64, Some("small".into())),
+            ],
+            1,
+        );
+        h.seed(std::slice::from_ref(&prior));
+        h.run_with_images("now", vec![upload("reserved")])
+            .await
+            .unwrap();
+        additional_session(&h, None)
+            .run_turn("other")
+            .await
+            .unwrap();
+        let requests = h.requests();
+        assert_eq!(names(&requests[1]), ["small", "reserved"]);
+        assert!(
+            matches!(&requests[1].messages[0].parts[0],MessagePart::Text{text} if text.contains("Earlier PDF omitted"))
+        );
+        assert_eq!(names(&requests[2]), ["first", "second", "third"]);
+        assert_eq!(h.messages()[0], prior);
+    }
+
+    #[tokio::test]
+    async fn concurrent_route_observations_cannot_relax_a_stricter_accepted_cap() {
+        struct TwoFailures {
+            arrivals: tokio::sync::Barrier,
+            index: std::sync::atomic::AtomicUsize,
+            accepted: std::sync::Mutex<Vec<usize>>,
+        }
+        #[async_trait::async_trait]
+        impl Provider for TwoFailures {
+            fn name(&self) -> &str {
+                "mock"
+            }
+            async fn stream(
+                &self,
+                request: CompletionRequest,
+            ) -> Result<ProviderStream, ProviderError> {
+                let index = self.index.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if index < 2 {
+                    assert_eq!(names(&request).len(), 3);
+                    self.arrivals.wait().await;
+                    return Err(ProviderError::Http {
+                        status: 400,
+                        message: format!("At most {} images per request", index + 1),
+                        retry_after: None,
+                    });
+                }
+                self.accepted.lock().unwrap().push(names(&request).len());
+                Ok(Box::pin(futures::stream::iter([
+                    Ok(text("success")),
+                    Ok(done()),
+                ])))
+            }
+        }
+        let provider = Arc::new(TwoFailures {
+            arrivals: tokio::sync::Barrier::new(2),
+            index: std::sync::atomic::AtomicUsize::new(0),
+            accepted: Default::default(),
+        });
+        let h = harness(Options::new(vec![]));
+        let next = || {
+            let mut config = h.runner.config().clone();
+            config.session_id = Uuid::new_v4();
+            config.provider = provider.clone();
+            h.seed(&history(config.session_id));
+            AgentRunner::new(config)
+        };
+        let (a, b) = (next(), next());
+        let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(a.run_turn("a"), b.run_turn("b"))
+        })
+        .await
+        .unwrap();
+        first.unwrap();
+        second.unwrap();
+        next().run_turn("new session").await.unwrap();
+        let mut counts = provider.accepted.lock().unwrap().clone();
+        assert_eq!(counts.pop(), Some(1));
+        counts.sort_unstable();
+        assert_eq!(counts, [1, 2]);
+    }
+}

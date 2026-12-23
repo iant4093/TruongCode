@@ -243,18 +243,19 @@ impl AnthropicProvider {
                     let detail = if private || excerpt.contains("redacted_thinking") {
                         // Keep input-limit classification without echoing a
                         // fragment of the body or opaque block in diagnostics.
-                        response_error::input_limit(status, &excerpt)
+                        let safe = response_error::input_limit(status, &excerpt)
                             .map(|limit| limit.diagnostic())
                             .or_else(|| response_error::rejection(status, &excerpt))
                             .unwrap_or(match status {
                                 401 | 403 => "Check the Anthropic profile and API key.",
                                 429 => "Anthropic rate limit reached.",
                                 _ => "Anthropic rejected the request.",
-                            })
+                            });
+                        response_error::with_media_count(safe, &excerpt)
                     } else {
-                        &excerpt
+                        excerpt
                     };
-                    let error = map_http_error(status, detail, retry_after, &self.config.api_key);
+                    let error = map_http_error(status, &detail, retry_after, &self.config.api_key);
                     if veto {
                         return Err(crate::timeout::veto_repair(error));
                     }

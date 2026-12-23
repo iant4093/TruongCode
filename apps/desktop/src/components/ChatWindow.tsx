@@ -2,11 +2,13 @@ import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, use
 import { ArrowDown, ArrowUp, ArrowUpRight, MessagesSquare, Search, X } from 'lucide-react';
 import { chatWindowControl, chatWindowPrompt, type ChatWindowMessage, type ChatWindowSnapshot } from '../contract';
 import {
-  chatMatches, chatPromptError, FIND_LIMIT, QUERY_LIMIT, watchChatWindow, type ChatIdentity, type ChatMatch,
+  chatMatches, chatPromptError, FIND_LIMIT, QUERY_LIMIT, sameChatTranscript, watchChatWindow,
+  type ChatIdentity, type ChatMatch,
 } from '../lib/chatWindow';
 import { setupCommand } from '../lib/secretCommands';
 import { loadedLabel, moveTranscriptFocus, transcriptShortcuts } from '../lib/transcript';
 import { CaptionButtons, isWindowsPlatform } from './WindowControls';
+import { FindPositionInput } from './FindPositionInput';
 
 type Control = Parameters<typeof chatWindowControl>[0];
 
@@ -96,6 +98,9 @@ function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWor
   const origin = useRef<HTMLTextAreaElement | null>(null);
   const composing = useRef(false);
   const follow = useRef(true);
+  const reading = useRef<'match' | 'manual' | null>(null);
+  const placed = useRef<{ top: number; width: number; height: number; content: number } | null>(null);
+  const reveal = useRef(false);
   const [earlier, setEarlier] = useState(false);
   const [find, setFind] = useState(false);
   const [query, setQuery] = useState('');
@@ -105,6 +110,7 @@ function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWor
   const { grouped, index, match, stale } = useMemo(
     () => selected ? results.near(selected) : results, [results, selected],
   );
+  const jumpOwner = useMemo(() => Symbol(), [results, index]);
   const model = metadata(data.model_id);
   const mode = data.mode === 'plan' ? 'Plan' : data.mode === 'explore' ? 'Explore' : 'Build';
   const route = [data.agent, model, mode].filter(Boolean).join(' · ');
@@ -119,9 +125,38 @@ function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWor
   function scrolled() {
     const target = log.current;
     if (!target) return;
+    // Assistive scrolling need not produce a wheel, pointer or key event.
+    // Exclude delayed notifications from our own placement and reflow.
+    const last = placed.current;
+    if (last && last.width === target.clientWidth && last.height === target.clientHeight &&
+        last.content === target.scrollHeight && Math.abs(target.scrollTop - last.top) > 1) manualScroll();
     const away = target.scrollHeight - target.scrollTop - target.clientHeight > 36;
     follow.current = !away;
     setEarlier(away);
+  }
+
+  function manualScroll() {
+    placed.current = null;
+    if (reading.current) reading.current = 'manual';
+  }
+
+  // The active match can be near the bottom of the log. Growing a reply
+  // or resizing the window must not switch it back to following the tail.
+  // A reader scrolling away takes precedence until another explicit jump.
+  function place(force = false) {
+    if (!reading.current) return scrollToLatest();
+    if (reading.current === 'manual') return scrolled();
+    const pane = log.current;
+    const hit = pane?.querySelector<HTMLElement>('mark[aria-current="true"]');
+    if (!pane?.isConnected || !hit) return;
+    const frame = pane.getBoundingClientRect();
+    const bounds = hit.getClientRects()[0] ?? hit.getBoundingClientRect();
+    if (frame.height && pane.clientHeight && (force || bounds.top < frame.top || bounds.bottom > frame.bottom)) {
+      const scale = frame.height / pane.clientHeight;
+      pane.scrollTop += (bounds.top + bounds.height / 2 - frame.top - frame.height / 2) / scale;
+    }
+    placed.current = { top: pane.scrollTop, width: pane.clientWidth, height: pane.clientHeight, content: pane.scrollHeight };
+    scrolled();
   }
 
   function activeDraft() {
@@ -142,6 +177,8 @@ function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWor
     const draft = origin.current;
     origin.current = null;
     composing.current = false;
+    reading.current = null;
+    reveal.current = false;
     setFind(false);
     setQuery('');
     setSelected(undefined);
@@ -158,8 +195,17 @@ function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWor
 
   function step(direction: 1 | -1) {
     if (!total) return;
+    reveal.current = true;
     setSelected((previous) => results.step(previous, direction));
     field.current?.focus({ preventScroll: true });
+  }
+
+  function jump(target: number) {
+    const next = results.at(target);
+    if (!next || !log.current?.isConnected) return false;
+    reveal.current = true;
+    setSelected(next);
+    return true;
   }
 
   useLayoutEffect(() => {
@@ -167,25 +213,25 @@ function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWor
   }, [find]);
 
   useLayoutEffect(() => {
-    if (stale) setSelected(undefined);
-  }, [stale]);
-
-  useLayoutEffect(() => {
-    if (!match) scrollToLatest();
-  }, [data, match, find]);
-
-  useLayoutEffect(() => {
-    if (!match) return;
-    log.current?.querySelector('mark[aria-current="true"]')?.scrollIntoView({ block: 'center' });
-    scrolled();
-  }, [query, match?.id, match?.start, match?.index]);
+    const requested = reveal.current;
+    reveal.current = false;
+    // Anchor even the first automatic result by message and source offsets.
+    // A newly inserted earlier row must not silently replace that selection.
+    if (stale || (!selected && match)) setSelected(match);
+    if (!match) {
+      reading.current = null;
+      placed.current = null;
+    } else if (requested || !reading.current) reading.current = 'match';
+    place(requested);
+  }, [data, find, match, selected, stale]);
 
   useEffect(() => {
-    window.addEventListener('resize', scrollToLatest);
-    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(scrollToLatest);
+    const reflow = () => place();
+    window.addEventListener('resize', reflow);
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(reflow);
     if (log.current) observer?.observe(log.current);
     return () => {
-      window.removeEventListener('resize', scrollToLatest);
+      window.removeEventListener('resize', reflow);
       observer?.disconnect();
     };
   }, []);
@@ -202,7 +248,7 @@ function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWor
         if (!event.repeat) beginSearch();
       } else if (!mod && event.key === 'Escape' && find) {
         event.preventDefault();
-        closeSearch();
+        if (!event.repeat) closeSearch();
       } else if ((mod && letter === 'g') || (!mod && event.key === 'F3') ||
           (!mod && find && event.target === field.current && event.key === 'Enter')) {
         event.preventDefault();
@@ -250,13 +296,13 @@ function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWor
             onCompositionEnd={() => { composing.current = false; }}
             onBlur={() => { composing.current = false; }}
             value={query} maxLength={QUERY_LIMIT} autoComplete="off" spellCheck={false} onChange={(event) => {
+              reveal.current = true;
               setQuery(event.currentTarget.value);
               setSelected(undefined);
             }} />
-          <span className="find-status" role="status"
-            title={limited ? 'Highlighting ' + FIND_LIMIT + ' matches near the current result.' : undefined}>
-            {query && (total ? (index + 1) + ' of ' + total : 'No matches')}
-          </span>
+          <FindPositionInput input={field} current={index} total={total} query={query}
+            owner={jumpOwner} jump={jump}
+            title={limited ? 'Highlighting ' + FIND_LIMIT + ' matches near the current result.' : undefined} />
           <button type="button" className="find-button" aria-label="Previous match" disabled={!total}
             onClick={() => step(-1)}><ArrowUp size={15} aria-hidden /></button>
           <button type="button" className="find-button" aria-label="Next match" disabled={!total}
@@ -268,7 +314,11 @@ function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWor
         </div>
       )}
       <div className="chat-window-log" role="region" aria-label="Chat transcript" ref={log}
-        tabIndex={0} aria-keyshortcuts={transcriptShortcuts()} onScroll={scrolled}>
+        tabIndex={0} aria-keyshortcuts={transcriptShortcuts()} onScroll={scrolled}
+        onPointerDown={manualScroll} onWheel={event => { if (!event.ctrlKey && event.deltaY) manualScroll(); }}
+        onKeyDown={event => {
+          if (['Home', 'End', 'ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', ' '].includes(event.key)) manualScroll();
+        }}>
         <div className="chat-window-column">
           {data.truncated && <p className="chat-window-note">Earlier messages are available in the workbench.</p>}
           {!data.messages.length && (
@@ -411,7 +461,8 @@ export function ChatWindow() {
         ? { ...result, send_token: null } : result;
       ready.current = fresh ? next?.send_token ?? null : null;
       setRefreshing(!fresh);
-      setData(next);
+      setData(previous => previous && next && sameChatTranscript(previous, next)
+        ? { ...next, messages: previous.messages } : next);
     }, () => {
       ready.current = null;
       setRefreshing(true);

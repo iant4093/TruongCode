@@ -1,6 +1,6 @@
 import { useRef, useState, type ReactNode, type RefObject } from 'react';
 import { Check } from 'lucide-react';
-import { previewIndex } from '../lib/findPreview';
+import { previewIndex } from '../lib/findMatchNumber';
 
 interface Target {
   owner: symbol;

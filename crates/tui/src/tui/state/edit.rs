@@ -1,6 +1,7 @@
 //! Draft-local editor. The only persistent indices are offsets in the source
 //! character vector, never byte offsets, terminal columns or preview offsets.
-use super::{marks::Marks, Composer};
+use super::{marks::Marks, AppState, Composer, NoticeKind};
+use crate::tui::tabs::Identity;
 use std::{collections::VecDeque, fmt, ops::Range};
 
 mod layout;
@@ -22,6 +23,9 @@ struct Change {
     span: Range<usize>,
     removed: Vec<char>,
     marks: Marks,
+    // A queue append is the same bounded text edit, with an origin
+    // but no second copy of the prompt.
+    appended: Option<(Identity, usize)>,
     cursor: usize,
     selection: Selection,
 }
@@ -131,6 +135,12 @@ impl Composer {
         // this edit journal must survive even a complete deletion.
         if span.start == 0 && span.end == self.chars.len() {
             self.marks.native_command = false;
+            self.marks.no_queue_merge = false;
+        } else if self.history_pos.is_some()
+            || self.edit.external_input
+            || self.restored_steer.is_some()
+        {
+            self.marks.no_queue_merge = true;
         }
         self.marks.edit(span.clone(), inserted.len());
         let removed = self.chars.splice(span, inserted).collect();
@@ -141,6 +151,7 @@ impl Composer {
                     span: start..end,
                     removed,
                     marks,
+                    appended: None,
                     cursor: self.cursor,
                     selection,
                 },
@@ -155,6 +166,16 @@ impl Composer {
         self.draft_marks = Default::default();
     }
 
+    pub(in crate::tui) fn append_waiting(&mut self, origin: Identity, index: usize, prompt: &str) {
+        let end = self.chars.len();
+        // The queue and composer eligibility checks exclude private
+        // editors and limit this edit well below MAX_CHANGED_CHARS.
+        self.replace_token(end, end, &format!("\n\n{prompt}"));
+        if let Some(edit) = self.edit.undo.back_mut() {
+            edit.appended = Some((origin, index));
+        }
+    }
+
     pub(in crate::tui) fn undo_edit(&mut self, redo: bool) {
         let next = if redo {
             self.edit.redo.pop()
@@ -167,11 +188,16 @@ impl Composer {
             span: change.span.start..change.span.start + change.removed.len(),
             removed: self.chars.splice(change.span, change.removed).collect(),
             marks: std::mem::replace(&mut self.marks, change.marks),
+            appended: None,
             cursor: std::mem::replace(&mut self.cursor, change.cursor),
             selection: std::mem::replace(&mut self.edit.selection, change.selection),
         };
         self.edit.typing = false;
-        if redo {
+        if change.appended.is_some() {
+            // The row is waiting again. Removing it needs a new visible
+            // queue review, never an editor Redo against a different list.
+            self.edit.redo.clear();
+        } else if redo {
             self.edit.undo.push_back(inverse);
         } else {
             self.edit.redo.push(inverse);
@@ -355,3 +381,30 @@ impl Composer {
 
 #[cfg(test)]
 mod tests;
+
+impl AppState {
+    pub(in crate::tui) fn undo_draft_edit(&mut self, redo: bool, press: bool) {
+        let pending = self.composer.edit.undo.back().and_then(|edit| {
+            let (origin, index) = edit.appended?;
+            Some((origin, index, edit.span.clone()))
+        });
+        if let Some((origin, index, span)) = pending.filter(|_| !redo) {
+            if !press {
+                return;
+            }
+            let text = self
+                .composer
+                .chars
+                .get(span)
+                .and_then(|inserted| inserted.strip_prefix(&['\n', '\n']))
+                .map(|chars| chars.iter().collect::<String>());
+            if !text.is_some_and(|prompt| self.return_merged_prompt(origin, index, prompt)) {
+                self.push_notice(NoticeKind::Warning,"Can't return this prompt to the paused queue. Draft kept. Check Ctrl+X Q before undoing.");
+                return;
+            }
+            self.history_barrier = true;
+            self.clipboard_barrier = true;
+        }
+        self.composer.undo_edit(redo);
+    }
+}

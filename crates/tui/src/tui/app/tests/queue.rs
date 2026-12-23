@@ -1631,3 +1631,318 @@ mod pointer {
         endpoint.shutdown();
     }
 }
+
+mod append {
+    use super::*;
+
+    fn ticket(host: &mut Host) -> Effect {
+        let effects = host.state.handle_key(
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            Instant::now(),
+        );
+        assert!(matches!(effects.as_slice(), [Effect::AppendQueued(_)]));
+        effects.into_iter().next().unwrap()
+    }
+
+    async fn undo(host: &mut Host) {
+        host.handle_terminal_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('_'),
+            KeyModifiers::CONTROL,
+        )))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn ctrl_u_appends_exact_text_and_undo_returns_the_row_and_original_editor() {
+        let endpoint = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        let mut host = test_host(&fixture).await;
+        prepare_steer_job(&mut host);
+        for text in ["first", "second 🐚\ncontinued", "third"] {
+            queue_text(&mut host, text).await;
+        }
+        host.state.composer.set_text("my 漢 draft");
+        host.state.composer.insert_str("!");
+        host.state.composer.move_left();
+        let caret = host.state.composer.cursor();
+        workspace_shortcut(&mut host, 'q').await;
+        assert!(display(&mut host, 112, 28).contains("Ctrl+U Append"));
+        host_key_plain(&mut host, KeyCode::Down).await;
+        ctrl_key(&mut host, 'u').await;
+        assert_eq!(host.state.composer.text(), "my 漢 draft!");
+        assert_eq!(waiting(&host).len(), 3);
+        assert!(!display(&mut host, 32, 8).contains("Ctrl+U Append"));
+        ctrl_key(&mut host, 'u').await;
+        assert_eq!(waiting(&host).len(), 3);
+        let screen = display(&mut host, 112, 28);
+        assert!(
+            screen.contains("› 2  second")
+                && screen.contains("Ctrl+U Append")
+                && screen.contains("Ctrl+S Review steer")
+        );
+        let repeat = KeyEvent::new_with_kind(
+            KeyCode::Char('u'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Repeat,
+        );
+        assert!(host.state.handle_key(repeat, Instant::now()).is_empty());
+        let action = ticket(&mut host);
+        assert!(!format!("{action:?}").contains("continued"));
+        host.execute_effect(action.clone()).await;
+        host.execute_effect(action).await;
+        assert!(host.state.overlay.is_none());
+        assert_eq!(
+            host.state.composer.text(),
+            "my 漢 draft!\n\nsecond 🐚\ncontinued"
+        );
+        assert_eq!(
+            host.state.composer.cursor(),
+            host.state.composer.chars().len()
+        );
+        assert_eq!(waiting(&host), ["first", "third"]);
+        for key in [KeyCode::Enter, KeyCode::F(8)] {
+            host_key_plain(&mut host, key).await;
+        }
+        for ch in ['s', 'q', 'u'] {
+            ctrl_key(&mut host, ch).await;
+        }
+        assert_eq!(host.runner.pending_steers(), 0);
+        assert_eq!(
+            host.state.composer.text(),
+            "my 漢 draft!\n\nsecond 🐚\ncontinued"
+        );
+        assert!(host.state.composer.history().is_empty());
+        complete(&mut host).await;
+        assert!(host.active_job.is_none());
+        display(&mut host, 112, 28);
+        host.state.composer.insert_str("user edit");
+        undo(&mut host).await;
+        assert_eq!(
+            host.state.composer.text(),
+            "my 漢 draft!\n\nsecond 🐚\ncontinued"
+        );
+        undo(&mut host).await;
+        assert_eq!(host.state.composer.text(), "my 漢 draft!");
+        assert_eq!(host.state.composer.cursor(), caret);
+        assert_eq!(waiting(&host), ["first", "second 🐚\ncontinued", "third"]);
+        assert!(!host.state.followups.running(host.session_id));
+        display(&mut host, 112, 28);
+        ctrl_key(&mut host, '.').await;
+        assert_eq!(host.state.composer.text(), "my 漢 draft!");
+        undo(&mut host).await;
+        assert_eq!(host.state.composer.text(), "my 漢 draft");
+        ctrl_key(&mut host, '.').await;
+        assert_eq!(host.state.composer.text(), "my 漢 draft!");
+        assert!(endpoint.turn_requests().is_empty());
+        endpoint.shutdown();
+    }
+
+    #[tokio::test]
+    async fn merge_refuses_ineligible_sources_and_changed_owners_without_touching_either_side() {
+        let endpoint = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        fixture.write_workspace_file("attached.pdf", "%PDF-1.7\noriginal\n%%EOF");
+        for case in [
+            "permission",
+            "cancel",
+            "agent",
+            "archive",
+            "job",
+            "epoch",
+            "resize",
+            "focus",
+            "selection",
+            "mark",
+            "files",
+            "caret",
+            "revision",
+            "paste",
+            "protected",
+            "context",
+            "shell",
+            "slash",
+            "huge",
+            "saved",
+            "handoff",
+        ] {
+            let mut host = test_host(&fixture).await;
+            prepare_steer_job(&mut host);
+            let mut context = String::from("prompt");
+            opencode_core::agent::append_local_context(&mut context, "foo", "placeholder", false);
+            let row = match case {
+                "context" => context.as_str(),
+                "handoff" => "[Forwarded from chat someone] request",
+                "protected" => "holds a synthetic example value",
+                _ => "ordinary queued prompt",
+            };
+            queue_text(&mut host, row).await;
+            queue_text(&mut host, "another").await;
+            let draft = match case {
+                "shell" => "!pwd".to_owned(),
+                "slash" => "/new".to_owned(),
+                "huge" => "é".repeat(8192),
+                _ => "typed draft".to_owned(),
+            };
+            host.state.composer.set_text(&draft);
+            workspace_shortcut(&mut host, 'q').await;
+            let painted = display(&mut host, 112, 28);
+            let action = if matches!(case, "shell" | "slash" | "huge") {
+                assert!(!painted.contains("Ctrl+U Append"));
+                ctrl_key(&mut host, 'u').await;
+                assert_eq!(host.state.composer.text(), draft, "{case}");
+                assert_eq!(waiting(&host), [row, "another"], "{case}");
+                None
+            } else {
+                Some(ticket(&mut host))
+            };
+            let session = host.session_id;
+            let repo = host.runtime.repository.clone();
+            match case {
+                "cancel" => host.state.cancelling = true,
+                "permission" => host.state.apply_event(&AgentEvent::PermissionRequested {
+                    request: PermissionRequest {
+                        id: Uuid::new_v4(),
+                        session_id: session,
+                        action: PermissionAction::Read,
+                        target: "note.txt".into(),
+                        description: None,
+                    },
+                }),
+                "agent" => {
+                    repo.set_session_agent(session, Some("different")).unwrap();
+                }
+                "archive" => {
+                    repo.set_session_archived(session, true).unwrap();
+                }
+                "job" => host.job_seq += 1,
+                "epoch" => host.state.transcript_epoch += 1,
+                "resize" => {
+                    host.handle_terminal_event(Event::Resize(108, 30)).await;
+                }
+                "focus" => {
+                    host.handle_terminal_event(Event::FocusLost).await;
+                }
+                "selection" => host_key_plain(&mut host, KeyCode::Down).await,
+                "mark" => host.state.composer.note_file(0, "typed", false),
+                "files" => {
+                    host.state
+                        .pending_files
+                        .append(&fixture.workspace.join("attached.pdf"))
+                        .unwrap();
+                }
+                "caret" => host.state.composer.move_left(),
+                "revision" => host.state.followups.pause(),
+                "paste" => host.state.handle_paste("another"),
+                "protected" => {
+                    host.secret_store
+                        .set(
+                            &host.runtime.workspace_root,
+                            "SAFE_QUEUE",
+                            "synthetic example value",
+                            EnvSecretScope::Project,
+                        )
+                        .unwrap();
+                }
+                "saved" => host.state.composer.set_external_prompt(&draft),
+                _ => {}
+            }
+            if let Some(action) = action {
+                host.execute_effect(action).await;
+            }
+            assert_eq!(waiting(&host), [row, "another"], "{case}");
+            assert_eq!(host.state.composer.text(), draft, "{case}");
+            assert!(!host.state.followups.running(session), "{case}");
+            assert!(host.state.composer.history().is_empty());
+        }
+        assert!(endpoint.turn_requests().is_empty());
+        endpoint.shutdown();
+    }
+
+    #[tokio::test]
+    async fn undo_never_evicts_from_another_or_full_queue_and_the_original_edit_survives() {
+        let endpoint = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        let mut host = test_host(&fixture).await;
+        prepare_steer_job(&mut host);
+        queue_text(&mut host, "ok").await;
+        let draft = "é".repeat((16 * 1024 - 4) / 2);
+        host.state.composer.set_text(&draft);
+        workspace_shortcut(&mut host, 'q').await;
+        assert!(display(&mut host, 112, 28).contains("Ctrl+U Append"));
+        ctrl_key(&mut host, 'u').await;
+        let merged = format!("{draft}\n\nok");
+        assert_eq!(host.state.composer.text(), merged);
+        assert_eq!(merged.len(), 16 * 1024);
+        display(&mut host, 112, 28);
+        let session = host.session_id;
+        host.state.session_id = Some(Uuid::new_v4());
+        undo(&mut host).await;
+        assert_eq!(host.state.composer.text(), merged);
+        assert!(host.state.queued().is_none());
+        host.state.session_id = Some(session);
+        let mut fresh = crate::tui::state::Composer::default();
+        for n in 0..5 {
+            let pending = fresh.take_accepted_steer(format!("kept {n}"));
+            host.state.followups.park_withdrawn(session, pending);
+        }
+        undo(&mut host).await;
+        assert_eq!(host.state.composer.text(), merged);
+        assert_eq!(
+            waiting(&host),
+            ["kept 0", "kept 1", "kept 2", "kept 3", "kept 4"]
+        );
+        assert!(display(&mut host, 112, 28).contains("Draft kept"));
+        assert_eq!(
+            host.state.followups.remove(session, 4).as_deref(),
+            Some("kept 4")
+        );
+        undo(&mut host).await;
+        assert_eq!(host.state.composer.text(), draft);
+        assert_eq!(
+            waiting(&host),
+            ["ok", "kept 0", "kept 1", "kept 2", "kept 3"]
+        );
+        assert!(!host.state.followups.running(session));
+        assert!(endpoint.turn_requests().is_empty());
+        endpoint.shutdown();
+    }
+
+    #[tokio::test]
+    async fn merge_provenance_tracks_plain_rows_through_reorder_and_refuses_recall_and_short_paste()
+    {
+        let endpoint = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        let mut host = test_host(&fixture).await;
+        prepare_steer_job(&mut host);
+        host.state.handle_paste("pasted source");
+        ctrl_key(&mut host, 'q').await;
+        queue_text(&mut host, "typed source").await;
+        host.state.composer.set_text("draft");
+        workspace_shortcut(&mut host, 'q').await;
+        assert!(!display(&mut host, 112, 28).contains("Ctrl+U Append"));
+        ctrl_key(&mut host, 'u').await;
+        assert_eq!(waiting(&host), ["pasted source", "typed source"]);
+        host_key(&mut host, KeyCode::Down, KeyModifiers::SHIFT).await;
+        assert_eq!(waiting(&host), ["typed source", "pasted source"]);
+        assert!(!display(&mut host, 112, 28).contains("Ctrl+U Append"));
+        host_key_plain(&mut host, KeyCode::Up).await;
+        assert!(display(&mut host, 112, 28).contains("Ctrl+U Append"));
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        host.state.composer.clear();
+        host.state.handle_paste("pasted draft");
+        workspace_shortcut(&mut host, 'q').await;
+        assert!(!display(&mut host, 112, 28).contains("Ctrl+U Append"));
+        ctrl_key(&mut host, 'u').await;
+        assert_eq!(host.state.composer.text(), "pasted draft");
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        host.state.composer.record_prompt("old prompt");
+        assert!(host.state.composer.history_prev());
+        workspace_shortcut(&mut host, 'q').await;
+        assert!(!display(&mut host, 112, 28).contains("Ctrl+U Append"));
+        ctrl_key(&mut host, 'u').await;
+        assert_eq!(host.state.composer.text(), "old prompt");
+        assert_eq!(waiting(&host), ["typed source", "pasted source"]);
+        assert!(endpoint.turn_requests().is_empty());
+        endpoint.shutdown();
+    }
+}

@@ -916,6 +916,133 @@ impl Wheel {
     }
 }
 
+// Pure navigation. The receipt identifies a painted viewport, never the
+// transcript text. It is discarded with the frame, including on resize.
+#[derive(Debug, Clone)]
+pub(super) struct Latest {
+    pub(super) screen: ratatui::layout::Size,
+    pub(super) hit: ratatui::layout::Rect,
+    pub(super) pressed: Option<(u16, u16)>,
+    owner: super::tabs::Identity,
+    epoch: u64,
+    view: TranscriptDisplay,
+    width: usize,
+    rows: usize,
+    entry: Option<usize>,
+    line: usize,
+    offset: usize,
+    selected: Option<usize>,
+    cursor: Option<usize>,
+    count: usize,
+}
+
+impl Latest {
+    fn current(&self, state: &AppState) -> bool {
+        state.offers_latest()
+            && state.view == self.view
+            && state.view.mouse_capture
+            && state.session_id == Some(self.owner.id)
+            && state
+                .tabs
+                .find(self.owner.id)
+                .is_some_and(|tab| tab.identity() == self.owner)
+            && state.transcript_epoch == self.epoch
+            && state.pending_jump.is_none()
+            && state.transcript_width == self.width
+            && state.viewport_rows == self.rows
+            && state.viewport_entry == self.entry
+            && state.viewport_line == self.line
+            && state.scroll_back == self.offset
+            && state.selected_tool == self.selected
+            && state.navigation_cursor == self.cursor
+            && state.transcript.len() == self.count
+    }
+}
+
+impl AppState {
+    pub(super) fn offers_latest(&self) -> bool {
+        self.overlay.is_none()
+            && self.prompt_available()
+            && !self.debug.panel
+            && !self.quit_armed
+            && !self.leader_pending()
+            && !self.selection.active()
+            && !self.composer.rejected_setup
+            && self.status_location().is_none()
+            && self.restored_review().is_none()
+            && self
+                .session_id
+                .is_some_and(|id| self.tabs.find(id).is_some())
+    }
+
+    pub(super) fn bind_latest(
+        &mut self,
+        screen: ratatui::layout::Size,
+        hit: ratatui::layout::Rect,
+        prior: Option<Box<Latest>>,
+    ) {
+        if let Some(target) =
+            prior.filter(|p| p.screen == screen && p.hit == hit && p.current(self))
+        {
+            self.latest_pointer = Some(target);
+            return;
+        }
+        let Some(owner) = self.session_id.and_then(|id| self.tabs.find(id)) else {
+            return;
+        };
+        self.latest_pointer = Some(Box::new(Latest {
+            screen,
+            hit,
+            pressed: None,
+            owner: owner.identity(),
+            epoch: self.transcript_epoch,
+            view: self.view,
+            width: self.transcript_width,
+            rows: self.viewport_rows,
+            entry: self.viewport_entry,
+            line: self.viewport_line,
+            offset: self.scroll_back,
+            selected: self.selected_tool,
+            cursor: self.navigation_cursor,
+            count: self.transcript.len(),
+        }));
+    }
+
+    pub(super) fn latest_click(
+        &mut self,
+        mouse: crossterm::event::MouseEvent,
+        pressed: Option<(u16, u16)>,
+    ) -> bool {
+        use crossterm::event::{
+            MouseButton::Left,
+            MouseEventKind::{Down, Up},
+        };
+        let point = (mouse.column, mouse.row);
+        if !mouse.modifiers.is_empty()
+            || !matches!(mouse.kind, Down(Left) | Up(Left))
+            || !self
+                .latest_pointer
+                .as_ref()
+                .is_some_and(|p| p.hit.contains(point.into()) && p.current(self))
+        {
+            return false;
+        }
+        if mouse.kind == Down(Left) {
+            if let Some(pointer) = &mut self.latest_pointer {
+                pointer.pressed = Some(point);
+            }
+        } else if pressed == Some(point) {
+            self.selected_tool = None;
+            self.follow_latest();
+        } else {
+            return false;
+        }
+        self.tab_pointer.clear();
+        self.scrollbar_input = None;
+        true
+    }
+}
+
 impl AppState {
     /// Respect an existing scroll anchor. Once already at the bottom,
     /// continue following new replies in either mode.

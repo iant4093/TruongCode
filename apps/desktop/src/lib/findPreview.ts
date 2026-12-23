@@ -1,11 +1,5 @@
 import { FIND_PREVIEW_LIMIT } from './findDom';
-
-/** One-based human input. Never round or clamp a typo to a different hit. */
-export function previewIndex(text: string, total: number): number | null {
-  if (!/^[1-9][0-9]{0,15}$/.test(text)) return null;
-  const value = Number(text);
-  return Number.isSafeInteger(value) && value <= total ? value - 1 : null;
-}
+export { previewIndex } from './findMatchNumber';
 
 /** Keep paging at adjacent edges. Distant jumps land in the middle of a
  * single lazy page, without generating the intervening snippets. */

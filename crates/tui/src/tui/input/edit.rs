@@ -117,9 +117,11 @@ impl AppState {
                 {
                     return true;
                 }
-                self.composer.undo_edit(extend);
+                self.undo_draft_edit(extend, key.kind == super::KeyEventKind::Press);
             }
-            Char('-' | '_') if ctrl || alt => self.composer.undo_edit(false),
+            Char('-' | '_') if ctrl || alt => {
+                self.undo_draft_edit(false, key.kind == super::KeyEventKind::Press)
+            }
             Char('.') if (ctrl || alt) && !extend => self.composer.undo_edit(true),
             Char('a' | 'A' | 'e' | 'E') if ctrl || alt => {
                 let end = matches!(key.code, Char('e' | 'E'));

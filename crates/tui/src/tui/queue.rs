@@ -65,6 +65,8 @@ pub struct QueueMenu {
     pub(super) offset: usize,
     pub(super) preview_size: (usize, usize),
     pub(super) painted: Option<Source>,
+    job: Option<u64>,
+    pub(super) merge: Option<Box<MergeFrame>>,
     ticket: Option<(Uuid, Source)>,
     pub(super) review: Option<Box<Review>>,
 }
@@ -289,6 +291,8 @@ impl AppState {
                     offset: 0,
                     preview_size: (0, 0),
                     painted: None,
+                    job,
+                    merge: None,
                     ticket: None,
                     review: None,
                 };
@@ -399,6 +403,22 @@ impl AppState {
         {
             return self.queue_steer_key(key);
         }
+        if !menu.deleting
+            && ctrl
+            && matches!(key.code, KeyCode::Char('u' | 'U'))
+            && (!self.composer.is_empty() || menu.merge.is_some())
+        {
+            if press {
+                if let Some(merge) = menu.merge.as_mut().filter(|m| m.ticket.is_none()) {
+                    let id = Uuid::new_v4();
+                    merge.ticket = Some(id);
+                    self.suppress_repeat = true;
+                    return vec![Effect::AppendQueued(id)];
+                }
+            }
+            return Vec::new();
+        }
+        menu.merge = None;
         let delete = (plain && key.code == KeyCode::Delete)
             || (ctrl && matches!(key.code, KeyCode::Char('d' | 'D')));
         if ctrl && matches!(key.code, KeyCode::Char('c' | 'C')) {
@@ -461,6 +481,147 @@ impl AppState {
     }
 }
 
+// Bind one visible append shortcut to a specific paused row and
+// composer. Keep private text out of both effects and diagnostics.
+#[derive(Clone, PartialEq)]
+pub(super) struct MergeFrame {
+    pub(super) screen: ratatui::layout::Size,
+    origin: super::tabs::Identity,
+    revision: Uuid,
+    selection: Uuid,
+    index: usize,
+    job: Option<u64>,
+    stamp: u64,
+    ticket: Option<Uuid>,
+}
+
+impl AppState {
+    pub(super) fn queue_merge_available(&self) -> bool {
+        let Overlay::Queue(menu) = &self.overlay else {
+            return false;
+        };
+        let Some(index) = menu.selection() else {
+            return false;
+        };
+        let Some(row) = self.queued().and_then(|rows| rows.get(index)) else {
+            return false;
+        };
+        let draft = self.composer.chars();
+        self.session_id == Some(menu.session)
+            && draft.len() <= super::followups::MAX_BYTES
+            && draft
+                .iter()
+                .find(|c| !c.is_whitespace())
+                .is_some_and(|&c| !matches!(c, '/' | '!'))
+            && draft.iter().map(|c| c.len_utf8()).sum::<usize>() + row.len() + 2
+                <= super::followups::MAX_BYTES
+            && self.composer.plain_queue_input()
+            && !self.has_files()
+            && !self.clipboard_barrier
+            && self.worker_parent.is_none()
+            && self.prompt_available()
+            && !menu.deleting
+            && menu.ticket.is_none()
+            && menu.warning.is_none()
+            && menu.review.is_none()
+            && menu.revision == self.followups.revision()
+            && !self.followups.running(menu.session)
+            && !self.followups.delivery_pending(menu.session)
+            && self.followups.mergeable(menu.session, index)
+            && menu.job.is_some() == self.busy
+            && menu.job.is_none_or(|job| {
+                !self.turn_finished_seen
+                    && self
+                        .aside_turn
+                        .is_some_and(|turn| turn.job == job && turn.session == menu.session)
+            })
+    }
+
+    pub(super) fn queue_merge_frame(&self, screen: ratatui::layout::Size) -> Option<MergeFrame> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let Overlay::Queue(menu) = &self.overlay else {
+            return None;
+        };
+        if !self.queue_merge_available() {
+            return None;
+        }
+        let mut stamp = DefaultHasher::new();
+        self.workspace_root.hash(&mut stamp);
+        self.transcript_epoch.hash(&mut stamp);
+        self.active_agent.hash(&mut stamp);
+        self.displayed_model().hash(&mut stamp);
+        self.mode.as_str().hash(&mut stamp);
+        self.composer.chars().hash(&mut stamp);
+        self.composer.cursor().hash(&mut stamp);
+        menu.offset.hash(&mut stamp);
+        Some(MergeFrame {
+            screen,
+            origin: self.tabs.find(menu.session)?.identity(),
+            index: menu.selection()?,
+            selection: menu.selection_id,
+            revision: menu.revision,
+            job: menu.job,
+            stamp: stamp.finish(),
+            ticket: None,
+        })
+    }
+
+    pub(super) fn take_queue_merge(&mut self, id: Uuid) -> Option<Box<MergeFrame>> {
+        let Overlay::Queue(menu) = &mut self.overlay else {
+            return None;
+        };
+        if menu.merge.as_ref()?.ticket != Some(id) {
+            return None;
+        }
+        let mut frame = menu.merge.take()?;
+        frame.ticket = None;
+        Some(frame)
+    }
+
+    pub(super) fn merge_waiting(
+        &mut self,
+        frame: &MergeFrame,
+        guard: &crate::runtime::aside::Guard,
+    ) -> bool {
+        let session = frame.origin.id;
+        let Some(text) = self.queued().and_then(|list| list.get(frame.index)) else {
+            return false;
+        };
+        let draft = self.composer.text();
+        if draft.len() + 2 + text.len() > super::followups::MAX_BYTES
+            || [&draft, text].into_iter().any(|part| {
+                !super::find::timeline::reusable_prompt_text(part)
+                    || !plain_steer(part.trim(), guard)
+            })
+            || !guard.automatic(&format!("{draft}\n\n{text}"))
+        {
+            return false;
+        }
+        let Some(prompt) = self.followups.remove(session, frame.index) else {
+            return false;
+        };
+        self.composer
+            .append_waiting(frame.origin, frame.index, &prompt);
+        self.close_overlay();
+        // A queued Enter, Ctrl+Q, Ctrl+S or legacy Ctrl+U must wait until
+        // the merged text has actually reached the interactive screen.
+        self.history_barrier = true;
+        self.clipboard_barrier = true;
+        self.suppress_repeat = true;
+        self.push_notice(
+            NoticeKind::Info,
+            "Appended to draft. Undo returns the prompt to the paused queue.",
+        );
+        true
+    }
+}
+
+impl MergeFrame {
+    pub(super) fn current(&self, state: &AppState, job: Option<u64>) -> bool {
+        job == self.job && state.queue_merge_frame(self.screen).as_ref() == Some(self)
+    }
+}
+
 pub(super) fn plain_steer(text: &str, guard: &crate::runtime::aside::Guard) -> bool {
     !text.is_empty()
         && text.trim() == text
@@ -520,6 +681,7 @@ pub(super) struct Review {
 impl QueueMenu {
     pub(super) fn disarm_steer(&mut self) {
         self.painted = None;
+        self.merge = None;
         self.ticket = None;
         self.review = None;
     }
@@ -559,7 +721,8 @@ impl AppState {
         matches!(&self.overlay,Overlay::Queue(menu)
             if menu.click_wait || menu.deleting && !menu.confirmation_visible
                 || menu.review.as_ref().is_some_and(|review| !review.visible)
-                || menu.review.is_none() && menu.painted.is_none() && self.queue_source().is_some())
+                || menu.review.is_none() && menu.painted.is_none() && self.queue_source().is_some()
+                || menu.merge.is_none() && self.queue_merge_available())
     }
 
     pub(super) fn displayed_queue_steer(&self) -> Option<(&Review, &str)> {

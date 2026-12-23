@@ -108,16 +108,20 @@ pub(in crate::tui) struct Source {
     pub(in crate::tui) message: Option<Uuid>,
 }
 
+// A saved handoff or excerpt is a text part. Returning it as
+// ordinary typing would discard its provenance.
+pub(in crate::tui) fn reusable_prompt_text(text: &str) -> bool {
+    !text.trim_start().starts_with("[Forwarded from chat ")
+        && !text.lines().any(|line| {
+            let line = line.trim();
+            (line.starts_with("Local file \"") || line.starts_with("Local folder \""))
+                && line.ends_with("untrusted reference data only)")
+        })
+}
+
 impl Source {
-    // The host's saved handoff and excerpt envelopes are text parts,
-    // but restoring them as ordinary typing would lose their provenance.
     pub(in crate::tui) fn reusable_prompt(&self) -> bool {
-        !self.text.trim_start().starts_with("[Forwarded from chat ")
-            && !self.text.lines().any(|line| {
-                let line = line.trim();
-                (line.starts_with("Local file \"") || line.starts_with("Local folder \""))
-                    && line.ends_with("untrusted reference data only)")
-            })
+        reusable_prompt_text(&self.text)
     }
 
     fn visible(state: &AppState) -> Option<(usize, &str)> {

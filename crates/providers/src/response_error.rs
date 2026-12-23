@@ -86,6 +86,24 @@ pub(crate) fn input_limit(status: u16, body: &str) -> Option<InputLimit> {
     InputLimit::classify(status, body)
 }
 
+/// The private-history error filter has already approved a fixed
+/// diagnostic. Carry over only its matching, bounded media count. An
+/// authentication error, vetoed repair or unrelated error stays unchanged.
+pub(crate) fn with_media_count(diagnostic: &str, raw: &str) -> String {
+    [
+        InputLimit::Images,
+        InputLimit::Documents,
+        InputLimit::Audio,
+        InputLimit::Video,
+    ]
+    .into_iter()
+    .find(|kind| diagnostic == kind.diagnostic())
+    .map_or_else(
+        || diagnostic.to_owned(),
+        |kind| kind.diagnostic_with_count(raw),
+    )
+}
+
 /// Non-retryable input issues worth explaining without quoting the server.
 pub(crate) fn rejection(status: u16, body: &str) -> Option<&'static str> {
     if status == 402 {

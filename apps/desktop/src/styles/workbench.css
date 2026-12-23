@@ -34558,7 +34558,8 @@ button.turn-document:focus-visible { outline: 2px solid var(--text-secondary); }
   }
 
   .chat-window-find .find-input { grid-column: 2 / -1; }
-  .chat-window-find .find-status { grid-column: 1 / 3; }
+  .chat-window-find .find-jump-control { grid-column: 1 / 3; }
+  .chat-window-find .find-status { flex-shrink: 1; }
 }
 
 .chat-window-log {

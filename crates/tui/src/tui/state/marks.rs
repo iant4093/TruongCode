@@ -34,6 +34,9 @@ pub(super) struct Marks {
     // Native paste provenance travels with undo, redo and stashed drafts.
     // This command-shaped text can be edited, never run as a shortcut.
     pub(super) native_command: bool,
+    // Even a short paste that needs no folding stays distinct from
+    // ordinary typing for a queue merge. Travels with the undo journal.
+    pub(super) no_queue_merge: bool,
     entries: Vec<Mark>,
     expand_new_pastes: bool,
 }
@@ -127,12 +130,25 @@ impl Preview<'_> {
 }
 
 impl Composer {
+    pub(in crate::tui) fn plain_queue_input(&self) -> bool {
+        self.reference_origin()
+            && !self.edit.private
+            && !self.edit.external_input
+            && self.restored_steer.is_none()
+            && !self.marks.memory_only
+            && !self.marks.native_command
+            && !self.marks.no_queue_merge
+            && self.marks.entries.is_empty()
+            && self.selection().is_none()
+    }
+
     pub(in crate::tui) fn insert_paste(&mut self, text: &str) {
         if text.is_empty() {
             return;
         }
         let start = self.selection().map_or(self.cursor, |span| span.start);
         self.insert_str(text);
+        self.marks.no_queue_merge = true;
         let lines = text.split('\n').count();
         if lines >= 3 || self.cursor - start > 150 {
             self.marks.add(

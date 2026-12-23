@@ -13,7 +13,7 @@ use super::{
 
 const PER_SESSION: usize = 5;
 const TOTAL: usize = 20;
-const MAX_BYTES: usize = 16 * 1024;
+pub(super) const MAX_BYTES: usize = 16 * 1024;
 
 /// Acceptance can precede cancellation. Keep the paused queue authoritative
 /// until the runner persists this exact message or the turn ends.
@@ -74,12 +74,36 @@ pub(super) struct Pending<'a> {
     pub text: &'a str,
 }
 
+// Keep the existing text projection, but remember which rows actually
+// came from plain drafts. Restoration and dispatch do not depend on this.
+#[derive(Default)]
+struct Drafts {
+    text: VecDeque<String>,
+    mergeable: VecDeque<bool>,
+}
+
+impl Drafts {
+    fn insert(&mut self, index: usize, prompt: String, mergeable: bool) {
+        self.text.insert(index, prompt);
+        self.mergeable.insert(index, mergeable);
+    }
+
+    fn push(&mut self, prompt: String, mergeable: bool) {
+        self.insert(self.text.len(), prompt, mergeable);
+    }
+
+    fn append(&mut self, other: &mut Self) {
+        self.text.append(&mut other.text);
+        self.mergeable.append(&mut other.mergeable);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Followups {
     direct: VecDeque<Direct>,
     steerable: Option<(Uuid, u64)>,
     delivery: Option<PendingDelivery>,
-    drafts: HashMap<Uuid, VecDeque<String>>,
+    drafts: HashMap<Uuid, Drafts>,
     active: Option<(Uuid, u64)>,
     /// Invalidates position-based editor actions across mutations and turns.
     revision: Uuid,
@@ -230,7 +254,7 @@ impl Followups {
         self.drafts
             .entry(session)
             .or_default()
-            .push_back(std::mem::take(&mut *draft.text));
+            .push(std::mem::take(&mut *draft.text), false);
     }
 
     fn recovery(&self, tab: &Tab) -> Option<&Direct> {
@@ -410,7 +434,15 @@ impl Followups {
     }
 
     pub(super) fn list(&self, session: Uuid) -> Option<&VecDeque<String>> {
-        self.drafts.get(&session)
+        self.drafts.get(&session).map(|rows| &rows.text)
+    }
+
+    pub(super) fn mergeable(&self, session: Uuid, index: usize) -> bool {
+        self.drafts
+            .get(&session)
+            .and_then(|rows| rows.mergeable.get(index))
+            .copied()
+            == Some(true)
     }
 
     pub(super) fn move_prompt(
@@ -421,19 +453,21 @@ impl Followups {
     ) -> Option<usize> {
         let list = self.drafts.get_mut(&session)?;
         let next = index.checked_add_signed(if earlier { -1 } else { 1 })?;
-        if index >= list.len() || next >= list.len() {
+        if index >= list.text.len() || next >= list.text.len() {
             return None;
         }
-        list.swap(index, next);
+        list.text.swap(index, next);
+        list.mergeable.swap(index, next);
         self.revision = Uuid::new_v4();
         Some(next)
     }
 
     pub(super) fn remove(&mut self, session: Uuid, index: usize) -> Option<String> {
         let list = self.drafts.get_mut(&session)?;
-        let prompt = list.remove(index)?;
+        let prompt = list.text.remove(index)?;
+        list.mergeable.remove(index);
         self.revision = Uuid::new_v4();
-        if list.is_empty() {
+        if list.text.is_empty() {
             self.drafts.remove(&session);
         }
         Some(prompt)
@@ -496,7 +530,7 @@ impl AppState {
             .followups
             .drafts
             .values()
-            .map(VecDeque::len)
+            .map(|rows| rows.text.len())
             .sum::<usize>()
             + self
                 .tabs
@@ -510,6 +544,34 @@ impl AppState {
         } else {
             None
         }
+    }
+
+    // Undo of a merge must never start a follow-up or discard a newer
+    // row. Refuse before changing either the journal or a full queue.
+    pub(super) fn return_merged_prompt(
+        &mut self,
+        tab: super::tabs::Identity,
+        index: usize,
+        prompt: String,
+    ) -> bool {
+        if self.session_id != Some(tab.id)
+            || !self
+                .tabs
+                .find(tab.id)
+                .is_some_and(|current| current.identity() == tab)
+            || self.worker_parent.is_some()
+            || !self.prompt_available()
+            || self.overlay.is_modal()
+            || self.followups.active.is_some()
+            || self.followups.delivery_pending(tab.id)
+            || self.queue_limit(&prompt).is_some()
+        {
+            return false;
+        }
+        self.followups.pause();
+        let list = self.followups.drafts.entry(tab.id).or_default();
+        list.insert(index.min(list.text.len()), prompt, true);
+        true
     }
 
     pub(super) fn queue_draft(&mut self, session: Uuid, job: u64) {
@@ -530,7 +592,7 @@ impl AppState {
                     .drafts
                     .entry(session)
                     .or_default()
-                    .push_back(draft);
+                    .push(draft, self.composer.plain_queue_input());
                 self.followups.revision = Uuid::new_v4();
                 self.composer.clear();
                 return;

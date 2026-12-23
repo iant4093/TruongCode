@@ -117,6 +117,18 @@ export function validChatSnapshot(value: unknown, identity: ChatIdentity | null)
   return true;
 }
 
+/** A focus read or busy heartbeat may issue another send token without
+ * changing a single rendered row. Only reuse the index for that exact text. */
+export function sameChatTranscript(before: ChatWindowSnapshot, after: ChatWindowSnapshot) {
+  return before.session_id === after.session_id && before.created_at === after.created_at &&
+    before.truncated === after.truncated && before.messages.length === after.messages.length &&
+    before.messages.every((message, i) => {
+      const next = after.messages[i];
+      return next.id === message.id && next.role === message.role &&
+        next.clipped === message.clipped && next.text === message.text;
+    });
+}
+
 const REFRESH_DELAY = 300;
 const BUSY_FALLBACK = 4000;
 const READ_TIMEOUT = 12000;
@@ -259,11 +271,17 @@ export function chatMatches(messages: readonly ChatWindowMessage[], query: strin
     return -1;
   }
 
+  function at(index: number) {
+    if (!Number.isInteger(index) || index < 0 || index >= total) return;
+    // At most 160 messages. Never walk the hits before the requested one.
+    const row = rows.find(({ after }) => index < after);
+    return row && hit(row.id, index);
+  }
+
   function step(selected: ChatMatch | undefined, direction: 1 | -1) {
     if (!total) return;
     const index = (Math.max(0, locate(selected)) + direction + total) % total;
-    const row = rows.find(({ after }) => index < after)!;
-    return hit(row.id, index);
+    return at(index);
   }
 
   // Limit DOM nodes, not navigation. Keep a slice on either side of the
@@ -286,5 +304,5 @@ export function chatMatches(messages: readonly ChatWindowMessage[], query: strin
     return { matches, grouped, index, match: matches[index - first], stale: found < 0 };
   }
 
-  return { total, limited: total > FIND_LIMIT, step, near, ...near() };
+  return { total, limited: total > FIND_LIMIT, at, step, near, ...near() };
 }

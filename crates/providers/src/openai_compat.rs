@@ -433,7 +433,8 @@ impl OpenAiCompatProvider {
             }
             response_error::PARSING_NOTICE.to_owned()
         } else if let Some(private) = private {
-            responses_request::private_error(private, status, &body, repair_allowed).to_owned()
+            let safe = responses_request::private_error(private, status, &body, repair_allowed);
+            response_error::with_media_count(safe, &body)
         } else {
             redact_secret(&bounded_excerpt(&body), &self.config.api_key)
         };

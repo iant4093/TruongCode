@@ -140,6 +140,7 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     state.enable_question_tabs();
     state.queue_labels = Default::default();
     state.background_hint = None;
+    let prior_latest = state.latest_pointer.take();
     let prior_question = state.question_page.take();
     let prior_pointer = std::mem::take(&mut state.question_pointer);
     let prior_tools = state.tool_pointer.take();
@@ -352,7 +353,7 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
             menu.layout = layout;
         }
     } else {
-        draw_chat(frame, state, prior_question);
+        draw_chat(frame, state, prior_question, prior_latest);
         if let Some(tools) = &mut state.tool_pointer {
             tools.keep_press(prior_tools);
         }
@@ -364,7 +365,12 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     state.debug.painted(start.elapsed());
 }
 
-fn draw_chat(frame: &mut Frame, state: &mut AppState, prior_question: Option<QuestionPage>) {
+fn draw_chat(
+    frame: &mut Frame,
+    state: &mut AppState,
+    prior_question: Option<QuestionPage>,
+    prior_latest: Option<Box<super::display::Latest>>,
+) {
     state.prepare_permission_frame();
     // A very small viewport falls back to a borderless prompt at full width.
     let area = frame.area();
@@ -600,9 +606,15 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState, prior_question: Option<Que
             && state.pending_secret.is_none();
     }
     let steer = state.queue_source();
+    let append = state.queue_merge_frame(frame.area().as_size());
     if let Overlay::Queue(menu) = &mut state.overlay {
         let (rect, _, preview) = queue_geometry(frame.area(), menu.matches.len());
-        menu.painted = steer.filter(|_| rect.width >= 38 && rect.height >= 7 && preview != 0);
+        let visible = rect.width >= 38 && rect.height >= 7 && preview != 0;
+        menu.painted = steer.filter(|_| visible);
+        let append = append.filter(|_| visible);
+        if menu.merge.as_deref() != append.as_ref() {
+            menu.merge = append.map(Box::new);
+        }
         if rect.width >= 38
             && rect.height >= 7
             && preview != 0
@@ -716,6 +728,9 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState, prior_question: Option<Que
         }
         state.pending_jump = None;
         state.scroll_back = viewport.offset;
+        if let Some(hit) = modals.latest {
+            state.bind_latest(frame.area().as_size(), hit, prior_latest);
+        }
         if state.overlay.is_none() {
             if !viewport.activity_open {
                 state.open_activity = None;
@@ -766,6 +781,7 @@ struct ModalLayout {
     navigation: Option<super::find::Selection>,
     tabs: Option<tab_strip::Projection>,
     queue_labels: super::queue::Labels,
+    latest: Option<Rect>,
     background_hint: Option<Rect>,
     permission: Option<PermissionViewport>,
     help: Option<HelpScroll>,
@@ -804,6 +820,7 @@ fn draw_frame(
                 file_path: None,
                 tabs: None,
                 queue_labels: Default::default(),
+                latest: None,
                 background_hint: None,
                 navigation: None,
                 permission: render_permission_modal(frame, area, modal, state, &theme),
@@ -867,11 +884,6 @@ fn draw_frame(
         footer_height,
     );
 
-    if state.debug.panel && state.prompt_available() {
-        super::debug::panel(frame, status_area, state, &theme);
-    } else {
-        render_status(frame, status_area, state, &theme);
-    }
     let mut transcript_area = sidebar::draw(frame, transcript_area, state, &theme);
     let tabs = if tab_width > 0 {
         let column = Rect {
@@ -890,6 +902,16 @@ fn draw_frame(
     let width = usize::from(content.width).max(1);
     let preview = super::find::Preview::new(state, width);
     let mut offset = render_transcript(frame, transcript_area, state, &theme, preview.as_ref());
+    // Only this frame knows whether the visible lines still overflow
+    // after a fold, filter, resize or tool selection.
+    let latest = if state.debug.panel && state.prompt_available() {
+        super::debug::panel(frame, status_area, state, &theme);
+        None
+    } else {
+        let away =
+            interactive && offset.as_ref().is_some_and(|v| v.offset > 0) && state.offers_latest();
+        render_status(frame, status_area, state, &theme, away)
+    };
     let mut queue_labels = Default::default();
     if let Some(find) = preview.as_ref() {
         render_find(frame, composer_area, find, &theme);
@@ -917,6 +939,7 @@ fn draw_frame(
         modals.navigation = Some(find.selection);
     }
     modals.tabs = tabs;
+    modals.latest = latest;
     modals.queue_labels = queue_labels;
     modals.background_hint = background_hint;
     (offset, modals)
@@ -926,9 +949,15 @@ fn draw_frame(
 // Status rail
 // ---------------------------------------------------------------------------
 
-fn render_status(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
+fn render_status(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    theme: &Theme,
+    away: bool,
+) -> Option<Rect> {
     if area.height == 0 || area.width == 0 {
-        return;
+        return None;
     }
     let surface = Style::new().bg(theme.surface).fg(theme.text);
     frame.render_widget(Block::new().style(surface), area);
@@ -939,7 +968,7 @@ fn render_status(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
             " Ctrl+Y copy · Esc cancel"
         };
         frame.render_widget(Paragraph::new(cue).style(theme.keycap()), area);
-        return;
+        return None;
     }
     let badge = theme.mode_badge(state.mode);
     let separator = Style::new().fg(theme.border).bg(theme.surface);
@@ -1075,12 +1104,7 @@ fn render_status(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
             Style::new().fg(theme.secondary).bg(theme.surface),
         ));
     }
-    if !state.follow_latest {
-        right.push(Span::styled(
-            "▲ scrolled  ",
-            Style::new().fg(theme.warning).bg(theme.surface),
-        ));
-    }
+    let scroll_at = right.len();
     if state.quit_armed {
         right.push(Span::styled(
             "Esc again to quit  ",
@@ -1095,6 +1119,37 @@ fn render_status(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
         glyph_style.bg(theme.surface),
     ));
 
+    // Reserve the complete activity, approval and quit indicators.
+    // Only the visible label is clickable, never its separating spaces.
+    let used = right.iter().map(Span::width).sum::<usize>();
+    let room = usize::from(area.width).saturating_sub(used + 2);
+    let mouse = away && state.view.mouse_capture;
+    let choices = [
+        ("Jump to latest ↓", mouse, true),
+        ("Latest ↓", mouse, true),
+        ("Ctrl+End latest", away && !mouse, false),
+        ("▲ scrolled", !state.follow_latest, false),
+    ];
+    let mut hit = None;
+    if let Some((label, _, clickable)) = choices
+        .into_iter()
+        .find(|(label, enabled, _)| *enabled && Span::raw(*label).width() <= room)
+    {
+        let mut style = Style::new().fg(theme.warning).bg(theme.surface);
+        if clickable {
+            style = style.add_modifier(Modifier::UNDERLINED);
+            let suffix = right[scroll_at..].iter().map(Span::width).sum::<usize>();
+            let width = Span::raw(label).width();
+            hit = Some(Rect::new(
+                area.right() - (suffix + width + 2) as u16,
+                area.y,
+                width as u16,
+                1,
+            ));
+        }
+        right.insert(scroll_at, Span::styled(label, style));
+        right.insert(scroll_at + 1, Span::raw("  "));
+    }
     let right_width = u16::try_from(right.iter().map(Span::width).sum::<usize>())
         .unwrap_or(u16::MAX)
         .min(area.width);
@@ -1139,6 +1194,7 @@ fn render_status(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme)
             Rect::new(area.x + left_width, area.y, right_width, 1),
         );
     }
+    hit
 }
 
 fn activity_glyph(state: &AppState) -> &'static str {
@@ -3187,7 +3243,9 @@ fn footer_with_hint(
                 add_key_hint(&mut spans, "Del / Ctrl+D", "confirm removal", theme);
                 add_key_hint(&mut spans, "Esc", "keep", theme);
             } else {
-                add_key_hint(&mut spans, "Enter", "restore", theme);
+                if state.composer.is_empty() {
+                    add_key_hint(&mut spans, "Enter", "restore", theme);
+                }
                 add_key_hint(&mut spans, "Shift+↑↓", "move", theme);
                 if state.queue_source().is_some() {
                     add_key_hint(&mut spans, "Ctrl+S", "review steer", theme);
@@ -4181,6 +4239,7 @@ fn render_modal_overlays(
         navigation,
         tabs: None,
         queue_labels: Default::default(),
+        latest: None,
         background_hint: None,
         permission: permission
             .filter(|_| state.pending_secret.is_none() && state.pending_question.is_none()),
@@ -5422,10 +5481,22 @@ fn render_queue(
         ("Del again to remove · Esc to keep", theme.warning)
     } else if let Some(warning) = menu.warning {
         (warning, theme.warning)
+    } else if state.queue_merge_available() && rect.width >= 38 && rect.height >= 7 && preview != 0
+    {
+        if state.queue_source().is_some() {
+            ("Ctrl+S Review steer · Ctrl+U Append", theme.secondary)
+        } else {
+            ("Ctrl+U Append to draft · Esc back", theme.secondary)
+        }
     } else if state.queue_source().is_some() {
         (
             "Ctrl+S Review steer · Enter Restore · Closing keeps the queue paused",
             theme.secondary,
+        )
+    } else if !state.composer.is_empty() {
+        (
+            "Empty the draft before restoring · Esc keeps paused",
+            theme.warning,
         )
     } else {
         (

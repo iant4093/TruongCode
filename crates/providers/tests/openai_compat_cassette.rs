@@ -2346,6 +2346,16 @@ async fn media_failure(
 async fn first_media_turn_hides_http_echoes_and_keeps_only_actionable_limits() {
     for (status, body, expected) in [
         (400, "too many images PRIVATE", "Too many images"),
+        (
+            400,
+            "at most 3 images per message PRIVATE",
+            "Too many images (at most 3 images per message)",
+        ),
+        (
+            422,
+            r#"{"error":{"message":"Maximum number of PDFs is 2 PRIVATE"},"input":"at most 8 images"}"#,
+            "Too many documents (at most 2 documents per request)",
+        ),
         (422, "too many PDFs PRIVATE", "Too many documents"),
         (413, "PRIVATE", "Request body too large"),
         (401, "PRIVATE", "Authentication failed"),

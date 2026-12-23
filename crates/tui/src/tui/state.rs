@@ -254,6 +254,8 @@ pub enum Effect {
     Queue(super::queue::QueueRequest),
     /// Open or redeem a one-time review of a queued mid-turn steer.
     QueueSteer(Uuid),
+    /// Append one painted row to an existing draft after host revalidation.
+    AppendQueued(Uuid),
     /// Authorize one current background-shell review or stop request.
     Jobs(Uuid),
     /// Act on a single pending worker picker request.
@@ -2213,6 +2215,7 @@ pub struct AppState {
     pub(super) wheel: super::display::Wheel,
     /// Coordinate mapping for the last unobscured interactive frame.
     pub(super) scrollbar_input: Option<scrollbar::Pointer>,
+    pub(super) latest_pointer: Option<Box<super::display::Latest>>,
     pub(super) tab_pointer: super::render::tab_strip::Pointer,
     pub(super) tab_mention: Option<Box<super::tabs::Mention>>,
     // Only the currently painted literal lookup can authorize a tab effect.
@@ -2532,6 +2535,7 @@ impl AppState {
             colors: Default::default(),
             wheel: Default::default(),
             scrollbar_input: None,
+            latest_pointer: None,
             tab_pointer: Default::default(),
             tab_mention: None,
             tab_lookup_ticket: None,
@@ -2959,6 +2963,7 @@ impl AppState {
         self.status_folder = None;
         self.transcript_epoch = self.transcript_epoch.wrapping_add(1);
         self.scrollbar_input = None;
+        self.latest_pointer = None;
         self.tab_pointer.clear();
         self.tab_mention = None;
         self.tab_lookup_ticket = None;
@@ -4000,6 +4005,7 @@ impl AppState {
 
     /// Scroll the transcript up by `lines`, disabling follow-latest.
     pub fn scroll_up(&mut self, lines: usize) {
+        self.latest_pointer = None;
         self.pending_jump = None;
         self.navigation_cursor = None;
         self.find_focus = None;
@@ -4011,6 +4017,7 @@ impl AppState {
 
     /// Scroll the transcript down by `lines`, re-enabling follow-latest at the bottom.
     pub fn scroll_down(&mut self, lines: usize) {
+        self.latest_pointer = None;
         self.pending_jump = None;
         self.navigation_cursor = None;
         self.find_focus = None;
@@ -4034,6 +4041,7 @@ impl AppState {
 
     /// Re-enable follow-latest and jump to the bottom.
     pub fn follow_latest(&mut self) {
+        self.latest_pointer = None;
         self.pending_jump = None;
         self.navigation_cursor = None;
         self.find_focus = None;
@@ -5062,6 +5070,7 @@ impl AppState {
             self.file_menu.invalidate_view();
         }
         self.scrollbar_input = None;
+        self.latest_pointer = None;
         self.tab_pointer.clear();
         self.tab_mention = None;
         self.tab_lookup_ticket = None;
