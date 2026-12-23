@@ -43,14 +43,59 @@ pub trait ChildModelResolver: Send + Sync {
     }
 }
 
+impl ChildModel {
+    /// Literal model names and qualified catalog IDs from discovery. The
+    /// host still resolves exact names and rejects unknown or ambiguous IDs.
+    /// Keep variant selectors, endpoints, secrets and control characters
+    /// out of model labels and permission previews.
+    pub fn valid_route_id(id: &str) -> bool {
+        !id.is_empty()
+            && id.len() <= 513
+            && !id.contains("..")
+            && id.chars().all(|c| {
+                (c.is_alphanumeric()
+                    && !matches!(c, '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}'))
+                    || matches!(c, '_' | '.' | '/' | '-' | '~' | ':' | '+' | '@')
+            })
+            && id.split('/').all(|part| {
+                !part.is_empty()
+                    && part != "."
+                    && !part.ends_with(':')
+                    && ![
+                        "file:",
+                        "data:",
+                        "http:",
+                        "https:",
+                        "mailto:",
+                        "sk-",
+                        "sk_",
+                        "ghp_",
+                        "github_pat_",
+                        "xoxb-",
+                        "AIza",
+                    ]
+                    .iter()
+                    .any(|prefix| {
+                        part.get(..prefix.len())
+                            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+                    })
+            })
+    }
+}
+
 /// Only catalog spellings can reach an approval dialog.
 pub(super) fn check_id(id: &str) -> Result<(), ToolError> {
-    if id.is_empty()
-        || id.len() > 530
-        || id.contains("://")
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_./-~:+#".contains(&b))
+    let (name, variant) = id
+        .split_once('#')
+        .map_or((id, None), |(name, variant)| (name, Some(variant)));
+    if !ChildModel::valid_route_id(name)
+        || variant.is_some_and(|value| {
+            value.is_empty()
+                || value.len() > 16
+                || !value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
     {
         return Err(ToolError::InvalidArguments(
             "Expected a catalog model ID with an optional #variant.".into(),
@@ -89,7 +134,7 @@ pub(super) fn page(
             "Use positive offset, limit 1–50 and a short single-line model query.".into(),
         ));
     }
-    let query = query.to_ascii_lowercase();
+    let query = query.to_lowercase();
     let terms: Vec<_> = query.split_whitespace().collect();
     let mut matching = resolver
         .models()
@@ -114,7 +159,7 @@ pub(super) fn page(
                 }
                 _ => id.clone(),
             }
-            .to_ascii_lowercase();
+            .to_lowercase();
             terms.iter().all(|term| qualified.contains(term))
         })
         .skip(offset - 1);
@@ -148,4 +193,44 @@ pub(super) fn page(
         ));
     }
     Ok(crate::ToolOutput::text(lines.join("\n")))
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+
+    #[test]
+    fn overrides_accept_exact_discovered_model_spellings_and_one_variant() {
+        for name in [
+            "team/@org/模型-v3",
+            "team/éclair@release",
+            "@cf/name",
+            "team/org/~alpha:free",
+        ] {
+            assert!(ChildModel::valid_route_id(name));
+            assert!(check_id(&format!("{name}#high")).is_ok());
+        }
+        for bad in [
+            "",
+            "/model",
+            "a//b",
+            "name/../model",
+            "name#high#low",
+            "name#",
+            "https://server",
+            "team/file:/path",
+            "team/DATA:text",
+            "user name",
+            "team/\\local",
+            "model\u{202e}xyz",
+            "model\u{3164}",
+            "team/sk-internal",
+            "model\nname",
+            "id#user@name",
+            "id#☁",
+        ] {
+            assert!(check_id(bad).is_err(), "{bad:?}");
+        }
+        assert!(check_id(&"a".repeat(514)).is_err());
+    }
 }

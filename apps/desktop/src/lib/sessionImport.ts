@@ -25,12 +25,14 @@ function count(value: unknown): value is number {
 export function checkedSessionImport(value: unknown): OpenCodeImportReview | undefined {
   const ticket = importTicket(value);
   if (!ticket || !value || typeof value !== 'object' || Array.isArray(value) ||
-      Object.keys(value).length !== 5 ||
+      Object.keys(value).length !== (Object.hasOwn(value, 'recordings') ? 6 : 5) ||
       !['messages', 'images', 'documents', 'attachmentBytes'].every((key) => Object.hasOwn(value, key))) return;
   const { messages, images, documents, attachmentBytes } = value as Record<string, unknown>;
+  const recordings = Object.hasOwn(value, 'recordings') ? (value as Record<string, unknown>).recordings : 0;
   if (!count(messages) || !messages || !count(images) || !count(documents) || !count(attachmentBytes) ||
-      images > attachmentBytes - documents || (images + documents === 0) !== (attachmentBytes === 0)) return;
-  return { ticket, messages, images, documents, attachmentBytes };
+      !count(recordings) || images > attachmentBytes - documents - recordings ||
+      (images + documents + recordings === 0) !== (attachmentBytes === 0)) return;
+  return { ticket, messages, images, documents, attachmentBytes, ...(recordings ? { recordings } : {}) };
 }
 
 /** A creation event can update the sidebar before the command returns.

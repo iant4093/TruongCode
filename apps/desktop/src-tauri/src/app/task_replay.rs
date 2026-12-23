@@ -35,10 +35,10 @@ pub(super) fn visible(
     messages
         .iter()
         .map(|source| {
-            let mut message = MessageDto::from(source);
+            let mut message = MessageDto::history(source);
             // Compare identity to the original part, not its content or an ID
             // which a user can import more than once. public_parts skips private
-            // provider replay items, just as MessageDto::from does.
+            // provider replay items, just as MessageDto::history does.
             for (original, part) in source.public_parts().zip(&mut message.parts) {
                 match part {
                     MessagePart::ToolCall {

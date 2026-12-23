@@ -25,6 +25,8 @@ import {
   Copy,
   CornerDownRight,
   FileText,
+  FileAudio,
+  FileVideo,
   GitFork,
   Minimize2,
   Quote as QuoteIcon,
@@ -36,6 +38,8 @@ import {
 } from 'lucide-react';
 import type { McpAppLink } from '../contract';
 import { ImageThumbnail } from './ImageThumbnail';
+import { formatImageSize } from '../lib/attachments';
+import { recordingKind, recordingLabel } from '../lib/recordings';
 import { ImageLightbox, type PreviewImage } from './ImageLightbox';
 import { StoredPrompt } from './AttachmentContext';
 import { historyContext } from '../lib/localContextHistory';
@@ -603,7 +607,14 @@ function TurnCardImpl({
                 role="group"
                 aria-label={`Attached ${hasFiles ? 'files' : 'images'} (${attachments.length})`}
               >
-                {attachments.map((image, index) => 'kind' in image ? (
+                {attachments.map((image, index) => 'kind' in image && image.kind === 'recording' ? (
+                  <span key={index} className="turn-document turn-recording" data-testid="turn-recording" title={image.name}>
+                    {recordingKind(image.media_type) === 'audio' ?
+                      <FileAudio size={16} aria-hidden="true" /> : <FileVideo size={16} aria-hidden="true" />}
+                    <span>{image.name}</span>
+                    <strong>{recordingLabel(image.media_type)}{image.size ? ' · ' + formatImageSize(image.size) : ''}</strong>
+                  </span>
+                ) : 'kind' in image ? (
                   <span key={index} className="turn-document" data-testid="turn-document" title={image.name}>
                     <FileText size={16} aria-hidden="true" />
                     <span>{image.name}</span>

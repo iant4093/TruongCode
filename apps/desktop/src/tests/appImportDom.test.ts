@@ -162,6 +162,20 @@ it('shows only local project and exact anonymous totals, waits for explicit appr
   expect(feed()).toContain('Original prompt');
 });
 
+it('reviews embedded recordings before importing even without images or PDFs', async () => {
+  host.review.mockResolvedValueOnce({ ...receipt, images: 0, documents: 0, recordings: 2 });
+  await mount();
+  await choose();
+  expect(dialog()?.textContent).toContain('Recordings2');
+  expect(dialog()?.textContent).toContain('audio or video');
+  expect(dialog()?.textContent).toContain('model provider');
+  expect(confirm().textContent).toBe('Import with files');
+  await click(cancel());
+  expect(host.cancel).toHaveBeenCalledExactlyOnceWith({ ticket });
+  expect(host.confirm).not.toHaveBeenCalled();
+  expect(host.direct).not.toHaveBeenCalled();
+});
+
 it('keeps a text-only receipt clear and lets the user decline without importing', async () => {
   host.review.mockResolvedValueOnce({ ...receipt, images: 0, documents: 0, attachmentBytes: 0 });
   await mount();

@@ -244,6 +244,7 @@ pub struct SessionExport {
     /// Normalized (`/`) canonical workspace path the session belongs to.
     pub workspace_path: String,
     /// Every stored message, oldest first, with its parts.
+    #[serde(serialize_with = "serialize_transfer")]
     pub messages: Vec<MessageDto>,
 }
 
@@ -252,7 +253,7 @@ pub struct SessionExport {
 /// `parts` uses the frozen [`MessagePart`] JSON (internally tagged with
 /// `"type"`: `text`, `reasoning`, `tool_call`, `tool_result`, `compaction`,
 /// `step_meta`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct MessageDto {
     /// Message UUID.
     pub id: Uuid,
@@ -264,6 +265,10 @@ pub struct MessageDto {
     pub parts: Vec<MessagePart>,
     /// Creation time, Unix epoch milliseconds.
     pub created_at: i64,
+    // Present only on display messages. The binary data never enters this
+    // DTO. Part offsets are in public order, after removing provider replay.
+    #[serde(skip)]
+    previews: Option<std::collections::BTreeMap<usize, RecordingPreview>>,
 }
 
 impl From<&Message> for MessageDto {
@@ -274,8 +279,129 @@ impl From<&Message> for MessageDto {
             role: message.role,
             parts: message.public_parts().cloned().collect(),
             created_at: message.created_at,
+            previews: None,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct RecordingPreview {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    media_type: String,
+    name: String,
+    size: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
+}
+
+impl MessageDto {
+    /// Ordinary history carries a proof for explicit Restore Draft, never
+    /// a copy of the recording. Only transfer and restore call From directly.
+    pub(crate) fn history(message: &Message) -> Self {
+        use opencode_core::recording::{
+            recording_kind, sanitize_recording_name, MAX_ENCODED_RECORDING_LEN, MAX_RECORDING_BYTES,
+        };
+        use sha2::{Digest, Sha256};
+        let mut previews = std::collections::BTreeMap::new();
+        let parts = message
+            .public_parts()
+            .enumerate()
+            .map(|(index, part)| {
+                let MessagePart::Recording {
+                    media_type,
+                    name,
+                    data,
+                } = part
+                else {
+                    return part.clone();
+                };
+                // The ingress and draft commands validate the complete payload.
+                // Count standard padded base64 here without decoding the entire
+                // transcript again on every refresh.
+                let valid = message.role == Role::User
+                    && recording_kind(media_type).is_some()
+                    && data.len() <= MAX_ENCODED_RECORDING_LEN
+                    && data.len().is_multiple_of(4);
+                let size = if valid {
+                    data.trim_end_matches('=').len() * 3 / 4
+                } else {
+                    0
+                };
+                let valid = valid && (1..=MAX_RECORDING_BYTES).contains(&size);
+                let mime = if valid {
+                    media_type.as_str()
+                } else {
+                    "application/octet-stream"
+                };
+                let filename =
+                    sanitize_recording_name(mime, if valid { name.as_deref() } else { None });
+                previews.insert(
+                    index,
+                    RecordingPreview {
+                        kind: "recording",
+                        media_type: mime.into(),
+                        name: filename.clone(),
+                        size: if valid { size } else { 0 },
+                        sha256: valid.then(|| format!("{:x}", Sha256::digest(data.as_bytes()))),
+                    },
+                );
+                MessagePart::recording(mime, "", Some(filename))
+            })
+            .collect();
+        Self {
+            id: message.id,
+            session_id: message.session_id,
+            role: message.role,
+            parts,
+            created_at: message.created_at,
+            previews: (!previews.is_empty()).then_some(previews),
+        }
+    }
+}
+
+impl Serialize for MessageDto {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeSeq, SerializeStruct};
+        struct Parts<'a>(&'a MessageDto);
+        impl Serialize for Parts<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut parts = serializer.serialize_seq(Some(self.0.parts.len()))?;
+                for (index, part) in self.0.parts.iter().enumerate() {
+                    if let (MessagePart::Recording { .. }, Some(previews)) =
+                        (part, &self.0.previews)
+                    {
+                        let preview = previews.get(&index).ok_or_else(|| {
+                            serde::ser::Error::custom("Missing recording preview.")
+                        })?;
+                        parts.serialize_element(preview)?;
+                    } else {
+                        parts.serialize_element(part)?;
+                    }
+                }
+                parts.end()
+            }
+        }
+        let mut row = serializer.serialize_struct("MessageDto", 5)?;
+        row.serialize_field("id", &self.id)?;
+        row.serialize_field("session_id", &self.session_id)?;
+        row.serialize_field("role", &self.role)?;
+        row.serialize_field("parts", &Parts(self))?;
+        row.serialize_field("created_at", &self.created_at)?;
+        row.end()
+    }
+}
+
+fn serialize_transfer<S: serde::Serializer>(
+    messages: &[MessageDto],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if messages.iter().any(|message| message.previews.is_some()) {
+        return Err(serde::ser::Error::custom(
+            "A display preview cannot be exported as a session.",
+        ));
+    }
+    messages.serialize(serializer)
 }
 
 /// One global permission row for the Settings → Permissions editor (T6.3).
@@ -1041,6 +1167,9 @@ pub fn reasoning_variants(model: &ModelSpec) -> Vec<ReasoningVariantDto> {
 /// One entry of the loaded model catalog.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelDto {
+    /// Optional display metadata, never used to select a route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<opencode_core::model::ModelRelease>,
     /// Whether cache tokens are included in the reported input count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_in_input: Option<bool>,
@@ -1079,6 +1208,7 @@ pub struct ModelDto {
 impl From<&ModelSpec> for ModelDto {
     fn from(model: &ModelSpec) -> Self {
         Self {
+            release: model.release.clone(),
             input_media: model.input_media.clone(),
             supports_tools: model.supports_tools,
             pricing_unknown: model.input_cost_per_mtok == 0.0 && model.output_cost_per_mtok == 0.0,
@@ -1548,6 +1678,7 @@ mod tests {
             retired_replacement: None,
             input_media: None,
             supports_tools: None,
+            release: None,
             edit_tools: None,
             supports_caching: true,
             input_cost_per_mtok: 0.5,
@@ -1613,6 +1744,7 @@ mod tests {
             retired_replacement: None,
             input_media: None,
             supports_tools: None,
+            release: None,
             edit_tools: None,
             supports_caching: true,
             input_cost_per_mtok: 3.0,

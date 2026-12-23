@@ -11,6 +11,7 @@ import type {
   AttachmentInput,
   LspDiagnostic,
   MessageDto,
+  MessagePart,
   PermissionRequest,
   TodoItem,
   TokenUsage,
@@ -19,6 +20,7 @@ import type {
 } from '../contract';
 import { displayDocumentName } from './attachments';
 import { rememberRequest } from './requestDraft';
+import { MAX_RECORDING_BYTES, recordingBytes, recordingMime, recordingName, type RecordingMime } from './recordings';
 import { displaySummary } from './todos';
 import { prettyJson } from './format';
 
@@ -160,14 +162,25 @@ export interface TurnRequest {
    */
   images?: ImageAttachmentInput[];
   /** Mixed files in their original order. Document bytes stay out of the view model. */
-  attachments?: (ImageAttachmentInput | { kind: 'pdf' | 'text' | 'folder'; name: string })[];
+  attachments?: (ImageAttachmentInput | { kind: 'pdf' | 'text' | 'folder'; name: string } |
+    { kind: 'recording'; media_type: RecordingMime; name: string; size?: number })[];
 }
 
 /** Build the same display payload for a live send and a restored transcript. */
-export function requestAttachments(files: readonly AttachmentInput[], optimistic = false): Pick<TurnRequest, 'images' | 'attachments'> {
+export function requestAttachments(
+  files: readonly (AttachmentInput | Extract<MessagePart, { type: 'recording' }>)[], optimistic = false,
+): Pick<TurnRequest, 'images' | 'attachments'> {
   const images: ImageAttachmentInput[] = [];
   const attachments: NonNullable<TurnRequest['attachments']> = [];
   for (const file of files) {
+    if (recordingMime(file.media_type)) {
+      const size = 'type' in file ? file.size : recordingBytes(file.data);
+      attachments.push({
+        kind: 'recording', media_type: file.media_type, name: recordingName(file.media_type, file.name),
+        ...(size && Number.isSafeInteger(size) && size > 0 && size <= MAX_RECORDING_BYTES ? { size } : {}),
+      });
+      continue;
+    }
     if (typeof file.data !== 'string' || !file.data || typeof file.media_type !== 'string') continue;
     if (file.media_type === 'application/pdf') {
       attachments.push({ kind: 'pdf', name: displayDocumentName(file.name) });
@@ -655,8 +668,9 @@ export function buildTurnsFromMessages(
           part.type === 'compaction',
       );
       const files = requestAttachments(message.parts.filter(
-        (part): part is Extract<MessageDto['parts'][number], { type: 'image' | 'document' }> =>
-          (part.type === 'image' && part.media_type !== 'application/pdf') ||
+        (part): part is Extract<MessageDto['parts'][number], { type: 'image' | 'document' | 'recording' }> =>
+          (part.type === 'recording' && recordingMime(part.media_type)) ||
+          (part.type === 'image' && part.media_type !== 'application/pdf' && !recordingMime(part.media_type)) ||
           (part.type === 'document' && part.media_type === 'application/pdf'),
       ));
       if (texts.length > 0 || files.images || files.attachments) {

@@ -198,7 +198,9 @@ pub fn starts_turn(message: &Message) -> bool {
     message.role == Role::User
         && message.parts.iter().any(|part| match part {
             MessagePart::Text { text } => !text.trim().is_empty(),
-            MessagePart::Image { .. } | MessagePart::Document { .. } => true,
+            MessagePart::Image { .. }
+            | MessagePart::Document { .. }
+            | MessagePart::Recording { .. } => true,
             _ => false,
         })
 }
@@ -847,6 +849,41 @@ mod tests {
         );
         assert!(!MessageTurn { start: 2, end: 2 }.is_empty());
         assert_eq!(MessageTurn { start: 2, end: 4 }.len(), 3);
+    }
+
+    #[test]
+    fn recording_only_turns_round_trip_and_form_rewind_boundaries() {
+        let repo = SqliteRepository::open_in_memory().unwrap();
+        let source = new_session(&repo, "source");
+        let first = message(source.id, Role::User, vec![text("request")], 1);
+        let recording = message(
+            source.id,
+            Role::User,
+            vec![MessagePart::recording(
+                "audio/wav",
+                "UklGRg==",
+                Some("clip.wav".into()),
+            )],
+            2,
+        );
+        let reply = message(source.id, Role::Assistant, vec![text("heard")], 3);
+        for row in [&first, &recording, &reply] {
+            repo.append_message(row).unwrap();
+        }
+        let plan = repo.plan_rewind_to_message(source.id, reply.id).unwrap();
+        assert_eq!(plan.removed_message_ids, vec![recording.id, reply.id]);
+        let prefix = repo
+            .fork_session_from_message(source.id, recording.id, "prefix")
+            .unwrap();
+        // Forking is inclusive of the complete selected turn, including its reply.
+        assert_eq!(prefix.message_ids.len(), 3);
+        let copy = repo.load_messages(prefix.session.id).unwrap();
+        assert_eq!(copy[1].parts, recording.parts);
+        assert_eq!(copy[2].parts, reply.parts);
+        let before = repo
+            .fork_session_from_message(source.id, first.id, "before")
+            .unwrap();
+        assert_eq!(before.message_ids.len(), 1);
     }
 
     #[test]

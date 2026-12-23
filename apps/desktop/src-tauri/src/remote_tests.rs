@@ -37,6 +37,21 @@ fn remote_snapshot_omits_pdf_and_tool_image_bytes_but_preserves_tool_output() {
 }
 
 #[test]
+fn paired_remote_never_receives_recording_data_or_history_proofs() {
+    let mut snapshot = json!({"messages":[{"parts":[
+        {"type":"recording","name":"voice.wav","media_type":"audio/wav","data":"BODY"},
+        {"type":"recording","name":"clip.webm","size":42,"sha256":"HASH"}
+    ]}]});
+    super::redact_remote_image_parts(&mut snapshot);
+    assert_eq!(
+        snapshot,
+        json!({"messages":[{"parts":[
+            {"type":"text","text":"[recording]"}, {"type":"text","text":"[recording]"}
+        ]}]})
+    );
+}
+
+#[test]
 fn remote_snapshot_replaces_image_bytes_with_short_text_placeholders() {
     let mut snapshot = json!({
         "messages": [

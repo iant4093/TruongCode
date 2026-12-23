@@ -112,9 +112,29 @@ pub fn write_session_export_file(raw_path: &str, json: &str) -> Result<PathBuf, 
             MAX_SESSION_EXPORT_BYTES / (1024 * 1024)
         ));
     }
-    if serde_json::from_str::<serde_json::Value>(json).is_err() {
-        return Err("The session export is not valid JSON.".to_owned());
+    let payload = serde_json::from_str::<serde_json::Value>(json)
+        .map_err(|_| "The session export is not valid JSON.".to_owned())?;
+    // Session exports with recordings always use the native Save As path.
+    // Check the actual wire envelope, never arbitrary text or tool arguments.
+    if payload
+        .get("messages")
+        .and_then(|m| m.as_array())
+        .is_some_and(|messages| {
+            messages.iter().any(|message| {
+                message
+                    .get("parts")
+                    .and_then(|p| p.as_array())
+                    .is_some_and(|parts| {
+                        parts.iter().any(|part| {
+                            part.get("type").and_then(|v| v.as_str()) == Some("recording")
+                        })
+                    })
+            })
+        })
+    {
+        return Err("Use Save As to save a session with recordings.".to_owned());
     }
+    drop(payload);
     let path = resolve_export_path(raw_path)?;
     let parent = path.parent().ok_or_else(|| {
         "Choose a file inside an existing folder for the session export.".to_owned()
@@ -151,4 +171,85 @@ pub fn write_session_export_file(raw_path: &str, json: &str) -> Result<PathBuf, 
         ));
     }
     Ok(path)
+}
+
+/// Save a native, validated recording export into a new local file only.
+/// The destination comes directly from the Save As dialog. Never use the
+/// webview-controlled legacy replacement writer for recording bytes.
+pub(crate) fn write_recorded_session(path: &Path, body: &[u8]) -> Result<String, String> {
+    use crate::attachments::recording::checked_parent;
+    use crate::worktrees::WorkspaceDirectory;
+    const INVALID: &str = "Choose a new local .json file.";
+    const FAILED: &str = "Could not save the recorded session.";
+    if body.is_empty() || body.len() > MAX_SESSION_EXPORT_BYTES {
+        return Err(FAILED.into());
+    }
+    // Reject directory syntax before adding a default extension.
+    if path.to_str().ok_or(INVALID)?.ends_with(['/', '\\']) {
+        return Err(INVALID.into());
+    }
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or(INVALID)?;
+    if name.contains([':', '\\'])
+        || name.chars().any(char::is_control)
+        || name.ends_with(['.', ' '])
+    {
+        return Err(INVALID.into());
+    }
+    let path = match path.extension() {
+        None => path.with_extension("json"),
+        Some(ext) if ext.eq_ignore_ascii_case("json") => path.to_path_buf(),
+        _ => return Err(INVALID.into()),
+    };
+    checked_parent(&path).map_err(|_| INVALID)?;
+    let parent = path.parent().ok_or(INVALID)?;
+    let directory = WorkspaceDirectory::open(parent).map_err(|_| INVALID)?;
+    if !matches!(fs::symlink_metadata(&path),Err(error) if error.kind()==std::io::ErrorKind::NotFound)
+    {
+        return Err(INVALID.into());
+    }
+    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|_| FAILED)?;
+    if !directory.is_current() {
+        return Err(INVALID.into());
+    }
+    file.write_all(body)
+        .and_then(|()| file.as_file().sync_all())
+        .map_err(|_| FAILED)?;
+    checked_parent(&path).map_err(|_| INVALID)?;
+    if !directory.is_current() {
+        return Err(INVALID.into());
+    }
+    file.persist_noclobber(&path)
+        .map_err(|error| match error.error.kind() {
+            std::io::ErrorKind::AlreadyExists => INVALID,
+            _ => FAILED,
+        })?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn replacement_writer_rejects_typed_recordings_before_checking_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("keep.json");
+        fs::write(&file, b"original").unwrap();
+        let nested = json!({"type":"recording","data":"private","name":"private.wav"});
+        let plain = json!({"type":"tool_call","arguments":nested});
+        let raw = json!({"messages":[{"parts":[plain]}, {"parts":[{"type":"text","text":"recording"},nested]}]});
+        for path in [file.to_str().unwrap(), "relative.json"] {
+            let err = write_session_export_file(path, &raw.to_string()).unwrap_err();
+            assert_eq!(err, "Use Save As to save a session with recordings.");
+        }
+        assert_eq!(fs::read(&file).unwrap(), b"original");
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+        let ok = json!({"messages":[{"parts":[plain]}]}).to_string();
+        write_session_export_file(file.to_str().unwrap(), &ok).unwrap();
+        assert_eq!(fs::read_to_string(file).unwrap(), ok);
+    }
 }

@@ -400,4 +400,60 @@ mod tests {
         let giant = export(json!(vec![json!({}); MAX_IMPORT_MESSAGES + 1]));
         assert!(parse_opencode_media(&giant).is_err());
     }
+
+    #[test]
+    fn explicit_recording_transfer_validates_current_legacy_mixed_limits_and_redacts_sources() {
+        use crate::cli::attachments::recording_fixture::{VIDEO, WAVE};
+        let audio = opencode_core::encode_base64(WAVE);
+        let video = opencode_core::encode_base64(VIDEO);
+        let wav = json!({"mime":"audio/wav","source":{"type":"inline"},"name":"C:\\private\\a.wav","data":audio});
+        let clip = json!({"mime":"video/webm","source":{"type":"uri","uri":"file:///private/path.webm"},"name":"../../private/movie.webm","data":video});
+        let pdf = json!({"mime":"application/pdf","source":{"type":"inline"},"name":"notes.pdf","data":"JVBERi0xLjcK"});
+        let payload = export(json!([
+            {"id":"msg_1","type":"user","text":"inspect","files":[wav,pdf,clip,
+             {"mime":"audio/wav","source":{"type":"uri","uri":"file:///private/a.wav"}},
+             {"mime":"audio/wav","source":{"type":"inline"},"data":"private","hidden":true}]},
+            {"info":{"id":"msg_2","role":"user","sessionID":"ses_1"},"parts":[
+             {"type":"file","mime":"video/webm","url":format!("data:video/webm;base64,{video}"),"filename":"https://private/clip","messageID":"msg_2","sessionID":"ses_1"},
+             {"type":"file","mime":"audio/wav","url":"https://private/clip"},
+             {"type":"file","mime":"audio/wav","url":"file:///private/a.wav"},
+             {"type":"file","mime":"audio/wav","url":"data:broken","ignored":true}]}
+        ]));
+        let text = parse_opencode_text(&payload).unwrap();
+        assert_eq!(text.messages.len(), 1);
+        assert_eq!(text.messages[0].parts, vec![MessagePart::text("inspect")]);
+        let parsed = parse_opencode_media(&payload).unwrap();
+        assert_eq!(
+            parsed.messages[0].parts,
+            vec![
+                MessagePart::text("inspect"),
+                MessagePart::recording("audio/wav", &audio, Some("a.wav".into())),
+                MessagePart::document("application/pdf", "JVBERi0xLjcK", Some("notes.pdf".into())),
+                MessagePart::recording("video/webm", &video, Some("movie.webm".into())),
+            ]
+        );
+        assert_eq!(
+            parsed.messages[1].parts,
+            vec![MessagePart::recording(
+                "video/webm",
+                &video,
+                Some("video.webm".into())
+            )]
+        );
+        for files in [
+            json!([{"mime":"video/webm","source":{"type":"inline"},"data":audio}]),
+            json!([{"mime":"audio/wav","source":{"type":"inline"},"data":"private"}]),
+            json!([{"mime":"audio/wav","source":{"type":"uri"},"data":"file:///private"}]),
+            json!(vec![wav.clone(); 5]),
+            json!([wav, wav, wav, wav, pdf, pdf, pdf, pdf, pdf]),
+        ] {
+            let bad = export(json!([{"id":"msg_1","type":"user","text":"ok","files":files}]));
+            let error = parse_opencode_media(&bad).unwrap_err().to_string();
+            assert!(!error.contains("private") && !error.contains(&audio));
+            assert_eq!(
+                parse_opencode_text(&bad).unwrap().messages[0].parts,
+                vec![MessagePart::text("ok")]
+            );
+        }
+    }
 }

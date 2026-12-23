@@ -103,8 +103,9 @@ enum Projection {
 }
 
 impl SqliteRepository {
-    /// Text only, from the explicitly selected saved session (including
-    /// archived and child rows). A transcript may exceed the window's tail
+    /// Text from the explicitly selected saved session (including archived
+    /// and child rows). A generic marker preserves otherwise empty user turns
+    /// with attachments. A transcript may exceed the window's tail
     /// and per-message caps. Consumers must reject a truncated or clipped
     /// result instead of saving a partial document.
     pub fn session_transcript(
@@ -198,14 +199,20 @@ impl SqliteRepository {
             let mut newest = tx.prepare_cached(
                 "SELECT m.id, m.role FROM messages m WHERE m.session_id=?1
                  AND (?3 IS NULL OR m.seq>?3) AND m.role IN ('user','assistant')
-                 AND EXISTS(SELECT 1 FROM message_parts p WHERE p.message_id=m.id AND p.kind='text')
+                 AND EXISTS(SELECT 1 FROM message_parts p WHERE p.message_id=m.id
+                     AND (p.kind='text' OR (?4 AND m.role='user' AND p.kind IN ('image','document','recording'))))
                  ORDER BY m.seq DESC LIMIT ?2",
             )?;
             let mut text = tx.prepare_cached(
                 "SELECT payload_json FROM message_parts WHERE message_id=?1 AND kind='text'
                  ORDER BY seq LIMIT ?2",
             )?;
-            let mut rows = newest.query((id.to_string(), rows_limit as i64 + 1, boundary))?;
+            let mut has_attachment = tx.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM message_parts WHERE message_id=?1
+                    AND kind IN ('image','document','recording'))",
+            )?;
+            let mut rows =
+                newest.query((id.to_string(), rows_limit as i64 + 1, boundary, transcript))?;
             let mut scanned = 0;
             while let Some(row) = rows.next()? {
                 if scanned == rows_limit || total == TOTAL {
@@ -246,6 +253,17 @@ impl SqliteRepository {
                         break;
                     }
                 }
+                // A saved reply should never lose its attachment-only prompt.
+                // Select only the existence of a part. Keep names, bytes and
+                // even the number of files out of the text projection.
+                if transcript
+                    && message.role == Role::User
+                    && !message.clipped
+                    && message.text.trim().is_empty()
+                    && has_attachment.query_row([&key], |row| row.get::<_, bool>(0))?
+                {
+                    message.text = "[Attachment omitted]".to_owned();
+                }
                 if message.text.is_empty() && !message.clipped {
                     continue;
                 }
@@ -277,6 +295,79 @@ mod tests {
     use super::*;
     use crate::repository::NewSession;
     use opencode_core::Message;
+
+    #[test]
+    fn only_saved_transcripts_preserve_attachment_only_prompts_without_loading_payloads() {
+        let db = SqliteRepository::open_in_memory().unwrap();
+        let session = db.create_session(&NewSession::new("/p", "model")).unwrap();
+        let attachment =
+            MessagePart::recording("audio/wav", "private", Some("internal.wav".into()));
+        let mut ids = Vec::new();
+        for (role, parts) in [
+            (Role::User, vec![attachment.clone()]),
+            (Role::Assistant, vec![MessagePart::text("reply")]),
+            (
+                Role::User,
+                vec![
+                    MessagePart::image("image/png", "private", None),
+                    attachment.clone(),
+                    MessagePart::text(" \n "),
+                ],
+            ),
+            (
+                Role::User,
+                vec![MessagePart::document("application/pdf", "private", None)],
+            ),
+            (
+                Role::User,
+                vec![attachment.clone(), MessagePart::text("question")],
+            ),
+            (Role::Assistant, vec![attachment.clone()]),
+            (Role::Tool, vec![attachment]),
+            (Role::User, vec![]),
+        ] {
+            let message = Message::new(session.id, role, parts, 1);
+            db.append_message(&message).unwrap();
+            ids.push(message.id);
+        }
+        // A broken media payload cannot be decoded, but is never needed
+        // for an inert marker or a read-only window.
+        db.lock().unwrap().execute(
+            "UPDATE message_parts SET payload_json='not JSON' WHERE kind IN ('image','document','recording')",[]
+        ).unwrap();
+        assert!(db.load_messages(session.id).is_err());
+        let saved = db
+            .session_transcript(session.id, "/p", session.created_at)
+            .unwrap()
+            .unwrap();
+        let rows = saved
+            .messages
+            .iter()
+            .map(|m| (m.id, m.text.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows,
+            [
+                (ids[0], "[Attachment omitted]"),
+                (ids[1], "reply"),
+                (ids[2], "[Attachment omitted]"),
+                (ids[3], "[Attachment omitted]"),
+                (ids[4], "question")
+            ]
+        );
+        for history in [
+            db.chat_window_history(session.id, "/p", session.created_at),
+            db.review_chat_window(session.id, "/p", session.created_at),
+            db.review_side_question(session.id, "/p", session.created_at),
+        ] {
+            let history = history.unwrap().unwrap();
+            assert!(history
+                .messages
+                .iter()
+                .all(|m| !m.text.contains("omitted") && m.id != ids[0]));
+            assert!(history.messages.iter().any(|m| m.text == "question"));
+        }
+    }
 
     #[test]
     fn transcript_is_a_scoped_text_projection_beyond_the_window_tail() {

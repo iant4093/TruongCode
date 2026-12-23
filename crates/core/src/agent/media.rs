@@ -2,6 +2,8 @@
 //! wire projection. All original parts stay in the store for replay/export.
 use super::request::prompt_cache_breakpoints;
 use super::UserAttachment;
+use crate::document::{MAX_MESSAGE_ATTACHMENTS, MAX_MESSAGE_TOTAL_ATTACHMENT_BYTES};
+use crate::recording::{validate_recording_payload, MAX_MESSAGE_RECORDINGS};
 use crate::{
     CompletionRequest, InputMedia, Message, MessagePart, ModelSpec, PdfInput, ProviderError,
 };
@@ -14,11 +16,27 @@ pub fn validate_model_attachments<'a>(
     model: &ModelSpec,
     files: impl IntoIterator<Item = &'a UserAttachment>,
 ) -> Result<(), ProviderError> {
-    let Some(rules) = &model.input_media else {
-        return Ok(());
-    };
+    let defaults = InputMedia::default();
+    let rules = model.input_media.as_ref().unwrap_or(&defaults);
     let mut budget = ImageBudget::new(rules);
+    let mut recordings = 0;
+    let mut total = 0_usize;
+    let mut count = 0;
     for file in files {
+        count += 1;
+        let data = match file {
+            UserAttachment::Image(file) => &file.data,
+            UserAttachment::Document(file) => &file.data,
+            UserAttachment::Recording(file) => &file.data,
+        };
+        // Count decoded lengths without allocating another copy of each
+        // image or document. Hosts have checked canonical base64 already.
+        let padding = if data.ends_with("==") {
+            2
+        } else {
+            usize::from(data.ends_with('='))
+        };
+        total = total.saturating_add((data.len().div_ceil(4) * 3).saturating_sub(padding));
         let problem = match file {
             UserAttachment::Image(image) => {
                 budget.accept(&image.media_type, image.data.len()).err()
@@ -27,12 +45,38 @@ pub fn validate_model_attachments<'a>(
                 "This model cannot accept inline PDF documents. Remove the PDF or switch models.",
             ),
             UserAttachment::Document(_) => None,
+            UserAttachment::Recording(file) => {
+                recordings += 1;
+                if recordings > MAX_MESSAGE_RECORDINGS {
+                    Some("Attach up to four audio or video files at a time.")
+                } else if !rules.permits_recording(&file.media_type) {
+                    Some(if file.media_type.starts_with("video/") {
+                        "This model and endpoint cannot accept that video. Remove it or switch to a supported direct Gemini model."
+                    } else {
+                        "This model and endpoint cannot accept that audio format. Remove it or switch to a supported direct audio model."
+                    })
+                } else {
+                    validate_recording_payload(&file.media_type, &file.data).map_err(|error| {
+                        ProviderError::Unsupported {
+                            message: error.to_string(),
+                        }
+                    })?;
+                    None
+                }
+            }
         };
         if let Some(message) = problem {
             return Err(ProviderError::Unsupported {
                 message: message.into(),
             });
         }
+    }
+    if recordings != 0
+        && (count > MAX_MESSAGE_ATTACHMENTS || total > MAX_MESSAGE_TOTAL_ATTACHMENT_BYTES)
+    {
+        return Err(ProviderError::Unsupported {
+            message: "Attach up to eight files totaling at most 20 MiB.".to_owned(),
+        });
     }
     Ok(())
 }
@@ -85,6 +129,8 @@ impl<'a> ImageBudget<'a> {
 pub(super) struct Kinds {
     images: bool,
     documents: bool,
+    audio: bool,
+    video: bool,
 }
 
 impl Kinds {
@@ -93,14 +139,32 @@ impl Kinds {
     /// one type should never silently remove other types.
     pub(super) fn retry(self, error: &ProviderError) -> Option<Self> {
         use super::InputLimit;
-        let mut kinds = self;
-        match InputLimit::from_error(error)? {
+        let kinds = match InputLimit::from_error(error)? {
             InputLimit::Context => return None,
-            InputLimit::Media | InputLimit::Payload => {}
-            InputLimit::Images => kinds.documents = false,
-            InputLimit::Documents => kinds.images = false,
-        }
-        (kinds.images || kinds.documents).then_some(kinds)
+            InputLimit::Payload => self,
+            InputLimit::Media => Self {
+                images: self.images,
+                documents: self.documents,
+                ..Self::default()
+            },
+            InputLimit::Images => Self {
+                images: self.images,
+                ..Self::default()
+            },
+            InputLimit::Documents => Self {
+                documents: self.documents,
+                ..Self::default()
+            },
+            InputLimit::Audio => Self {
+                audio: self.audio,
+                ..Self::default()
+            },
+            InputLimit::Video => Self {
+                video: self.video,
+                ..Self::default()
+            },
+        };
+        (kinds.images || kinds.documents || kinds.audio || kinds.video).then_some(kinds)
     }
 }
 
@@ -116,7 +180,9 @@ impl MediaWindow {
             .iter()
             .filter(|m| {
                 m.parts.iter().any(|p| match p {
-                    MessagePart::Image { .. } | MessagePart::Document { .. } => true,
+                    MessagePart::Image { .. }
+                    | MessagePart::Document { .. }
+                    | MessagePart::Recording { .. } => true,
                     MessagePart::ToolResult { images, .. } => !images.is_empty(),
                     _ => false,
                 })
@@ -137,6 +203,69 @@ impl MediaWindow {
         }
         self.reduced = visible.retry(error);
         self.reduced.is_some()
+    }
+
+    // Keep small histories intact. When more than four clips or 60 MiB of
+    // encoded recordings are visible, retain the newest two within 30 MiB.
+    // Never sacrifice an explicit current-turn file to fit older ones.
+    fn project_recordings(&self, messages: &mut [Message], rules: &InputMedia) -> bool {
+        let mut count = 0_usize;
+        let mut bytes = 0_usize;
+        let mut reserved = 0_usize;
+        let mut reserved_bytes = 0_usize;
+        for row in messages.iter() {
+            for part in &row.parts {
+                if let MessagePart::Recording {
+                    media_type, data, ..
+                } = part
+                {
+                    let current = !self.previous.contains(&row.id);
+                    if current || rules.permits_recording(media_type) {
+                        count += 1;
+                        bytes = bytes.saturating_add(data.len());
+                    }
+                    if current {
+                        reserved += 1;
+                        reserved_bytes = reserved_bytes.saturating_add(data.len());
+                    }
+                }
+            }
+        }
+        let reduce = count > 4 || bytes > 60 * 1024 * 1024;
+        let mut slots = 2_usize.saturating_sub(reserved);
+        let mut remaining = (30_usize * 1024 * 1024).saturating_sub(reserved_bytes);
+        let mut changed = false;
+        for row in messages
+            .iter_mut()
+            .rev()
+            .filter(|row| self.previous.contains(&row.id))
+        {
+            for part in row.parts.iter_mut().rev() {
+                let MessagePart::Recording {
+                    media_type, data, ..
+                } = part
+                else {
+                    continue;
+                };
+                let reason = if !rules.permits_recording(media_type) {
+                    "the selected model or endpoint cannot accept this format"
+                } else if reduce && (slots == 0 || data.len() > remaining) {
+                    "the recording history exceeds the request limit"
+                } else {
+                    slots = slots.saturating_sub(1);
+                    remaining = remaining.saturating_sub(data.len());
+                    continue;
+                };
+                let kind = if media_type.starts_with("video/") {
+                    "video"
+                } else {
+                    "audio"
+                };
+                *part = MessagePart::text(format!("[Earlier {kind} omitted because {reason}. Ask the user to attach it again if needed.]"));
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Reserve space for the explicit current prompt before considering
@@ -202,10 +331,12 @@ impl MediaWindow {
         request: &mut CompletionRequest,
         model: &ModelSpec,
     ) -> (Kinds, bool) {
-        let changed = model
-            .input_media
-            .as_ref()
-            .is_some_and(|rules| self.project(&mut request.messages, rules));
+        let defaults = InputMedia::default();
+        let rules = model.input_media.as_ref().unwrap_or(&defaults);
+        let mut changed = self.project_recordings(&mut request.messages, rules);
+        if model.input_media.is_some() {
+            changed |= self.project(&mut request.messages, rules);
+        }
         let notify = changed && !self.notified;
         self.notified |= changed;
         let mut visible = Kinds::default();
@@ -231,6 +362,20 @@ impl MediaWindow {
                         output
                             .push_str("\n[Earlier tool images omitted after provider media limit]");
                     }
+                    MessagePart::Recording { media_type, .. } => {
+                        let video = media_type.starts_with("video/");
+                        if (video && remove.video) || (!video && remove.audio) {
+                            *part = MessagePart::text(if video {
+                                "[Earlier video omitted after provider media limit]"
+                            } else {
+                                "[Earlier audio omitted after provider media limit]"
+                            });
+                        } else if video {
+                            visible.video = true;
+                        } else {
+                            visible.audio = true;
+                        }
+                    }
                     MessagePart::Image { .. } => visible.images = true,
                     MessagePart::Document { .. } => visible.documents = true,
                     MessagePart::ToolResult { images, .. } => visible.images |= !images.is_empty(),
@@ -255,10 +400,12 @@ mod tests {
         let images = Kinds {
             images: true,
             documents: false,
+            ..Kinds::default()
         };
         let both = Kinds {
             images: true,
             documents: true,
+            ..Kinds::default()
         };
         let error = |status, message: &str| ProviderError::Http {
             status,

@@ -76,6 +76,12 @@ pub(super) fn render_browser(frame: &mut Frame, area: Rect, menu: &MediaViewer, 
         Preview::Metadata if item.mime == "application/pdf" => {
             Some("PDF document · file details only")
         }
+        Preview::Metadata if item.mime.starts_with("audio/") => {
+            Some("Audio recording · file details only")
+        }
+        Preview::Metadata if item.mime.starts_with("video/") => {
+            Some("Video recording · file details only")
+        }
         Preview::Metadata => Some("Image preview unavailable"),
     };
     if let Some(label) = fallback {

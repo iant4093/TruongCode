@@ -223,7 +223,9 @@ impl OpenAiCompatProvider {
             || request.messages.iter().any(|row| {
                 row.session_id != boundary.session_id
                     || row.parts.iter().any(|part| match part {
-                        MessagePart::Image { .. } | MessagePart::Document { .. } => true,
+                        MessagePart::Image { .. }
+                        | MessagePart::Document { .. }
+                        | MessagePart::Recording { .. } => true,
                         MessagePart::ToolResult { images, .. } => !images.is_empty(),
                         _ => false,
                     })

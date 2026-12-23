@@ -32,6 +32,8 @@ export function watchToastPlacement(stack: HTMLElement, dock: HTMLElement | null
   const toolbar = dock?.querySelector<HTMLElement>('.composer-toolbar');
   const stage = dock?.closest('.new-thread-stage');
   let following = true;
+  let closed = false;
+  let frame: number | null = null;
   const trackFocus = () => {
     // Moving a toast between pointer-down and click cancels its action.
     if (!stack.contains(document.activeElement)) place();
@@ -40,20 +42,29 @@ export function watchToastPlacement(stack: HTMLElement, dock: HTMLElement | null
     following = stack.scrollHeight - stack.clientHeight - stack.scrollTop <= 2;
   };
   function place() {
-    if (!stack.isConnected) return;
+    if (closed || !stack.isConnected) return;
     const active = document.activeElement;
     const focused = active instanceof HTMLElement && active !== document.body && !stack.contains(active) &&
       !dock?.contains(active) && active.matches(':focus-visible') ? active.getBoundingClientRect() : undefined;
     const { bottom, maxHeight } = toastPlacement(window.innerHeight,
       dock?.getBoundingClientRect(), toolbar?.getBoundingClientRect(), focused);
-    stack.style.bottom = bottom + 'px';
-    stack.style.maxHeight = maxHeight + 'px';
+    if (stack.style.bottom !== bottom + 'px') stack.style.bottom = bottom + 'px';
+    if (stack.style.maxHeight !== maxHeight + 'px') stack.style.maxHeight = maxHeight + 'px';
     const scrollable = stack.scrollHeight > stack.clientHeight + 1;
     stack.toggleAttribute('data-overflow', scrollable);
     if (scrollable && following && !stack.contains(active)) stack.scrollTop = stack.scrollHeight;
   }
   place();
-  const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(place);
+  // A rejected send can restore the attachment tray while its error toast
+  // changes the height of this very stack. Keep the first placement above
+  // synchronous, but never resize an observed box inside its own callback.
+  const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => {
+    if (closed || frame !== null) return;
+    frame = requestAnimationFrame(() => {
+      frame = null;
+      place();
+    });
+  });
   for (const element of [stack, dock, toolbar, stage]) {
     if (element) resize?.observe(element);
   }
@@ -64,6 +75,8 @@ export function watchToastPlacement(stack: HTMLElement, dock: HTMLElement | null
   document.addEventListener('focusin', trackFocus);
   window.addEventListener('resize', place);
   return () => {
+    closed = true;
+    if (frame !== null) cancelAnimationFrame(frame);
     resize?.disconnect();
     changes.disconnect();
     stack.removeEventListener('scroll', trackScroll);

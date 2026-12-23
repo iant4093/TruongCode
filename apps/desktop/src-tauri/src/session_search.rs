@@ -394,6 +394,13 @@ fn part_search_text<'a>(
             append_token(&mut text, output, SEARCH_MAX_PART_SCAN_CHARS * 4);
             Some((SearchSource::Tool, Cow::Owned(text)))
         }
+        MessagePart::Recording {
+            media_type, name, ..
+        } => name.as_deref().and_then(|name| {
+            opencode_core::recording::recording_kind(media_type)?;
+            let safe = opencode_core::recording::sanitize_recording_name(media_type, Some(name));
+            Some((text_source, Cow::Owned(safe)))
+        }),
         // Image and PDF bytes are opaque; only the optional display filename
         // is searchable text (never the base64 payload). T115 adds PDFs.
         MessagePart::Image { name, .. } | MessagePart::Document { name, .. } => name

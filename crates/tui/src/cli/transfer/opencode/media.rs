@@ -3,6 +3,7 @@
 //! URLs. Neither decoder can open a file or request remote content.
 use super::super::{ALLOWED_IMAGE_TYPES, PDF_MEDIA_TYPE};
 use super::{invalid, malformed, Deserialize, MessagePart, RawValue, TransferError};
+use opencode_core::recording::recording_kind;
 
 #[derive(Deserialize)]
 struct Source {
@@ -37,7 +38,10 @@ struct LegacyFile {
 
 fn supported(mime: Option<String>) -> Option<String> {
     let mime = mime?.trim().to_ascii_lowercase();
-    (mime == PDF_MEDIA_TYPE || ALLOWED_IMAGE_TYPES.contains(&mime.as_str())).then_some(mime)
+    (mime == PDF_MEDIA_TYPE
+        || ALLOWED_IMAGE_TYPES.contains(&mime.as_str())
+        || recording_kind(&mime).is_some())
+    .then_some(mime)
 }
 
 // The shared transfer validator checks the bytes, count, total size and
@@ -47,6 +51,12 @@ fn embedded(media_type: String, data: String, name: Option<String>) -> MessagePa
     let name = name.filter(|s| !s.contains(['?', '#']) && !s.contains("://") && !s.chars().any(|c| matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')));
     if media_type == PDF_MEDIA_TYPE {
         MessagePart::Document {
+            media_type,
+            data,
+            name,
+        }
+    } else if recording_kind(&media_type).is_some() {
+        MessagePart::Recording {
             media_type,
             data,
             name,

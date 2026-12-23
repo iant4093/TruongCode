@@ -12,6 +12,10 @@
 // send and retained when `send_prompt` rejects.
 
 import type { AttachmentMark } from './attachmentMentions';
+import {
+  isRecordingFile, MAX_RECORDINGS, MAX_RECORDING_BYTES, readRecordingFile, recordingDetails,
+  recordingLabel, recordingMime, RECORDING_ERRORS, type InspectRecording,
+} from './recordings';
 import { canReadTextDrop, CONTEXT_ERRORS, contextError, isContextType, MAX_CONTEXT_BYTES, readTextDrop } from './localContext';
 import type {
   AttachmentInput,
@@ -19,6 +23,7 @@ import type {
   ReadImageAttachment,
   ReadLocalContext,
   ReadPdfAttachment,
+  ReadRecordingAttachment,
 } from '../contract';
 import {
   base64FromDataUrl,
@@ -179,14 +184,23 @@ export interface PendingContext extends ReadLocalContext {
   mentions?: readonly AttachmentMark[];
 }
 
-export type PendingAttachment = PendingImage | PendingDocument | PendingContext;
+export interface PendingRecording extends ReadRecordingAttachment {
+  id: string;
+  mentions?: readonly AttachmentMark[];
+}
+
+export type PendingAttachment = PendingImage | PendingDocument | PendingContext | PendingRecording;
+
+export function isPendingRecording(file: PendingAttachment): file is PendingRecording {
+  return recordingMime(file.media_type);
+}
 
 export function isPendingContext(file: PendingAttachment): file is PendingContext {
   return isContextType(file.media_type);
 }
 
 export function isPendingImage(file: PendingAttachment): file is PendingImage {
-  return !isPendingDocument(file) && !isPendingContext(file);
+  return !isPendingDocument(file) && !isPendingContext(file) && !isPendingRecording(file);
 }
 
 export function attachmentKind(file: PendingAttachment): string {
@@ -194,12 +208,12 @@ export function attachmentKind(file: PendingAttachment): string {
     case 'application/pdf': return 'PDF';
     case 'text/plain': return 'Text';
     case 'text/x-directory-list': return 'Folder';
-    default: return 'Image';
+    default: return isPendingRecording(file) ? recordingLabel(file.media_type) : 'Image';
   }
 }
 
 /** Any incoming validated attachment before staging. */
-export type IncomingAttachment = IncomingImage | IncomingDocument;
+export type IncomingAttachment = IncomingImage | IncomingDocument | ReadRecordingAttachment;
 
 /** Result of staging any mix of images and PDFs (T115). */
 export interface AttachmentStageResult {
@@ -211,6 +225,10 @@ export interface AttachmentStageResult {
 /** Whether a pending attachment is a PDF document. */
 export function isPendingDocument(attachment: PendingAttachment): attachment is PendingDocument {
   return attachment.media_type === PDF_MEDIA_TYPE;
+}
+
+function isIncomingRecording(file: IncomingAttachment): file is ReadRecordingAttachment {
+  return recordingMime(file.media_type);
 }
 
 /** Whether an incoming attachment is a PDF document. */
@@ -473,6 +491,28 @@ export function stageAttachments(
   );
   let total = attachments.reduce((sum, attachment) => sum + attachment.size, 0);
   incoming.forEach((candidate, index) => {
+    if (isIncomingRecording(candidate)) {
+      if (attachments.filter(isPendingRecording).length >= MAX_RECORDINGS) {
+        errors.push(RECORDING_ERRORS.tooMany);
+        return;
+      }
+      if (attachments.length >= MAX_ATTACHMENT_COUNT) {
+        errors.push(ATTACHMENT_ERRORS.tooMany);
+        return;
+      }
+      if (total + candidate.size > MAX_TOTAL_ATTACHMENT_BYTES) {
+        errors.push(ATTACHMENT_ERRORS.totalTooLarge);
+        return;
+      }
+      const file = recordingDetails(candidate.media_type, candidate.name, candidate.size, candidate.data);
+      if (typeof file === 'string') {
+        errors.push(file);
+        return;
+      }
+      attachments.push({ id: makeId(index), ...file });
+      total += file.size;
+      return;
+    }
     if (isIncomingDocument(candidate)) {
       const mediaType = resolvePdfMime(candidate.media_type, candidate.name);
       if (mediaType === null) {
@@ -883,13 +923,34 @@ export async function stageAttachmentFiles(
   files: readonly File[],
   makeId: (index: number) => string,
   textDrop = false,
+  inspect?: InspectRecording,
+  current?: () => boolean,
 ): Promise<AttachmentStageResult> {
   let attachments = existing.slice();
   const errors: string[] = [];
   for (const [index, file] of files.entries()) {
+    if (current && !current()) break;
     if (attachments.length >= MAX_ATTACHMENT_COUNT) {
       errors.push(ATTACHMENT_ERRORS.tooMany);
       break;
+    }
+    if (isRecordingFile(file)) {
+      if (attachments.filter(isPendingRecording).length >= MAX_RECORDINGS) {
+        errors.push(RECORDING_ERRORS.tooMany);
+      } else if (file.size > MAX_RECORDING_BYTES) {
+        errors.push(RECORDING_ERRORS.tooLarge);
+      } else if (attachments.reduce((sum, item) => sum + item.size, file.size) > MAX_TOTAL_ATTACHMENT_BYTES) {
+        errors.push(ATTACHMENT_ERRORS.totalTooLarge);
+      } else {
+        const read = await readRecordingFile(file, inspect, current);
+        if (typeof read === 'string') errors.push(read);
+        else {
+          const staged = stageAttachments(attachments, [read], () => makeId(index));
+          attachments = staged.attachments;
+          errors.push(...staged.errors);
+        }
+      }
+      continue;
     }
     if (textDrop && canReadTextDrop(file)) {
       const context = await readTextDrop(file, remainingContext(attachments));
@@ -899,6 +960,10 @@ export async function stageAttachmentFiles(
         attachments = staged.attachments;
         errors.push(...staged.errors);
       }
+      continue;
+    }
+    if (/^(?:audio|video)\//i.test(file.type)) {
+      errors.push(RECORDING_ERRORS.type);
       continue;
     }
     const read = await readAttachmentFiles([file]);
@@ -974,7 +1039,7 @@ export function clipboardImageFiles(transfer: FileTransferLike | null | undefine
 export function clipboardAttachmentFiles(
   transfer: FileTransferLike | null | undefined,
 ): File[] {
-  return transferFiles(transfer).filter((file) => isImageFile(file) || isPdfFile(file));
+  return transferFiles(transfer).filter((file) => !isRecordingFile(file) && (isImageFile(file) || isPdfFile(file)));
 }
 
 /** Explicit file drops may also carry local UTF-8 text. */

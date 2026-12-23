@@ -551,6 +551,11 @@ pub(crate) fn redact_remote_image_parts(snapshot: &mut Value) {
             let kind = match part.get("type").and_then(Value::as_str) {
                 Some("image") => "image",
                 Some("document") => "PDF",
+                Some("recording") => {
+                    // Keep even the filename and local draft proof off the paired device.
+                    *part = json!({"type": "text", "text": "[recording]"});
+                    continue;
+                }
                 Some("tool_result") => {
                     if let Some(fields) = part.as_object_mut() {
                         fields.remove("images");

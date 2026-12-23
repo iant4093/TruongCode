@@ -73,8 +73,29 @@ pub enum PdfInput {
     Unsupported,
 }
 
-/// Optional, route-specific limits. Absent values leave older or custom
-/// catalogs unrestricted within the harness's own safety limits.
+/// Inline recording support inferred from a verified direct endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordingInput {
+    /// Direct Responses audio, excluding FLAC.
+    Audio,
+    /// Direct Gemini Interactions audio and video.
+    AudioVideo,
+}
+
+impl RecordingInput {
+    /// Check an exact MIME type, without accepting unrelated media types.
+    pub fn permits(self, mime: &str) -> bool {
+        match crate::recording::recording_kind(mime) {
+            Some("audio") => self == Self::AudioVideo || mime != "audio/flac",
+            Some("video") => self == Self::AudioVideo,
+            _ => false,
+        }
+    }
+}
+
+/// Optional, route-specific limits. An unknown route never opts into
+/// recordings. Legacy image and document defaults remain unchanged.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct InputMedia {
@@ -83,6 +104,9 @@ pub struct InputMedia {
     pub images: Option<BTreeSet<ImageInput>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pdf: Option<PdfInput>,
+    /// Derived after provider overlays resolve. Omission disables recordings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recordings: Option<RecordingInput>,
     /// Maximum image count across user and tool messages in a single request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_images: Option<NonZeroUsize>,
@@ -92,6 +116,11 @@ pub struct InputMedia {
 }
 
 impl InputMedia {
+    /// Only routes with an explicit, supported protocol accept recordings.
+    pub fn permits_recording(&self, mime: &str) -> bool {
+        self.recordings.is_some_and(|input| input.permits(mime))
+    }
+
     /// Does the catalog permit a supported, already-validated image format?
     pub fn permits_image(&self, mime: &str) -> bool {
         self.images
@@ -111,10 +140,91 @@ pub enum EditTools {
     EditWrite,
 }
 
+/// Optional display metadata. This has no role in routing or authentication.
+/// A family is scoped to the serving provider, never inferred from the ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelRelease {
+    pub name: String,
+    /// A zero-padded Gregorian date, so lexical order is chronological.
+    pub released: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<String>,
+}
+
+impl ModelRelease {
+    fn valid_date(day: &str) -> bool {
+        if day.len() != 10
+            || day.as_bytes().get(4) != Some(&b'-')
+            || day.as_bytes().get(7) != Some(&b'-')
+            || !day
+                .bytes()
+                .enumerate()
+                .all(|(i, b)| matches!(i, 4 | 7) || b.is_ascii_digit())
+        {
+            return false;
+        }
+        let (Ok(year), Ok(month), Ok(date)) = (
+            day[..4].parse::<u32>(),
+            day[5..7].parse::<u32>(),
+            day[8..].parse::<u32>(),
+        ) else {
+            return false;
+        };
+        let last = match month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 if year.is_multiple_of(400)
+                || (year.is_multiple_of(4) && !year.is_multiple_of(100)) =>
+            {
+                29
+            }
+            2 => 28,
+            _ => return false,
+        };
+        year > 0 && (1..=last).contains(&date)
+    }
+
+    fn checked<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Self>, D::Error> {
+        let value = Option::<Self>::deserialize(deserializer)?;
+        let Some(release) = value.as_ref() else {
+            return Ok(None);
+        };
+        let label = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 128
+                && s.trim() == s
+                && s.chars()
+                    .all(|c| c.is_alphanumeric() || " -_.+()".contains(c))
+        };
+        if !label(&release.name)
+            || !Self::valid_date(&release.released)
+            || release
+                .family
+                .as_deref()
+                .is_some_and(|f| !label(f) || f.contains(' '))
+        {
+            return Err(serde::de::Error::custom(
+                "Model release needs a short display name, YYYY-MM-DD date and optional family ID.",
+            ));
+        }
+        Ok(value)
+    }
+}
+
 /// One `[[models]]` entry from `config/models.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelSpec {
     pub id: String,
+    /// A human-readable identity for browsing. Legacy entries have none.
+    #[serde(
+        default,
+        deserialize_with = "ModelRelease::checked",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub release: Option<ModelRelease>,
     /// Matches [`ProviderSpec::id`].
     pub provider: String,
     pub context_window: u32,

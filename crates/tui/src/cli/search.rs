@@ -340,6 +340,14 @@ fn part_search_text<'a>(
         MessagePart::Image { name, .. } | MessagePart::Document { name, .. } => name
             .as_deref()
             .map(|name| (text_source, Cow::Borrowed(name))),
+        MessagePart::Recording {
+            media_type, name, ..
+        } => {
+            let kind = opencode_core::recording::recording_kind(media_type)?;
+            let label =
+                opencode_core::recording::sanitize_recording_name(media_type, name.as_deref());
+            Some((text_source, Cow::Owned(format!("{kind} {label}"))))
+        }
         MessagePart::Reasoning { .. }
         | MessagePart::ProviderReplay(_)
         | MessagePart::StepMeta { .. } => None,

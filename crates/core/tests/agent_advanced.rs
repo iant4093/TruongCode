@@ -277,6 +277,7 @@ fn cheap_model() -> ModelSpec {
         retired_replacement: None,
         input_media: None,
         supports_tools: None,
+        release: None,
         edit_tools: None,
         supports_caching: false,
         input_cost_per_mtok: 0.5,
@@ -295,6 +296,7 @@ fn general_model() -> ModelSpec {
         retired_replacement: None,
         input_media: None,
         supports_tools: None,
+        release: None,
         edit_tools: None,
         supports_caching: false,
         input_cost_per_mtok: 1.0,
@@ -313,6 +315,7 @@ fn custom_model() -> ModelSpec {
         retired_replacement: None,
         input_media: None,
         supports_tools: None,
+        release: None,
         edit_tools: None,
         supports_caching: false,
         input_cost_per_mtok: 2.0,
@@ -331,6 +334,7 @@ fn default_model() -> ModelSpec {
         retired_replacement: None,
         input_media: None,
         supports_tools: None,
+        release: None,
         edit_tools: None,
         supports_caching: false,
         input_cost_per_mtok: 3.0,
@@ -5819,6 +5823,48 @@ async fn named_subagent_never_runs_two_calls_on_one_child_or_resumes_cancelled_w
         Err(ToolError::InvalidInput(_))
     ));
     assert_eq!(h.store.created_sessions().len(), 1);
+}
+
+#[tokio::test]
+async fn recordings_and_filenames_never_reach_the_auxiliary_summary_model() {
+    let cheap = Arc::new(ScriptedProvider::new(vec![Script::ok(vec![
+        text("summary"),
+        done(),
+    ])]));
+    let model = ModelSpec {
+        input_media: Some(opencode_core::InputMedia {
+            recordings: Some(opencode_core::RecordingInput::Audio),
+            ..Default::default()
+        }),
+        ..default_model()
+    };
+    let h = harness(
+        Options::new(vec![Script::ok(vec![text("reply"), done()])])
+            .with_model(model)
+            .with_subagent(SubagentConfig::new(cheap.clone(), cheap_model())),
+    );
+    let data=opencode_core::encode_base64(b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x02\0\0\0\0\0");
+    let attachment = opencode_core::agent::UserAttachment::Recording(
+        opencode_core::agent::RecordingAttachment {
+            media_type: "audio/wav".into(),
+            data: data.clone(),
+            name: Some("private.wav".into()),
+        },
+    );
+    h.runner
+        .run_turn_with_attachments("summarize", vec![attachment])
+        .await
+        .unwrap();
+    h.runner.compact_now().await.unwrap().unwrap();
+    let requests = cheap.requests();
+    assert_eq!(requests.len(), 1);
+    let wire = serde_json::to_string(&requests[0].messages).unwrap();
+    assert!(wire.contains("[audio attachment]"));
+    assert!(!wire.contains(&data));
+    assert!(!wire.contains("private.wav"));
+    assert!(serde_json::to_string(&h.messages(h.session_id))
+        .unwrap()
+        .contains(&data));
 }
 
 #[tokio::test]

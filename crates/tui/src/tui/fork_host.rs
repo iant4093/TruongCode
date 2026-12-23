@@ -58,9 +58,20 @@ fn stage(
     preview.text = prompt_text(&message, protected)?.into();
     let mut media = Vec::new();
     for mut part in message.parts {
+        if let MessagePart::Recording {
+            media_type, name, ..
+        } = &mut part
+        {
+            *name = Some(opencode_core::recording::sanitize_recording_name(
+                media_type,
+                name.as_deref(),
+            ));
+        }
         match &mut part {
             MessagePart::Text { .. } => continue,
-            MessagePart::Image { name, .. } | MessagePart::Document { name, .. } => {
+            MessagePart::Image { name, .. }
+            | MessagePart::Document { name, .. }
+            | MessagePart::Recording { name, .. } => {
                 *name = safe_name(name.as_deref());
                 if name.as_deref().is_some_and(|label| {
                     label.chars().any(unsafe_character) || protected.contains(label)
@@ -77,6 +88,14 @@ fn stage(
         let (kind, name) = match file {
             UserAttachment::Image(image) => ("Image", image.name.as_deref()),
             UserAttachment::Document(pdf) => ("PDF", pdf.name.as_deref()),
+            UserAttachment::Recording(file) => (
+                if file.media_type.starts_with("audio/") {
+                    "Audio"
+                } else {
+                    "Video"
+                },
+                file.name.as_deref(),
+            ),
         };
         let name = safe_name(name).unwrap_or_else(|| kind.to_owned());
         if protected.contains(&name) {

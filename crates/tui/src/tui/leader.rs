@@ -267,6 +267,7 @@ mod tests {
             retired_replacement: None,
             input_media: None,
             supports_tools: None,
+            release: None,
             edit_tools: None,
             supports_caching: false,
             input_cost_per_mtok: 0.0,

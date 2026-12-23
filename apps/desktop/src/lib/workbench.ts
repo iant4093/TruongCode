@@ -604,19 +604,21 @@ export function beginOptimisticTurn(
   prompt: string,
   now: number = Date.now(),
   attachments: readonly AttachmentInput[] = [],
+  proofs?: ReadonlyMap<AttachmentInput, string>,
 ): WorkbenchState {
-  return beginRequest(state, prompt, now, attachments, 'optimistic');
+  return beginRequest(state, prompt, now, attachments, 'optimistic', null, proofs);
 }
 
 function beginRequest(
   state: WorkbenchState, prompt: string, now: number,
   attachments: readonly AttachmentInput[], origin: 'optimistic' | 'handoff',
   requestId: string | null = null,
+  proofs?: ReadonlyMap<AttachmentInput, string>,
 ): WorkbenchState {
   const counter = state.counter + 1;
   const id = `${origin}-${counter}`;
   const request = { id: requestId, text: prompt, createdAt: now, ...requestAttachments(attachments, origin === 'optimistic') };
-  if (origin === 'optimistic') trackPendingContext(request, state.activeSessionId, attachments);
+  if (origin === 'optimistic') trackPendingContext(request, state.activeSessionId, attachments, proofs);
   const turn = createTurn(id, request, now);
   // T70: optimistically include the displayed session in the running set (it
   // may already contain other sessions' turns). A fresh draft has no id yet;

@@ -30,11 +30,13 @@
 //! * everything is validated **before** any row is created, and a failure while
 //!   writing messages deletes the partial session (cascade), so invalid input
 //!   never leaves a half-imported thread behind;
-//! * image and PDF parts are validated with the attachment/import rules: only
+//! * attachments follow the recording, image and PDF import rules. Only
 //!   PNG, JPEG, WebP or GIF images (strict base64, magic bytes must match the
 //!   declared MIME, ≤ 4 images per message, ≤ 8 MiB each and ≤ 16 MiB total)
-//!   and `application/pdf` documents only (strict base64, `%PDF-` magic in the
-//!   leading 1024 bytes, ≤ 16 MiB each), with ≤ 8 attachments total and
+//!   and `application/pdf` documents (strict base64, `%PDF-` magic in the
+//!   leading 1024 bytes, ≤ 16 MiB each) and supported audio/video containers
+//!   (strict base64, ≤ 4 recordings of ≤ 16 MiB each) are accepted.
+//!   User messages share a limit of ≤ 8 attachments total and
 //!   ≤ 20 MiB combined per message; ≤ 4 tool-result images with the core
 //!   4 MiB / 8 MiB caps; display names are reduced to sanitized basenames
 //!   (PDF names fall back to `document.pdf`). Attachment bytes are inline and
@@ -213,7 +215,8 @@ pub struct SessionExport {
     pub messages: Vec<ExportMessage>,
 }
 
-/// Build the deterministic T20 export JSON for `session`.
+/// Build deterministic T20 export JSON for a chat without recordings.
+/// Full recording exports require an explicit, private destination.
 ///
 /// The payload is pretty-printed with a trailing newline and contains no
 /// wall-clock timestamp, so exporting an unchanged session twice yields
@@ -222,15 +225,173 @@ pub fn export_session_json(
     repository: &SqliteRepository,
     session: &SessionRecord,
 ) -> Result<String, TransferError> {
-    let messages = repository.load_messages(session.id)?;
-    let export = SessionExport {
-        session: ExportSession::from(session),
-        workspace_path: session.workspace_path.clone(),
-        messages: messages.iter().map(ExportMessage::from).collect(),
-    };
+    Ok(ordinary_session_json(repository, session)?.0)
+}
+
+pub(super) fn ordinary_session_json(
+    repository: &SqliteRepository,
+    session: &SessionRecord,
+) -> Result<(String, usize), TransferError> {
+    let export = export_history(repository, session, false)?;
     let mut payload = serde_json::to_string_pretty(&export)?;
     payload.push('\n');
-    Ok(payload)
+    Ok((payload, export.messages.len()))
+}
+
+const RECORDING_CHOICE:&str="This session contains recordings. Use --sanitize for a summary or select the session ID or --pick with --include-recordings -o NEW.json for the full chat.";
+const RECORDING_LIMIT: &str =
+    "The full chat including recordings exceeds the session import limits (32 MiB).";
+const EXPORT_CHANGED: &str = "The chat changed. Select the session and export again.";
+const RECORDING_PATH: &str = "Select a new local .json file in an existing folder without links.";
+const RECORDING_IO: &str = "Could not save the private recording export.";
+const RECORDING_INVALID: &str = "Cannot export the recording. The stored attachment is invalid.";
+
+// Check the selected row and its disclosure class in one read snapshot.
+// A missing attachment or mode mismatch must never retry in the other mode.
+fn export_history(
+    repository: &SqliteRepository,
+    session: &SessionRecord,
+    recordings: bool,
+) -> Result<SessionExport, TransferError> {
+    use opencode_storage::repository::SessionExportHistory;
+    let limit = recordings.then_some(MAX_SESSION_IMPORT_BYTES);
+    let rows = match repository
+        .session_export_history(session, limit)
+        .map_err(|_| invalid("Could not read the selected chat for export."))?
+    {
+        Some(SessionExportHistory::Messages(rows)) => rows,
+        Some(SessionExportHistory::NeedsRecordingSave) => return Err(invalid(RECORDING_CHOICE)),
+        Some(SessionExportHistory::NoRecordings) => {
+            return Err(invalid(
+                "This chat has no recordings. Omit --include-recordings.",
+            ))
+        }
+        Some(SessionExportHistory::TooLarge) => return Err(invalid(RECORDING_LIMIT)),
+        None => return Err(invalid(EXPORT_CHANGED)),
+    };
+    let mut export = SessionExport {
+        session: ExportSession::from(session),
+        workspace_path: session.workspace_path.clone(),
+        messages: rows.iter().map(ExportMessage::from).collect(),
+    };
+    drop(rows);
+    let mut found = false;
+    for (index, message) in export.messages.iter_mut().enumerate() {
+        if !message
+            .parts
+            .iter()
+            .any(|part| matches!(part, MessagePart::Recording { .. }))
+        {
+            continue;
+        }
+        if !recordings {
+            return Err(invalid(RECORDING_CHOICE));
+        }
+        found = true;
+        validate_parts(index + 1, message.role, &mut message.parts, &HashMap::new())
+            .map_err(|_| invalid(RECORDING_INVALID))?;
+    }
+    if found != recordings {
+        return Err(invalid(EXPORT_CHANGED));
+    }
+    Ok(export)
+}
+
+// SQLite caps the compact part JSON before reading it. Bound the actual
+// pretty-printed output too, before creating any file or publishing a byte.
+#[derive(Default)]
+struct RecordingBuffer(zeroize::Zeroizing<Vec<u8>>);
+impl std::io::Write for RecordingBuffer {
+    fn write(&mut self, chunk: &[u8]) -> std::io::Result<usize> {
+        if chunk.len() > MAX_SESSION_IMPORT_BYTES - self.0.len() {
+            return Err(std::io::Error::other(RECORDING_LIMIT));
+        }
+        self.0.extend_from_slice(chunk);
+        Ok(chunk.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(super) struct RecordingTarget {
+    path: std::path::PathBuf,
+    directory: crate::worktrees::WorkspaceDirectory,
+}
+
+impl RecordingTarget {
+    pub(super) fn select(destination: &Path) -> Result<Self, TransferError> {
+        let bad = || invalid(RECORDING_PATH);
+        crate::local_context::validate_user_path(destination).map_err(|_| bad())?;
+        let raw = destination.to_str().ok_or_else(bad)?;
+        let name = destination
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(bad)?;
+        if !raw.ends_with(name)
+            || raw.chars().any(char::is_control)
+            || name.contains([':', '\\'])
+            || !destination
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        {
+            return Err(bad());
+        }
+        let absolute = std::path::absolute(destination).map_err(|_| bad())?;
+        let parent = crate::worktrees::checked_user_directory(absolute.parent().ok_or_else(bad)?)
+            .map_err(|_| bad())?;
+        let directory = crate::worktrees::WorkspaceDirectory::open(&parent).map_err(|_| bad())?;
+        let target = Self {
+            path: parent.join(name),
+            directory,
+        };
+        target.check()?;
+        Ok(target)
+    }
+
+    fn check(&self) -> Result<(), TransferError> {
+        if self.directory.is_current()
+            && matches!(self.path.symlink_metadata(),Err(error) if error.kind()==std::io::ErrorKind::NotFound)
+        {
+            return Ok(());
+        }
+        Err(invalid(RECORDING_PATH))
+    }
+
+    pub(super) fn save(
+        self,
+        repository: SqliteRepository,
+        session: &SessionRecord,
+    ) -> Result<(usize, usize), TransferError> {
+        self.check()?;
+        let export = export_history(&repository, session, true)?;
+        drop(repository);
+        let mut body = RecordingBuffer::default();
+        serde_json::to_writer_pretty(&mut body, &export).map_err(|_| invalid(RECORDING_LIMIT))?;
+        body.write_all(b"\n")
+            .map_err(|_| invalid(RECORDING_LIMIT))?;
+        let count = export.messages.len();
+        drop(export);
+        self.write_new(&body.0)?;
+        Ok((count, body.0.len()))
+    }
+
+    fn write_new(&self, body: &[u8]) -> Result<(), TransferError> {
+        self.check()?;
+        let parent = self.path.parent().ok_or_else(|| invalid(RECORDING_PATH))?;
+        // NamedTempFile creates a private file (0600 on Unix). Never
+        // replace an existing file, even after the final identity check.
+        let mut file =
+            tempfile::NamedTempFile::new_in(parent).map_err(|_| invalid(RECORDING_IO))?;
+        self.check()?;
+        file.write_all(body)
+            .and_then(|()| file.as_file().sync_all())
+            .map_err(|_| invalid(RECORDING_IO))?;
+        self.check()?;
+        file.persist_noclobber(&self.path)
+            .map_err(|_| invalid(RECORDING_IO))?;
+        Ok(())
+    }
 }
 
 /// Build a deterministic, content-free summary for troubleshooting.
@@ -266,16 +427,19 @@ pub fn export_sanitized_session_json(
         kind: &'static str,
     }
 
+    // The sanitized path never asks the store for any message payload.
+    const UNAVAILABLE: &str = "Could not read the session for a sanitized summary.";
     let messages: Vec<_> = repository
-        .load_messages(session.id)
-        // Decoding errors can contain untrusted field values from the store.
-        .map_err(|_| invalid("Could not read the session for a sanitized summary."))?
+        .session_export_shape(session)
+        .map_err(|_| invalid(UNAVAILABLE))?
+        .ok_or_else(|| invalid(UNAVAILABLE))?
         .into_iter()
         .map(|message| SummaryMessage {
             role: message.role,
             parts: message
-                .public_parts()
-                .map(|part| SummaryPart { kind: part.kind() })
+                .kinds
+                .into_iter()
+                .map(|kind| SummaryPart { kind })
                 .collect(),
         })
         .collect();
@@ -685,7 +849,9 @@ pub(super) fn validate_parts(
         .filter(|part| {
             matches!(
                 part,
-                MessagePart::Image { .. } | MessagePart::Document { .. }
+                MessagePart::Image { .. }
+                    | MessagePart::Document { .. }
+                    | MessagePart::Recording { .. }
             )
         })
         .count();
@@ -694,6 +860,7 @@ pub(super) fn validate_parts(
             "message {position} has too many attachments ({count}, limit {MAX_USER_ATTACHMENTS})"
         )));
     }
+    let mut recordings = 0;
     let mut image_count: usize = 0;
     let mut image_bytes: usize = 0;
     let mut total_bytes: usize = 0;
@@ -770,6 +937,29 @@ pub(super) fn validate_parts(
                 })?;
                 *media_type = PDF_MEDIA_TYPE.to_owned();
                 *name = Some(sanitize_document_name(name.as_deref()));
+            }
+            MessagePart::Recording {
+                media_type,
+                data,
+                name,
+            } => {
+                use opencode_core::recording::{
+                    sanitize_recording_name, validate_recording_payload, MAX_MESSAGE_RECORDINGS,
+                };
+                if role != Role::User {
+                    return Err(invalid(format!("message {position} has an invalid recording attachment: only user messages can contain recordings")));
+                }
+                recordings += 1;
+                if recordings > MAX_MESSAGE_RECORDINGS {
+                    return Err(invalid(format!("message {position} has too many recordings ({recordings}, limit {MAX_MESSAGE_RECORDINGS})")));
+                }
+                *media_type = media_type.trim().to_ascii_lowercase();
+                total_bytes += validate_recording_payload(media_type, data).map_err(|error| {
+                    invalid(format!(
+                        "message {position} has an invalid recording attachment: {error}"
+                    ))
+                })?;
+                *name = Some(sanitize_recording_name(media_type, name.as_deref()));
             }
             MessagePart::ToolCall { call_id, name, .. } => {
                 validate_identifier(position, "tool call id", call_id)?;
@@ -999,6 +1189,7 @@ mod tests {
         );
         repo.append_message(&message).unwrap();
         assert_eq!(repo.load_messages(session.id).unwrap(), vec![message]);
+        let session = repo.get_session(session.id).unwrap().unwrap();
         let export = export_session_json(&repo, &session).unwrap();
         let (sanitized, count) = export_sanitized_session_json(&repo, &session).unwrap();
         assert_eq!(count, 1);
@@ -1043,5 +1234,85 @@ mod tests {
             error.to_string().contains("files are too large together"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn recording_output_rechecks_the_chosen_directory_and_never_replaces_a_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("selected");
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("archive.json");
+        for bad in [
+            "-",
+            "movie.webm",
+            "stream:webm.json",
+            "archive.json/",
+            "archive\n.json",
+        ] {
+            assert!(
+                RecordingTarget::select(&folder.join(bad)).is_err(),
+                "{bad:?}"
+            );
+        }
+        let race = RecordingTarget::select(&path).unwrap();
+        std::fs::write(&path, b"existing").unwrap();
+        assert!(race.write_new(b"other").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = folder.join("link.json");
+            symlink(&path, &link).unwrap();
+            assert!(RecordingTarget::select(&link).is_err());
+            let dangling = folder.join("missing.json");
+            symlink(folder.join("no-file"), &dangling).unwrap();
+            assert!(RecordingTarget::select(&dangling).is_err());
+            let alias = temp.path().join("redirect");
+            symlink(&folder, &alias).unwrap();
+            assert!(RecordingTarget::select(&alias.join("new.json")).is_err());
+            let moved = RecordingTarget::select(&folder.join("new.json")).unwrap();
+            let old = temp.path().join("old");
+            std::fs::rename(&folder, &old).unwrap();
+            std::fs::create_dir(&folder).unwrap();
+            assert!(moved.write_new(b"blocked").is_err());
+            assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+            assert!(!old.join("new.json").exists());
+        }
+    }
+
+    #[test]
+    fn recording_exports_bind_the_exact_row_and_limit_serialized_output() {
+        let db = SqliteRepository::open_in_memory().unwrap();
+        let row = db
+            .create_session(&NewSession::new("workspace", "model"))
+            .unwrap();
+        let clip = MessagePart::recording(
+            "audio/wav",
+            encode_base64(crate::cli::attachments::recording_fixture::WAVE),
+            Some("a.wav".into()),
+        );
+        db.append_message(&Message::new(row.id, Role::User, vec![clip], 100))
+            .unwrap();
+        let current = db.get_session(row.id).unwrap().unwrap();
+        let stale = SessionRecord {
+            title: "stale".into(),
+            ..current.clone()
+        };
+        assert!(
+            matches!(export_history(&db,&stale,true),Err(TransferError::Invalid(error)) if error==EXPORT_CHANGED)
+        );
+        assert!(
+            matches!(export_session_json(&db,&current),Err(TransferError::Invalid(error)) if error==RECORDING_CHOICE)
+        );
+        assert_eq!(
+            export_history(&db, &current, true).unwrap().messages.len(),
+            1
+        );
+        let mut body = RecordingBuffer::default();
+        body.0.resize(MAX_SESSION_IMPORT_BYTES - 1, 0);
+        assert!(std::io::Write::write_all(&mut body, b"XX").is_err());
+        assert_eq!(body.0.len(), MAX_SESSION_IMPORT_BYTES - 1);
+        std::io::Write::write_all(&mut body, b"\n").unwrap();
+        assert!(std::io::Write::write_all(&mut body, b"\n").is_err());
     }
 }

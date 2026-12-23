@@ -843,7 +843,9 @@ impl AppState {
             if let Some(effects) = self.typed_fork() {
                 return effects;
             }
-            if let Some(effects) = self.submit_file_command() {
+            if let Some(effects) = self
+                .submit_file_command(key.kind == KeyEventKind::Press && key.modifiers.is_empty())
+            {
                 return effects;
             }
             if self.composer.is_empty() && !self.has_files() {
@@ -890,6 +892,13 @@ impl AppState {
                     self.stream_reasoning = None;
                     return vec![Effect::SendCommand(invocation)];
                 }
+            }
+            if self.pending_files.has_recordings() {
+                return if key.kind == KeyEventKind::Press && key.modifiers.is_empty() {
+                    self.submit_recordings()
+                } else {
+                    Vec::new()
+                };
             }
             return self
                 .take_direct_prompt()
@@ -3087,6 +3096,7 @@ mod tests {
                     retired_replacement: None,
                     input_media: None,
                     supports_tools: None,
+                    release: None,
                     edit_tools: None,
                     supports_caching: false,
                     input_cost_per_mtok: 0.0,
@@ -3102,6 +3112,7 @@ mod tests {
                     retired_replacement: None,
                     input_media: None,
                     supports_tools: None,
+                    release: None,
                     edit_tools: None,
                     supports_caching: false,
                     input_cost_per_mtok: 0.0,

@@ -234,3 +234,41 @@ async fn markdown_export_ipc_requires_original_workspace_and_creation_time() {
     runtime.shutdown().await;
     provider.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn markdown_export_keeps_recording_turns_in_order_without_metadata() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _) = start_runtime(&fixture).await;
+    let workspace = runtime.bootstrap().await.unwrap().workspace_path;
+    let (db, row) = transcript(&fixture, &workspace, "First");
+    let audio = MessagePart::recording("audio/wav", "private", Some("private.wav".into()));
+    db.append_message(&Message::new(
+        row.id,
+        Role::User,
+        vec![audio.clone(), audio.clone()],
+        2,
+    ))
+    .unwrap();
+    db.append_message(&Message::text(row.id, Role::Assistant, "Answer", 3))
+        .unwrap();
+    db.append_message(&Message::new(
+        row.id,
+        Role::User,
+        vec![audio, MessagePart::text("Follow up")],
+        4,
+    ))
+    .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("conversation.md");
+    let out = path.clone();
+    save(&runtime, row.id, workspace, row.created_at, move || {
+        Ok(Some(out))
+    })
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(path).unwrap(),
+        "# TruongCode transcript\n\n## You\n\n    First\n\n## You\n\n    [Attachment omitted]\n\n## Assistant\n\n    Answer\n\n## You\n\n    Follow up\n");
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}

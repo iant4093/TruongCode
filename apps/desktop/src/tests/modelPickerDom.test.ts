@@ -601,6 +601,27 @@ it('keeps the focused star across scrolling and retires a reassigned catalog rou
   expect(select).toHaveBeenCalledExactlyOnceWith(selected);
 });
 
+it('reserves a third line for recording conflicts on releases without explicit media support', () => {
+  const all = bigCatalog(260).map((item) => ({
+    ...item, release: { name: 'Star Light', family: 'night-sky', released: '2026-03-17' },
+  }));
+  const props = { models: all, currentModelId: all[0].id, favouriteIds: [] };
+  show(props);
+  expect(option(all[0].id).style.height).toBe('44px');
+  show({ ...props, staged: { images: [], documents: 0, encodedBytes: 0, recordings: ['audio/mpeg'] } });
+  expect(option(all[0].id).style.height).toBe('60px');
+  expect(option(all[0].id).textContent).toContain('Audio is unsupported.');
+  expect(option(all[1].id).style.top).toBe('60px');
+  type('night-sky');
+  key('End');
+  expect(active()).toBe(all[259].id);
+  expect(mounted()).toBeLessThan(20);
+  expect(option(all[259].id).style.top).toBe(259 * 60 + 'px');
+  expect(details().querySelector('time')?.dateTime).toBe('2026-03-17');
+  show(props);
+  expect(option(all[0].id).style.height).toBe('44px');
+});
+
 it('keeps the full list in reading mode and restores the cursor across model folds and mode changes', () => {
   const all = bigCatalog(192);
   const props = { models: all, currentModelId: all[191].id, favouriteIds: [] };
@@ -630,6 +651,54 @@ it('keeps the full list in reading mode and restores the cursor across model fol
   expect(option(all[0].id).style.height).toBe('');
   expect(star).not.toHaveBeenCalled();
   expect(select).not.toHaveBeenCalled();
+});
+
+it('shows release details while keeping equal published names on separate actionable routes', () => {
+  const release = { name: 'Nébuleuse 3.2', released: '2024-02-29', family: 'night-sky' };
+  const first = { ...exact, id: 'opaque-first', release };
+  const second = { ...first, id: 'opaque-second', release: { ...release, released: '2025-10-02' } };
+  const named = { ...exact, id: 'night-sky' };
+  show({ models: [first, second, named], currentModelId: first.id, favouriteIds: [second.id] });
+  type('3.2 NÉBULEUSE');
+  expect(active()).toBe(first.id);
+  expect(option(first.id).querySelector('.model-picker-row-name')?.textContent).toBe(release.name);
+  expect(option(first.id).getAttribute('aria-label')).toBe(release.name + ' — OpenAI');
+  expect(option(first.id).getAttribute('aria-description')).toContain(first.id);
+  expect(option(second.id).getAttribute('aria-description')).toContain(second.id);
+  expect(option(first.id).querySelector('button')?.getAttribute('aria-label')).toContain(first.id);
+  expect(option(second.id).querySelector('button')?.getAttribute('aria-label')).toContain(second.id);
+  expect(details().textContent).toContain('Familynight-sky');
+  expect(details().querySelector('time')?.dateTime).toBe('2024-02-29');
+  expect(details().querySelector('.model-details-id')?.textContent).toBe(first.id);
+  key('Home');
+  expect(active()).toBe(second.id);
+  expect(details().querySelector('time')?.textContent).toBe('2025-10-02');
+  key('f', { ctrlKey: true });
+  expect(star).toHaveBeenCalledExactlyOnceWith(second.id);
+  type('night-sky');
+  expect(active()).toBe(named.id);
+  expect(details().querySelector('time')).toBeNull();
+  expect(details().textContent).not.toContain('Family');
+  key('Enter');
+  expect(select).toHaveBeenCalledExactlyOnceWith(named.id);
+});
+
+it('never redirects a lost release match to a different provider and honors a fresh query', () => {
+  const release = { name: '星雲 2', released: '2025-05-15', family: '蒼穹' };
+  const a = { ...exact, release };
+  const b = { ...alias, release };
+  show({ models: [a, b] });
+  type('蒼穹');
+  expect(active()).toBe(a.id);
+  expect(details().textContent).toContain('星雲 2');
+  show({ models: [{ ...a, release: undefined }, b] });
+  expect(active()).toBeUndefined();
+  key('Enter');
+  expect(select).not.toHaveBeenCalled();
+  type('星雲');
+  expect(active()).toBe(b.id);
+  key('Enter');
+  expect(select).toHaveBeenCalledExactlyOnceWith(b.id);
 });
 
 it('keeps the active model name short and exposes route, state and capability details separately', () => {

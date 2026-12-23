@@ -500,6 +500,7 @@ fn help_and_parse_cover_every_new_subcommand() {
         Some(CliCommand::Export(ExportArgs {
             pick: false,
             sanitize: false,
+            include_recordings: false,
             session_flag: None,
             session: Some(session_id),
             output: Some(PathBuf::from("session.json")),
@@ -3305,4 +3306,234 @@ max_output=512
             "{ids:?}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recording_session_transfer_preserves_order_and_search_never_sees_payloads_or_directories()
+{
+    let env = CliEnv::new();
+    let path = env.root.path().join("recording.json");
+    let file = path.to_string_lossy();
+    let data=encode_base64(b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x02\0\0\0\0\0");
+    let clip=encode_base64(b"\x1A\x45\xDF\xA3\x87\x42\x82\x84webm\x18\x53\x80\x67\xff\x16\x54\xae\x6b\x85\xae\x83\x83\x81\x01\x1f\x43\xb6\x75\x81\x00");
+    let audio = json!({"type":"recording","media_type":"audio/wav","name":"../PRIVATE_PATH/meeting.wav","data":data});
+    let pdf = json!({"type":"document","media_type":"application/pdf","name":"notes.pdf","data":"JVBERi0xLjcK"});
+    let video = json!({"type":"recording","media_type":"video/webm","name":"https://PRIVATE_PATH/clip?token=never","data":clip});
+    let mut payload = json!({"session":{"title":"Discussion"},"messages":[{"role":"user","parts":[audio,pdf,video,{"type":"text","text":"inspect"}]}]});
+    std::fs::write(&path, payload.to_string()).unwrap();
+    let imported = env.run_json(&["import", &file, "--json"], &[]).await;
+    let id = imported["session_id"].as_str().unwrap();
+    let destination = env.root.path().join("PRIVATE_EXPORT.json");
+    let output = destination.to_str().unwrap();
+    for args in [
+        vec!["export"],
+        vec!["export", id, "--json"],
+        vec!["export", "--session", id, "-o", output],
+        vec!["session", "export", "--session", id, "--json"],
+    ] {
+        let result = env.run(&args, &[]).await;
+        assert_clean_failure(&result, "ordinary recording export", "--include-recordings");
+        for hidden in [
+            &data[..],
+            &clip,
+            "PRIVATE_EXPORT",
+            "Discussion",
+            "inspect",
+            "meeting.wav",
+        ] {
+            assert!(!stderr_of(&result).contains(hidden));
+        }
+        assert!(!destination.exists());
+    }
+    let implicit = env
+        .run(&["export", "--include-recordings", "-o", output], &[])
+        .await;
+    assert_clean_failure(&implicit, "implicit recording export", "session ID");
+    assert!(!destination.exists());
+    let summary = env.run_json(&["export", id, "--sanitize"], &[]).await;
+    assert_eq!(
+        summary["messages"][0]["parts"][0],
+        json!({"type":"recording"})
+    );
+    for hidden in [
+        &data[..],
+        &clip,
+        "Discussion",
+        "inspect",
+        "meeting.wav",
+        "video.webm",
+    ] {
+        assert!(!summary.to_string().contains(hidden));
+    }
+    let flags = [
+        "export",
+        "--session",
+        id,
+        "--include-recordings",
+        "-o",
+        output,
+        "--json",
+    ];
+    let status = env.run_json(&flags, &[]).await;
+    let saved = std::fs::read(&destination).unwrap();
+    assert_eq!(
+        status,
+        json!({"recordings":true,"messages":1,"bytes":saved.len()})
+    );
+    assert_eq!(saved.last(), Some(&b'\n'));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            destination.metadata().unwrap().permissions().mode() & 0o077,
+            0
+        );
+    }
+    let duplicate = env.run(&flags, &[]).await;
+    assert_clean_failure(&duplicate, "existing recording backup", "new local .json");
+    assert!(!stderr_of(&duplicate).contains("PRIVATE_EXPORT"));
+    assert_eq!(std::fs::read(&destination).unwrap(), saved);
+    let exported: Value = serde_json::from_slice(&saved).unwrap();
+    let restored = CliEnv::new();
+    let reimported = restored.run_json(&["import", output, "--json"], &[]).await;
+    let restored_id = reimported["session_id"].as_str().unwrap().parse().unwrap();
+    let rows = restored
+        .open_repository()
+        .load_messages(restored_id)
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        serde_json::to_value(&rows[0].parts).unwrap(),
+        exported["messages"][0]["parts"]
+    );
+    payload["messages"][0]["parts"][0]["name"] = json!("meeting.wav");
+    payload["messages"][0]["parts"][2]["name"] = json!("video.webm");
+    assert_eq!(
+        exported["messages"][0]["parts"],
+        payload["messages"][0]["parts"]
+    );
+    for query in ["meeting.wav", "video.webm"] {
+        let hits = env
+            .run_json(&["sessions", "--search", query, "--json"], &[])
+            .await;
+        assert_eq!(hits[0]["id"], json!(id));
+        assert_eq!(hits[0]["message_matches"], json!(1));
+        assert!(hits[0]["snippets"].to_string().contains(query));
+        assert!(!hits.to_string().contains("PRIVATE_PATH"));
+    }
+    for query in ["PRIVATE_PATH", "UklGR", "GkXf", "token=never"] {
+        assert_eq!(
+            env.run_json(&["sessions", "--search", query, "--json"], &[])
+                .await,
+            json!([])
+        );
+    }
+    let mut wrong = video.clone();
+    wrong["data"] = json!(data);
+    let mut bad = audio.clone();
+    bad["data"] = json!("data:audio/wav;base64,never");
+    for (role, parts, error) in [
+        ("assistant", json!([audio]), "only user messages"),
+        ("tool", json!([video]), "only user messages"),
+        ("user", json!([pdf, wrong]), "invalid recording attachment"),
+        ("user", json!([bad]), "invalid recording attachment"),
+        ("user", json!(vec![audio.clone(); 5]), "too many recordings"),
+        (
+            "user",
+            json!([pdf, pdf, pdf, pdf, pdf, pdf, pdf, video, audio]),
+            "too many attachments",
+        ),
+    ] {
+        payload["messages"][0] = json!({"role":role,"parts":parts});
+        std::fs::write(&path, payload.to_string()).unwrap();
+        let result = env.run(&["import", &file], &[]).await;
+        assert_clean_failure(&result, "recording import", error);
+        for hidden in [
+            &data[..],
+            &clip,
+            "PRIVATE_PATH",
+            "token=never",
+            "data:audio/wav",
+        ] {
+            assert!(!stderr_of(&result).contains(hidden));
+            assert!(!stdout_of(&result).contains(hidden));
+        }
+    }
+    assert_eq!(env.open_repository().list_sessions().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recording_export_requires_exact_scope_and_valid_media() {
+    let env = CliEnv::new();
+    for args in [
+        vec!["export", "--include-recordings", "--pick"],
+        vec![
+            "export",
+            "--include-recordings",
+            "--pick",
+            "--sanitize",
+            "-o",
+            "out.json",
+        ],
+        vec![
+            "export",
+            "--include-recordings",
+            "--session",
+            "a027bd38-cb77-4422-87a8-5aa7cba5d2dd",
+        ],
+    ] {
+        assert!(Cli::try_parse_from(std::iter::once("opencode-rs").chain(args)).is_err());
+    }
+    let ordinary = env.seed_session("PRIVATE_TITLE", "model");
+    let other = env.seed_session_in("PRIVATE_TITLE", "model", "other-workspace");
+    let broken = env.seed_session("PRIVATE_TITLE", "model");
+    env.seed_message(
+        broken.id,
+        Role::User,
+        vec![MessagePart::recording(
+            "video/webm",
+            "PRIVATE_BYTES",
+            Some("PRIVATE_NAME.webm".into()),
+        )],
+        10,
+    );
+    let target = env.workspace.join("private-export.json");
+    for (id, error) in [
+        (ordinary.id, "has no recordings"),
+        (other.id, "current workspace"),
+        (broken.id, "stored attachment is invalid"),
+    ] {
+        let result = env
+            .run(
+                &[
+                    "export",
+                    &id.to_string(),
+                    "--include-recordings",
+                    "-o",
+                    "private-export.json",
+                ],
+                &[],
+            )
+            .await;
+        assert_clean_failure(&result, "invalid recording export", error);
+        assert!(!stderr_of(&result).contains("PRIVATE"));
+        assert!(!target.exists());
+    }
+    assert_clean_failure(
+        &env.run(
+            &[
+                "export",
+                "--include-recordings",
+                "--pick",
+                "-o",
+                "private-export.json",
+            ],
+            &[],
+        )
+        .await,
+        "non-interactive recording export",
+        "needs interactive",
+    );
+    assert!(!target.exists());
+    assert_eq!(std::fs::read_dir(&env.workspace).unwrap().count(), 0);
 }

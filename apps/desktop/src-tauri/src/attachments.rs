@@ -1,8 +1,9 @@
-//! Chat attachment validation and native file reading (T34 images, T115 PDFs).
+//! Chat attachment validation and native reads for images, PDFs and recordings.
 //!
 //! The desktop host never trusts the WebView: every attachment is re-validated
 //! here before it becomes a [`MessagePart::Image`](opencode_core::message::MessagePart::Image)
-//! or [`MessagePart::Document`](opencode_core::message::MessagePart::Document)
+//! and [`MessagePart::Document`](opencode_core::message::MessagePart::Document)
+//! or [`MessagePart::Recording`](opencode_core::message::MessagePart::Recording)
 //! on the persisted user message. The rules are deliberately small and
 //! explicit:
 //!
@@ -16,6 +17,8 @@
 //! * PDFs are `application/pdf` only: strict padded base64, `%PDF-` magic in
 //!   the leading 1024 bytes, at most [`MAX_PDF_BYTES`] per PDF (T115; rules
 //!   live in [`opencode_core::document`]);
+//! * recordings reuse the core container, per-message and byte limits,
+//!   and never launch a player or external helper;
 //! * all attachments together are capped at [`MAX_TOTAL_ATTACHMENT_BYTES`]
 //!   (20 MiB raw, so a maximum-size message still fits the 32 MiB session
 //!   export/import cap);
@@ -47,6 +50,7 @@ use opencode_core::document::{
 use serde::{Deserialize, Serialize};
 
 pub(crate) mod context;
+pub(crate) mod recording;
 
 /// Maximum number of attachments accepted on one user message.
 pub const MAX_ATTACHMENTS: usize = MAX_MESSAGE_ATTACHMENTS;
@@ -58,7 +62,7 @@ pub const MAX_IMAGE_BYTES: usize = MAX_MESSAGE_IMAGE_BYTES;
 pub const MAX_TOTAL_IMAGE_BYTES: usize = MAX_MESSAGE_TOTAL_IMAGE_BYTES;
 /// Maximum raw (decoded) bytes for one PDF document: 16 MiB (T115).
 pub const MAX_PDF_BYTES: usize = MAX_DOCUMENT_BYTES;
-/// Maximum raw (decoded) bytes for images + PDFs on one message: 20 MiB (T115).
+/// Maximum raw (decoded) bytes for all attachments on one message: 20 MiB.
 pub const MAX_TOTAL_ATTACHMENT_BYTES: usize = MAX_MESSAGE_TOTAL_ATTACHMENT_BYTES;
 /// Allowed MIME types, in display order.
 pub const ALLOWED_IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
@@ -70,8 +74,8 @@ const MAX_ENCODED_IMAGE_LEN: usize = MAX_IMAGE_BYTES.div_ceil(3) * 4;
 
 /// Short user-facing validation messages (shared with the composer toasts).
 pub const ERR_IMAGE_TYPE: &str = "Only PNG, JPEG, WebP or GIF images.";
-/// Unsupported non-image attachment type (T115 adds PDFs to the accepted set).
-pub const ERR_ATTACHMENT_TYPE: &str = "Only PNG, JPEG, WebP, GIF images or PDF documents.";
+/// Unsupported non-image attachment type.
+pub const ERR_ATTACHMENT_TYPE: &str = "Choose a supported image, PDF, audio or video file.";
 pub const ERR_IMAGE_TOO_LARGE: &str = "Image is too large (max 8 MB).";
 pub const ERR_PDF_TOO_LARGE: &str = "PDF is too large (max 16 MB).";
 pub const ERR_TOO_MANY_IMAGES: &str = "You can attach up to 4 images.";
@@ -121,7 +125,7 @@ fn pdf_error(error: DocumentError) -> String {
     }
 }
 
-/// Validate media only. Session import must never treat text as an image or PDF.
+/// Validate media only. Session import must never treat text as binary media.
 ///
 /// An empty slice is valid and returns an empty vector (text-only sends are
 /// unchanged). Every error is a short, clean user-facing string. Borrowed
@@ -151,6 +155,7 @@ fn validate_media(
     }
     let mut attachments = Vec::with_capacity(inputs.len());
     let mut image_count: usize = 0;
+    let mut recordings = 0;
     let mut image_bytes: usize = 0;
     let mut total_bytes = context_bytes;
     for input in inputs {
@@ -168,6 +173,19 @@ fn validate_media(
                 data: input.data,
                 name: Some(name),
             }));
+            continue;
+        }
+        if media_type.starts_with("audio/") || media_type.starts_with("video/") {
+            recordings += 1;
+            if recordings > opencode_core::recording::MAX_MESSAGE_RECORDINGS {
+                return Err(recording::TOO_MANY.into());
+            }
+            let (part, size) = recording::validate(&media_type, input)?;
+            total_bytes = total_bytes.saturating_add(size);
+            if total_bytes > MAX_TOTAL_ATTACHMENT_BYTES {
+                return Err(ERR_ATTACHMENTS_TOO_LARGE.into());
+            }
+            attachments.push(part);
             continue;
         }
         if !ALLOWED_IMAGE_TYPES.contains(&media_type.as_str()) {
@@ -543,7 +561,7 @@ mod tests {
             .iter()
             .filter_map(|attachment| match attachment {
                 UserAttachment::Image(image) => Some(image),
-                UserAttachment::Document(_) => None,
+                UserAttachment::Document(_) | UserAttachment::Recording(_) => None,
             })
             .collect()
     }
@@ -553,7 +571,7 @@ mod tests {
             .iter()
             .filter_map(|attachment| match attachment {
                 UserAttachment::Document(document) => Some(document),
-                UserAttachment::Image(_) => None,
+                UserAttachment::Image(_) | UserAttachment::Recording(_) => None,
             })
             .collect()
     }

@@ -14,13 +14,13 @@
 //! opencode-rs session archive <uuid> [--json]
 //! opencode-rs session unarchive <uuid> [--json]
 //! opencode-rs session delete <uuid> --yes [--json]
-//! opencode-rs session export [session | --pick] [-o <file>] [--json]
+//! opencode-rs session export [session | --pick] [-o <file>] [--include-recordings] [--json]
 //! opencode-rs session import <file> [--json]
 //! opencode-rs worktree list [--json]
 //! opencode-rs stats [--days <n> | --year <yyyy> | --all] [--all-projects] [--full] [--json]
 //! opencode-rs undo [--session <uuid>] [--json]
 //! opencode-rs redo [--session <uuid>] [--json]
-//! opencode-rs export [session | --pick] [-o <file>] [--json]
+//! opencode-rs export [session | --pick] [-o <file>] [--include-recordings] [--json]
 //! opencode-rs import <file> [--json]
 //! opencode-rs review [session] [--source session|uncommitted|branch] [--base <ref>] [--json]
 //! opencode-rs mcp list [--json]
@@ -294,13 +294,15 @@ pub struct RunArgs {
     /// Run opencode-rs references to list configured names.
     #[arg(long = "reference", value_name = "NAME[/PATH]")]
     pub references: Vec<String>,
-    /// Attach UTF-8 text, PNG, JPEG, WebP, GIF or PDF files. May be repeated.
+    /// Attach UTF-8 text, PNG, JPEG, WebP, GIF, PDF, audio or video. May be repeated.
     /// A directory attaches only its immediate, non-hidden file and folder
     /// names. Text and lists share the --context-file budget and precede media.
     ///
     /// Files are sent to the provider and stored in session history. Up to 8
     /// files (20 MiB total), including up to 4 images (8 MiB each, 16 MiB
-    /// combined). Each PDF may be up to 16 MiB.
+    /// combined). Each PDF may be up to 16 MiB. Up to 4 recordings, 16 MiB
+    /// each, on supported direct routes only. Audio supports WAV, MP3, M4A,
+    /// OGG, FLAC and WebM. Video supports MP4, MOV and WebM.
     #[arg(short = 'f', long = "file", value_name = "PATH")]
     pub files: Vec<PathBuf>,
     /// Continue the most recently updated unarchived top-level session in this workspace.
@@ -407,7 +409,7 @@ pub struct UndoArgs {
     pub json: bool,
 }
 
-/// `opencode-rs export [session | --pick] [-o <file>] [--json]`.
+/// `opencode-rs export [session | --pick] [-o <file>] [--include-recordings] [--json]`.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct ExportArgs {
     /// Session UUID to export (default: the most recently updated session in
@@ -425,6 +427,10 @@ pub struct ExportArgs {
     /// This summary cannot be imported as a conversation.
     #[arg(long)]
     pub sanitize: bool,
+    /// Save a full chat containing audio or video, including the recording bytes.
+    /// Select a session UUID or --pick in this workspace and a new local .json output.
+    #[arg(long, requires = "output", conflicts_with = "sanitize")]
+    pub include_recordings: bool,
     /// Write the export atomically to this file instead of stdout.
     #[arg(short = 'o', long = "output", value_name = "FILE")]
     pub output: Option<PathBuf>,
@@ -1291,6 +1297,17 @@ async fn run_with_runtime(
         let name = candidate.as_deref().unwrap_or("build");
         if !attachments.is_empty() {
             let model = runtime.effective_model_for_agent(name);
+            if attachments
+                .iter()
+                .any(|file| matches!(file, UserAttachment::Recording(_)))
+                && (model_note.is_some()
+                    || runtime
+                        .exact_primary_model(name)
+                        .is_none_or(|selected| selected.id != model.id)
+                    || args.model.is_some() && model.id != runtime.model.id)
+            {
+                return Err(CliError::Message("Recording input requires the selected agent and model. Resolve model overrides or fallback first.".into()));
+            }
             opencode_core::agent::validate_model_attachments(&model, &attachments)
                 .map_err(|error| CliError::Message(error.to_string()))?;
             if model.input_media.as_ref().and_then(|rules| rules.pdf)
@@ -2212,6 +2229,24 @@ fn explicit_or_latest_export(
 }
 
 async fn export_command(args: ExportArgs) -> Result<i32, CliError> {
+    // Resolve the exact file before entering an interactive picker. The
+    // private recording path never returns payload bytes to stdout.
+    let recording_target = if args.include_recordings {
+        let path = args
+            .output
+            .as_deref()
+            .filter(|_| {
+                !args.sanitize && (args.pick || args.session.or(args.session_flag).is_some())
+            })
+            .ok_or_else(|| {
+                CliError::Message(
+                    "Use --include-recordings with a session ID or --pick and -o NEW.json.".into(),
+                )
+            })?;
+        Some(transfer::RecordingTarget::select(path)?)
+    } else {
+        None
+    };
     let workspace_root = runtime::current_workspace_root()?;
     let workspace_key = opencode_core::normalize_path(&workspace_root);
     let paths = runtime::config_paths(&workspace_root)?;
@@ -2223,19 +2258,30 @@ async fn export_command(args: ExportArgs) -> Result<i32, CliError> {
     } else {
         explicit_or_latest_export(&args, &paths, &workspace_key)?
     };
-    let (payload, sanitized_count) = if args.sanitize {
-        let (summary, count) = transfer::export_sanitized_session_json(&repository, &session)?;
-        (summary, Some(count))
+    if let Some(target) = recording_target {
+        if session.workspace_path != workspace_key {
+            return Err(CliError::Message(
+                "Select a chat in the current workspace to save recordings.".into(),
+            ));
+        }
+        let (messages, bytes) = target.save(repository, &session)?;
+        if args.json {
+            println!(
+                "{}",
+                serde_json::json!({"recordings":true, "messages":messages, "bytes":bytes})
+            );
+        } else {
+            println!("Saved the full chat including recordings ({messages} messages).");
+        }
+        return Ok(EXIT_SUCCESS);
+    }
+    let (payload, message_count) = if args.sanitize {
+        transfer::export_sanitized_session_json(&repository, &session)?
     } else {
-        (transfer::export_session_json(&repository, &session)?, None)
+        transfer::ordinary_session_json(&repository, &session)?
     };
     // A picker keeps one SQLite read snapshot through the final read.
     // Release it before writing, in case a downstream process is slow.
-    let file_count = if args.output.is_some() && sanitized_count.is_none() {
-        repository.load_messages(session.id)?.len()
-    } else {
-        0
-    };
     drop(repository);
     match &args.output {
         None => {
@@ -2245,7 +2291,7 @@ async fn export_command(args: ExportArgs) -> Result<i32, CliError> {
         }
         Some(path) => {
             transfer::write_export_atomic(path, &payload)?;
-            if let Some(message_count) = sanitized_count {
+            if args.sanitize {
                 if args.json {
                     println!(
                         "{}",
@@ -2256,7 +2302,6 @@ async fn export_command(args: ExportArgs) -> Result<i32, CliError> {
                 }
                 return Ok(EXIT_SUCCESS);
             }
-            let message_count = file_count;
             if args.pick && !args.json {
                 println!("Exported the selected session ({message_count} messages).");
             } else if args.json {

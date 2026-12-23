@@ -2,13 +2,15 @@
 //! projection of the catalog, never a provider configuration or secret.
 use super::{child_models::CatalogModels, decisions};
 use async_trait::async_trait;
+use opencode_core::model::{ModelCatalog, ModelRelease};
 use opencode_core::{
     agent::MAX_TOOL_OUTPUT_BYTES, ModelSpec, PermissionAction, Tool, ToolContext, ToolDefinition,
     ToolError, ToolOutput,
 };
+use opencode_integrations::config::model_pricing_known;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 pub(super) const NAME: &str = "models";
 
@@ -35,12 +37,43 @@ struct Search {
     provider: Option<String>,
     #[serde(rename = "type")]
     kind: Kind,
-    // Local catalog entries are independently selectable. No family or
-    // version dates are inferred from the spelling of a model ID.
-    #[serde(rename = "all")]
-    _all: bool,
+    all: bool,
     offset: usize,
     limit: Option<usize>,
+}
+
+// Match the bundled provider labels used by desktop onboarding and the
+// picker. Custom catalog keys remain literal, including punctuation.
+fn provider_name(provider: &str) -> &str {
+    match provider {
+        "anthropic" => "Anthropic",
+        "openai" => "OpenAI",
+        "meta" => "Meta",
+        "google" => "Google",
+        "deepseek" => "DeepSeek",
+        "mistral" => "Mistral",
+        "xai" => "xAI",
+        "openrouter" => "OpenRouter",
+        "opencode" => "OpenCode",
+        "groq" => "Groq",
+        "togetherai" => "Together AI",
+        "fireworks" => "Fireworks AI",
+        "cerebras" => "Cerebras",
+        "vercel" => "Vercel AI Gateway",
+        _ => provider,
+    }
+}
+
+struct Entry<'a> {
+    reference: String,
+    model: &'a ModelSpec,
+    release: Option<&'a ModelRelease>,
+}
+
+impl Entry<'_> {
+    fn day(&self) -> Option<&str> {
+        self.release.map(|release| release.released.as_str())
+    }
 }
 
 impl Search {
@@ -53,26 +86,36 @@ impl Search {
             || input.limit.is_some_and(|n| !(1..=100).contains(&n))
             || input.provider.as_ref().is_some_and(|p| {
                 p.is_empty()
+                    || p.trim() != p
                     || p.len() > 256
                     || !p
                         .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"_.-~:+".contains(&b))
+                        .all(|b| b.is_ascii_alphanumeric() || b"_.-~:+ ".contains(&b))
             })
         {
             return Err(ToolError::InvalidArguments(
-                "Invalid arguments: use a short single-line query, an exact provider ID and limit 1–100.".into()));
+                "Invalid arguments: use a short single-line query, an exact provider ID or name and limit 1–100.".into()));
         }
         Ok(input)
     }
 
-    fn page(
+    fn page<'a>(
         &self,
-        routes: Vec<(String, &ModelSpec)>,
+        routes: Vec<(String, &'a ModelSpec)>,
         classify: bool,
+        catalog: &'a ModelCatalog,
+        own: &str,
     ) -> Result<ToolOutput, ToolError> {
-        let terms = self.query.to_ascii_lowercase();
+        // Only exact local provider + ID pairs carry metadata. Do not
+        // borrow the upstream model's label for an alias or a gateway.
+        let releases: HashMap<_, _> = catalog
+            .models
+            .iter()
+            .filter_map(|m| Some(((m.provider.as_str(), m.id.as_str()), m.release.as_ref()?)))
+            .collect();
+        let terms = self.query.to_lowercase();
         let terms = terms.split_whitespace().collect::<Vec<_>>();
-        let matches = routes
+        let mut matches = routes
             .into_iter()
             .filter(|(_, model)| {
                 if self.kind == Kind::Decision
@@ -82,28 +125,77 @@ impl Search {
                 {
                     return false;
                 }
-                if self
-                    .provider
-                    .as_ref()
-                    .is_some_and(|p| !model.provider.eq_ignore_ascii_case(p))
-                {
+                if self.provider.as_ref().is_some_and(|p| {
+                    !model.provider.eq_ignore_ascii_case(p)
+                        && !provider_name(&model.provider).eq_ignore_ascii_case(p)
+                }) {
                     return false;
                 }
-                let qualified = format!("{}/{}", model.provider, model.id).to_ascii_lowercase();
-                terms.iter().all(|t| qualified.contains(t))
+                true
+            })
+            .filter_map(|(reference, model)| {
+                let release = releases
+                    .get(&(model.provider.as_str(), model.id.as_str()))
+                    .copied();
+                if !terms.is_empty() {
+                    let text = format!(
+                        "{}/{} {} {} {}",
+                        model.provider,
+                        model.id,
+                        provider_name(&model.provider),
+                        release.map_or("", |r| r.name.as_str()),
+                        release
+                            .and_then(|r| r.family.as_deref())
+                            .unwrap_or_default()
+                    )
+                    .to_lowercase();
+                    if !terms.iter().all(|t| text.contains(t)) {
+                        return None;
+                    }
+                }
+                Some(Entry {
+                    reference,
+                    model,
+                    release,
+                })
             })
             .collect::<Vec<_>>();
+        // The stable tie break is catalog order, including for undated
+        // entries. Apply family filtering before pagination and totals.
+        matches.sort_by(|a, b| {
+            (a.model.provider != own)
+                .cmp(&(b.model.provider != own))
+                .then_with(|| a.model.provider.cmp(&b.model.provider))
+                .then_with(|| b.day().cmp(&a.day()))
+        });
+        if !self.all && terms.is_empty() && self.kind == Kind::Chat {
+            let mut newest = HashMap::new();
+            matches.retain(|entry| {
+                let Some(release) = entry.release else {
+                    return true;
+                };
+                let Some(family) = release.family.as_deref() else {
+                    return true;
+                };
+                let day = release.released.as_str();
+                *newest
+                    .entry((entry.model.provider.as_str(), family))
+                    .or_insert(day)
+                    == day
+            });
+        }
         let total = matches.len();
         let offset = self.offset.min(total);
         let mut count = self.limit.unwrap_or(20).min(total - offset);
         loop {
             let mut providers: Vec<Value> = Vec::new();
-            for (reference, model) in &matches[offset..offset + count] {
+            for item in &matches[offset..offset + count] {
+                let model = item.model;
                 let entry = match self.kind {
-                    Kind::Chat => chat(reference, model),
+                    Kind::Chat => chat(item, catalog),
                     // Decision fees and capabilities are not chat pricing.
                     Kind::Decision => {
-                        json!({"id":reference,"name":model.id,"variants":[],"cost":null})
+                        json!({"id":item.reference,"name":model.id,"variants":[],"cost":null})
                     }
                 };
                 if let Some(Value::Array(existing)) = providers
@@ -113,7 +205,7 @@ impl Search {
                 {
                     existing.push(entry);
                 } else {
-                    providers.push(json!({"id":model.provider,"models":[entry]}));
+                    providers.push(json!({"id":model.provider,"name":provider_name(&model.provider),"models":[entry]}));
                 }
             }
             let next = (offset + count < total).then_some(offset + count);
@@ -135,19 +227,29 @@ impl Search {
     }
 }
 
-fn chat(reference: &str, model: &ModelSpec) -> Value {
-    let price = |cost: f64| (cost.is_finite() && cost > 0.0).then_some(cost);
+fn chat(item: &Entry<'_>, catalog: &ModelCatalog) -> Value {
+    let model = item.model;
+    let known = model_pricing_known(catalog, model);
+    let price = |cost: f64| known.then_some(cost);
     let variants = model
         .reasoning_efforts()
         .into_iter()
         .map(|e| e.as_str())
         .collect::<Vec<_>>();
-    json!({
-        "id":reference,"name":model.id,"variants":variants,
+    let mut row = json!({
+        "id":item.reference,"name":item.release.map_or(&model.id,|r| &r.name),"variants":variants,
+        "supports_tools":model.supports_tools,
         "context_window":model.context_window,"max_output":model.max_output,
         "input_media":model.input_media,
         "cost":{"input":price(model.input_cost_per_mtok),"output":price(model.output_cost_per_mtok)}
-    })
+    });
+    if let Some(release) = item.release {
+        row["released"] = json!(release.released);
+        if let Some(family) = &release.family {
+            row["family"] = json!(family);
+        }
+    }
+    row
 }
 
 #[async_trait]
@@ -159,10 +261,10 @@ impl Tool for Directory {
         ToolDefinition::new(NAME,
             "Look up configured chat or decision IDs for a user-requested model. Own provider first. Use returned IDs exactly. Chat variants are #suffixes. Cost is USD per million tokens, null means unknown. Page using next as offset. No model request is made.",
             json!({"type":"object","additionalProperties":false,"properties":{
-                "query":{"type":"string","maxLength":256,"description":"Space-separated terms matching the provider and model ID, in any order."},
-                "provider":{"type":"string","maxLength":256,"description":"Exact provider ID."},
+                "query":{"type":"string","maxLength":256,"description":"Space-separated terms matching provider, model ID, display name or family. Searches include older versions."},
+                "provider":{"type":"string","maxLength":256,"description":"Exact provider ID or display name."},
                 "type":{"type":"string","enum":["chat","decision"],"default":"chat"},
-                "all":{"type":"boolean","description":"Include all versions. Local catalogs list each configured version."},
+                "all":{"type":"boolean","description":"Include older releases. Browsing keeps the newest day per provider and family, including same-day siblings and all unversioned models."},
                 "offset":{"type":"integer","minimum":0,"default":0},
                 "limit":{"type":"integer","minimum":1,"maximum":100,"default":20}
             }}))
@@ -175,12 +277,20 @@ impl Tool for Directory {
     }
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let search = Search::parse(args)?;
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
         ctx.check_permission(PermissionAction::Subagent, "models")
             .await?;
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
-        search.page(self.routes.chat_routes(), self.classify)
+        let (catalog, own) = self.routes.directory_catalog();
+        let page = search.page(self.routes.chat_routes(), self.classify, catalog, own)?;
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        Ok(page)
     }
 }
 

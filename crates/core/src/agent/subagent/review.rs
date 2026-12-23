@@ -39,7 +39,9 @@ impl SubagentTool {
             return Ok(None);
         };
         if ctx.agent_mode!=AgentMode::Build || ctx.cancel.is_cancelled() ||
-           ![request.agent,&review.agent,&review.model_id,&route.provider,&route.model_id].into_iter().all(identifier)
+           ![request.agent,&review.agent,&route.provider].into_iter().all(identifier)
+           || !crate::agent::ChildModel::valid_route_id(&review.model_id)
+           || !crate::agent::ChildModel::valid_route_id(&route.model_id)
            || task.prompt.len()>4096 || task.prompt.chars().any(|c|
               (c.is_control() && !matches!(c,'\n'|'\t'|'\r')) || matches!(c,'\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}')){
             return Err(unavailable_thread());

@@ -18,7 +18,10 @@ const bridge = vi.hoisted(() => ({
 }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: (name: string, args?: unknown) => bridge.invoke(name, args) }));
 vi.mock('@tauri-apps/api/app', () => ({ getVersion: async () => '1.0.0' }));
-vi.mock('@tauri-apps/plugin-dialog', () => ({ open: async () => ['/fixture/document.pdf'] }));
+vi.mock('@tauri-apps/plugin-dialog', () => ({
+  open: async (options: { title?: string }) => options?.title === 'Attach audio or video'
+    ? ['/fixture/voice.mp3'] : ['/fixture/document.pdf'],
+}));
 vi.mock('../components/TerminalPanel', () => ({ TerminalPanel: () => null }));
 vi.mock('@tauri-apps/api/event', () => ({
   listen: async (name: string, receive: typeof bridge.event) => {
@@ -180,6 +183,190 @@ it('shows a native PDF picker hint and keeps a guarded attachment until removal'
   expect(send().disabled).toBe(false);
   expect(issue()).toBe('');
   expect(sent.length).toBe(0);
+});
+
+const voice = {
+  media_type: 'audio/mpeg', name: 'voice.mp3', size: 6, data: btoa('\xff\xfb\x90\x00\x01\x02'),
+} as const;
+const recordingCard = () => container.querySelector<HTMLElement>('[data-testid=composer-recording]');
+const enableRecordings = () => {
+  displayed = { ...displayed, models: [
+    basic, model({ id: 'audio', input_media: { recordings: 'audio' } }),
+    model({ id: 'video', input_media: { recordings: 'audio_video' } }),
+  ] };
+};
+async function chooseRecording() {
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
+  await click('.composer-plus');
+  const row = [...document.querySelectorAll<HTMLButtonElement>('.plus-menu-item')]
+    .find((button) => button.textContent?.includes('Attach audio or video'))!;
+  await act(async () => {
+    row.click();
+    await vi.dynamicImportSettled();
+  });
+}
+
+it('keeps the selected draft range, checks model changes, never queues and sends only the selected audio', async () => {
+  enableRecordings();
+  const original = bridge.invoke;
+  let correct = false;
+  bridge.invoke = async (name, args) => {
+    if (name === 'read_recording_attachment') return voice;
+    if (name === 'send_prompt') {
+      const payload = args as { attachments: { data: string; name: string; media_type: string }[] };
+      const file = payload.attachments[0];
+      correct = payload.attachments.length === 1 && Object.keys(file).length === 3 &&
+        file.media_type === voice.media_type && file.name === voice.name && file.data === voice.data;
+    }
+    return original(name, args);
+  };
+  await mount();
+  await type('Tell me about this');
+  input().focus();
+  input().setSelectionRange(5, 7);
+  await chooseRecording();
+  expect(recordingCard()?.textContent).toContain('voice.mp3');
+  expect(recordingCard()?.textContent).toContain('Audio');
+  expect([input().selectionStart, input().selectionEnd]).toEqual([5, 7]);
+  expect(send().disabled).toBe(true);
+  expect(issue()).toContain('Audio is unsupported');
+  await enter();
+  await enter(true);
+  expect(sent).toHaveLength(0);
+  await pick('audio');
+  expect(send().disabled).toBe(false);
+  expect(warning()).toContain('saves recordings in this chat');
+  expect(sent).toHaveLength(0);
+  expect(count()).toBe(1);
+  // The exact-content proof resolves asynchronously via Web Crypto.
+  // Alternate follow-up is an explicit standard-speed send when idle.
+  await enter(true);
+  await act(async () => { await vi.waitFor(() => expect(sent).toHaveLength(1)); });
+  expect(sent).toEqual([{ files: 1, priority: false, override: undefined }]);
+  expect(queueForSession(loadQueueStore(), SESSION_ID)).toHaveLength(0);
+  expect(correct).toBe(true);
+  expect(count()).toBe(0);
+  expect(container.querySelector('[data-testid=turn-recording]')?.textContent).toContain('Audio');
+  expect(container.querySelector('audio,video,[data-testid=turn-recording] img')).toBeNull();
+  expect(container.innerHTML).not.toContain(voice.data);
+  expect(JSON.stringify(localStorage)).not.toContain(voice.data);
+});
+
+it('inspects a dropped video locally, supports deletion, and refuses audio-only models', async () => {
+  enableRecordings();
+  let inspections = 0;
+  const original = bridge.invoke;
+  bridge.invoke = async (name, args) => {
+    if (name !== 'inspect_recording_attachment') return original(name, args);
+    const upload = args as { name: string; data: string };
+    if (upload.name !== 'clip.mp4' || upload.data !== btoa('clip')) throw new Error('Wrong file');
+    inspections++;
+    return { media_type: 'video/mp4', name: upload.name, size: 4 };
+  };
+  await mount();
+  await pick('audio');
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
+  const clip = new File(['clip'], 'clip.mp4', { type: 'video/mp4' });
+  Object.defineProperty(clip, 'arrayBuffer', { value: async () => new TextEncoder().encode('clip').buffer });
+  await act(async () => {
+    const event = new Event('drop', { bubbles: true, cancelable: true });
+    Object.defineProperty(event, 'dataTransfer', { value: { files: [clip], types: ['Files'] } });
+    input().dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+  });
+  expect(inspections).toBe(1);
+  expect(recordingCard()?.dataset.kind).toBe('video');
+  expect(issue()).toContain('Video is unsupported');
+  expect(send().disabled).toBe(true);
+  await pick('video');
+  expect(send().disabled).toBe(false);
+  await click('[aria-label="Remove clip.mp4"]');
+  expect(count()).toBe(0);
+  expect(send().disabled).toBe(true);
+  expect(sent).toHaveLength(0);
+});
+
+it('keeps recording bytes out of both the follow-up queue and steering', async () => {
+  displayed = { ...displayed, models: [{ ...basic, input_media: { recordings: 'audio' } }],
+    busy: true, running_session_id: SESSION_ID, running_session_ids: [SESSION_ID] };
+  const original = bridge.invoke;
+  let steers = 0;
+  bridge.invoke = async (name, args) => {
+    if (name === 'read_recording_attachment') return voice;
+    if (name === 'steer_prompt') steers++;
+    return original(name, args);
+  };
+  await mount();
+  await type('Review this');
+  await chooseRecording();
+  await enter();
+  await enter(true);
+  expect(sent).toHaveLength(0);
+  expect(steers).toBe(0);
+  expect(queueForSession(loadQueueStore(), SESSION_ID)).toHaveLength(0);
+  expect(count()).toBe(1);
+  expect(input().value).toBe('Review this');
+  expect(JSON.stringify(localStorage)).not.toContain(voice.data);
+});
+
+it('never adopts a late recording from an abandoned composer', async () => {
+  const original = bridge.invoke;
+  let finish!: () => void;
+  bridge.invoke = async (name, args) => {
+    if (name === 'read_recording_attachment') return new Promise((resolve) => { finish = () => resolve(voice); });
+    return original(name, args);
+  };
+  await mount();
+  await type('Keep');
+  await chooseRecording();
+  expect(send().disabled).toBe(true);
+  await click('.sidebar-brand');
+  await act(async () => {
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'b', ctrlKey: true, bubbles: true, cancelable: true }));
+  });
+  await act(async () => { finish(); });
+  expect(input().value).toBe('Keep');
+  expect(count()).toBe(0);
+  expect(send().disabled).toBe(false);
+  expect(sent).toHaveLength(0);
+});
+
+it('never echoes unsafe picker or send errors and recovers rejected recordings in memory', async () => {
+  enableRecordings();
+  let reads = 0;
+  let attempts = 0;
+  const original = bridge.invoke;
+  bridge.invoke = async (name, args) => {
+    if (name === 'read_recording_attachment') {
+      if (++reads === 1) throw new Error('Private path /fixture/voice.mp3');
+      if (reads === 2) return { ...voice, media_type: 'image/png' };
+      return voice;
+    }
+    if (name === 'send_prompt') {
+      attempts++;
+      throw new Error('Private error ' + voice.data);
+    }
+    return original(name, args);
+  };
+  await mount();
+  await pick('audio');
+  await type('Keep');
+  await chooseRecording();
+  expect(container.textContent).toContain('Could not read that recording.');
+  expect(container.textContent).not.toContain('Private path');
+  await chooseRecording();
+  expect(count()).toBe(0);
+  await chooseRecording();
+  expect(send().disabled).toBe(false);
+  await enter();
+  await act(async () => { await vi.waitFor(() => expect(attempts).toBe(1)); });
+  expect(attempts).toBe(1);
+  expect(count()).toBe(1);
+  expect(input().value).toBe('Keep');
+  expect(container.textContent).toContain('Check the recording format and model');
+  expect(container.innerHTML).not.toContain(voice.data);
+  expect(container.innerHTML).not.toContain('Private error');
+  expect(JSON.stringify(localStorage)).not.toContain(voice.data);
 });
 
 it('uses the actual optimized format and count for pasted and dropped images', async () => {

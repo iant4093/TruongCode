@@ -69,6 +69,8 @@ import {
   discardSessionDelete,
   prepareSessionDelete,
   exportSessionJson,
+  RECORDED_SESSION_EXPORT,
+  saveRecordedSessionJson,
   saveSessionMarkdown,
   type SessionExportTarget,
   exportSanitizedSessionJson,
@@ -739,6 +741,7 @@ import {
   attachmentInputs,
   isPendingImage,
   isPendingContext,
+  isPendingRecording,
   sameComposerOrigin,
   type PendingAttachment,
 } from './lib/attachments';
@@ -751,12 +754,15 @@ import {
   type AttachmentRead, type RejectedDraft,
 } from './lib/sendRecovery';
 import { reviewMedia, stagedMedia } from './lib/inputMedia';
+import { recordingProofs } from './lib/recordings';
 import { mcpCatalogRefresh } from './lib/mcpCatalog';
 import { bindMcpDraft, checkedMcpResult, McpDrafts, resolveMcpDraft } from './lib/mcpDraft';
 import type { DirectSubmit, QueueIntent } from './lib/composerKeys';
 import { ComposerScroll } from './lib/composerScroll';
 import {
   defaultSessionExportPath,
+  exportOwner,
+  hasVisibleRecording,
   sessionExportSavedToast,
   withSessionExport,
   sessionImportSuccessToast,
@@ -7635,9 +7641,12 @@ export function App() {
   ) {
     const cur = ref.current;
     const id = failed.activeSessionId;
-    const error = failed.pendingAttachments.some(isPendingContext)
-      ? 'Could not send this message. Review the attachments and try again.'
-      : describeError(reason);
+    const recording = failed.pendingAttachments.some(isPendingRecording);
+    const error = recording
+      ? 'Could not send this message. Check the recording format and model, then try again.'
+      : failed.pendingAttachments.some(isPendingContext)
+        ? 'Could not send this message. Review the attachments and try again.'
+        : describeError(reason);
     const here = ownsRejectedDraft(cur, failed);
     const original = here && cur.composerOwner === failed.composerOwner;
     if (id === null && failed.workspacePath !== cur.board.workspacePath && failed.draft &&
@@ -7656,7 +7665,9 @@ export function App() {
     if (original) {
       const board = turnId && cur.board.streamingTurnId === turnId
         ? rollbackOptimisticTurn(cur.board, turnId) : cur.board;
-      next = { ...cur, board: commandFailed(board, error) };
+      // The immediate resync can replace board alerts before they paint.
+      // Keep the safe recording error in the window's toast list instead.
+      next = { ...cur, board: recording ? board : commandFailed(board, error) };
     }
     // Never fill isolated fields. Any intervening change (even a canceled
     // read or a draft edited back to empty) requires an explicit restore.
@@ -7675,7 +7686,7 @@ export function App() {
         : 'A message failed in another chat and could not be restored.');
     } else if (!restore && next.rejected !== failed) {
       pushToast('error', 'The earlier message could not be recovered. Your current draft is unchanged.');
-    } else if (original && !turnId) {
+    } else if (original && (!turnId || recording)) {
       pushToast('error', error);
     }
     if (next.rejected === failed && cur.rejected) {
@@ -7737,6 +7748,8 @@ export function App() {
     // the rendered `prompts/get` text before anything is cleared or sent; a
     // validation/transport error keeps the draft untouched and toasts.
     const expanded = await expandCommandDraft(cur.draft);
+    const inputs = attachmentInputs(cur.pendingAttachments);
+    const proofs = files.recordings?.length ? await recordingProofs(inputs) : undefined;
     // A prompt expansion can await an MCP server. Never send its result
     // or the original files into a newly selected chat or over a newer edit.
     const current = ref.current;
@@ -7784,6 +7797,13 @@ export function App() {
     // frontmatter (`null` for every other draft, keeping old payloads intact).
     const overrides = expanded?.overrides ?? null;
     const finalMedia = reviewMedia(current.board, files, overrides);
+    if (files.recordings?.length && !finalMedia.blocked &&
+        (!initial.recordingRoute || initial.recordingRoute !== finalMedia.recordingRoute ||
+         finalMedia.warning !== initial.warning)) {
+      pushToast('error', 'The recording destination changed. Review the model before sending again.');
+      sendInFlightRef.current = false;
+      return;
+    }
     if (finalMedia.blocked || (finalMedia.warning && !initial.warning)) {
       pushToast('error', finalMedia.blocked ?? 'PDF processing changed. Review any fees before sending again.');
       sendInFlightRef.current = false;
@@ -7848,7 +7868,8 @@ export function App() {
       cur.board,
       prompt,
       Date.now(),
-      attachmentInputs(attachments),
+      inputs,
+      proofs,
     );
     const turnId = optimistic.turns[optimistic.turns.length - 1]?.id ?? null;
     update((s) => ({
@@ -7869,7 +7890,7 @@ export function App() {
       // Image-only sends pass an empty prompt plus attachments; text-only
       // sends keep the exact historical `sendPrompt(prompt)` payload.
       const result = await sendDisplayed(
-        cur.board, prompt, attachments.length > 0 ? attachmentInputs(attachments) : undefined, overrides, speed?.target,
+        cur.board, prompt, attachments.length > 0 ? inputs : undefined, overrides, speed?.target,
       );
       // Remember real prompts (trimmed, newest first, consecutive duplicates
       // collapsed). Slash commands never reach handleSend.
@@ -13913,12 +13934,28 @@ export function App() {
 
   async function handleExportSession() {
     const cur = ref.current;
-    if (cur.board.activeSessionId === null) {
+    const session = cur.board.activeSession;
+    if (!session || session.id !== cur.board.activeSessionId) {
       pushToast('info', 'Start a conversation before exporting.');
       return;
     }
+    const target = { sessionId: session.id, createdAt: session.created_at, workspace: cur.board.workspacePath };
+    const current = () => ref.current.composerOwner === cur.composerOwner && !ref.current.pendingSessionId &&
+      ref.current.view === cur.view && ref.current.preferences.activeTabId === cur.preferences.activeTabId &&
+      ref.current.board.activeSessionId === session.id && exportOwner(ref.current.board, target);
+    if (!current()) return;
+    if (hasVisibleRecording(cur.board, session.id)) {
+      pushToast('info', RECORDED_SESSION_EXPORT);
+      return;
+    }
     try {
-      const json = await exportSessionJson();
+      const json = await exportSessionJson(session.id);
+      if (!current()) return;
+      if (typeof json !== 'string' || !json) throw new Error('Invalid session export');
+      if (hasVisibleRecording(ref.current.board, session.id)) {
+        pushToast('info', RECORDED_SESSION_EXPORT);
+        return;
+      }
       const copied = await copyToClipboard(json);
       if (!copied) {
         pushToast('error', 'Couldn’t copy JSON.');
@@ -13926,7 +13963,9 @@ export function App() {
       }
       pushToast('success', 'JSON copied.');
     } catch (reason) {
-      pushToast('error', `Could not export the session: ${describeError(reason)}`);
+      if (!current()) return;
+      if (reason === RECORDED_SESSION_EXPORT) pushToast('info', RECORDED_SESSION_EXPORT);
+      else pushToast('error', 'Could not export the session.');
     }
   }
 
@@ -13953,9 +13992,8 @@ export function App() {
           current = ref.current.board;
           if (current.activeSessionId !== sessionId) return;
         }
-        const session = current.sessions.find((entry) => entry.id === sessionId)
-          ?? (current.activeSession?.id === sessionId ? current.activeSession : null);
-        if (!session || session.created_at !== target.createdAt || current.workspacePath !== target.workspace) {
+        const session = exportOwner(current, target);
+        if (!session) {
           pushToast('info', 'The session or project changed. Choose the session again.');
           return;
         }
@@ -13964,17 +14002,41 @@ export function App() {
           if (saved) pushToast('success', sessionExportSavedToast(saved, format));
           return;
         }
-        const json = await exportSessionJson(sessionId);
+        const owner = ref.current;
+        const stillCurrent = () => ref.current.composerOwner === owner.composerOwner && !ref.current.pendingSessionId &&
+          ref.current.view === owner.view && ref.current.preferences.activeTabId === owner.preferences.activeTabId &&
+          exportOwner(ref.current.board, target);
+        if (!stillCurrent()) return;
+        // The visible window can omit older recordings. Only the native
+        // recording guard can route a hidden attachment to this same Save.
+        let recorded = hasVisibleRecording(current, sessionId);
+        let json: string | undefined;
+        if (!recorded) {
+          try {
+            json = await exportSessionJson(sessionId);
+          } catch (reason) {
+            if (reason !== RECORDED_SESSION_EXPORT) throw reason;
+            recorded = true;
+          }
+        }
+        if (!stillCurrent()) return;
+        if (recorded || hasVisibleRecording(ref.current.board, sessionId)) {
+          const saved = await saveRecordedSessionJson(target);
+          if (saved && stillCurrent()) pushToast('success', sessionExportSavedToast(saved));
+          return;
+        }
+        if (typeof json !== 'string' || !json) throw new Error('Invalid session export');
         const selected = await pickSessionExportPath(
           defaultSessionExportPath(target.workspace, sessionTitle(session)),
         );
-        if (selected === null) return;
+        if (selected === null || !stillCurrent() || hasVisibleRecording(ref.current.board, sessionId)) return;
         const saved = await writeSessionExport(selected, json);
         pushToast('success', sessionExportSavedToast(saved));
       });
     } catch (reason) {
       const label = format === 'markdown' ? 'Markdown' : 'session JSON';
-      pushToast('error', `Could not save the ${label}. ${describeError(reason)}`);
+      pushToast('error', format === 'json' ? 'Could not save the session JSON.' :
+        `Could not save the ${label}. ${describeError(reason)}`);
     }
   }
 

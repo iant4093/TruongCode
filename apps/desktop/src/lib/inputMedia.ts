@@ -1,6 +1,7 @@
 import type { CommandOverrides, InputMedia } from '../contract';
-import { ALLOWED_IMAGE_TYPES, isPendingContext, isPendingDocument, type ImageMime, type PendingAttachment } from './attachments';
+import { ALLOWED_IMAGE_TYPES, isPendingContext, isPendingDocument, isPendingRecording, type ImageMime, type PendingAttachment } from './attachments';
 import type { WorkbenchState } from './workbench';
+import { MAX_RECORDINGS, recordingKind, RECORDING_ERRORS, type RecordingMime } from './recordings';
 
 const formats: Record<ImageMime, string> = {
   'image/png': 'PNG', 'image/jpeg': 'JPEG', 'image/gif': 'GIF', 'image/webp': 'WebP',
@@ -30,12 +31,14 @@ export function mediaHints(media?: InputMedia) {
   if (media?.max_encoded_image_bytes) {
     parts.push(formatLimit(media.max_encoded_image_bytes) + ' encoded bytes max');
   }
-  return { images: parts.join(' · '), pdf: media?.pdf ? pdfModes[media.pdf] : '' };
+  const recordings = media?.recordings === 'audio_video' ? 'Audio and video' :
+    media?.recordings === 'audio' ? 'Audio except FLAC' : '';
+  return { images: parts.join(' · '), pdf: media?.pdf ? pdfModes[media.pdf] : '', recordings };
 }
 
 export function mediaLabel(media?: InputMedia) {
-  const { images, pdf } = mediaHints(media);
-  return [images, pdf].filter(Boolean).join(' · ');
+  const { images, pdf, recordings } = mediaHints(media);
+  return [images, pdf, recordings].filter(Boolean).join(' · ');
 }
 
 /** Search only explicitly supported formats. "No PDF support" must not
@@ -44,6 +47,9 @@ export function mediaSearchTerms(media?: InputMedia) {
   const images = media?.images;
   const pdf = media?.pdf;
   return [
+    ...(media?.recordings === 'audio' || media?.recordings === 'audio_video'
+      ? ['audio', 'recordings', 'wav', 'mp3', 'm4a', 'ogg', 'webm', 'weba'] : []),
+    ...(media?.recordings === 'audio_video' ? ['video', 'mp4', 'mov', 'flac'] : []),
     ...(images?.length ? ['images', ...images.map((type) => formats[type]),
       ...(images.includes('image/jpeg') ? ['jpg'] : [])] : []),
     ...(pdf && pdf !== 'unsupported' ? ['pdf', pdf, ...(pdf === 'gateway' ? ['ocr'] : [])] : []),
@@ -57,6 +63,7 @@ export interface StagedMedia {
   encodedBytes: number;
   documents: number;
   context?: number;
+  recordings?: RecordingMime[];
 }
 
 export function stagedMedia(files: readonly PendingAttachment[]): StagedMedia {
@@ -64,6 +71,7 @@ export function stagedMedia(files: readonly PendingAttachment[]): StagedMedia {
   for (const file of files) {
     if (isPendingContext(file)) result.context = (result.context ?? 0) + 1;
     else if (isPendingDocument(file)) result.documents++;
+    else if (isPendingRecording(file)) (result.recordings ??= []).push(file.media_type);
     else {
       result.images.push(file.media_type);
       result.encodedBytes += file.data.length;
@@ -75,6 +83,14 @@ export function stagedMedia(files: readonly PendingAttachment[]): StagedMedia {
 /** Validate the staged part only. Native code also checks the final resolved
  * route, the full request budget and previously stored media. */
 export function mediaConflict(media: InputMedia | undefined, files: StagedMedia): string | null {
+  if (files.recordings?.length) {
+    if (files.recordings.length > MAX_RECORDINGS) return RECORDING_ERRORS.tooMany;
+    if (media?.recordings !== 'audio_video') {
+      if (files.recordings.some((mime) => recordingKind(mime) === 'video')) return 'Video is unsupported.';
+      if (media?.recordings !== 'audio') return 'Audio is unsupported.';
+      if (files.recordings.includes('audio/flac')) return 'FLAC audio is unsupported.';
+    }
+  }
   if (!media) return null;
   if (files.documents && media.pdf === 'unsupported') return 'PDF documents are unsupported.';
   const allowed = media.images;
@@ -98,6 +114,7 @@ export interface MediaReview {
   command: boolean;
   blocked: string | null;
   warning: string | null;
+  recordingRoute?: string;
 }
 
 type Catalog = Pick<WorkbenchState, 'models' | 'modelId' | 'draftModelId' | 'agents' | 'activeSession' | 'turns'>;
@@ -118,7 +135,7 @@ export function reviewMedia(
   const model = board.models.find((entry) => entry.id === target);
   const input = model?.input_media;
   let blocked: string | null = null;
-  if (files.documents || files.images.length || files.context) {
+  if (files.documents || files.images.length || files.context || files.recordings?.length) {
     if (overrides?.subtask) {
       blocked = 'Subtask commands are text-only. Remove the attachments or use a different command.';
     } else if (!model && (overrides?.model || agentModel)) {
@@ -136,5 +153,13 @@ export function reviewMedia(
   const warning = gateway && (files.documents || history)
     ? 'The gateway may charge for PDF parsing or OCR on each request that includes a PDF, including chat history.'
     : null;
+  if (files.recordings?.length && !blocked && model) {
+    const notice = 'Sending saves recordings in this chat and shares them with the ' +
+      (command ? 'command model.' : 'selected model.');
+    return {
+      input, command, blocked, warning: warning ? notice + ' ' + warning : notice,
+      recordingRoute: JSON.stringify([model.provider, model.id, input?.recordings, command]),
+    };
+  }
   return { input, command, blocked, warning };
 }

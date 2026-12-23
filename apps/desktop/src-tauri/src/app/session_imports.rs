@@ -32,6 +32,7 @@ pub(crate) struct Preview {
     messages: usize,
     images: usize,
     documents: usize,
+    recordings: usize,
     attachment_bytes: usize,
 }
 
@@ -42,6 +43,7 @@ impl Preview {
             messages: parsed.messages.len(),
             images: 0,
             documents: 0,
+            recordings: 0,
             attachment_bytes: 0,
         };
         for part in parsed.messages.iter().flat_map(|message| &message.parts) {
@@ -52,6 +54,10 @@ impl Preview {
                 }
                 MessagePart::Document { data, .. } => {
                     preview.documents += 1;
+                    data
+                }
+                MessagePart::Recording { data, .. } => {
+                    preview.recordings += 1;
                     data
                 }
                 _ => continue,

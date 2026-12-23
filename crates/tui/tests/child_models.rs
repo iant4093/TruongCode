@@ -140,6 +140,121 @@ async fn run(runtime: &Runtime) {
 }
 
 #[tokio::test]
+async fn discovered_gateway_ids_are_listed_selected_and_dispatched_exactly_once() {
+    let temp = TempDir::new().unwrap();
+    let id = "other/@équipe/模型@v3";
+    let parent = server(
+        temp.path(),
+        "parent",
+        &[
+            delegate(
+                "models",
+                json!({"action":"models","query":"ÉQUIPE 模型","provider":"other"}),
+            ),
+            delegate(
+                "worker",
+                json!({"model":format!("{id}#default"),"prompt":"inspect"}),
+            ),
+            answer("parent done"),
+        ],
+    )
+    .await;
+    let child = server(temp.path(), "child", &[answer("worked")]).await;
+    let workspace = temp.path().join("project");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let file = temp.path().join("models.toml");
+    std::fs::write(
+        &file,
+        format!(
+            r#"
+[[providers]]
+id="main"
+kind="openai_compat"
+base_url="{}"
+api_key_env="TRUONGCODE_T1044_MAIN_KEY"
+[[providers]]
+id="other"
+kind="openai_compat"
+base_url="{}"
+api_key_env="TRUONGCODE_T1044_OTHER_KEY"
+model_aliases={{"{id}"="@équipe/模型@v3"}}
+[[models]]
+id="base"
+provider="main"
+context_window=200000
+max_output=8192
+[[models]]
+id="{id}"
+provider="other"
+context_window=65536
+max_output=4096
+input_cost_per_mtok=0
+output_cost_per_mtok=1.5
+"#,
+            parent.base_url(),
+            child.base_url()
+        ),
+    )
+    .unwrap();
+    let paths = ConfigPaths::from_roots(
+        temp.path().join("cfg"),
+        temp.path().join("data"),
+        &workspace,
+    )
+    .with_model_catalog(file);
+    paths
+        .auth_store()
+        .save_api_key("main", "test-only-main")
+        .unwrap();
+    paths
+        .auth_store()
+        .save_api_key("other", "test-only-other")
+        .unwrap();
+    let runtime = Runtime::build(
+        RuntimeOptions::new(workspace)
+            .with_paths(paths)
+            .with_permission_mode(PermissionMode::AutoApprove)
+            .with_state_root(temp.path().join("state"))
+            .with_model("base"),
+    )
+    .await
+    .unwrap();
+    run(&runtime).await;
+    assert_eq!(parent.request_count(), 3);
+    let result = parent.recorded_requests()[1].json()["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(result.starts_with(id), "{result}");
+    assert_eq!(result.lines().count(), 1);
+    assert!(result.contains("$0/$1.5 per Mtok in/out"));
+    assert!(!result.contains("other/other/"));
+    assert_eq!(child.request_count(), 1);
+    assert_eq!(
+        child.recorded_requests()[0].json()["model"],
+        "@équipe/模型@v3"
+    );
+    assert_eq!(
+        child.recorded_requests()[0].header("authorization"),
+        Some("Bearer test-only-other")
+    );
+    assert!(runtime
+        .repository
+        .list_sessions()
+        .unwrap()
+        .iter()
+        .any(|s| s.model_id == id));
+    runtime.shutdown().await;
+    parent.shutdown().await;
+    child.shutdown().await;
+}
+
+#[tokio::test]
 async fn child_override_uses_own_auth_prompt_and_effort_without_changing_parent() {
     let temp = TempDir::new().unwrap();
     let parent = server(
@@ -1791,4 +1906,85 @@ async fn worker_route_review_never_approves_secret_prompts_and_can_resume_in_the
     host.shutdown().await;
     child.shutdown().await;
     follow.shutdown().await;
+}
+
+#[tokio::test]
+async fn models_tool_browses_current_family_and_finds_an_older_version_without_billing() {
+    use opencode_core::{model::ModelRelease, ToolContext, ToolError};
+    let temp = TempDir::new().unwrap();
+    let parent = server(
+        temp.path(),
+        "main.jsonl",
+        &[
+            call("one", "models", json!({"provider":"main"})),
+            call("two", "models", json!({"provider":"main","all":true})),
+            call("three", "models", json!({"query":"compact legacy"})),
+            answer("parent done"),
+        ],
+    )
+    .await;
+    let other = server(temp.path(), "other.jsonl", &[answer("not called")]).await;
+    let mut runtime = runtime(temp.path(), parent.base_url(), other.base_url()).await;
+    for model in &mut runtime.loaded.catalog.models {
+        let (name, day) = match model.id.as_str() {
+            "base" => ("Compact Legacy", "2025-01-20"),
+            "spare" => ("Compact Current", "2025-03-01"),
+            _ => continue,
+        };
+        model.release = Some(ModelRelease {
+            name: name.into(),
+            released: day.into(),
+            family: Some("small".into()),
+        });
+    }
+    let session = runtime
+        .repository
+        .create_session(&NewSession::new(&runtime.workspace_key, "base").with_title("Lookup"))
+        .unwrap();
+    let runner = runtime.runner_for(&session);
+    let config = runner.config();
+    let lookup = config.tools.iter().find(|t| t.name() == "models").unwrap();
+    let ctx = ToolContext {
+        session_id: session.id,
+        message_id: uuid::Uuid::new_v4(),
+        call_id: "cancel".into(),
+        workspace_root: runtime.workspace_root.clone(),
+        working_dir: runtime.workspace_root.clone(),
+        agent_mode: runtime.mode,
+        cancel: Default::default(),
+        file_tracker: config.file_tracker.clone(),
+        snapshots: config.snapshots.clone(),
+        lsp_client: None,
+        permission_requester: config.permission_requester.clone(),
+        events: config.events.clone(),
+    };
+    ctx.cancel.cancel();
+    assert!(matches!(
+        lookup.execute(json!({}), &ctx).await,
+        Err(ToolError::Cancelled)
+    ));
+    assert_eq!(parent.request_count(), 0);
+    let answer = runner.run_turn("Find models").await.unwrap();
+    assert_eq!(answer.final_text.as_deref(), Some("parent done"));
+    assert_eq!(parent.request_count(), 4);
+    assert_eq!(other.request_count(), 0);
+    let body = parent.recorded_requests().last().unwrap().json();
+    let pages: Vec<Value> = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .map(|m| serde_json::from_str(m["content"].as_str().unwrap()).unwrap())
+        .collect();
+    assert_eq!(pages.len(), 3);
+    assert_eq!(pages[0]["total"], 2);
+    assert_eq!(
+        pages[0]["providers"][0]["models"][0]["name"],
+        "Compact Current"
+    );
+    assert_eq!(pages[1]["total"], 3);
+    assert_eq!(pages[2]["total"], 1);
+    assert_eq!(pages[2]["providers"][0]["models"][0]["id"], "main/base");
+    assert!(!serde_json::to_string(&pages).unwrap().contains("test-only"));
+    runtime.shutdown().await;
 }

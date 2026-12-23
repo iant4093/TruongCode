@@ -13821,6 +13821,8 @@ html[data-resolved-scheme='light'] .remote-troubleshoot-warn {
 }
 
 .model-details-content dd {
+  min-width: 0;
+  overflow-wrap: anywhere;
   text-align: right;
   margin: 0;
 }
@@ -31450,6 +31452,7 @@ button.turn-document {
   cursor: pointer;
 }
 
+.turn-recording > svg, .turn-recording > strong { flex: none; }
 button.turn-document > svg { flex: none; }
 button.turn-document:hover,
 button.turn-document[aria-expanded='true'] { border-color: var(--text-muted); }

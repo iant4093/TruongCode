@@ -33,6 +33,7 @@ pub mod model;
 pub mod path_util;
 pub mod permission;
 pub mod provider;
+pub mod recording;
 pub mod secret_redaction;
 pub mod snapshot;
 pub mod todo;
@@ -49,7 +50,7 @@ pub use message::{Message, MessagePart, ProviderReplay, Role, TokenUsage, ToolRe
 pub use mode::{AgentMode, ParseAgentModeError};
 pub use model::{
     EditTools, ImageInput, InputMedia, ModelCatalog, ModelSpec, PdfInput, ProviderKind,
-    ProviderSpec,
+    ProviderSpec, RecordingInput,
 };
 pub use path_util::{normalize_path, resolve_path};
 pub use permission::{

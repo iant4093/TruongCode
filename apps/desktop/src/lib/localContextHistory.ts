@@ -1,5 +1,6 @@
 import type { AttachmentInput, LocalContextInput, MessageDto } from '../contract';
 import { MAX_ATTACHMENT_COUNT } from './attachments';
+import { recordingBytes, recordingMime, type RecordingMime } from './recordings';
 import type { TurnRequest } from './ledger';
 import { contextError, isContextType, MAX_CONTEXT_BYTES } from './localContext';
 
@@ -99,11 +100,31 @@ export function historyContext(request: TurnRequest): StoredContext | null {
 // Keep the exact upload out of optimistic bubbles, snapshots, serialization
 // and clipboard actions. A hidden live turn may need to recognize the first
 // native commitment, whose message ID is not part of send_prompt's receipt.
-const pending = new WeakMap<TurnRequest, { sessionId: string | null; files: readonly AttachmentInput[] }>();
+interface RecordingProof {
+  sha256: string | undefined;
+  media_type: RecordingMime;
+  name?: string | null;
+  size: number;
+}
 
-export function trackPendingContext(request: TurnRequest, sessionId: string | null, files: readonly AttachmentInput[]) {
-  if (files.some((file) => isContextType(file.media_type))) {
-    pending.set(request, { sessionId, files: files.map((file) => ({ ...file })) });
+const pending = new WeakMap<TurnRequest, {
+  sessionId: string | null;
+  context: boolean;
+  files: readonly (AttachmentInput | RecordingProof)[];
+}>();
+
+export function trackPendingContext(
+  request: TurnRequest, sessionId: string | null, files: readonly AttachmentInput[],
+  proofs?: ReadonlyMap<AttachmentInput, string>,
+) {
+  const context = files.some((file) => isContextType(file.media_type));
+  if (context || files.some((file) => recordingMime(file.media_type))) {
+    pending.set(request, {
+      sessionId, context,
+      files: files.map((file) => recordingMime(file.media_type)
+        ? { media_type: file.media_type, name: file.name, size: recordingBytes(file.data), sha256: proofs?.get(file) }
+        : { ...file }),
+    });
   }
 }
 
@@ -121,13 +142,20 @@ export function matchesPendingContext(
   if (!upload || live.id !== null || saved.id !== message.id || message.role !== 'user' ||
       (upload.sessionId ?? sessionId) !== message.session_id ||
       (sessionId !== undefined && sessionId !== message.session_id) ||
-      saved.steered || message.parts[0]?.type !== 'text' || message.parts[0].text !== saved.text) return false;
-  const history = historyContext(saved);
-  if (!history || live.text !== history.prompt) return false;
+      saved.steered) return false;
+  const history = upload.context ? historyContext(saved) : null;
+  const text = message.parts[0]?.type === 'text' ? message.parts[0].text : undefined;
+  if (upload.context && (!history || !text) || live.text !== (history?.prompt ?? saved.text) ||
+      (text ?? '') !== saved.text) return false;
   let next = 0;
-  let part = 1;
+  let part = text === undefined ? 0 : 1;
   for (const file of upload.files) {
-    if (isContextType(file.media_type)) {
+    if ('sha256' in file) {
+      const media = message.parts[part++];
+      if (!file.sha256 || media?.type !== 'recording' || file.media_type !== media.media_type ||
+          file.name !== media.name || file.sha256 !== media.sha256 || !file.size || file.size !== media.size) return false;
+    } else if (isContextType(file.media_type)) {
+      if (!history) return false;
       const item = history.files[next++];
       if (!item || file.name !== item.name || file.media_type !== item.media_type) return false;
       const addedLine = item.media_type === 'text/plain' && !item.data.endsWith('\n');
@@ -140,5 +168,5 @@ export function matchesPendingContext(
           (file.name ?? null) !== (media.name ?? null)) return false;
     }
   }
-  return part === message.parts.length && next === history.files.length;
+  return part === message.parts.length && next === (history?.files.length ?? 0);
 }

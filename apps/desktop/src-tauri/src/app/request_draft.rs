@@ -7,6 +7,7 @@ use crate::dto::MessageDto;
 use opencode_core::agent::AgentRunner;
 use opencode_core::document::{sanitize_document_name, PDF_MEDIA_TYPE};
 use opencode_core::image::{sanitize_image_name, ALLOWED_IMAGE_TYPES};
+use opencode_core::recording::{recording_kind, sanitize_recording_name};
 use opencode_core::{Message, MessagePart};
 use std::sync::{atomic::Ordering, Arc, Weak};
 use uuid::Uuid;
@@ -88,9 +89,14 @@ fn eligible(text: &str) -> bool {
     !head.is_empty()
         && !head.starts_with(['/', '!'])
         && !opencode_core::agent::starts_with_background_result(head)
-        && !matches!(head.trim_end(), "[image]" | "[PDF]")
+        && !matches!(
+            head.trim_end(),
+            "[image]" | "[PDF]" | "[recording]" | "[audio]" | "[video]"
+        )
         && !head.starts_with("[image: ")
         && !head.starts_with("[PDF: ")
+        && !head.starts_with("[audio: ")
+        && !head.starts_with("[video: ")
         && !text.contains('\0')
 }
 
@@ -118,6 +124,17 @@ fn validate(runtime: &Runtime, message: &Message) -> Result<(), &'static str> {
                 && name
                     .as_ref()
                     .is_none_or(|n| sanitize_document_name(Some(n)) == *n) =>
+            {
+                (media_type, name, data)
+            }
+            MessagePart::Recording {
+                media_type,
+                name,
+                data,
+            } if recording_kind(media_type).is_some()
+                && name
+                    .as_ref()
+                    .is_none_or(|n| sanitize_recording_name(media_type, Some(n)) == *n) =>
             {
                 (media_type, name, data)
             }

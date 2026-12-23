@@ -420,6 +420,11 @@ impl PreparedRequest {
         request: &CompletionRequest,
         scope: Option<redacted::Scope>,
     ) -> Result<Self, ProviderError> {
+        if Media::has_recording(request) {
+            return Err(ProviderError::Unsupported {
+                message: "This Anthropic endpoint cannot accept audio or video files.".into(),
+            });
+        }
         let adaptive = AdaptiveModel::from_id(&request.model_id);
         let (thinking, output_config) = match (adaptive, request.reasoning_effort) {
             (_, Some(ReasoningEffort::Persistent)) => return Err(persistent_unsupported()),
@@ -906,7 +911,7 @@ fn build_wire_messages(
                         // sending an invalid assistant block.
                         MessagePart::Image { .. } => {}
                         // T115: documents are valid only in user messages too.
-                        MessagePart::Document { .. } => {}
+                        MessagePart::Document { .. } | MessagePart::Recording { .. } => {}
                         MessagePart::StepMeta { .. } | MessagePart::ProviderReplay(_) => {}
                     }
                 }
@@ -944,6 +949,8 @@ fn build_wire_messages(
                                 });
                             }
                         }
+                        // Rejected by build_scoped before conversion.
+                        MessagePart::Recording { .. } => {}
                         MessagePart::Document {
                             media_type, data, ..
                         } => {

@@ -102,7 +102,9 @@ pub(super) fn prompt_text(
                 }
                 text.push_str(part);
             }
-            MessagePart::Image { .. } | MessagePart::Document { .. } => {}
+            MessagePart::Image { .. }
+            | MessagePart::Document { .. }
+            | MessagePart::Recording { .. } => {}
             _ => return Err(INVALID),
         }
     }
@@ -163,7 +165,9 @@ impl Picker {
                 .filter(|part| {
                     matches!(
                         part,
-                        MessagePart::Image { .. } | MessagePart::Document { .. }
+                        MessagePart::Image { .. }
+                            | MessagePart::Document { .. }
+                            | MessagePart::Recording { .. }
                     )
                 })
                 .count();

@@ -99,6 +99,7 @@ pub(crate) mod goal;
 pub(crate) mod jobs;
 pub(crate) mod markdown_export;
 pub(crate) mod opencode_settings;
+pub(crate) mod recording_export;
 mod reload;
 pub use draft_picks::DraftSelection;
 pub(crate) mod local_context;
@@ -1223,6 +1224,7 @@ fn session_detail_for(
 pub struct AppRuntime {
     activity: crate::activity::Activity,
     review_window: std::sync::atomic::AtomicU64,
+    recording_save: Mutex<()>,
     handle: std::sync::Weak<Self>,
     options: DesktopOptions,
     sink: Arc<dyn EventSink>,
@@ -2173,6 +2175,7 @@ impl AppRuntime {
         let app = Arc::new_cyclic(|handle| Self {
             activity,
             review_window: std::sync::atomic::AtomicU64::new(0),
+            recording_save: Mutex::new(()),
             handle: handle.clone(),
             options,
             sink,
@@ -5120,40 +5123,50 @@ impl AppRuntime {
             Some(raw) => Some(parse_session_id(raw)?),
             None => None,
         };
-        let session = match explicit {
-            Some(id) => {
-                let runtime = self.require_runtime().await?;
-                let session = runtime
-                    .repository
-                    .get_session(id)
-                    .map_err(|error| format!("failed to load session `{id}`: {error}"))?
-                    .ok_or_else(|| format!("session `{id}` was not found"))?;
-                if session.workspace_path != runtime.workspace_key {
-                    return Err(format!(
-                        "session `{}` belongs to a different workspace (`{}`)",
-                        session.id, session.workspace_path
-                    ));
+        let (runtime, id, created_at) = {
+            let state = self.inner.lock().await;
+            let (id, created_at) = match explicit {
+                Some(id) => (id, None),
+                None => {
+                    let active = state
+                        .session
+                        .as_ref()
+                        .ok_or("Start a conversation before exporting.")?;
+                    (active.id, Some(active.created_at))
                 }
-                session
-            }
-            None => {
-                let state = self.inner.lock().await;
-                state
-                    .session
-                    .clone()
-                    .ok_or_else(|| "Start a conversation before exporting.".to_owned())?
-            }
+            };
+            let runtime = state
+                .runtime
+                .as_ref()
+                .filter(|_| !state.retired)
+                .ok_or_else(|| state.unavailable_error())?;
+            (Arc::clone(runtime), id, created_at)
         };
-        let runtime = self.require_runtime().await?;
-        let messages = runtime
+        let session = runtime
             .repository
-            .load_messages(session.id)
-            .map_err(|error| {
-                format!(
-                    "failed to load messages for session `{}`: {error}",
-                    session.id
-                )
-            })?;
+            .get_session(id)
+            .map_err(|_| recording_export::FAILED)?
+            .ok_or_else(|| format!("session {id} was not found"))?;
+        if session.workspace_path != runtime.workspace_key {
+            return Err("The session belongs to a different workspace.".into());
+        }
+        if created_at.is_some_and(|created| created != session.created_at) {
+            return Err(recording_export::STALE.into());
+        }
+        // Disclosure and content are checked in one snapshot. A concurrent
+        // append cannot turn a clipboard copy into a recording export.
+        use opencode_storage::repository::SessionExportHistory;
+        let messages = match runtime
+            .repository
+            .session_export_history(&session, None)
+            .map_err(|_| recording_export::FAILED)?
+        {
+            Some(SessionExportHistory::Messages(messages)) => messages,
+            Some(SessionExportHistory::NeedsRecordingSave) => {
+                return Err(recording_export::SAVE_REQUIRED.into())
+            }
+            _ => return Err(recording_export::STALE.into()),
+        };
         let export = SessionExport {
             session: SessionDto::from(&session),
             workspace_path: runtime.workspace_key.clone(),

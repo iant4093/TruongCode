@@ -663,6 +663,7 @@ fn default_model() -> ModelSpec {
         retired_replacement: None,
         input_media: None,
         supports_tools: None,
+        release: None,
         edit_tools: None,
         supports_caching: false,
         input_cost_per_mtok: 3.0,
@@ -5182,6 +5183,141 @@ async fn incompatible_new_media_rejects_without_persisting_or_prompting_the_prov
     }
 }
 
+fn wav_attachment(name: &str) -> opencode_core::agent::UserAttachment {
+    opencode_core::agent::UserAttachment::Recording(opencode_core::agent::RecordingAttachment {
+        media_type: "audio/wav".into(),
+        data: opencode_core::encode_base64(b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x02\0\0\0\0\0"),
+        name: Some(name.into()),
+    })
+}
+
+fn audio_model() -> ModelSpec {
+    ModelSpec {
+        input_media: Some(opencode_core::InputMedia {
+            recordings: Some(opencode_core::RecordingInput::Audio),
+            ..Default::default()
+        }),
+        ..default_model()
+    }
+}
+
+#[tokio::test]
+async fn unsupported_oversize_or_invalid_recordings_never_start_a_turn() {
+    let mut invalid = wav_attachment("private.wav");
+    if let opencode_core::agent::UserAttachment::Recording(file) = &mut invalid {
+        file.data = "private recording".to_owned();
+    }
+    for (model, files) in [
+        (default_model(), vec![wav_attachment("private.wav")]),
+        (audio_model(), vec![wav_attachment("private.wav"); 5]),
+        (audio_model(), vec![invalid]),
+    ] {
+        let h = harness(Options::new(Vec::new()).with_model(model));
+        let error = h
+            .runner
+            .run_turn_with_attachments("private", files)
+            .await
+            .unwrap_err();
+        assert!(!error.to_string().contains("private"));
+        assert!(h.requests().is_empty());
+        assert!(h.messages().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn rolling_recording_budget_prioritizes_the_draft_and_never_changes_storage() {
+    let h =
+        harness(Options::new(vec![Script::ok(vec![text("ok"), done()])]).with_model(audio_model()));
+    let mut rows = Vec::new();
+    for index in 0..4 {
+        rows.push(Message::new(
+            h.session_id,
+            Role::User,
+            vec![MessagePart::recording(
+                "audio/wav",
+                "stored",
+                Some(format!("old{index}.wav")),
+            )],
+            index,
+        ));
+    }
+    h.seed(&rows);
+    h.runner
+        .run_turn_with_attachments("", vec![wav_attachment("/tmp/latest.wav")])
+        .await
+        .unwrap();
+    let clips: Vec<_> = h.requests()[0]
+        .messages
+        .iter()
+        .flat_map(|row| &row.parts)
+        .filter_map(|p| match p {
+            MessagePart::Recording { name, .. } => name.clone(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(clips, ["old3.wav", "latest.wav"]);
+    assert_eq!(&h.messages()[..4], &rows);
+}
+
+#[tokio::test]
+async fn recording_history_is_projected_out_on_an_unknown_route() {
+    let mut h = harness(Options::new(vec![Script::ok(vec![text("ok"), done()])]));
+    let stored = Message::new(
+        h.session_id,
+        Role::User,
+        vec![MessagePart::recording(
+            "audio/wav",
+            "private",
+            Some("private.wav".to_owned()),
+        )],
+        1,
+    );
+    h.seed(std::slice::from_ref(&stored));
+    h.run("next").await.unwrap();
+    let input = serde_json::to_string(&h.requests()[0].messages).unwrap();
+    assert!(!input.contains("private"));
+    assert!(input.contains("Earlier audio omitted"));
+    assert_eq!(h.messages()[0], stored);
+}
+
+#[tokio::test]
+async fn audio_rejection_drops_only_historical_audio_once() {
+    let h = harness(
+        Options::new(vec![
+            Script::launch_error(ProviderError::Http {
+                status: 400,
+                message: "audio_too_large".into(),
+                retry_after: None,
+            }),
+            Script::ok(vec![text("ok"), done()]),
+        ])
+        .with_model(audio_model()),
+    );
+    let stored = Message::new(
+        h.session_id,
+        Role::User,
+        vec![
+            MessagePart::recording("audio/wav", "private", None),
+            MessagePart::document("application/pdf", "kept", None),
+        ],
+        1,
+    );
+    h.seed(std::slice::from_ref(&stored));
+    h.runner
+        .run_turn_with_attachments("try", vec![wav_attachment("latest.wav")])
+        .await
+        .unwrap();
+    let calls = h.requests();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].messages[0], stored);
+    assert_eq!(calls[1].messages[0].parts[1], stored.parts[1]);
+    assert_eq!(calls[0].messages[1], calls[1].messages[1]);
+    let input = serde_json::to_string(&calls[1].messages).unwrap();
+    assert!(!input.contains("private"));
+    assert!(input.contains("Earlier audio omitted"));
+    assert_eq!(h.messages()[0], stored);
+}
+
 #[tokio::test]
 async fn route_media_projection_reserves_the_current_prompt_and_keeps_tool_pairs_and_original_history(
 ) {
@@ -5192,6 +5328,7 @@ async fn route_media_projection_reserves_the_current_prompt_and_keeps_tool_pairs
             pdf: Some(PdfInput::Unsupported),
             max_images: std::num::NonZeroUsize::new(2),
             max_encoded_image_bytes: std::num::NonZeroUsize::new(2 * SHOT_PNG_B64.len()),
+            recordings: None,
         }),
         ..model_with(true, false)
     };

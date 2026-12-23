@@ -480,3 +480,90 @@ async fn picker_preserves_cursor_replay_and_scroll_and_drops_stale_numeric_comma
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn fork_restores_mixed_recordings_as_editable_metadata_and_keeps_the_precise_original_bytes()
+{
+    use crate::cli::attachments::recording_fixture::{VIDEO, WAVE};
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let source = host.session_id;
+    let wave = encode_base64(WAVE);
+    let video = encode_base64(VIDEO);
+    let pdf = encode_base64(b"%PDF-1.7\n");
+    let messages = seed(
+        &mut host,
+        vec![
+            vec![MessagePart::text("first")],
+            vec![
+                MessagePart::text("revisit recording"),
+                MessagePart::recording("audio/wav", &wave, Some("../../private/voice.wav".into())),
+                MessagePart::document("application/pdf", &pdf, Some("summary.pdf".into())),
+                MessagePart::recording("video/webm", &video, Some(r"C:\private\clip.webm".into())),
+            ],
+        ],
+    );
+    fixture.write_workspace_file("voice.wav", "must never read");
+    fixture.write_workspace_file("clip.webm", "must never read");
+    host.state.composer.set_text("source draft");
+    workspace_shortcut(&mut host, 'b').await;
+    host_type(&mut host, "revisit").await;
+    assert_eq!(menu(&host).current().unwrap().before, Some(messages[2].id));
+    draw(&mut host, 116, 29);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    let denied = draw(&mut host, 116, 29);
+    assert!(
+        denied.contains("This model cannot accept the saved files"),
+        "{denied}"
+    );
+    assert_eq!(host.session_id, source);
+    assert_eq!(host.state.composer.text(), "source draft");
+    assert!(!host.state.has_files());
+    // Advertise input support only on the local mock runner, never
+    // change the endpoint or submit the edited draft to a provider.
+    host.runtime
+        .model
+        .input_media
+        .get_or_insert_with(Default::default)
+        .recordings = Some(opencode_core::RecordingInput::AudioVideo);
+    host.rebuild_runner();
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    let screen = draw(&mut host, 116, 29);
+    for label in [
+        "3 files",
+        "Audio · voice.wav",
+        "Video · clip.webm",
+        "PDF · summary.pdf",
+    ] {
+        assert!(screen.contains(label), "{screen}");
+    }
+    for hidden in ["private/", "UklG", "GkXf", "must never read"] {
+        assert!(!screen.contains(hidden), "{screen}");
+    }
+    let action = arm(&mut host);
+    host.execute_effect(action).await;
+    let fork = host.session_id;
+    assert_ne!(source, fork);
+    assert_eq!(host.state.composer.text(), "revisit recording");
+    assert_eq!(
+        host.state.file_labels().collect::<Vec<_>>(),
+        [
+            ("audio", "voice.wav"),
+            ("PDF", "summary.pdf"),
+            ("video", "clip.webm")
+        ]
+    );
+    assert!(
+        matches!(&host.state.pending_files.iter().collect::<Vec<_>>()[..],
+        [UserAttachment::Recording(a),UserAttachment::Document(d),UserAttachment::Recording(v)]
+            if a.data==wave && d.data==pdf && v.data==video)
+    );
+    assert!(!host.state.files_compatible());
+    host.load_session(source).await;
+    assert_eq!(host.state.composer.text(), "source draft");
+    host.load_session(fork).await;
+    assert_eq!(host.state.pending_files.iter().len(), 3);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

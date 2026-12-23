@@ -14,6 +14,9 @@
 # input_media restricts inline attachments on that exact endpoint. Omitted
 # fields are unknown. images = [] disables images. The PDF
 # gateway mode can use a separately billed document parser.
+# Optional release labels are matched by serving provider and model ID in
+# the OpenCode catalog (fc932c8c, models-dev/snapshot.txt). Missing dates
+# and families never hide a configured model. Custom routes may omit them.
 # Prices are USD per million tokens and are reference defaults — edit freely.
 # On verified direct routes, the runner also accounts for applicable cache,
 # long-context and speed multipliers. Account-specific charges can differ.
@@ -33,6 +36,7 @@ api_key_env = "ANTHROPIC_API_KEY"
 [[models]]
 id = "claude-fable-5-2"
 provider = "anthropic"
+release = { name = "Claude Fable 5.2", released = "2026-11-09", family = "claude-fable" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 1000000
@@ -46,6 +50,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "claude-opus-5-6"
 provider = "anthropic"
+release = { name = "Claude Opus 5.6", released = "2026-12-21", family = "claude-opus" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 1000000
@@ -59,6 +64,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "claude-sonnet-5-6"
 provider = "anthropic"
+release = { name = "Claude Sonnet 5.6", released = "2026-12-21", family = "claude-sonnet" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 1000000
@@ -72,6 +78,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "claude-opus-5-5"
 provider = "anthropic"
+release = { name = "Claude Opus 5.5", released = "2026-09-22", family = "claude-opus" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 1000000
@@ -85,6 +92,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "claude-sonnet-5-5"
 provider = "anthropic"
+release = { name = "Claude Sonnet 5.5", released = "2026-09-28", family = "claude-sonnet" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 1000000
@@ -98,6 +106,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "claude-haiku-5-5"
 provider = "anthropic"
+release = { name = "Claude Haiku 5.5", released = "2026-10-07", family = "claude-haiku" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 1000000
@@ -124,6 +133,7 @@ output_cost_per_mtok = 15
 [[models]]
 id = "claude-haiku-4-5"
 provider = "anthropic"
+release = { name = "Claude Haiku 4.5 (latest)", released = "2025-10-15", family = "claude-haiku" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 200000
@@ -142,6 +152,7 @@ api_key_env = "OPENCODE_API_KEY"
 [[models]]
 id = "big-pickle"
 provider = "opencode"
+release = { name = "Big Pickle", released = "2025-10-17", family = "big-pickle" }
 edit_tools = "edit_write"
 context_window = 200000
 max_output = 32000
@@ -153,6 +164,7 @@ output_cost_per_mtok = 0
 [[models]]
 id = "muse-ember-1.1-free"
 provider = "opencode"
+release = { name = "Muse Ember 1.1 Free", released = "2026-12-08", family = "muse-ember-free" }
 edit_tools = "edit_write"
 input_media = { pdf = "native" }
 context_window = 1048576
@@ -166,6 +178,7 @@ reasoning_efforts = ["minimal", "low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "deepseek-v4.1-flash-free"
 provider = "opencode"
+release = { name = "DeepSeek V4.1 Flash 1214 Free", released = "2026-12-14", family = "deepseek-flash-free" }
 edit_tools = "edit_write"
 context_window = 200000
 max_output = 32000
@@ -178,6 +191,7 @@ reasoning_efforts = ["low", "high", "max"]
 [[models]]
 id = "mimo-v2.6-flash-free"
 provider = "opencode"
+release = { name = "MiMo-V2.6-Flash Free", released = "2026-09-22", family = "mimo-flash-free" }
 edit_tools = "edit_write"
 context_window = 200000
 max_output = 32000
@@ -189,6 +203,7 @@ output_cost_per_mtok = 0
 [[models]]
 id = "nemotron-3.5-super-vl-free"
 provider = "opencode"
+release = { name = "Nemotron 3.5 Super VL Free", released = "2026-10-15", family = "nemotron-super-free" }
 edit_tools = "edit_write"
 context_window = 1048576
 max_output = 131072
@@ -201,6 +216,7 @@ reasoning_efforts = ["minimal", "low", "medium", "high", "xhigh"]
 [[models]]
 id = "nemotron-3.5-lightning-free"
 provider = "opencode"
+release = { name = "Nemotron 3.5 Lightning Free", released = "2026-08-11", family = "nemotron-lightning-free" }
 edit_tools = "edit_write"
 context_window = 262144
 max_output = 262144
@@ -212,6 +228,7 @@ output_cost_per_mtok = 0
 [[models]]
 id = "iceman-free"
 provider = "opencode"
+release = { name = "Iceman Free", released = "2026-11-06" }
 edit_tools = "edit_write"
 context_window = 262144
 max_output = 131072
@@ -223,6 +240,7 @@ output_cost_per_mtok = 0
 [[models]]
 id = "subq-savant-1.4-free"
 provider = "opencode"
+release = { name = "SubQ Savant 1.4 Free", released = "2026-12-04", family = "subq-savant" }
 edit_tools = "edit_write"
 context_window = 4194304
 max_output = 4194304
@@ -235,6 +253,7 @@ reasoning_efforts = ["low", "high", "max"]
 [[models]]
 id = "flint-v1.1-free"
 provider = "opencode"
+release = { name = "Flint 1.1 Free", released = "2026-12-02", family = "flint-free" }
 edit_tools = "edit_write"
 context_window = 262144
 max_output = 262144
@@ -246,6 +265,7 @@ output_cost_per_mtok = 0
 [[models]]
 id = "hy4-flash-free"
 provider = "opencode"
+release = { name = "Hy4 flash Free", released = "2026-11-16", family = "hy-flash-free" }
 edit_tools = "edit_write"
 context_window = 1048576
 max_output = 65536
@@ -265,6 +285,7 @@ api_key_env = "OPENAI_API_KEY"
 [[models]]
 id = "gpt-6.3-astra"
 provider = "openai"
+release = { name = "GPT-6.3 Astra", released = "2026-12-11", family = "gpt-astra" }
 edit_tools = "patch"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 1050000
@@ -279,6 +300,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh", "max", "persistent"]
 [[models]]
 id = "gpt-6.2-sol"
 provider = "openai"
+release = { name = "GPT-6.2 Sol", released = "2026-11-17", family = "gpt-sol" }
 edit_tools = "patch"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 1050000
@@ -292,6 +314,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "gpt-6.1-terra"
 provider = "openai"
+release = { name = "GPT-6.1 Terra", released = "2026-10-26", family = "gpt-terra" }
 edit_tools = "patch"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 1050000
@@ -305,6 +328,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "gpt-6-luna"
 provider = "openai"
+release = { name = "GPT-6 Luna", released = "2026-09-22", family = "gpt-luna" }
 edit_tools = "patch"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 1050000
@@ -318,6 +342,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "gpt-6-sol"
 provider = "openai"
+release = { name = "GPT-6 Sol", released = "2026-09-22", family = "gpt-sol" }
 edit_tools = "patch"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 1050000
@@ -331,6 +356,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "gpt-5.6"
 provider = "openai"
+release = { name = "GPT-5.6", released = "2026-07-09", family = "gpt-sol" }
 edit_tools = "patch"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 1050000
@@ -345,6 +371,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
 id = "gpt-4.1"
 # Deprecated but still served until 2027-01-14.
 provider = "openai"
+release = { name = "GPT-4.1", released = "2025-04-14", family = "gpt" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 1047576
@@ -363,6 +390,7 @@ api_key_env = "GEMINI_API_KEY"
 [[models]]
 id = "gemini-4-neon"
 provider = "google"
+release = { name = "Gemini 4 Neon", released = "2026-11-18", family = "gemini" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/webp"] }
 context_window = 1048576
@@ -376,6 +404,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh"]
 [[models]]
 id = "gemini-helium"
 provider = "google"
+release = { name = "Gemini Helium", released = "2026-12-18", family = "gemini" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/webp"] }
 context_window = 1048576
@@ -389,6 +418,7 @@ reasoning_efforts = ["minimal", "low", "medium", "high", "xhigh"]
 [[models]]
 id = "gemini-4-hydrogen"
 provider = "google"
+release = { name = "Gemini 4 Hydrogen", released = "2026-11-12", family = "gemini" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/webp"] }
 context_window = 1048576
@@ -402,6 +432,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh"]
 [[models]]
 id = "gemini-4-carbon"
 provider = "google"
+release = { name = "Gemini 4 Carbon", released = "2026-11-10", family = "gemini" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/webp"] }
 context_window = 1048576
@@ -416,6 +447,7 @@ reasoning_efforts = ["low", "medium", "high"]
 id = "gemini-4-argon"
 # Existing projects can still use this ID. Google bills Carbon rates.
 provider = "google"
+release = { name = "Gemini 4 Argon", released = "2026-10-13", family = "gemini" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/webp"] }
 context_window = 1048576
@@ -430,6 +462,7 @@ reasoning_efforts = ["low", "medium", "high"]
 id = "gemini-3.8-flash"
 # Introductory rates through 2026-12-31, then $1.50 / $7.50.
 provider = "google"
+release = { name = "Gemini 3.8 Flash", released = "2026-09-02", family = "gemini-flash" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/webp"] }
 context_window = 1048576
@@ -444,6 +477,7 @@ reasoning_efforts = ["low", "medium", "high"]
 id = "gemini-3.6-flash"
 # Introductory rates through 2026-12-31, then $1.50 / $7.50.
 provider = "google"
+release = { name = "Gemini 3.6 Flash", released = "2026-07-21", family = "gemini-flash" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/webp"] }
 context_window = 1048576
@@ -457,6 +491,7 @@ reasoning_efforts = ["minimal", "low", "medium", "high"]
 [[models]]
 id = "gemini-3.5-flash-lite"
 provider = "google"
+release = { name = "Gemini 3.5 Flash Lite", released = "2026-07-21", family = "gemini-flash-lite" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/webp"] }
 context_window = 1048576
@@ -471,6 +506,7 @@ reasoning_efforts = ["minimal", "low", "medium", "high"]
 id = "gemini-3.5-flash"
 # Legacy alias supported by Google on the 3.6 Flash endpoint.
 provider = "google"
+release = { name = "Gemini 3.5 Flash", released = "2026-05-19", family = "gemini-flash" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/webp"] }
 context_window = 1048576
@@ -484,6 +520,7 @@ reasoning_efforts = ["minimal", "low", "medium", "high"]
 [[models]]
 id = "gemini-3.1-flash-lite"
 provider = "google"
+release = { name = "Gemini 3.1 Flash Lite", released = "2026-05-07", family = "gemini-flash-lite" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/webp"] }
 context_window = 1048576
@@ -503,6 +540,7 @@ api_key_env = "OPENROUTER_API_KEY"
 [[models]]
 id = "anthropic/claude-fable-5.2"
 provider = "openrouter"
+release = { name = "Claude Fable 5.2", released = "2026-11-09", family = "claude-fable" }
 edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 1000000
@@ -516,6 +554,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "openai/gpt-6.3-astra"
 provider = "openrouter"
+release = { name = "GPT-6.3 Astra", released = "2026-12-11", family = "gpt-astra" }
 edit_tools = "patch"
 input_media = { pdf = "gateway" }
 context_window = 1050000
@@ -528,6 +567,7 @@ output_cost_per_mtok = 40
 [[models]]
 id = "google/gemini-4-neon"
 provider = "openrouter"
+release = { name = "Gemini 4 Neon", released = "2026-11-18", family = "gemini" }
 edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 1048576
@@ -554,6 +594,7 @@ reasoning_efforts = ["minimal", "low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "deepseek/deepseek-v4.1-flash-1214"
 provider = "openrouter"
+release = { name = "DeepSeek V4.1 Flash 1214", released = "2026-12-14", family = "deepseek-flash" }
 edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 1048576
@@ -566,6 +607,7 @@ output_cost_per_mtok = 0.6
 [[models]]
 id = "qwen/qwen4-35b-a3b"
 provider = "openrouter"
+release = { name = "Qwen4 35B-A3B", released = "2026-12-04", family = "qwen" }
 edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 1048576
@@ -579,6 +621,7 @@ reasoning_efforts = ["low", "high", "xhigh"]
 [[models]]
 id = "moonshotai/kimi-k3.1-pro"
 provider = "openrouter"
+release = { name = "Kimi K3.1 Pro", released = "2026-10-23", family = "kimi-pro" }
 edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 1048576
@@ -592,6 +635,7 @@ reasoning_efforts = ["low", "high", "max"]
 [[models]]
 id = "z-ai/glm-5.4"
 provider = "openrouter"
+release = { name = "GLM-5.4", released = "2026-11-23", family = "glm" }
 edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 1048576
@@ -605,6 +649,7 @@ reasoning_efforts = ["low", "high", "max"]
 [[models]]
 id = "x-ai/grok-4.7"
 provider = "openrouter"
+release = { name = "Grok 4.7", released = "2026-09-21", family = "grok" }
 edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 500000
@@ -618,6 +663,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh"]
 [[models]]
 id = "minimax/minimax-m4"
 provider = "openrouter"
+release = { name = "MiniMax-M4", released = "2026-12-03", family = "minimax-m" }
 edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 1000000
@@ -631,6 +677,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "openrouter/free"
 provider = "openrouter"
+release = { name = "Free Models Router", released = "2026-02-01" }
 edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 200000
@@ -643,6 +690,7 @@ output_cost_per_mtok = 0
 [[models]]
 id = "scaledown/toolcall-fast:free"
 provider = "openrouter"
+release = { name = "Toolcall Fast (free)", released = "2026-12-15" }
 edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 100000
@@ -655,6 +703,7 @@ output_cost_per_mtok = 0
 [[models]]
 id = "scaledown/toolcall:free"
 provider = "openrouter"
+release = { name = "Toolcall (free)", released = "2026-12-01" }
 edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 1000000
@@ -679,6 +728,7 @@ output_cost_per_mtok = 0
 [[models]]
 id = "recursive/flint-v1.1:free"
 provider = "openrouter"
+release = { name = "Flint 1.1 (free)", released = "2026-12-02", family = "flint" }
 edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 262144
@@ -691,6 +741,7 @@ output_cost_per_mtok = 0
 [[models]]
 id = "liquid/lfm-3-1.7b:free"
 provider = "openrouter"
+release = { name = "LFM3-1.7B (free)", released = "2026-10-27", family = "lfm-free" }
 edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 262144
@@ -703,6 +754,7 @@ output_cost_per_mtok = 0
 [[models]]
 id = "nvidia/nemotron-3.5-super-vl:free"
 provider = "openrouter"
+release = { name = "Nemotron 3.5 Super VL (free)", released = "2026-10-15", family = "nemotron-super-free" }
 edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 1000000
@@ -727,6 +779,7 @@ output_cost_per_mtok = 0
 [[models]]
 id = "z-ai/glm-5.3:free"
 provider = "openrouter"
+release = { name = "GLM 5.3 (free)", released = "2026-08-14", family = "glm" }
 edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 1048576
@@ -739,6 +792,7 @@ output_cost_per_mtok = 0
 [[models]]
 id = "nvidia/nemotron-3.5-lightning:free"
 provider = "openrouter"
+release = { name = "Nemotron 3.5 Lightning (free)", released = "2026-08-11", family = "nemotron-lightning-free" }
 edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 1000000
@@ -751,6 +805,7 @@ output_cost_per_mtok = 0
 [[models]]
 id = "nvidia/nemotron-3-ultra-550b-a55b:free"
 provider = "openrouter"
+release = { name = "Nemotron 3 Ultra (free)", released = "2026-06-04", family = "nemotron-ultra-free" }
 edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 1000000
@@ -764,6 +819,7 @@ reasoning_efforts = ["medium", "high"]
 [[models]]
 id = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
 provider = "openrouter"
+release = { name = "Nemotron 3 Nano Omni (free)", released = "2026-04-28", family = "nemotron-nano-free" }
 edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 256000
@@ -776,6 +832,7 @@ output_cost_per_mtok = 0
 [[models]]
 id = "google/gemma-4-26b-a4b-it:free"
 provider = "openrouter"
+release = { name = "Gemma 4 26B A4B  (free)", released = "2026-04-02", family = "gemma-free" }
 edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 262144
@@ -788,6 +845,7 @@ output_cost_per_mtok = 0
 [[models]]
 id = "google/gemma-4-31b-it:free"
 provider = "openrouter"
+release = { name = "Gemma 4 31B (free)", released = "2026-04-02", family = "gemma-free" }
 edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 262144
@@ -806,6 +864,7 @@ api_key_env = "META_API_KEY"
 [[models]]
 id = "muse-ember-1.1"
 provider = "meta"
+release = { name = "Muse Ember 1.1", released = "2026-12-08", family = "muse-ember" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 1048576
@@ -820,6 +879,7 @@ reasoning_efforts = ["minimal", "low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "muse-wonder-1.0"
 provider = "meta"
+release = { name = "Muse Wonder", released = "2026-10-12", family = "muse-wonder" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 1048576
@@ -833,6 +893,7 @@ reasoning_efforts = ["minimal", "low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "muse-spark-1.3"
 provider = "meta"
+release = { name = "Muse Spark 1.3", released = "2026-09-02", family = "muse-spark" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 1048576
@@ -846,6 +907,7 @@ reasoning_efforts = ["minimal", "low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "muse-ember-1.0"
 provider = "meta"
+release = { name = "Muse Ember", released = "2026-11-09", family = "muse-ember" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "native" }
 context_window = 1048576
@@ -866,6 +928,7 @@ api_key_env = "DEEPSEEK_API_KEY"
 [[models]]
 id = "deepseek-flash"
 provider = "deepseek"
+release = { name = "DeepSeek V4.1 Flash 1214", released = "2026-12-14", family = "deepseek-flash" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "unsupported" }
 context_window = 1048576
@@ -879,6 +942,7 @@ reasoning_efforts = ["low", "high", "max"]
 [[models]]
 id = "deepseek-v4-pro"
 provider = "deepseek"
+release = { name = "DeepSeek V4 Pro", released = "2026-08-13", family = "deepseek-pro" }
 edit_tools = "edit_write"
 input_media = { images = [], pdf = "unsupported" }
 context_window = 1048576
@@ -893,6 +957,7 @@ reasoning_efforts = ["low", "high", "max"]
 # Older sessions can still call this alias at the Flash rate.
 id = "deepseek-v4-flash"
 provider = "deepseek"
+release = { name = "DeepSeek V4 Flash", released = "2026-12-14", family = "deepseek-flash" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "unsupported" }
 context_window = 1048576
@@ -912,6 +977,7 @@ api_key_env = "XAI_API_KEY"
 [[models]]
 id = "grok-4.7"
 provider = "xai"
+release = { name = "Grok 4.7", released = "2026-09-21", family = "grok" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/webp"] }
 context_window = 500000
@@ -925,6 +991,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh"]
 [[models]]
 id = "grok-4.6"
 provider = "xai"
+release = { name = "Grok 4.6", released = "2026-08-12", family = "grok" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/webp"] }
 context_window = 500000
@@ -938,6 +1005,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh"]
 [[models]]
 id = "grok-4.5"
 provider = "xai"
+release = { name = "Grok 4.5", released = "2026-07-08", family = "grok" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/webp"] }
 context_window = 500000
@@ -951,6 +1019,7 @@ reasoning_efforts = ["low", "medium", "high"]
 [[models]]
 id = "grok-4.3"
 provider = "xai"
+release = { name = "Grok 4.3", released = "2026-04-17", family = "grok" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/webp"] }
 context_window = 1000000
@@ -964,6 +1033,7 @@ reasoning_efforts = ["low", "medium"]
 [[models]]
 id = "grok-4.20-0309-reasoning"
 provider = "xai"
+release = { name = "Grok 4.20 (Reasoning)", released = "2026-03-09", family = "grok" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/webp"] }
 context_window = 1000000
@@ -983,6 +1053,7 @@ api_key_env = "GROQ_API_KEY"
 [[models]]
 id = "qwen/qwen3.8-27b"
 provider = "groq"
+release = { name = "Qwen3.8 27B", released = "2026-08-14", family = "qwen" }
 edit_tools = "edit_write"
 input_media = { max_images = 3 }
 context_window = 131072
@@ -996,6 +1067,7 @@ reasoning_efforts = ["low", "medium", "high"]
 [[models]]
 id = "openai/gpt-oss-120b"
 provider = "groq"
+release = { name = "GPT OSS 120B", released = "2025-08-05", family = "gpt-oss" }
 edit_tools = "edit_write"
 input_media = { images = [] }
 context_window = 131072
@@ -1009,6 +1081,7 @@ reasoning_efforts = ["low", "medium", "high"]
 [[models]]
 id = "openai/gpt-oss-20b"
 provider = "groq"
+release = { name = "GPT OSS 20B", released = "2025-08-05", family = "gpt-oss" }
 edit_tools = "edit_write"
 input_media = { images = [] }
 context_window = 131072
@@ -1022,6 +1095,7 @@ reasoning_efforts = ["low", "medium", "high"]
 [[models]]
 id = "openai/gpt-oss-safeguard-20b"
 provider = "groq"
+release = { name = "Safety GPT OSS 20B", released = "2025-10-29", family = "gpt-oss-safeguard" }
 edit_tools = "edit_write"
 input_media = { images = [] }
 context_window = 131072
@@ -1066,6 +1140,7 @@ api_key_env = "MISTRAL_API_KEY"
 [[models]]
 id = "mistral-large-4"
 provider = "mistral"
+release = { name = "Mistral Large 4", released = "2026-10-05", family = "mistral-large" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "parsed" }
 context_window = 1048576
@@ -1079,6 +1154,7 @@ reasoning_efforts = ["low", "medium", "high"]
 [[models]]
 id = "mistral-5-flash"
 provider = "mistral"
+release = { name = "Mistral 5 Flash", released = "2026-12-17", family = "mistral-flash" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "parsed" }
 context_window = 1048576
@@ -1092,6 +1168,7 @@ reasoning_efforts = ["low", "high", "max"]
 [[models]]
 id = "mistral-5-nano"
 provider = "mistral"
+release = { name = "Mistral 5 Nano", released = "2026-12-17", family = "mistral-nano" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "parsed" }
 context_window = 1048576
@@ -1119,6 +1196,7 @@ reasoning_efforts = ["high"]
 [[models]]
 id = "mistral-medium-2604"
 provider = "mistral"
+release = { name = "Mistral Medium 3.5", released = "2026-04-28", family = "mistral-medium" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "parsed" }
 context_window = 262144
@@ -1132,6 +1210,7 @@ reasoning_efforts = ["high"]
 [[models]]
 id = "mistral-small-2603"
 provider = "mistral"
+release = { name = "Mistral Small 4", released = "2026-03-16", family = "mistral-small" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "parsed" }
 context_window = 262144
@@ -1145,6 +1224,7 @@ reasoning_efforts = ["high"]
 [[models]]
 id = "magistral-medium-latest"
 provider = "mistral"
+release = { name = "Magistral Medium (latest)", released = "2026-04-28", family = "magistral-medium" }
 edit_tools = "edit_write"
 # Mistral retired this exact alias on 2026-07-31. The API can bill a
 # replacement or reject it. Require an explicit choice for new calls.
@@ -1161,6 +1241,7 @@ reasoning_efforts = ["high"]
 [[models]]
 id = "zai-glm-5-4"
 provider = "mistral"
+release = { name = "GLM-5.4", released = "2026-11-23", family = "glm" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "parsed" }
 context_window = 1048576
@@ -1174,6 +1255,7 @@ reasoning_efforts = ["low", "high", "max"]
 [[models]]
 id = "deepseek-v4-1-flash-1017"
 provider = "mistral"
+release = { name = "DeepSeek V4.1 Flash 1017", released = "2026-10-17", family = "deepseek-flash" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "parsed" }
 context_window = 1048576
@@ -1193,6 +1275,7 @@ api_key_env = "TOGETHER_API_KEY"
 [[models]]
 id = "moonshotai/Kimi-K3.1-Pro"
 provider = "togetherai"
+release = { name = "Kimi K3.1 Pro", released = "2026-10-23", family = "kimi-pro" }
 edit_tools = "edit_write"
 context_window = 1048576
 max_output = 1048576
@@ -1205,6 +1288,7 @@ reasoning_efforts = ["low", "medium", "high", "max"]
 [[models]]
 id = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
 provider = "togetherai"
+release = { name = "DeepSeek V4.1 Flash 1017", released = "2026-10-17", family = "deepseek-flash" }
 edit_tools = "edit_write"
 context_window = 1048576
 max_output = 384000
@@ -1217,6 +1301,7 @@ reasoning_efforts = ["low", "high", "max"]
 [[models]]
 id = "MiniMaxAI/MiniMax-M3.1-Flash"
 provider = "togetherai"
+release = { name = "MiniMax-M3.1-Flash", released = "2026-10-19", family = "minimax-m-flash" }
 edit_tools = "edit_write"
 context_window = 1048576
 max_output = 524288
@@ -1229,6 +1314,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "stepfun-ai/Step-5"
 provider = "togetherai"
+release = { name = "Step 5", released = "2026-12-01", family = "step" }
 edit_tools = "edit_write"
 context_window = 1048576
 max_output = 65536
@@ -1241,6 +1327,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "thinkingmachines/Inkling-2-Small"
 provider = "togetherai"
+release = { name = "Inkling 2 Small", released = "2026-11-05", family = "inkling-small" }
 edit_tools = "edit_write"
 context_window = 1048576
 max_output = 262144
@@ -1253,6 +1340,7 @@ reasoning_efforts = ["minimal", "low", "medium", "high", "max"]
 [[models]]
 id = "tencent/Hy4"
 provider = "togetherai"
+release = { name = "Hy4", released = "2026-11-04", family = "hy" }
 edit_tools = "edit_write"
 context_window = 1048576
 max_output = 65536
@@ -1265,6 +1353,7 @@ reasoning_efforts = ["high"]
 [[models]]
 id = "meta-models/Muse-Spark-Open-816B-A42B"
 provider = "togetherai"
+release = { name = "Muse Spark Open", released = "2026-10-15", family = "muse-spark" }
 edit_tools = "edit_write"
 context_window = 1048576
 max_output = 131072
@@ -1283,6 +1372,7 @@ api_key_env = "FIREWORKS_API_KEY"
 [[models]]
 id = "accounts/fireworks/models/deepseek-v4p1-flash-1214"
 provider = "fireworks"
+release = { name = "DeepSeek V4.1 Flash 1214", released = "2026-12-14", family = "deepseek-flash" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif"], pdf = "unsupported", max_encoded_image_bytes = 9_999_999 }
 context_window = 1048576
@@ -1296,6 +1386,7 @@ reasoning_efforts = ["low", "high", "max"]
 [[models]]
 id = "accounts/fireworks/models/qwen4-max"
 provider = "fireworks"
+release = { name = "Qwen4 Max", released = "2026-11-16", family = "qwen-max" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif"], pdf = "unsupported", max_encoded_image_bytes = 9_999_999 }
 context_window = 262144
@@ -1309,6 +1400,7 @@ reasoning_efforts = ["low", "high", "xhigh"]
 [[models]]
 id = "accounts/fireworks/routers/kimi-latest"
 provider = "fireworks"
+release = { name = "Kimi Latest (Kimi K3.1 Pro)", released = "2026-10-23", family = "kimi-pro" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif"], pdf = "unsupported", max_encoded_image_bytes = 9_999_999 }
 context_window = 1048576
@@ -1322,6 +1414,7 @@ reasoning_efforts = ["low", "medium", "high", "max"]
 [[models]]
 id = "accounts/fireworks/models/inkling-2-small"
 provider = "fireworks"
+release = { name = "Inkling 2 Small", released = "2026-11-05", family = "inkling-small" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif"], pdf = "unsupported", max_encoded_image_bytes = 9_999_999 }
 context_window = 1048576
@@ -1335,6 +1428,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "accounts/fireworks/models/hy4-flash"
 provider = "fireworks"
+release = { name = "Hy4 flash", released = "2026-11-16", family = "hy-flash" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif"], pdf = "unsupported", max_encoded_image_bytes = 9_999_999 }
 context_window = 524288
@@ -1348,6 +1442,7 @@ reasoning_efforts = ["high"]
 [[models]]
 id = "accounts/fireworks/models/ultramarine-1-flash-us"
 provider = "fireworks"
+release = { name = "Ultramarine 1 Flash (legacy -us ID)", released = "2026-11-12", family = "ultramarine" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif"], pdf = "unsupported", max_encoded_image_bytes = 9_999_999 }
 context_window = 1048576
@@ -1367,6 +1462,7 @@ api_key_env = "CEREBRAS_API_KEY"
 [[models]]
 id = "inkling-2-small"
 provider = "cerebras"
+release = { name = "Inkling 2 Small", released = "2026-11-05", family = "inkling-small" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png"] }
 context_window = 262144
@@ -1380,6 +1476,7 @@ reasoning_efforts = ["minimal", "low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "qwen-3.8-27b"
 provider = "cerebras"
+release = { name = "Qwen3.8 27B", released = "2026-08-14", family = "qwen" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png"] }
 context_window = 131072
@@ -1393,6 +1490,7 @@ reasoning_efforts = ["low", "medium", "high"]
 [[models]]
 id = "gpt-oss-120b"
 provider = "cerebras"
+release = { name = "GPT OSS 120B", released = "2025-08-05", family = "gpt-oss" }
 edit_tools = "edit_write"
 input_media = { images = [] }
 context_window = 131072
@@ -1412,6 +1510,7 @@ api_key_env = "AI_GATEWAY_API_KEY"
 [[models]]
 id = "anthropic/claude-fable-5.2-fast"
 provider = "vercel"
+release = { name = "Claude Fable 5.2 (Fast)", released = "2026-11-09", family = "claude-fable" }
 edit_tools = "edit_write"
 input_media = { pdf = "native" }
 context_window = 1000000
@@ -1425,6 +1524,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "openai/gpt-6.3-astra-fast"
 provider = "vercel"
+release = { name = "GPT-6.3 Astra (Fast)", released = "2026-12-11", family = "gpt-astra" }
 edit_tools = "patch"
 input_media = { pdf = "native" }
 context_window = 1050000
@@ -1437,6 +1537,7 @@ output_cost_per_mtok = 80
 [[models]]
 id = "google/gemini-4-neon-fast"
 provider = "vercel"
+release = { name = "Gemini 4 Neon (Fast)", released = "2026-11-18", family = "gemini" }
 edit_tools = "edit_write"
 input_media = { pdf = "native" }
 context_window = 1000000
@@ -1450,6 +1551,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh"]
 [[models]]
 id = "meta/muse-ember-1.1"
 provider = "vercel"
+release = { name = "Muse Ember 1.1", released = "2026-12-08", family = "muse-ember" }
 edit_tools = "edit_write"
 input_media = { pdf = "native" }
 context_window = 1048576
@@ -1463,6 +1565,7 @@ reasoning_efforts = ["minimal", "low", "medium", "high", "xhigh", "max"]
 [[models]]
 id = "deepseek/deepseek-v4.1-flash-1017-ultrafast"
 provider = "vercel"
+release = { name = "DeepSeek V4.1 Flash 1017 Ultrafast", released = "2026-11-06", family = "deepseek" }
 edit_tools = "edit_write"
 context_window = 1048576
 max_output = 1048576
@@ -1475,6 +1578,7 @@ reasoning_efforts = ["low", "high", "max"]
 [[models]]
 id = "moonshotai/kimi-k3.1-pro-highspeed"
 provider = "vercel"
+release = { name = "Kimi K3.1 Pro Highspeed", released = "2026-10-23", family = "kimi-pro" }
 edit_tools = "edit_write"
 context_window = 1048576
 max_output = 1048576
@@ -1487,6 +1591,7 @@ reasoning_efforts = ["low", "high", "max"]
 [[models]]
 id = "zai/glm-5.4"
 provider = "vercel"
+release = { name = "GLM 5.4", released = "2026-11-23", family = "glm" }
 edit_tools = "edit_write"
 context_window = 1048576
 max_output = 262144
@@ -1499,6 +1604,7 @@ reasoning_efforts = ["low", "high", "max"]
 [[models]]
 id = "alibaba/qwen4-35b-a3b"
 provider = "vercel"
+release = { name = "Qwen 4 35B A3B", released = "2026-12-04", family = "qwen" }
 edit_tools = "edit_write"
 context_window = 1000000
 max_output = 262144
@@ -1511,6 +1617,7 @@ reasoning_efforts = ["low", "high", "xhigh"]
 [[models]]
 id = "spacexai/grok-4.7"
 provider = "vercel"
+release = { name = "Grok 4.7", released = "2026-09-21", family = "grok" }
 edit_tools = "edit_write"
 context_window = 500000
 max_output = 500000
@@ -1523,6 +1630,7 @@ reasoning_efforts = ["low", "medium", "high", "xhigh"]
 [[models]]
 id = "mistral/mistral-large-4"
 provider = "vercel"
+release = { name = "Mistral Large 4", released = "2026-10-05", family = "mistral-large" }
 edit_tools = "edit_write"
 context_window = 1048576
 max_output = 262144

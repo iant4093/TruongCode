@@ -243,3 +243,80 @@ fn both_cli_export_spellings_keep_file_and_console_sanitized() {
     );
     assert_eq!(run(&["session", "export", &id]), raw);
 }
+
+#[test]
+fn sanitized_shape_does_not_require_a_transferable_session_or_reveal_recording_metadata() {
+    use opencode_storage::repository::SessionExportHistory;
+
+    const LIMIT: usize = 32 * 1024 * 1024;
+    let root = TempDir::new().unwrap();
+    let repo = SqliteRepository::open(root.path().join("shape.sqlite")).unwrap();
+    let row = repo
+        .create_session(&NewSession::new("private-project", "private-model"))
+        .unwrap();
+    // One synthetic audio clip repeated across messages exceeds the total
+    // transfer cap. Keep the fixture itself much smaller than its transcript.
+    let mut wave = b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x02\0\0\0\0\0".to_vec();
+    let size = 1024 * 1024;
+    wave.resize(size, 0);
+    wave[4..8].copy_from_slice(&u32::try_from(size - 8).unwrap().to_le_bytes());
+    wave[40..44].copy_from_slice(&u32::try_from(size - 44).unwrap().to_le_bytes());
+    let data = opencode_core::encode_base64(&wave);
+    let part = MessagePart::recording("audio/wav", &data, Some("private.wav".into()));
+    for seq in 0..25 {
+        repo.append_message(&Message::new(row.id, Role::User, vec![part.clone()], seq))
+            .unwrap();
+    }
+    repo.append_message(&Message::new(
+        row.id,
+        Role::Assistant,
+        vec![MessagePart::ProviderReplay(opencode_core::ProviderReplay {
+            provider: "provider".into(),
+            data: json!({"private":"unavailable"}),
+        })],
+        26,
+    ))
+    .unwrap();
+    let row = repo.get_session(row.id).unwrap().unwrap();
+    assert!(matches!(
+        repo.session_export_history(&row, Some(LIMIT)).unwrap(),
+        Some(SessionExportHistory::TooLarge)
+    ));
+    let (text, count) = export_sanitized_session_json(&repo, &row).unwrap();
+    let mut expected = vec![json!({"role":"user","parts":[{"type":"recording"}]}); 25];
+    expected.push(json!({"role":"assistant","parts":[]}));
+    assert_eq!(count, 26);
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap(),
+        json!({
+            "sanitized":true, "format":"sanitized_session_summary_v1", "mode":"build",
+            "message_count":26, "messages":expected
+        })
+    );
+    assert!(text.len() < 4096);
+    assert!(!text.contains(&data[..20]));
+    for stale in [
+        SessionRecord {
+            workspace_path: "other".into(),
+            ..row.clone()
+        },
+        SessionRecord {
+            created_at: row.created_at + 1,
+            ..row.clone()
+        },
+        SessionRecord {
+            title: "private-stale".into(),
+            ..row.clone()
+        },
+        SessionRecord {
+            mode: AgentMode::Plan,
+            ..row.clone()
+        },
+    ] {
+        let error = export_sanitized_session_json(&repo, &stale)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Could not read the session for a sanitized summary."));
+        assert!(!error.contains("private"));
+    }
+}

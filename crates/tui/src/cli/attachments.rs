@@ -5,13 +5,19 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use opencode_core::agent::{DocumentAttachment, ImageAttachment, UserAttachment};
+use opencode_core::agent::{
+    DocumentAttachment, ImageAttachment, RecordingAttachment, UserAttachment,
+};
 use opencode_core::document::{
     is_pdf_bytes, sanitize_document_name, MAX_DOCUMENT_BYTES, MAX_MESSAGE_ATTACHMENTS,
     MAX_MESSAGE_IMAGES, MAX_MESSAGE_IMAGE_BYTES, MAX_MESSAGE_TOTAL_ATTACHMENT_BYTES,
     MAX_MESSAGE_TOTAL_IMAGE_BYTES, PDF_MEDIA_TYPE,
 };
 use opencode_core::image::{encode_base64, image_mime_for_bytes, sanitize_image_name};
+use opencode_core::recording::{
+    recording_kind, recording_mime_for_extension, recording_mime_for_file, sanitize_recording_name,
+    MAX_MESSAGE_RECORDINGS, MAX_RECORDING_BYTES,
+};
 use opencode_core::{MessagePart, Role};
 
 use super::CliError;
@@ -28,8 +34,12 @@ pub(super) fn media_type(path: &Path) -> Option<&'static str> {
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",
         "gif" => "image/gif",
-        _ => return None,
+        _ => return recording_mime_for_extension(extension),
     })
+}
+
+pub(crate) fn recording_path(path: &Path) -> bool {
+    media_type(path).and_then(recording_kind).is_some()
 }
 
 pub(super) fn load(
@@ -114,7 +124,9 @@ impl PendingFiles {
         if parts.iter().any(|part| {
             !matches!(
                 part,
-                MessagePart::Image { .. } | MessagePart::Document { .. }
+                MessagePart::Image { .. }
+                    | MessagePart::Document { .. }
+                    | MessagePart::Recording { .. }
             )
         }) {
             return Err(INVALID);
@@ -165,6 +177,21 @@ impl PendingFiles {
                         bytes,
                     )
                 }
+                MessagePart::Recording {
+                    media_type,
+                    data,
+                    name,
+                } => {
+                    let bytes = size(&data);
+                    (
+                        UserAttachment::Recording(RecordingAttachment {
+                            media_type,
+                            data,
+                            name,
+                        }),
+                        bytes,
+                    )
+                }
                 _ => return Err(INVALID),
             };
             files.stage(file, bytes);
@@ -174,6 +201,11 @@ impl PendingFiles {
 
     pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = &UserAttachment> {
         self.files.iter().map(|(file, _)| file)
+    }
+
+    pub(crate) fn has_recordings(&self) -> bool {
+        self.iter()
+            .any(|file| matches!(file, UserAttachment::Recording(_)))
     }
 
     pub(crate) fn remove(&mut self, index: usize) -> bool {
@@ -230,10 +262,13 @@ impl PendingFiles {
             return Err(too_many());
         }
         let (remaining, image_remaining, images) = self.remaining_budget();
+        if recording_path(path) {
+            return self.append_recording(path, remaining.min(MAX_RECORDING_BYTES));
+        }
         let invalid =
             |message: &str| CliError::Message(format!("cannot attach {path:?}: {message}"));
         let mime = media_type(path)
-            .ok_or_else(|| invalid("expected a PNG, JPEG, WebP, GIF or PDF file"))?;
+            .ok_or_else(|| invalid("expected a PNG, JPEG, WebP, GIF, PDF, audio or video file"))?;
         let limit = if mime == PDF_MEDIA_TYPE {
             MAX_DOCUMENT_BYTES
         } else {
@@ -267,6 +302,56 @@ impl PendingFiles {
             })
         };
         self.stage(attachment, bytes.len());
+        Ok(())
+    }
+
+    // No filesystem path or file contents in diagnostics. Reuse the
+    // context reader's no-follow handles and stable file identity checks.
+    fn append_recording(&mut self, path: &Path, limit: usize) -> Result<(), CliError> {
+        use crate::local_context::{file, validate_user_path};
+        if self
+            .iter()
+            .filter(|file| matches!(file, UserAttachment::Recording(_)))
+            .count()
+            >= MAX_MESSAGE_RECORDINGS
+        {
+            return Err(CliError::Message(format!(
+                "Attach at most {MAX_MESSAGE_RECORDINGS} audio or video files per message."
+            )));
+        }
+        let unavailable = || {
+            CliError::Message(
+                "Select an unchanged regular recording file through a local path without links."
+                    .into(),
+            )
+        };
+        let extension = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .ok_or_else(unavailable)?;
+        validate_user_path(path).map_err(|_| unavailable())?;
+        let absolute = std::path::absolute(path).map_err(|_| unavailable())?;
+        let selected = file::stamp(&absolute, false).map_err(|_| unavailable())?;
+        if selected.length > limit as u64 {
+            return Err(CliError::Message(format!(
+                "Recording exceeds the remaining attachment budget ({limit} bytes)."
+            )));
+        }
+        let opened = file::open(&absolute, false).map_err(|_| unavailable())?;
+        file::verify(&absolute, &opened, selected).map_err(|_| unavailable())?;
+        let bytes = read_opened(&opened, limit).map_err(|_| unavailable())?;
+        file::verify(&absolute, &opened, selected).map_err(|_| unavailable())?;
+        let mime = recording_mime_for_file(extension, &bytes)
+            .map_err(|error| CliError::Message(error.to_string()))?;
+        let name = path.file_name().and_then(|s| s.to_str());
+        self.stage(
+            UserAttachment::Recording(RecordingAttachment {
+                media_type: mime.into(),
+                name: Some(sanitize_recording_name(mime, name)),
+                data: encode_base64(&bytes),
+            }),
+            bytes.len(),
+        );
         Ok(())
     }
 }
@@ -339,8 +424,115 @@ pub(crate) fn read_opened(file: &File, limit: usize) -> io::Result<Vec<u8>> {
 }
 
 #[cfg(test)]
+pub(crate) mod recording_fixture {
+    pub(crate) const WAVE:&[u8]=b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x02\0\0\0\0\0";
+    pub(crate) const VIDEO:&[u8]=b"\x1A\x45\xDF\xA3\x87\x42\x82\x84webm\x18\x53\x80\x67\xff\x16\x54\xae\x6b\x85\xae\x83\x83\x81\x01\x1f\x43\xb6\x75\x81\x00";
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recordings_are_staged_once_in_explicit_order_and_share_both_count_and_byte_budgets() {
+        use recording_fixture::{VIDEO, WAVE};
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::runtime::strip_verbatim_prefix(dir.path().canonicalize().unwrap());
+        let inputs = [
+            ("audio.WAV", WAVE),
+            ("x.gif", &b"GIF89a"[..]),
+            ("clip.webm", VIDEO),
+            ("plan.pdf", &b"%PDF-1.7\n"[..]),
+        ];
+        for (path, data) in inputs {
+            fs::write(root.join(path), data).unwrap();
+        }
+        let paths = inputs.map(|(path, _)| root.join(path));
+        let total = inputs.iter().map(|(_, data)| data.len()).sum::<usize>();
+        let budget = MAX_MESSAGE_TOTAL_ATTACHMENT_BYTES - total;
+        let staged = load(&paths, budget).unwrap();
+        assert!(
+            matches!(&staged[..],[UserAttachment::Recording(a),UserAttachment::Image(_),UserAttachment::Recording(v),UserAttachment::Document(_)] if a.media_type=="audio/wav" && a.name.as_deref()==Some("audio.WAV") && a.data==encode_base64(WAVE) && v.media_type=="video/webm" && v.name.as_deref()==Some("clip.webm") && v.data==encode_base64(VIDEO))
+        );
+        assert!(load(&paths, budget + 1)
+            .unwrap_err()
+            .to_string()
+            .contains("20 MiB"));
+        let mut audio_webm = VIDEO.to_vec();
+        audio_webm[26] = 2;
+        fs::write(root.join("sound.webm"), &audio_webm).unwrap();
+        let mut files = PendingFiles::default();
+        for _ in 0..MAX_MESSAGE_RECORDINGS {
+            files.append(&root.join("sound.webm")).unwrap();
+        }
+        let id = files.batch_id();
+        let err = files
+            .append(&root.join("PRIVATE_missing.wav"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("at most 4") && !err.contains("PRIVATE"),
+            "{err}"
+        );
+        assert_eq!(id, files.batch_id());
+        assert!(files.remove(0));
+        fs::remove_file(root.join("sound.webm")).unwrap();
+        files.append(&paths[2]).unwrap();
+        assert!(
+            matches!(files.iter().next(),Some(UserAttachment::Recording(a)) if a.media_type=="audio/webm" && a.data==encode_base64(&audio_webm))
+        );
+        assert!(
+            matches!(files.iter().last(),Some(UserAttachment::Recording(v)) if v.media_type=="video/webm")
+        );
+    }
+
+    #[test]
+    fn recording_staging_rejects_changed_linked_mislabeled_and_over_limit_inputs_without_paths() {
+        use recording_fixture::{VIDEO, WAVE};
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::runtime::strip_verbatim_prefix(dir.path().canonicalize().unwrap());
+        let selected = root.join("private");
+        fs::create_dir(&selected).unwrap();
+        fs::write(selected.join("a.wav"), WAVE).unwrap();
+        fs::write(selected.join("b.mp4"), WAVE).unwrap();
+        fs::write(selected.join("c.weba"), VIDEO).unwrap();
+        fs::write(selected.join("d.wav"), "private raw content").unwrap();
+        fs::write(selected.join("empty.wav"), []).unwrap();
+        fs::create_dir(selected.join("folder.mp3")).unwrap();
+        File::create(selected.join("large.mp3"))
+            .unwrap()
+            .set_len((MAX_RECORDING_BYTES + 1) as u64)
+            .unwrap();
+        let mut staged = PendingFiles::default();
+        staged.append(&selected.join("a.wav")).unwrap();
+        let id = staged.batch_id();
+        for name in [
+            "missing.wav",
+            "b.mp4",
+            "c.weba",
+            "d.wav",
+            "empty.wav",
+            "folder.mp3",
+            "large.mp3",
+        ] {
+            let error = staged.append(&selected.join(name)).unwrap_err().to_string();
+            assert!(
+                !error.contains("private") && !error.contains(name) && !error.contains("UklG"),
+                "{error}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&selected, root.join("link")).unwrap();
+            std::os::unix::fs::symlink(selected.join("a.wav"), root.join("link.wav")).unwrap();
+            assert!(staged.append(&root.join("link/a.wav")).is_err());
+            assert!(staged.append(&root.join("link.wav")).is_err());
+            fs::hard_link(selected.join("a.wav"), root.join("hard.wav")).unwrap();
+            assert!(staged.append(&root.join("hard.wav")).is_err());
+        }
+        assert_eq!(id, staged.batch_id());
+        assert_eq!(staged.iter().len(), 1);
+    }
 
     #[test]
     fn batch_id_tracks_restore_restage_clipboard_removal_and_take() {

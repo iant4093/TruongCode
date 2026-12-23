@@ -193,8 +193,8 @@ pub use native_compaction::{
 };
 pub use request::compute_cost_usd;
 pub use runner::{
-    AgentRunner, AgentRunnerConfig, DocumentAttachment, ImageAttachment, TurnOutcome,
-    UserAttachment, DEFAULT_MAX_STEPS_PER_TURN,
+    AgentRunner, AgentRunnerConfig, DocumentAttachment, ImageAttachment, RecordingAttachment,
+    TurnOutcome, UserAttachment, DEFAULT_MAX_STEPS_PER_TURN,
 };
 pub use steer::{
     SteerError, SteerMessage, SteerReceipt, MAX_PENDING_STEERS, MAX_STEER_PROMPT_LENGTH,

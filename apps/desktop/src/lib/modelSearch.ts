@@ -3,6 +3,31 @@ import { modelDisplayName, shortModelName } from './format';
 import { mediaSearchTerms } from './inputMedia';
 import { providerLabel } from './view';
 
+type Release = NonNullable<ModelDto['release']>;
+const releases = new WeakMap<Release, Readonly<Release>>();
+const utf8 = new TextEncoder();
+
+function validLabel(label: string) {
+  return typeof label === 'string' && !!label && label.length <= 128 && label.trim() === label &&
+    /^[\p{Alphabetic}\p{Number} _.+()-]+$/u.test(label) && utf8.encode(label).length <= 128;
+}
+
+/** Retain the exact published date, including across time zones. Ignore
+ * malformed metadata as a unit so it never replaces a usable route label. */
+export function modelRelease(value: ModelDto['release']) {
+  if (!value || typeof value !== 'object') return;
+  const { name, released, family } = value;
+  const known = releases.get(value);
+  if (known && known.name === name && known.released === released && known.family === family) return known;
+  if (!validLabel(name) || (family !== undefined && (!validLabel(family) || family.includes(' '))) ||
+      typeof released !== 'string' || !/^(?!0000)\d{4}-\d{2}-\d{2}$/.test(released)) return;
+  const day = new Date(released + 'T00:00:00Z');
+  if (!Number.isFinite(day.getTime()) || day.toISOString().slice(0, 10) !== released) return;
+  const release = { name, released, ...(family && { family }) };
+  releases.set(value, release);
+  return release;
+}
+
 /** The desktop host resolves a bare model ID in catalog order. Filter
  * providers and search terms only after deciding which row owns each ID. */
 export function firstModelChoices(models: readonly ModelDto[]): readonly ModelDto[] {
@@ -35,16 +60,20 @@ function splitTerm(word: string) {
   return word.match(/\d+[a-z]$|\d+|[^\d]+/gu) ?? [];
 }
 
-function indexModel(model: ModelDto) {
+function indexModel(model: ModelDto, release: Readonly<Release> | undefined) {
   const { id, provider, input_media: media } = model;
-  const names = [modelDisplayName(id), shortModelName(id), id].map(normalized);
-  const fields = [...names, normalized(provider), normalized(providerLabel(provider)), normalized(mediaSearchTerms(media))]
+  const names = [modelDisplayName(id), shortModelName(id), id];
+  if (release) names.push(release.name);
+  if (release?.family) names.push(release.family);
+  const labels = names.map(normalized);
+  const fields = [...labels, normalized(provider), normalized(providerLabel(provider)), normalized(mediaSearchTerms(media))]
     .map((text) => text.replaceAll(' ', ''));
   return {
-    id, provider, pdf: media?.pdf, images: media?.images?.slice(),
-    names: fields.slice(0, 3), fields,
-    words: names.flatMap((name) => name.split(' ')),
-    versions: names.slice(0, 2).flatMap((name) => name.match(/\d+/g) ?? []),
+    id, provider, release, pdf: media?.pdf, images: media?.images?.slice(), recordings: media?.recordings,
+    names: fields.slice(0, labels.length), fields,
+    words: labels.flatMap((name) => name.split(' ')),
+    // Never infer a version from a raw ID namespace or the release date.
+    versions: labels.flatMap((name, index) => index === 2 ? [] : name.match(/\d+/g) ?? []),
   };
 }
 
@@ -57,10 +86,12 @@ function searchIndex(model: ModelDto) {
   const cached = indexes.get(model);
   const media = model.input_media;
   const images = media?.images;
+  const release = modelRelease(model.release);
   if (cached && cached.id === model.id && cached.provider === model.provider && cached.pdf === media?.pdf &&
+      cached.release === release && cached.recordings === media?.recordings &&
       cached.images?.length === images?.length &&
       (!images || images.every((mime, i) => mime === cached.images?.[i]))) return cached;
-  const next = indexModel(model);
+  const next = indexModel(model, release);
   indexes.set(model, next);
   return next;
 }
@@ -86,7 +117,8 @@ export function matchModels(models: readonly ModelDto[], query: string) {
   const short = terms.filter((term) => /^(?:[a-z]\d+|\d+[a-z])$/.test(term));
   const versions = terms.filter((term) => /^\d+$/.test(term));
   const allowLoose = /^[a-z]{4,}$/.test(compact) &&
-    !['free', 'fast', 'images', 'image', 'jpeg', 'webp', 'native', 'gateway', 'parsed'].includes(compact);
+    !['free', 'fast', 'images', 'image', 'jpeg', 'webp', 'native', 'gateway', 'parsed',
+      'recordings', 'audio', 'video', 'flac', 'webm', 'weba'].includes(compact);
 
   const matches: ModelDto[] = [];
   const loose: ModelDto[] = [];

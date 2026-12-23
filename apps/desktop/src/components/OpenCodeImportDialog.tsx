@@ -12,7 +12,8 @@ export function OpenCodeImportDialog({ review, project, pending, onCancel, onCon
   const panel = useRef<HTMLDivElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
   const confirm = useRef<HTMLButtonElement>(null);
-  const files = review.images + review.documents > 0;
+  const recordings = review.recordings ?? 0;
+  const files = review.images + review.documents + recordings > 0;
   useDialogKeyboard(panel, { blocked: () => pending, onCancel });
   useLayoutEffect(() => {
     (pending ? panel.current : cancel.current)?.focus();
@@ -39,10 +40,12 @@ export function OpenCodeImportDialog({ review, project, pending, onCancel, onCon
           <div><dt>Messages</dt><dd>{review.messages.toLocaleString()}</dd></div>
           <div><dt>Images</dt><dd>{review.images.toLocaleString()}</dd></div>
           <div><dt>PDFs</dt><dd>{review.documents.toLocaleString()}</dd></div>
+          {recordings > 0 && <div><dt>Recordings</dt><dd>{recordings.toLocaleString()}</dd></div>}
           <div><dt>Attachment size</dt><dd>{review.attachmentBytes.toLocaleString()} {review.attachmentBytes === 1 ? 'byte' : 'bytes'}</dd></div>
         </dl>
         <p id="conversation-import-files">
-          {files ? 'Only supported images and PDFs embedded in user messages will be included with the text.'
+          {recordings ? 'Supported embedded audio or video, images and PDFs will be saved in the new chat with the text.'
+            : files ? 'Only supported images and PDFs embedded in user messages will be included with the text.'
             : 'No supported embedded images or PDFs were found. Only message text will be imported.'}
         </p>
         <p id="conversation-import-send">

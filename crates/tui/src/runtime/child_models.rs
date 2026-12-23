@@ -31,18 +31,21 @@ pub(super) struct CatalogModels {
 }
 
 fn safe_id(id: &str) -> bool {
+    id.len() <= 256 && ChildModel::valid_route_id(id)
+}
+
+fn safe_provider(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 256
-        && !id.contains("://")
         && id
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_./-~:+".contains(&b))
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-~:+".contains(&b))
 }
 
 fn routes(catalog: &ModelCatalog) -> BTreeMap<String, Option<usize>> {
     let mut names = BTreeMap::new();
     for (index, model) in catalog.models.iter().enumerate() {
-        if !safe_id(&model.provider) || model.provider.contains('/') || !safe_id(&model.id) {
+        if !safe_provider(&model.provider) || !safe_id(&model.id) {
             continue;
         }
         let qualified = super::model_choice::qualified_id(catalog, model);
@@ -58,6 +61,12 @@ fn routes(catalog: &ModelCatalog) -> BTreeMap<String, Option<usize>> {
 }
 
 impl CatalogModels {
+    /// Metadata for the directory. Always take selectable routes from
+    /// chat_routes, which rechecks credentials and collisions on each call.
+    pub(super) fn directory_catalog(&self) -> (&ModelCatalog, &str) {
+        (&self.catalog, &self.main.0)
+    }
+
     /// Return only routes which can be selected both now and when the
     /// session is reopened. Session storage persists the unqualified ID.
     pub(super) fn chat_routes(&self) -> Vec<(String, &ModelSpec)> {
@@ -146,6 +155,15 @@ fn media_summary(model: &ModelSpec) -> Option<String> {
             .into(),
         );
     }
+    if let Some(recordings) = media.recordings {
+        notes.push(
+            match recordings {
+                opencode_core::RecordingInput::Audio => "audio (except FLAC)",
+                opencode_core::RecordingInput::AudioVideo => "audio and video",
+            }
+            .to_owned(),
+        );
+    }
     (!notes.is_empty()).then(|| notes.join(" · "))
 }
 
@@ -221,8 +239,7 @@ impl ChildModelResolver for CatalogModels {
             description.insert_str(0, "chat only, no tools · ");
         }
         let (input, output) = (model.input_cost_per_mtok, model.output_cost_per_mtok);
-        // Zero is also the default for absent prices in the frozen catalog.
-        if input.is_finite() && output.is_finite() && input > 0.0 && output > 0.0 {
+        if opencode_integrations::config::model_pricing_known(&self.catalog, model) {
             description.push_str(&format!(" · ${input}/${output} per Mtok in/out"));
         } else {
             description.push_str(" · pricing unspecified");
@@ -361,6 +378,16 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(media_summary(&model).as_deref(), Some("no images"));
+        for (input, note) in [
+            (opencode_core::RecordingInput::Audio, "audio (except FLAC)"),
+            (opencode_core::RecordingInput::AudioVideo, "audio and video"),
+        ] {
+            model.input_media.as_mut().unwrap().recordings = Some(input);
+            assert_eq!(
+                media_summary(&model).unwrap(),
+                format!("no images · {note}")
+            );
+        }
     }
 
     #[test]
@@ -384,5 +411,9 @@ mod tests {
         assert!(!safe_id("https://host"));
         assert!(!safe_id("id\nother"));
         assert!(!safe_id("id#variant"));
+        assert!(safe_id("@org/模型@v3"));
+        assert!(!safe_provider("@org"));
+        assert!(!safe_provider("模型"));
+        assert!(!safe_provider("vendor/group"));
     }
 }

@@ -19,6 +19,7 @@ mod mistral;
 mod native_compaction;
 pub use native_compaction::supports_native_compaction;
 mod openrouter;
+mod recording;
 mod responses_patch;
 mod responses_request;
 mod responses_stream;
@@ -575,8 +576,15 @@ impl OpenAiCompatProvider {
         } else {
             self.endpoint()
         };
+        let recordings = Media::has_recording(request);
+        if recordings {
+            recording::check(self, request)?;
+        }
         let native = self.config.base_url.trim_end_matches('/') == interactions::ENDPOINT;
-        if native || (url == google::ENDPOINT && Media::in_request(request) == Media::Document) {
+        if native
+            || (url == google::ENDPOINT
+                && (recordings || Media::in_request(request) == Media::Document))
+        {
             if let Some(scope) =
                 interactions::Scope::new(&self.provider_id, &self.config.api_key, request)
             {
@@ -587,13 +595,16 @@ impl OpenAiCompatProvider {
                 let body = protocol.encode(request, interactions::ENDPOINT)?;
                 return Ok((interactions::ENDPOINT.to_owned(), protocol, body));
             }
-            if native {
+            if native || recordings {
                 return Err(ProviderError::Unsupported {
                     message: "Google Interactions requires the direct Google provider, a supported Gemini model and an API key.".into(),
                 });
             }
         }
         let mut protocol = self.protocol(&url, &request.model_id);
+        if recordings && !matches!(protocol, Protocol::Responses { .. }) {
+            return Err(recording::unsupported());
+        }
         match &mut protocol {
             Protocol::DeepSeek(scope) => scope.bind(request),
             Protocol::Mistral(scope) => scope.bind(request),
@@ -734,6 +745,9 @@ fn encode_for_endpoint(
     endpoint: &str,
     protocol: Option<ChatWire<'_>>,
 ) -> Result<Value, ProviderError> {
+    if Media::has_recording(request) {
+        return Err(recording::unsupported());
+    }
     if request.reasoning_effort == Some(ReasoningEffort::Persistent) {
         return Err(ProviderError::Unsupported {
             message: "Persistent requires a compatible Responses endpoint.".into(),
@@ -836,6 +850,12 @@ enum WireContentPart {
     },
     ImageUrl {
         image_url: WireImageUrl,
+    },
+    // Only the native Responses encoder may emit this variant. The Chat
+    // encoder and all other endpoints reject it before conversion.
+    #[serde(skip_serializing)]
+    InputAudio {
+        audio_url: String,
     },
     /// T115: Chat Completions inline PDF file part, mirroring OpenCode's
     /// `openai-chat.ts` lowering:
@@ -1121,6 +1141,15 @@ fn convert_message(
                         image_url: WireImageUrl {
                             url: format!("data:{media_type};base64,{data}"),
                         },
+                    });
+                }
+            }
+            MessagePart::Recording {
+                media_type, data, ..
+            } => {
+                if is_user {
+                    aggregate.push_media(WireContentPart::InputAudio {
+                        audio_url: format!("data:{media_type};base64,{data}"),
                     });
                 }
             }

@@ -1,10 +1,93 @@
 //! TUI-only staging commands. Local paths do not enter prompt history.
 use super::state::{AppState, Effect, NoticeKind, Overlay, TranscriptEntry};
-use opencode_core::agent::UserAttachment;
+use crate::cli::attachments::recording_path;
+use opencode_core::{agent::UserAttachment, AgentMode};
+use std::path::Path;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+fn unquote(value: &str) -> &str {
+    match value.chars().next() {
+        Some(quote @ ('"' | '\'')) => value[1..].strip_suffix(quote).unwrap_or(""),
+        _ => value,
+    }
+}
+
+pub(super) fn recording_command(draft: &str) -> Option<&str> {
+    let (cmd, value) = draft.trim().split_once(char::is_whitespace)?;
+    let path = unquote(value.trim());
+    (cmd == "/attach" && recording_path(Path::new(path))).then_some(path)
+}
+
+/// Keep the original text and staged files untouched while checking the
+/// actual runner, owner and model. Effects never carry the recording bytes.
+#[derive(Clone, PartialEq)]
+pub struct RecordingSend {
+    session: Uuid,
+    stamp: super::state::stash::Stamp,
+    agent: Option<String>,
+    model: String,
+    mode: AgentMode,
+    draft: Zeroizing<String>,
+}
+impl std::fmt::Debug for RecordingSend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RecordingSend")
+    }
+}
+impl RecordingSend {
+    pub(super) fn current(&self, state: &AppState) -> bool {
+        state.overlay.is_none()
+            && state.prompt_available()
+            && state.workspace_idle(self.session)
+            && state.pending_files.has_recordings()
+            && state.stash_stamp() == self.stamp
+            && state.active_agent == self.agent
+            && state.displayed_model() == self.model
+            && self.mode == state.mode
+            && self
+                .draft
+                .chars()
+                .eq(state.composer.chars().iter().copied())
+    }
+}
 
 use super::completions::{BuiltinCommand, SlashCommandKind};
 
 impl AppState {
+    pub(super) fn submit_recordings(&mut self) -> Vec<Effect> {
+        self.suppress_repeat = true;
+        let Some(session) = self.session_id.filter(|id| self.workspace_idle(*id)) else {
+            return Vec::new();
+        };
+        vec![Effect::SendRecordings(Box::new(RecordingSend {
+            session,
+            stamp: self.stash_stamp(),
+            agent: self.active_agent.clone(),
+            model: self.displayed_model().into(),
+            mode: self.mode,
+            draft: Zeroizing::new(self.composer.text()),
+        }))]
+    }
+
+    pub(super) fn recording_selection(
+        &self,
+        session: Uuid,
+        command: Uuid,
+    ) -> Option<std::path::PathBuf> {
+        if !self.workspace_idle(session)
+            || !self.prompt_available()
+            || !self.composer.copy_origin()
+            || self.direct_command_id() != Some(command)
+        {
+            return None;
+        }
+        let draft = self.composer.text();
+        let path = recording_command(&draft)?;
+        (!path.chars().any(super::palette::unsafe_character))
+            .then(|| self.workspace_root.join(path))
+    }
+
     pub(super) fn has_files(&self) -> bool {
         self.pending_files.iter().len() != 0
     }
@@ -13,6 +96,10 @@ impl AppState {
         self.pending_files.iter().map(|file| match file {
             UserAttachment::Image(image) => ("image", image.name.as_deref().unwrap_or("image")),
             UserAttachment::Document(pdf) => ("PDF", pdf.name.as_deref().unwrap_or("document.pdf")),
+            UserAttachment::Recording(file) => (
+                opencode_core::recording::recording_kind(&file.media_type).unwrap_or("recording"),
+                file.name.as_deref().unwrap_or("recording"),
+            ),
         })
     }
 
@@ -27,6 +114,13 @@ impl AppState {
             .iter()
             .find(|model| model.id == self.displayed_model())
         else {
+            if self.pending_files.has_recordings() {
+                self.push_notice(
+                    NoticeKind::Warning,
+                    "Select a direct model with recording support before sending.",
+                );
+                return false;
+            }
             return true;
         };
         if let Err(error) =
@@ -166,7 +260,7 @@ impl AppState {
         Ok(limit)
     }
 
-    pub(super) fn submit_file_command(&mut self) -> Option<Vec<Effect>> {
+    pub(super) fn submit_file_command(&mut self, pressed: bool) -> Option<Vec<Effect>> {
         let draft = self.composer.text();
         let trimmed = draft.trim();
         let (cmd, value) = trimmed
@@ -183,14 +277,30 @@ impl AppState {
                 "Wait for the turn to finish before changing attachments.",
             );
         } else if cmd == "/attach" {
-            let path = match value.chars().next() {
-                Some(quote @ ('"' | '\'')) => value[1..].strip_suffix(quote).unwrap_or(""),
-                _ => value,
-            };
+            let path = unquote(value);
+            if recording_path(Path::new(path)) {
+                self.suppress_repeat = true;
+                if let (true, Some(session), Some(command)) =
+                    (pressed, self.session_id, self.direct_command_id())
+                {
+                    if self.recording_selection(session, command).is_some() {
+                        return Some(vec![Effect::AttachRecording {
+                            session,
+                            command,
+                            batch: self.pending_files.batch_id(),
+                        }]);
+                    }
+                }
+                self.push_notice(
+                    NoticeKind::Warning,
+                    "Type /attach with one recording path in an idle chat and press Enter.",
+                );
+                return Some(Vec::new());
+            }
             if path.is_empty() || path.contains(char::is_control) {
                 self.push_notice(
                     NoticeKind::Warning,
-                    "Use /attach followed by one image or PDF path.",
+                    "Use /attach followed by one image, PDF, audio or video path.",
                 );
             } else if let Some(session) = self.session_id {
                 effects.push(Effect::AttachFile {

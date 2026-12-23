@@ -2205,6 +2205,67 @@ fn reviewed_git_file_stays_private_and_editable_in_both_terminal_layouts() {
 }
 
 #[test]
+fn recording_metadata_and_staged_labels_never_enter_native_scrollback_in_either_layout() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--quiet", "--no-replay"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait(if mini {
+            "Scrollback on"
+        } else {
+            "RECENT_REPLY"
+        });
+        let folder = root.path().join("project/CASE_PRIVATE");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("voice.wav"),b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x02\0\0\0\0\0").unwrap();
+        fs::write(folder.join("movie.webm"),b"\x1A\x45\xDF\xA3\x87\x42\x82\x84webm\x18\x53\x80\x67\xff\x16\x54\xae\x6b\x85\xae\x83\x83\x81\x01\x1f\x43\xb6\x75\x81\x00").unwrap();
+        term.send(b"/attach CASE_PRIVATE/voice.wav\r");
+        term.wait_for_draft_frame("1 staged");
+        term.send(b"/attach CASE_PRIVATE/movie.webm\r");
+        term.wait_for_draft_frame("movie.webm");
+        term.send(b"/media\r");
+        term.wait("Attachments");
+        term.wait("audio/wav");
+        term.wait("Audio recording");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[C");
+        term.wait("\x1b[?25l");
+        term.resize(34, 146);
+        term.wait("Attachments");
+        term.wait("2 of 2");
+        term.wait("movie.webm");
+        term.wait("video/webm");
+        term.wait("Video recording");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b");
+        term.wait("\x1b[?25h");
+        term.send(b"/detach all\r");
+        term.send(b"\x1b[200~AFTER_RECORDING\x1b[201~");
+        term.wait_for_draft_frame("AFTER_RECORDING");
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for hidden in [
+            "CASE_PRIVATE",
+            "voice.wav",
+            "movie.webm",
+            "audio/wav",
+            "video/webm",
+            "Audio recording",
+            "Video recording",
+        ] {
+            assert!(!public.contains(hidden), "{hidden}");
+        }
+        for data in ["UklGRi", "GkXf"] {
+            assert!(!String::from_utf8_lossy(&term.bytes).contains(data));
+        }
+    }
+}
+
+#[test]
 fn launch_location_creates_a_blank_chat_in_the_starting_project_without_public_history() {
     for mini in [false, true] {
         let root = tempfile::tempdir().unwrap();
@@ -3561,6 +3622,90 @@ fn export_workspace(root: &Path) -> ConfigPaths {
         root.join("data"),
         canonicalize_workspace(&project).unwrap(),
     )
+}
+
+#[test]
+fn terminal_recording_export_picker_only_publishes_confirmed_bytes_to_a_new_file() {
+    use opencode_core::{encode_base64, MessagePart};
+    for case in ["cancel", "changed", "raced", "save"] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = export_workspace(root.path());
+        let output = root.path().join("PRIVATE_BACKUP.json");
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let row = db
+            .create_session(
+                &NewSession::new(normalize_path(&paths.workspace_root), "test")
+                    .with_title("Recording owner"),
+            )
+            .unwrap();
+        let clip=encode_base64(b"\x1A\x45\xDF\xA3\x87\x42\x82\x84webm\x18\x53\x80\x67\xff\x16\x54\xae\x6b\x85\xae\x83\x83\x81\x01\x1f\x43\xb6\x75\x81\x00");
+        let parts = vec![
+            MessagePart::text("PRIVATE_BODY"),
+            MessagePart::recording("video/webm", &clip, Some("PRIVATE_CLIP.webm".into())),
+        ];
+        db.append_message(&Message::new(
+            row.id,
+            Role::User,
+            parts.clone(),
+            row.created_at,
+        ))
+        .unwrap();
+        let args = [
+            "session",
+            "export",
+            "--pick",
+            "--include-recordings",
+            "-o",
+            output.to_str().unwrap(),
+            "--json",
+        ];
+        let mut term = launch_export(root.path(), &paths.workspace_root, &args);
+        term.wait("Full JSON including recording bytes");
+        term.wait("Recording owner");
+        term.wait("Enter Export");
+        term.wait("\x1b[?25h");
+        assert!(!output.exists());
+        let code = match case {
+            "cancel" => 130,
+            "changed" => {
+                db.update_session_title(row.id, "Different title").unwrap();
+                1
+            }
+            "raced" => {
+                fs::write(&output, b"another writer").unwrap();
+                1
+            }
+            _ => 0,
+        };
+        term.send(if case == "cancel" { b"\x1b" } else { b"\r" });
+        let stdout = finish_export(&mut term, code);
+        for marker in ["PRIVATE_CLIP", "PRIVATE_BODY", "PRIVATE_BACKUP", &clip] {
+            assert!(!String::from_utf8_lossy(&term.bytes).contains(marker));
+            assert!(!String::from_utf8_lossy(&stdout).contains(marker));
+        }
+        assert!(!Pty::primary(&term.bytes).contains("Recording owner"));
+        if case == "save" {
+            let bytes = fs::read(&output).unwrap();
+            let archive: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let status: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+            assert_eq!(
+                status,
+                serde_json::json!({"messages":1,"recordings":true,"bytes":bytes.len()})
+            );
+            assert_eq!(archive["session"]["id"], row.id.to_string());
+            assert_eq!(
+                archive["messages"][0]["parts"],
+                serde_json::to_value(&parts).unwrap()
+            );
+        } else {
+            assert!(stdout.is_empty());
+            if case == "raced" {
+                assert_eq!(fs::read(output).unwrap(), b"another writer");
+            } else {
+                assert!(!output.exists());
+            }
+        }
+    }
 }
 
 #[test]

@@ -32,6 +32,16 @@ it('submits only the project, chat and opaque ticket to the native file review, 
   ]);
 });
 
+it('reviews recordings in exact aggregate counts and retains legacy receipts', () => {
+  const audio = { ...review, images: 0, documents: 0, recordings: 2, attachmentBytes: 100 };
+  expect(checkedSessionImport(audio)).toEqual(audio);
+  expect(checkedSessionImport({ ...review, recordings: 0 })).toEqual(review);
+  for (const recordings of [101, undefined, null, -1, 1.2, '2', NaN, Infinity]) {
+    expect(checkedSessionImport({ ...audio, recordings })).toBeUndefined();
+  }
+  expect(checkedSessionImport({ ...audio, sha256: 'private' })).toBeUndefined();
+});
+
 it('binds native JSON and OpenCode text-only imports without setting an embedded file flag', async () => {
   const path = 'C:\\exports\\chat.json';
   await importSessionFile(path, false, owner);

@@ -274,7 +274,7 @@ export function sessionMenuSections(options: SessionMenuOptions): SessionMenuSec
         {
           id: 'save-json',
           label: 'Save session JSON…',
-          description: 'Save JSON to a file',
+          description: 'Save JSON to a file including recordings',
         },
         {
           id: 'save-markdown',

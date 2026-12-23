@@ -1,7 +1,7 @@
 //! Stateless Google Interactions on the direct Gemini route only.
 //! <https://aistudio.google.com/docs/interactions-overview>
-//! The ordinary Chat endpoint remains the default. A PDF requires a native
-//! document step. Use full local history and no retained server-side session.
+//! The ordinary Chat endpoint remains the default. PDFs and recordings
+//! need native steps. Use full local history and no retained remote session.
 
 use super::{google, CompletionRequest, Message, MessagePart, ProviderError, Role, StreamChunk};
 use opencode_core::{ProviderReplay, TokenUsage};

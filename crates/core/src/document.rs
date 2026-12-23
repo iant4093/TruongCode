@@ -20,7 +20,7 @@
 //! [`MAX_MESSAGE_IMAGES`] may be images, at most
 //! [`MAX_MESSAGE_IMAGE_BYTES`] per image, [`MAX_MESSAGE_TOTAL_IMAGE_BYTES`] for
 //! all images (the T34 rules, unchanged), [`MAX_DOCUMENT_BYTES`] per PDF and
-//! [`MAX_MESSAGE_TOTAL_ATTACHMENT_BYTES`] across images + PDFs combined. The
+//! [`MAX_MESSAGE_TOTAL_ATTACHMENT_BYTES`] across images, PDFs and recordings combined. The
 //! combined bound is chosen so a maximum-size valid message (20 MiB raw →
 //! ≈26.7 MiB base64) still fits inside the 32 MiB session export/import cap.
 //! There is no OCR, no PDF text extraction and no page-level handling: the
@@ -41,7 +41,7 @@ pub const PDF_MAGIC_WINDOW_BYTES: usize = 1024;
 /// Base64 length of the largest accepted PDF, checked before decoding.
 pub const MAX_ENCODED_DOCUMENT_LEN: usize = MAX_DOCUMENT_BYTES.div_ceil(3) * 4;
 
-/// Maximum attachments (images + PDFs) accepted on one user message.
+/// Maximum attachments (images, PDFs and recordings) accepted on one user message.
 pub const MAX_MESSAGE_ATTACHMENTS: usize = 8;
 /// Maximum image attachments on one user message (T34, unchanged).
 pub const MAX_MESSAGE_IMAGES: usize = 4;
@@ -49,7 +49,7 @@ pub const MAX_MESSAGE_IMAGES: usize = 4;
 pub const MAX_MESSAGE_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum raw bytes for all images on one message: 16 MiB (T34, unchanged).
 pub const MAX_MESSAGE_TOTAL_IMAGE_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum raw bytes for all attachments (images + PDFs) on one message: 20 MiB.
+/// Maximum raw bytes for all attachments (images, PDFs and recordings) on one message: 20 MiB.
 pub const MAX_MESSAGE_TOTAL_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
 
 /// Why a PDF document attachment was rejected.

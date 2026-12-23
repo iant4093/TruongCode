@@ -13,7 +13,7 @@
 
 import type { ModelDto } from '../contract';
 import type { RecentModel } from './modelRecents';
-import { firstModelChoices, matchModels } from './modelSearch';
+import { firstModelChoices, matchModels, modelRelease } from './modelSearch';
 import { mediaSearchTerms } from './inputMedia';
 import { formatContextWindow, modelDisplayName } from './format';
 import { providerLabel } from './view';
@@ -21,6 +21,7 @@ import { providerLabel } from './view';
 export const MODEL_PICKER_FAVOURITES_TITLE = 'Favourites';
 
 export interface ModelPickerRow {
+  release?: ModelDto['release'];
   input_media?: ModelDto['input_media'];
   chatOnly?: boolean;
   /** Raw catalog id (`set_model` value). */
@@ -97,8 +98,10 @@ export function modelSearchTokens(query: string): string[] {
 }
 
 /** Lower-cased haystack for one model: friendly name, raw id + provider labels. */
-export function modelSearchHaystack(model: Pick<ModelDto, 'id' | 'provider' | 'input_media'>): string {
+export function modelSearchHaystack(model: Pick<ModelDto, 'id' | 'provider' | 'input_media' | 'release'>): string {
+  const release = modelRelease(model.release);
   return [
+    ...(release ? [release.name, release.family ?? ''] : []),
     modelDisplayName(model.id),
     model.id,
     model.provider,
@@ -141,18 +144,22 @@ export function buildModelPicker(
   }
   const { matches: matchedModels, preferred } = matchModels(visibleModels, input.query);
 
-  const makeRow = (model: ModelDto): ModelPickerRow => ({
-    id: model.id,
-    ...(model.input_media && { input_media: model.input_media }),
-    ...(model.supports_tools === false && { chatOnly: true }),
-    name: modelDisplayName(model.id),
-    provider: model.provider,
-    contextLabel: formatContextWindow(model.context_window),
-    contextWindow: model.context_window,
-    free: isFreeModel(model),
-    favourite: favourites.has(model.id),
-    current: model.id === input.currentModelId,
-  });
+  const makeRow = (model: ModelDto): ModelPickerRow => {
+    const release = modelRelease(model.release);
+    return {
+      id: model.id,
+      ...(release && { release }),
+      ...(model.input_media && { input_media: model.input_media }),
+      ...(model.supports_tools === false && { chatOnly: true }),
+      name: release?.name ?? modelDisplayName(model.id),
+      provider: model.provider,
+      contextLabel: formatContextWindow(model.context_window),
+      contextWindow: model.context_window,
+      free: isFreeModel(model),
+      favourite: favourites.has(model.id),
+      current: model.id === input.currentModelId,
+    };
+  };
 
   const groups: ModelPickerGroup[] = [];
   const favouriteModels = matchedModels.filter((model) => favourites.has(model.id));

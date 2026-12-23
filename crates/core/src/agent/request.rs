@@ -198,6 +198,7 @@ pub(crate) fn last_cacheable_part_index(parts: &[MessagePart]) -> Option<usize> 
             | MessagePart::ProviderReplay(_)
             | MessagePart::StepMeta { .. }
             | MessagePart::Image { .. }
+            | MessagePart::Recording { .. }
             | MessagePart::Document { .. } => None,
         })
 }
@@ -238,6 +239,7 @@ mod tests {
             retired_replacement: None,
             input_media: None,
             supports_tools: None,
+            release: None,
             edit_tools: None,
             supports_caching,
             input_cost_per_mtok: 3.0,

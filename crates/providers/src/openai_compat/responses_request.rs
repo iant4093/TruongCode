@@ -108,6 +108,9 @@ fn part(item: WireContentPart) -> Value {
         WireContentPart::ImageUrl { image_url } => {
             json!({"type":"input_image","image_url":image_url.url})
         }
+        WireContentPart::InputAudio { audio_url } => {
+            json!({"type":"input_audio","audio_url":audio_url})
+        }
         WireContentPart::File { file } => json!({
             "type":"input_file", "filename":file.filename, "file_data":file.file_data
         }),

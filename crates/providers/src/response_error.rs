@@ -8,17 +8,31 @@ use serde_json::Value;
 pub(crate) enum Media {
     None,
     Image,
+    Recording,
     Document,
 }
 
 impl Media {
+    pub(crate) fn has_recording(request: &CompletionRequest) -> bool {
+        request
+            .messages
+            .iter()
+            .flat_map(|row| &row.parts)
+            .any(|part| matches!(part, MessagePart::Recording { .. }))
+    }
+
     pub(crate) fn in_request(request: &CompletionRequest) -> Self {
         let mut media = Self::None;
         for part in request.messages.iter().flat_map(|m| &m.parts) {
             match part {
                 MessagePart::Document { .. } => return Self::Document,
-                MessagePart::Image { .. } => media = Self::Image,
-                MessagePart::ToolResult { images, .. } if !images.is_empty() => media = Self::Image,
+                MessagePart::Recording { .. } => media = Self::Recording,
+                MessagePart::Image { .. } if media == Self::None => media = Self::Image,
+                MessagePart::ToolResult { images, .. }
+                    if media == Self::None && !images.is_empty() =>
+                {
+                    media = Self::Image
+                }
                 _ => {}
             }
         }

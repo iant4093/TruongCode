@@ -28,7 +28,7 @@
 //! * everything is validated **before** any row is created, and a failure while
 //!   writing messages or activating the session deletes the partial session
 //!   (cascade), so invalid input never leaves a half-imported thread behind;
-//! * image and PDF document parts are validated with the same attachment rules
+//! * image, PDF and recording parts are validated with the same attachment rules
 //!   as `send_prompt`: allowed image MIME + magic/signature agreement, PDF
 //!   `application/pdf` only with `%PDF-` magic, strict padded base64, ≤ 4
 //!   images, ≤ 8 attachments total, ≤ 8 MiB/16 MiB image caps, ≤ 16 MiB per
@@ -164,7 +164,9 @@ pub fn parse_session_import(json: &str) -> Result<ParsedSessionImport, String> {
         use serde_json::error::Category;
         match error.classify() {
             Category::Syntax | Category::Eof => "The session file is not valid JSON.".to_owned(),
-            _ => format!("This file is not a valid TruongCode session export: {error}"),
+            // Serde data errors can quote untrusted input, including a
+            // misplaced recording payload or a private file path.
+            _ => "This file is not a valid TruongCode session export.".to_owned(),
         }
     })?;
 
@@ -306,10 +308,18 @@ fn validate_parts(
     let mut attachment_positions: Vec<usize> = Vec::new();
     for (index, part) in parts.iter_mut().enumerate() {
         match part {
+            MessagePart::Recording { .. } if role != Role::User => {
+                return Err(format!("Message {position} has an invalid recording. Only user messages can contain recordings."));
+            }
             MessagePart::Document { .. } if role != Role::User => {
                 return Err(format!("Message {position} has an invalid PDF attachment. Only user messages can contain documents."));
             }
             MessagePart::Image {
+                media_type,
+                data,
+                name,
+            }
+            | MessagePart::Recording {
                 media_type,
                 data,
                 name,
@@ -389,6 +399,9 @@ fn validate_parts(
                 (MessagePart::Image { .. }, UserAttachment::Image(image)) => {
                     MessagePart::image(image.media_type, image.data, image.name)
                 }
+                (MessagePart::Recording { .. }, UserAttachment::Recording(recording)) => {
+                    MessagePart::recording(recording.media_type, recording.data, recording.name)
+                }
                 (MessagePart::Document { .. }, UserAttachment::Document(document)) => {
                     MessagePart::document(document.media_type, document.data, document.name)
                 }
@@ -407,7 +420,13 @@ fn validate_parts(
 /// (T34/T58) is kept stable for image-only failures; PDF and combined-cap
 /// failures get their own honest label.
 fn attachment_error_label(error: &str) -> &'static str {
-    if error == ERR_PDF_TOO_LARGE || error.starts_with("PDF ") {
+    use crate::attachments::recording;
+    if matches!(
+        error,
+        recording::INVALID | recording::TOO_LARGE | recording::TOO_MANY
+    ) {
+        "recording"
+    } else if error == ERR_PDF_TOO_LARGE || error.starts_with("PDF ") {
         "PDF attachment"
     } else if error == ERR_IMAGE_TYPE
         || error == ERR_IMAGE_TOO_LARGE

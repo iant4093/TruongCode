@@ -66,7 +66,7 @@ async fn main_window_imports_the_reviewed_bytes_once_and_keeps_metadata_out_of_c
     assert_eq!(
         serde_json::to_value(pending).unwrap(),
         json!({
-            "ticket":ticket,"messages":2,"images":1,"documents":1,"attachmentBytes":17
+            "ticket":ticket,"messages":2,"images":1,"documents":1,"recordings":0,"attachmentBytes":17
         })
     );
     let args = json!({"owner":target,"ticket":ticket});

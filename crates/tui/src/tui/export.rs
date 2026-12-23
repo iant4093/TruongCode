@@ -117,9 +117,13 @@ fn text_part(entry: &TranscriptEntry) -> Option<(&'static str, &str)> {
             // The terminal presents sent files as generated prompt rows.
             // Skip even old labels evicted from the thumbnail cache.
             let value = text.trim();
-            let attachment = matches!(value, "[image]" | "[PDF]")
-                || ((value.starts_with("[image: ") || value.starts_with("[PDF: "))
-                    && value.ends_with(']'));
+            let attachment = matches!(
+                value,
+                "[image]" | "[PDF]" | "[audio]" | "[video]" | "[recording]"
+            ) || (["[image: ", "[PDF: ", "[audio: ", "[video: ", "[recording: "]
+                .iter()
+                .any(|prefix| value.starts_with(prefix))
+                && value.ends_with(']'));
             if attachment || opencode_core::agent::contains_background_result(value) {
                 return None;
             }

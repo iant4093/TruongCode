@@ -3,6 +3,25 @@
 // workspace, and the saved-toast copy. No DOM/Tauri so they stay unit-testable;
 // the actual save dialog + atomic write live in `contract.ts`/Rust.
 
+import type { SessionExportTarget } from '../contract';
+import type { WorkbenchState } from './workbench';
+
+type ExportBoard = Pick<WorkbenchState, 'workspacePath' | 'sessions' | 'activeSession' | 'activeSessionId' | 'turns'>;
+
+export function hasVisibleRecording(board: ExportBoard, sessionId: string) {
+  return sessionId === board.activeSessionId && board.turns.some((turn) =>
+    turn.request?.attachments?.some((file) => 'kind' in file && file.kind === 'recording'));
+}
+
+export function exportOwner(board: ExportBoard, target: SessionExportTarget) {
+  if (target.workspace !== board.workspacePath) return null;
+  const active = target.sessionId === board.activeSessionId ? board.activeSession : null;
+  if (active && (active.id !== target.sessionId || active.created_at !== target.createdAt)) return null;
+  const rows = board.sessions.filter((session) => session.id === target.sessionId);
+  if (rows.length > 1 || (rows.length && rows[0].created_at !== target.createdAt)) return null;
+  return rows[0] ?? active;
+}
+
 /** Longest title stem kept in a default export filename (Unicode code points). */
 export const SESSION_EXPORT_NAME_MAX_CHARS = 80;
 

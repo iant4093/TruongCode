@@ -8,7 +8,7 @@
 //! whole catalog and ignores the overlay, matching the previous semantics.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use opencode_core::{ModelCatalog, ModelSpec, ProviderSpec};
 
@@ -69,10 +69,19 @@ pub fn model_pricing_known(catalog: &ModelCatalog, model: &ModelSpec) -> bool {
 /// `<model catalog>`; use [`load_model_catalog`] to load from a file with a
 /// real path.
 pub fn parse_model_catalog(source: &str) -> Result<ModelCatalog, ConfigError> {
-    toml::from_str(source).map_err(|error| ConfigError::Parse {
-        path: PathBuf::from("<model catalog>"),
+    parse_catalog_at(source, Path::new("<model catalog>"))
+}
+
+// Standalone catalogs feed setup previews as well as the runtime. Derive
+// capabilities on every complete catalog, including after merging overlays.
+// An untrusted TOML declaration cannot grant a relay recording access.
+fn parse_catalog_at(source: &str, path: &Path) -> Result<ModelCatalog, ConfigError> {
+    let mut catalog = toml::from_str(source).map_err(|error| ConfigError::Parse {
+        path: path.to_owned(),
         message: error.to_string(),
-    })
+    })?;
+    recording_routes(&mut catalog);
+    Ok(catalog)
 }
 
 /// Load the model catalog from `path` when given, otherwise the compiled-in
@@ -84,15 +93,12 @@ pub fn load_model_catalog(path: Option<&Path>) -> Result<ModelCatalog, ConfigErr
                 path: path.to_path_buf(),
                 source,
             })?;
-            toml::from_str(&source).map_err(|error| ConfigError::Parse {
-                path: path.to_path_buf(),
-                message: error.to_string(),
-            })
+            parse_catalog_at(&source, path)
         }
-        None => toml::from_str(BUNDLED_MODELS_TOML).map_err(|error| ConfigError::Parse {
-            path: PathBuf::from("<bundled config/models.toml>"),
-            message: error.to_string(),
-        }),
+        None => parse_catalog_at(
+            BUNDLED_MODELS_TOML,
+            Path::new("<bundled config/models.toml>"),
+        ),
     }
 }
 
@@ -154,15 +160,19 @@ pub fn merge_model_catalogs(base: &ModelCatalog, overlay: &ModelCatalog) -> Mode
         ) {
             if new.kind != old.kind
                 || new.base_url.trim_end_matches('/') != old.base_url.trim_end_matches('/')
+                || new.model_aliases.get(&model.id) != old.model_aliases.get(&model.id)
             {
                 model.reasoning_efforts = None;
                 model.retired_replacement = None;
                 model.input_media = None;
+                model.release = None;
                 model.edit_tools = None;
             }
         }
     }
-    ModelCatalog { providers, models }
+    let mut catalog = ModelCatalog { providers, models };
+    recording_routes(&mut catalog);
+    catalog
 }
 
 /// Load the user overlay `models.toml` next to the global config, if present.
@@ -245,6 +255,32 @@ pub fn catalog_for(paths: &ConfigPaths) -> Result<ModelCatalog, ConfigError> {
     google_documents(&mut catalog);
     gateway_pdf_notice(&mut catalog);
     Ok(catalog)
+}
+
+// User catalogs can replace endpoints or change model aliases. A declaration
+// in a catalog cannot turn an unrelated relay into a native recording route.
+fn recording_routes(catalog: &mut ModelCatalog) {
+    let providers = providers_by_id(&catalog.providers);
+    for model in &mut catalog.models {
+        let verified = providers.get(model.provider.as_str()).and_then(|provider| {
+            if provider.kind != opencode_core::ProviderKind::OpenAiCompat
+                || provider.model_aliases.contains_key(&model.id)
+            {
+                return None;
+            }
+            opencode_core::recording::direct_recording_input(
+                &provider.id,
+                &provider.base_url,
+                &model.id,
+            )
+        });
+        if verified.is_some() || model.input_media.is_some() {
+            model
+                .input_media
+                .get_or_insert_with(Default::default)
+                .recordings = verified;
+        }
+    }
 }
 
 // Direct Gemini document turns use the stateless Interactions protocol.
@@ -349,6 +385,128 @@ pub fn resolve_model<'a>(
 mod media_tests {
     use super::*;
     use opencode_core::{InputMedia, PdfInput, ProviderKind};
+
+    #[test]
+    fn version_metadata_requires_a_real_date_and_does_not_follow_provider_overlays() {
+        let src = r#"
+[[models]]
+id="test"
+provider="local"
+context_window=4096
+max_output=500
+release={name="Local Chat",released="2024-02-29",family="local-chat"}
+"#;
+        let catalog = parse_model_catalog(src).unwrap();
+        assert_eq!(
+            catalog.models[0].release.as_ref().unwrap().name,
+            "Local Chat"
+        );
+        for date in [
+            "2026-02-29",
+            "2026-01-32",
+            "0000-13-50",
+            "2026-1-1",
+            "12:00:00",
+        ] {
+            assert!(
+                parse_model_catalog(&src.replace("2024-02-29", date)).is_err(),
+                "{date}"
+            );
+        }
+        for name in ["", "<file>", "Look at https://invalid", "hidden\\ntext"] {
+            assert!(parse_model_catalog(&src.replace("Local Chat", name)).is_err());
+        }
+        let base = load_model_catalog(None).unwrap();
+        let mut overlay = ModelCatalog::default();
+        let mut gateway = base.provider("openrouter").unwrap().clone();
+        gateway
+            .model_aliases
+            .insert("openrouter/free".into(), "free".into());
+        overlay.providers.push(gateway);
+        let mut provider = base.provider("openai").unwrap().clone();
+        provider.base_url = "https://example.test/v1".into();
+        overlay.providers.push(provider);
+        let effective = merge_model_catalogs(&base, &overlay);
+        assert!(base.model("openrouter/free").unwrap().release.is_some());
+        assert!(effective
+            .model("openrouter/free")
+            .unwrap()
+            .release
+            .is_none());
+        assert!(base.model("gpt-6.3-astra").unwrap().release.is_some());
+        assert!(effective.model("gpt-6.3-astra").unwrap().release.is_none());
+        assert!(effective
+            .model("claude-opus-5-6")
+            .unwrap()
+            .release
+            .is_some());
+    }
+
+    #[test]
+    fn standalone_catalog_agrees_with_merged_catalog_and_distrusts_forged_media() {
+        let bundled = load_model_catalog(None).unwrap();
+        let merged = merge_model_catalogs(&bundled, &ModelCatalog::default());
+        assert_eq!(merged, bundled);
+        let direct = bundled.model("gpt-6.3-astra").unwrap();
+        assert!(direct
+            .input_media
+            .as_ref()
+            .unwrap()
+            .permits_recording("audio/wav"));
+        let untrusted = r#"
+[[providers]]
+id="openai"
+kind="openai_compat"
+base_url="https://example.test/v1/responses"
+api_key_env="TEST_KEY"
+[[models]]
+provider="openai"
+id="gpt-6.3-astra"
+context_window=8192
+max_output=2048
+input_media={recordings="audio_video"}
+"#;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), untrusted).unwrap();
+        let parsed = parse_model_catalog(untrusted).unwrap();
+        assert_eq!(parsed, load_model_catalog(Some(file.path())).unwrap());
+        let mut forged = parsed.clone();
+        forged.models[0].input_media = direct.input_media.clone();
+        for catalog in [parsed, merge_model_catalogs(&bundled, &forged)] {
+            let model = catalog.model("gpt-6.3-astra").unwrap();
+            assert!(model.input_media.as_ref().unwrap().recordings.is_none());
+        }
+    }
+
+    #[test]
+    fn recording_support_is_derived_after_provider_overrides() {
+        let mut catalog = load_model_catalog(None).unwrap();
+        recording_routes(&mut catalog);
+        for (id, audio, video) in [
+            ("gpt-6.3-astra", true, false),
+            ("gemini-4-neon", true, true),
+            ("openai/gpt-6.3-astra", false, false),
+        ] {
+            let media = catalog
+                .model(id)
+                .unwrap()
+                .input_media
+                .clone()
+                .unwrap_or_default();
+            assert_eq!(media.permits_recording("audio/wav"), audio);
+            assert_eq!(media.permits_recording("video/mp4"), video);
+        }
+        for provider in &mut catalog.providers {
+            provider.base_url = "https://example.test/v1/responses".to_owned();
+        }
+        recording_routes(&mut catalog);
+        for model in &catalog.models {
+            assert!(model
+                .input_media
+                .as_ref()
+                .is_none_or(|rules| rules.recordings.is_none()));
+        }
+    }
 
     #[test]
     fn only_direct_chat_aliases_inherit_the_pdf_parser_warning() {

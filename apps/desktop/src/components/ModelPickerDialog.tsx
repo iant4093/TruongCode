@@ -686,6 +686,9 @@ export function ModelPickerDialog({
                         const optionId = optionDomId(index);
                         const conflict = staged ? mediaConflict(row.input_media, staged) : null;
                         const media = mediaLabel(row.input_media);
+                        // Keep the route in the option description and distinguish
+                        // favourites even when two rows publish the same name.
+                        const name = row.release && row.name !== row.id ? row.name + ' (' + row.id + ')' : row.name;
                         const description = [
                           row.chatOnly && 'Chat only', conflict ? 'Incompatible files · ' + conflict : media,
                         ].filter(Boolean).join(' · ');
@@ -707,14 +710,14 @@ export function ModelPickerDialog({
                               row.current ? ' is-current' : ''
                             }`}
                             data-model-id={row.id}
-                            title={providerLabel(row.provider) + ' / ' + row.id}
+                            title={providerLabel(row.provider) + ' / ' + (row.release ? name : row.id)}
                             onMouseMove={(event) => {
                               if (!active && !event.buttons && changedPoint(event)) focusRow(index, true);
                             }}
                             onClick={() => selectRow(row)}
                           >
                             <span className="model-picker-row-main">
-                              <span className="model-picker-row-name">{row.name}</span>
+                              <span className="model-picker-row-name"><bdi>{row.name}</bdi></span>
                               <span className="model-picker-row-id mono">
                                 {group.kind !== 'provider' && (
                                   <span className="model-picker-provider">{providerLabel(row.provider)} · </span>
@@ -747,8 +750,8 @@ export function ModelPickerDialog({
                                 aria-keyshortcuts={active ? 'Control+F Meta+F' : undefined}
                                 aria-label={
                                   row.favourite
-                                    ? `Remove ${row.name} from favourites`
-                                    : `Add ${row.name} to favourites`
+                                    ? `Remove ${name} from favourites`
+                                    : `Add ${name} to favourites`
                                 }
                                 title={
                                   row.favourite

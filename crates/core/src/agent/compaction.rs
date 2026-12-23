@@ -588,7 +588,7 @@ impl AgentRunner {
 /// Both text and native compaction use the same auxiliary privacy policy.
 fn summary_messages(view: &[Message]) -> Vec<Message> {
     // Summarizers may be text-only (the cheap explore model). Never send raw
-    // image or PDF bytes to them: replace every Image/Document part with a
+    // binary attachments to them. Replace each attachment with a
     // short text note and strip images off ToolResult parts (recording a short
     // marker in the output) so the summary records that attachments were
     // shared without requiring vision or PDF support.
@@ -607,6 +607,14 @@ fn summary_messages(view: &[Message]) -> Vec<Message> {
                         }
                         _ => "[image attachment]".to_owned(),
                     }),
+                    MessagePart::Recording { media_type, .. } => Some(
+                        if media_type.starts_with("video/") {
+                            "[video attachment]"
+                        } else {
+                            "[audio attachment]"
+                        }
+                        .to_owned(),
+                    ),
                     MessagePart::Document { name, .. } => Some(match name.as_deref() {
                         Some(name) if !name.trim().is_empty() => {
                             format!("[PDF attachment: {}]", name.trim())
@@ -666,6 +674,11 @@ async fn summarize(
     let mut reductions = reduce::Reductions::new(view);
     let mut messages = summary_messages(view);
     let mut stream = loop {
+        // A smaller attempt is built anew from canonical rows. Apply the
+        // selected summary model's route policy on every attempt.
+        if model.supports_tools == Some(false) {
+            super::view::project_chat_history(&mut messages);
+        }
         messages.push(Message::text(
             session_id,
             Role::User,

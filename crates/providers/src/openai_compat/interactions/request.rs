@@ -123,6 +123,22 @@ fn user(message: &Message, steps: &mut Vec<Value>) -> Result<(), ProviderError> 
                     text_part(text)
                 }
             }
+            MessagePart::Recording {
+                media_type, data, ..
+            } if message.role == Role::User => {
+                attachments += 1;
+                // The direct route guard already validated and bounded the
+                // canonical bytes. Count them with the image and PDF budget.
+                total += super::super::recording::decoded_len(data);
+                let kind =
+                    opencode_core::recording::recording_kind(media_type).ok_or_else(invalid)?;
+                let mime = match media_type.as_str() {
+                    "audio/mp4" => "audio/m4a",
+                    "video/quicktime" => "video/mov",
+                    _ => media_type.as_str(),
+                };
+                json!({"type":kind,"mime_type":mime,"data":data})
+            }
             MessagePart::Document {
                 media_type, data, ..
             } if message.role == Role::User => {

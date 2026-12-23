@@ -94,14 +94,14 @@ impl Row {
             Compact => ("Compact conversation", "Assistant", ""),
             Queue => ("Review queued prompts", "Prompt", "Ctrl+X Q"),
             Skills => ("Insert a skill", "Prompt", "F5"),
-            Attach => ("Attach an image or PDF", "Prompt", ""),
+            Attach => ("Attach an image, PDF, audio or video", "Prompt", ""),
             Context => ("Preview workspace file or folder", "Prompt", ""),
             Reference => ("Browse named local references", "Prompt", ""),
             Init => ("Draft AGENTS.md instructions", "Prompt", ""),
             Review => ("Draft a Git review", "Prompt", ""),
             PasteImage => ("Paste image from clipboard", "Prompt", "Ctrl+X Y"),
             Detach => ("Remove an attachment", "Prompt", ""),
-            Media => ("Browse images and PDFs", "Prompt", "Ctrl+X I"),
+            Media => ("Browse attachments", "Prompt", "Ctrl+X I"),
             Jobs => ("Inspect background shell jobs", "Session", ""),
             Workers => ("Browse worker activity", "Session", ""),
             Diff => ("Review live file changes", "Session", ""),
@@ -758,6 +758,10 @@ impl AppState {
         if row.action == Action::Native(Init) {
             return self.prepare_init(true);
         }
+        if row.action == Action::Native(Attach) {
+            self.prepare_attachment();
+            return Vec::new();
+        }
         if row.action == Action::Native(Reference) {
             self.prepare_reference();
             return Vec::new();
@@ -770,7 +774,7 @@ impl AppState {
         if row.prepare() {
             let arguments = matches!(
                 row.action,
-                Action::Custom(_) | Action::Native(Cd | Rename | Attach | Context | Detach)
+                Action::Custom(_) | Action::Native(Cd | Rename | Context | Detach)
             );
             self.composer.set_text(&format!(
                 "/{}{}",

@@ -2,6 +2,7 @@
 // local copy of its span can create marks. Plain text never creates a link.
 import type { PendingAttachment } from './attachments';
 import { isContextType } from './localContext';
+import { recordingKind, recordingMime, recordingName } from './recordings';
 
 export interface AttachmentMark {
   start: number;
@@ -42,6 +43,7 @@ function filename(file: PendingAttachment): string {
   if (!/[\p{L}\p{N}]/u.test(label)) {
     if (file.media_type === 'text/plain') return 'context.txt';
     if (file.media_type === 'text/x-directory-list') return 'folder';
+    if (recordingMime(file.media_type)) return recordingName(file.media_type);
     return file.media_type === 'application/pdf' ? 'document.pdf' : 'image.' + file.media_type.slice(6);
   }
   const chars = Array.from(label);
@@ -266,12 +268,13 @@ export function removeAttachmentMentions(
  * cannot identify an image to providers that receive only its media type. */
 export function attachmentPrompt(value: string, files: Files, expanded?: string): string {
   // The host appends local text before media, preserving the order within
-  // each group. Keep image/PDF ordinals relative to actual media parts.
+  // each group. Keep attachment ordinals relative to actual media parts.
   const contexts = files.filter((file) => isContextType(file.media_type)).length;
   let contextIndex = 0;
   let mediaIndex = 0;
   const links = files.flatMap((file) => {
-    const kind = file.media_type === 'application/pdf' ? 'PDF' : 'image';
+    const kind = file.media_type === 'application/pdf' ? 'PDF' :
+      recordingMime(file.media_type) ? recordingKind(file.media_type) : 'image';
     const note = isContextType(file.media_type)
       ? '[local context ' + ++contextIndex + ' of ' + contexts + (file.media_type === 'text/plain' ? ', file]' : ', folder listing]')
       : '[attachment ' + ++mediaIndex + ' of ' + (files.length - contexts) + ', ' + kind + ']';

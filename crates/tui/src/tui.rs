@@ -120,7 +120,8 @@ mod usage;
 
 /// Create an inert Markdown transcript of the saved user and assistant text.
 /// Resolve credentials on every call so a save dialog never freezes the list
-/// of protected values. No reasoning, tool or media parts are projected.
+/// of protected values. Prompts containing only attachments have a generic
+/// marker. No reasoning, tool or media payload is projected.
 pub fn session_markdown(
     runtime: &Runtime,
     history: &opencode_storage::repository::ChatWindowHistory,

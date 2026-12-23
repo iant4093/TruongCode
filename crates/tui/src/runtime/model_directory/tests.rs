@@ -10,6 +10,8 @@ fn results(search: Value, models: &[ModelSpec], enabled: bool) -> Value {
                 .map(|m| (format!("{}/{}", m.provider, m.id), m))
                 .collect(),
             enabled,
+            &load_model_catalog(None).unwrap(),
+            "openai",
         )
         .unwrap();
     assert!(output.content.len() <= MAX_TOOL_OUTPUT_BYTES);
@@ -112,4 +114,116 @@ fn invalid_model_queries_never_echo_arbitrary_selectors() {
         };
         assert!(!message.contains("do-not-reflect"));
     }
+}
+
+fn in_catalog(args: Value, catalog: &ModelCatalog) -> Value {
+    let routes = catalog
+        .models
+        .iter()
+        .map(|m| (format!("{}/{}", m.provider, m.id), m))
+        .collect();
+    let output = Search::parse(args)
+        .unwrap()
+        .page(routes, false, catalog, "vercel")
+        .unwrap();
+    serde_json::from_str(&output.content).unwrap()
+}
+
+#[test]
+fn family_filtering_preserves_siblings_providers_and_unversioned_entries_before_paging() {
+    let bundled = load_model_catalog(None).unwrap();
+    let template = bundled.model("gpt-6-luna").unwrap();
+    let mut catalog = ModelCatalog::default();
+    for (provider, id, name, day, family) in [
+        ("fireworks", "same", "Other", "2024-01-01", Some("alpha")),
+        (
+            "vercel",
+            "classic",
+            "Équipe Cargo",
+            "2024-02-29",
+            Some("alpha"),
+        ),
+        ("vercel", "legacy", "", "", None),
+        (
+            "vercel",
+            "free",
+            "Équipe Starter",
+            "2025-03-01",
+            Some("alpha"),
+        ),
+        ("vercel", "pro", "Équipe Pro", "2025-03-01", Some("alpha")),
+        ("vercel", "small", "Tiny", "2024-01-01", None),
+        ("anthropic", "alt", "Second", "2024-01-01", None),
+    ] {
+        let mut model = template.clone();
+        model.provider = provider.into();
+        model.id = id.into();
+        model.release = (!day.is_empty()).then(|| ModelRelease {
+            name: name.into(),
+            released: day.into(),
+            family: family.map(str::to_owned),
+        });
+        catalog.models.push(model);
+    }
+    let page = in_catalog(json!({"limit":2,"query":"   "}), &catalog);
+    assert_eq!(page["next"], 2);
+    assert_eq!(page["total"], 6);
+    assert_eq!(page["providers"][0]["name"], "Vercel AI Gateway");
+    assert_eq!(page["providers"][0]["models"][0]["id"], "vercel/free");
+    assert_eq!(page["providers"][0]["models"][1]["name"], "Équipe Pro");
+    assert_eq!(page["providers"][0]["models"][1]["family"], "alpha");
+    assert_eq!(page["providers"][0]["models"][1]["released"], "2025-03-01");
+    let rest = in_catalog(json!({"offset":2}), &catalog);
+    assert_eq!(rest["providers"][0]["models"][0]["name"], "Tiny");
+    assert_eq!(rest["providers"][0]["models"][1]["name"], "legacy");
+    assert!(rest["providers"][0]["models"][1].get("released").is_none());
+    assert_eq!(rest["providers"][1]["id"], "anthropic");
+    assert_eq!(rest["providers"][2]["models"][0]["id"], "fireworks/same");
+    assert!(rest["next"].is_null());
+    let search = in_catalog(
+        json!({"provider":"VeRcEL AI gateway","query":"gateway ÉQUIPE cargo"}),
+        &catalog,
+    );
+    assert_eq!(search["total"], 1);
+    assert_eq!(search["providers"][0]["models"][0]["id"], "vercel/classic");
+    assert_eq!(in_catalog(json!({"query":"alpha"}), &catalog)["total"], 4);
+    assert_eq!(in_catalog(json!({"all":true}), &catalog)["total"], 7);
+    assert_eq!(
+        in_catalog(
+            json!({"provider":"Vercel AI Gateway","all":true,"offset":2,"limit":1}),
+            &catalog
+        )["providers"][0]["models"][0]["id"],
+        "vercel/classic"
+    );
+}
+
+#[test]
+fn known_free_pricing_and_tool_support_are_not_inferred_for_an_alias() {
+    let mut catalog = load_model_catalog(None).unwrap();
+    let index = catalog
+        .models
+        .iter()
+        .position(|m| m.id == "openrouter/free")
+        .unwrap();
+    catalog.models[index].supports_tools = Some(false);
+    let args = json!({"provider":"openrouter","query":"openrouter/free"});
+    let direct = in_catalog(args.clone(), &catalog);
+    let model = &direct["providers"][0]["models"][0];
+    assert_eq!(model["cost"], json!({"input":0.0,"output":0.0}));
+    assert_eq!(model["supports_tools"], false);
+    assert_eq!(model["name"], "Free Models Router");
+    let provider = catalog
+        .providers
+        .iter_mut()
+        .find(|p| p.id == "openrouter")
+        .unwrap();
+    provider
+        .model_aliases
+        .insert("openrouter/free".into(), "private/id".into());
+    let alias = in_catalog(args, &catalog);
+    assert_eq!(
+        alias["providers"][0]["models"][0]["cost"],
+        json!({"input":null,"output":null})
+    );
+    assert!(!alias.to_string().contains("private/id"));
 }

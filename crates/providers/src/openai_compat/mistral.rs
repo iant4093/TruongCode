@@ -110,16 +110,21 @@ pub(super) fn project(messages: &mut [WireMessage]) -> Result<(), ProviderError>
         if let Some(WireContent::Parts(parts)) = &mut row.content {
             let projected = std::mem::take(parts)
                 .into_iter()
-                .map(|part| match part {
-                    WireContentPart::Text { text } => json!({"type":"text","text":text}),
-                    WireContentPart::ImageUrl { image_url } => {
-                        json!({"type":"image_url","image_url":image_url.url})
-                    }
-                    WireContentPart::File { file } => {
-                        json!({"type":"document_url","document_url":file.file_data})
-                    }
+                .map(|part| {
+                    Ok(match part {
+                        WireContentPart::InputAudio { .. } => {
+                            return Err(super::recording::unsupported())
+                        }
+                        WireContentPart::Text { text } => json!({"type":"text","text":text}),
+                        WireContentPart::ImageUrl { image_url } => {
+                            json!({"type":"image_url","image_url":image_url.url})
+                        }
+                        WireContentPart::File { file } => {
+                            json!({"type":"document_url","document_url":file.file_data})
+                        }
+                    })
                 })
-                .collect();
+                .collect::<Result<_, ProviderError>>()?;
             row.content = Some(WireContent::Mistral(projected));
         }
     }

@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { model } from './fixtures';
-import { buildModelPicker, isFreeModel } from '../lib/modelPicker';
+import { buildModelPicker, isFreeModel, modelSearchHaystack } from '../lib/modelPicker';
 import { groupModelsByProvider } from '../lib/settings';
 import { incompatiblePreset } from '../lib/modelPresets';
-import { firstModelChoices, matchModels } from '../lib/modelSearch';
+import { firstModelChoices, matchModels, modelRelease } from '../lib/modelSearch';
 
 const catalog = [
   model({ id: 'gpt-5.6-sol', provider: 'openai' }),
@@ -79,6 +79,81 @@ describe('model search in the chooser and Settings', () => {
     const names = [model({ id: 'route6/gpt-5.6-sol', provider: 'host6' })];
     for (const query of ['6sol', 'sol 6', 'sol6', 'sol 6.3', '???']) {
       expect(matchModels(names, query).matches).toEqual([]);
+    }
+  });
+});
+
+describe('published release names and families', () => {
+  const release = { name: 'Horizon 8.5 Rapid', family: 'northern-lights', released: '2024-02-29' };
+  const first = model({ id: 'route-x', provider: 'local', release });
+  const older = model({ id: 'route-prev', provider: 'local', release: { ...release, released: '2022-06-01' } });
+  const relay = model({ id: 'mirror/route-y', provider: 'gateway', release });
+
+  it('finds names, versions, serving providers and family tokens without collapsing older releases', () => {
+    const data = [first, older, relay];
+    for (const query of ['northern lights', 'Rapid ８.５', 'lights horizon', '8-5 Horizon']) {
+      const picker = buildModelPicker(data, { ...options, query, favouriteIds: [older.id] });
+      expect(picker.rows.map((row) => row.id)).toEqual([older.id, first.id, relay.id]);
+      expect(picker.preferred).toBe(first.id);
+      expect(picker.rows[0].name).toBe(release.name);
+      expect(groupModelsByProvider(data, query).matching).toBe(3);
+    }
+    expect(matchModels(data, 'gateway northern-lights').matches).toEqual([relay]);
+    expect(matchModels(data, '2024').matches).toEqual([]);
+    expect(matchModels(data, '5 rapid').matches).toEqual([]);
+    expect(matchModels(data, first.id).matches).toEqual([first]);
+    expect(modelSearchHaystack(first)).toContain('horizon 8.5 rapid northern-lights');
+    expect(buildModelPicker(data, { ...options, providerFilter: 'local', hiddenIds: [first.id], query: 'horizon' })
+      .rows.map((row) => row.id)).toEqual([older.id]);
+  });
+
+  it('keeps an exact raw ID ahead of two identical friendly names and family labels', () => {
+    const exact = model({ id: 'Horizon 8.5 Rapid', provider: 'gateway' });
+    const family = model({ id: release.family, provider: 'local' });
+    const models = [first, older, exact, family];
+    for (const row of [exact, family]) {
+      expect(matchModels(models, row.id).preferred).toBe(row.id);
+      expect(matchModels(models, row.id.toUpperCase()).preferred).toBe(row.id);
+    }
+    const other = { ...first, provider: 'other', release: { ...release, name: 'Later duplicate' } };
+    expect(buildModelPicker([...models, other], { ...options, query: 'later duplicate' }).rows).toEqual([]);
+  });
+
+  it('invalidates release aliases and recording capabilities in place and preserves non-Latin labels', () => {
+    const row = model({ id: 'opaque-route', release: { ...release }, input_media: { recordings: 'audio' } });
+    const find = (query: string) => matchModels([row], query).matches;
+    expect(find('Horizon audio')).toEqual([row]);
+    row.release!.name = '星雲 ４';
+    row.release!.family = 'Café';
+    row.input_media!.recordings = 'audio_video';
+    expect(find('星雲 4 video')).toEqual([row]);
+    expect(find('CAFE\u0301')).toEqual([row]);
+    expect(find('horizon')).toEqual([]);
+    expect(find('northern')).toEqual([]);
+    row.input_media!.recordings = null;
+    expect(find('video')).toEqual([]);
+    row.release!.released = '2025-02-29';
+    expect(find('星雲')).toEqual([]);
+    row.release = undefined;
+    expect(find('Café')).toEqual([]);
+    expect(find('opaque-route')).toEqual([row]);
+  });
+
+  it('drops invalid display metadata as a unit without hiding an otherwise usable route', () => {
+    expect(modelRelease(release)).toEqual(release);
+    expect(modelRelease({ name: 'Série ２', released: '2000-02-29' })?.name).toBe('Série ２');
+    for (const change of [
+      { name: ' ' }, { name: ' Guide' }, { name: 'Blue\nNew' }, { name: '\u202eabc' },
+      { name: '語'.repeat(43) }, { name: '<b>Title</b>' }, { family: 'bad family' }, { family: '' },
+      { released: '0000-01-01' }, { released: '1900-02-29' }, { released: '2025-4-5' },
+      { released: '2025-04-31' }, { released: '2026-01-01T00:00:00Z' },
+    ]) {
+      const invalid = { ...release, ...change };
+      expect(modelRelease(invalid)).toBeUndefined();
+      const picker = buildModelPicker([{ ...first, release: invalid }], { ...options, query: first.id });
+      expect(picker.rows[0].release).toBeUndefined();
+      expect(picker.rows[0].id).toBe(first.id);
+      expect(picker.rows[0].name).not.toBe(release.name);
     }
   });
 });

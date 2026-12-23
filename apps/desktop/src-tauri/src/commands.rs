@@ -141,6 +141,26 @@ pub async fn read_pdf_attachment(path: String) -> Result<ReadPdfAttachment, Stri
     read_pdf_attachment_file(&path)
 }
 
+/// Read only an explicitly selected local file, without decoding media tracks.
+#[tauri::command]
+pub(crate) async fn read_recording_attachment(
+    path: String,
+) -> Result<crate::attachments::recording::ReadRecordingAttachment, String> {
+    crate::attachments::recording::process(move || crate::attachments::recording::read(&path)).await
+}
+
+/// Validate an explicit WebView drop without opening any path or echoing bytes.
+#[tauri::command]
+pub(crate) async fn inspect_recording_attachment(
+    name: String,
+    data: String,
+) -> Result<crate::attachments::recording::RecordingInfo, String> {
+    crate::attachments::recording::process(move || {
+        crate::attachments::recording::inspect(&name, &data)
+    })
+    .await
+}
+
 /// Cancel the displayed turn (idempotent; `true` when a turn was signalled).
 ///
 /// T78: an optional `sessionId` (camelCase in JS) targets a specific running

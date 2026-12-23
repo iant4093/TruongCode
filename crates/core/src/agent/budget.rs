@@ -205,6 +205,16 @@ pub(super) fn messages(rows: &[Message]) -> u64 {
                     .saturating_add(IMAGE_TOKENS.saturating_mul(images.len() as u64)),
                 MessagePart::Image { .. } => IMAGE_TOKENS,
                 MessagePart::Document { .. } => PDF_TOKENS,
+                // Encoded bytes are not text. Duration and the provider's
+                // sample rate affect usage, so reserve a rough per-clip
+                // allowance until measured prompt tokens are available.
+                MessagePart::Recording { media_type, .. } => {
+                    if media_type.starts_with("video/") {
+                        16_384
+                    } else {
+                        4_096
+                    }
+                }
                 // The compacted input replaces the visible conversation, unlike
                 // ordinary reasoning receipts which accompany already-counted text.
                 MessagePart::ProviderReplay(state) if super::view::native_row(row) => {

@@ -37202,6 +37202,7 @@ mod mcp_apps;
 mod model_choice;
 mod move_review;
 mod opencode_settings;
+mod recordings;
 mod references;
 mod reload;
 mod remote_target;

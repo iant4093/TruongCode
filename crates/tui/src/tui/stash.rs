@@ -134,6 +134,7 @@ impl AppState {
             .map(|file| match file {
                 UserAttachment::Image(image) => image.data.len(),
                 UserAttachment::Document(pdf) => pdf.data.len(),
+                UserAttachment::Recording(recording) => recording.data.len(),
             })
             .sum();
         let bytes = text_bytes.saturating_add(file_bytes);

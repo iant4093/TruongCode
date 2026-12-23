@@ -66,6 +66,152 @@ fn prepare(request: &CompletionRequest) -> Value {
     body
 }
 
+fn wave() -> String {
+    encode_base64(b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x02\0\0\0\0\0")
+}
+
+fn video() -> String {
+    encode_base64(b"\x1A\x45\xDF\xA3\x87\x42\x82\x84webm\x18\x53\x80\x67\xff\x16\x54\xae\x6b\x85\xae\x83\x83\x81\x01\x1f\x43\xb6\x75\x81\x00")
+}
+
+fn recording_request() -> CompletionRequest {
+    let mut req = request();
+    req.messages[0].parts = vec![
+        MessagePart::text("Listen"),
+        MessagePart::recording("audio/wav", wave(), Some("private.wav".to_owned())),
+        MessagePart::image("image/png", png(), None),
+        MessagePart::text("Compare"),
+    ];
+    req
+}
+
+#[test]
+fn mixed_recordings_switch_to_stateless_interactions_with_no_upload_or_filename() {
+    let mut req = recording_request();
+    req.messages[0].parts.push(MessagePart::recording(
+        "video/webm",
+        video(),
+        Some("private.webm".to_owned()),
+    ));
+    let body = prepare(&req);
+    assert_eq!(
+        body["input"],
+        json!([{"type":"user_input","content":[
+            {"type":"text","text":"Listen"},
+            {"type":"audio","data":wave(),"mime_type":"audio/wav"},
+            {"type":"image","mime_type":"image/png","data":png()},
+            {"type":"text","text":"Compare"},
+            {"type":"video","data":video(),"mime_type":"video/webm"},
+        ]}])
+    );
+    assert_eq!(body["store"], false);
+    assert!(!body.to_string().contains("private"));
+    assert_eq!(
+        provider("google", ENDPOINT, KEY)
+            .prepare(&req, false)
+            .unwrap()
+            .2,
+        body
+    );
+    req.messages[0]
+        .parts
+        .push(MessagePart::document("application/pdf", pdf(), None));
+    assert_eq!(prepare(&req)["input"][0]["content"][5]["type"], "document");
+}
+
+const RESPONSES: &str = "https://api.openai.com/v1/responses";
+const ASTRA: &str = "gpt-6.3-astra";
+
+#[test]
+fn direct_astra_emits_audio_url_and_rejects_video_without_fallback() {
+    let mut req = recording_request();
+    req.model_id = ASTRA.to_owned();
+    let provider = provider("openai", RESPONSES, KEY);
+    let (url, protocol, body) = provider.prepare(&req, false).unwrap();
+    assert_eq!(url, RESPONSES);
+    assert!(matches!(protocol, Protocol::Responses { .. }));
+    assert_eq!(
+        body["input"],
+        json!([{"role":"user","content":[
+            {"type":"input_text","text":"Listen"},
+            {"type":"input_audio","audio_url":format!("data:audio/wav;base64,{}",wave())},
+            {"type":"input_image","image_url":format!("data:image/png;base64,{}",png())},
+            {"type":"input_text","text":"Compare"},
+        ]}])
+    );
+    assert!(!body.to_string().contains("private"));
+    assert_eq!(body["store"], false);
+    req.messages[0]
+        .parts
+        .push(MessagePart::recording("video/webm", video(), None));
+    assert!(matches!(
+        provider.prepare(&req, false),
+        Err(ProviderError::Unsupported { .. })
+    ));
+}
+
+#[test]
+fn recording_guard_checks_exact_model_route_role_budget_and_bytes_before_http() {
+    for (id, endpoint, model, key) in [
+        ("openai", RESPONSES, "gpt-5", KEY),
+        ("custom", RESPONSES, ASTRA, KEY),
+        ("openai", "https://api.openai.com/v1", ASTRA, KEY),
+        (
+            "openai",
+            "https://api.openai.com.example/v1/responses",
+            ASTRA,
+            KEY,
+        ),
+        ("openai", RESPONSES, ASTRA, "public"),
+        ("google", CHAT, MODEL, ""),
+        ("google", CHAT, "gemini-unknown", KEY),
+        ("google", "https://relay.test/v1beta/openai", MODEL, KEY),
+        (
+            "google",
+            "https://generativelanguage.googleapis.com.example/v1beta/interactions",
+            MODEL,
+            KEY,
+        ),
+        (
+            "openrouter",
+            "https://openrouter.ai/api/v1",
+            "openai/gpt-6.3-astra",
+            KEY,
+        ),
+    ] {
+        let mut req = recording_request();
+        req.model_id = model.into();
+        assert!(
+            matches!(
+                provider(id, endpoint, key).prepare(&req, false),
+                Err(ProviderError::Unsupported { .. })
+            ),
+            "{id} {endpoint} {model}"
+        );
+    }
+    for role in [Role::System, Role::Assistant, Role::Tool] {
+        let mut req = recording_request();
+        req.messages[0].role = role;
+        assert!(direct().prepare(&req, false).is_err());
+    }
+    let mut req = recording_request();
+    req.messages[0].parts = vec![MessagePart::recording("audio/wav", wave(), None); 5];
+    assert!(direct().prepare(&req, false).is_err());
+    req.messages[0].parts = vec![MessagePart::recording("audio/mpeg", wave(), None)];
+    assert!(direct().prepare(&req, false).is_err());
+    req.messages[0].parts = vec![MessagePart::recording(
+        "audio/wav",
+        "private recording",
+        Some("private".to_owned()),
+    )];
+    let error = direct().prepare(&req, false).err().unwrap();
+    assert!(!error.to_string().contains("private"));
+    assert!(matches!(
+        crate::response_error::Media::in_request(&recording_request()),
+        crate::response_error::Media::Recording
+    ));
+}
+
 #[test]
 fn direct_document_request_sends_inline_parts_only_and_sensitive_header() {
     let req = request();

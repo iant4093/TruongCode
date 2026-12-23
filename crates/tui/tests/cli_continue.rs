@@ -4966,3 +4966,55 @@ async fn run_reference_range_refuses_ambiguous_oversized_and_sensitive_sources_b
     assert!(env.repository().list_sessions().unwrap().is_empty());
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recording_files_reject_unverified_routes_and_invalid_media_before_a_session_or_network_request(
+) {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let server =
+        MockCassetteServer::start(one_text_cassette(&env, "unused-recordings", "Unexpected."))
+            .await;
+    env.write_models(server.base_url());
+    std::fs::create_dir_all(env.workspace.join("private_path")).unwrap();
+    let audio=b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x02\0\0\0\0\0";
+    let video=b"\x1A\x45\xDF\xA3\x87\x42\x82\x84webm\x18\x53\x80\x67\xff\x16\x54\xae\x6b\x85\xae\x83\x83\x81\x01\x1f\x43\xb6\x75\x81\x00";
+    std::fs::write(env.workspace.join("private_path/voice.wav"), audio).unwrap();
+    std::fs::write(env.workspace.join("private_path/movie.webm"), video).unwrap();
+    std::fs::write(env.workspace.join("private_path/other.mp4"), audio).unwrap();
+    for (paths, expected) in [
+        (vec!["voice.wav"], "cannot accept that audio"),
+        (vec!["movie.webm"], "cannot accept that video"),
+        (vec!["voice.wav"; 5], "at most 4 audio or video"),
+        (vec!["other.mp4"], "does not match"),
+        (vec!["missing.wav"], "regular recording file"),
+    ] {
+        let mut args = vec!["run", "--json"];
+        let paths = paths
+            .into_iter()
+            .map(|file| format!("private_path/{file}"))
+            .collect::<Vec<_>>();
+        for path in &paths {
+            args.extend(["--file", path]);
+        }
+        let result = env.run_cli(&args, Some(TEST_API_KEY), None).await;
+        assert_exit(&result, 1, "recording preflight");
+        let error = stderr_of(&result);
+        assert!(error.contains(expected), "{error}");
+        for forbidden in [
+            "private_path",
+            "voice.wav",
+            "movie.webm",
+            "other.mp4",
+            "missing.wav",
+            "UklG",
+            "GkXf",
+        ] {
+            assert!(!error.contains(forbidden), "{error}");
+        }
+        assert!(result.stdout.is_empty());
+    }
+    assert!(env.repository().list_sessions().unwrap().is_empty());
+    assert_eq!(server.request_count(), 0);
+    server.shutdown().await;
+}

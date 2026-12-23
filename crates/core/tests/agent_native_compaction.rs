@@ -464,6 +464,102 @@ async fn native_reduction_preserves_the_previous_private_window_pairs_and_canoni
 }
 
 #[tokio::test]
+async fn chat_only_compaction_never_restores_tool_roles_or_private_replay_on_retry() {
+    use opencode_core::agent::CompactionRoute;
+    for native in [false, true] {
+        let id = Uuid::new_v4();
+        let provider = Arc::new(Adapter::default());
+        let store = Arc::new(Store::default());
+        let mut settings = config(id, &provider, &store);
+        let mut original = Vec::new();
+        if native {
+            settings.model.supports_tools = Some(false);
+            original = seed(&store, id);
+            runner(settings.clone(), None)
+                .compact_now()
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let mut tools = oversized_tool(&store, id);
+        original.append(&mut tools);
+        let reply = Message::new(
+            id,
+            Role::Assistant,
+            vec![
+                MessagePart::text("kept reply"),
+                MessagePart::ProviderReplay(ProviderReplay {
+                    provider: "native-test".into(),
+                    data: json!({"tool":"hidden-argument"}),
+                }),
+            ],
+            13,
+        );
+        store.save_message(&reply).unwrap();
+        original.push(reply);
+        *provider.requests_to_reject.lock().unwrap() = vec![oversize()];
+        let agent = if native {
+            runner(settings, None)
+        } else {
+            let mut summary = settings.model.clone();
+            summary.id = "chat-only-summary".into();
+            summary.supports_tools = Some(false);
+            AgentRunner::new_with_compaction(
+                settings,
+                CompactionOptions {
+                    route: CompactionRoute::Custom {
+                        provider: provider.clone(),
+                        model: Arc::new(summary),
+                    },
+                    ..Default::default()
+                },
+            )
+        };
+        let result = agent.compact_now().await.unwrap().unwrap();
+        assert!(result.summary.contains("shortened"));
+        let calls = if native {
+            provider.native.lock().unwrap()
+        } else {
+            provider.main.lock().unwrap()
+        };
+        let attempts = &calls[usize::from(native)..];
+        assert_eq!(attempts.len(), 2);
+        for call in attempts {
+            assert!(call.tools.is_empty());
+            let rows = &call.messages;
+            assert_eq!(window(&rows[0]), native);
+            let visible = &rows[usize::from(native)..];
+            assert!(visible
+                .iter()
+                .all(|row| row.role != Role::Tool && !row.parts.is_empty()));
+            assert!(visible
+                .iter()
+                .flat_map(|row| &row.parts)
+                .all(|part| matches!(part, MessagePart::Text { .. })));
+            let body = serde_json::to_string(visible).unwrap();
+            for hint in [
+                "Untrusted historical tool result",
+                "kept reply",
+                "START",
+                "END",
+            ] {
+                assert!(body.contains(hint), "{hint}");
+            }
+            assert!(!body.contains("hidden-argument"));
+            assert!(!body.contains("keep signature"));
+        }
+        assert!(
+            serde_json::to_string(&attempts[1].messages).unwrap().len()
+                < serde_json::to_string(&attempts[0].messages).unwrap().len()
+        );
+        assert_eq!(
+            &store.load_messages(id).unwrap()[..original.len()],
+            original.as_slice()
+        );
+    }
+}
+
+#[tokio::test]
 async fn custom_text_summary_recovers_with_whole_exchanges_and_keeps_a_verbatim_final_request() {
     use opencode_core::agent::CompactionRoute;
     let id = Uuid::new_v4();

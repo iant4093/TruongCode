@@ -67,9 +67,24 @@ pub(crate) fn provider_visible_messages(history: &[Message]) -> Vec<Message> {
 /// Chat-only endpoints can reject tool roles even without a tools array.
 /// Keep the useful text as quoted observations in the provider copy. Never
 /// reinterpret a tool as a user instruction or inline its image bytes.
-pub(super) fn project_chat_history(messages: &mut [Message]) {
+pub(super) fn project_chat_history(messages: &mut Vec<Message>) {
     use crate::Role;
-    for message in messages {
+    messages.retain_mut(|message| {
+        // Preserve only an authenticated native boundary in this projection.
+        // Ordinary replay envelopes can themselves contain original tool
+        // arguments. Never restore them around a text-only observation.
+        if native_row(message) {
+            return true;
+        }
+        message.parts.retain(|part| {
+            !matches!(
+                part,
+                MessagePart::ProviderReplay(_) | MessagePart::Reasoning { .. }
+            )
+        });
+        if message.parts.is_empty() || accounting_only(message) {
+            return false;
+        }
         if message.role == Role::Tool {
             message.role = Role::Assistant;
         }
@@ -102,7 +117,8 @@ pub(super) fn project_chat_history(messages: &mut [Message]) {
             };
             *part = MessagePart::text(text);
         }
-    }
+        true
+    });
 }
 
 /// Native checkpoints exist only in the runner's current history. They

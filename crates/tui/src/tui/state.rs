@@ -225,6 +225,8 @@ pub enum Effect {
     Terminal(TerminalAction),
     /// Run a turn with the given prompt on the current runner/session.
     SendPrompt(String),
+    /// Verify the active direct route before accepting a draft with audio or video.
+    SendRecordings(Box<super::attachments::RecordingSend>),
     /// Run the current shell draft locally. Keep the text out of debug events.
     RunShell { session: Uuid },
     /// Request admission of the displayed draft to the active parent turn.
@@ -263,6 +265,12 @@ pub enum Effect {
     },
     /// Stage a local image or PDF without starting a turn.
     AttachFile { session: Uuid, path: PathBuf },
+    /// The selected path stays in the composer until explicit admission.
+    AttachRecording {
+        session: Uuid,
+        command: Uuid,
+        batch: Uuid,
+    },
     /// Read an image only after an explicit user action in this prompt.
     PasteImage { session: Uuid, slash: bool },
     /// T98: run a typed custom command's expanded prompt with its
@@ -2222,6 +2230,32 @@ impl AppState {
                         }
                         self.transcript
                             .push(TranscriptEntry::User { text: text.clone() });
+                    }
+                    (
+                        Role::User,
+                        MessagePart::Recording {
+                            name,
+                            media_type,
+                            data,
+                        },
+                    ) => {
+                        if self.session_id == Some(message.session_id) {
+                            self.media_history.record_recording(
+                                self.transcript.len(),
+                                name.as_deref(),
+                                media_type,
+                                data,
+                            );
+                        }
+                        let kind = opencode_core::recording::recording_kind(media_type)
+                            .unwrap_or("recording");
+                        let name = opencode_core::recording::sanitize_recording_name(
+                            media_type,
+                            name.as_deref(),
+                        );
+                        self.transcript.push(TranscriptEntry::User {
+                            text: format!("[{kind}: {name}]"),
+                        });
                     }
                     (
                         Role::User,
@@ -4692,10 +4726,11 @@ impl AppState {
                         self.prepare_reference();
                         Vec::new()
                     }
-                    BuiltinCommand::Rename
-                    | BuiltinCommand::Attach
-                    | BuiltinCommand::Context
-                    | BuiltinCommand::Detach => {
+                    BuiltinCommand::Attach => {
+                        self.prepare_attachment();
+                        Vec::new()
+                    }
+                    BuiltinCommand::Rename | BuiltinCommand::Context | BuiltinCommand::Detach => {
                         self.composer.set_text(&format!("/{} ", builtin.name()));
                         Vec::new()
                     }

@@ -9,6 +9,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { getVersion } from '@tauri-apps/api/app';
 import { isTauri } from './lib/tauri';
 import type { ImageMime } from './lib/attachments';
+import { RECORDING_EXTENSIONS, type RecordingMime } from './lib/recordings';
 import { captureJson, checkedCapture, type DiagnosticCapture } from './lib/diagnostics';
 import { normalizeUpdateFeed, normalizeUpdateProgress } from './lib/update';
 
@@ -262,6 +263,16 @@ export type MessagePart =
       data: string;
       name?: string;
     }
+  | {
+      type: 'recording';
+      media_type: RecordingMime;
+      name?: string;
+      /** Ordinary history includes metadata and an exact-content proof only. */
+      size?: number;
+      sha256?: string;
+      /** Present only on an explicit request to restore a draft. */
+      data?: string;
+    }
   | { type: 'compaction'; summary: string; compacted_up_to_message_id: string }
   | {
       type: 'step_meta';
@@ -308,6 +319,22 @@ export interface DocumentAttachmentInput {
   data: string;
 }
 
+export interface RecordingAttachmentInput {
+  media_type: RecordingMime;
+  name?: string | null;
+  data: string;
+}
+
+export interface RecordingDetails {
+  media_type: RecordingMime;
+  name: string;
+  size: number;
+}
+
+export interface ReadRecordingAttachment extends RecordingDetails {
+  data: string;
+}
+
 /** Local context is literal UTF-8 text. No paths or base64 decoding. */
 export interface LocalContextInput {
   media_type: 'text/plain' | 'text/x-directory-list';
@@ -320,7 +347,7 @@ export interface ReadLocalContext extends LocalContextInput {
   size: number;
 }
 
-export type AttachmentInput = ImageAttachmentInput | DocumentAttachmentInput | LocalContextInput;
+export type AttachmentInput = ImageAttachmentInput | DocumentAttachmentInput | RecordingAttachmentInput | LocalContextInput;
 
 export interface RequestDraftTarget {
   workspace: string;
@@ -669,6 +696,8 @@ export interface InputMedia {
   pdf?: 'native' | 'parsed' | 'gateway' | 'unsupported';
   max_images?: number;
   max_encoded_image_bytes?: number;
+  /** Unlike legacy image routes, recordings require explicit support. */
+  recordings?: 'audio' | 'audio_video' | null;
 }
 
 export interface ContextPolicy {
@@ -678,6 +707,8 @@ export interface ContextPolicy {
 }
 
 export interface ModelDto {
+  /** Optional provider-scoped display metadata. Never a routing identifier. */
+  release?: { name: string; released: string; family?: string };
   supports_tools?: boolean | null;
   /** A zero in a cost field may instead mean an unpublished price. */
   pricing_unknown?: boolean;
@@ -3184,6 +3215,13 @@ export interface SessionExportTarget {
   createdAt: number;
 }
 
+/** A recorded chat can only be exported in full by a native file save. */
+export const RECORDED_SESSION_EXPORT = 'Save the session as JSON to include recordings.';
+
+export function saveRecordedSessionJson({ sessionId, workspace, createdAt }: SessionExportTarget): Promise<string | null> {
+  return invoke<string | null>('save_recorded_session_json', { sessionId, workspace, createdAt });
+}
+
 /** The host projects text and owns both the destination picker and the write. */
 export function saveSessionMarkdown({ sessionId, workspace, createdAt }: SessionExportTarget): Promise<string | null> {
   return invoke<string | null>('save_session_markdown', { sessionId, workspace, createdAt });
@@ -3258,6 +3296,7 @@ export interface OpenCodeImportReview {
   messages: number;
   images: number;
   documents: number;
+  recordings?: number;
   attachmentBytes: number;
 }
 
@@ -3699,6 +3738,28 @@ export async function pickPdfFiles(): Promise<string[]> {
  */
 export function readPdfAttachment(path: string): Promise<ReadPdfAttachment> {
   return invoke<ReadPdfAttachment>('read_pdf_attachment', { path });
+}
+
+export async function pickRecordingFiles(): Promise<string[]> {
+  if (!isTauri()) return [];
+  const { open } = await import('@tauri-apps/plugin-dialog');
+  const selected = await open({
+    directory: false,
+    multiple: true,
+    title: 'Attach audio or video',
+    filters: [{ name: 'Audio and video', extensions: RECORDING_EXTENSIONS }],
+  });
+  return (Array.isArray(selected) ? selected : [selected]).filter(
+    (path): path is string => typeof path === 'string' && !!path.trim(),
+  );
+}
+
+export function readRecordingAttachment(path: string): Promise<ReadRecordingAttachment> {
+  return invoke<ReadRecordingAttachment>('read_recording_attachment', { path });
+}
+
+export function inspectRecordingAttachment(name: string, data: string): Promise<RecordingDetails> {
+  return invoke<RecordingDetails>('inspect_recording_attachment', { name, data });
 }
 
 /**

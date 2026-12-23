@@ -152,6 +152,7 @@ enum TurnSource {
     Goal(Box<crate::runtime::goal::ApprovedGoal>),
     Reviewed(ReviewedPrompt),
     Prompt,
+    Recording,
     Queue,
     ConfirmedFast,
 }
@@ -638,6 +639,15 @@ impl Host {
     /// prefixes. Interactive permission prompts still use the normal event loop.
     pub(crate) async fn submit_initial(&mut self, prompt: &str) {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        if super::attachments::recording_command(prompt).is_some()
+            || self.state.pending_files.has_recordings()
+        {
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "Use /attach in the terminal to stage recordings, then press Enter to send.",
+            );
+            return;
+        }
         if super::mcp_prompt::command(prompt).is_some() {
             self.state.push_notice(
                 NoticeKind::Warning,
@@ -1608,6 +1618,7 @@ impl Host {
                     | Effect::ForkPicker { .. }
                     | Effect::SendCommand(_)
                     | Effect::AttachFile { .. }
+                    | Effect::AttachRecording { .. }
                     | Effect::PasteImage { .. }
                     | Effect::Queue(_)
                     | Effect::Steer { .. }
@@ -1658,7 +1669,14 @@ impl Host {
             }
             Effect::ReviewFast { session, slash } => self.review_fast(session, slash),
             Effect::ConfirmFast(id) => self.confirm_fast(id),
+            Effect::SendPrompt(_) if self.state.pending_files.has_recordings() => {
+                self.state.push_notice(
+                    NoticeKind::Warning,
+                    "Send the recording from its original draft.",
+                )
+            }
             Effect::SendPrompt(prompt) => self.start_turn(prompt, TurnSource::Prompt),
+            Effect::SendRecordings(request) => self.send_recordings(&request),
             Effect::RunShell { session } => self.start_user_shell(session),
             Effect::ChangeDirectory { session, path } => self.start_directory_change(session, path),
             Effect::OpenSkills(query) => self.open_skills(&query).await,
@@ -1749,32 +1767,33 @@ impl Host {
                 self.start_clipboard(session, slash, super::clipboard::image::read);
             }
             Effect::AttachFile { session, path } => {
-                if self.session_id != session || self.state.busy {
-                    return;
-                }
-                let mut files = std::mem::take(&mut self.state.pending_files);
-                // This effect is awaited in the input loop. No subsequent
-                // Enter can overtake staging or send only part of a batch.
-                match tokio::task::spawn_blocking(move || {
-                    let result = files.append(&path);
-                    (files, result)
-                })
-                .await
+                if self.session_id == session
+                    && !self.state.busy
+                    && !crate::cli::attachments::recording_path(&path)
                 {
-                    Ok((files, result)) => {
-                        self.state.pending_files = files;
-                        match result {
-                            Ok(()) => {
-                                self.state.composer.clear();
-                                self.state.note_staged_files();
-                            }
-                            Err(e) => self.state.push_notice(NoticeKind::Error, e.to_string()),
-                        }
-                    }
-                    Err(_) => self.state.push_notice(
-                        NoticeKind::Error,
-                        "File loading stopped. Please reattach files.",
-                    ),
+                    Box::pin(self.stage_attachment(path)).await;
+                }
+            }
+            Effect::AttachRecording {
+                session,
+                command,
+                batch,
+            } => {
+                if let Some(path) = self
+                    .state
+                    .recording_selection(session, command)
+                    .filter(|_| {
+                        self.state.pending_files.batch_id() == batch
+                            && self.runtime.workspace_root == self.state.workspace_root
+                            && self.prompt_owner(session).is_some()
+                    })
+                {
+                    Box::pin(self.stage_attachment(path)).await;
+                } else {
+                    self.state.push_notice(
+                        NoticeKind::Warning,
+                        "Recording selection changed. Use /attach again.",
+                    );
                 }
             }
             Effect::SendCommand(invocation) => self.start_command_turn(invocation),
@@ -2162,6 +2181,80 @@ impl Host {
         }
     }
 
+    async fn stage_attachment(&mut self, path: std::path::PathBuf) {
+        let mut files = std::mem::take(&mut self.state.pending_files);
+        // This effect is awaited in the input loop. No subsequent
+        // Enter can overtake staging or send only part of a batch.
+        match tokio::task::spawn_blocking(move || {
+            let result = files.append(&path);
+            (files, result)
+        })
+        .await
+        {
+            Ok((files, result)) => {
+                self.state.pending_files = files;
+                match result {
+                    Ok(()) => {
+                        self.state.composer.clear();
+                        self.state.note_staged_files();
+                    }
+                    Err(e) => self.state.push_notice(NoticeKind::Error, e.to_string()),
+                }
+            }
+            Err(_) => self.state.push_notice(
+                NoticeKind::Error,
+                "File loading stopped. Please reattach files.",
+            ),
+        }
+    }
+
+    fn recording_route_current(&self) -> bool {
+        let Some(chat) = self.prompt_owner(self.session_id) else {
+            return false;
+        };
+        let agent = self.state.active_agent_label();
+        let Some(model) = self.runtime.exact_primary_model(agent) else {
+            return false;
+        };
+        let provider = self
+            .runtime
+            .custom_primary_agent(agent)
+            .map_or(&self.runtime.provider, |custom| &custom.provider);
+        let config = self.runner.config();
+        self.state.active_agent == self.active_agent
+            && matches!(self.runtime.repository.get_session_agent(self.session_id),Ok(agent) if agent==self.active_agent)
+            && chat.mode == self.state.mode
+            && self.runner.mode() == self.state.mode
+            && chat.model_id == self.state.model_id
+            && self.runtime.model.id == self.state.model_id
+            && model == &config.model
+            && model.id == self.state.displayed_model()
+            && self
+                .state
+                .catalog_models
+                .iter()
+                .any(|candidate| candidate == model)
+            && std::sync::Arc::ptr_eq(provider, &config.provider)
+            && !self.runner.is_cancelled()
+            && !self.mcp_runner_stale()
+    }
+
+    fn send_recordings(&mut self, request: &super::attachments::RecordingSend) {
+        if request.current(&self.state) && (self.runner.is_cancelled() || self.mcp_runner_stale()) {
+            self.rebuild_runner();
+        }
+        if !request.current(&self.state) || !self.recording_route_current() {
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "The recording draft or model changed. Check the chat and try again.",
+            );
+            return;
+        }
+        if let Some(prompt) = self.state.take_direct_prompt() {
+            self.start_turn(prompt, TurnSource::Recording);
+        }
+    }
+
     fn start_turn(&mut self, prompt: String, source: TurnSource) {
         if let Some(warning) = self.state.direct_prompt_warning(&prompt) {
             self.state.push_notice(NoticeKind::Warning, warning);
@@ -2232,7 +2325,15 @@ impl Host {
         self.turn_runner = Some(runner.clone());
         let sender = self.bg_tx.clone();
         self.state.prompt_images = None;
-        let files = self.state.pending_files.take();
+        // Only this direct draft or a separately reviewed Fast draft can
+        // supply recordings. Queues and handoffs do not own staged media.
+        let files = if !self.state.pending_files.has_recordings()
+            || matches!(source, TurnSource::Recording | TurnSource::ConfirmedFast)
+        {
+            self.state.pending_files.take()
+        } else {
+            Vec::new()
+        };
         tokio::spawn(async move {
             let result = match source {
                 TurnSource::Goal(approved) => runner.run_goal_turn(approved.as_ref()).await,
@@ -2240,7 +2341,7 @@ impl Host {
                     runner.run_reviewed_turn(&prompt, commit.as_ref()).await
                 }
                 TurnSource::ConfirmedFast => runner.run_turn_with_fast_mode(&prompt, files).await,
-                TurnSource::Prompt | TurnSource::Queue => {
+                TurnSource::Prompt | TurnSource::Recording | TurnSource::Queue => {
                     runner.run_turn_with_attachments(&prompt, files).await
                 }
             };
@@ -4146,6 +4247,7 @@ mod tests {
     mod queue;
     mod recall;
     mod recent_models;
+    mod recording;
     mod review;
     mod saved_drafts;
     mod scrollbar;

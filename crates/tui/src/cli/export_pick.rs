@@ -75,6 +75,7 @@ pub(super) fn choose(
     let check = runtime::reference_text_check(paths)
         .ok_or_else(|| CliError::Message(UNAVAILABLE.into()))?;
     let mut picker = Picker::new(&rows, check, args.sanitize, args.output.is_some());
+    picker.recordings = args.include_recordings;
     let Some(index) =
         wizard::screen::interact(&mut picker, draw, Picker::handle).map_err(|_| {
             CliError::Message("The export picker could not continue. Nothing exported.".into())
@@ -118,6 +119,7 @@ struct Picker<'a> {
     invalid: bool,
     sanitize: bool,
     file: bool,
+    recordings: bool,
 }
 
 impl<'a> Picker<'a> {
@@ -137,6 +139,7 @@ impl<'a> Picker<'a> {
             invalid: false,
             sanitize,
             file,
+            recordings: false,
         }
     }
 
@@ -279,7 +282,9 @@ fn draw(frame: &mut Frame, picker: &mut Picker<'_>, mono: bool) {
     let area = border.inner(panel);
     frame.render_widget(border, panel);
     let line = |y: u16| Rect::new(area.x, area.y + y, area.width, 1);
-    let detail = if picker.sanitize {
+    let detail = if picker.recordings {
+        "Full JSON including recording bytes"
+    } else if picker.sanitize {
         "Summary without text"
     } else {
         "Full JSON including text and files"
@@ -457,6 +462,26 @@ mod tests {
         assert_eq!(
             menu.handle(key(KeyCode::Enter)),
             ControlFlow::Break(Some(2))
+        );
+    }
+
+    #[test]
+    fn recording_picker_requires_visible_full_disclosure_and_selection() {
+        let chats = rows(&["visible"]);
+        let mut menu = Picker::new(&chats, Box::new(|_| true), false, true);
+        menu.recordings = true;
+        assert!(menu.handle(key(KeyCode::Enter)).is_continue());
+        assert!(!paint(&mut menu, 40, 7).contains("visible"));
+        assert!(menu.handle(key(KeyCode::Enter)).is_continue());
+        let shown = paint(&mut menu, 48, 8);
+        assert!(
+            shown.contains("Full JSON including recording bytes → file")
+                && shown.contains("visible"),
+            "{shown}"
+        );
+        assert_eq!(
+            menu.handle(key(KeyCode::Enter)),
+            ControlFlow::Break(Some(0))
         );
     }
 

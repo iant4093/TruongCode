@@ -388,7 +388,7 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
     {
       id: 'export-session',
       label: 'Export session JSON',
-      description: 'Copy session JSON',
+      description: 'Copy session JSON for chats without recordings',
       keywords: ['copy', 'clipboard', 'json', 'backup'],
       disabled: !hasSession,
       disabledReason: noSession,
@@ -396,7 +396,7 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
     {
       id: 'save-session-export',
       label: 'Save session JSON…',
-      description: 'Save session JSON',
+      description: 'Save session JSON file including recordings',
       keywords: ['file', 'disk', 'save', 'dialog', 'json', 'export', 'backup'],
       disabled: !hasSession,
       disabledReason: noSession,
@@ -428,8 +428,8 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
     {
       id: 'import-opencode-files',
       label: 'Import OpenCode conversation with files…',
-      description: 'Review embedded user images and PDFs before importing',
-      keywords: ['opencode', 'images', 'pdf', 'media', 'attachments', 'migrate', 'json'],
+      description: 'Review embedded images, PDFs and recordings before importing',
+      keywords: ['opencode', 'images', 'pdf', 'media', 'audio', 'video', 'recordings', 'attachments', 'migrate', 'json'],
       disabled: !!importBlocked,
       disabledReason: importBlocked,
     },

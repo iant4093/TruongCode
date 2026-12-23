@@ -9,12 +9,12 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { AtSign, BookOpen, FileCode, FileText, Folder, ImagePlus, Mic, Paperclip, Terminal } from 'lucide-react';
+import { AtSign, BookOpen, FileCode, FileText, Folder, ImagePlus, Mic, FileAudio, Paperclip, Terminal } from 'lucide-react';
 import { placeComposerMenu } from '../lib/composerPopover';
 import type { InputMedia } from '../contract';
 import { mediaHints } from '../lib/inputMedia';
 
-export type PlusMenuAction = 'commands' | 'context' | 'attach' | 'attach-image' | 'attach-pdf' |
+export type PlusMenuAction = 'commands' | 'context' | 'attach' | 'attach-image' | 'attach-pdf' | 'attach-recording' |
   'attach-text' | 'attach-folder' | 'attach-reference' | 'dictate';
 
 export const PLUS_MENU_ID = 'composer-plus-menu';
@@ -83,6 +83,13 @@ const ITEMS: ReadonlyArray<{
     icon: FileText,
   },
   {
+    id: 'attach-recording',
+    label: 'Attach audio or video…',
+    hint: null,
+    description: 'Choose a model with recording support before sending',
+    icon: FileAudio,
+  },
+  {
     id: 'dictate',
     label: 'Dictate',
     hint: null,
@@ -127,8 +134,8 @@ export function PlusMenu({
       setPosition(placeComposerMenu(anchor, {
         minWidth: 272,
         preferredWidth: 288,
-        maxHeight: (dictation ? 332 : 280) + (contextEnabled === undefined ? 0 : 156),
-        estimatedHeight: (dictation ? 262 : 210) + (contextEnabled === undefined ? 0 : 156),
+        maxHeight: (dictation ? 384 : 332) + (contextEnabled === undefined ? 0 : 156),
+        estimatedHeight: (dictation ? 314 : 262) + (contextEnabled === undefined ? 0 : 156),
       }, 'body'));
     };
     place();
@@ -219,14 +226,16 @@ export function PlusMenu({
         if (context && contextEnabled === undefined) return null;
         const Icon = item.icon;
         const description = (item.id === 'attach-image' ? hints.images
-          : item.id === 'attach-pdf' ? hints.pdf : '') || item.description;
+          : item.id === 'attach-pdf' ? hints.pdf
+          : item.id === 'attach-recording' && hints.recordings ? hints.recordings + ' · 16 MiB each'
+          : '') || item.description;
         const busyItem = item.id === attaching;
         const busyLabel =
           item.id === 'attach-image'
             ? 'Choosing image…'
             : item.id === 'attach-pdf'
               ? 'Choosing PDF…'
-              : 'Choosing file…';
+              : item.id === 'attach-recording' ? 'Choosing recording…' : 'Choosing file…';
         return (
           <button
             key={item.id}

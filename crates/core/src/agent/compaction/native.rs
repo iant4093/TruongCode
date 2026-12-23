@@ -139,10 +139,14 @@ impl AgentRunner {
         let mut reductions = super::reduce::Reductions::new(prefix);
         let mut messages = summary_messages(prefix);
         let state = loop {
+            let mut projected = view::pair_interrupted_calls(messages);
+            if config.model.supports_tools == Some(false) {
+                view::project_chat_history(&mut projected);
+            }
             let request = CompletionRequest {
                 model_id: config.model.id.clone(),
                 system_prompt: config.system_prompt.clone(),
-                messages: view::pair_interrupted_calls(messages),
+                messages: projected,
                 tools: self
                     .tools_for_mode(self.mode())
                     .iter()

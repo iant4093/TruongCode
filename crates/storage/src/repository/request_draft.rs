@@ -114,6 +114,7 @@ impl SqliteRepository {
         let mut rows = parts.query(params![message_id.to_string(), MAX_PARTS as i64 + 1])?;
         let mut remaining = MAX_JSON;
         let mut media = 0;
+        let mut recordings = 0;
         while let Some(row) = rows.next()? {
             let seq = request.parts.len();
             if seq >= MAX_PARTS || row.get::<_, i64>(1)? != seq as i64 {
@@ -140,6 +141,13 @@ impl SqliteRepository {
             match kind {
                 "text" if seq == 0 && payload.len() <= MAX_TEXT_JSON => {}
                 "image" | "document" if media < MAX_MESSAGE_ATTACHMENTS => media += 1,
+                "recording"
+                    if media < MAX_MESSAGE_ATTACHMENTS
+                        && recordings < opencode_core::recording::MAX_MESSAGE_RECORDINGS =>
+                {
+                    recordings += 1;
+                    media += 1;
+                }
                 _ => return Ok(None),
             }
             let part: MessagePart = serde_json::from_slice(payload)?;

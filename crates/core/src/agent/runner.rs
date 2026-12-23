@@ -228,7 +228,15 @@ pub struct DocumentAttachment {
     pub name: Option<String>,
 }
 
-/// T115: one ordered user attachment — image or PDF document — for
+/// A validated inline recording from the local composer or CLI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordingAttachment {
+    pub media_type: String,
+    pub data: String,
+    pub name: Option<String>,
+}
+
+/// One ordered user attachment for
 /// [`AgentRunner::run_turn_with_attachments`].
 ///
 /// The variant order is preserved on the persisted user message (after the
@@ -237,6 +245,7 @@ pub struct DocumentAttachment {
 pub enum UserAttachment {
     Image(ImageAttachment),
     Document(DocumentAttachment),
+    Recording(RecordingAttachment),
 }
 
 /// Complete configuration for one [`AgentRunner`].
@@ -1527,7 +1536,7 @@ impl AgentRunner {
     ///
     /// Identical to [`AgentRunner::run_turn_with_images`] except that the
     /// persisted user message contains one [`MessagePart::Image`] or
-    /// [`MessagePart::Document`] per attachment, **in the order supplied**,
+    /// [`MessagePart::Document`] or [`MessagePart::Recording`] per attachment, **in the order supplied**,
     /// after the prompt text. When `prompt` is empty and at least one
     /// attachment is supplied, the user message omits the `Text` part
     /// entirely (attachment-only prompts are represented that way in history
@@ -1701,6 +1710,13 @@ impl AgentRunner {
                     data: image.data,
                     name: image.name,
                 },
+                UserAttachment::Recording(file) => {
+                    let name = crate::recording::sanitize_recording_name(
+                        &file.media_type,
+                        file.name.as_deref(),
+                    );
+                    MessagePart::recording(file.media_type, file.data, Some(name))
+                }
                 UserAttachment::Document(document) => MessagePart::Document {
                     media_type: document.media_type,
                     data: document.data,
@@ -2910,6 +2926,15 @@ fn attachment_title_hint(message: &Message) -> Option<String> {
             MessagePart::Document {
                 name: part_name, ..
             } => ("PDF", part_name.as_deref()),
+            // Do not disclose recording filenames to auxiliary title models.
+            MessagePart::Recording { media_type, .. } => (
+                if media_type.starts_with("video/") {
+                    "Video"
+                } else {
+                    "Audio"
+                },
+                None,
+            ),
             _ => continue,
         };
         if kind.is_none() {

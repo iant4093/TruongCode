@@ -19,7 +19,9 @@ export function modelWindows(groups: readonly { models: readonly ModelPickerRow[
     if (!group.folded) {
       for (const row of group.models) {
         const media = row.input_media;
-        const extra = row.chatOnly || (media && (mediaLabel(media) || (staged && mediaConflict(media, staged))));
+        // A route without media metadata can still have a conflict:
+        // recordings require explicit support from the selected model.
+        const extra = row.chatOnly || (media && mediaLabel(media)) || (staged && mediaConflict(media, staged));
         offsets.push(offsets[offsets.length - 1] + (extra ? 60 : 44));
       }
     }

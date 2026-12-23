@@ -1,4 +1,5 @@
 import type { LocalContextInput, ReadLocalContext } from '../contract';
+import { isRecordingFile } from './recordings';
 
 export const MAX_CONTEXT_BYTES = 1024 * 1024;
 const MAX_ENTRIES = 1000;
@@ -64,7 +65,7 @@ export function contextError(file: ReadLocalContext, directory: boolean) {
 /** A dropped File is an explicit byte source. Never reinterpret a paste, URL,
  * directory handle or failed image/PDF as a grant to read a local path. */
 export function canReadTextDrop(file: File) {
-  if (!file || typeof file.name !== 'string' || typeof file.type !== 'string') return false;
+  if (!file || typeof file.name !== 'string' || typeof file.type !== 'string' || isRecordingFile(file)) return false;
   const mime = file.type.toLowerCase().split(';', 1)[0].trim();
   if (/\.(?:pdf|png|gif|webp|jpe?g|svg|bmp|avif|heic|tiff?)$/i.test(file.name)) return false;
   // Browsers may classify .ts source as a transport stream. It still has

@@ -10,6 +10,8 @@ pub enum InputLimit {
     Payload,
     Images,
     Documents,
+    Audio,
+    Video,
     Media,
 }
 
@@ -22,6 +24,8 @@ impl InputLimit {
             Self::Payload => "Request body too large",
             Self::Images => "Too many images",
             Self::Documents => "Too many documents",
+            Self::Audio => "Too many audio recordings",
+            Self::Video => "Too many video recordings",
             Self::Media => "Too many images and documents",
         }
     }
@@ -102,6 +106,12 @@ impl InputLimit {
             return Some(Self::Payload);
         }
 
+        if contains(&["audio too large", "too many audio"]) {
+            return Some(Self::Audio);
+        }
+        if contains(&["video too large", "too many video"]) {
+            return Some(Self::Video);
+        }
         let mut words = lower.split(|c: char| !c.is_ascii_alphanumeric());
         if contains(&[
             "too many ",

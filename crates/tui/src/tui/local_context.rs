@@ -155,6 +155,12 @@ impl AppState {
         }
     }
 
+    pub(in crate::tui) fn prepare_attachment(&mut self) {
+        self.composer.set_text("/attach ");
+        self.mark_local_command(self.composer.text());
+        self.suppress_repeat = true;
+    }
+
     pub(in crate::tui) fn prepare_reference(&mut self) {
         // An explicit completion can seed the literal verb, never an alias.
         self.composer.set_text("/reference ");
@@ -171,11 +177,15 @@ impl AppState {
         let text = self.composer.text();
         // Prompt commands share the edit chain, never the consent
         // to read an excerpt or a reference.
-        let prefix = [VERB, "/init", "/review"].iter().any(|verb| {
+        let prefix = [VERB, "/init", "/review", "/attach"].iter().any(|verb| {
             verb.get(..text.len())
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&text))
         });
-        if prefix || reference(&text) || self.native_prompt_command(&text).is_some() {
+        if prefix
+            || reference(&text)
+            || self.native_prompt_command(&text).is_some()
+            || text.split_whitespace().next() == Some("/attach")
+        {
             if text != "/" && !prior.is_some_and(|prev| prev.continues(self)) {
                 return;
             }

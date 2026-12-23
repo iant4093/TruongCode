@@ -61,6 +61,28 @@ impl Item {
         }
     }
 
+    fn recording(source: Source, name: Option<&str>, mime: &str, data: &str) -> Self {
+        let label = opencode_core::recording::sanitize_recording_name(mime, name);
+        let mut item = Self::new(source, Some(&label), "", data, false);
+        // Never expose a provider-supplied MIME or treat audio/video bytes
+        // as a thumbnail, even for corrupt historical records.
+        item.mime = [
+            "audio/wav",
+            "audio/mpeg",
+            "audio/mp4",
+            "audio/ogg",
+            "audio/flac",
+            "audio/webm",
+            "video/mp4",
+            "video/quicktime",
+            "video/webm",
+        ]
+        .into_iter()
+        .find(|known| *known == mime)
+        .unwrap_or("unknown");
+        item
+    }
+
     pub(super) fn staged(index: usize, file: &UserAttachment) -> Self {
         let source = Source::Staged(index);
         match file {
@@ -71,6 +93,9 @@ impl Item {
                 &image.data,
                 false,
             ),
+            UserAttachment::Recording(file) => {
+                Self::recording(source, file.name.as_deref(), &file.media_type, &file.data)
+            }
             UserAttachment::Document(pdf) => Self::new(
                 source,
                 pdf.name.as_deref(),
@@ -135,7 +160,28 @@ impl MediaHistory {
         data: &str,
         pdf: bool,
     ) {
-        let item = Item::new(Source::User(entry), name, mime, data, pdf);
+        self.remember(
+            entry,
+            Item::new(Source::User(entry), name, mime, data, pdf),
+            data,
+        );
+    }
+
+    pub(super) fn record_recording(
+        &mut self,
+        entry: usize,
+        name: Option<&str>,
+        mime: &str,
+        data: &str,
+    ) {
+        self.remember(
+            entry,
+            Item::recording(Source::User(entry), name, mime, data),
+            "",
+        );
+    }
+
+    fn remember(&mut self, entry: usize, item: Item, data: &str) {
         let eligible =
             item.mime.starts_with("image/") && !data.is_empty() && data.len() <= MAX_ENCODED;
         if let Some(old) = self.items.remove(&entry).and_then(|row| row.data) {
@@ -170,6 +216,9 @@ impl MediaHistory {
                 &image.data,
                 false,
             ),
+            UserAttachment::Recording(file) => {
+                self.record_recording(entry, file.name.as_deref(), &file.media_type, &file.data)
+            }
             UserAttachment::Document(pdf) => {
                 self.record(entry, pdf.name.as_deref(), &pdf.media_type, &pdf.data, true)
             }
@@ -336,7 +385,7 @@ impl AppState {
         if rows.is_empty() {
             self.push_notice(
                 NoticeKind::Info,
-                "No visible attachments. Stage an image or PDF with /attach.",
+                "No visible attachments. Stage an image, PDF, audio or video with /attach.",
             );
             return;
         }

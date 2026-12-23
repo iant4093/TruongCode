@@ -26,6 +26,44 @@ it('fits above or below a centered editor and keeps the focused control clear', 
   expect(toastPlacement(800, { top: 0, bottom: 0 })).toEqual(toastPlacement(800));
 });
 
+it('places recording errors immediately and defers observed tray changes without reviving a closed stack', () => {
+  vi.stubGlobal('innerHeight', 460);
+  const stack = document.createElement('aside');
+  const dock = document.createElement('div');
+  document.body.append(stack, dock);
+  let top = 320;
+  dock.getBoundingClientRect = () => new DOMRect(0, top, 300, 130);
+  let notify!: () => void;
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(callback: () => void) { notify = callback; }
+    observe() {}
+    disconnect() {}
+  });
+  const frames: (() => void)[] = [];
+  vi.stubGlobal('requestAnimationFrame', (tick: () => void) => frames.push(tick));
+  const cancel = vi.fn();
+  vi.stubGlobal('cancelAnimationFrame', cancel);
+  const stop = watchToastPlacement(stack, dock);
+  expect(stack.style.bottom).toBe('148px');
+  expect(frames).toHaveLength(0);
+  top = 243;
+  notify();
+  notify();
+  expect(stack.style.bottom).toBe('148px');
+  expect(frames).toHaveLength(1);
+  frames[0]();
+  expect(stack.style.bottom).toBe('225px');
+  expect(frames).toHaveLength(1);
+  notify();
+  stop();
+  expect(cancel).toHaveBeenCalledExactlyOnceWith(2);
+  frames[1]();
+  notify();
+  expect(frames).toHaveLength(2);
+  expect(stack.style.bottom).toBe('');
+  expect(stack.style.maxHeight).toBe('');
+});
+
 it('protects the toolbar when a tall draft takes over the window', () => {
   expect(toastPlacement(460, { top: 78, bottom: 440 }, { top: 351, bottom: 415 }))
     .toEqual({ bottom: 117, maxHeight: 279 });

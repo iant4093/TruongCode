@@ -53,6 +53,8 @@ import {
   CornerDownRight,
   Cpu,
   FileText,
+  FileAudio,
+  FileVideo,
   Folder,
   GitBranch,
   ListPlus,
@@ -75,6 +77,9 @@ import {
   pickImageFiles,
   pickLocalContext,
   pickPdfFiles,
+  pickRecordingFiles,
+  inspectRecordingAttachment,
+  readRecordingAttachment,
   pickWorkspaceFile,
   readImageAttachment,
   readPdfAttachment,
@@ -91,6 +96,9 @@ import {
 } from '../contract';
 import type { AttachmentRead } from '../lib/sendRecovery';
 import type { MediaReview } from '../lib/inputMedia';
+import {
+  isRecordingFile, MAX_RECORDINGS, RECORDING_ERRORS, recordingError, recordingKind, recordingMime,
+} from '../lib/recordings';
 import { composerKey, composerKeyHints, defaultComposerKeys, type DirectSubmit, type QueueIntent } from '../lib/composerKeys';
 import { resolveKeymapAction, type EffectiveKeymap } from '../lib/keymap';
 import { AttachmentHistory, type MediaSelection } from '../lib/attachmentHistory';
@@ -117,10 +125,12 @@ import {
   imageOptimizationSummary,
   isPendingContext,
   isPendingImage,
+  isPendingRecording,
   isPdfFile,
   removePendingAttachment,
   resolveImageQueueAction,
   stageAttachmentFiles,
+  stageAttachments,
   stageLocalContext,
   stageReadDocuments,
   stageReadImageAttachments,
@@ -513,7 +523,7 @@ function ComposerImpl({
   const [reference, setReference] = useState<{ read: AttachmentRead; anchor: HTMLElement | null } | null>(null);
   const referenceRead = reference?.read;
   const referenceFocus = useRef<HTMLElement | null>(null);
-  const [attachmentBusy, setAttachmentBusy] = useState<'image' | 'document' | 'context' | null>(null);
+  const [attachmentBusy, setAttachmentBusy] = useState<'image' | 'document' | 'recording' | 'context' | null>(null);
   const previewId = useId();
   const [preview, setPreview] = useState<{ id: string; button: HTMLButtonElement } | null>(null);
   const previewFile = preview && attachments.find((file) => file.id === preview.id);
@@ -1348,6 +1358,10 @@ function ComposerImpl({
       void attachImage();
       return;
     }
+    if (action === 'attach-recording') {
+      void pickAttachments('recording');
+      return;
+    }
     if (action === 'attach-pdf') {
       void attachPdf();
       return;
@@ -1488,15 +1502,22 @@ function ComposerImpl({
       if (attachments.length >= MAX_ATTACHMENT_COUNT) onAttachError(ATTACHMENT_ERRORS.tooMany);
       return;
     }
-    const read = startRead(textDrop);
+    const recordings = files.some(isRecordingFile);
+    if (recordings && (local || editingComment || composing || dictation.recording)) return;
+    const read = startRead(textDrop || recordings);
     if (!read) return;
-    setAttachmentBusy(textDrop ? 'context' : files.some(isPdfFile) ? 'document' : 'image');
+    setAttachmentBusy(recordings ? 'recording' : textDrop ? 'context' : files.some(isPdfFile) ? 'document' : 'image');
     try {
-      const result = await stageAttachmentFiles(attachmentsRef.current, files, nextAttachmentId, textDrop);
+      const result = await stageAttachmentFiles(
+        attachmentsRef.current, files, nextAttachmentId, textDrop,
+        recordings && isTauri() ? inspectRecordingAttachment : undefined,
+        () => stillReading(read) && (!stillAllowed || stillAllowed()),
+      );
       if (stillReading(read) && (!stillAllowed || stillAllowed())) applyAttachmentResult(result);
     } catch (reason) {
       if (stillReading(read) && (!stillAllowed || stillAllowed())) {
-        onAttachError(textDrop ? contextPickError(reason) : `Could not attach the file: ${describeError(reason)}`);
+        onAttachError(recordings ? recordingError(reason) :
+          textDrop ? contextPickError(reason) : `Could not attach the file: ${describeError(reason)}`);
       }
     } finally {
       finishRead(read);
@@ -1559,20 +1580,27 @@ function ComposerImpl({
   async function attachPdf() { await pickAttachments('document'); }
 
   // Stage one file at a time to avoid buffering an entire multi-selection.
-  async function pickAttachments(kind: 'image' | 'document') {
+  async function pickAttachments(kind: 'image' | 'document' | 'recording') {
     if (plusBusy !== null || attachmentBusy || locked) return;
     setPlusOpen(false);
     const pdf = kind === 'document';
+    const recording = kind === 'recording';
+    if (recording && (local || editingComment || composing || dictation.recording)) return;
     if (!isTauri()) {
+      if (recording) return onAttachError(RECORDING_ERRORS.native);
       (pdf ? pdfInputRef : fileInputRef).current?.click();
       return;
     }
-    const read = startRead();
+    if (recording && attachmentsRef.current.filter(isPendingRecording).length >= MAX_RECORDINGS) {
+      return onAttachError(RECORDING_ERRORS.tooMany);
+    }
+    if (recording && attachmentsRef.current.length >= MAX_ATTACHMENT_COUNT) return onAttachError(ATTACHMENT_ERRORS.tooMany);
+    const read = startRead(recording);
     if (!read) return;
-    setPlusBusy(pdf ? 'attach-pdf' : 'attach-image');
+    setPlusBusy(recording ? 'attach-recording' : pdf ? 'attach-pdf' : 'attach-image');
     setAttachmentBusy(kind);
     try {
-      const paths = await (pdf ? pickPdfFiles() : pickImageFiles());
+      const paths = await (recording ? pickRecordingFiles() : pdf ? pickPdfFiles() : pickImageFiles());
       if (!stillReading(read) || !paths.length) return;
       let staged = attachmentsRef.current.slice();
       const errors: string[] = [];
@@ -1582,21 +1610,43 @@ function ComposerImpl({
           errors.push(ATTACHMENT_ERRORS.tooMany);
           break;
         }
+        if (recording && staged.filter(isPendingRecording).length >= MAX_RECORDINGS) {
+          errors.push(RECORDING_ERRORS.tooMany);
+          break;
+        }
         try {
+          if (recording) {
+            const file = await readRecordingAttachment(path);
+            if (!stillReading(read)) return;
+            if (!recordingMime(file?.media_type)) {
+              errors.push(RECORDING_ERRORS.type);
+              continue;
+            }
+            const result = stageAttachments(staged, [file], nextAttachmentId);
+            staged = result.attachments;
+            errors.push(...result.errors);
+            continue;
+          }
           const result = pdf
             ? stageReadDocuments(staged, [await readPdfAttachment(path)], nextAttachmentId)
             : await stageReadImageAttachments(staged, [await readImageAttachment(path)], nextAttachmentId);
           staged = result.attachments;
           errors.push(...result.errors);
         } catch (reason) {
-          errors.push(describeError(reason));
+          errors.push(recording ? recordingError(reason) : describeError(reason));
         }
       }
       if (stillReading(read)) applyAttachmentResult({ attachments: staged, errors: uniqueErrors(errors) });
     } catch (reason) {
-      if (stillReading(read)) onAttachError(describeError(reason));
+      if (stillReading(read)) onAttachError(recording ? recordingError(reason) : describeError(reason));
     } finally {
+      const restore = recording && stillReading(read);
       finishRead(read);
+      if (restore) {
+        const field = textareaRef.current;
+        if (field?.isConnected && document.activeElement === document.body && !field.closest('[inert]') &&
+            !document.querySelector('[aria-modal="true"], [data-question-dock]')) field.focus({ preventScroll: true });
+      }
     }
   }
 
@@ -2468,7 +2518,7 @@ function ComposerImpl({
         />
         {dragActive && (
           <div className="composer-drop-hint" aria-hidden="true">
-            Drop text files, images or PDFs to attach
+            Drop text, images, PDFs, audio or video to attach
           </div>
         )}
         {quotes.length > 0 && (
@@ -2578,6 +2628,7 @@ function ComposerImpl({
               <span />
             </span>
             <span>{attachmentBusy === 'context' ? 'Reading local context…' :
+              attachmentBusy === 'recording' ? 'Checking recording…' :
               attachmentBusy === 'document' ? 'Reading PDF…' : 'Optimizing image…'}</span>
           </div>
         )}
@@ -2593,8 +2644,10 @@ function ComposerImpl({
                 <div
                   className="composer-attachment composer-attachment-document"
                   key={attachment.id}
-                  data-testid={isPendingContext(attachment) ? 'composer-local-context' : 'composer-document'}
-                  data-kind={isPendingContext(attachment) ? 'context' : 'document'}
+                  data-testid={isPendingContext(attachment) ? 'composer-local-context' :
+                    isPendingRecording(attachment) ? 'composer-recording' : 'composer-document'}
+                  data-kind={isPendingContext(attachment) ? 'context' :
+                    isPendingRecording(attachment) ? recordingKind(attachment.media_type) : 'document'}
                   data-pasted={isPendingContext(attachment) && attachment.pasted || undefined}
                 >
                   {isPendingContext(attachment) ? (
@@ -2609,7 +2662,9 @@ function ComposerImpl({
                     </button>
                   ) : (
                     <span className="composer-document-icon" aria-hidden="true">
-                      <FileText size={18} strokeWidth={1.7} />
+                      {isPendingRecording(attachment) ?
+                        recordingKind(attachment.media_type) === 'audio' ? <FileAudio size={18} /> : <FileVideo size={18} /> :
+                        <FileText size={18} strokeWidth={1.7} />}
                     </span>
                   )}
                   <span className="composer-attachment-meta">
@@ -2850,7 +2905,7 @@ function ComposerImpl({
               aria-expanded={plusOpen}
               aria-controls={plusOpen ? PLUS_MENU_ID : undefined}
               title={dictation.available ? 'Add commands, context, files or dictation' :
-                'Add commands, context, a file, images or a PDF'}
+                'Add commands, context, files, images, PDFs, audio or video'}
               disabled={locked || dictation.recording || plusBusy !== null || attachmentBusy !== null}
               onClick={() => {
                 if (plusOpen) {

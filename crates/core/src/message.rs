@@ -154,6 +154,15 @@ pub enum MessagePart {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
     },
+    /// User-selected audio or video, ordered alongside text and other files.
+    /// Only canonical MIME types and standard padded base64 from the recording
+    /// validator are accepted. The optional name is a local display hint.
+    Recording {
+        media_type: String,
+        data: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
     /// Summary replacing everything up to `compacted_up_to_message_id`.
     Compaction {
         summary: String,
@@ -187,6 +196,7 @@ impl MessagePart {
             MessagePart::ToolResult { .. } => "tool_result",
             MessagePart::Image { .. } => "image",
             MessagePart::Document { .. } => "document",
+            MessagePart::Recording { .. } => "recording",
             MessagePart::Compaction { .. } => "compaction",
             MessagePart::StepMeta { .. } => "step_meta",
         }
@@ -270,6 +280,19 @@ impl MessagePart {
         name: Option<String>,
     ) -> Self {
         MessagePart::Document {
+            media_type: media_type.into(),
+            data: data.into(),
+            name,
+        }
+    }
+
+    /// Build a previously validated user audio or video part.
+    pub fn recording(
+        media_type: impl Into<String>,
+        data: impl Into<String>,
+        name: Option<String>,
+    ) -> Self {
+        MessagePart::Recording {
             media_type: media_type.into(),
             data: data.into(),
             name,
