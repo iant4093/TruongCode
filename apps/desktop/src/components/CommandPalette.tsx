@@ -73,6 +73,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { focusFilterField } from '../lib/filterField';
+import { detectMacPlatform } from '../lib/keymap';
 import { searchWorkspaceFiles, type HomeOverview, type HomeSession, type WorkspaceFileMatch } from '../contract';
 import { useProjectChats, type PaletteInventory, type ProjectDrill } from '../lib/paletteProject';
 import { edgeScope, SCOPE_LABELS, type QuickScope } from '../lib/quickSwitch';
@@ -85,6 +86,9 @@ import {
   firstSelectableIndex,
   isPaletteEntrySelectable,
   movePaletteIndex,
+  movePaletteSection,
+  paletteMove,
+  paletteSectionStarts,
   paletteEntryKey,
   paletteResults,
   type PaletteCommandId,
@@ -212,6 +216,14 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
 };
 
 const LISTBOX_ID = 'command-palette-listbox';
+// A session ID can reappear in a refreshed inventory. Keep the row's visible
+// DOM identity stable without transferring an explicit pick to another owner.
+function selectionKey(entry: PaletteEntry): string {
+  if (entry.kind !== 'session' || entry.verified || entry.reference) return paletteEntryKey(entry);
+  const { created_at, workspace_path } = entry.session;
+  return JSON.stringify([paletteEntryKey(entry), created_at, workspace_path]);
+}
+
 const optionDomId = (key: string) => `palette-option-${encodeURIComponent(key)}`;
 const MODES: Record<PaletteMode, { title: string; hint: string; empty: string }> = {
   workers: { title: 'Browse workers', hint: 'Find a worker by title or ID',
@@ -295,6 +307,7 @@ export function CommandPalette({
   const [scope, setScope] = useState<QuickScope | null>(null);
   const restore = useRef<ProjectDrill | null>(null);
   const composing = useRef(false);
+  const returnedWithBackspace = useRef(false);
   function setQuery(text: string) {
     changeText(text);
     setActiveKey(null);
@@ -320,7 +333,8 @@ export function CommandPalette({
     };
   }, []);
 
-  const browseShortcut = typeof navigator !== 'undefined' && /Mac/i.test(navigator.userAgent) ? '⌥ ↵' : 'Alt ↵';
+  const mac = detectMacPlatform();
+  const browseShortcut = mac ? '⌥ ↵' : 'Alt ↵';
   const switcher = mode === 'quick' && !drill;
   const prefix = query.trimStart().startsWith('>');
   const selected: QuickScope = scope ?? (prefix && !drill ? 'commands' : 'quick');
@@ -407,19 +421,15 @@ export function CommandPalette({
       verifySelection, scoped.filtered, restoreChat, showQuickActions],
   );
   const entries = results.entries;
+  const sections = useMemo(() => paletteSectionStarts(entries), [entries]);
   const checkingClosed = currentMode === 'closed' && closedSearch?.checking === true;
 
-  // Resolve the active entry from its stable key; fall back to the first
-  // selectable row (new session) whenever the query changes or a row disappears.
+  // Default to the first available row only until a deliberate selection.
+  // If that row disappears, wait for another pick or an edited query.
   const activeIndex = useMemo(() => {
     if (entries.length === 0) return -1;
     if (activeKey !== null) {
-      const found = entries.findIndex((entry) => paletteEntryKey(entry) === activeKey);
-      if (found >= 0 && isPaletteEntrySelectable(entries[found]!)) return found;
-      // Never send Enter to a different tab after a background refresh.
-      // Arrow keys still select a fresh row from the updated list.
-      if (currentMode === 'closed' || drill || verifySelection || activeKey.startsWith('reference:') ||
-          (canBrowse && activeKey.startsWith('project:'))) return -1;
+      return entries.findIndex((entry) => isPaletteEntrySelectable(entry) && selectionKey(entry) === activeKey);
     }
     // A recent chat must not receive Enter while the most recently
     // closed view is awaiting verification. Explicit selections work.
@@ -429,7 +439,7 @@ export function CommandPalette({
     // one while the user is waiting for file results or after a late miss.
     const first = firstSelectableIndex(entries);
     return showQuickActions && entries[first]?.kind === 'command' ? -1 : first;
-  }, [entries, activeKey, currentMode, checkingClosed, drill, canBrowse, verifySelection, restoreChat, showQuickActions]);
+  }, [entries, activeKey, checkingClosed, restoreChat, showQuickActions]);
   const activeEntry = activeIndex >= 0 ? entries[activeIndex] : undefined;
   const activeOptionId = activeEntry ? optionDomId(paletteEntryKey(activeEntry)) : undefined;
 
@@ -439,7 +449,7 @@ export function CommandPalette({
   // transfer Enter to the next row until a fresh selection or query.
   useLayoutEffect(() => {
     if (!activeKey && activeEntry && (drill || (activeEntry.kind === 'session' && (activeEntry.reference || activeEntry.verified)))) {
-      setActiveKey(paletteEntryKey(activeEntry));
+      setActiveKey(selectionKey(activeEntry));
     }
     const origin = restore.current;
     if (drill || !origin) return;
@@ -472,7 +482,7 @@ export function CommandPalette({
   function panelKey(event: ReactKeyboardEvent<HTMLDivElement>) {
     if (event.defaultPrevented || (!canBrowse && !drill && !switcher) || composing.current || event.nativeEvent.isComposing ||
         event.keyCode === 229 || event.metaKey || event.ctrlKey || event.altKey) return;
-    if (event.key === 'Escape') {
+    if (event.key === 'Escape' && !event.shiftKey) {
       event.preventDefault();
       event.stopPropagation();
       if (!event.repeat) {
@@ -498,12 +508,8 @@ export function CommandPalette({
   function activate(index: number) {
     const entry = entries[index];
     if (entry && isPaletteEntrySelectable(entry)) {
-      setActiveKey(paletteEntryKey(entry));
+      setActiveKey(selectionKey(entry));
     }
-  }
-
-  function activateKey(key: string, selectable: boolean) {
-    if (selectable) setActiveKey(key);
   }
 
   function execute(entry: PaletteEntry | undefined) {
@@ -554,49 +560,47 @@ export function CommandPalette({
       }
       return;
     }
+    const altGraph = event.getModifierState('AltGraph');
+    const move = !altGraph && paletteMove(event, mac);
+    if (move) {
+      event.preventDefault();
+      event.stopPropagation();
+      switch (move) {
+        case 'next': return activate(movePaletteIndex(entries, activeIndex, 1));
+        case 'previous': return activate(movePaletteIndex(entries, activeIndex, -1));
+        case 'first': return activate(firstSelectableIndex(entries));
+        case 'last': return activate(movePaletteIndex(entries, -1, -1));
+        case 'next-section': return activate(movePaletteSection(sections, activeIndex, 1));
+        case 'previous-section': return activate(movePaletteSection(sections, activeIndex, -1));
+      }
+    }
+    const modified = event.metaKey || event.ctrlKey || event.shiftKey || altGraph;
     switch (event.key) {
-      case 'ArrowDown': {
+      case 'Backspace': {
+        // Holding Backspace while deleting text must not back out, and keeping
+        // it held after going back must not erase the restored project query.
+        if (event.repeat && returnedWithBackspace.current) {
+          event.preventDefault();
+          return;
+        }
+        returnedWithBackspace.current = false;
+        if (modified || event.altKey || !drill || query.length > 0) return;
         event.preventDefault();
-        const next = movePaletteIndex(entries, activeIndex, 1);
-        if (next >= 0) activate(next);
-        return;
-      }
-      case 'ArrowUp': {
-        event.preventDefault();
-        const next = movePaletteIndex(entries, activeIndex, -1);
-        if (next >= 0) activate(next);
-        return;
-      }
-      case 'Home': {
-        if (event.metaKey || event.ctrlKey) return;
-        event.preventDefault();
-        const first = firstSelectableIndex(entries);
-        if (first >= 0) activate(first);
-        return;
-      }
-      case 'End': {
-        if (event.metaKey || event.ctrlKey) return;
-        event.preventDefault();
-        for (let index = entries.length - 1; index >= 0; index -= 1) {
-          if (isPaletteEntrySelectable(entries[index] as PaletteEntry)) {
-            activate(index);
-            break;
-          }
+        if (!event.repeat) {
+          returnedWithBackspace.current = true;
+          goBack();
         }
         return;
       }
       case 'Enter': {
         event.preventDefault();
-        const deliberate = verifySelection || (showQuickActions && activeEntry?.kind === 'command');
-        if (event.repeat || (deliberate && (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
-            event.getModifierState('AltGraph')))) return;
-        if (event.altKey && (canBrowse || drill)) {
-          if (projectChoice && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
-              !event.nativeEvent.getModifierState('AltGraph')) browse(projectChoice);
-        } else execute(activeEntry);
+        if (event.repeat || modified) return;
+        if (!event.altKey) execute(activeEntry);
+        else if (projectChoice) browse(projectChoice);
         return;
       }
       case 'Escape': {
+        if (modified || event.altKey) return;
         event.preventDefault();
         event.stopPropagation();
         if (!event.repeat) {
@@ -645,7 +649,9 @@ export function CommandPalette({
       'aria-selected': active,
       'aria-disabled': disabled || undefined,
       className: `palette-row palette-${entry.kind}-row${active ? ' is-active' : ''}${disabled ? ' is-disabled' : ''}`,
-      onMouseMove: () => activateKey(key, !disabled && !restoreChat && !(showQuickActions && entry.kind === 'command')),
+      onMouseMove: () => {
+        if (!disabled && !restoreChat && !(showQuickActions && entry.kind === 'command')) setActiveKey(selectionKey(entry));
+      },
       onClick: () => execute(entry),
     };
     if (entry.kind === 'command') {
@@ -776,7 +782,7 @@ export function CommandPalette({
       >
         <div className="palette-search" onMouseDown={focusFilterField}>
           {drill ? (
-            <button type="button" className="palette-project-action" title="Back to projects (Esc)"
+            <button type="button" className="palette-project-action" title="Back to projects (Esc or Backspace in an empty search)"
               aria-label="Back to projects" onMouseDown={(event) => event.preventDefault()} onClick={goBack}>
               <ArrowLeft size={15} aria-hidden="true" /> Back
             </button>
@@ -788,10 +794,20 @@ export function CommandPalette({
             className="palette-search-input"
             role="combobox"
             aria-label={drill ? hint + ' in ' + drill.path : hint}
-            aria-keyshortcuts={projectChoice ? 'Alt+Enter' : undefined}
-            aria-description={switcher ? SCOPE_LABELS[selected] + (restoreChat
-              ? '. Choose a session with the arrow keys. Enter restores and opens it.'
-              : '. Use Tab to change search scope.') : undefined}
+            aria-keyshortcuts={[
+              projectChoice && 'Alt+Enter',
+              sections.length > 1 && 'Alt+ArrowUp Alt+ArrowDown',
+              mac && sections.length > 1 && 'Meta+ArrowUp Meta+ArrowDown',
+              mac && 'Control+N Control+P',
+              drill && !query && 'Backspace',
+            ].filter(Boolean).join(' ') || undefined}
+            aria-description={[
+              switcher && SCOPE_LABELS[selected] + (restoreChat
+                ? '. Choose a session with the arrow keys. Enter restores and opens it.'
+                : '. Use Tab to change search scope.'),
+              sections.length > 1 && (mac ? 'Option' : 'Alt') + ' and Up or Down jump between sections.',
+              drill && 'Backspace in an empty search returns to projects.',
+            ].filter(Boolean).join(' ') || undefined}
             aria-expanded="true"
             aria-autocomplete="list"
             aria-controls={LISTBOX_ID}
@@ -908,12 +924,13 @@ export function CommandPalette({
         </div>
         </div>
 
-        <div className="palette-footer" aria-hidden="true">
+        <div className="palette-footer palette-steps" aria-hidden="true">
           <span className="palette-footer-keys">
-            <kbd>↑</kbd>
-            <kbd>↓</kbd>
-            navigate
+            <kbd>↑↓</kbd> navigate
           </span>
+          {sections.length > 1 && (
+            <span className="palette-footer-keys"><kbd>{mac ? '⌥' : 'Alt'} ↑↓</kbd> section</span>
+          )}
           <span className="palette-footer-keys">
             <kbd>↵</kbd>
             {currentMode === 'archived' ? 'restore and open' : activeEntry?.kind === 'project' ? 'new thread' : 'open'}

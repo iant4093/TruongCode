@@ -398,6 +398,74 @@ describe('project chat browsing in the desktop switcher', () => {
     expect(close).toHaveBeenCalledTimes(1);
   });
 
+  it('backs out of a deliberately empty project field without deleting the restored selection', async () => {
+    await render();
+    await type('app');
+    input().setSelectionRange(1, 3, 'backward');
+    await drill();
+    const path = () => host.querySelector('.palette-project-path')?.textContent;
+    expect(path()).toBe(other);
+    await type(' ');
+    await key('Backspace');
+    expect(path()).toBe(other);
+    await type('');
+    for (const init of [{ shiftKey: true }, { metaKey: true }, { ctrlKey: true }, { altKey: true },
+      { isComposing: true }, { keyCode: 229 }, { repeat: true }]) {
+      await key('Backspace', init);
+      expect(path()).toBe(other);
+    }
+    expect(input().getAttribute('aria-keyshortcuts')).toContain('Backspace');
+    await key('Backspace');
+    expect(path()).toBeUndefined();
+    const held = new KeyboardEvent('keydown', { key: 'Backspace', repeat: true, bubbles: true, cancelable: true });
+    await act(async () => { input().dispatchEvent(held); });
+    expect(held.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(input());
+    expect(active()?.dataset.path).toBe(other);
+    expect([input().value, input().selectionStart, input().selectionEnd, input().selectionDirection])
+      .toEqual(['app', 1, 3, 'backward']);
+    expect(open).not.toHaveBeenCalled();
+    expect(close).not.toHaveBeenCalled();
+    expect(pick).not.toHaveBeenCalled();
+    await key('Escape');
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it('never transfers a section pick to a replacement file, session owner or unrelated command', async () => {
+    const onCommand = vi.fn();
+    const onOpenSession = vi.fn();
+    const onOpenFile = vi.fn();
+    const options = { mode: 'all' as const, commands: [{ id: 'home' as const, label: 'Home', description: '', keywords: [] }],
+      onCommand, onOpenSession, onOpenFile };
+    const file = { name: 'a', path: 'src/a', dir: 'src' };
+    await render({ ...options, recentFiles: [file] });
+    await key('ArrowDown', { altKey: true });
+    expect(active()?.getAttribute('aria-label')).toBe(file.path);
+    await render({ ...options, recentFiles: [{ ...file, path: 'src/b' }] });
+    expect(active()).toBeNull();
+    await key('Enter');
+    await key('ArrowUp', { altKey: true });
+    expect(active()?.textContent).toContain('Local');
+    await render({ ...options, sessions: [{ ...local, created_at: local.created_at + 1 }] });
+    expect(active()).toBeNull();
+    await key('Enter');
+    await key('ArrowUp', { altKey: true });
+    await render({ ...options, sessions: [{ ...local, created_at: local.created_at + 1, workspace_path: other }] });
+    expect(active()).toBeNull();
+    await key('Enter');
+    expect(onOpenFile).not.toHaveBeenCalled();
+    expect(onOpenSession).not.toHaveBeenCalled();
+    expect(onCommand).not.toHaveBeenCalled();
+    await key('ArrowDown', { altKey: true });
+    await key('Enter');
+    expect(onCommand).toHaveBeenCalledExactlyOnceWith('home');
+    await render({ ...options, commands: [{ ...options.commands[0]!, disabled: true }] });
+    expect(active()).toBeNull();
+    await key('Enter');
+    expect(onCommand).toHaveBeenCalledOnce();
+    expect(onOpenSession).not.toHaveBeenCalled();
+  });
+
   it('keeps Tab for the visible controls and ignores composing, modified and repeated drill attempts', async () => {
     await render({ mode: 'projects' });
     act(() => { input().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });

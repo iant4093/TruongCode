@@ -60,6 +60,88 @@ async fn star(host: &mut Host) {
 }
 
 #[tokio::test]
+async fn model_picker_releases_keep_favorites_recents_and_variants_on_exact_routes() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let path = fixture.paths.model_catalog.as_ref().unwrap();
+    let mut catalog = std::fs::read_to_string(path).unwrap();
+    for (id, name, day) in [
+        ("series-new", "Current edition", "2026-09-01"),
+        ("series-old", "test-model", "2025-06-04"),
+    ] {
+        catalog.push_str(&format!(
+            r#"
+[[models]]
+id = "{id}"
+provider = "anthropic"
+context_window = 16384
+max_output = 1024
+supports_thinking = true
+release = {{name="{name}", released="{day}", family="opal-core"}}
+"#
+        ));
+    }
+    std::fs::write(path, catalog).unwrap();
+    let mut host = test_host(&fixture).await;
+    host.state.composer.set_text("preserve this draft");
+    workspace_shortcut(&mut host, 'm').await;
+    host.state.handle_paste("OPAL-CORE 2025");
+    assert_eq!(selected(&host), Some("series-old"));
+    star(&mut host).await;
+    assert_eq!(ids(&host), ["series-old"]);
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    workspace_shortcut(&mut host, 'm').await;
+    host.state.handle_paste("TEST-MODEL");
+    assert_eq!(selected(&host), Some("test-model"));
+    let ordered: Vec<_> = host
+        .state
+        .model_picker_rows()
+        .into_iter()
+        .map(|row| row.id.as_str())
+        .collect();
+    assert_eq!(ordered, ["test-model", "series-old"]);
+    let stale = favorite_event(&mut host);
+    host_key_plain(&mut host, KeyCode::Down).await;
+    host.execute_effect(stale).await;
+    assert_eq!(ids(&host), ["series-old"]);
+    assert_eq!(selected(&host), Some("series-old"));
+    host_key_plain(&mut host, KeyCode::F(5)).await;
+    assert_eq!(selected(&host), Some("series-old"));
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.displayed_model(), "series-old");
+    assert_eq!(
+        host.state.recent_models.first().map(String::as_str),
+        Some("series-old")
+    );
+    assert_eq!(
+        host.runtime
+            .repository
+            .get_session(host.session_id)
+            .unwrap()
+            .unwrap()
+            .model_id,
+        "series-old"
+    );
+    host_key(&mut host, KeyCode::Char('t'), KeyModifiers::CONTROL).await;
+    assert!(host.runner.config().reasoning_effort.is_some());
+    workspace_shortcut(&mut host, 'm').await;
+    host.state.handle_paste("opal-core");
+    assert_eq!(selected(&host), Some("series-old"));
+    host_key_plain(&mut host, KeyCode::Down).await;
+    assert_eq!(selected(&host), Some("series-new"));
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    let saved = std::fs::read_to_string(fixture.paths.data_dir.join(FILE)).unwrap();
+    assert!(
+        saved.contains("series-old")
+            && !saved.contains("test-model")
+            && !saved.contains("opal-core")
+    );
+    assert_eq!(host.state.composer.text(), "preserve this draft");
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn favorite_filtering_order_focus_and_persistence_are_independent_of_drafts() {
     let endpoint = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&endpoint.base_url);

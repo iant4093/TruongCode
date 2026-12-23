@@ -5,6 +5,7 @@ import {
   type CompactionFields,
 } from '../lib/compactionSettings';
 import { modelDisplayName } from '../lib/format';
+import { modelName, modelRoutes } from '../lib/modelLabel';
 import { groupModelsByProvider } from '../lib/settings';
 import { modelDisplayLabel, providerLabel } from '../lib/view';
 import { CatalogModelOptions, ToggleSwitch } from './SettingsPages';
@@ -32,6 +33,7 @@ export function CompactionCard({ models, controls }: {
 }) {
   const { overview, pending, loading, loadFailed, busy, locked } = controls;
   const groups = useMemo(() => groupModelsByProvider(models, '').groups, [models]);
+  const routes = useMemo(() => modelRoutes(models), [models]);
   const [draft, setDraft] = useState<{ base: CompactionSettings; fields: CompactionFields } | null>(null);
   const [result, setResult] = useState<CompactionResult | null>(null);
   const submitting = useRef(false);
@@ -51,7 +53,7 @@ export function CompactionCard({ models, controls }: {
   const fields = draft?.fields ?? compactionFields(saved);
   const { settings, bufferError, keepError } = parseCompaction(fields);
   const unavailable = saved.model !== null && !overview.model_available;
-  const selected = models.find((entry) => entry.id === fields.model);
+  const selected = fields.model ? routes.get(fields.model) : undefined;
   const missing = selected ? null : fields.model;
   const provider = selected ? providerLabel(selected.provider) : 'the selected provider';
   const unknownModel = fields.model !== null && fields.model !== saved.model && !selected;
@@ -99,7 +101,7 @@ export function CompactionCard({ models, controls }: {
         <p>{compactionPreview(overview)}</p>
         {overview.native_active
           ? <p>Native OpenAI compaction · background summaries off for this model</p>
-          : <p>Summary model · {effective.model ? modelDisplayLabel(models, effective.model) : unavailable ? 'Chat model' : 'Automatic'}</p>}
+          : <p>Summary model · {effective.model ? modelDisplayLabel(models, effective.model, 'route') : unavailable ? 'Chat model' : 'Automatic'}</p>}
         {overrides.length > 0 && <p>Project settings override {overrides.join(', ')}.</p>}
       </div>
       {unavailable && (
@@ -108,7 +110,7 @@ export function CompactionCard({ models, controls }: {
       )}
       <div className="compaction-line">
         <label htmlFor="compaction-model">Summary model</label>
-        <select id="compaction-model" className="text-input" value={fields.model ?? ''}
+        <select id="compaction-model" className="text-input" value={fields.model ?? ''} title={fields.model ?? undefined}
           disabled={disabled} aria-describedby="compaction-routing"
           onChange={(event) => change({ model: event.target.value || null })}>
           <option value="">Automatic</option>
@@ -149,10 +151,12 @@ export function CompactionCard({ models, controls }: {
           {overview.native_hidden && <p className="muted">Settings for unavailable models are preserved.</p>}
           {overview.native_available.map((id) => {
             const enabled = fields.native_models.includes(id);
+            const model = routes.get(id);
+            const label = model ? modelName(model, 'route') : modelDisplayName(id);
             return (
               <div className="compaction-line" key={id}>
-                <span>{modelDisplayName(id)}</span>
-                <ToggleSwitch label={'Native compaction for ' + modelDisplayName(id)}
+                <span>{label}</span>
+                <ToggleSwitch label={'Native compaction for ' + label}
                   descriptionId="compaction-native-info" checked={enabled}
                   disabled={disabled || (!enabled && !overview.native_ready)}
                   onChange={(on) => change({ native_models: on

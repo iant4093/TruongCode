@@ -228,7 +228,10 @@ it('does not route local composer bindings through the shell or into a paid queu
   await arm();
   await type('Standard only');
   await key('F4', input());
-  expect(bridge.send.mock.calls).toEqual([[{ prompt: 'Standard only' }]]);
+  expect(bridge.send.mock.calls).toEqual([[{
+    prompt: 'Standard only',
+    queueTarget: { kind: 'chat', workspace: '/work/demo', sessionId: SESSION_ID, createdAt: primary.created_at },
+  }]]);
   expect(speed().getAttribute('aria-pressed')).toBe('false');
 });
 
@@ -263,7 +266,10 @@ it('keeps an idle Alt+Enter queue drain at standard speed', async () => {
   await arm();
   await type('Send from queue');
   await key('Enter', input(), { altKey: true });
-  expect(bridge.send.mock.calls).toEqual([[{ prompt: 'Send from queue' }]]);
+  expect(bridge.send.mock.calls).toEqual([[{
+    prompt: 'Send from queue',
+    queueTarget: { kind: 'chat', workspace: '/work/demo', sessionId: SESSION_ID, createdAt: primary.created_at },
+  }]]);
   expect(speed().getAttribute('aria-pressed')).toBe('false');
 });
 

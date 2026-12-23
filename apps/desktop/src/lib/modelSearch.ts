@@ -1,48 +1,14 @@
 import type { ModelDto } from '../contract';
 import { modelDisplayName, shortModelName } from './format';
 import { mediaSearchTerms } from './inputMedia';
+import { modelRelease, modelRoutes } from './modelLabel';
 import { providerLabel } from './view';
-
-type Release = NonNullable<ModelDto['release']>;
-const releases = new WeakMap<Release, Readonly<Release>>();
-const utf8 = new TextEncoder();
-
-function validLabel(label: string) {
-  return typeof label === 'string' && !!label && label.length <= 128 && label.trim() === label &&
-    /^[\p{Alphabetic}\p{Number} _.+()-]+$/u.test(label) && utf8.encode(label).length <= 128;
-}
-
-/** Retain the exact published date, including across time zones. Ignore
- * malformed metadata as a unit so it never replaces a usable route label. */
-export function modelRelease(value: ModelDto['release']) {
-  if (!value || typeof value !== 'object') return;
-  const { name, released, family } = value;
-  const known = releases.get(value);
-  if (known && known.name === name && known.released === released && known.family === family) return known;
-  if (!validLabel(name) || (family !== undefined && (!validLabel(family) || family.includes(' '))) ||
-      typeof released !== 'string' || !/^(?!0000)\d{4}-\d{2}-\d{2}$/.test(released)) return;
-  const day = new Date(released + 'T00:00:00Z');
-  if (!Number.isFinite(day.getTime()) || day.toISOString().slice(0, 10) !== released) return;
-  const release = { name, released, ...(family && { family }) };
-  releases.set(value, release);
-  return release;
-}
 
 /** The desktop host resolves a bare model ID in catalog order. Filter
  * providers and search terms only after deciding which row owns each ID. */
 export function firstModelChoices(models: readonly ModelDto[]): readonly ModelDto[] {
-  const seen = new Set<string>();
-  let unique: ModelDto[] | undefined;
-  for (let i = 0; i < models.length; i++) {
-    const model = models[i];
-    if (seen.has(model.id)) {
-      unique ??= models.slice(0, i);
-    } else {
-      seen.add(model.id);
-      unique?.push(model);
-    }
-  }
-  return unique ?? models;
+  const routes = modelRoutes(models);
+  return routes.size === models.length ? models : Array.from(routes.values());
 }
 
 // Treat 4.6, 4-6 and 4 6 as one version, keeping 3.1 405B and 2.5-7B
@@ -60,7 +26,7 @@ function splitTerm(word: string) {
   return word.match(/\d+[a-z]$|\d+|[^\d]+/gu) ?? [];
 }
 
-function indexModel(model: ModelDto, release: Readonly<Release> | undefined) {
+function indexModel(model: ModelDto, release: ReturnType<typeof modelRelease>) {
   const { id, provider, input_media: media } = model;
   const names = [modelDisplayName(id), shortModelName(id), id];
   if (release) names.push(release.name);

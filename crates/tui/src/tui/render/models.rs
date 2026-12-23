@@ -1,5 +1,5 @@
 //! Searchable Copper Tide picker with a persistent favorite marker and a
-//! single detail row for the highlighted model.
+//! highlighted route, release and cost details.
 use super::{
     centered_rect, modal_block, tail_display, truncate_display, visible_window, AppState, Clear,
     Frame, Line, Modifier, Paragraph, Rect, Span, Style, Text, Theme,
@@ -7,6 +7,31 @@ use super::{
 
 pub(super) fn fits(area: Rect) -> bool {
     area.width >= 12 && area.height >= 6
+}
+
+fn route_width(width: usize) -> usize {
+    if width >= 55 {
+        width - 33
+    } else {
+        width.saturating_sub(5)
+    }
+}
+
+// Leave the date intact when shortening a long display name. On tight
+// layouts prefer the name itself over a fragment of a date or family.
+fn release_text(release: &opencode_core::model::ModelRelease, width: usize) -> String {
+    if width < 19 {
+        return truncate_display(&release.name, width);
+    }
+    let budget = width.saturating_sub(13);
+    let mut label = truncate_display(&release.name, budget);
+    if let Some(family) = release.family.as_ref() {
+        let both = format!("{label} · {family}");
+        if Span::raw(&both).width() <= budget {
+            label = both;
+        }
+    }
+    format!("{label} · {}", release.released)
 }
 
 pub(super) fn render_picker(
@@ -20,10 +45,27 @@ pub(super) fn render_picker(
         return;
     }
     let models = state.model_picker_rows();
-    let width = area.width.saturating_sub(2).min(92);
+    let releases = state
+        .catalog_models
+        .iter()
+        .any(|model| model.retired_replacement.is_none() && model.release.is_some());
+    let width = area
+        .width
+        .saturating_sub(2)
+        .min(if releases { 106 } else { 92 });
+    let name_width = route_width(usize::from(width.saturating_sub(2)));
+    // Reserve a stable amount of space as the highlight moves. Keep a
+    // model row, the controls and context/cost hints on every resize.
+    let show_release = releases && area.height >= 9;
+    let show_route = show_release
+        && area.height >= 10
+        && models
+            .iter()
+            .any(|model| Span::raw(&model.id).width() > name_width);
+    let extra = u16::from(show_release) + u16::from(show_route);
     let height = u16::try_from(models.len().max(1))
         .unwrap_or(u16::MAX)
-        .saturating_add(5)
+        .saturating_add(5 + extra)
         .min(area.height.saturating_sub(2));
     let rect = centered_rect(area, width, height);
     let current = state.displayed_model();
@@ -38,7 +80,11 @@ pub(super) fn render_picker(
     let width = usize::from(inner.width);
     let height = usize::from(inner.height);
     let query = if state.model_menu.query.is_empty() {
-        "Type to filter models or providers".to_owned()
+        if releases {
+            "Type to filter by model, provider, family or date".to_owned()
+        } else {
+            "Type to filter models or providers".to_owned()
+        }
     } else {
         tail_display(&state.model_menu.query, width.saturating_sub(3))
     };
@@ -46,7 +92,7 @@ pub(super) fn render_picker(
         format!("› {query}▌"),
         Style::new().fg(theme.accent),
     )];
-    let rows = height.saturating_sub(3).max(1);
+    let rows = height.saturating_sub(3 + usize::from(extra)).max(1);
     let start = visible_window(selected, models.len(), rows);
     if models.is_empty() {
         lines.push(Line::styled("No matching models", theme.muted_style()));
@@ -55,11 +101,6 @@ pub(super) fn render_picker(
         let focused = selected == index;
         let active = current == model.id;
         let star = state.favorites.position(model).is_some();
-        let name_width = if width >= 55 {
-            width - 33
-        } else {
-            width.saturating_sub(5)
-        };
         let mut title = Line::from(vec![
             Span::styled(
                 if focused { "▸ " } else { "  " },
@@ -76,6 +117,16 @@ pub(super) fn render_picker(
                     .add_modifier(Modifier::BOLD),
             ),
         ]);
+        // Never shorten an exact route to make room for a friendly label.
+        if let Some(release) = &model.release {
+            let room = (name_width + 4).saturating_sub(title.width());
+            if release.name != model.id && room >= 8 {
+                title.spans.push(Span::styled(
+                    format!(" · {}", truncate_display(&release.name, room - 3)),
+                    theme.muted_style(),
+                ));
+            }
+        }
         if width >= 55 {
             title.spans.push(Span::raw(
                 " ".repeat((name_width + 5).saturating_sub(title.width())),
@@ -129,6 +180,22 @@ pub(super) fn render_picker(
         Style::new().fg(color),
     ));
     if let Some(model) = focused {
+        if show_route && Span::raw(&model.id).width() > name_width {
+            // The list shows the route prefix. Preserve its suffix here
+            // too when an unusually long ID cannot fit even a whole line.
+            lines.push(Line::styled(
+                tail_display(&model.id, width),
+                Style::new().fg(theme.text),
+            ));
+        }
+        if show_release {
+            if let Some(release) = &model.release {
+                lines.push(Line::styled(
+                    release_text(release, width),
+                    Style::new().fg(theme.accent_soft),
+                ));
+            }
+        }
         let mut detail = format!(
             "{} · {} ctx · {} output",
             model.provider, model.context_window, model.max_output

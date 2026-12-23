@@ -16,26 +16,23 @@
 //! appended, and `AGENTS.md` instructions always stay last. With no skills the
 //! prompt is byte-for-byte identical to the pre-T33 composition.
 //!
-//! T86 adds [`LiveSkillTool`]: the TUI runtime is long-lived, so the `skill`
-//! tool re-reads the skill directories on every definition/execute call instead
-//! of freezing the registry at `Runtime::build` time. A `SKILL.md` created,
-//! edited or deleted while the TUI is running is therefore visible to the next
-//! `skill` call (and falls back to the build-time registry if the strict
-//! loader fails). The system-prompt listing and the tool's registration are
-//! still fixed at build time: restart (or rebuild the runtime, e.g. by
-//! switching models) to refresh those, and note the live reload uses the same
-//! strict loader as T33.
+//! The tool schema is static. Each new runner refreshes eligible skill
+//! summaries, including the first addition and final removal. Executing the
+//! tool rechecks the registry and the effective read policy again.
 
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use serde_json::Value;
 
-use opencode_core::permission::PermissionAction;
+use opencode_core::permission::{PermissionAction, PermissionRequester};
 use opencode_core::tool::{Tool, ToolContext, ToolDefinition, ToolError, ToolOutput};
-use opencode_integrations::config::{load_skills, ConfigPaths, ConfigScope, SkillDefinition};
+use opencode_integrations::config::{
+    load_custom_skill_manager, load_skills, ConfigError, ConfigPaths, ConfigScope, SkillDefinition,
+};
 use opencode_tools::skill::{
-    render_available_skills, SkillInfo, SkillScope, SkillTool, SKILL_TOOL_NAME,
+    render_available_skills, render_skill_mentions, skill_denied, SkillInfo, SkillScope, SkillTool,
+    SKILL_TOOL_NAME,
 };
 
 use crate::runtime::compose_system_prompt;
@@ -46,24 +43,49 @@ use crate::runtime::compose_system_prompt;
 pub fn skill_infos(skills: &BTreeMap<String, SkillDefinition>) -> Vec<SkillInfo> {
     skills
         .values()
-        .map(|skill| SkillInfo {
-            id: skill.id.clone(),
-            name: skill.name.clone(),
-            description: skill.description.clone(),
-            body: skill.body.clone(),
-            path: skill.path.clone(),
-            scope: match skill.scope {
-                ConfigScope::Global => SkillScope::Global,
-                ConfigScope::Project => SkillScope::Project,
-            },
-        })
+        .map(|skill| skill_info(skill, true))
         .collect()
+}
+
+fn skill_info(skill: &SkillDefinition, include_body: bool) -> SkillInfo {
+    SkillInfo {
+        id: skill.id.clone(),
+        name: skill.name.clone(),
+        description: skill.description.clone(),
+        autoinvoke: skill.autoinvoke,
+        body: if include_body {
+            skill.body.clone()
+        } else {
+            String::new()
+        },
+        path: skill.path.clone(),
+        scope: match skill.scope {
+            ConfigScope::Global => SkillScope::Global,
+            ConfigScope::Project => SkillScope::Project,
+        },
+    }
 }
 
 /// Render the **Available skills** prompt section, or `None` when no skills
 /// are loaded (so the base prompt stays unchanged).
 pub fn skills_prompt_section(skills: &BTreeMap<String, SkillDefinition>) -> Option<String> {
-    render_available_skills(&skill_infos(skills))
+    render_available_skills(&offered_skills(skills, None))
+}
+
+// Do not clone Markdown bodies just to render a name and description.
+fn offered_skills(
+    skills: &BTreeMap<String, SkillDefinition>,
+    policy: Option<&dyn PermissionRequester>,
+) -> Vec<SkillInfo> {
+    skills
+        .values()
+        .filter(|skill| {
+            skill.autoinvoke
+                && skill.description.is_some()
+                && policy.is_none_or(|p| !skill_denied(p, &skill.id, &skill.path))
+        })
+        .map(|skill| skill_info(skill, false))
+        .collect()
 }
 
 /// Compose the runtime system prompt from the model-optimized base prompt, the
@@ -86,35 +108,72 @@ pub fn compose_system_prompt_with_skills(
 
 /// The runtime's live `skill` tool (T86).
 ///
-/// Holds the config paths plus the registry captured when the runtime was
-/// built. Every definition/execute call reloads the skill directories through
-/// the same strict loader T33 uses, so a TUI session that stays open sees a
-/// skill added, edited or removed on disk without a restart. When the reload
-/// fails (for example another skill file was edited into malformed
-/// frontmatter after startup) the tool keeps using the build-time registry
-/// instead of dropping the last known good skills.
+/// Keep a fallback only for an existing manifest with a malformed edit.
+/// A missing, deleted or unreadable definition must disappear. An unrelated
+/// broken skill must never cause the entire startup list to be reactivated.
 #[derive(Debug, Clone)]
 pub struct LiveSkillTool {
     paths: ConfigPaths,
-    fallback: BTreeMap<String, SkillInfo>,
+    fallback: BTreeMap<String, SkillDefinition>,
+}
+
+fn current_skills(
+    paths: &ConfigPaths,
+    prior: &BTreeMap<String, SkillDefinition>,
+) -> BTreeMap<String, SkillDefinition> {
+    match load_skills(paths) {
+        Ok(skills) => skills,
+        Err(ConfigError::Parse { path, .. }) => {
+            let Ok(mut managed) = load_custom_skill_manager(paths) else {
+                return BTreeMap::new();
+            };
+            if let Some(previous) = prior.values().find(|s| s.path == path) {
+                // A different project definition can still take priority over a
+                // malformed global file. Never replace a newly valid definition.
+                if managed.skills.get(&previous.id).is_none_or(|new| {
+                    previous.scope == ConfigScope::Project && new.scope == ConfigScope::Global
+                }) && path
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.is_file() && !meta.is_symlink())
+                {
+                    managed.skills.insert(previous.id.clone(), previous.clone());
+                }
+            }
+            managed.skills
+        }
+        Err(_) => BTreeMap::new(),
+    }
 }
 
 impl LiveSkillTool {
-    /// Build the live tool from the paths and skills loaded by `Runtime::build`.
+    /// The registry that was checked by the config loader at startup.
     pub fn new(paths: ConfigPaths, skills: &BTreeMap<String, SkillDefinition>) -> Self {
-        let fallback = skill_infos(skills)
-            .into_iter()
-            .map(|skill| (skill.id.clone(), skill))
-            .collect();
-        Self { paths, fallback }
+        Self {
+            paths,
+            fallback: skills.clone(),
+        }
     }
 
-    /// A `SkillTool` over the skill files as they exist on disk right now.
-    fn current(&self) -> SkillTool {
-        match load_skills(&self.paths) {
-            Ok(skills) => SkillTool::new(skill_infos(&skills)),
-            Err(_) => SkillTool::new(self.fallback.values().cloned().collect::<Vec<_>>()),
+    /// One consistent inventory for the next request's tool list and guidance.
+    pub(crate) fn refresh(paths: &ConfigPaths, prior: &BTreeMap<String, SkillDefinition>) -> Self {
+        Self {
+            paths: paths.clone(),
+            fallback: current_skills(paths, prior),
         }
+    }
+
+    pub(crate) fn available(&self, policy: &dyn PermissionRequester) -> bool {
+        self.fallback
+            .values()
+            .any(|skill| !skill_denied(policy, &skill.id, &skill.path))
+    }
+
+    pub(crate) fn section(&self, policy: &dyn PermissionRequester) -> Option<String> {
+        render_available_skills(&offered_skills(&self.fallback, Some(policy)))
+    }
+
+    pub(crate) fn mentions(&self, policy: &dyn PermissionRequester) -> Option<String> {
+        render_skill_mentions(&offered_skills(&self.fallback, Some(policy)))
     }
 }
 
@@ -125,7 +184,7 @@ impl Tool for LiveSkillTool {
     }
 
     fn definition(&self) -> ToolDefinition {
-        self.current().definition()
+        SkillTool::default().definition()
     }
 
     fn permission_action(&self) -> Option<PermissionAction> {
@@ -137,7 +196,13 @@ impl Tool for LiveSkillTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        self.current().execute(args, ctx).await
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        let current = current_skills(&self.paths, &self.fallback);
+        SkillTool::new(skill_infos(&current))
+            .execute(args, ctx)
+            .await
     }
 }
 

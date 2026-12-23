@@ -1501,6 +1501,9 @@ fn apply_mcp_oauth(
 pub(crate) enum LocalFeature {
     AnthropicThinkingTitles,
     McpAppViews,
+    // Requires the dedicated workspace-bound command.
+    #[serde(skip_deserializing)]
+    CompatibleSkills,
 }
 
 impl LocalFeature {
@@ -1508,6 +1511,7 @@ impl LocalFeature {
         match self {
             Self::AnthropicThinkingTitles => "anthropic_thinking_titles",
             Self::McpAppViews => "mcp_app_views",
+            Self::CompatibleSkills => "compatible_skills",
         }
     }
 
@@ -1561,6 +1565,10 @@ pub fn build_settings_overview(config_path: &Path, table: &toml::Table) -> Setti
         openai_decisions: table.get("openai_decisions").and_then(toml::Value::as_bool)
             == Some(true),
         decisions_blocked: false,
+        compatible_skills: LocalFeature::CompatibleSkills.saved(table),
+        compatible_skills_blocked: false,
+        compatible_skills_workspace: None,
+        compatible_skill_rows: Vec::new(),
         anthropic_thinking_titles: LocalFeature::AnthropicThinkingTitles.saved(table),
         thinking_titles_blocked: false,
         mcp_app_views: LocalFeature::McpAppViews.saved(table),

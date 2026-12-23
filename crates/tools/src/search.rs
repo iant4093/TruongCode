@@ -5,7 +5,7 @@ use opencode_core::{PermissionAction, ToolContext, ToolError, ToolOutput};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub(crate) struct Options {
     #[serde(default)]
     pub hidden: bool,
@@ -35,6 +35,16 @@ impl Options {
     }
 
     pub fn walker(&self, root: &GuardedPath, filter: DenyFilter) -> WalkBuilder {
+        self.walker_filtered(root, filter, |_| true)
+    }
+
+    /// Additional restrictions may only narrow the ordinary search.
+    pub(crate) fn walker_filtered(
+        &self,
+        root: &GuardedPath,
+        filter: DenyFilter,
+        include: impl Fn(&ignore::DirEntry) -> bool + Send + Sync + 'static,
+    ) -> WalkBuilder {
         let root = root.clone();
         let mut builder = WalkBuilder::new(&root.logical);
         builder
@@ -50,7 +60,7 @@ impl Options {
                 if entry.depth() == 0 {
                     return true;
                 }
-                if entry.file_name() == ".git" {
+                if entry.file_name() == ".git" || !include(entry) {
                     return false;
                 }
                 let path = entry.path();

@@ -709,3 +709,198 @@ fn claude_fallback_obeys_the_same_project_boundary_as_agents() {
     fixture.write(&fixture.workspace().join("AGENTS.md"), "first");
     assert_eq!(fixture.load().instructions.files.len(), 1);
 }
+
+#[test]
+fn skill_autoinvoke_precedence_preserves_manual_workflows_without_promoting_nested_flags() {
+    let fixture = Fixture::new();
+    for (index, (flags, expected)) in [
+        ("", true),
+        ("disable-model-invocation: true", false),
+        ("disable-model-invocation: 'YeS'", false),
+        ("disable-model-invocation: 1", false),
+        ("disable-model-invocation: no", true),
+        ("metadata:\n  opencode/autoinvoke: off", false),
+        ("metadata:\n  'opencode/autoinvoke': 0", false),
+        (
+            "disable-model-invocation: true\nmetadata:\n  opencode/autoinvoke: ON",
+            true,
+        ),
+        (
+            "disable-model-invocation: yes\nmetadata:\n  opencode/autoinvoke: unknown",
+            false,
+        ),
+        (
+            "disable-model-invocation: yes\nmetadata:\n  vendor:\n    opencode/autoinvoke: true",
+            false,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("task-{index}");
+        let path = fixture
+            .paths
+            .project_skills_dir
+            .join(&name)
+            .join("SKILL.md");
+        fixture.write(
+            &path,
+            &format!("---\ndescription: test\n{flags}\n---\nBody"),
+        );
+        let strict = load_skills(&fixture.paths).unwrap();
+        let managed =
+            opencode_integrations::config::load_custom_skill_manager(&fixture.paths).unwrap();
+        let row = &strict[&name];
+        assert_eq!(row.autoinvoke, expected, "{flags}");
+        assert_eq!(row.body, "Body");
+        assert_eq!(managed.skills[&name], *row);
+    }
+}
+
+#[test]
+fn compatible_skills_are_opt_in_ordered_read_only_and_local_to_this_workspace() {
+    let f = Fixture::new();
+    for (relative, body) in [
+        (".opencode/skills/native/SKILL.md", "Native content"),
+        (".opencode/skills/native/nested/SKILL.md", "Ignored child"),
+        (".opencode/skills/pkg/extra/SKILL.md", "Extra content"),
+        (".opencode/skills/overview.md", "Overview content"),
+        (".agents/skills/extra.md", "Shadowed by extra"),
+        (".agents/skills/native.md", "Shadowed by direct"),
+        (".agents/skills/Global.md", "Shadowed by global"),
+        (".agents/skills/bundle/notes.md", "Support file"),
+        (".agents/skills/bundle/format.v2/SKILL.md",
+         "\u{feff}---\r\nname: Format code\r\ndescription: >-\r\n  Recognize style:\r\n  local conventions.\r\nmetadata:\r\n  opencode/autoinvoke: false\r\n---\r\nFormat with care\r\n"),
+        (".claude/skills/review/SKILL.md", "Review content"),
+        (".agents/skills/triage.md", "First priority"),
+        (".claude/skills/triage/SKILL.md", "Later priority"),
+    ] {
+        f.write(&f.workspace().join(relative),body);
+    }
+    f.write(
+        &f.paths.global_skills_dir.join("global/SKILL.md"),
+        "Trusted definition",
+    );
+    f.write(&f.dir.path().join(".agents/skills/ancestor.md"), "Ancestor");
+    f.write(&f.paths.project_config, "compatible_skills = true\n");
+    let initial = f.load();
+    assert_eq!(initial.skills.len(), 2);
+    f.write(&f.paths.global_config, "compatible_skills = true\n");
+    let bundle = f.load();
+    assert_eq!(bundle.skills.len(), 7);
+    for (id, body) in [
+        ("native", "Native content"),
+        ("global", "Trusted definition"),
+        ("extra", "Extra content"),
+        ("overview", "Overview content"),
+        ("format.v2", "Format with care"),
+        ("review", "Review content"),
+        ("triage", "First priority"),
+    ] {
+        let skill = &bundle.skills[id];
+        assert_eq!(skill.body, body);
+        if id != "global" {
+            assert_eq!(skill.scope, ConfigScope::Project);
+            assert!(skill.path.starts_with(f.workspace()));
+        }
+    }
+    let format = &bundle.skills["format.v2"];
+    assert_eq!(format.name, "Format code");
+    assert_eq!(
+        format.description.as_deref(),
+        Some("Recognize style: local conventions.")
+    );
+    assert!(!format.autoinvoke);
+    let managed = opencode_integrations::config::load_custom_skill_manager(&f.paths).unwrap();
+    assert_eq!(managed.skills, bundle.skills);
+    assert_eq!(managed.entries.len(), 2);
+    assert_eq!(
+        managed.compatible_ids.into_iter().collect::<Vec<_>>(),
+        ["extra", "format.v2", "overview", "review", "triage"]
+    );
+    assert!(managed.notices.is_empty(), "{:?}", managed.notices);
+    f.write(&f.paths.project_config, "compatible_skills = false\n");
+    assert_eq!(load_skills(&f.paths).unwrap(), initial.skills);
+    f.write(&f.paths.project_config, "compatible_skills = [");
+    assert_eq!(load_skills(&f.paths).unwrap(), initial.skills);
+}
+
+#[test]
+fn compatible_skills_ignore_unusable_names_and_bound_depth_documents_and_counts() {
+    use opencode_integrations::config::load_custom_skill_manager;
+    let f = Fixture::new();
+    f.write(&f.paths.global_config, "compatible_skills = true\n");
+    let base = f.workspace().join(".claude/skills");
+    for relative in [
+        ".secret/SKILL.md",
+        "build/leak/SKILL.md",
+        "node_modules/leak/SKILL.md",
+        "a/b/c/d/e/f/g/SKILL.md",
+        "vendor/leak/SKILL.md",
+        "invalid id.md",
+        "SKILL.md",
+        "skills.md",
+        "aux.txt.md",
+        "__pycache__/leak/SKILL.md",
+        "bad/SKILL.md",
+        "bad/unrelated/SKILL.md",
+    ] {
+        f.write(
+            &base.join(relative),
+            if relative == "bad/SKILL.md" {
+                "---\nname: PRIVATE_NAME\n"
+            } else {
+                "HIDDEN_TEXT"
+            },
+        );
+    }
+    f.write(&base.join("a/b/c/d/e/valid/SKILL.md"), "Depth six");
+    f.write(&base.join("oversized.md"), &"U".repeat(256 * 1024 + 1));
+    f.write(
+        &base.join("metadata.md"),
+        &format!("---\nname: {}\n---\nDo not load", "n".repeat(17000)),
+    );
+    f.write(
+        &base.join("control.md"),
+        "---\nname: 'Left\u{202e}Right'\n---\nDo not load",
+    );
+    f.write(&base.join("empty.md"), "---\nname: Empty\n---\n  ");
+    let result = load_custom_skill_manager(&f.paths).unwrap();
+    assert_eq!(result.skills.len(), 1);
+    assert_eq!(result.skills["valid"].body, "Depth six");
+    assert_eq!(result.notices.len(), 2);
+    assert!(!result.notices.join("").contains("PRIVATE_NAME"));
+    assert_eq!(f.load().skills, result.skills);
+    for i in 0..70 {
+        f.write(
+            &f.workspace().join(format!(".agents/skills/item-{i:02}.md")),
+            "valid body",
+        );
+    }
+    let limited = load_custom_skill_manager(&f.paths).unwrap();
+    assert_eq!(limited.skills.len(), 64);
+    assert!(limited.skills.contains_key("item-63"));
+    assert!(!limited.skills.contains_key("item-64"));
+    assert_eq!(limited.skills, f.load().skills);
+}
+
+#[cfg(unix)]
+#[test]
+fn compatible_skill_discovery_never_follows_links_even_inside_the_workspace() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new();
+    f.write(&f.paths.global_config, "compatible_skills = true\n");
+    let base = f.workspace().join(".agents/skills");
+    f.write(&base.join("safe.md"), "Local instructions");
+    let outside = f.dir.path().join("other");
+    f.write(&outside.join("skills/foreign.md"), "Outside the workspace");
+    f.write(&outside.join("SKILL.md"), "Sensitive");
+    symlink(&outside, f.workspace().join(".claude")).unwrap();
+    symlink(&outside, base.join("foreign")).unwrap();
+    symlink(base.join("safe.md"), base.join("local.md")).unwrap();
+    symlink(outside.join("SKILL.md"), base.join("broken.md")).unwrap();
+    f.write(&base.join("bundle/nested/SKILL.md"), "Hidden child");
+    symlink(base.join("safe.md"), base.join("bundle/SKILL.md")).unwrap();
+    let bundle = f.load();
+    assert_eq!(bundle.skills.keys().cloned().collect::<Vec<_>>(), ["safe"]);
+}

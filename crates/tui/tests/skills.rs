@@ -655,3 +655,268 @@ async fn non_muse_runtime_appends_skills_after_the_unchanged_base_prompt() {
 
     runtime.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skill_guidance_honors_manual_denied_and_primary_tool_scopes() {
+    let env = SkillsEnv::new();
+    env.write_skill("project","manual","---\nname: Manual\ndescription: Manual-only description\ndisable-model-invocation: yes\n---\nBody for explicit use");
+    env.write_skill("project","invisible","---\ndescription: Metadata-only description\nmetadata:\n  opencode/autoinvoke: false\n---\nPrivate workflow");
+    env.write_project_skill(
+        "blocked",
+        "Blocked",
+        "Forbidden description",
+        "Forbidden body",
+    );
+    env.write_project_skill("path-deny", "Denied", "Denied by ancestor", "Do not send");
+    env.write_project_skill("normal", "Normal", "Visible description", "Visible body");
+    let dir = env.paths().project_agents_dir;
+    std::fs::create_dir_all(&dir).unwrap();
+    for (id, flags) in [
+        ("reader", "tools: read, glob"),
+        (
+            "restricted",
+            "tools: skill, read\npermission:\n  read: deny",
+        ),
+        ("helper", "tools: read, skill"),
+    ] {
+        std::fs::write(
+            dir.join(format!("{id}.md")),
+            format!("---\ndescription: Profile\nmode: primary\n{flags}\n---\nPROFILE-{id}"),
+        )
+        .unwrap();
+    }
+    let policy = env.paths().global_config;
+    std::fs::create_dir_all(policy.parent().unwrap()).unwrap();
+    std::fs::write(
+        &policy,
+        r#"[permissions]
+read = { "*" = "allow", "skill:blocked" = "deny", "**/skills/path-deny" = "deny" }
+"#,
+    )
+    .unwrap();
+    let runtime = env.build(Some("claude-sonnet-4-5")).await;
+    let session = runtime.create_session().unwrap();
+    let runner = runtime.runner_for(&session);
+    for prompt in [&runtime.system_prompt, &runner.config().system_prompt] {
+        assert!(prompt.contains("Visible description"));
+        assert!(prompt.trim_end().ends_with(AGENTS_RULES));
+        for private in [
+            "Manual-only",
+            "Metadata-only",
+            "Forbidden",
+            "Denied by ancestor",
+            "Visible body",
+            "<id>blocked</id>",
+            "<id>invisible</id>",
+        ] {
+            assert!(!prompt.contains(private), "{private}");
+        }
+    }
+    for (id, allowed) in [("reader", false), ("restricted", false), ("helper", true)] {
+        let custom = runtime.runner_for_agent(&session, Some(id));
+        let prompt = &custom.config().system_prompt;
+        assert!(prompt.contains(&format!("PROFILE-{id}")));
+        assert_eq!(prompt.contains("Visible description"), allowed, "{id}");
+        assert!(prompt.trim_end().ends_with(AGENTS_RULES));
+    }
+    let mut ctx = tool_context(&runtime, RecordingPermissions::allow());
+    ctx.permission_requester = runtime.permission_requester.clone();
+    let skill = tool(&runtime, "skill");
+    for id in ["manual", "invisible"] {
+        assert!(skill
+            .execute(json!({"id":format!("@{id}")}), &ctx)
+            .await
+            .is_ok());
+    }
+    for id in ["blocked", "path-deny"] {
+        assert!(matches!(
+            skill.execute(json!({"id":id}), &ctx).await,
+            Err(ToolError::PermissionDenied { .. })
+        ));
+    }
+    let unknown = skill
+        .execute(json!({"id":"unknown"}), &ctx)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(unknown.contains("normal"));
+    for hidden in ["blocked", "path-deny", "manual", "invisible"] {
+        assert!(!unknown.contains(hidden), "{hidden}");
+    }
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_runner_refreshes_its_first_last_and_manual_skills_without_stale_suggestions() {
+    let env = SkillsEnv::new();
+    let runtime = env.build(Some("claude-sonnet-4-5")).await;
+    let session = runtime.create_session().unwrap();
+    let snapshot = || {
+        let runner = runtime.runner_for(&session);
+        let config = runner.config();
+        (
+            config.system_prompt.clone(),
+            config.tools.iter().any(|tool| tool.name() == "skill"),
+        )
+    };
+    let before = snapshot();
+    assert!(!before.1);
+    env.write_project_skill("dynamic", "Dynamic", "First description", "Not in prompt");
+    let first = snapshot();
+    assert!(first.1 && first.0.contains("First description") && !first.0.contains("Not in prompt"));
+    env.write_project_skill(
+        "dynamic",
+        "Dynamic",
+        "Revised description",
+        "Even newer body",
+    );
+    let second = snapshot();
+    assert!(second.0.contains("Revised description") && !second.0.contains("First description"));
+    env.write_skill(
+        "project",
+        "dynamic",
+        "---\nmetadata:\n  opencode/autoinvoke: false\ndescription: Hidden description\n---\nBody",
+    );
+    let manual = snapshot();
+    assert!(manual.1);
+    assert_eq!(manual.0, before.0);
+    std::fs::remove_file(env.paths().project_skills_dir.join("dynamic/SKILL.md")).unwrap();
+    assert_eq!(snapshot(), before);
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn malformed_neighbor_cannot_restore_deleted_skills_or_overwrite_current_edits() {
+    let env = SkillsEnv::new();
+    env.write_project_skill("gone", "Gone", "Gone description", "Deleted content");
+    env.write_project_skill("active", "Active", "Old description", "Original");
+    let runtime = env.build(Some("claude-sonnet-4-5")).await;
+    let skill = tool(&runtime, "skill");
+    let ctx = tool_context(&runtime, RecordingPermissions::allow());
+    std::fs::remove_file(env.paths().project_skills_dir.join("gone/SKILL.md")).unwrap();
+    env.write_project_skill("active", "Active", "Current description", "New content");
+    env.write_skill("project", "broken", "---\ndescription: broken\n");
+    let gone = skill.execute(json!({"id":"gone"}), &ctx).await;
+    assert!(matches!(gone, Err(ToolError::NotFound(_))));
+    assert!(skill
+        .execute(json!({"id":"active"}), &ctx)
+        .await
+        .unwrap()
+        .content
+        .contains("New content"));
+    let session = runtime.create_session().unwrap();
+    let runner = runtime.runner_for(&session);
+    assert!(!runner.config().system_prompt.contains("Gone description"));
+    assert!(runner
+        .config()
+        .system_prompt
+        .contains("Current description"));
+    runtime.shutdown().await;
+}
+
+#[test]
+fn skill_mentions_preserve_compatible_case_without_expanding_managed_slugs() {
+    use opencode_integrations::config::{valid_skill_mention_id, validate_skill_id_format};
+    assert!(valid_skill_mention_id("Release.v2_tools-1"));
+    assert!(validate_skill_id_format("Release.v2_tools-1").is_err());
+    assert!(valid_skill_mention_id(&"A".repeat(64)));
+    assert!(!valid_skill_mention_id(&"A".repeat(65)));
+    for invalid in [
+        "",
+        "SKILL",
+        "Skills",
+        ".internal",
+        "A.",
+        "../share",
+        "a/b",
+        "a\\b",
+        "a b",
+        "a\tb",
+        "a\nb",
+        "CON.txt",
+        "LPT1",
+        "@",
+        ":foo",
+        "café",
+        "a\u{202e}b",
+    ] {
+        assert!(!valid_skill_mention_id(invalid), "{invalid:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compatibility_refresh_respects_explicit_consent_manual_only_and_denied_skills() {
+    let env = SkillsEnv::new();
+    let base = env.workspace.join(".agents/skills");
+    std::fs::create_dir_all(base.join("hidden")).unwrap();
+    std::fs::write(
+        base.join("normal.md"),
+        "---\ndescription: Visible addition\n---\nSecret details",
+    )
+    .unwrap();
+    std::fs::write(
+        base.join("manual.md"),
+        "---\ndescription: Manual addition\ndisable-model-invocation: true\n---\nRequested details",
+    )
+    .unwrap();
+    std::fs::write(
+        base.join("hidden/SKILL.md"),
+        "---\ndescription: Denied addition\n---\nDenied details",
+    )
+    .unwrap();
+    let policy = env.paths().global_config;
+    std::fs::create_dir_all(policy.parent().unwrap()).unwrap();
+    std::fs::write(&policy,"compatible_skills = true\n[permissions]\nread = { \"*\" = \"allow\", \"**/skills/hidden\" = \"deny\" }\n").unwrap();
+    let runtime = env.build(Some("claude-sonnet-4-5")).await;
+    let session = runtime.create_session().unwrap();
+    let snapshot = || {
+        let runner = runtime.runner_for(&session);
+        let config = runner.config();
+        (
+            config.system_prompt.clone(),
+            config.tools.iter().any(|t| t.name() == "skill"),
+        )
+    };
+    let (visible, registered) = snapshot();
+    assert!(registered);
+    assert!(visible.contains("Visible addition"));
+    for hidden in [
+        "Manual addition",
+        "Denied addition",
+        "Secret details",
+        "Requested details",
+    ] {
+        assert!(!visible.contains(hidden));
+    }
+    assert!(visible.find("Visible addition") < visible.find(AGENTS_RULES));
+    let handle = tool(&runtime, "skill");
+    let ctx = tool_context(&runtime, RecordingPermissions::allow());
+    let args = json!({"id":"manual"});
+    assert!(handle
+        .execute(args.clone(), &ctx)
+        .await
+        .unwrap()
+        .content
+        .contains("Requested details"));
+    let original = std::fs::read_to_string(&env.config_path).unwrap();
+    std::fs::write(
+        &env.config_path,
+        format!("compatible_skills = false\n{original}"),
+    )
+    .unwrap();
+    let disabled = snapshot();
+    assert!(!disabled.1 && !disabled.0.contains("Visible addition"));
+    assert!(matches!(
+        handle.execute(args.clone(), &ctx).await,
+        Err(ToolError::NotFound(_))
+    ));
+    std::fs::write(&env.config_path, original).unwrap();
+    assert!(snapshot().1);
+    std::fs::remove_file(&policy).unwrap();
+    assert!(!snapshot().1);
+    assert!(matches!(
+        handle.execute(args, &ctx).await,
+        Err(ToolError::NotFound(_))
+    ));
+    runtime.shutdown().await;
+}

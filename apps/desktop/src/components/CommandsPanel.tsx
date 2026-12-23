@@ -13,7 +13,7 @@
 // values that are no longer available. Delete asks for confirmation and names
 // the exact file it removes. Saving/deleting is allowed while a turn runs:
 // the slash menu is read live and the turn is untouched.
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent, KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { AlertTriangle, Command, Pencil, Plus, Trash2, X } from 'lucide-react';
 import type {
@@ -34,6 +34,7 @@ import {
   commandBodyByteLength,
   commandAgentIssue,
   commandAgentOptions,
+  commandModelFormatError,
   commandModelGroups,
   commandModelIssue,
   commandModelLabel,
@@ -193,7 +194,18 @@ export function CustomCommandModal({
   // are offered only for subtasks). A saved value that is no longer available
   // stays visible in the list and is rejected by validation on save.
   const agentOptions = commandAgentOptions(customAgents, form.subtask, form.agent);
-  const modelGroups = commandModelGroups(catalogModels);
+  const modelOptions = useMemo(() => commandModelGroups(models ?? []).map((group) => (
+    <optgroup key={group.providerId} label={group.providerLabel}>
+      {group.models.map((model) => {
+        const issue = commandModelFormatError(model.id);
+        return (
+          <option key={model.id} title={issue ?? model.id} value={model.id} disabled={!!issue}>
+            {model.label}{issue && ' — ' + issue}
+          </option>
+        );
+      })}
+    </optgroup>
+  )), [models]);
   const modelValue = form.model.trim();
   const modelKnown =
     modelValue.length === 0 || catalogModels.some((model) => model.id === modelValue);
@@ -411,21 +423,14 @@ export function CustomCommandModal({
                 id="command-model"
                 className="text-input commands-select"
                 value={form.model}
+                title={form.model || undefined}
                 onChange={(event) => patch({ model: event.target.value })}
                 disabled={saving || disabled}
                 aria-invalid={errors?.model ? 'true' : undefined}
                 aria-describedby="command-model-help command-model-error"
               >
                 <option value="">Session model — use the chat&apos;s current model</option>
-                {modelGroups.map((group) => (
-                  <optgroup key={group.providerId} label={group.providerLabel}>
-                    {group.models.map((model) => (
-                      <option key={model.id} value={model.id}>
-                        {model.label}
-                      </option>
-                    ))}
-                  </optgroup>
-                ))}
+                {modelOptions}
                 {!modelKnown && (
                   <option value={form.model}>
                     {form.model} — not in the current catalog

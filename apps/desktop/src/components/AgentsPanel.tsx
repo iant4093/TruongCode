@@ -15,7 +15,7 @@
 // displayed runtime immediately (composer picker, @Agents and the `subagent`
 // tool schema update); while a displayed turn runs that refresh is deferred to
 // the next idle snapshot. Deleting the selected primary falls back to Build.
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent, KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { AlertTriangle, Bot, Pencil, Plus, Trash2, X } from 'lucide-react';
 import type {
@@ -52,6 +52,7 @@ import {
   customAgentScopeLabel,
   isReservedAgentName,
   narrowPermissionsForProject,
+  validateAgentModel,
   validateCustomAgentForm,
   type AgentPermissionPatternRow,
   type AgentPermissionPolicy,
@@ -61,7 +62,8 @@ import {
 } from '../lib/agents';
 import { describeError } from '../lib/format';
 import { permissionActionLabel } from '../lib/permission';
-import { modelDisplayLabel } from '../lib/view';
+import { modelDisplayLabel, providerLabel } from '../lib/view';
+import { modelName, modelRoutes } from '../lib/modelLabel';
 import type { ShellPhase } from './Sidebar';
 import { useDialogKeyboard } from '../lib/dialogKeyboard';
 import { Badge, SectionTitle, Spinner } from './ui';
@@ -224,9 +226,20 @@ export function CustomAgentModal({
   const nameEditable = !editing && !saving;
   const scopeEditable = !editing && !saving;
   const descriptionCount = form.description.trim().length;
-  const modelOptions = models.map((model) => model.id);
-  const unknownModel =
-    form.model.trim().length > 0 && !modelOptions.includes(form.model.trim()) ? form.model.trim() : null;
+  const routes = useMemo(() => modelRoutes(models), [models]);
+  const modelOptions = useMemo(() => Array.from(routes.values(), (model) => {
+    const issue = validateAgentModel(model.id);
+    return (
+      <option key={model.id} title={issue ?? model.id} value={model.id} disabled={!!issue}>
+        {providerLabel(model.provider)} / {modelName(model, 'route')}{issue && ' — ' + issue}
+      </option>
+    );
+  }), [routes]);
+  const id = form.model.trim();
+  const unknownModel = id && !routes.has(id) ? id : null;
+  // Only the unavailable option has a synthetic value. A remote route may
+  // itself start with "__custom__:" or even match that synthetic value.
+  const selectedValue = unknownModel && !routes.has('__custom__:' + id) ? '__custom__:' + id : id;
   const promptBytes = agentPromptByteLength(form.prompt);
   const promptOver = promptBytes > AGENT_BODY_MAX_BYTES;
   const toolsActive = form.toolsMode !== 'inherit';
@@ -455,23 +468,20 @@ export function CustomAgentModal({
             <select
               id="agent-model"
               className="text-input agents-select"
-              value={unknownModel !== null ? `__custom__:${unknownModel}` : form.model.trim()}
+              value={selectedValue}
+              title={id || undefined}
               onChange={(event) => {
                 const value = event.target.value;
-                patch({ model: value.startsWith('__custom__:') ? value.slice('__custom__:'.length) : value });
+                patch({ model: unknownModel !== null && value === selectedValue ? unknownModel : value });
               }}
               disabled={saving || disabled}
               aria-invalid={errors?.model ? 'true' : undefined}
               aria-describedby="agent-model-hint agent-model-error"
             >
               <option value="">Automatic — follow the chat model</option>
-              {models.map((model) => (
-                <option key={model.id} value={model.id}>
-                  {modelDisplayLabel(models, model.id)}
-                </option>
-              ))}
+              {modelOptions}
               {unknownModel !== null && (
-                <option value={`__custom__:${unknownModel}`}>
+                <option value={selectedValue}>
                   {unknownModel} — not in catalog, falls back to Automatic
                 </option>
               )}
@@ -1257,7 +1267,7 @@ export function AgentsPanel({
                       <div className="commands-row-meta muted agents-row-meta">
                         <span>{row.path}</span>
                         <span>
-                          Model: <strong>{row.model === null ? 'Automatic' : modelDisplayLabel(models, row.model)}</strong>
+                          Model: <strong>{row.model === null ? 'Automatic' : modelDisplayLabel(models, row.model, 'route')}</strong>
                         </span>
                         <span>Tools: {row.tools}</span>
                         {permissionSummary.length > 0 && (

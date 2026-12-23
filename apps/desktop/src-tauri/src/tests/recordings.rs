@@ -758,3 +758,142 @@ async fn opencode_recording_import_needs_explicit_review_of_exact_bytes_and_hide
     runtime.shutdown().await;
     provider.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timeline_previews_follow_public_ordinals_and_the_exact_live_owner() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _) = start_runtime(&fixture).await;
+    let initial = runtime.new_session().await.unwrap().session;
+    let db = SqliteRepository::open(import_file_path(&fixture)).unwrap();
+
+    // A later append and rename on this owner are valid even though the live
+    // runtime still holds the version from new_session.
+    let mut second = WAVE.to_vec();
+    *second.last_mut().unwrap() = 23;
+    opencode_core::recording::validate_recording_bytes("audio/wav", &second).unwrap();
+    let second = encode_base64(&second);
+    let hidden = MessagePart::ProviderReplay(opencode_core::ProviderReplay {
+        provider: "private-route".into(),
+        data: json!({"id":"private-replay"}),
+    });
+    let prompt = Message::new(
+        initial.id,
+        Role::User,
+        vec![
+            MessagePart::text("Inspect the examples"),
+            hidden.clone(),
+            part(),
+            MessagePart::document("application/pdf", "cGRm", Some("Example.pdf".into())),
+            MessagePart::recording("audio/wav", &second, clip().name),
+            MessagePart::image("image/png", "aW1hZ2U=", Some("Example.png".into())),
+        ],
+        2,
+    );
+    let replay_only = Message::new(initial.id, Role::Assistant, vec![hidden], 1);
+    db.append_message(&replay_only).unwrap();
+    db.append_message(&prompt).unwrap();
+    let renamed = db.update_session_title(initial.id, "Newer title").unwrap();
+    let snapshot = runtime.snapshot().await.unwrap();
+    let displayed = snapshot.session.as_ref().unwrap();
+    assert_eq!(displayed.title, renamed.title);
+    assert_eq!(displayed.updated_at, renamed.updated_at);
+    assert_eq!(snapshot.messages.len(), 2);
+    assert_eq!(snapshot.messages[0].id, replay_only.id);
+    assert!(snapshot.messages[0].parts.is_empty());
+    assert_eq!(snapshot.messages[1], MessageDto::history(&prompt));
+    let detail = runtime.load_session(&initial.id.to_string()).await.unwrap();
+    assert_eq!(detail.messages, snapshot.messages);
+    let visible = json!(snapshot.messages);
+    let wire = visible.to_string();
+    for secret in ["private-route", "private-replay", &clip().data, &second] {
+        assert!(!wire.contains(secret));
+    }
+    let parts = &visible[1]["parts"];
+    assert_eq!(parts[1]["name"], parts[3]["name"]);
+    assert_eq!(
+        parts[1]["sha256"],
+        format!("{:x}", Sha256::digest(clip().data.as_bytes()))
+    );
+    assert_eq!(
+        parts[3]["sha256"],
+        format!("{:x}", Sha256::digest(second.as_bytes()))
+    );
+    assert_eq!(parts[2]["data"], "cGRm");
+    assert_eq!(parts[4]["data"], "aW1hZ2U=");
+    assert_eq!(db.load_messages(initial.id).unwrap(), [replay_only, prompt]);
+
+    let elsewhere = TempDir::new().unwrap();
+    db.move_session_to_workspace(initial.id, workspace_key(elsewhere.path()))
+        .unwrap();
+    let stale = runtime.snapshot().await.unwrap();
+    assert_eq!(stale.session.as_ref().unwrap().id, initial.id);
+    assert_eq!(stale.workspace_path, workspace_key(&fixture.workspace));
+    assert!(stale.messages.is_empty());
+    assert!(stale
+        .warnings
+        .iter()
+        .any(|warning| warning == "The chat changed. Open it again."));
+    assert!(!json!(stale).to_string().contains("recorded-chime.wav"));
+    assert_eq!(provider.request_count(), 0);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_history_does_not_install_a_same_or_other_project_chat() {
+    use opencode_storage::repository::NewSession;
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _) = start_runtime(&fixture).await;
+    let initial = runtime.new_session().await.unwrap().session;
+    let db = SqliteRepository::open(import_file_path(&fixture)).unwrap();
+    db.append_message(&Message::text(initial.id, Role::User, "Current prompt", 1))
+        .unwrap();
+    let before = runtime.snapshot().await.unwrap();
+    let failed = db
+        .create_session(&NewSession::new(&before.workspace_path, &before.model_id))
+        .unwrap();
+    // A corrupt row larger than the native recording budget is rejected
+    // before deserialization, including during a display runtime rebuild.
+    db.append_message(&Message::new(
+        failed.id,
+        Role::User,
+        vec![MessagePart::recording(
+            "audio/wav",
+            "A".repeat(32 * 1024 * 1024),
+            Some("invalid.wav".into()),
+        )],
+        2,
+    ))
+    .unwrap();
+    let other = workspace_key(&fixture.add_workspace("another-project"));
+    for destination in [None, Some(&other)] {
+        if let Some(destination) = destination {
+            db.move_session_to_workspace(failed.id, destination)
+                .unwrap();
+        }
+        let error = runtime
+            .load_session(&failed.id.to_string())
+            .await
+            .unwrap_err();
+        assert_eq!(error, "Could not load the chat history.");
+        let after = runtime.snapshot().await.unwrap();
+        assert_eq!(after.workspace_path, before.workspace_path);
+        assert_eq!(after.session, before.session);
+        assert_eq!(after.messages, before.messages);
+        assert_eq!(after.mode, before.mode);
+        assert_eq!(after.model_id, before.model_id);
+    }
+    // A rejected target must release the display reservation and its
+    // provisional runtime so an intentional project switch can still work.
+    let valid = db
+        .create_session(&NewSession::new(other.clone(), before.model_id))
+        .unwrap();
+    let detail = runtime.load_session(&valid.id.to_string()).await.unwrap();
+    assert_eq!(detail.session.id, valid.id);
+    assert_eq!(runtime.snapshot().await.unwrap().workspace_path, other);
+    assert_eq!(provider.request_count(), 0);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}

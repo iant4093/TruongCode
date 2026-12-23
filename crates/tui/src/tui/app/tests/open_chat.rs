@@ -613,3 +613,318 @@ async fn repeated_folder_names_show_distinct_parents_and_the_complete_selected_p
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+async fn scope(host: &mut Host) {
+    host_key(host, KeyCode::Char('a'), KeyModifiers::CONTROL).await;
+}
+
+fn local(host: &Host) -> (&str, Option<Uuid>) {
+    let Overlay::Sessions { query, action, .. } = &host.state.overlay else {
+        panic!("expected local sessions")
+    };
+    assert!(action.is_browse());
+    (query, host.state.selected_session_record().map(|s| s.id))
+}
+
+#[tokio::test]
+async fn session_scope_preserves_query_exact_selection_and_draft_without_reading_history() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let initial = host.session_id;
+    let target = second_workspace(&fixture);
+    let expected = saved(
+        &host,
+        &host.runtime.workspace_root,
+        "Shared 東京 older",
+        "test-model",
+    );
+    let adjacent = saved(
+        &host,
+        &host.runtime.workspace_root,
+        "Shared 東京 newest",
+        "test-model",
+    );
+    let foreign = saved(&host, &target, "Shared 東京 external", "test-model");
+    let repo = host.runtime.repository.clone();
+    for row in [&expected, &adjacent, &foreign] {
+        repo.append_message(&Message::text(
+            row.id,
+            Role::Assistant,
+            "PRIVATE_HISTORY",
+            row.created_at,
+        ))
+        .unwrap();
+    }
+    host.state.composer.set_text("original draft");
+    host.open_sessions();
+    host.state.handle_paste("Shared 東京");
+    if local(&host).1 != Some(expected.id) {
+        host_key_plain(&mut host, KeyCode::Down).await;
+    }
+    assert_eq!(local(&host), ("Shared 東京", Some(expected.id)));
+    let screen = frame(&mut host, 130, 24);
+    assert!(
+        screen.contains("all projects") && !screen.contains("external"),
+        "{screen}"
+    );
+    scope(&mut host).await;
+    assert_eq!(menu(&host).query, "Shared 東京");
+    assert_eq!(
+        menu(&host).selection().unwrap().target.session,
+        Some(expected.id)
+    );
+    assert_eq!(menu(&host).matches.len(), 3);
+    assert_eq!(menu(&host).visible_chat, None);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, initial);
+    let screen = frame(&mut host, 116, 24);
+    assert!(
+        screen.contains("this project")
+            && screen.contains("external")
+            && !screen.contains("PRIVATE_HISTORY"),
+        "{screen}"
+    );
+    assert_eq!(menu(&host).visible_chat, Some(expected.id));
+    scope(&mut host).await;
+    assert_eq!(local(&host), ("Shared 東京", Some(expected.id)));
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    let screen = frame(&mut host, 32, 16);
+    assert!(screen.contains("Widen for chat ID"), "{screen}");
+    for key in [
+        KeyCode::Enter,
+        KeyCode::Tab,
+        KeyCode::Delete,
+        KeyCode::F(2),
+        KeyCode::F(3),
+    ] {
+        host_key_plain(&mut host, key).await;
+        assert_eq!(local(&host).1, Some(expected.id));
+    }
+    let screen = frame(&mut host, 114, 24);
+    assert!(
+        screen.contains(&expected.id.to_string()) && !screen.contains("PRIVATE_HISTORY"),
+        "{screen}"
+    );
+    host.handle_terminal_event(Event::Resize(36, 9)).await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, initial);
+    assert_eq!(host.state.composer.text(), "original draft");
+    assert!(host.state.composer.history().is_empty());
+    frame(&mut host, 110, 21);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, expected.id);
+    assert!(rendered_screen(&host.state).contains("PRIVATE_HISTORY"));
+    assert!(repo.load_messages(initial).unwrap().is_empty());
+    assert_eq!(repo.list_sessions().unwrap().len(), 4);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn session_scope_exact_uuid_ignores_misleading_title_and_preserves_an_empty_filter_result() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let foreign = saved(
+        &host,
+        &second_workspace(&fixture),
+        "Remote only",
+        "test-model",
+    );
+    let id = foreign.id.to_string();
+    let spoof = saved(&host, &host.runtime.workspace_root, &id, "test-model");
+    host.open_sessions();
+    host.state.handle_paste(&id);
+    assert_eq!(local(&host), (id.as_str(), None));
+    scope(&mut host).await;
+    assert_eq!(menu(&host).query, id);
+    assert_eq!(menu(&host).matches.len(), 1);
+    assert_eq!(
+        menu(&host).selection().unwrap().target.session,
+        Some(foreign.id)
+    );
+    scope(&mut host).await;
+    assert_eq!(local(&host), (id.as_str(), None));
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_ne!(host.session_id, spoof.id);
+    host.runtime
+        .repository
+        .set_session_archived(foreign.id, true)
+        .unwrap();
+    scope(&mut host).await;
+    assert!(menu(&host).matches.is_empty());
+    assert!(frame(&mut host, 105, 18).contains("No matching chats"));
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert!(host.state.overlay.is_none());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn session_scope_refuses_replayed_keys_and_keeps_review_commands_in_their_own_mode() {
+    use crate::tui::sessions::SessionAction;
+    use crossterm::event::KeyEventKind;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let original = host.session_id;
+    let row = saved(
+        &host,
+        &host.runtime.workspace_root,
+        "Second local chat",
+        "test-model",
+    );
+    let repo = host.runtime.repository.clone();
+    host.state.composer.set_text("unchanged");
+    host.open_sessions();
+    host.state.handle_paste(&row.id.to_string());
+    for (kind, modifiers) in [
+        (KeyEventKind::Repeat, KeyModifiers::CONTROL),
+        (
+            KeyEventKind::Press,
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ),
+        (KeyEventKind::Release, KeyModifiers::CONTROL),
+    ] {
+        let key = KeyEvent::new_with_kind(KeyCode::Char('a'), modifiers, kind);
+        assert!(host.state.handle_key(key, Instant::now()).is_empty());
+        assert_eq!(local(&host).1, Some(row.id));
+    }
+    host_key_plain(&mut host, KeyCode::F(2)).await;
+    scope(&mut host).await;
+    host.state.handle_paste("renamed");
+    assert!(matches!(
+        &host.state.overlay,
+        Overlay::Sessions {
+            action: SessionAction::Rename { .. },
+            ..
+        }
+    ));
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    host_key_plain(&mut host, KeyCode::Delete).await;
+    scope(&mut host).await;
+    host.state.handle_paste("y\r");
+    assert!(matches!(
+        &host.state.overlay,
+        Overlay::Sessions {
+            action: SessionAction::ConfirmDelete { .. },
+            ..
+        }
+    ));
+    assert!(repo.get_session(row.id).unwrap().is_some());
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    scope(&mut host).await;
+    assert!(host.delete_review.is_none());
+    assert!(menu(&host).list.is_chats());
+    host.state.busy = true;
+    scope(&mut host).await;
+    assert!(menu(&host).list.is_chats());
+    host.state.busy = false;
+    scope(&mut host).await;
+    assert_eq!(local(&host).1, Some(row.id));
+    assert_eq!(host.session_id, original);
+    assert_eq!(host.state.composer.text(), "unchanged");
+    assert_eq!(repo.get_session(row.id).unwrap(), Some(row));
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn session_scope_bounds_paste_and_never_shortens_an_overlong_transferred_query() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let original = host.session_id;
+    host.state.composer.set_text("keep this draft");
+    for invalid in [
+        "one\ntwo".to_owned(),
+        "left\u{202e}right".into(),
+        "x".repeat(81),
+    ] {
+        host.open_sessions();
+        host.state.handle_paste(&invalid);
+        assert_eq!(local(&host), ("", None));
+        assert!(frame(&mut host, 104, 23).contains("Use one line"));
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(local(&host), ("", None));
+        host_key_plain(&mut host, KeyCode::Esc).await;
+    }
+    host.open_sessions();
+    host.state.handle_paste("kept");
+    host.state.handle_paste(" argument");
+    assert_eq!(local(&host).0, "kept argument");
+    scope(&mut host).await;
+    host.state.handle_paste(&"z".repeat(73));
+    let full = menu(&host).query.clone();
+    assert!(full.len() > 80);
+    scope(&mut host).await;
+    assert_eq!(menu(&host).query, full);
+    assert!(frame(&mut host, 105, 22).contains("Ctrl+A needs a plain filter"));
+    assert_eq!(menu(&host).visible_chat, None);
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert_eq!(host.session_id, original);
+    assert_eq!(host.state.composer.text(), "keep this draft");
+    assert!(host.state.composer.history().is_empty());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn session_scope_rejects_stale_rows_owners_archives_filters_and_permissions() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let original = host.session_id;
+    let repo = host.runtime.repository.clone();
+    for changed in [
+        "refresh",
+        "selection",
+        "owner",
+        "archive",
+        "rename",
+        "permissions",
+    ] {
+        let row = saved(
+            &host,
+            &host.runtime.workspace_root,
+            &format!("Saved {changed}"),
+            "test-model",
+        );
+        host.state.composer.set_text("my draft");
+        host.open_sessions();
+        host.state.handle_paste(&row.id.to_string());
+        scope(&mut host).await;
+        scope(&mut host).await;
+        let screen = frame(&mut host, 104, 23);
+        assert!(screen.contains(&row.id.to_string()), "{screen}");
+        let mut effects = host.state.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            Instant::now(),
+        );
+        assert_eq!(effects.len(), 1);
+        let effect = effects.pop().unwrap();
+        match changed {
+            "refresh" => host_key_plain(&mut host, KeyCode::F(5)).await,
+            "selection" => host_key_plain(&mut host, KeyCode::Backspace).await,
+            "owner" => {
+                repo.update_session_title(original, "Changed owner")
+                    .unwrap();
+            }
+            "archive" => repo.set_session_archived(row.id, true).unwrap(),
+            "rename" => {
+                repo.update_session_title(row.id, "Changed row").unwrap();
+            }
+            "permissions" => fixture.write_global_config("[permissions]\nread='deny'\n"),
+            _ => unreachable!(),
+        }
+        frame(&mut host, 92, 23);
+        host.execute_effect(effect).await;
+        assert_eq!(host.session_id, original, "{changed}");
+        assert_eq!(host.state.composer.text(), "my draft", "{changed}");
+        assert!(repo.load_messages(row.id).unwrap().is_empty());
+        host.state.close_overlay();
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

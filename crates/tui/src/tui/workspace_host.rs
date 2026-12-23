@@ -192,6 +192,163 @@ impl Host {
         }
     }
 
+    fn scope_owner(&self, session: Uuid) -> Result<SessionRecord> {
+        let owner = self.check_workspace_owner(session)?;
+        if owner.model_id != self.state.model_id
+            || self.state.workspace_root != self.runtime.workspace_root
+            || !self
+                .state
+                .tabs
+                .find(session)
+                .is_some_and(|tab| tab.owns(&owner))
+            || self.state.active_agent != self.active_agent
+            || self
+                .runtime
+                .repository
+                .get_session_agent(session)
+                .map_err(|_| STORAGE)?
+                != self.active_agent
+        {
+            return Err(STALE);
+        }
+        Ok(owner)
+    }
+
+    /// Ctrl+A changes the source of the list only. Rebuild from metadata
+    /// with no message lookup, config adoption, draft transfer or activation.
+    pub(super) fn change_session_scope(&mut self, session: Uuid, all: bool) {
+        if self.state.session_id != Some(session) || !self.state.can_change_session_scope() {
+            return;
+        }
+        let (query, focus) = match &self.state.overlay {
+            Overlay::Sessions { query, .. } if all => (
+                query.clone(),
+                self.state.selected_session_record().map(|s| s.id),
+            ),
+            Overlay::Workspaces(menu) if !all => (
+                menu.query.clone(),
+                menu.selection().and_then(|r| r.target.session),
+            ),
+            _ => return,
+        };
+        if !crate::tui::sessions::transferable_query(&query) {
+            const LIMIT: &str = "Ctrl+A needs a plain filter of at most 80 characters.";
+            if let Overlay::Workspaces(menu) = &mut self.state.overlay {
+                menu.scope_error = Some(LIMIT);
+            } else {
+                self.state.sessions_refresh_failed(LIMIT.into());
+            }
+            return;
+        }
+        self.delete_review = None;
+        self.state.close_overlay();
+        let outcome = self.load_session_scope(session, all, query, focus);
+        if let Err(message) = outcome {
+            self.state.push_notice(NoticeKind::Warning, message);
+        }
+    }
+
+    fn load_session_scope(
+        &mut self,
+        session: Uuid,
+        all: bool,
+        query: String,
+        focus: Option<Uuid>,
+    ) -> Result<()> {
+        self.scope_owner(session)?;
+        if all {
+            let rows = self.chat_rows()?;
+            self.state.overlay = Overlay::Workspaces(WorkspaceMenu::new(
+                session,
+                WorkspaceList::Chats { focus },
+                rows,
+                &query,
+                Some(self.runtime.workspace_root.clone()),
+            ));
+        } else {
+            let (rows, archived) = self.session_rows().map_err(|_| STORAGE)?;
+            self.state.open_sessions(rows);
+            self.state.set_session_archives(archived);
+            self.load_session_pins(false);
+            self.state.restore_local_scope(session, query, focus);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn open_scoped_session(&mut self, ticket: Uuid, id: Uuid) {
+        let Some(view) = self
+            .state
+            .local_scope
+            .as_ref()
+            .filter(|view| view.ticket == ticket && view.painted == Some(id))
+        else {
+            return;
+        };
+        let session = view.session;
+        if !self.state.can_change_session_scope() {
+            return;
+        }
+        let Some(expected) = self
+            .state
+            .selected_session_record()
+            .filter(|row| row.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        let Overlay::Sessions { sessions, .. } = &self.state.overlay else {
+            return;
+        };
+        let Some(source) = sessions.iter().find(|s| s.id == session).cloned() else {
+            return;
+        };
+        let archived = self.state.session_is_archived(id);
+        self.state.close_overlay();
+        if let Err(message) = self.load_scoped_session(&source, &expected, archived).await {
+            self.state.push_notice(NoticeKind::Warning, message);
+        }
+    }
+
+    async fn load_scoped_session(
+        &mut self,
+        source: &SessionRecord,
+        expected: &SessionRecord,
+        archived: bool,
+    ) -> Result<()> {
+        let check = || {
+            if self.scope_owner(source.id)? != *source
+                || expected.workspace_path != self.runtime.workspace_key
+                || self
+                    .runtime
+                    .repository
+                    .get_session(expected.id)
+                    .map_err(|_| STORAGE)?
+                    .as_ref()
+                    != Some(expected)
+                || self
+                    .runtime
+                    .repository
+                    .session_archives()
+                    .map_err(|_| STORAGE)?
+                    .get(&expected.id)
+                    .copied()
+                    .unwrap_or(false)
+                    != archived
+                || !self.directory_policy_current()
+            {
+                return Err(STALE);
+            }
+            Ok(())
+        };
+        check()?;
+        let messages =
+            super::load_replay(&self.runtime.repository, expected, self.options.mini_replay)
+                .map_err(|_| STORAGE)?;
+        check()?;
+        self.activate_session(expected.clone(), &messages).await;
+        Ok(())
+    }
+
     pub(super) async fn workspace_action(&mut self, session: Uuid, action: WorkspaceAction) {
         if let Err(message) = self.try_workspace_action(session, action).await {
             self.state.push_notice(NoticeKind::Warning, message);

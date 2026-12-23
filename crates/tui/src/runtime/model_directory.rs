@@ -44,7 +44,7 @@ struct Search {
 
 // Match the bundled provider labels used by desktop onboarding and the
 // picker. Custom catalog keys remain literal, including punctuation.
-fn provider_name(provider: &str) -> &str {
+pub(crate) fn provider_name(provider: &str) -> &str {
     match provider {
         "anthropic" => "Anthropic",
         "openai" => "OpenAI",

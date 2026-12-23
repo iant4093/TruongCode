@@ -35,6 +35,7 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
     ['Workspace', 'folder directory change setup open workspace'],
   ],
   timeline: [
+    ['Timeline detail', 'everything detailed compact quiet messages only shell commands edits reasoning subagents tools notices progress grouped hidden collapsed output'],
     ['Timeline width', 'transcript chat column size narrow focused comfortable wide reading composer'],
     ['Wrap code blocks', 'lines horizontal scroll long line wrapping snippets markdown'],
     ['Wrap file lines', 'source viewer editor files horizontal scrolling long text word wrapping'],
@@ -73,7 +74,10 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
   ],
   commands: [['Commands', 'custom slash prompt templates markdown']],
   agents: [['Agents', 'custom definitions tools temperature steps primary subagent roles']],
-  skills: [['Skills', 'custom instructions markdown skill.md']],
+  skills: [
+    ['Skills', 'custom instructions markdown skill.md'],
+    ['Compatible project skills', 'read only .agents/skills .claude/skills .opencode/skills nested standalone'],
+  ],
   projects: [['Projects', 'folder recent workspace open remove directory edit rename display name label']],
   worktrees: [
     ['Worktrees', 'git branches checkout remove current last used new chats default destination'],

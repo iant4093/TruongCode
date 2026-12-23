@@ -37,6 +37,26 @@ pub const MAX_SESSION_TITLE_CHARS: usize = 120;
 /// Maximum number of characters kept in the session filter query.
 pub const MAX_SESSION_FILTER_CHARS: usize = 80;
 
+/// A fresh local list reached through the project chat picker. A key from
+/// an earlier list or before a full redraw cannot open its new top row.
+#[derive(Debug)]
+pub(super) struct LocalScope {
+    pub(super) session: Uuid,
+    pub(super) ticket: Uuid,
+    pub(super) painted: Option<Uuid>,
+}
+
+pub(super) fn transferable_query(query: &str) -> bool {
+    query.chars().count() <= MAX_SESSION_FILTER_CHARS
+        && !query.chars().any(|c| {
+            super::palette::unsafe_character(c)
+                || matches!(
+                    c,
+                    '\u{00ad}' | '\u{180e}' | '\u{200b}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+                )
+        })
+}
+
 /// Label used for a session whose persisted title is empty or whitespace.
 pub const UNTITLED_SESSION_LABEL: &str = "(untitled session)";
 

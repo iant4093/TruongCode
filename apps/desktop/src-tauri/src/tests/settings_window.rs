@@ -7,6 +7,9 @@ fn display() -> Value {
         "colorScheme":"dark","themePreset":"default","uiFont":"system","codeFont":"system",
         "textRendering":"default","zoom":100,"reduceMotion":"system","screenReader":"auto","timelineWidth":"focused",
         "wrapCodeBlocks":false,"wrapFileLines":true,"foldUserMessages":false,
+        "timelineShell":"expanded","timelineEdits":"separate","timelineReasoning":"grouped",
+        "timelineWorkers":"grouped","timelineNotices":"hidden","timelineTools":"separate",
+        "timelineCommentary":"grouped",
         "scrollToBottomOnSubmit":true,"findPreviews":true,"interfaceLayout":"side",
         "sidebarVisible":true,"rememberChatPanels":true
     })
@@ -117,6 +120,12 @@ async fn isolated_settings_window_reuses_one_child_and_the_live_workbench_channe
         json!({"type":"change","patch":{"zoom":101}}),
         json!({"type":"change","patch":{"uiFont":[]}}),
         json!({"type":"change","patch":{"findPreviews":"true"}}),
+        json!({"type":"change","patch":{"timelineShell":1}}),
+        json!({"type":"change","patch":{"timelineReasoning":"separate"}}),
+        json!({"type":"change","patch":{"timelineWorkers":"expanded"}}),
+        json!({"type":"change","patch":{"timelineNotices":"expanded"}}),
+        json!({"type":"change","patch":{"timelineTools":"expanded"}}),
+        json!({"type":"change","patch":{"timelineCommentary":"expanded"}}),
         json!({"type":"change","patch":{}}),
         json!({"type":"change","patch":{"colorScheme":"light"},"payload":"sneak"}),
         json!({"type":"open","tab":"../../../bad"}),

@@ -1476,8 +1476,10 @@ export function sendPrompt(
   attachments?: readonly AttachmentInput[],
   overrides?: CommandOverrides | null,
   fast?: FastTarget | null,
+  queueTarget?: QueueTarget,
 ): Promise<SendPromptResult> {
   const payload: Record<string, unknown> = { prompt };
+  if (queueTarget) payload.queueTarget = queueTarget;
   if (fast) payload.fast = fast;
   if (attachments && attachments.length > 0) payload.attachments = attachments;
   // T91: only a typed custom command with execution frontmatter adds the
@@ -1488,6 +1490,11 @@ export function sendPrompt(
     payload,
   );
 }
+
+/** Immutable destination of one explicitly queued follow-up. */
+export type QueueTarget =
+  | { kind: 'draft'; workspace: string }
+  | { kind: 'chat'; workspace: string; sessionId: string; createdAt: number };
 
 /** User confirmation for one direct send. Never persisted with a draft. */
 export interface FastTarget {
@@ -1509,13 +1516,13 @@ export function sendPromptToSession(
   sessionId: string,
   prompt: string,
   overrides?: CommandOverrides | null,
+  queueTarget?: Extract<QueueTarget, { kind: 'chat' }>,
 ): Promise<SendPromptResult> {
-  return invoke<SendPromptResult>(
-    'send_prompt_to_session',
-    overrides === undefined || overrides === null
-      ? { sessionId, prompt }
-      : { sessionId, prompt, overrides },
-  );
+  return invoke<SendPromptResult>('send_prompt_to_session', {
+    sessionId, prompt,
+    ...(overrides ? { overrides } : {}),
+    ...(queueTarget ? { queueTarget } : {}),
+  });
 }
 
 /**
@@ -2322,6 +2329,11 @@ export interface SettingsOverview {
    * own Settings editor.
    */
   custom_skill_rows: CustomSkillRow[];
+  /** Global opt-in and the active project's effective veto. Older hosts omit these. */
+  compatible_skills_workspace?: string;
+  compatible_skills?: boolean;
+  compatible_skills_blocked?: boolean;
+  compatible_skill_rows?: CompatibleSkillRow[];
   /**
    * Non-fatal custom-skill loader notices (skipped malformed/symlinked files
    * or folders); secret-free.
@@ -2642,6 +2654,14 @@ export function deleteCustomAgent(
   return invoke<SettingsOverview>('delete_custom_agent', { name, scope });
 }
 
+/** Read-only discovery metadata. No instruction text or editor paths. */
+export interface CompatibleSkillRow {
+  id: string;
+  name: string;
+  path: string;
+  autoinvoke: boolean;
+}
+
 /** T86: layer a custom skill lives in (`project` overrides `global`). */
 export type CustomSkillScope = 'project' | 'global';
 
@@ -2800,6 +2820,10 @@ export function setOpenaiDecisions(enabled: boolean): Promise<SettingsOverview> 
 }
 
 export type LocalFeature = 'anthropic_thinking_titles' | 'mcp_app_views';
+
+export function setCompatibleSkills(workspacePath: string, enabled: boolean): Promise<SettingsOverview> {
+  return invoke<SettingsOverview>('set_compatible_skills', { workspacePath, enabled });
+}
 
 export function setLocalFeature(
   workspacePath: string, feature: LocalFeature, enabled: boolean,

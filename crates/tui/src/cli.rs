@@ -1768,8 +1768,14 @@ async fn sessions_command(args: SessionsArgs, workspace_only: bool) -> Result<i3
 
     if let Some(query) = args.search.as_deref() {
         let normalized = search::normalize_query(query);
-        let hits = search::search_sessions(&repository, &sessions, query, args.limit)
-            .map_err(CliError::Message)?;
+        let hits = search::search_sessions_scoped(
+            &repository,
+            &sessions,
+            query,
+            args.limit,
+            (args.archived || workspace_only).then_some(args.archived),
+        )
+        .map_err(CliError::Message)?;
         if args.json {
             return print_json_listing(&hits);
         }

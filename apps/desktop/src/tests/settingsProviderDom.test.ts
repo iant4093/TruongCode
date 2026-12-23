@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import type { AgentEvent, SetupInfo, SetupProvider, WorkspaceSnapshot } from '../contract';
 import { resolveSetupDestination } from '../lib/onboarding';
+import { providerModelLinks } from '../lib/settings';
 import { model, session, snapshot, userMessage, MESSAGE_ID, SESSION_ID, SESSION_ID_2 } from './fixtures';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -115,6 +116,138 @@ afterEach(() => {
   expect(JSON.stringify(localStorage)).not.toContain(btoa(pdf));
   localStorage.clear();
   vi.unstubAllGlobals();
+});
+
+const catalog = () => info.providers.map((row) => model({
+  id: row.models[0].id, provider: row.id, release: { name: 'Same name', released: '2025-03-01' },
+}));
+const countLink = (id: string) => host.querySelector<HTMLButtonElement>('[data-provider-models="' + id + '"]')!;
+const searchProviders = 'input[aria-label="Search providers"]';
+const group = (id: string) => node('[data-model-provider="' + id + '"]');
+const backLink = '.settings-provider-return';
+
+it('links only connected exact live groups and rejects stale, duplicate and shadowed routes', () => {
+  const models = catalog();
+  const links = providerModelLinks(info, project, models);
+  expect(Array.from(links.entries())).toEqual([['alpha', ['alpha-model']], ['beta', ['beta-model']]]);
+  expect(providerModelLinks(null, project, models).size).toBe(0);
+  expect(providerModelLinks(info, '/other', models).size).toBe(0);
+  expect(providerModelLinks({ ...info, providers: [...info.providers, selected] }, project, models).has('beta')).toBe(false);
+  expect(providerModelLinks(info, project, [{ ...models[1], provider: 'other' }, ...models]).has('beta')).toBe(false);
+  expect(providerModelLinks(info, project, [{ ...models[1], id: 'different' }]).has('beta')).toBe(false);
+  expect(providerModelLinks(info, project, [...models, { ...models[1], id: 'extra' }]).has('beta')).toBe(false);
+  expect(providerModelLinks(info, project, models.slice(1)).has('alpha')).toBe(false);
+});
+
+it('opens the exact connected group and returns to the filtered provider with keyboard focus and draft intact', async () => {
+  await mount(snapshot({ models: catalog() }));
+  await stage();
+  await open();
+  expect(countLink('gamma')).toBeNull();
+  expect(countLink('alpha')).toBeTruthy();
+  expect(action('beta').getAttribute('aria-label')).toBe('Manage Shared label (beta)');
+  await type(field(searchProviders), 'BeTa');
+  expect(countLink('alpha')).toBeNull();
+  const link = countLink('beta');
+  expect(link.getAttribute('aria-label')).toBe('View 1 model for Shared label (beta)');
+  const before = bridge.setup.mock.calls.length;
+  link.focus();
+  await click(link);
+  expect(document.activeElement).toBe(group('beta'));
+  expect(group('beta').getAttribute('aria-expanded')).toBe('true');
+  expect(group('beta').closest('section')?.querySelector('[data-model]')?.getAttribute('data-model')).toBe('beta-model');
+  expect(group('alpha')).toBeTruthy();
+  expect(node(backLink).closest('section')).toBe(group('beta').closest('section'));
+  await type(field('input[aria-label="Search models"]'), 'unmatched');
+  expect(group('beta')).toBeNull();
+  expect(node(backLink)).toBeTruthy();
+  await click(backLink);
+  expect(field(searchProviders).value).toBe('BeTa');
+  expect(document.activeElement).toBe(countLink('beta'));
+  expect(countLink('alpha')).toBeNull();
+  expect(bridge.setup).toHaveBeenCalledTimes(before);
+  expect(bridge.save).not.toHaveBeenCalled();
+  await click('.settings-back-link');
+  expect(field().value).toBe('Keep this exact draft.');
+  expect(node('.composer-attachment')).toBeTruthy();
+  expect(JSON.stringify(localStorage)).not.toContain('BeTa');
+});
+
+it('moves retained WebKit panel focus on an explicit count click but respects independent focus', async () => {
+  await mount(snapshot({ models: catalog() }));
+  await open();
+  const panel = node('.settings-tab-panel');
+  panel.focus();
+  await click(countLink('beta'));
+  expect(document.activeElement).toBe(group('beta'));
+  panel.focus();
+  await click(backLink);
+  expect(document.activeElement).toBe(countLink('beta'));
+  const tab = node('#settings-tab-providers');
+  tab.focus();
+  await click(countLink('beta'));
+  expect(document.activeElement).toBe(tab);
+});
+
+it('retains tab-strip focus on a regular return and clears the visit on unrelated navigation', async () => {
+  await mount(snapshot({ models: catalog() }));
+  await open();
+  await type(field(searchProviders), 'beta');
+  await click(countLink('beta'));
+  const modelsTab = node('#settings-tab-models');
+  modelsTab.focus();
+  await act(async () => {
+    modelsTab.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+  });
+  expect(field(searchProviders).value).toBe('beta');
+  expect(document.activeElement).toBe(node('#settings-tab-providers'));
+  await click(countLink('beta'));
+  await click('#settings-tab-preferences');
+  await click('#settings-tab-models');
+  expect(node(backLink)).toBeNull();
+  await click('#settings-tab-providers');
+  expect(field(searchProviders).value).toBe('');
+});
+
+it('keeps a stale, missing or busy provider from navigating through its count', async () => {
+  const models = catalog();
+  models[0].provider = 'unrelated';
+  await mount(snapshot({ models, busy: true }));
+  await open();
+  expect(countLink('alpha')).toBeNull();
+  expect(countLink('gamma')).toBeNull();
+  expect(countLink('beta').disabled).toBe(true);
+  await click(countLink('beta'));
+  expect(group('beta')).toBeNull();
+});
+
+it('rechecks the rendered model IDs at activation and does not follow a changed owner', async () => {
+  const models = catalog();
+  await mount(snapshot({ models }));
+  await open();
+  const link = countLink('beta');
+  models[1].provider = 'replacement';
+  await click(link);
+  expect(group('replacement')).toBeNull();
+  expect(field(searchProviders)).toBeTruthy();
+  expect(bridge.save).not.toHaveBeenCalled();
+});
+
+it('does not follow a late setup result or steal focus after moving to Models independently', async () => {
+  let reply!: (next: SetupInfo) => void;
+  bridge.setup.mockReturnValueOnce(new Promise<SetupInfo>((resolve) => { reply = resolve; }));
+  await mount(snapshot({ models: catalog() }));
+  await open();
+  expect(countLink('beta')).toBeNull();
+  await click('#settings-tab-models');
+  const input = field('input[aria-label="Search models"]');
+  input.focus();
+  await type(input, 'alpha');
+  await act(async () => reply(info));
+  expect(document.activeElement).toBe(input);
+  expect(input.value).toBe('alpha');
+  expect(group('beta')).toBeNull();
+  expect(node(backLink)).toBeNull();
 });
 
 it('resolves a unique exact ID and identity against fresh local metadata', () => {

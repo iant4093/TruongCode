@@ -187,6 +187,11 @@ transport = "invalid"
     assert!(!report.to_string().contains("private-summary-model"));
     assert_eq!(effective["agent_model_overrides"]["explore"], true);
     assert_eq!(effective["subagent_depth"], 2);
+    assert_eq!(
+        report["trust"]["compatible_skills"],
+        "global_opt_in_project_veto"
+    );
+    assert_eq!(effective["compatible_skills"], false);
     assert_eq!(effective["max_steps_per_turn"], 7);
     assert_eq!(effective["auto_compaction"], false);
     assert_eq!(effective["background_compaction"], false);

@@ -13,7 +13,8 @@
 
 import type { ModelDto } from '../contract';
 import type { RecentModel } from './modelRecents';
-import { firstModelChoices, matchModels, modelRelease } from './modelSearch';
+import { firstModelChoices, matchModels } from './modelSearch';
+import { modelRelease } from './modelLabel';
 import { mediaSearchTerms } from './inputMedia';
 import { formatContextWindow, modelDisplayName } from './format';
 import { providerLabel } from './view';
@@ -86,6 +87,18 @@ export function isFreeModel(
 ): boolean {
   return !model.pricing_unknown && model.provider !== 'opencode' &&
     model.input_cost_per_mtok === 0 && model.output_cost_per_mtok === 0;
+}
+
+export type ModelCost = 'free' | 'priced' | 'unknown';
+
+/** No-price placeholders, notably gateways and plan-based routes, are not
+ * evidence that a model is free. One non-zero rate is still a priced route. */
+export function modelCost(model: Pick<ModelDto,
+  'provider' | 'pricing_unknown' | 'input_cost_per_mtok' | 'output_cost_per_mtok'>): ModelCost {
+  if (isFreeModel(model)) return 'free';
+  const rates = [model.input_cost_per_mtok, model.output_cost_per_mtok];
+  return !model.pricing_unknown && rates.every((rate) => Number.isFinite(rate) && rate >= 0) &&
+    rates.some((rate) => rate > 0) ? 'priced' : 'unknown';
 }
 
 /** Search terms: whitespace-separated, lower-cased tokens (all must match). */

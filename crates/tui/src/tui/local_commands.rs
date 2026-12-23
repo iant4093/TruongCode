@@ -107,56 +107,85 @@ impl Host {
         self.activate_session(target.clone(), &messages).await;
     }
 
-    pub(super) async fn open_skills(&mut self, query: &str) {
-        use opencode_integrations::config::{load_skills, validate_skill_id_format};
-
-        if !self
-            .runner
-            .config()
-            .tools
-            .iter()
-            .any(|tool| tool.name() == "skill")
+    fn skills_available(&self) -> bool {
+        if !self.primary_route_current() || self.runner.config().model.supports_tools == Some(false)
         {
+            return false;
+        }
+        self.active_agent.as_deref().is_none_or(|agent| {
+            self.runtime
+                .custom_primary_agent(agent)
+                .is_some_and(|primary| {
+                    crate::runtime::primary_tool_allowed(
+                        &primary.definition.tools,
+                        opencode_tools::skill::SKILL_TOOL_NAME,
+                    )
+                })
+        })
+    }
+
+    // A runner started before the first skill was added may have no loader.
+    // Consult its actual model, agent policy and read permissions, then
+    // load fresh definitions without falling back to the boot registry.
+    async fn picker_skills(
+        &self,
+    ) -> Option<std::collections::BTreeMap<String, opencode_integrations::config::SkillDefinition>>
+    {
+        if !self.skills_available() {
+            return Some(Default::default());
+        }
+        let paths = self.runtime.loaded.paths.clone();
+        let policy = self.runner.config().permission_requester.clone();
+        let current = self.directory_policy();
+        let still_current = self.directory_policy();
+        tokio::task::spawn_blocking(move || {
+            use opencode_integrations::config::{load_skills, valid_skill_mention_id};
+            if !current() {
+                return None;
+            }
+            let mut skills = load_skills(&paths).ok()?;
+            if !still_current() {
+                return None;
+            }
+            skills.retain(|id, skill| {
+                valid_skill_mention_id(id)
+                    && !opencode_tools::skill::skill_denied(policy.as_ref(), id, &skill.path)
+            });
+            Some(skills)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    pub(super) async fn open_skills(&mut self, query: &str) {
+        use crate::tui::navigation::{skill_label, SkillMenu};
+        if self.active_job.is_none() && (self.runner.is_cancelled() || self.mcp_runner_stale()) {
+            self.rebuild_runner();
+        }
+        let mut menu = SkillMenu::new(&self.state);
+        let Some(registry) = self.picker_skills().await else {
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "Could not load skills. Check files and access, then use /reload.",
+            );
+            return;
+        };
+        if registry.is_empty() || !self.skills_available() || !menu.current(&self.state) {
             self.state.push_notice(
                 NoticeKind::Info,
-                "No skills available for this agent. Add .opencode/skills/<id>/SKILL.md and restart.",
+                "No skills available for this agent. Add .opencode/skills/<id>/SKILL.md or check access.",
             );
             return;
         }
-
-        // Match LiveSkillTool's global/project precedence and last-known-good fallback.
-        let paths = self.runtime.loaded.paths.clone();
-        let live = tokio::task::spawn_blocking(move || load_skills(&paths)).await;
-        let registry = match &live {
-            Ok(Ok(skills)) => skills,
-            _ => &self.runtime.loaded.skills,
-        };
         let rows = registry
             .values()
-            .filter_map(|skill| {
-                // Handwritten directory names do not pass through the manager's
-                // slug validation. Never paste arbitrary filenames into a prompt.
-                validate_skill_id_format(&skill.id).ok()?;
-                let label = [
-                    &skill.name[..],
-                    skill.description.as_deref().unwrap_or_default(),
-                ]
-                .into_iter()
-                .filter(|field| !field.is_empty() && *field != skill.id)
-                .collect::<Vec<_>>()
-                .join(" · ")
-                .chars()
-                .filter(|ch| !ch.is_control())
-                .take(256)
-                .collect();
-                Some((skill.id.clone(), label))
+            .map(|skill| {
+                menu.remember(skill);
+                (skill.id.clone(), skill_label(skill))
             })
-            .collect::<Vec<_>>();
-        if rows.is_empty() {
-            self.state
-                .push_notice(NoticeKind::Info, "No skills with mentionable IDs found.");
-            return;
-        }
+            .collect();
+        self.state.skill_menu = Some(Box::new(menu));
         self.state.overlay = Overlay::Skills {
             rows,
             query: String::new(),
@@ -164,6 +193,55 @@ impl Host {
             selected: 0,
         };
         self.state.edit_navigation(Some(query));
+    }
+
+    pub(super) async fn insert_checked_skill(&mut self, ticket: Uuid, index: usize) {
+        let Some(menu) = self
+            .state
+            .skill_menu
+            .as_ref()
+            .filter(|m| m.ticket == ticket)
+        else {
+            return;
+        };
+        let Overlay::Skills {
+            matches,
+            selected,
+            rows,
+            ..
+        } = &self.state.overlay
+        else {
+            return;
+        };
+        if matches.get(*selected) != Some(&index) {
+            return;
+        }
+        let Some((id, label)) = rows.get(index) else {
+            return;
+        };
+        let id = id.clone();
+        let valid = menu.current(&self.state)
+            && self
+                .picker_skills()
+                .await
+                .as_ref()
+                .and_then(|skills| skills.get(&id))
+                .is_some_and(|skill| {
+                    menu.unchanged(index, skill)
+                        && crate::tui::navigation::skill_label(skill) == *label
+                })
+            && self.skills_available()
+            && menu.current(&self.state);
+        if valid {
+            self.state.insert_skill(id);
+        } else {
+            self.state.close_overlay();
+            self.state.suppress_repeat = true;
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "Skill or access changed. Reopen /skills.",
+            );
+        }
     }
 
     pub(super) fn open_variants(&mut self) {

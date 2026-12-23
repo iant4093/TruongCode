@@ -1826,10 +1826,16 @@ impl AppState {
                 Vec::new()
             }
             Overlay::Skills { .. } | Overlay::Navigation { .. } if !ctrl && !alt => {
+                if matches!(self.overlay, Overlay::Skills { .. })
+                    && key.code == KeyCode::Enter
+                    && !key.modifiers.is_empty()
+                {
+                    return Vec::new();
+                }
                 match key.code {
                     KeyCode::Esc => {
                         self.suppress_repeat = true;
-                        self.overlay = Overlay::None;
+                        self.close_overlay();
                     }
                     KeyCode::Up => self.move_overlay_selection(-1),
                     KeyCode::Down => self.move_overlay_selection(1),
@@ -2009,6 +2015,9 @@ impl AppState {
                         }
                         self.open_checkout();
                     }
+                    KeyCode::Char('a' | 'A') if key.modifiers == KeyModifiers::CONTROL && press => {
+                        return self.switch_session_scope()
+                    }
                     KeyCode::Char('f' | 'F') if ctrl && press => {
                         return self.toggle_workspace_chats()
                     }
@@ -2048,7 +2057,8 @@ impl AppState {
                 Vec::new()
             }
             Overlay::Model { .. } => self.handle_model_key(key),
-            Overlay::Agent { .. } | Overlay::Variants { .. } => {
+            Overlay::Agent { .. } => self.agent_picker_key(key),
+            Overlay::Variants { .. } => {
                 if ctrl || alt {
                     return Vec::new();
                 }
@@ -2073,7 +2083,64 @@ impl AppState {
         }
     }
 
+    fn agent_picker_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let Overlay::Agent { selected } = self.overlay else {
+            return vec![];
+        };
+        let plain = key.modifiers.is_empty();
+        let press = key.kind == KeyEventKind::Press;
+        let page = self.current_agent_menu().map_or(1, |menu| menu.page.max(1));
+        match key.code {
+            KeyCode::Esc if press && plain => {
+                self.close_overlay();
+                self.suppress_repeat = true;
+            }
+            KeyCode::Char('u' | 'U') if press && key.modifiers == KeyModifiers::CONTROL => {
+                self.edit_agent_query(Some(""))
+            }
+            KeyCode::Char(c)
+                if (plain || key.modifiers == KeyModifiers::SHIFT) && !c.is_control() =>
+            {
+                self.edit_agent_query(Some(&c.to_string()))
+            }
+            KeyCode::Backspace if plain => self.edit_agent_query(None),
+            KeyCode::Up if plain => self.move_overlay_selection(-1),
+            KeyCode::Down if plain => self.move_overlay_selection(1),
+            KeyCode::Home if plain => self.position_agent(0),
+            KeyCode::End if plain => self.position_agent(usize::MAX),
+            KeyCode::PageUp if plain => self.position_agent(selected.saturating_sub(page)),
+            KeyCode::PageDown if plain => self.position_agent(selected.saturating_add(page)),
+            KeyCode::Enter | KeyCode::Tab if plain && press => {
+                self.suppress_repeat = true;
+                return self.accept_overlay_selection();
+            }
+            _ => {}
+        }
+        vec![]
+    }
+
     fn handle_sessions_overlay_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        // During the return from an all-project search, the UUID and the
+        // selected local row must have been shown together before acting.
+        if let Some(view) = &self.local_scope {
+            if matches!(
+                self.overlay,
+                Overlay::Sessions {
+                    action: SessionAction::Browse,
+                    ..
+                }
+            ) && (matches!(key.code, KeyCode::F(2) | KeyCode::F(3) | KeyCode::Delete)
+                || (key.modifiers == KeyModifiers::CONTROL
+                    && matches!(key.code, KeyCode::Char('f' | 'F'))))
+                && (key.kind != KeyEventKind::Press
+                    || !self.can_change_session_scope()
+                    || self
+                        .selected_session_record()
+                        .is_none_or(|row| Some(row.id) != view.painted))
+            {
+                return Vec::new();
+            }
+        }
         let Overlay::Sessions {
             action,
             sessions,
@@ -2084,6 +2151,13 @@ impl AppState {
             return Vec::new();
         };
         pins.disarm();
+        if matches!(key.code, KeyCode::Char('a' | 'A'))
+            && key.modifiers == KeyModifiers::CONTROL
+            && key.kind == KeyEventKind::Press
+            && action.is_browse()
+        {
+            return self.switch_session_scope();
+        }
         if let Some(slot) = pin_shortcut(key) {
             return if key.kind == KeyEventKind::Press {
                 self.request_pinned(slot, false)
@@ -2113,10 +2187,14 @@ impl AppState {
         }
         match action {
             SessionAction::Browse => match key.code {
-                KeyCode::Esc => self.overlay = Overlay::None,
+                KeyCode::Esc => self.close_overlay(),
                 KeyCode::Up => self.move_overlay_selection(-1),
                 KeyCode::Down => self.move_overlay_selection(1),
-                KeyCode::Enter | KeyCode::Tab => return self.accept_overlay_selection(),
+                KeyCode::Enter | KeyCode::Tab
+                    if key.kind == KeyEventKind::Press && key.modifiers.is_empty() =>
+                {
+                    return self.accept_overlay_selection()
+                }
                 KeyCode::F(2) => {
                     self.begin_session_rename();
                 }

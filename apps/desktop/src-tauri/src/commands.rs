@@ -71,7 +71,17 @@ pub async fn send_prompt(
     attachments: Option<Vec<AttachmentInput>>,
     overrides: Option<CommandOverridesDto>,
     fast: Option<crate::dto::FastTarget>,
+    queue_target: Option<crate::app::QueueTarget>,
 ) -> Result<SendPromptResult, String> {
+    if let Some(target) = queue_target {
+        if fast.is_some() || attachments.is_some_and(|files| !files.is_empty()) {
+            return Err("Queued prompts only accept text and command overrides.".into());
+        }
+        return state
+            .inner()
+            .send_queued_prompt(None, &prompt, overrides, target)
+            .await;
+    }
     if let Some(fast) = fast {
         if overrides.is_some() {
             return Err("Fast mode cannot be applied to a custom command.".into());
@@ -108,7 +118,14 @@ pub async fn send_prompt_to_session(
     session_id: String,
     prompt: String,
     overrides: Option<CommandOverridesDto>,
+    queue_target: Option<crate::app::QueueTarget>,
 ) -> Result<SendPromptResult, String> {
+    if let Some(target) = queue_target {
+        return state
+            .inner()
+            .send_queued_prompt(Some(&session_id), &prompt, overrides, target)
+            .await;
+    }
     if overrides.is_some() {
         return state
             .inner()
@@ -722,6 +739,23 @@ pub(crate) async fn set_compaction(
     state
         .inner()
         .set_compaction(&workspace_path, expected, settings)
+        .await
+}
+
+/// Toggle read-only discovery of supplemental project skill files.
+#[tauri::command]
+pub(crate) async fn set_compatible_skills(
+    state: State<'_, Arc<AppRuntime>>,
+    workspace_path: String,
+    enabled: bool,
+) -> Result<SettingsOverview, String> {
+    state
+        .inner()
+        .set_local_feature(
+            &workspace_path,
+            crate::settings::LocalFeature::CompatibleSkills,
+            enabled,
+        )
         .await
 }
 

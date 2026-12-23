@@ -177,3 +177,202 @@ async fn local_features_refuse_even_hidden_work_and_restore_failed_rebuild_witho
     app.shutdown().await;
     provider.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compatible_skills_require_main_window_consent_and_return_only_relative_read_only_metadata()
+{
+    let provider = MockProvider::start(Vec::new()).await;
+    let f = WorkspaceFixture::new(&provider.base_url);
+    let here = workspace_key(&f.workspace);
+    let project = f.read_workspace_file("opencode.toml");
+    f.write_workspace_file(
+        "opencode.toml",
+        &format!("compatible_skills = true\n{project}"),
+    );
+    let global = &f.paths.global_config;
+    std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+    let original =
+        "# Keep this layout\r\n'compatible_skills' = false    # opt-in\r\nauto_resume=false\r\n";
+    std::fs::write(global, original).unwrap();
+    let supplemental = ".agents/skills/feature/note/SKILL.md";
+    let native = ".opencode/skills/normal/SKILL.md";
+    for (path,content) in [
+        (native, "Native body"),
+        (supplemental, "---\nname: Notes\ndescription: Supplemental advice\ndisable-model-invocation: true\n---\nPRIVATE_SUPPLEMENTAL_BODY"),
+    ] {
+        std::fs::create_dir_all(f.workspace.join(path).parent().unwrap()).unwrap();
+        f.write_workspace_file(path,content);
+    }
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    let (runtime, _) = start_runtime(&f).await;
+    app.manage(Arc::clone(&runtime));
+    let view = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let other = WebviewWindowBuilder::new(&app, "settings", Default::default())
+        .build()
+        .unwrap();
+    let id = runtime.new_session().await.unwrap().session.id;
+    let cmd = "set_compatible_skills";
+    let payload = |enabled: bool| json!({"workspacePath":here,"enabled":enabled});
+    let read = || invoke_ipc(&view, "get_settings_overview", json!({})).unwrap();
+    let before = read();
+    assert_eq!(before["compatible_skills"], false);
+    assert_eq!(before["compatible_skills_workspace"], here);
+    assert_eq!(before["compatible_skills_blocked"], false);
+    assert_eq!(before["compatible_skill_rows"], json!([]));
+    assert_eq!(before["custom_skill_rows"][0]["id"], "normal");
+    assert_eq!(runtime.composer_menu().await.unwrap().skills.len(), 1);
+    assert!(invoke_ipc(&other, cmd, payload(true)).is_err());
+    for bad in [
+        json!({"workspacePath":"elsewhere","enabled":true}),
+        json!({"workspacePath":here,"enabled":"true"}),
+        json!({"enabled":true}),
+    ] {
+        assert!(invoke_ipc(&view, cmd, bad).is_err());
+    }
+    assert!(invoke_ipc(
+        &view,
+        "set_local_feature",
+        json!({"workspacePath":here,"feature":"compatible_skills","enabled":true})
+    )
+    .is_err());
+    assert_eq!(std::fs::read_to_string(global).unwrap(), original);
+    for _ in 0..2 {
+        let enabled = invoke_ipc(&view, cmd, payload(true)).unwrap();
+        assert_eq!(enabled["compatible_skills"], true);
+        assert_eq!(enabled["compatible_skills_workspace"], here);
+        assert_eq!(enabled["compatible_skills_blocked"], false);
+        assert_eq!(enabled["custom_skill_rows"], before["custom_skill_rows"]);
+        assert_eq!(
+            enabled["compatible_skill_rows"],
+            json!([{"id":"note","name":"Notes","autoinvoke":false,"path":supplemental}])
+        );
+        assert!(!enabled.to_string().contains("PRIVATE_SUPPLEMENTAL_BODY"));
+        assert_eq!(
+            std::fs::read_to_string(global).unwrap(),
+            original.replacen("false", "true", 1)
+        );
+        assert_eq!(runtime.composer_menu().await.unwrap().skills.len(), 2);
+    }
+    // A live project veto must hide skills even when settings were saved earlier.
+    f.write_workspace_file(
+        "opencode.toml",
+        &format!("compatible_skills = false\n{project}"),
+    );
+    let blocked = read();
+    assert_eq!(blocked["compatible_skills_blocked"], true);
+    assert_eq!(blocked["compatible_skill_rows"], json!([]));
+    assert_eq!(runtime.composer_menu().await.unwrap().skills.len(), 1);
+    f.write_workspace_file("opencode.toml", &project);
+    assert_eq!(read()["compatible_skills_blocked"], false);
+    assert_eq!(runtime.composer_menu().await.unwrap().skills.len(), 2);
+    let disabled = invoke_ipc(&view, cmd, payload(false)).unwrap();
+    assert_eq!(disabled["compatible_skills"], false);
+    assert_eq!(disabled["compatible_skills_blocked"], false);
+    assert_eq!(disabled["compatible_skill_rows"], json!([]));
+    assert_eq!(runtime.composer_menu().await.unwrap().skills.len(), 1);
+    assert_eq!(std::fs::read_to_string(global).unwrap(), original);
+    assert_eq!(runtime.bootstrap().await.unwrap().session.unwrap().id, id);
+    assert!(f
+        .read_workspace_file(supplemental)
+        .contains("PRIVATE_SUPPLEMENTAL_BODY"));
+    let broken = "compatible_skills='private-value'\n";
+    std::fs::write(global, broken).unwrap();
+    assert!(!invoke_ipc(&view, cmd, payload(true))
+        .unwrap_err()
+        .to_string()
+        .contains("private-value"));
+    assert_eq!(std::fs::read_to_string(global).unwrap(), broken);
+    assert_eq!(provider.request_count(), 0);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compatible_skills_menu_omits_denied_entries_and_never_revives_a_stale_registry() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let f = WorkspaceFixture::new(&provider.base_url);
+    let global = &f.paths.global_config;
+    std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+    std::fs::write(
+        global,
+        "compatible_skills = true\n[permissions]\nread = { \"skill:forbidden\" = \"deny\" }\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(f.workspace.join(".claude/skills")).unwrap();
+    for id in ["visible", "forbidden"] {
+        f.write_workspace_file(&format!(".claude/skills/{id}.md"), "USER_BODY");
+    }
+    let (runtime, _) = start_runtime(&f).await;
+    let menu = runtime.composer_menu().await.unwrap();
+    assert_eq!(menu.skills.len(), 1);
+    assert_eq!(menu.skills[0].id, "visible");
+    assert_eq!(
+        runtime
+            .settings_overview()
+            .await
+            .unwrap()
+            .compatible_skill_rows
+            .len(),
+        2
+    );
+    // A stale fallback on a later discovery error would reveal both names.
+    std::fs::write(global, "compatible_skills = false\n").unwrap();
+    std::fs::create_dir_all(f.paths.project_skills_dir.parent().unwrap()).unwrap();
+    std::fs::write(&f.paths.project_skills_dir, "Unlistable").unwrap();
+    assert!(runtime.composer_menu().await.unwrap().skills.is_empty());
+    assert_eq!(provider.request_count(), 0);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_skill_path_denials_survive_workspace_alias_and_reload() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let mut fixture = WorkspaceFixture::new(&provider.base_url);
+    let root = workspace_key(&fixture.workspace);
+    for id in ["visible", "forbidden"] {
+        let dir = fixture.paths.project_skills_dir.join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), "Sample instructions").unwrap();
+    }
+    let denied = format!("{root}/.opencode/skills/forbidden/SKILL.md");
+    let global = &fixture.paths.global_config;
+    std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+    std::fs::write(
+        global,
+        format!("[permissions]\nread = {{ {denied:?} = \"deny\" }}\n"),
+    )
+    .unwrap();
+    let alias = fixture.workspace.with_file_name("project-link");
+    std::os::unix::fs::symlink(&fixture.workspace, &alias).unwrap();
+    fixture.workspace = alias;
+    let (runtime, _) = start_runtime(&fixture).await;
+    for enable in [None, Some(true), Some(false)] {
+        if let Some(value) = enable {
+            let settings = runtime
+                .set_local_feature(&root, LocalFeature::CompatibleSkills, value)
+                .await
+                .unwrap();
+            assert_eq!(
+                settings.compatible_skills_workspace.as_deref(),
+                Some(root.as_str())
+            );
+            assert_eq!(settings.compatible_skills, value);
+        }
+        let menu = runtime.composer_menu().await.unwrap();
+        assert_eq!(menu.skills.len(), 1);
+        assert_eq!(menu.skills[0].id, "visible");
+        assert_eq!(
+            menu.skills[0].path,
+            format!("{root}/.opencode/skills/visible/SKILL.md")
+        );
+    }
+    assert_eq!(provider.request_count(), 0);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}

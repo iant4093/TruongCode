@@ -514,6 +514,7 @@ function ComposerImpl({
     error: string | null;
   } | null;
 }) {
+  const modelLabel = modelDisplayLabel(models, modelId);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const popupRef = useRef<HTMLDivElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -3020,15 +3021,16 @@ function ComposerImpl({
               className="button composer-model-trigger"
               aria-haspopup="dialog"
               aria-expanded={modelPickerOpen}
-              aria-label={`Model: ${modelDisplayLabel(models, modelId)}`}
+              aria-label={`Model: ${modelLabel}`}
+              aria-description={modelId || undefined}
               aria-keyshortcuts={ariaShortcuts?.pickModel}
-              title={modelId ? modelDisplayLabel(models, modelId) + ' · ' + modelId : 'No model selected'}
+              title={modelId ? modelLabel + ' · ' + modelId : 'No model selected'}
               data-testid="composer-model-button"
               disabled={!!selectionBlocked || selectionBusy || cancelling || modelBusy || locked}
               onClick={onOpenModelPicker}
             >
               <Cpu className="composer-compact-icon" size={15} aria-hidden="true" />
-              <span className="composer-model-label">{modelDisplayLabel(models, modelId)}</span>
+              <span className="composer-model-label">{modelLabel}</span>
               <ChevronDown size={14} aria-hidden="true" />
             </button>
             {onToggleFast && (

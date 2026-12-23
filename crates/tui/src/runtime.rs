@@ -124,6 +124,7 @@ mod history;
 pub(crate) mod model_choice;
 mod model_directory;
 pub use model_choice::NewChatModel;
+pub(crate) use model_directory::provider_name;
 mod outputs;
 pub mod user_shell;
 mod workspace_read;
@@ -144,7 +145,8 @@ pub use opencode_tools::websearch::{
 use crate::model_prompt::optimize_system_prompt;
 use crate::questions::{QuestionBroker, QuestionTool, QUESTION_TOOL_NAME};
 use crate::secrets::{RequestSecretTool, SecretRequestBroker, REQUEST_SECRET_TOOL_NAME};
-use crate::skills::{compose_system_prompt_with_skills, LiveSkillTool};
+use crate::skills::LiveSkillTool;
+use opencode_tools::skill::SKILL_TOOL_NAME;
 
 /// T107: per-workspace env-secret resolver backed by the shared
 /// `opencode_integrations::env_secrets::EnvSecretStore`.
@@ -801,22 +803,6 @@ impl Runtime {
             options.reasoning_effort,
         )?;
 
-        // --- system prompt: model-optimized prompt + skills + background shells
-        // The model addendum is selected from the effective model chosen above
-        // and applied to whichever base prompt was loaded (bundled or user
-        // override). The concise skill listing comes next, then the T81
-        // background-shell guidance (after the model addenda, before MCP and
-        // AGENTS.md). Connected MCP servers' `initialize` instructions (T57)
-        // are appended after the MCP connect below, and the layered AGENTS.md
-        // instructions always stay last.
-        let optimized_prompt = optimize_system_prompt(&loaded.system_prompt.content, &model.id);
-        let prompt_with_skills =
-            compose_system_prompt_with_skills(&optimized_prompt, &loaded.skills, "");
-        let prompt_with_background = compose_system_prompt(
-            &prompt_with_skills,
-            opencode_core::background_shells::BACKGROUND_SHELLS_PROMPT,
-        );
-
         // --- persistence, snapshots, events -----------------------------------
         let db_path = database_path(&loaded.paths);
         let repository = match options.repository.clone() {
@@ -869,6 +855,28 @@ impl Runtime {
             permission_tracker,
             permission_requester,
         } = RuntimeDecisions::new(&workspace_key, &repository, rules, options.permission_mode)?;
+
+        // --- system prompt: model-optimized prompt + skills + background shells
+        // The model addendum is selected from the effective model chosen above
+        // and applied to whichever base prompt was loaded (bundled or user
+        // override). The concise skill listing comes next, then the T81
+        // background-shell guidance (after the model addenda, before MCP and
+        // AGENTS.md). Connected MCP servers' `initialize` instructions (T57)
+        // are appended after the MCP connect below, and the layered AGENTS.md
+        // instructions always stay last.
+        let optimized_prompt = optimize_system_prompt(&loaded.system_prompt.content, &model.id);
+        let skills = LiveSkillTool::new(loaded.paths.clone(), &loaded.skills);
+        let section = if model.supports_tools == Some(false) {
+            None
+        } else {
+            skills.section(permission_requester.as_ref())
+        };
+        let prompt_with_skills =
+            compose_system_prompt(&optimized_prompt, section.as_deref().unwrap_or_default());
+        let prompt_with_background = compose_system_prompt(
+            &prompt_with_skills,
+            opencode_core::background_shells::BACKGROUND_SHELLS_PROMPT,
+        );
 
         // --- built-in tools + MCP tools ---------------------------------------
         let formatters = opencode_tools::formatter::Formatters::new(
@@ -938,11 +946,8 @@ impl Runtime {
         // skill files advertises the same tool list as before T33. T86: the
         // tool re-reads the skill files at call time, so a long-lived TUI
         // session picks up hand-edited/added/removed skills without a restart.
-        if !loaded.skills.is_empty() {
-            tools.push(Arc::new(LiveSkillTool::new(
-                loaded.paths.clone(),
-                &loaded.skills,
-            )));
+        if skills.available(permission_requester.as_ref()) {
+            tools.push(Arc::new(skills));
         }
         let mcp = McpManager::new()
             .with_app_views(options.desktop_app_views && loaded.config.mcp_app_views);
@@ -1108,7 +1113,14 @@ impl Runtime {
     /// manager's cache; the next [`Runtime::runner_for`] call reads this method
     /// so the new tool list is effective on the next turn without a rebuild.
     pub fn live_tools(&self) -> Vec<Arc<dyn Tool>> {
-        self.tool_inventory(None)
+        self.tool_inventory(None, self.turn_skills(), self.permission_requester.as_ref())
+    }
+
+    fn turn_skills(&self) -> Arc<LiveSkillTool> {
+        Arc::new(LiveSkillTool::refresh(
+            &self.loaded.paths,
+            &self.loaded.skills,
+        ))
     }
 
     // Reopened workers and command subtasks cannot become fresh delegation
@@ -1152,13 +1164,30 @@ impl Runtime {
             })
     }
 
-    fn tool_inventory(&self, active: Option<&ModelSpec>) -> Vec<Arc<dyn Tool>> {
+    fn tool_inventory(
+        &self,
+        active: Option<&ModelSpec>,
+        skills: Arc<LiveSkillTool>,
+        policy: &dyn PermissionRequester,
+    ) -> Vec<Arc<dyn Tool>> {
         let mut tools: Vec<Arc<dyn Tool>> = self
             .tools
             .iter()
             .filter(|tool| !self.mcp_managed_tool_names.contains(tool.name()))
             .cloned()
             .collect();
+        // Keep the original position when possible, including after an edit.
+        // The first addition and final removal also take effect on this turn.
+        let previous = tools.iter().position(|tool| tool.name() == SKILL_TOOL_NAME);
+        if skills.available(policy) {
+            if let Some(index) = previous {
+                tools[index] = skills
+            } else {
+                tools.push(skills)
+            }
+        } else if let Some(index) = previous {
+            tools.remove(index);
+        }
         tools.extend(self.mcp.tools());
         if !self.mcp.servers().is_empty() {
             if self.mcp.supports_events() {
@@ -1529,7 +1558,30 @@ impl Runtime {
             Some(primary) => self.agent_permission_requester(&primary.definition),
             None => Arc::clone(&self.permission_requester),
         };
-        let store: Arc<dyn MessageStore> = Arc::new(self.repository.clone());
+        // A caller reopening a child may have omitted its parent. Recover
+        // only this downgrade on an otherwise matching row. Never promote a
+        // child to a primary, change its parent or adopt a new workspace.
+        let stored = self
+            .repository
+            .get_session(session.id)
+            .ok()
+            .flatten()
+            .filter(|row| {
+                row.created_at == session.created_at
+                    && session.workspace_path == self.workspace_key
+                    && row.workspace_path == self.workspace_key
+            });
+        let session = stored
+            .as_ref()
+            .filter(|row| {
+                session.parent_id.is_none()
+                    && row.parent_id.is_some()
+                    && row.model_id == session.model_id
+                    && row.mode == session.mode
+            })
+            .unwrap_or(session);
+        let store: Arc<dyn MessageStore> =
+            self.repository.runner_store(session, &self.workspace_key);
         // T57: the same MCP instructions section is available to every runner
         // that can reach MCP tools: the main turn, General, Explore (read-only
         // resource tools only) and custom subagents whose tool policy includes
@@ -1559,22 +1611,38 @@ impl Runtime {
             .unwrap_or(&self.model);
         // A copied or stale SessionRecord must not promote a worker. Verify
         // ownership against the local row before adding primary-only tools.
-        let root_mode = self
-            .repository
-            .get_session(session.id)
-            .ok()
-            .flatten()
-            .filter(|row| {
-                session.parent_id.is_none()
-                    && row.parent_id.is_none()
-                    && session.workspace_path == self.workspace_key
-                    && row.workspace_path == self.workspace_key
-            })
+        let root_mode = stored
+            .as_ref()
+            .filter(|row| session.parent_id.is_none() && row.parent_id.is_none())
             .map(|row| row.mode);
-        let mut live_tools = if root_mode.is_some() {
-            self.tool_inventory(Some(active))
-        } else {
-            self.worker_tools()
+        let skills = self.turn_skills();
+        let mut live_tools = self.tool_inventory(
+            root_mode.map(|_| active),
+            Arc::clone(&skills),
+            permission_requester.as_ref(),
+        );
+        if root_mode.is_none() {
+            live_tools.retain(|tool| !AgentRunner::reserved_worker_tool(tool.as_ref()));
+        }
+        let skill_section = |tools: &[Arc<dyn Tool>], model: &ModelSpec| {
+            if model.supports_tools == Some(false) {
+                None
+            } else if tools.iter().any(|t| t.name() == SKILL_TOOL_NAME) {
+                skills.section(permission_requester.as_ref())
+            } else if root_mode.is_some()
+                && primary.is_some_and(|profile| {
+                    let policy = &profile.definition.tools;
+                    matches!(policy, CustomAgentToolPolicy::Allow(_))
+                        && primary_allows_subagent(policy)
+                })
+            {
+                // An allowlisted coordinator retains the project index for
+                // recognizing mentions in its brief. An explicit disable or
+                // a profile without delegation gets no such metadata.
+                skills.mentions(permission_requester.as_ref())
+            } else {
+                None
+            }
         };
         if self.loaded.config.terminal_session_control
             && root_mode == Some(AgentMode::Build)
@@ -1618,8 +1686,12 @@ impl Runtime {
                     Some(override_wiring) => override_wiring,
                     None => (Arc::clone(&primary.provider), primary.model.clone()),
                 };
-                let system_prompt =
-                    self.primary_system_prompt(primary, mcp_section.as_deref(), &model.id);
+                let system_prompt = self.primary_system_prompt(
+                    primary,
+                    mcp_section.as_deref(),
+                    &model.id,
+                    skill_section(&tools, &model).as_deref(),
+                );
                 (
                     provider,
                     model,
@@ -1642,12 +1714,11 @@ impl Runtime {
                 // Build prompt composition (skills, background shells, MCP and
                 // AGENTS.md) but optimizes the base prompt for the effective
                 // model; the session runtime model is unchanged.
-                let system_prompt = if model.id == self.model.id && self.mcp.tool_generation() == 0
-                {
-                    self.system_prompt.clone()
-                } else {
-                    self.main_system_prompt_for_model(mcp_section.as_deref(), &model.id)
-                };
+                let system_prompt = self.turn_system_prompt(
+                    mcp_section.as_deref(),
+                    &model.id,
+                    skill_section(&live_tools, &model).as_deref(),
+                );
                 (
                     provider,
                     model,
@@ -1783,8 +1854,9 @@ impl Runtime {
         primary: &ResolvedCustomAgent,
         mcp_section: Option<&str>,
         model_id: &str,
+        skills: Option<&str>,
     ) -> String {
-        let with_mcp = self.main_prompt_before_instructions(mcp_section, model_id);
+        let with_mcp = self.main_prompt_before_instructions(mcp_section, model_id, skills);
         // The custom body goes after skills/background/MCP and **before** the
         // layered AGENTS.md instructions (which always stay last).
         let with_agent = compose_system_prompt(&with_mcp, &primary.definition.body);
@@ -1798,16 +1870,41 @@ impl Runtime {
     /// command model overrides and any runtime with MCP connection history.
     /// A lost server must leave the next prompt as well as the tool list.
     fn main_system_prompt_for_model(&self, mcp_section: Option<&str>, model_id: &str) -> String {
-        let with_mcp = self.main_prompt_before_instructions(mcp_section, model_id);
+        let section = if self
+            .loaded
+            .catalog
+            .model(model_id)
+            .is_some_and(|m| m.supports_tools == Some(false))
+        {
+            None
+        } else {
+            self.turn_skills()
+                .section(self.permission_requester.as_ref())
+        };
+        self.turn_system_prompt(mcp_section, model_id, section.as_deref())
+    }
+
+    fn turn_system_prompt(
+        &self,
+        mcp_section: Option<&str>,
+        model_id: &str,
+        skills: Option<&str>,
+    ) -> String {
+        let with_mcp = self.main_prompt_before_instructions(mcp_section, model_id, skills);
         compose_system_prompt(&with_mcp, &self.loaded.instructions.text)
     }
 
     /// T98: model-optimized base prompt → skills listing → background-shell
     /// guidance → MCP instructions section (everything before the custom agent
     /// body and the always-last `AGENTS.md` instructions).
-    fn main_prompt_before_instructions(&self, mcp_section: Option<&str>, model_id: &str) -> String {
+    fn main_prompt_before_instructions(
+        &self,
+        mcp_section: Option<&str>,
+        model_id: &str,
+        skills: Option<&str>,
+    ) -> String {
         let optimized = optimize_system_prompt(&self.loaded.system_prompt.content, model_id);
-        let with_skills = compose_system_prompt_with_skills(&optimized, &self.loaded.skills, "");
+        let with_skills = compose_system_prompt(&optimized, skills.unwrap_or_default());
         let with_background = compose_system_prompt(
             &with_skills,
             opencode_core::background_shells::BACKGROUND_SHELLS_PROMPT,
@@ -1993,7 +2090,8 @@ impl Runtime {
                 None => prompt,
             }
         };
-        let store: Arc<dyn MessageStore> = Arc::new(self.repository.clone());
+        let store: Arc<dyn MessageStore> =
+            self.repository.runner_store(session, &self.workspace_key);
         let runtime_model = || match runtime_override.clone() {
             Some(override_wiring) => override_wiring,
             None => (Arc::clone(&self.provider), self.model.clone()),
@@ -2729,26 +2827,21 @@ fn filter_primary_tools(
     tools: &[Arc<dyn Tool>],
     policy: &CustomAgentToolPolicy,
 ) -> Vec<Arc<dyn Tool>> {
+    tools
+        .iter()
+        .filter(|tool| primary_tool_allowed(policy, tool.name()))
+        .cloned()
+        .collect()
+}
+
+/// Check a newly discovered tool with the same policy as the next runner,
+/// even when it was absent from the current runner's initial inventory.
+pub(crate) fn primary_tool_allowed(policy: &CustomAgentToolPolicy, tool: &str) -> bool {
+    let matches = |name: &String| opencode_core::background_shells::policy_name_matches(name, tool);
     match policy {
-        CustomAgentToolPolicy::Inherit => tools.to_vec(),
-        CustomAgentToolPolicy::Allow(names) => tools
-            .iter()
-            .filter(|tool| {
-                names.iter().any(|name| {
-                    opencode_core::background_shells::policy_name_matches(name, tool.name())
-                })
-            })
-            .cloned()
-            .collect(),
-        CustomAgentToolPolicy::Disable(names) => tools
-            .iter()
-            .filter(|tool| {
-                !names.iter().any(|name| {
-                    opencode_core::background_shells::policy_name_matches(name, tool.name())
-                })
-            })
-            .cloned()
-            .collect(),
+        CustomAgentToolPolicy::Inherit => true,
+        CustomAgentToolPolicy::Allow(names) => names.iter().any(matches),
+        CustomAgentToolPolicy::Disable(names) => !names.iter().any(matches),
     }
 }
 

@@ -8,6 +8,75 @@ use super::state::{AppState, Effect, NoticeKind, Overlay};
 
 const FILTER_LIMIT: usize = 128;
 
+// A human label can collide with another release's exact ID. Keep the
+// route a user typed ahead of labels, even when the alias is a favorite.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Match {
+    Exact,
+    Qualified,
+    CaseInsensitive,
+    Literal,
+    Approximate,
+}
+
+fn model_match(model: &ModelSpec, raw: &str, query: &str) -> Option<(Match, usize, i64)> {
+    if query.is_empty() {
+        return Some((Match::Literal, 0, 0));
+    }
+    if model.id == raw {
+        return Some((Match::Exact, 0, 0));
+    }
+    let route = raw
+        .contains('/')
+        .then(|| format!("{}/{}", model.provider, model.id));
+    if route.as_deref() == Some(raw) {
+        return Some((Match::Qualified, 0, 0));
+    }
+    let id = model.id.to_lowercase();
+    let route = route.map(|s| s.to_lowercase());
+    if id == query || route.as_deref() == Some(query) {
+        return Some((Match::CaseInsensitive, 0, 0));
+    }
+    let release = model.release.as_ref();
+    let fields = [
+        id,
+        model.provider.to_lowercase(),
+        crate::runtime::provider_name(&model.provider).to_lowercase(),
+        route.unwrap_or_default(),
+        release.map(|r| r.name.to_lowercase()).unwrap_or_default(),
+        release
+            .and_then(|r| r.family.as_ref())
+            .map(|s| s.to_lowercase())
+            .unwrap_or_default(),
+    ];
+    let mut approximate = 0;
+    let mut score = 0;
+    for word in query.split_whitespace() {
+        if release.is_some_and(|r| r.released.contains(word))
+            || fields.iter().any(|field| field.contains(word))
+        {
+            continue;
+        }
+        // Keep dates and version numbers literal. Fuzzy matching stays
+        // within each field, with a cap on work for long custom IDs.
+        if !word.chars().any(char::is_alphabetic) {
+            return None;
+        }
+        score += fields
+            .iter()
+            .filter(|field| field.len() <= 512 && field.len() >= word.len())
+            .filter_map(|field| super::completions::fuzzy_match(word, field).map(|hit| hit.score))
+            .max()?;
+        approximate += 1;
+    }
+    let rank = if approximate == 0 {
+        Match::Literal
+    } else {
+        Match::Approximate
+    };
+    Some((rank, approximate, score))
+}
+
 #[derive(Debug, Default)]
 pub(super) struct ModelMenu {
     pub(super) query: String,
@@ -94,31 +163,25 @@ impl AppState {
     }
 
     pub(super) fn model_picker_rows(&self) -> Vec<&ModelSpec> {
-        let query = self.model_menu.query.to_lowercase();
+        let raw = self.model_menu.query.trim();
+        let query = raw.to_lowercase();
         let mut rows: Vec<_> = self
             .catalog_models
             .iter()
-            .filter(|model| {
-                if model.retired_replacement.is_some() {
-                    return false;
-                }
-                if query.is_empty() {
-                    return true;
-                }
-                let text = format!("{} {}", model.id, model.provider).to_lowercase();
-                query.split_whitespace().all(|word| text.contains(word))
-            })
+            .filter(|model| model.retired_replacement.is_none())
+            .filter_map(|model| Some((model, model_match(model, raw, &query)?)))
             .collect();
-        rows.sort_by_cached_key(|model| {
-            if let Some(i) = self.favorites.position(model) {
+        rows.sort_by_cached_key(|(model, (rank, words, score))| {
+            let priority = if let Some(i) = self.favorites.position(model) {
                 (0, i)
             } else if let Some(i) = self.recent_models.iter().position(|id| *id == model.id) {
                 (1, i)
             } else {
                 (2, 0)
-            }
+            };
+            (*rank, priority, *words, std::cmp::Reverse(*score))
         });
-        rows
+        rows.into_iter().map(|(model, _)| model).collect()
     }
 
     /// Open the model picker with the effective agent model highlighted.

@@ -1,0 +1,270 @@
+//! A live runner can outlast its tab, a project move and even deletion.
+//! Bind every operation to the reviewed chat, not just its reusable UUID.
+
+use super::{
+    insert_session_row, load_messages_on, save_message_on, select_session, session_info,
+    session_record, NewSession, SessionRecord, SqliteRepository,
+};
+use crate::{auxiliary, native_compaction};
+use opencode_core::{
+    agent::{AgentError, AuxiliaryUsage, MessageStore, NativeCheckpoint, SessionInfo, SessionSpec},
+    AgentMode, Message,
+};
+use rusqlite::{Transaction, TransactionBehavior};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use uuid::Uuid;
+
+// A primary may start a worker, which may start one Explore worker.
+const MAX_DEPTH: usize = 2;
+
+#[derive(Clone, Copy, PartialEq)]
+struct Owner {
+    parent: Option<Uuid>,
+    created: i64,
+}
+
+impl From<&SessionRecord> for Owner {
+    fn from(row: &SessionRecord) -> Self {
+        Self {
+            parent: row.parent_id,
+            created: row.created_at,
+        }
+    }
+}
+
+struct RunnerStore {
+    repository: SqliteRepository,
+    workspace: String,
+    anchor: Uuid,
+    // Never shared across independent runners. Take the database lock first.
+    owners: Mutex<HashMap<Uuid, Owner>>,
+}
+
+fn changed() -> AgentError {
+    AgentError::Storage("The chat changed. Open it again.".into())
+}
+
+fn storage(error: impl std::fmt::Display) -> AgentError {
+    AgentError::Storage(error.to_string())
+}
+
+impl SqliteRepository {
+    /// Bind a runner and its delegated tools to the chat selected at launch.
+    /// The runtime supplies its own normalized workspace independently of the
+    /// stored record. A mismatched or unavailable owner fails closed on use.
+    pub fn runner_store(&self, expected: &SessionRecord, workspace: &str) -> Arc<dyn MessageStore> {
+        let owners = self.runner_owners(expected, workspace).unwrap_or_default();
+        Arc::new(RunnerStore {
+            repository: self.clone(),
+            workspace: workspace.to_owned(),
+            anchor: expected.id,
+            owners: Mutex::new(owners),
+        })
+    }
+
+    fn runner_owners(
+        &self,
+        expected: &SessionRecord,
+        workspace: &str,
+    ) -> Option<HashMap<Uuid, Owner>> {
+        if expected.workspace_path != workspace {
+            return None;
+        }
+        let mut owners = HashMap::from([(expected.id, Owner::from(expected))]);
+        // A standalone command can start directly on an existing child.
+        // Pin its parent chain without granting access to those transcripts.
+        if expected.parent_id.is_some() {
+            let mut db = self.lock().ok()?;
+            let tx = db.transaction().ok()?;
+            let mut next = expected.parent_id;
+            while let Some(id) = next {
+                if owners.len() > MAX_DEPTH || owners.contains_key(&id) {
+                    return None;
+                }
+                let parent = select_session(&tx, id).ok()??;
+                if parent.workspace_path != workspace {
+                    return None;
+                }
+                owners.insert(id, Owner::from(&parent));
+                next = parent.parent_id;
+            }
+            tx.commit().ok()?;
+        }
+        Some(owners)
+    }
+}
+
+enum Access<'a> {
+    Read,
+    // The subagent tool loads a previously authorized worker before resuming.
+    // Only this read can enroll a child of an already enrolled parent.
+    History,
+    Write,
+    Create(&'a SessionRecord),
+}
+
+impl RunnerStore {
+    fn with_session<T>(
+        &self,
+        id: Uuid,
+        access: Access<'_>,
+        run: impl FnOnce(&Transaction<'_>, SessionRecord) -> Result<T, AgentError>,
+    ) -> Result<T, AgentError> {
+        let mut db = self.repository.lock().map_err(storage)?;
+        let behavior = match access {
+            Access::Read | Access::History => TransactionBehavior::Deferred,
+            Access::Create(_) | Access::Write => TransactionBehavior::Immediate,
+        };
+        let tx = db.transaction_with_behavior(behavior).map_err(storage)?;
+        let mut owners = self.owners.lock().map_err(|_| changed())?;
+        let checked = |id| {
+            select_session(&tx, id)
+                .ok()
+                .flatten()
+                .filter(|row| row.workspace_path == self.workspace)
+                .ok_or_else(changed)
+        };
+        let row = checked(id)?;
+        let owner = Owner::from(&row);
+        let mut enroll = None;
+        match owners.get(&id) {
+            Some(known) if *known == owner => {}
+            None if matches!(access, Access::History)
+                && id != self.anchor
+                && owner.parent.is_some() =>
+            {
+                enroll = Some((id, owner));
+            }
+            _ => return Err(changed()),
+        }
+        let mut reaches_anchor = id == self.anchor;
+        let mut depth = 0;
+        let mut next = row.parent_id;
+        while let Some(parent_id) = next {
+            if depth >= MAX_DEPTH {
+                return Err(changed());
+            }
+            let parent = checked(parent_id)?;
+            if owners.get(&parent_id) != Some(&Owner::from(&parent)) {
+                return Err(changed());
+            }
+            depth += 1;
+            reaches_anchor |= parent_id == self.anchor;
+            next = parent.parent_id;
+        }
+        if !reaches_anchor {
+            return Err(changed());
+        }
+        if let Access::Create(child) = access {
+            if depth >= MAX_DEPTH
+                || child.workspace_path != self.workspace
+                || child.parent_id != Some(id)
+            {
+                return Err(changed());
+            }
+            enroll = Some((child.id, Owner::from(child)));
+        }
+        let result = run(&tx, row)?;
+        tx.commit().map_err(storage)?;
+        if let Some((id, identity)) = enroll {
+            owners.insert(id, identity);
+        }
+        Ok(result)
+    }
+}
+
+impl MessageStore for RunnerStore {
+    fn load_messages(&self, id: Uuid) -> Result<Vec<Message>, AgentError> {
+        self.with_session(id, Access::History, |tx, _| {
+            load_messages_on(tx, id).map_err(storage)
+        })
+    }
+
+    fn save_message(&self, message: &Message) -> Result<(), AgentError> {
+        self.with_session(message.session_id, Access::Write, |tx, _| {
+            save_message_on(tx, message).map(|_| ()).map_err(storage)
+        })
+    }
+
+    fn session_title(&self, id: Uuid) -> Result<Option<String>, AgentError> {
+        self.with_session(id, Access::Read, |_, row| Ok(Some(row.title)))
+    }
+
+    fn update_session_title(&self, id: Uuid, title: &str) -> Result<(), AgentError> {
+        self.with_session(id, Access::Write, |tx, row| {
+            SqliteRepository::update_fields_on(tx, row, Some(title.to_owned()), None, None)
+                .map(|_| ())
+                .map_err(storage)
+        })
+    }
+
+    fn set_generated_title_if_blank(
+        &self,
+        id: Uuid,
+        title: &str,
+    ) -> Result<Option<i64>, AgentError> {
+        self.with_session(id, Access::Write, |tx, row| {
+            if !row.title.trim().is_empty() {
+                return Ok(None);
+            }
+            SqliteRepository::apply_title(tx, row, title)
+                .map(|row| row.map(|r| r.updated_at))
+                .map_err(storage)
+        })
+    }
+
+    fn update_session_mode(&self, id: Uuid, mode: AgentMode) -> Result<(), AgentError> {
+        self.with_session(id, Access::Write, |tx, row| {
+            SqliteRepository::update_fields_on(tx, row, None, Some(mode), None)
+                .map(|_| ())
+                .map_err(storage)
+        })
+    }
+
+    fn create_session(&self, spec: &SessionSpec) -> Result<SessionInfo, AgentError> {
+        let parent = spec.parent_id.ok_or_else(changed)?;
+        let row = session_record(
+            &NewSession::new(spec.workspace_path.clone(), spec.model_id.clone())
+                .with_title(spec.title.clone())
+                .with_mode(spec.mode)
+                .with_parent_id(parent),
+        );
+        self.with_session(parent, Access::Create(&row), |tx, _| {
+            insert_session_row(tx, &row).map_err(storage)
+        })?;
+        Ok(session_info(row))
+    }
+
+    fn record_auxiliary_usage(&self, row: &AuxiliaryUsage) -> Result<(), AgentError> {
+        self.with_session(row.session_id, Access::Write, |tx, _| {
+            auxiliary::record(tx, row).map_err(storage)
+        })
+    }
+
+    fn supports_native_compaction(&self) -> bool {
+        self.with_session(self.anchor, Access::Read, |tx, _| {
+            tx.is_readonly(rusqlite::MAIN_DB)
+                .map(|readonly| !readonly)
+                .map_err(storage)
+        })
+        .unwrap_or(false)
+    }
+
+    fn native_checkpoint(&self, id: Uuid) -> Result<Option<NativeCheckpoint>, AgentError> {
+        self.with_session(id, Access::Read, |tx, _| native_compaction::load_on(tx, id))
+    }
+
+    fn save_native_checkpoint(&self, row: &NativeCheckpoint) -> Result<(), AgentError> {
+        let bytes = native_compaction::encode(row)?;
+        self.with_session(row.boundary.session_id, Access::Write, |tx, _| {
+            native_compaction::save_on(tx, row, &bytes)
+        })
+    }
+
+    fn discard_native_checkpoint(&self, session_id: Uuid, id: Uuid) -> Result<(), AgentError> {
+        self.with_session(session_id, Access::Write, |tx, _| {
+            native_compaction::discard_on(tx, session_id, id)
+        })
+    }
+}

@@ -285,7 +285,7 @@ impl From<&Message> for MessageDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
-struct RecordingPreview {
+pub(crate) struct RecordingPreview {
     #[serde(rename = "type")]
     kind: &'static str,
     media_type: String,
@@ -295,14 +295,52 @@ struct RecordingPreview {
     sha256: Option<String>,
 }
 
-impl MessageDto {
-    /// Ordinary history carries a proof for explicit Restore Draft, never
-    /// a copy of the recording. Only transfer and restore call From directly.
-    pub(crate) fn history(message: &Message) -> Self {
+impl RecordingPreview {
+    pub(crate) fn new(role: Role, media_type: &str, name: Option<&str>, data: &str) -> Self {
         use opencode_core::recording::{
             recording_kind, sanitize_recording_name, MAX_ENCODED_RECORDING_LEN, MAX_RECORDING_BYTES,
         };
         use sha2::{Digest, Sha256};
+        // The ingress and draft commands validate the complete payload.
+        // Count standard padded base64 without decoding it on every refresh.
+        let valid = role == Role::User
+            && recording_kind(media_type).is_some()
+            && data.len() <= MAX_ENCODED_RECORDING_LEN
+            && data.len().is_multiple_of(4);
+        let size = if valid {
+            data.trim_end_matches('=').len() * 3 / 4
+        } else {
+            0
+        };
+        let valid = valid && (1..=MAX_RECORDING_BYTES).contains(&size);
+        let mime = if valid {
+            media_type
+        } else {
+            "application/octet-stream"
+        };
+        Self {
+            kind: "recording",
+            media_type: mime.into(),
+            name: sanitize_recording_name(mime, if valid { name } else { None }),
+            size: if valid { size } else { 0 },
+            sha256: valid.then(|| format!("{:x}", Sha256::digest(data.as_bytes()))),
+        }
+    }
+}
+
+impl MessageDto {
+    /// Ordinary history carries a proof for explicit Restore Draft, never
+    /// a copy of the recording. Only transfer and restore call From directly.
+    pub(crate) fn history(message: &Message) -> Self {
+        Self::with_previews(message, &Default::default())
+    }
+
+    /// Pair recordings with their proofs by public ordinal, even when two
+    /// recordings in the same prompt share a filename.
+    pub(crate) fn with_previews(
+        message: &Message,
+        indexed: &std::collections::BTreeMap<usize, RecordingPreview>,
+    ) -> Self {
         let mut previews = std::collections::BTreeMap::new();
         let parts = message
             .public_parts()
@@ -316,37 +354,13 @@ impl MessageDto {
                 else {
                     return part.clone();
                 };
-                // The ingress and draft commands validate the complete payload.
-                // Count standard padded base64 here without decoding the entire
-                // transcript again on every refresh.
-                let valid = message.role == Role::User
-                    && recording_kind(media_type).is_some()
-                    && data.len() <= MAX_ENCODED_RECORDING_LEN
-                    && data.len().is_multiple_of(4);
-                let size = if valid {
-                    data.trim_end_matches('=').len() * 3 / 4
-                } else {
-                    0
-                };
-                let valid = valid && (1..=MAX_RECORDING_BYTES).contains(&size);
-                let mime = if valid {
-                    media_type.as_str()
-                } else {
-                    "application/octet-stream"
-                };
-                let filename =
-                    sanitize_recording_name(mime, if valid { name.as_deref() } else { None });
-                previews.insert(
-                    index,
-                    RecordingPreview {
-                        kind: "recording",
-                        media_type: mime.into(),
-                        name: filename.clone(),
-                        size: if valid { size } else { 0 },
-                        sha256: valid.then(|| format!("{:x}", Sha256::digest(data.as_bytes()))),
-                    },
-                );
-                MessagePart::recording(mime, "", Some(filename))
+                let preview = indexed.get(&index).cloned().unwrap_or_else(|| {
+                    RecordingPreview::new(message.role, media_type, name.as_deref(), data)
+                });
+                let placeholder =
+                    MessagePart::recording(&preview.media_type, "", Some(preview.name.clone()));
+                previews.insert(index, preview);
+                placeholder
             })
             .collect();
         Self {
@@ -612,6 +626,18 @@ pub struct SettingsOverview {
     pub openai_decisions: bool,
     #[serde(default)]
     pub decisions_blocked: bool,
+    /// Global setting for supplemental skill discovery in each workspace.
+    #[serde(default)]
+    pub compatible_skills: bool,
+    /// Snapshot workspace key that owns the rows and project veto.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compatible_skills_workspace: Option<String>,
+    /// True while global discovery is enabled and the workspace vetoes it.
+    #[serde(default)]
+    pub compatible_skills_blocked: bool,
+    /// Read-only compatible entries, separate from the native editor.
+    #[serde(default)]
+    pub compatible_skill_rows: Vec<CompatibleSkillRowDto>,
     /// Explicit global choices, independent of the project's effective policy.
     #[serde(default)]
     pub anthropic_thinking_titles: bool,
@@ -821,6 +847,20 @@ pub struct CommandOverridesDto {
     /// Optional child-session title used only when `subtask` is true.
     #[serde(default)]
     pub title: Option<String>,
+}
+
+/// Workspace-relative identification only. Never serialize the body or
+/// inject an additional filesystem location into the native skill editor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompatibleSkillRowDto {
+    /// Exact skill tool ID, unique in the effective registry.
+    pub id: String,
+    /// Skill display name.
+    pub name: String,
+    /// Source relative to the current workspace in slash notation.
+    pub path: String,
+    /// Eligible for model guidance, subject to description and permissions.
+    pub autoinvoke: bool,
 }
 
 /// One custom skill file row for Settings → Skills (T86).

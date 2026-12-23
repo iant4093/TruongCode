@@ -5,7 +5,9 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import type { CompactionSettings, SettingsOverview, WorkspaceSnapshot } from '../contract';
 import { setFieldValue } from '../lib/fieldEdit';
+import { loadPreferences, PREFS_STORAGE_KEY } from '../lib/preferences';
 import { paletteSettings, searchSettings, settingsTarget } from '../lib/settingsSearch';
+import { SUBAGENT_MODEL_MAX_CHARS, validateGeneralModel, validateSubagentModel } from '../lib/settings';
 import { model, session, snapshot, SESSION_ID_2 } from './fixtures';
 
 const host = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -65,6 +67,7 @@ async function mount(overrides: Partial<WorkspaceSnapshot> = {}) {
       case 'check_update_feed': return checkRelease();
       case 'install_native_update': return installRelease(args);
       case 'get_settings_overview': return settings;
+      case 'set_compatible_skills':
       case 'set_local_feature':
       case 'set_compaction': return save(args);
       case 'get_home_overview': return { workspace_path: displayed.workspace_path, projects: [], sessions: [] };
@@ -91,6 +94,134 @@ afterEach(() => {
     ['new_session', 'load_session', 'send_prompt', 'steer_prompt', 'cancel_turn', 'reply_permission',
       'set_openai_decisions', 'set_session_control', 'set_format_on_edit', 'set_local_artifacts', 'reload_workspace'].includes(name)
   )).toBe(false);
+});
+
+const skillLabel = 'Compatible project skills';
+const source = { id: 'Ship.v2', name: 'Ship safely', path: '.claude/skills/Ship.v2/SKILL.md', autoinvoke: true };
+const project = snapshot().workspace_path;
+const discovery = {
+  compatible_skills_workspace: project, compatible_skills: false,
+  compatible_skills_blocked: false, compatible_skill_rows: [source],
+};
+const skillsTab = () => act(async () => container.querySelector<HTMLButtonElement>('#settings-tab-skills')!.click());
+const menuRequests = () => host.invoke.mock.calls.filter(([name]) => name === 'get_composer_menu').length;
+
+it('reviews opt-in for this project, preserves the native editor and refreshes choices on both saves', async () => {
+  settings = {
+    ...settings, ...discovery,
+    custom_skill_rows: [{
+      id: 'local', name: 'Local', body: 'editable', scope: 'project', description: 'Read local notes.',
+      path: '.opencode/skills/local/SKILL.md', overrides_global: false, shadowed: false, extra_fields: [],
+    }],
+  };
+  await mount();
+  await skillsTab();
+  expect(checked(skillLabel)).toBe('false');
+  expect(container.textContent).not.toContain(source.name);
+  expect(searchSettings('.claude/skills').flat()[0]).toMatchObject({ tab: 'skills', label: skillLabel });
+  expect(settingsTarget(container, skillLabel)).toBe(toggle(skillLabel).closest('.settings-pref-row'));
+  for (const text of ['.agents/skills', '.claude/skills', '.opencode/skills', 'every project', 'names and descriptions',
+    'Off by default', 'full instructions']) expect(note(skillLabel)).toContain(text);
+  const requests = menuRequests();
+  const editor = () => container.querySelector<HTMLButtonElement>('.skills-list .commands-edit')!;
+  let finish!: (saved: SettingsOverview) => void;
+  save.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+  const button = toggle(skillLabel);
+  button.focus();
+  await click(skillLabel);
+  await click(skillLabel);
+  expect(save).toHaveBeenCalledExactlyOnceWith({ workspacePath: project, enabled: true });
+  expect(host.invoke).toHaveBeenCalledWith('set_compatible_skills', { workspacePath: project, enabled: true });
+  expect(editor().disabled).toBe(true);
+  expect(button.disabled).toBe(true);
+  expect(checked(skillLabel)).toBe('false');
+  button.blur();
+  const received = { ...source, body: 'Never render this', description: 'Never render this' };
+  await act(async () => finish({
+    ...overview, ...discovery, compatible_skills: true, compatible_skill_rows: [received],
+  }));
+  expect(document.activeElement).toBe(button);
+  expect(checked(skillLabel)).toBe('true');
+  expect(editor().disabled).toBe(false);
+  expect(menuRequests()).toBe(requests + 1);
+  const readonly = container.querySelector('.compatible-skills details')!;
+  expect(readonly.textContent).toContain('1 read-only project skill');
+  expect(readonly.querySelector('button, a, input, textarea')).toBeNull();
+  for (const value of [source.id, source.name, source.path]) expect(readonly.textContent).toContain(value);
+  expect(container.innerHTML).not.toContain('Never render this');
+  expect(JSON.stringify(localStorage)).not.toContain(source.name);
+  save.mockResolvedValueOnce(settings);
+  await click(skillLabel);
+  expect(save).toHaveBeenLastCalledWith({ workspacePath: project, enabled: false });
+  expect(menuRequests()).toBe(requests + 2);
+  expect(checked(skillLabel)).toBe('false');
+  expect(container.textContent).not.toContain(source.name);
+  expect(editor().disabled).toBe(false);
+});
+
+it('never exposes rejected replies, stale owners or invalid metadata in the Skills tab', async () => {
+  settings = { ...settings, ...discovery };
+  await mount();
+  await skillsTab();
+  const accepted = { ...settings, compatible_skills: true };
+  const requests = menuRequests();
+  save.mockRejectedValueOnce(new Error('private error'))
+    .mockResolvedValueOnce({ ...accepted, compatible_skills_workspace: '/private error' })
+    .mockResolvedValueOnce({ ...accepted, compatible_skills_workspace: undefined })
+    .mockResolvedValueOnce({ ...accepted, compatible_skills_blocked: undefined })
+    .mockResolvedValueOnce({ ...accepted, compatible_skill_rows: [{ ...source, path: '/private error' }] });
+  for (let attempt = 0; attempt < 4; attempt++) {
+    await click(skillLabel);
+    expect(checked(skillLabel)).toBe('false');
+    expect(container.textContent).toContain('Could not save compatible project skills');
+    expect(container.textContent).not.toMatch(/private error|Ship safely/);
+  }
+  expect(menuRequests()).toBe(requests);
+  await click(skillLabel);
+  expect(checked(skillLabel)).toBe('true');
+  expect(container.textContent).toContain('Could not verify');
+  expect(container.textContent).not.toMatch(/private error|Ship safely/);
+});
+
+it('refreshes on a newer overview and hides stale compatible metadata under a project veto', async () => {
+  settings = { ...settings, ...discovery };
+  await mount();
+  await skillsTab();
+  let finish!: (saved: SettingsOverview) => void;
+  save.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+  await click(skillLabel);
+  settings = { ...settings, compatible_skills: true, compatible_skills_blocked: true };
+  await open();
+  await act(async () => finish({ ...settings, compatible_skills_blocked: false }));
+  await skillsTab();
+  expect(checked(skillLabel)).toBe('true');
+  expect(note(skillLabel)).toContain('disabled in this project');
+  expect(container.textContent).not.toContain(source.name);
+  save.mockResolvedValueOnce({ ...settings, ...discovery });
+  await click(skillLabel);
+  expect(checked(skillLabel)).toBe('false');
+  expect(container.textContent).not.toContain(source.name);
+});
+
+it.each(['old', 'partial', 'busy', 'other chat', 'other workspace'])('does not switch skill discovery for %s', async (mode) => {
+  if (mode !== 'old') settings = { ...settings, ...discovery, compatible_skills: true };
+  if (mode === 'partial') delete settings.compatible_skills_workspace;
+  if (mode === 'other workspace') settings.compatible_skills_workspace = '/different';
+  await mount(mode === 'other chat' ? {
+    sessions: [session(), session({ id: SESSION_ID_2 })],
+    running_session_ids: [SESSION_ID_2], running_session_id: SESSION_ID_2,
+  } : { busy: mode === 'busy' });
+  await skillsTab();
+  if (mode === 'other workspace') {
+    expect(toggle(skillLabel)).toBeNull();
+    expect(container.querySelector('.settings-retry')).not.toBeNull();
+  } else {
+    expect(toggle(skillLabel).disabled).toBe(true);
+    await click(skillLabel);
+    if (mode === 'other chat' || mode === 'busy') expect(note(skillLabel)).toContain('Finish running chats');
+    else expect(container.textContent).not.toContain(source.name);
+  }
+  expect(save).not.toHaveBeenCalled();
 });
 
 it('names both global choices and their limits with searchable, descriptive switches', async () => {
@@ -389,6 +520,66 @@ it('ignores an abandoned draft when a pending summary save finishes behind a lat
   expect(save).toHaveBeenCalledTimes(1);
 });
 
+it('shows exact release routes in all four assignments and the matching visibility switches', async () => {
+  const release = { name: 'Série 3.1', family: 'family-one', released: '2024-02-29' };
+  const first = model({ id: 'route-one', provider: 'openai', release });
+  const second = model({ id: 'route-two', provider: 'openai', release });
+  const saved = { ...defaults, model: second.id };
+  settings = summaries(saved);
+  settings.compaction!.native_available = [first.id, second.id];
+  await mount({ models: [first, second] });
+  await modelsPage();
+  const query = container.querySelector<HTMLInputElement>('input[aria-label="Search models"]')!;
+  act(() => setFieldValue(query, 'série', 5));
+  expect(container.querySelectorAll('[data-model]')).toHaveLength(2);
+  for (const route of [first.id, second.id]) {
+    const expected = release.name + ' · ' + route;
+    for (const id of ['settings-title-model', 'settings-subagent-model', 'settings-general-model', 'compaction-model']) {
+      const option = container.querySelector<HTMLOptionElement>('#' + id + ' option[value="' + route + '"]')!;
+      expect(option.textContent).toBe(expected);
+      expect(option.title).toBe(route);
+    }
+    const row = container.querySelector('[data-model="' + route + '"]')!;
+    expect(row.querySelector('.settings-model-name')?.textContent).toBe('OpenAI / ' + release.name);
+    expect(row.querySelector('.settings-model-id')?.textContent).toBe(route);
+    expect(toggle('Native compaction for ' + expected)).not.toBeNull();
+    expect(checked('Show OpenAI / ' + expected + ' in the model picker')).toBe('true');
+  }
+  expect(select().value).toBe(second.id);
+  expect(select().title).toBe(second.id);
+  choose(first.id);
+  expect(select().value).toBe(first.id);
+  expect(select().title).toBe(first.id);
+  await click('Show OpenAI / ' + release.name + ' · ' + first.id + ' in the model picker');
+  expect(container.querySelector('[data-model="route-one"]')?.classList.contains('is-hidden')).toBe(true);
+  expect(container.querySelector('[data-model="route-two"]')?.classList.contains('is-hidden')).toBe(false);
+  expect(save).not.toHaveBeenCalled();
+});
+
+it('keeps the role ID limit local to Explore and General, without clipping longer catalog IDs', async () => {
+  const limit = 'r'.repeat(SUBAGENT_MODEL_MAX_CHARS);
+  const long = limit + 'z';
+  settings = summaries();
+  await mount({ models: [model({ id: limit }), model({ id: long })] });
+  await modelsPage();
+  for (const [id, validate] of [
+    ['settings-subagent-model', validateSubagentModel], ['settings-general-model', validateGeneralModel],
+  ] as const) {
+    const field = container.querySelector<HTMLSelectElement>('#' + id)!;
+    expect(field.options[1].disabled).toBe(false);
+    expect(field.options[2].disabled).toBe(true);
+    expect(field.options[2].value).toBe(long);
+    expect(field.options[2].textContent).toContain(validate(long));
+    expect(field.options[2].title).toBe(validate(long));
+  }
+  for (const id of ['settings-title-model', 'compaction-model']) {
+    const choices = container.querySelector<HTMLSelectElement>('#' + id)!.options;
+    expect(choices[2].value).toBe(long);
+    expect(choices[2].disabled).toBe(false);
+  }
+  expect(save).not.toHaveBeenCalled();
+});
+
 it('uses the same first declaration for each model role, group search and provider-wide visibility', async () => {
   const first = model({ id: 'shared', provider: 'openai' });
   const later = model({ id: 'shared', provider: 'anthropic', input_media: { pdf: 'gateway' } });
@@ -416,6 +607,146 @@ it('uses the same first declaration for each model role, group search and provid
   expect(container.querySelector('[data-model="distinct"]')?.classList.contains('is-hidden')).toBe(true);
   expect(container.querySelector('[data-model="shared"]')?.classList.contains('is-hidden')).toBe(false);
   expect(select().value).toBe('shared');
+  expect(save).not.toHaveBeenCalled();
+});
+
+const searchModels = (text: string) => act(() => setFieldValue(
+  container.querySelector<HTMLInputElement>('input[aria-label="Search models"]')!, text, text.length,
+));
+const modelCostFilter = (price: string) => act(() => {
+  const control = container.querySelector<HTMLSelectElement>('.settings-model-price')!;
+  control.value = price;
+  control.dispatchEvent(new Event('change', { bubbles: true }));
+});
+const listed = () => Array.from(container.querySelectorAll<HTMLElement>('[data-model]'), (row) => row.dataset.model);
+const hiddenModels = () => loadPreferences().hiddenModels;
+const family = { name: 'Nimbus', family: 'Série', released: '2025-02-06' };
+
+it('limits filtered visibility to matching IDs and distinguishes unknown costs from free', async () => {
+  const main = model({ id: 'one', release: family });
+  const free = model({ id: 'two', release: family, input_cost_per_mtok: 0, output_cost_per_mtok: 0 });
+  const unknown = { ...free, pricing_unknown: true, id: 'three' };
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ hiddenModels: ['different', 'unavailable'] }));
+  await mount({ models: [main, free, unknown, model({ id: 'different' }), model({ id: 'foreign', provider: 'openai' })] });
+  await modelsPage();
+  searchModels('nimbus');
+  expect(listed()).toEqual(['one', 'two', 'three']);
+  expect(container.querySelector('.settings-model-actions .button-quiet')).toBeNull();
+  expect(toggle('Hide all Anthropic models')).toBeNull();
+  await click('Hide 3 matching Anthropic models');
+  expect(hiddenModels()).toEqual(['different', 'unavailable', 'one', 'two', 'three']);
+  modelCostFilter('free');
+  expect(listed()).toEqual(['two']);
+  expect(container.querySelector('.settings-model-cost')?.textContent).toBe('Free');
+  await click('Show 1 matching Anthropic model');
+  expect(hiddenModels()).toEqual(['different', 'unavailable', 'one', 'three']);
+  modelCostFilter('unknown');
+  expect(listed()).toEqual(['three']);
+  expect(container.querySelector('.settings-model-cost')?.textContent).toBe('Unknown price');
+  await click('Show 1 matching Anthropic model');
+  modelCostFilter('priced');
+  expect(listed()).toEqual(['one']);
+  expect(checked('Show 1 matching Anthropic model')).toBe('false');
+  searchModels('missing');
+  expect(listed()).toEqual([]);
+  await act(async () => container.querySelector<HTMLButtonElement>('.settings-models-empty button')!.click());
+  expect(listed()).toEqual(['one', 'two', 'three', 'different', 'foreign']);
+  expect(document.activeElement?.getAttribute('aria-label')).toBe('Search models');
+  await act(async () => container.querySelector<HTMLButtonElement>('.settings-model-actions .button-quiet')!.click());
+  expect(hiddenModels()).toEqual(['unavailable']);
+  expect(save).not.toHaveBeenCalled();
+});
+
+it('keeps keyboard folds separate from temporary search results and pages through large groups', async () => {
+  const models = Array.from({ length: 145 }, (_, i) => model({ id: 'route-' + i, release: family }));
+  await mount({ models });
+  await modelsPage();
+  const header = () => toggle('Anthropic models');
+  const key = (key: string, metaKey = false) => act(() => {
+    header().dispatchEvent(new KeyboardEvent('keydown', { key, metaKey, bubbles: true, cancelable: true }));
+  });
+  expect(listed()).toHaveLength(64);
+  header().focus();
+  key('ArrowLeft', true);
+  expect(header().getAttribute('aria-expanded')).toBe('true');
+  key('ArrowLeft');
+  expect(document.activeElement).toBe(header());
+  expect(header().getAttribute('aria-expanded')).toBe('false');
+  expect(listed()).toEqual([]);
+  searchModels('Nimbus');
+  expect(listed()).toHaveLength(64);
+  await click('Next page of Anthropic models');
+  expect(listed()[0]).toBe('route-64');
+  await act(async () => container.querySelector<HTMLButtonElement>('.settings-next-models')!.click());
+  expect(document.activeElement?.getAttribute('aria-label')).toBe('Page of Anthropic models');
+  expect(listed().at(-1)).toBe('route-144');
+  await click('Show Anthropic / Nimbus · route-144 in the model picker');
+  expect(hiddenModels()).toEqual(['route-144']);
+  expect(listed()[0]).toBe('route-128');
+  await click('Show all Anthropic models');
+  expect(hiddenModels()).toEqual([]);
+  await click('Hide all Anthropic models');
+  expect(hiddenModels()).toEqual(models.map((entry) => entry.id));
+  searchModels('');
+  expect(listed()).toEqual([]);
+  key('ArrowRight');
+  expect(listed()[0]).toBe('route-0');
+  expect(checked('Show Anthropic / Nimbus · route-0 in the model picker')).toBe('false');
+  await click('Next page of Anthropic models');
+  searchModels('Nimbus');
+  expect(listed()[0]).toBe('route-0');
+  searchModels('');
+  expect(listed()[0]).toBe('route-64');
+  expect(save).not.toHaveBeenCalled();
+});
+
+it('keeps folded provider sections and actions distinct when friendly labels collide', async () => {
+  await mount({ models: [model({ id: 'route-a', provider: 'my-ai' }), model({ id: 'route-b', provider: 'my_ai' })] });
+  await modelsPage();
+  await click('MY AI · my-ai models');
+  expect(listed()).toEqual(['route-b']);
+  await click('Hide all MY AI · my_ai models');
+  expect(hiddenModels()).toEqual(['route-b']);
+});
+
+it('keeps busy visibility controls inert while still allowing inspection', async () => {
+  await mount({ busy: true, models: [model({ id: 'route', release: family })] });
+  await modelsPage();
+  searchModels('Nimbus');
+  for (const label of ['Hide all Anthropic models', 'Show Anthropic / Nimbus · route in the model picker']) {
+    expect(toggle(label).disabled).toBe(true);
+    await click(label);
+  }
+  await click('Anthropic models');
+  expect(listed()).toEqual([]);
+  expect(hiddenModels()).toEqual([]);
+});
+
+it('keeps visibility unchanged if this device cannot save the reviewed choice', async () => {
+  await mount({ models: [model({ id: 'route', release: family })] });
+  await modelsPage();
+  const blocked = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('storage details'); });
+  try {
+    await click('Hide all Anthropic models');
+    expect(checked('Hide all Anthropic models')).toBe('true');
+    expect(hiddenModels()).toEqual([]);
+    expect(document.body.textContent).toContain('Could not save model visibility');
+    expect(document.body.textContent).not.toContain('storage details');
+  } finally {
+    blocked.mockRestore();
+  }
+  await click('Hide all Anthropic models');
+  expect(hiddenModels()).toEqual(['route']);
+});
+
+it('cannot toggle an ID that changed its serving provider after rendering', async () => {
+  const item = model({ id: 'route', release: family });
+  await mount({ models: [item] });
+  await modelsPage();
+  item.provider = 'other';
+  await click('Show Anthropic / Nimbus · route in the model picker');
+  await click('Hide all Anthropic models');
+  expect(hiddenModels()).toEqual([]);
   expect(save).not.toHaveBeenCalled();
 });
 

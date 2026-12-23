@@ -205,6 +205,57 @@ function activeRow(container: HTMLElement): HTMLElement | null {
 }
 
 describe('CommandPalette — T69 Files section', () => {
+  it('jumps to files and recent chats, preserving the field, query and ordinary native editing', () => {
+    vi.spyOn(window.navigator, 'platform', 'get').mockReturnValue('MacIntel');
+    const h = renderPalette({ recentFiles: [file('a'), file('b')] });
+    const dispatch = (key: string, init: KeyboardEventInit = {}) => {
+      const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key, ...init });
+      act(() => { h.input().dispatchEvent(event); });
+      return event.defaultPrevented;
+    };
+    const current = () => activeRow(h.container)?.getAttribute('aria-label');
+    expect(h.input().getAttribute('aria-keyshortcuts')).toContain('Meta+ArrowDown');
+    expect(current()).toBe('Settings');
+    expect(dispatch('n', { ctrlKey: true })).toBe(true);
+    expect(current()).toBe('New session');
+    expect(dispatch('ArrowDown', { metaKey: true })).toBe(true);
+    expect(current()).toBe('a');
+    expect(dispatch('ArrowDown')).toBe(true);
+    expect(current()).toBe('b');
+    expect(dispatch('ArrowUp', { altKey: true })).toBe(true);
+    expect(current()).toBe('a');
+    expect(dispatch('ArrowDown', { altKey: true })).toBe(true);
+    expect(activeRow(h.container)?.classList.contains('palette-session-row')).toBe(true);
+    expect(dispatch('ArrowDown', { altKey: true })).toBe(true);
+    expect(current()).toBe('Settings');
+    expect(dispatch('ArrowUp', { altKey: true })).toBe(true);
+    expect(dispatch('p', { ctrlKey: true })).toBe(true);
+    expect(current()).toBe('b');
+    for (const init of [{ shiftKey: true }, { ctrlKey: true }, { altKey: true, shiftKey: true },
+      { isComposing: true }, { keyCode: 229 }]) {
+      for (const key of ['ArrowDown', 'ArrowUp', 'Home', 'End']) expect(dispatch(key, init)).toBe(false);
+    }
+    for (const init of [{ altKey: true }, { shiftKey: true }, { metaKey: true }, { ctrlKey: true },
+      { repeat: true }, { isComposing: true }, { keyCode: 229 }]) dispatch('Enter', init);
+    expect(current()).toBe('b');
+    expect(document.activeElement).toBe(h.input());
+    expect(h.onOpenSession).not.toHaveBeenCalled();
+    expect(h.onCommand).not.toHaveBeenCalled();
+    expect(h.onOpenFile).not.toHaveBeenCalled();
+    dispatch('Enter');
+    expect(h.onOpenFile).toHaveBeenCalledExactlyOnceWith('b');
+    for (const init of [{ repeat: true }, { ctrlKey: true }, { altKey: true }, { shiftKey: true },
+      { metaKey: true }, { isComposing: true }, { keyCode: 229 }]) dispatch('Escape', init);
+    expect(h.onDismiss).not.toHaveBeenCalled();
+    h.type('session');
+    h.input().setSelectionRange(1, 5, 'backward');
+    expect(dispatch('ArrowDown', { altKey: true })).toBe(true);
+    expect([h.input().value, h.input().selectionStart, h.input().selectionEnd, h.input().selectionDirection])
+      .toEqual(['session', 1, 5, 'backward']);
+    dispatch('Escape');
+    expect(h.onDismiss).toHaveBeenCalledOnce();
+  });
+
   it('hides Files for an empty query and never calls the workspace search', async () => {
     const harness = renderPalette({
       searchFiles: async () => [file('src/App.tsx')],

@@ -6,6 +6,7 @@
 // `CommandPalette.tsx` and `App.tsx`.
 
 import type { HomeSession, WorkspaceFileMatch } from '../contract';
+import type { KeyEventLike } from './keymap';
 import type { WorkerChoice, WorkerFamily } from './workerTranscript';
 import { sessionDescendants } from './sessionTree';
 import { closedSearchRows, type ClosedSearch, type ClosedHit } from './closedTabs';
@@ -967,6 +968,51 @@ export function paletteResults(
     files: matchedFiles,
     entries: order.flatMap<PaletteEntry>((group) => groups[group]),
   };
+}
+
+/** Start each visible section on its first enabled row, skipping whole
+ * disabled sections. The entries are already in the rendered group order. */
+export function paletteSectionStarts(entries: readonly PaletteEntry[]): number[] {
+  const starts: number[] = [];
+  let previous: PaletteGroup | undefined;
+  entries.forEach((entry, index) => {
+    if (entry.kind !== previous && isPaletteEntrySelectable(entry)) {
+      starts.push(index);
+      previous = entry.kind;
+    }
+  });
+  return starts;
+}
+
+/** Up from the middle goes to the start of this section before the previous
+ * one. With no active row, pick the first or last section deliberately. */
+export function movePaletteSection(starts: readonly number[], current: number, direction: 1 | -1): number {
+  if (direction === 1) return starts.find((index) => index > current) ?? starts[0] ?? -1;
+  const next = starts.findIndex((index) => index >= current);
+  return starts.at(next > 0 ? next - 1 : -1) ?? -1;
+}
+
+export type PaletteMove = 'next' | 'previous' | 'next-section' | 'previous-section' | 'first' | 'last';
+
+/** Leave editing and selection chords to the text field. On macOS the
+ * native Ctrl+N/P bindings use the typed letter, falling back to the key's
+ * position on non-Latin layouts only. */
+export function paletteMove(event: KeyEventLike, mac: boolean): PaletteMove | null {
+  const { key, code, ctrlKey, metaKey, altKey } = event;
+  if (event.shiftKey || event.isComposing || event.keyCode === 229 || (metaKey && !mac)) return null;
+  if (ctrlKey) {
+    if (!mac || metaKey || altKey) return null;
+    const letter = /^\p{L}$/u.test(key) && !/^\p{Script=Latin}$/u.test(key)
+      ? code === 'KeyN' ? 'n' : code === 'KeyP' ? 'p' : ''
+      : key.toLowerCase();
+    return letter === 'n' ? 'next' : letter === 'p' ? 'previous' : null;
+  }
+  if (altKey || metaKey) {
+    return key === 'ArrowDown' ? 'next-section' : key === 'ArrowUp' ? 'previous-section' : null;
+  }
+  if (key === 'Home') return 'first';
+  if (key === 'End') return 'last';
+  return key === 'ArrowDown' ? 'next' : key === 'ArrowUp' ? 'previous' : null;
 }
 
 /** First selectable index (commands, files, then sessions), or -1. */

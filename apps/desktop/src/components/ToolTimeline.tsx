@@ -11,6 +11,7 @@ import { ChevronRight, CircleCheck, CircleX, FileText, GitCompare, Loader2 } fro
 import { toolChangeTarget, toolPatchChanges, type PatchChange } from '../lib/toolChange';
 import { fileTargetLabel, toolFileTarget, type FileNavigation } from '../lib/fileNavigation';
 import { visibleToolRows, type ToolStepView } from '../lib/ledger';
+import type { Placement } from '../lib/timelineDetail';
 import { summarizeTools } from '../lib/toolSummary';
 import { formatDuration, summarizeToolCall } from '../lib/format';
 import { ToolElapsed } from './ElapsedTime';
@@ -26,7 +27,8 @@ function previewFor(output: string): { text: string; truncated: boolean } {
   if (output.length === 0) {
     return { text: '', truncated: false };
   }
-  const lines = output.split('\n');
+  const sample = output.slice(0, PREVIEW_CHARS + 1);
+  const lines = sample.split('\n', PREVIEW_LINES + 1);
   if (lines.length <= PREVIEW_LINES && output.length <= PREVIEW_CHARS) {
     return { text: output, truncated: false };
   }
@@ -37,19 +39,25 @@ function previewFor(output: string): { text: string; truncated: boolean } {
 
 export function ToolTimeline({
   tools,
+  allTools = tools,
+  placement = 'grouped',
   appViews,
   selectedCallId,
   onSelectTool,
   navigation,
 }: {
   tools: readonly ToolStepView[];
+  /** Keep duplicate checks scoped to the complete turn when a run is split. */
+  allTools?: readonly ToolStepView[];
+  placement?: Placement;
   appViews?: readonly McpAppLink[];
   selectedCallId: string | null;
   onSelectTool: (callId: string) => void;
   navigation?: FileNavigation;
 }) {
   const listId = useId();
-  const [open, setOpen] = useState(false);
+  const [override, setOpen] = useState<boolean | null>(null);
+  const open = override ?? (placement === 'separate' || placement === 'expanded');
   const [previews, setPreviews] = useState<Record<string, boolean>>({});
   const summary = summarizeTools(tools);
   const rows = visibleToolRows(tools);
@@ -79,11 +87,11 @@ export function ToolTimeline({
     if (!appViews?.length || !navigation?.sessionId) return undefined;
     const matches = new Map<ToolStepView, McpAppLink>();
     for (const tool of tools) {
-      const link = matchingView(appViews, navigation.sessionId, tool, tools);
+      const link = matchingView(appViews, navigation.sessionId, tool, allTools);
       if (link) matches.set(tool, link);
     }
     return matches;
-  }, [tools, appViews, navigation?.sessionId]);
+  }, [tools, allTools, appViews, navigation?.sessionId]);
   const hasView = !!views?.size;
 
   // Abnormal states are never silent: an error auto-reveals the detailed rows
@@ -110,7 +118,7 @@ export function ToolTimeline({
           aria-expanded={open}
           aria-controls={listId}
           title={open ? 'Hide tool calls' : 'Show tool calls'}
-          onClick={() => setOpen((current) => !current)}
+          onClick={() => setOpen(!open)}
         >
           <ChevronRight
             size={13}
@@ -148,7 +156,8 @@ export function ToolTimeline({
             const { file, change, choices } = targets?.get(tool) ?? {};
             const callSummary = summarizeToolCall(tool.name, tool.arguments);
             const selected = selectedCallId === tool.callId;
-            const previewOpen = previews[tool.callId] === true;
+            const row = JSON.stringify([tool.messageId, tool.callId]);
+            const previewOpen = previews[row] ?? placement === 'expanded';
             const app = views?.get(tool);
             const preview = previewFor(tool.output);
             const hasPreview =
@@ -159,7 +168,7 @@ export function ToolTimeline({
               tool.images.length > 0;
             return (
               <li
-                key={tool.callId}
+                key={row}
                 className={`tool-step${selected ? ' is-selected' : ''}${
                   tool.status === 'error' ? ' is-error' : ''
                 }`}
@@ -238,7 +247,7 @@ export function ToolTimeline({
                       onClick={() =>
                         setPreviews((current) => ({
                           ...current,
-                          [tool.callId]: !previewOpen,
+                          [row]: !previewOpen,
                         }))
                       }
                     >

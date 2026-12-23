@@ -127,7 +127,8 @@ impl Host {
     ) -> Result<SessionRecord> {
         let row = &selection.destination;
         let repo = &self.runtime.repository;
-        if source != selection.source.as_ref()
+        if !self.directory_policy_current()
+            || source != selection.source.as_ref()
             || Some(selection.directory) != self.workspaces.current
             || !self
                 .state

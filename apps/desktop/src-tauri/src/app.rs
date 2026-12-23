@@ -182,9 +182,59 @@ pub struct EffortTarget {
     pub model: String,
 }
 
-/// Direct sends that must still own the displayed chat when their runtime
-/// finishes building. Neither variant can select a different session by ID.
+/// Expected destination of a queued follow-up. The destination comes from
+/// the composer at enqueue time, never from whichever chat now has this id.
+/// It can only narrow an existing send route, never select a new one.
+#[derive(serde::Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum QueueTarget {
+    Draft {
+        workspace: String,
+    },
+    Chat {
+        session_id: Uuid,
+        workspace: String,
+        created_at: i64,
+    },
+}
+
+impl QueueTarget {
+    fn matches(&self, runtime: &Runtime, existing: Option<&SessionRecord>) -> bool {
+        match (self, existing) {
+            (Self::Draft { workspace }, None) => {
+                !workspace.is_empty() && workspace == &runtime.workspace_key
+            }
+            (
+                Self::Chat {
+                    session_id,
+                    workspace,
+                    created_at,
+                },
+                Some(row),
+            ) => {
+                !workspace.is_empty()
+                    && row.id == *session_id
+                    && row.parent_id.is_none()
+                    && row.workspace_path == *workspace
+                    && row.created_at == *created_at
+            }
+            _ => false,
+        }
+    }
+}
+
+const QUEUE_CHANGED: &str =
+    "The queued message belongs to a different chat or project. Review it before sending.";
+
+/// Admission constraints on a send. A queued follow-up may also name
+/// the expected owner of an explicit hidden destination.
 enum DisplayedPrompt {
+    Queue(QueueTarget),
     Goal(Box<goal::Permit>),
     Fast(crate::dto::FastTarget),
     Paired(EffortTarget, AgentMode),
@@ -687,6 +737,8 @@ impl FilesReviewGuard {
 struct Inner {
     #[cfg(test)]
     review_read_hook: Option<Box<dyn FnOnce() + Send + Sync>>,
+    #[cfg(test)]
+    after_turn_build: Option<Box<dyn FnOnce() + Send + Sync>>,
     review_export: review_export::Slot,
     tree_owner: Option<FilesScope>,
     tree_inventory: Option<Arc<crate::workspace_files::Inventory>>,
@@ -792,6 +844,8 @@ impl Inner {
         Self {
             #[cfg(test)]
             review_read_hook: None,
+            #[cfg(test)]
+            after_turn_build: None,
             review_export: Default::default(),
             tree_owner: None,
             tree_inventory: None,
@@ -1069,6 +1123,7 @@ const TURN_RETIRE_GRACE: std::time::Duration = std::time::Duration::from_millis(
 /// runtime (`Inner::runtime`/`bridge`) is separate; the frontend folds events
 /// by session id.
 struct RunningTurn {
+    owner: SessionOwner,
     document: u64,
     // Only an explicitly reviewed goal gets a marker, set after the prompt
     // and its progress record are committed together.
@@ -1105,6 +1160,7 @@ impl RunningTurn {
         {
             return Err("No turn is running in this session.".to_owned());
         }
+        self.owner.read(&self.runtime)?;
         let receipt = self
             .runtime
             .foreground_shells
@@ -1132,27 +1188,118 @@ fn runtime_fits_session(runtime: &Runtime, session: &SessionRecord, agent: &str)
         || runtime.loaded.catalog.model(&session.model_id).is_none()
 }
 
-/// T70: display `session` on an already-installed `runtime`: install an idle
-/// runner for it, update mode/agent, recompute `busy`/`running_session_id`
-/// from the registry and return the detail. Never touches running turns.
-fn apply_display(
+const DISPLAY_CHANGED: &str = "The chat changed. Open it again.";
+
+/// An id alone survives a workspace move. Keep just the immutable fields
+/// that identify the selected chat, allowing normal appends and renames.
+#[derive(Clone)]
+struct SessionOwner {
+    id: Uuid,
+    parent: Option<Uuid>,
+    workspace: String,
+    created_at: i64,
+}
+
+impl SessionOwner {
+    fn capture(row: &SessionRecord) -> Self {
+        Self {
+            id: row.id,
+            parent: row.parent_id,
+            workspace: row.workspace_path.clone(),
+            created_at: row.created_at,
+        }
+    }
+
+    fn matches(&self, row: &SessionRecord) -> bool {
+        row.id == self.id
+            && row.created_at == self.created_at
+            && row.parent_id == self.parent
+            && row.workspace_path == self.workspace
+    }
+
+    fn read(&self, runtime: &Runtime) -> Result<SessionRecord, String> {
+        if runtime.workspace_key != self.workspace {
+            return Err(DISPLAY_CHANGED.into());
+        }
+        runtime
+            .repository
+            .get_session(self.id)
+            .ok()
+            .flatten()
+            .filter(|row| self.matches(row))
+            .ok_or_else(|| DISPLAY_CHANGED.to_owned())
+    }
+}
+
+impl Inner {
+    fn selected_target(&self, runtime: &Runtime, id: Uuid) -> Result<SessionRecord, String> {
+        let row = runtime
+            .repository
+            .get_session(id)
+            .map_err(|error| format!("failed to load session `{id}`: {error}"))?
+            .ok_or_else(|| format!("session `{id}` was not found"))?;
+        if let Some(displayed) = self.session.as_ref().filter(|s| s.id == id) {
+            if displayed.workspace_path != row.workspace_path {
+                return Err(format!("session `{id}` belongs to a different workspace"));
+            }
+            if !SessionOwner::capture(displayed).matches(&row) {
+                return Err(DISPLAY_CHANGED.into());
+            }
+        }
+        Ok(row)
+    }
+
+    fn local_owner(&self, runtime: &Runtime, id: Uuid) -> Result<SessionOwner, String> {
+        let row = self.selected_target(runtime, id)?;
+        if row.workspace_path != runtime.workspace_key {
+            return Err(format!("session `{id}` belongs to a different workspace"));
+        }
+        Ok(SessionOwner::capture(&row))
+    }
+
+    fn check_display_owner(&self, runtime: &Runtime) -> Result<(), String> {
+        if let Some(row) = &self.session {
+            SessionOwner::capture(row).read(runtime)?;
+        }
+        Ok(())
+    }
+}
+
+/// Read and verify the target before changing the active chat, dropping a
+/// draft or replacing a display runtime. A concurrent rename or append is
+/// harmless. A different model or mode needs a fresh routing decision.
+struct PreparedDisplay {
+    session: SessionRecord,
+    messages: Vec<MessageDto>,
+}
+
+fn prepare_display(runtime: &Runtime, expected: &SessionRecord) -> Result<PreparedDisplay, String> {
+    let prepared =
+        task_replay::visible(runtime, expected)?.ok_or_else(|| DISPLAY_CHANGED.to_owned())?;
+    if prepared.session.model_id != expected.model_id || prepared.session.mode != expected.mode {
+        return Err("The chat changed while opening it. Refresh and try again.".into());
+    }
+    Ok(prepared)
+}
+
+/// Install a display target without disturbing running turns. Used directly
+/// for a committed move, where the next snapshot reads the new location.
+fn install_display(
     state: &mut Inner,
     runtime: &Arc<Runtime>,
-    session: SessionRecord,
+    session: &SessionRecord,
     agent: &str,
-) -> Result<SessionDetail, String> {
-    let mode = session.mode;
+) {
     state.review_export = Default::default();
     state.runner = session
         .parent_id
         .is_none()
-        .then(|| Arc::new(build_runner(runtime, &session, agent, mode)));
+        .then(|| Arc::new(build_runner(runtime, session, agent, session.mode)));
     state.draft_effort = None;
     state.session = Some(session.clone());
-    state.mode = mode;
+    state.mode = session.mode;
     state.agent = agent.to_owned();
     state.sync_running_summary();
-    session_detail_for(runtime, &session, agent, mode, state)
 }
 
 /// Only expose launch identities for the displayed parent. Commands,
@@ -1186,30 +1333,22 @@ fn context_policy(state: &Inner) -> Option<ContextPolicyDto> {
     })
 }
 
-/// T70: build the `SessionDetail` for `session` displayed on `runtime`.
-fn session_detail_for(
-    runtime: &Runtime,
-    session: &SessionRecord,
+/// The only fallible history work happened before the switch.
+fn apply_display(
+    state: &mut Inner,
+    runtime: &Arc<Runtime>,
+    prepared: PreparedDisplay,
     agent: &str,
-    mode: AgentMode,
-    state: &Inner,
-) -> Result<SessionDetail, String> {
-    let messages = runtime
-        .repository
-        .load_messages(session.id)
-        .map_err(|error| {
-            format!(
-                "failed to load messages for session `{}`: {error}",
-                session.id
-            )
-        })?;
-    let (model, effort, variants) = effective_model_view(runtime, agent, Some(session));
-    Ok(SessionDetail {
+) -> SessionDetail {
+    let PreparedDisplay { session, messages } = prepared;
+    install_display(state, runtime, &session, agent);
+    let (model, effort, variants) = effective_model_view(runtime, agent, Some(&session));
+    SessionDetail {
         context_policy: context_policy(state),
-        session: local_session_row(runtime, session),
-        messages: task_replay::visible(runtime, Some(session.id), &messages),
+        session: local_session_row(runtime, &session),
+        messages,
         model_id: model.id,
-        mode,
+        mode: session.mode,
         agent: agent.to_owned(),
         reasoning_effort: effort,
         reasoning_variants: variants,
@@ -1217,7 +1356,7 @@ fn session_detail_for(
         running_session_id: state.running_session_id,
         running_session_ids: state.running_session_ids(),
         foreground_shells: displayed_foreground_shells(state),
-    })
+    }
 }
 
 /// In-process desktop runtime managed as `Arc<AppRuntime>` in Tauri state.
@@ -1548,12 +1687,36 @@ fn attach_custom_commands(runtime: &Runtime, overview: &mut SettingsOverview) {
 /// and the non-fatal loader notices to a Settings overview. A listing failure
 /// never fails the whole overview: the list stays empty with a readable notice.
 fn attach_custom_skills(runtime: &Runtime, overview: &mut SettingsOverview) {
+    overview.compatible_skills_workspace = Some(runtime.workspace_key.clone());
     match load_custom_skill_manager(&runtime.loaded.paths) {
         Ok(loaded) => {
+            overview.compatible_skills_blocked =
+                overview.compatible_skills && !loaded.compatible_enabled;
+            if overview.compatible_skills && loaded.compatible_enabled {
+                overview.compatible_skill_rows = loaded
+                    .compatible_ids
+                    .iter()
+                    .filter_map(|id| {
+                        let skill = loaded.skills.get(id)?;
+                        let relative = skill
+                            .path
+                            .strip_prefix(&runtime.loaded.paths.workspace_root)
+                            .ok()?;
+                        Some(crate::dto::CompatibleSkillRowDto {
+                            id: id.clone(),
+                            name: skill.name.clone(),
+                            path: opencode_core::normalize_path(relative),
+                            autoinvoke: skill.autoinvoke,
+                        })
+                    })
+                    .collect();
+            }
             overview.custom_skill_rows = custom_skill_rows(&loaded.entries);
             overview.custom_skill_notices = loaded.notices;
         }
         Err(error) => {
+            overview.compatible_skills_blocked =
+                overview.compatible_skills && !runtime.loaded.config.compatible_skills;
             overview.custom_skill_rows = Vec::new();
             overview.custom_skill_notices = vec![format!("could not list custom skills: {error}")];
         }
@@ -2499,6 +2662,27 @@ impl AppRuntime {
             .await
     }
 
+    /// Text-only queue route. A displayed send follows the current selection
+    /// and a hidden send names its destination explicitly. Both require the
+    /// owner the user saw, under the same lock as turn reservation.
+    pub(crate) async fn send_queued_prompt(
+        &self,
+        session_id: Option<&str>,
+        prompt: &str,
+        overrides: Option<CommandOverridesDto>,
+        target: QueueTarget,
+    ) -> Result<SendPromptResult, String> {
+        self.start_guarded_turn(
+            session_id.map(parse_session_id).transpose()?,
+            Some(prompt),
+            Vec::new(),
+            overrides,
+            Some(DisplayedPrompt::Queue(target)),
+            None,
+        )
+        .await
+    }
+
     /// Start a turn for `prompt` with optional media and local text attachments.
     ///
     /// `attachments` are re-validated here (never trusting the WebView):
@@ -2589,11 +2773,12 @@ impl AppRuntime {
         if prompt.is_some_and(chat_window::side_question) {
             return Err("Review side questions separately in the workbench.".into());
         }
-        let (fast, paired, goal) = match displayed {
-            Some(DisplayedPrompt::Fast(choice)) => (Some(choice), None, None),
-            Some(DisplayedPrompt::Paired(owner, mode)) => (None, Some((owner, mode)), None),
-            Some(DisplayedPrompt::Goal(permit)) => (None, None, Some(permit)),
-            None => (None, None, None),
+        let (fast, paired, goal, queued) = match displayed {
+            Some(DisplayedPrompt::Fast(choice)) => (Some(choice), None, None, None),
+            Some(DisplayedPrompt::Paired(owner, mode)) => (None, Some((owner, mode)), None, None),
+            Some(DisplayedPrompt::Goal(permit)) => (None, None, Some(permit), None),
+            Some(DisplayedPrompt::Queue(expected)) => (None, None, None, Some(expected)),
+            None => (None, None, None, None),
         };
         if goal.is_some()
             && (target.is_some()
@@ -2690,15 +2875,18 @@ impl AppRuntime {
                 }
             }
             let existing = match target {
-                Some(id) => Some(
-                    runtime
-                        .repository
-                        .get_session(id)
-                        .map_err(|error| format!("failed to load session `{id}`: {error}"))?
-                        .ok_or_else(|| format!("session `{id}` was not found"))?,
-                ),
-                None => state.session.clone(),
+                Some(id) => Some(state.selected_target(&runtime, id)?),
+                None => {
+                    state.check_display_owner(&runtime)?;
+                    state.session.clone()
+                }
             };
+            if queued
+                .as_ref()
+                .is_some_and(|expected| !expected.matches(&runtime, existing.as_ref()))
+            {
+                return Err(QUEUE_CHANGED.into());
+            }
             if let Some((owner, mode)) = &paired {
                 if !owner.owns_paired_prompt(*mode, &state, &runtime)
                     || !runtime.can_forward_verbatim(prompt_text)
@@ -2884,6 +3072,32 @@ impl AppRuntime {
         let runtime = self.adopt_runtime(built);
         let (turn_runtime, turn_bridge) = runtime;
 
+        #[cfg(test)]
+        {
+            let hook = self.inner.lock().await.after_turn_build.take();
+            if let Some(run) = hook {
+                run();
+            }
+        }
+        // Existing chats are re-read below using their exact captured owner.
+        // A draft has no row yet, so check its resolved project before creation.
+        if plan.existing.is_none()
+            && queued
+                .as_ref()
+                .is_some_and(|expected| !expected.matches(&turn_runtime, None))
+        {
+            release_reservation(&self.inner, reserved_id, pending_new).await;
+            retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
+            return Err(QUEUE_CHANGED.into());
+        }
+        if let Some(existing) = &plan.existing {
+            if let Err(error) = SessionOwner::capture(existing).read(&turn_runtime) {
+                release_reservation(&self.inner, reserved_id, pending_new).await;
+                retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
+                return Err(error);
+            }
+        }
+
         // T91: `build_preferred` falls back to the workspace model when the
         // preferred id is unknown; a command `model:` override must never
         // silently run on another model.
@@ -2960,6 +3174,7 @@ impl AppRuntime {
             }
         };
 
+        let owner = SessionOwner::capture(&session);
         // T91: `subtask: true` runs the expanded template as a real child task
         // instead of a main turn. The parent transcript gets a `subtask` tool
         // call/result pair when the child finishes; the parent's saved agent,
@@ -3037,6 +3252,15 @@ impl AppRuntime {
             state.pending_turns.remove(&session.id);
             if pending_new {
                 state.pending_new_session = false;
+            }
+            let child_owner = SessionOwner::capture(&child_session);
+            if owner.read(&turn_runtime).is_err() || child_owner.read(&turn_runtime).is_err() {
+                state.sync_running_summary();
+                drop(state);
+                // A moved family no longer belongs to this reservation.
+                // Do not delete its child or parent by id.
+                retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
+                return Err(DISPLAY_CHANGED.into());
             }
             // A mode switch can race runtime construction. Never override
             // the new selection or start a worker under stale permissions.
@@ -3123,6 +3347,7 @@ impl AppRuntime {
             state.running.insert(
                 child_session.id,
                 RunningTurn {
+                    owner: child_owner.clone(),
                     document: self.review_window.load(Ordering::Acquire),
                     goal: None,
                     id: Uuid::new_v4(),
@@ -3178,19 +3403,21 @@ impl AppRuntime {
                     .shutdown_session(child_id, Duration::from_secs(2))
                     .await;
                 let call_id = format!("subtask-{child_id}");
-                persist_subtask_result(
-                    &repository,
-                    SubtaskResultRecord {
-                        parent_id,
-                        call_id: &call_id,
-                        child_id,
-                        agent: &record_agent,
-                        model_id: &record_model,
-                        prompt: &record_prompt,
-                        output,
-                        is_error,
-                    },
-                );
+                if owner.read(&turn_runtime).is_ok() && child_owner.read(&turn_runtime).is_ok() {
+                    persist_subtask_result(
+                        &repository,
+                        SubtaskResultRecord {
+                            parent_id,
+                            call_id: &call_id,
+                            child_id,
+                            agent: &record_agent,
+                            model_id: &record_model,
+                            prompt: &record_prompt,
+                            output,
+                            is_error,
+                        },
+                    );
+                }
                 finish_running_turn(&inner, child_id, &task_runner, false).await;
                 drop(finish);
             });
@@ -3248,6 +3475,12 @@ impl AppRuntime {
         state.pending_turns.remove(&session.id);
         if pending_new {
             state.pending_new_session = false;
+        }
+        if let Err(error) = owner.read(&turn_runtime) {
+            state.sync_running_summary();
+            drop(state);
+            retire_runtime(Some(turn_bridge), Some(turn_runtime)).await;
+            return Err(error);
         }
         if state.retired || state.transitioning || state.display_switching {
             state.sync_running_summary();
@@ -3388,6 +3621,7 @@ impl AppRuntime {
         state.running.insert(
             session.id,
             RunningTurn {
+                owner,
                 document: self.review_window.load(Ordering::Acquire),
                 goal: goal.as_ref().map(|turn| Arc::clone(&turn.marker)),
                 id: turn_id,
@@ -3779,7 +4013,7 @@ impl AppRuntime {
         // prompt may come from any concurrent session (displayed or hidden,
         // any workspace/model). Try every running turn's engine first, then the
         // displayed runtime (idle prompts / remote callers).
-        let (running, displayed, unavailable, local_shell) = {
+        let (running, displayed, unavailable, local_shell, local_owner) = {
             let state = self.inner.lock().await;
             if state.retired {
                 return Err("the TruongCode runtime has been shut down".to_owned());
@@ -3789,14 +4023,24 @@ impl AppRuntime {
                     .running
                     .values()
                     .filter(|turn| !automatic || turn.goal.is_none())
-                    .map(|turn| Arc::clone(&turn.runtime))
+                    .map(|turn| (Arc::clone(&turn.runtime), turn.owner.clone()))
                     .collect::<Vec<_>>(),
                 state.runtime.clone(),
                 state.unavailable_error(),
                 state.user_shell.is_some(),
+                state
+                    .session
+                    .as_ref()
+                    .filter(|_| state.transitioning)
+                    .map(SessionOwner::capture),
             )
         };
-        for runtime in running {
+        for (runtime, owner) in running {
+            // Do not release a stale running tool, even as a side effect of
+            // answering an unrelated turn. Stop remains separately available.
+            if decision != PermissionDecision::Deny && owner.read(&runtime).is_err() {
+                continue;
+            }
             if runtime.permission_engine.respond(id, decision).await {
                 return Ok(true);
             }
@@ -3809,6 +4053,18 @@ impl AppRuntime {
         // command text. Concurrent model turns above use their own engines.
         if local_shell && decision == PermissionDecision::AllowAlways {
             return Err("Local shell commands require a one-time decision.".to_owned());
+        }
+        if decision != PermissionDecision::Deny
+            && local_owner.is_some_and(|owner| owner.read(&runtime).is_err())
+        {
+            if runtime
+                .permission_engine
+                .respond(id, PermissionDecision::Deny)
+                .await
+            {
+                return Err(DISPLAY_CHANGED.into());
+            }
+            return Ok(false);
         }
         Ok(runtime.permission_engine.respond(id, decision).await)
     }
@@ -3876,6 +4132,7 @@ impl AppRuntime {
             }
         }
         require_primary(state.session.as_ref())?;
+        state.check_display_owner(&runtime)?;
         if let Some(workspace) = expected_draft_workspace {
             if mode != AgentMode::Build
                 || !state.mode.is_read_only()
@@ -3970,11 +4227,22 @@ impl AppRuntime {
         archived: bool,
     ) -> Result<(), String> {
         let id = parse_session_id(session_id)?;
-        self.require_runtime()
-            .await?
-            .repository
-            .set_session_archived(id, archived)
-            .map_err(|error| format!("failed to save session archive choice: {error}"))?;
+        {
+            let state = self.inner.lock().await;
+            let runtime = state
+                .runtime
+                .as_deref()
+                .filter(|_| !state.retired)
+                .ok_or_else(|| state.unavailable_error())?;
+            let target = state.selected_target(runtime, id)?;
+            if !runtime
+                .repository
+                .set_workspace_session_archived(id, &target.workspace_path, archived)
+                .map_err(|error| format!("failed to save session archive choice: {error}"))?
+            {
+                return Err(DISPLAY_CHANGED.into());
+            }
+        }
         self.sink.refresh_session(id);
         Ok(())
     }
@@ -4220,14 +4488,8 @@ impl AppRuntime {
             .with_mode(mode);
         let agent = DEFAULT_AGENT_ID.to_owned();
         let session = create_primary_chat(&runtime, &new_session, &agent, None, false)?;
-        let runner = build_runner(&runtime, &session, &agent, mode);
-        state.draft_effort = None;
-        state.session = Some(session.clone());
-        state.runner = Some(Arc::new(runner));
-        state.mode = mode;
-        state.agent = agent.clone();
-        state.sync_running_summary();
-        let detail = session_detail_for(&runtime, &session, &agent, mode, &state)?;
+        let prepared = prepare_display(&runtime, &session)?;
+        let detail = apply_display(&mut state, &runtime, prepared, &agent);
         runtime.announce_session(&session);
         Ok(detail)
     }
@@ -4449,7 +4711,8 @@ impl AppRuntime {
             target.check(&state, &display, &session)?;
             let agent = persisted_agent(&display, &session);
             if runtime_fits_session(&display, &session, &agent) {
-                return apply_display(&mut state, &display, session, &agent);
+                let prepared = prepare_display(&display, &session)?;
+                return Ok(apply_display(&mut state, &display, prepared, &agent));
             }
             if !PathBuf::from(&session.workspace_path).is_dir() {
                 return Err(format!(
@@ -4458,17 +4721,17 @@ impl AppRuntime {
                 ));
             }
             state.display_switching = true;
-            (
-                PathBuf::from(&session.workspace_path),
-                session.model_id.clone(),
-                session.mode,
-            )
+            session
         };
 
         // Phase 2: build the display runtime (all running turns keep streaming
         // on their own runtimes).
         let built = match self
-            .build_preferred(&build.0, Some(build.1.clone()), build.2)
+            .build_preferred(
+                Path::new(&build.workspace_path),
+                Some(build.model_id.clone()),
+                build.mode,
+            )
             .await
         {
             Ok(runtime) => runtime,
@@ -4513,8 +4776,10 @@ impl AppRuntime {
             return Err(error);
         }
         if session.workspace_path != new_runtime.workspace_key
-            || session.model_id != build.1
-            || session.mode != build.2
+            || !SessionOwner::capture(&build).matches(&session)
+            || session.updated_at < build.updated_at
+            || session.model_id != build.model_id
+            || session.mode != build.mode
         {
             drop(state);
             retire_runtime(Some(new_bridge), Some(new_runtime)).await;
@@ -4524,10 +4789,18 @@ impl AppRuntime {
                 "The chat changed while opening it. Refresh and try again.".to_owned()
             });
         }
-        let agent = persisted_agent(&new_runtime, &session);
+        let prepared = match prepare_display(&new_runtime, &session) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                drop(state);
+                retire_runtime(Some(new_bridge), Some(new_runtime)).await;
+                return Err(error);
+            }
+        };
+        let agent = persisted_agent(&new_runtime, &prepared.session);
         let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
         let old_bridge = state.bridge.replace(new_bridge);
-        let detail = apply_display(&mut state, &new_runtime, session, &agent)?;
+        let detail = apply_display(&mut state, &new_runtime, prepared, &agent);
         drop(state);
         retire_runtime(old_bridge, old_runtime).await;
         Ok(detail)
@@ -4554,7 +4827,8 @@ impl AppRuntime {
             .ok_or_else(|| format!("session `{id}` was not found"))?;
         let agent = persisted_agent(&display, &session);
         if runtime_fits_session(&display, &session, &agent) {
-            return apply_display(&mut state, &display, session, &agent);
+            let prepared = prepare_display(&display, &session)?;
+            return Ok(apply_display(&mut state, &display, prepared, &agent));
         }
         drop(state);
         let workspace = PathBuf::from(&session.workspace_path);
@@ -4580,23 +4854,18 @@ impl AppRuntime {
             retire_runtime(Some(new_bridge), Some(new_runtime)).await;
             return Err("the TruongCode runtime has been shut down".to_owned());
         }
-        let session = match new_runtime.repository.get_session(id) {
-            Ok(Some(session)) => session,
-            Ok(None) => {
-                drop(state);
-                retire_runtime(Some(new_bridge), Some(new_runtime)).await;
-                return Err(format!("session `{id}` was not found"));
-            }
+        let prepared = match prepare_display(&new_runtime, &session) {
+            Ok(prepared) => prepared,
             Err(error) => {
                 drop(state);
                 retire_runtime(Some(new_bridge), Some(new_runtime)).await;
-                return Err(format!("failed to load session `{id}`: {error}"));
+                return Err(error);
             }
         };
-        let agent = persisted_agent(&new_runtime, &session);
+        let agent = persisted_agent(&new_runtime, &prepared.session);
         let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
         let old_bridge = state.bridge.replace(new_bridge);
-        let detail = apply_display(&mut state, &new_runtime, session, &agent)?;
+        let detail = apply_display(&mut state, &new_runtime, prepared, &agent);
         drop(state);
         retire_runtime(old_bridge, old_runtime).await;
         Ok(detail)
@@ -4629,6 +4898,7 @@ impl AppRuntime {
                     return Err("The active chat changed. Try again.".to_owned());
                 }
                 require_primary(Some(session))?;
+                SessionOwner::capture(session).read(runtime)?;
                 if state.mode != AgentMode::Build || session.mode != AgentMode::Build {
                     return Err("Shell commands require Build mode.".to_owned());
                 }
@@ -4693,6 +4963,7 @@ impl AppRuntime {
                     return Err("The active chat changed. Try again.".to_owned());
                 }
                 require_primary(Some(session))?;
+                SessionOwner::capture(session).read(runtime)?;
                 let runner = runtime.runner_for_agent(session, Some(&state.agent));
                 runtime.prepare_directory_change(&runner, id, path)?
             };
@@ -4773,6 +5044,7 @@ impl AppRuntime {
                 .runtime
                 .as_ref()
                 .ok_or_else(|| state.unavailable_error())?;
+            state.check_display_owner(runtime)?;
             let updated = if let Some(reviewed) = reviewed {
                 if reviewed.title == title {
                     reviewed
@@ -5094,11 +5366,7 @@ impl AppRuntime {
                     }
                     let old_runtime = state.runtime.replace(Arc::clone(&new_runtime));
                     let old_bridge = state.bridge.replace(new_bridge);
-                    if let Err(error) = apply_display(&mut state, &new_runtime, updated, &agent) {
-                        drop(state);
-                        retire_runtime(old_bridge, old_runtime).await;
-                        return Err(error);
-                    }
+                    install_display(&mut state,&new_runtime,&updated,&agent);
                     (old_runtime, old_bridge)
                 };
                 retire_runtime(old_bridge, old_runtime).await;
@@ -5325,33 +5593,21 @@ impl AppRuntime {
             Some(raw) => Some(parse_session_id(raw)?),
             None => None,
         };
-        self.begin_transition().await?;
+        let owner = self
+            .begin_checked_transition(|state| {
+                let runtime = state
+                    .runtime
+                    .as_deref()
+                    .ok_or_else(|| state.unavailable_error())?;
+                let id = explicit
+                    .or_else(|| state.session.as_ref().map(|row| row.id))
+                    .ok_or("There is no active session to fork.")?;
+                Ok((state.local_owner(runtime, id)?, true))
+            })
+            .await?;
         let result: Result<(), String> = async {
             let runtime = self.require_runtime().await?;
-            let id = match explicit {
-                Some(id) => id,
-                None => self
-                    .inner
-                    .lock()
-                    .await
-                    .session
-                    .as_ref()
-                    .map(|session| session.id)
-                    .ok_or_else(|| "There is no active session to fork.".to_owned())?,
-            };
-            // The display may predate the latest turn, rename or workspace
-            // move. Select the source again and verify it in the transaction.
-            let source = runtime
-                .repository
-                .get_session(id)
-                .map_err(|error| format!("failed to load session `{id}`: {error}"))?
-                .ok_or_else(|| format!("session `{id}` was not found"))?;
-            if source.workspace_path != runtime.workspace_key {
-                return Err(format!(
-                    "session `{}` belongs to a different workspace (`{}`)",
-                    source.id, source.workspace_path
-                ));
-            }
+            let source = owner.read(&runtime)?;
             // T78: copying a background session that is still streaming would
             // snapshot a half-written transcript, so refuse that target without
             // touching its turn. (A displayed running turn was already
@@ -5437,24 +5693,23 @@ impl AppRuntime {
     ) -> Result<WorkspaceSnapshot, String> {
         let source_id = parse_session_id(session_id)?;
         let target_message_id = parse_message_id(message_id)?;
-        self.begin_scoped_idle_transition(
-            &[source_id],
-            "Turn is running. Stop it first, then fork.",
-        )
-        .await?;
+        let owner = {
+            let mut state = self.inner.lock().await;
+            let runtime = state
+                .runtime
+                .as_deref()
+                .ok_or_else(|| state.unavailable_error())?;
+            let owner = state.local_owner(runtime, source_id)?;
+            Self::claim_idle_transition(
+                &mut state,
+                &[source_id],
+                "Turn is running. Stop it first, then fork.",
+            )?;
+            owner
+        };
         let result: Result<(), String> = async {
             let runtime = self.require_runtime().await?;
-            let source = runtime
-                .repository
-                .get_session(source_id)
-                .map_err(|error| format!("failed to load session `{source_id}`: {error}"))?
-                .ok_or_else(|| format!("session `{source_id}` was not found"))?;
-            if source.workspace_path != runtime.workspace_key {
-                return Err(format!(
-                    "session `{}` belongs to a different workspace (`{}`)",
-                    source.id, source.workspace_path
-                ));
-            }
+            let source = owner.read(&runtime)?;
             let stored = runtime
                 .repository
                 .get_session_agent(source.id)
@@ -5560,6 +5815,8 @@ impl AppRuntime {
                     active.id, active.workspace_path
                 ));
             }
+            let owner = SessionOwner::capture(&active);
+            owner.read(&runtime)?;
             let plan = runtime
                 .repository
                 .plan_rewind_to_message(target_id, target_message_id)
@@ -5569,6 +5826,7 @@ impl AppRuntime {
                     ),
                     other => format!("failed to prepare the rewind: {other}"),
                 })?;
+            owner.read(&runtime)?;
             if let Some(snapshot) = &plan.restore_snapshot {
                 runtime
                     .snapshot_manager
@@ -5583,6 +5841,7 @@ impl AppRuntime {
             // The workspace may now match an older tree: drop file-freshness
             // records and any live diagnostics derived from the newer files.
             runtime.file_tracker.clear();
+            owner.read(&runtime)?;
             let outcome = runtime.repository.apply_rewind(&plan).map_err(|error| {
                 format!("the workspace was restored, but the transcript could not be rewound: {error}")
             })?;
@@ -6699,6 +6958,7 @@ impl AppRuntime {
                     runtime.loaded.config.anthropic_thinking_titles
                 }
                 LocalFeature::McpAppViews => runtime.loaded.config.mcp_app_views,
+                LocalFeature::CompatibleSkills => runtime.loaded.config.compatible_skills,
             };
             if next.is_none() && effective == enabled {
                 return Ok(());
@@ -7754,6 +8014,7 @@ impl AppRuntime {
                     .ensure_idle(&state)
                     .map_err(|_| AGENT_BUSY_ERROR.to_owned())?;
             }
+            state.check_display_owner(&runtime)?;
             // Validate before writing anything.
             if agent_id != DEFAULT_AGENT_ID && runtime.custom_primary_agent(agent_id).is_none() {
                 if runtime
@@ -7867,6 +8128,7 @@ impl AppRuntime {
                     .map_err(|_| "Finish the running turn before switching models.".to_owned())?;
             }
             if let Some(runtime) = &state.runtime {
+                state.check_display_owner(runtime)?;
                 // T65: picking the model that is already shown is a no-op only
                 // for Build; with a custom agent active a model pick resets to
                 // Build so the chosen chat model really takes effect.
@@ -7887,7 +8149,15 @@ impl AppRuntime {
             };
             self.begin_scoped_idle_transition(&[], busy).await?;
         } else {
-            self.begin_transition().await?;
+            self.begin_checked_transition(|state| {
+                let runtime = state
+                    .runtime
+                    .as_deref()
+                    .ok_or_else(|| state.unavailable_error())?;
+                state.check_display_owner(runtime)?;
+                Ok(((), true))
+            })
+            .await?;
         }
         let mut rollback = None;
         let result: Result<(), String> = async {
@@ -7895,6 +8165,7 @@ impl AppRuntime {
             let mode = {
                 let state = self.inner.lock().await;
                 require_primary(state.session.as_ref())?;
+                state.check_display_owner(&runtime)?;
                 if let Some(expected) = &target {
                     expected.check(&state, &runtime)?;
                     expected.ensure_idle(&state)
@@ -8633,14 +8904,20 @@ impl AppRuntime {
         // T86: reload the skill files for the menu so saves/deletes are visible
         // at once (even while a displayed turn is running). The tolerant
         // manager skips malformed/symlinked files with notices instead of
-        // failing the menu; a listing failure falls back to the skills loaded
-        // with the runtime.
-        let live_skills = match load_custom_skill_manager(&runtime.loaded.paths) {
-            Ok(loaded) => loaded.skills,
-            Err(_) => runtime.loaded.skills.clone(),
-        };
+        // failing the menu. Never revive a deleted or disabled skill from
+        // startup if its directory becomes unreadable.
+        let live_skills = load_custom_skill_manager(&runtime.loaded.paths)
+            .map(|loaded| loaded.skills)
+            .unwrap_or_default();
         let skills = live_skills
             .values()
+            .filter(|skill| {
+                !opencode_tools::skill::skill_denied(
+                    runtime.permission_requester.as_ref(),
+                    &skill.id,
+                    &skill.path,
+                )
+            })
             .map(|skill| ComposerSkill {
                 id: skill.id.clone(),
                 name: skill.name.clone(),
@@ -9163,7 +9440,7 @@ impl AppRuntime {
             ),
             None => None,
         };
-        let (runtime, target, displayed) = {
+        let (runtime, owner, displayed) = {
             let mut state = self.inner.lock().await;
             if state.retired {
                 return Err("the TruongCode runtime has been shut down".to_owned());
@@ -9201,22 +9478,14 @@ impl AppRuntime {
                     SnapshotDirection::Redo => "no active session to redo".to_owned(),
                 })?;
             require_primary(state.session.as_ref())?;
+            let owner = state.local_owner(&runtime, target)?;
             state.transitioning = true;
-            (runtime, target, state.session.as_ref().map(|row| row.id))
+            (runtime, owner, state.session.as_ref().map(|row| row.id))
         };
         let result =
             async {
-                let session = runtime
-                    .repository
-                    .get_session(target)
-                    .map_err(|error| format!("failed to load session `{target}`: {error}"))?
-                    .ok_or_else(|| format!("session `{target}` was not found"))?;
-                if session.workspace_path != runtime.workspace_key {
-                    return Err(format!(
-                        "session `{target}` belongs to a different workspace (`{}`)",
-                        session.workspace_path
-                    ));
-                }
+                let session = owner.read(&runtime)?;
+                let target = session.id;
                 verify_worker_history(&runtime, displayed, &session)?;
                 let outcome =
                     match direction {
@@ -9459,6 +9728,20 @@ impl AppRuntime {
                 sessions,
             )
         };
+        let (session, messages, stale) = match session {
+            Some(expected) => match task_replay::visible(&runtime, &expected)? {
+                Some(mut prepared) => {
+                    // Mode changes reach the live runner before the next
+                    // persisted turn. Keep that selection on refresh.
+                    prepared.session.mode = expected.mode;
+                    (Some(prepared.session), prepared.messages, false)
+                }
+                // Keep the current local selection and preferences available
+                // for recovery, without exposing any replacement transcript.
+                None => (Some(expected), Vec::new(), true),
+            },
+            None => (None, Vec::new(), false),
+        };
         // T65: report the effective model/effort/variants of the selected agent
         // (custom primary override, else the chat model) plus the selectable
         // custom primary agents and the current agent id.
@@ -9467,6 +9750,9 @@ impl AppRuntime {
             effective_model_view(&runtime, &agent, session.as_ref());
         let reasoning_effort = draft_effort.unwrap_or(reasoning_effort);
         let mut warnings = mcp_warnings(&runtime);
+        if stale {
+            warnings.push(DISPLAY_CHANGED.to_owned());
+        }
         warnings.extend(custom_agent_model_warnings(&runtime));
         if let Some(notice) = model.retirement_notice() {
             warnings.push(notice);
@@ -9489,18 +9775,6 @@ impl AppRuntime {
                 effort.as_str()
             ));
         }
-        let messages = match &session {
-            Some(session) => runtime
-                .repository
-                .load_messages(session.id)
-                .map_err(|error| {
-                    format!(
-                        "failed to load messages for session `{}`: {error}",
-                        session.id
-                    )
-                })?,
-            None => Vec::new(),
-        };
         let snapshot = WorkspaceSnapshot {
             proposed_move: None,
             context_policy: policy,
@@ -9525,7 +9799,7 @@ impl AppRuntime {
                 dto
             }),
             sessions,
-            messages: task_replay::visible(&runtime, session.as_ref().map(|s| s.id), &messages),
+            messages,
             models: models(&runtime),
             warnings,
         };
@@ -9729,6 +10003,17 @@ impl AppRuntime {
         {
             return Err(busy_error.to_owned());
         }
+        if let Some(row) = state
+            .session
+            .as_ref()
+            .filter(|row| target_ids.contains(&row.id))
+        {
+            let runtime = state
+                .runtime
+                .as_deref()
+                .ok_or_else(|| state.unavailable_error())?;
+            SessionOwner::capture(row).read(runtime)?;
+        }
         state.transitioning = true;
         Ok(())
     }
@@ -9756,6 +10041,7 @@ impl AppRuntime {
         if state.workspace_turn_busy(&runtime, &runtime.workspace_key) {
             return Err(busy_error.to_owned());
         }
+        state.check_display_owner(&runtime)?;
         state.transitioning = true;
         Ok(())
     }
@@ -10256,6 +10542,23 @@ impl AppRuntime {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) async fn after_next_turn_build(&self, hook: impl FnOnce() + Send + Sync + 'static) {
+        self.inner.lock().await.after_turn_build = Some(Box::new(hook));
+    }
+
+    /// Simulate remembering a prior incarnation of the same UUID and path.
+    #[cfg(test)]
+    pub(crate) async fn remember_previous_creation(&self) {
+        let mut state = self.inner.lock().await;
+        let displayed = state.session.as_mut().expect("displayed chat");
+        displayed.created_at = displayed.created_at.saturating_sub(1);
+        let owner = SessionOwner::capture(displayed);
+        if let Some(active) = state.running.get_mut(&owner.id) {
+            active.owner = owner;
+        }
+    }
+
     /// Hold completion handling while a test queues a batch of real shell
     /// exits. The shell supervisors publish their notices independently.
     #[cfg(test)]
@@ -10515,7 +10818,12 @@ async fn build_runtime(
         runtime_options = runtime_options.with_model(model);
     }
     if let Some(paths) = &options.paths {
-        runtime_options = runtime_options.with_paths(relocated_paths(paths, workspace_root));
+        // Bind injected configuration to the same workspace identity on
+        // first load and after edits. Otherwise a root alias (/var on macOS)
+        // can change the path used for a skill's read rules after a toggle.
+        runtime_options.workspace_root = canonicalize_workspace(workspace_root)?;
+        let anchored = relocated_paths(paths, &runtime_options.workspace_root);
+        runtime_options = runtime_options.with_paths(anchored);
     }
     if let Some(state_root) = &options.state_root {
         runtime_options = runtime_options.with_state_root(state_root.clone());

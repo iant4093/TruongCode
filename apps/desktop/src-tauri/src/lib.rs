@@ -532,6 +532,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             set_format_on_edit,
             set_openai_decisions,
             commands::set_local_feature,
+            commands::set_compatible_skills,
             commands::preview_opencode_settings,
             commands::apply_opencode_settings,
             commands::set_compaction,

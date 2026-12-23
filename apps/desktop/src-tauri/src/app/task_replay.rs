@@ -1,20 +1,32 @@
 //! Project the last successful plan for the visible chat only. Full session
 //! exports still use the original messages. No read mutates stored history.
-use crate::dto::MessageDto;
+use super::PreparedDisplay;
+use crate::dto::{MessageDto, RecordingPreview};
 use opencode_core::agent::{
     latest_todo_arguments, parse_todo_list, todo_text_is_safe, TODO_SECTION_HEADING,
 };
-use opencode_core::{Message, MessagePart};
+use opencode_core::MessagePart;
+use opencode_storage::repository::SessionRecord;
 use opencode_tui::runtime::Runtime;
 use serde_json::{json, Value};
-use uuid::Uuid;
 
 pub(super) fn visible(
     runtime: &Runtime,
-    session: Option<Uuid>,
-    messages: &[Message],
-) -> Vec<MessageDto> {
-    let last = session.and_then(|id| latest_todo_arguments(messages, id));
+    expected: &SessionRecord,
+) -> Result<Option<PreparedDisplay>, String> {
+    if expected.workspace_path != runtime.workspace_key {
+        return Ok(None);
+    }
+    let Some(projection) = runtime
+        .repository
+        .project_timeline(expected, RecordingPreview::new)
+        .map_err(|_| "Could not load the chat history.".to_owned())?
+    else {
+        return Ok(None);
+    };
+    // The repository lock is released before consulting the task guard.
+    let messages = projection.messages();
+    let last = latest_todo_arguments(messages, expected.id);
     // Avoid credential-store reads entirely on chats without a matched plan.
     let mut safe = last.and_then(|args| {
         let mut rows = parse_todo_list(args).ok()?;
@@ -32,10 +44,14 @@ pub(super) fn visible(
     });
 
     let marker = format!("\n\n{TODO_SECTION_HEADING}\n- [");
-    messages
+    let rendered = messages
         .iter()
-        .map(|source| {
-            let mut message = MessageDto::history(source);
+        .enumerate()
+        .map(|(index, source)| {
+            let mut message = match projection.previews(index) {
+                Some(previews) => MessageDto::with_previews(source, previews),
+                None => MessageDto::history(source),
+            };
             // Compare identity to the original part, not its content or an ID
             // which a user can import more than once. public_parts skips private
             // provider replay items, just as MessageDto::history does.
@@ -72,5 +88,9 @@ pub(super) fn visible(
             }
             message
         })
-        .collect()
+        .collect();
+    Ok(Some(PreparedDisplay {
+        session: projection.session,
+        messages: rendered,
+    }))
 }

@@ -164,6 +164,7 @@ fn skill(root: &Path, id: &str, name: &str, description: Option<&str>, body: &st
         id: id.to_owned(),
         name: name.to_owned(),
         description: description.map(str::to_owned),
+        autoinvoke: true,
         body: body.to_owned(),
         path: root.join(id).join("SKILL.md"),
         scope: SkillScope::Project,
@@ -800,4 +801,202 @@ async fn skill_pages_reject_denied_stale_foreign_and_malformed_cursors() {
             Err(ToolError::InvalidInput(_))
         ));
     }
+}
+
+fn populated_skill(root: &Path) -> SkillInfo {
+    let skill = skill(root, "notes", "Notes", None, "Instructions");
+    std::fs::create_dir_all(skill.path.parent().unwrap().join("refs")).unwrap();
+    std::fs::write(&skill.path, "private manifest").unwrap();
+    skill
+}
+
+#[tokio::test]
+async fn project_skill_file_sample_is_explicit_sorted_scoped_and_name_only() {
+    let temp = TempDir::new().unwrap();
+    let mut project = populated_skill(temp.path());
+    let folder = project.path.parent().unwrap();
+    for path in [
+        "refs/quick & clean.md",
+        "run.sh",
+        ".hidden",
+        "credentials.txt",
+        "auth.toml",
+        "refs/.env",
+        "refs/SKILL.md",
+        "refs/do-not-list.txt",
+        "refs/skipped.txt",
+    ] {
+        std::fs::write(folder.join(path), "private body").unwrap();
+    }
+    std::fs::write(folder.join(".gitignore"), "refs/skipped.txt\n").unwrap();
+    struct Scoped;
+    #[async_trait]
+    impl PermissionRequester for Scoped {
+        fn is_explicitly_denied(&self, action: PermissionAction, target: &str) -> bool {
+            action == PermissionAction::Read && target.ends_with("/do-not-list.txt")
+        }
+        async fn request(
+            &self,
+            _: PermissionRequest,
+        ) -> Result<PermissionDecision, PermissionError> {
+            Ok(PermissionDecision::Allow)
+        }
+    }
+    let tool = SkillTool::new([project.clone()]);
+    let (mut ctx, requests) = allow_context(&temp);
+    ctx.working_dir = folder.join("refs");
+    let plain = tool.execute(json!({"id":"notes"}), &ctx).await.unwrap();
+    assert!(!plain.content.contains("run.sh"));
+    assert_eq!(requests.recorded().len(), 1);
+    let args = json!({"id":"notes","files":true});
+    let schema = tool.definition();
+    assert_eq!(schema.parameters["properties"]["files"]["type"], "boolean");
+    let allowed = tool.execute(args.clone(), &ctx).await.unwrap();
+    assert!(allowed
+        .content
+        .contains("<file>refs/do-not-list.txt</file>"));
+    let requests = requests.recorded();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1].target, "skill:notes");
+    assert_eq!(requests[2].action, PermissionAction::Read);
+    assert_eq!(requests[2].target, opencode_core::normalize_path(folder));
+    ctx.permission_requester = Arc::new(Scoped);
+    let filtered = tool.execute(args.clone(), &ctx).await.unwrap();
+    assert!(
+        filtered.content.contains(
+            "<skill_files><file>refs/quick &amp; clean.md</file><file>run.sh</file></skill_files>"
+        ),
+        "{}",
+        filtered.content
+    );
+    assert!(!filtered.content.contains("private"));
+    assert!(!filtered.metadata.to_string().contains("run.sh"));
+    project.scope = SkillScope::Global;
+    let global = SkillTool::new([project]);
+    assert!(!global
+        .execute(args, &ctx)
+        .await
+        .unwrap()
+        .content
+        .contains("<skill_files>"));
+}
+
+#[tokio::test]
+async fn skill_sample_honors_secondary_permission_cancellation_and_page_bounds() {
+    struct DenyFolder;
+    #[async_trait]
+    impl PermissionRequester for DenyFolder {
+        async fn request(
+            &self,
+            request: PermissionRequest,
+        ) -> Result<PermissionDecision, PermissionError> {
+            Ok(if request.target == "skill:notes" {
+                PermissionDecision::Allow
+            } else {
+                PermissionDecision::Deny
+            })
+        }
+    }
+    let temp = TempDir::new().unwrap();
+    let mut project = populated_skill(temp.path());
+    for i in 0..29 {
+        std::fs::write(
+            project.path.parent().unwrap().join(format!("{i:02}.txt")),
+            "private",
+        )
+        .unwrap();
+    }
+    project.body = "instructions\n".repeat(300);
+    let tool = SkillTool::new([project]);
+    let (mut ctx, requests) = allow_context(&temp);
+    let args = json!({"id":"notes","files":true});
+    let first = tool.execute(args.clone(), &ctx).await.unwrap();
+    assert_eq!(first.content.matches("<file>").count(), 10);
+    assert!(first.content.contains("<file>00.txt</file>"));
+    assert!(!first.content.contains("<file>10.txt</file>"));
+    assert!(first.truncated && first.content.lines().count() <= 200);
+    assert!(first.content.contains("cursor="));
+    let second = tool
+        .execute(
+            json!({"id":"notes","files":true,"cursor":first.metadata["next_cursor"]}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!second.truncated && !second.content.contains("skill_files"));
+    assert_eq!(requests.recorded().len(), 3);
+    ctx.permission_requester = Arc::new(DenyFolder);
+    assert!(matches!(
+        tool.execute(args.clone(), &ctx).await,
+        Err(ToolError::PermissionDenied { .. })
+    ));
+    ctx.cancel.cancel();
+    assert!(matches!(
+        tool.execute(args, &ctx).await,
+        Err(ToolError::Cancelled)
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn file_sample_rejects_links_swapped_directories_and_outside_registries() {
+    use std::os::unix::fs::symlink;
+    let temp = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let first = populated_skill(temp.path());
+    let foreign = populated_skill(outside.path());
+    let root = first.path.parent().unwrap().to_path_buf();
+    std::fs::write(outside.path().join("outside.txt"), "never").unwrap();
+    symlink(outside.path(), root.join("elsewhere")).unwrap();
+    symlink(outside.path().join("outside.txt"), root.join("outside.txt")).unwrap();
+    let (mut ctx, _) = allow_context(&temp);
+    let args = json!({"id":"notes","files":true});
+    let tool = SkillTool::new([first]);
+    let sample = tool.execute(args.clone(), &ctx).await.unwrap();
+    assert!(sample.content.contains("<skill_files></skill_files>"));
+    let untrusted = SkillTool::new([foreign]);
+    assert!(matches!(
+        untrusted.execute(args.clone(), &ctx).await,
+        Err(ToolError::InvalidInput(_))
+    ));
+    struct Swap(PathBuf);
+    #[async_trait]
+    impl PermissionRequester for Swap {
+        async fn request(
+            &self,
+            request: PermissionRequest,
+        ) -> Result<PermissionDecision, PermissionError> {
+            if request.target != "skill:notes" {
+                std::fs::rename(&self.0, self.0.with_extension("previous")).unwrap();
+                std::fs::create_dir(&self.0).unwrap();
+                std::fs::write(self.0.join("SKILL.md"), "replaced").unwrap();
+                std::fs::write(self.0.join("private.csv"), "secret").unwrap();
+            }
+            Ok(PermissionDecision::Allow)
+        }
+    }
+    ctx.permission_requester = Arc::new(Swap(root));
+    let err = tool.execute(args, &ctx).await.unwrap_err();
+    assert!(matches!(err, ToolError::InvalidInput(_)));
+    assert!(!err.to_string().contains("private.csv"));
+}
+
+#[tokio::test]
+async fn standalone_skill_does_not_offer_its_neighbors_or_request_their_directory() {
+    let temp = TempDir::new().unwrap();
+    let mut project = populated_skill(temp.path());
+    project.path = temp.path().join("notes.md");
+    std::fs::write(&project.path, "Standalone").unwrap();
+    std::fs::write(temp.path().join("other.md"), "Other body").unwrap();
+    let tool = SkillTool::new([project]);
+    let (ctx, requests) = allow_context(&temp);
+    let result = tool
+        .execute(json!({"id":"notes","files":true}), &ctx)
+        .await
+        .unwrap();
+    assert!(result.content.contains("Instructions"));
+    assert!(!result.content.contains("<skill_files>"));
+    assert!(!result.content.contains("other.md"));
+    assert_eq!(requests.recorded().len(), 1);
+    assert_eq!(requests.recorded()[0].target, "skill:notes");
 }

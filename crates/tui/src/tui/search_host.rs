@@ -247,7 +247,7 @@ impl Host {
                 .is_ok_and(|rows| rows == [(session, row.workspace_path, row.created_at)])
     }
 
-    fn directory_policy(&self) -> impl FnOnce() -> bool + Send + 'static {
+    pub(super) fn directory_policy(&self) -> impl FnOnce() -> bool + Send + 'static {
         let paths = self.runtime.loaded.paths.clone();
         let rules = self.runtime.loaded.config.permission_rules().to_vec();
         move || {

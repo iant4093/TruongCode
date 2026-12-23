@@ -18,6 +18,7 @@
 // Storage is defensive: a missing/corrupt/partial value falls back field by
 // field, and a failing storage backend never breaks the app.
 
+import { COMPACT, timelineDetail, type TimelineDetail } from './timelineDetail';
 import type { ModelDto } from '../contract';
 import { normalizePresets, type ModelPreset } from './modelPresets';
 import { normalizeTextRendering, resolveTextRendering, type TextRendering } from './textRendering';
@@ -109,7 +110,7 @@ export type FollowUpBehavior = 'steer' | 'queue';
  */
 export type QuestionSubmitKey = 'enter' | 'modEnter';
 
-export interface UiPreferences {
+export interface UiPreferences extends TimelineDetail {
   /** Enable browser spellcheck on the composer textarea (default ON). */
   spellcheck: boolean;
   /**
@@ -224,6 +225,7 @@ export const DEFAULT_PREFERENCES: UiPreferences = {
   autoAcceptPermissions: false,
   followUpBehavior: 'steer',
   questionSubmitKey: 'enter',
+  ...COMPACT,
   timelineWidth: 'comfortable',
   wrapCodeBlocks: false,
   wrapFileLines: false,
@@ -473,6 +475,7 @@ export function parsePreferences(raw: unknown, isMac = detectMacForPreferences()
     questionSubmitKey: submitKeyOk
       ? (raw.questionSubmitKey as QuestionSubmitKey)
       : DEFAULT_PREFERENCES.questionSubmitKey,
+    ...timelineDetail(raw),
     timelineWidth: TIMELINE_WIDTH_OPTIONS.find(([id]) => id === raw.timelineWidth)?.[0]
       ?? DEFAULT_PREFERENCES.timelineWidth,
     wrapCodeBlocks: boolOr(raw.wrapCodeBlocks, DEFAULT_PREFERENCES.wrapCodeBlocks),
@@ -844,16 +847,18 @@ export function filterVisibleModels<T extends Pick<ModelDto, 'id'>>(
   hidden: readonly string[],
 ): T[] {
   if (hidden.length === 0) return models.slice();
-  return models.filter((model) => !hidden.includes(model.id));
+  const ids = new Set(hidden);
+  return models.filter((model) => !ids.has(model.id));
 }
 
 /** Visible/total counts for the Models settings header. */
 export function modelVisibilityCounts(
   models: readonly Pick<ModelDto, 'id'>[],
-  hidden: readonly string[],
+  hidden: readonly string[] | ReadonlySet<string>,
 ): { visible: number; hidden: number; total: number } {
+  const ids = 'has' in hidden ? hidden : new Set(hidden);
   const hiddenKnown = models.reduce(
-    (count, model) => count + (hidden.includes(model.id) ? 1 : 0),
+    (count, model) => count + (ids.has(model.id) ? 1 : 0),
     0,
   );
   return { visible: models.length - hiddenKnown, hidden: hiddenKnown, total: models.length };
@@ -893,12 +898,11 @@ export interface ProviderVisibilitySummary {
 }
 
 /**
- * Visible/hidden/total counts for one provider group. The counts always cover
- * every model of the provider (independent of the Models page search filter).
+ * Visible/hidden/total counts for the exact group or subset being changed.
  */
 export function providerVisibilitySummary(
   models: readonly Pick<ModelDto, 'id'>[],
-  hidden: readonly string[],
+  hidden: readonly string[] | ReadonlySet<string>,
 ): ProviderVisibilitySummary {
   const counts = modelVisibilityCounts(models, hidden);
   return {
@@ -909,11 +913,8 @@ export function providerVisibilitySummary(
 }
 
 /**
- * Show or hide every model of one provider at once; returns a new hidden-id
- * array. Showing strips the provider's ids from `hidden`; hiding adds them.
- * Unrelated hidden ids (other providers, unknown ids) are kept and duplicates
- * are collapsed. The Models page applies this to the provider's whole catalog
- * group, not only the rows currently matching a search query.
+ * Set visibility for the supplied IDs in one preference write. Preserve all
+ * other IDs, including hidden nonmatches and temporarily unavailable routes.
  */
 export function setProviderModelsVisible(
   hidden: readonly string[],

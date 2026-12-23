@@ -47,6 +47,13 @@ pub(crate) fn load(
     session_id: Uuid,
 ) -> Result<Option<NativeCheckpoint>, AgentError> {
     let db = repository.lock().map_err(|_| unavailable())?;
+    load_on(&db, session_id)
+}
+
+pub(crate) fn load_on(
+    db: &Connection,
+    session_id: Uuid,
+) -> Result<Option<NativeCheckpoint>, AgentError> {
     if !db
         .table_exists(None, "session_native_context")
         .map_err(|_| unavailable())?
@@ -78,9 +85,21 @@ pub(crate) fn save(
     repository: &SqliteRepository,
     row: &NativeCheckpoint,
 ) -> Result<(), AgentError> {
-    let bytes = row.bounded_json().ok_or_else(unavailable)?;
-    let boundary = row.boundary;
+    let bytes = encode(row)?;
     let db = repository.lock().map_err(|_| unavailable())?;
+    save_on(&db, row, &bytes)
+}
+
+pub(crate) fn encode(row: &NativeCheckpoint) -> Result<Vec<u8>, AgentError> {
+    row.bounded_json().ok_or_else(unavailable)
+}
+
+pub(crate) fn save_on(
+    db: &Connection,
+    row: &NativeCheckpoint,
+    bytes: &[u8],
+) -> Result<(), AgentError> {
+    let boundary = row.boundary;
     // A single conditional upsert never revives a deleted session or replaces
     // a newer checkpoint with one prepared against an old tail.
     let written=db.execute(
@@ -102,6 +121,10 @@ pub(crate) fn discard(
     id: Uuid,
 ) -> Result<(), AgentError> {
     let db = repository.lock().map_err(|_| unavailable())?;
+    discard_on(&db, session_id, id)
+}
+
+pub(crate) fn discard_on(db: &Connection, session_id: Uuid, id: Uuid) -> Result<(), AgentError> {
     db.execute(
         "DELETE FROM session_native_context WHERE session_id=?1 AND generation=?2",
         params![session_id.to_string(), id.to_string()],

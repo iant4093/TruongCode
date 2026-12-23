@@ -8,6 +8,7 @@ import type { ComponentProps } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CommandsPanel } from '../components/CommandsPanel';
+import { COMMAND_MODEL_MAX_CHARS, commandModelFormatError } from '../lib/commands';
 import type {
   CustomAgentSetting,
   CustomCommandInput,
@@ -715,6 +716,34 @@ describe('CommandsPanel — command execution fields (T91)', () => {
         .map((element) => element.getAttribute('title') ?? '')
         .join(' | '),
     ).toContain('subagent-only');
+  });
+
+  it('uses exact catalog release routes once and disables only choices rejected by the command validator', async () => {
+    const release = { name: 'Lumen 5', released: '2026-04-03' };
+    const route = 'r'.repeat(COMMAND_MODEL_MAX_CHARS);
+    const { onSave } = renderPanel({ models: [
+      { ...models[0], id: route, release },
+      { ...models[0], id: route + 'z', release },
+      { ...models[1], id: route, release: { ...release, name: 'Shadow' } },
+      { ...models[1], id: '~vendor/family:free', release },
+    ] });
+    await act(async () => { button(container, 'New command')?.click(); });
+    await fillRequired();
+    const field = selectField(container, 'command-model');
+    expect(optionValues(field)).toEqual(['', route, route + 'z', '~vendor/family:free']);
+    expect(field.textContent).not.toContain('Shadow');
+    expect(field.options[1].textContent).toBe(release.name + ' · ' + route);
+    expect(field.options[1].disabled).toBe(false);
+    expect(field.options[2].disabled).toBe(true);
+    expect(field.options[2].title).toBe(commandModelFormatError(route + 'z'));
+    expect(field.options[2].textContent).toContain(commandModelFormatError(route + 'z'));
+    await act(async () => choose(field, '~vendor/family:free'));
+    expect(field.title).toBe('~vendor/family:free');
+    expect(container.querySelector('#command-model-help')?.textContent).toContain('Lumen 5 · ~vendor/family:free');
+    await act(async () => {
+      container.querySelector('form.commands-form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(onSave).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ model: '~vendor/family:free' }));
   });
 
   it('creates a command with Agent, provider-grouped Model and save payload; subtask toggles agent options', async () => {

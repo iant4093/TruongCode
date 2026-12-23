@@ -150,12 +150,14 @@ import {
   type GoalApproval,
   type GoalPreview,
   type SendPromptResult,
+  type QueueTarget,
   sendPromptToSession,
   setAgent,
   setAutoResume,
   setFormatOnEdit,
   setLocalArtifacts,
   setOpenaiDecisions,
+  setCompatibleSkills,
   setLocalFeature,
   setSessionControl,
   setCloseToTray,
@@ -403,6 +405,7 @@ import {
 import { indexSessionTabs, type SessionPreviewTab } from './components/SessionTabPreview';
 import { SESSION_MENU_ID, SessionMenu } from './components/SessionMenu';
 import { firstModelChoices } from './lib/modelSearch';
+import { modelName } from './lib/modelLabel';
 import { sameCompaction, validCompaction } from './lib/compactionSettings';
 import type { CompactionResult } from './components/CompactionCard';
 import type { SettingHit } from './lib/settingsSearch';
@@ -414,6 +417,7 @@ import { SidebarRail } from './components/SidebarRail';
 import { useSidebarPeek } from './lib/sidebarPeek';
 import { TopTabsBar } from './components/TopTabsBar';
 import { TurnCard } from './components/TurnCard';
+import { timelineDetail } from './lib/timelineDetail';
 import { useMcpAppViews } from './lib/mcpAppViews';
 import {
   WindowsCaptionButtons,
@@ -599,6 +603,8 @@ import {
 } from './lib/tabs';
 import {
   generalModelLabel,
+  reviewedModelGroup,
+  type ModelGroupReview,
   permissionEffectLabel,
   permissionLabel,
   subagentModelLabel,
@@ -653,7 +659,6 @@ import {
   type SaveShortcuts,
   setProviderModelsVisible,
   toggleFavouriteModel,
-  toggleHiddenModel,
   type UiPreferences,
 } from './lib/preferences';
 import {
@@ -713,7 +718,11 @@ import {
   NEW_THREAD_QUEUE_KEY,
   classifySteerFailure,
   clearQueuedPrompts,
+  displayedQueueTarget,
   enqueuePrompt,
+  hiddenQueueTarget,
+  queueTarget,
+  sameQueueTarget,
   loadQueueStore,
   migrateNewThreadQueue,
   moveQueuedPrompt,
@@ -943,6 +952,7 @@ type Phase = 'loading' | 'setup' | 'ready';
 type ToastKind = NoticeKind;
 
 interface ToastAction {
+  queueReview?: true;
   windowUndo?: boolean;
   archive?: boolean;
   label: string;
@@ -1082,6 +1092,7 @@ interface AppState {
   toolOptInPending: boolean;
   decisionsError: string | null;
   localFeatureError: string | null;
+  compatibleSkillsError: string | null;
   sessionControlError: string | null;
   artifactsError: string | null;
   autoResumeError: string | null;
@@ -1941,6 +1952,7 @@ function initialAppState(): AppState {
     toolOptInPending: false,
     decisionsError: null,
     localFeatureError: null,
+    compatibleSkillsError: null,
     sessionControlError: null,
     artifactsError: null,
     autoResumeError: null,
@@ -2493,6 +2505,7 @@ export function App() {
         sameSetupDraft(previous, next.board);
       next = {
         ...next, composerOwner: previous.composerOwner + 1, attachmentRead: null,
+        toasts: next.toasts.filter((toast) => !toast.action?.queueReview),
         pendingAttachments: keep ? next.pendingAttachments : [], quotes: keep ? next.quotes : [], worktreeMenuAnchor: null,
         renameOpen: false, renameTarget: null, renameSuggest: false, renameBusy: false,
       };
@@ -2868,7 +2881,7 @@ export function App() {
    * was in flight, and a held-queue flag onto that session's keys so nothing
    * bleeds between threads. Returns how many queued prompts were migrated.
    */
-  function migrateNewThreadData(sessionId: string): number {
+  function migrateNewThreadData(sessionId: string, destination?: QueueTarget): number {
     const current = ref.current;
     const toDraftKey = draftStorageKey(sessionId);
     const newDraftKey = draftStorageKey(null);
@@ -2890,7 +2903,7 @@ export function App() {
       saveDrafts(withoutPending(movedDraft));
       setDraftsRevision((revision) => revision + 1);
     }
-    const migrated = migrateNewThreadQueue(queuesRef.current, sessionId);
+    const migrated = migrateNewThreadQueue(queuesRef.current, sessionId, destination);
     if (migrated.store !== queuesRef.current) commitQueues(migrated.store);
     if (heldQueuesRef.current.delete(NEW_THREAD_QUEUE_KEY)) {
       heldQueuesRef.current.add(queueStorageKey(sessionId));
@@ -2972,6 +2985,7 @@ export function App() {
         void resync();
         return { ...result, migrated: 0, confirmed: false };
       }
+      const destination = queueTarget(first.workspace, id, result.created_session_at ?? goal?.createdAt);
       if (first.replaced) {
         if (first.mode && ref.current.accessModes[id] === undefined) applyAccessMode(id, first.mode);
         // A later send reply may adopt only its own unchanged parked draft.
@@ -2982,7 +2996,7 @@ export function App() {
           if (parked.text) persistDraftForSession(id, parked.text);
           if (parked.queue) {
             const previous = queuesRef.current;
-            const moved = migrateNewThreadQueue(projectPending(previous, parked.queue), id);
+            const moved = migrateNewThreadQueue(projectPending(previous, parked.queue), id, destination);
             commitQueues(projectPending(moved.store, previous.new));
           }
           rememberDraft({ text: undefined, choice: undefined, queue: undefined, access: undefined }, first.workspace);
@@ -3008,7 +3022,7 @@ export function App() {
         chatDocks: adoptDraftDock(s.chatDocks, first.workspace, id),
         sourceComments: adoptSourceComments(s.sourceComments, first.workspace, id),
       }));
-      const migrated = migrateNewThreadData(id);
+      const migrated = migrateNewThreadData(id, destination);
       void rememberCheckout(checkout, first.workspace);
       // Only the confirmed root's early stream may fill this turn. An early
       // permission was already shown and is never auto-approved retroactively.
@@ -3603,8 +3617,9 @@ export function App() {
   async function drainHiddenQueue(sessionId: string): Promise<void> {
     if (hiddenDrainInFlightRef.current.has(sessionId)) return;
     const bucket = queueStorageKey(sessionId);
-    if (heldQueuesRef.current.has(bucket)) return;
-    if (queueForSession(queuesRef.current, sessionId).length === 0) return;
+    if (heldQueuesRef.current.has(bucket) || drainingRef.current === bucket) return;
+    const item = queueForSession(queuesRef.current, sessionId)[0];
+    if (!item) return;
     hiddenDrainInFlightRef.current.add(sessionId);
     try {
       for (let attempt = 0; attempt < 15; attempt += 1) {
@@ -3616,15 +3631,28 @@ export function App() {
           workerParentId(ref.current.board, sessionId) !== null ||
           (cached && workerParentId(cached.board, sessionId) !== null)
         ) return;
-        const item = queueForSession(queuesRef.current, sessionId)[0];
-        if (item === undefined) return;
+        // A retry belongs only to the original head. Editing, moving or
+        // removing it must never submit its replacement behind the user.
+        if (queueForSession(queuesRef.current, sessionId)[0] !== item) return;
         if (holdQueuedLocalAction(item.text, sessionId)) return;
+        const target = hiddenQueueTarget(item, sessionId, ref.current.board, cached?.board);
+        if (!target) {
+          heldQueuesRef.current.add(bucket);
+          pushToast('warning', 'A background message is paused. Open that chat and review the queue before sending.');
+          return;
+        }
         try {
           // T91: carry the queued custom-command overrides (agent/model/
           // subtask) through the hidden-session send as well.
           const queuedOverrides = item.overrides ?? null;
-          const result = await sendPromptToSession(sessionId, item.text, queuedOverrides);
-          commitQueues(removeQueuedPrompt(queuesRef.current, sessionId, item.id));
+          const result = await sendPromptToSession(sessionId, item.text, queuedOverrides, target);
+          const latest = queueForSession(queuesRef.current, sessionId).find((entry) => entry.id === item.id);
+          if (latest === item) {
+            commitQueues(removeQueuedPrompt(queuesRef.current, sessionId, item.id));
+          } else if (latest) {
+            heldQueuesRef.current.add(bucket);
+            pushToast('warning', 'The original message was sent. The edited version is paused in the queue.');
+          }
           const nextHistory = recordPrompt(promptHistoryRef.current, item.text);
           promptHistoryRef.current = nextHistory;
           savePromptHistory(nextHistory);
@@ -3655,6 +3683,7 @@ export function App() {
             );
             return;
           }
+          heldQueuesRef.current.add(bucket);
           pushToast(
             'error',
             `Couldn’t send the queued follow-up: ${message} It’s still queued.`,
@@ -3667,6 +3696,43 @@ export function App() {
     }
   }
 
+  // A prior installation may have stored text without an exact destination.
+  // Never infer one on load, on edit or on turn completion. A deliberate
+  // Send next may review a single item for the currently displayed chat.
+  function offerQueueTransfer(item: QueuedPrompt, target: QueueTarget) {
+    const owner = ref.current.composerOwner;
+    const tab = ref.current.preferences.activeTabId;
+    const original = new WeakRef(item);
+    const id = target.kind === 'chat' ? target.sessionId : null;
+    for (const toast of ref.current.toasts) {
+      if (toast.action?.queueReview) dismissToast(toast.id);
+    }
+    const reason = item.target ? 'The original chat or project changed.' : 'This queued message has no verified destination.';
+    const question = id ? 'Send it to the current chat?' : 'Start a new chat with it in this project?';
+    const notice = pushToast('warning', reason + ' ' + question, {
+      duration: 15_000,
+      action: {
+        queueReview: true,
+        label: 'Send here',
+        ariaLabel: id ? 'Send the reviewed queued message to the current chat'
+          : 'Send the reviewed queued message in a new chat in this project',
+        onClick: () => {
+          const now = ref.current;
+          dismissToast(notice);
+          const head = queueForSession(queuesRef.current, id)[0];
+          if (!now.toasts.some((toast) => toast.id === notice) || !workbenchInputAvailable(now) ||
+              now.shellMode || owner !== now.composerOwner ||
+              tab !== now.preferences.activeTabId || !head || head !== original.deref() ||
+              !sameQueueTarget(target, displayedQueueTarget(now.board))) {
+            pushToast('warning', 'The chat or queue changed. Review the message again.');
+            return;
+          }
+          void sendQueuedPrompt(id, head, { auto: false, focus: true, reviewed: target });
+        },
+      },
+    });
+  }
+
   /**
    * Send one queued prompt to the active session. The item is removed
    * optimistically and restored at the head if `send_prompt` rejects (kept in
@@ -3677,9 +3743,9 @@ export function App() {
   async function sendQueuedPrompt(
     targetSessionId: string | null,
     item: QueuedPrompt,
-    options: { auto: boolean; focus?: boolean },
+    options: { auto: boolean; focus?: boolean; reviewed?: QueueTarget },
   ): Promise<void> {
-    if (drainingRef.current) return;
+    if (drainingRef.current || (targetSessionId && hiddenDrainInFlightRef.current.has(targetSessionId))) return;
     const cur = ref.current;
     if (cur.selection || cur.switchingEffort || workerParentId(cur.board) !== null) return;
     if (
@@ -3700,6 +3766,14 @@ export function App() {
     const current = queued.find((entry) => entry.id === item.id);
     if (current === undefined) return;
     if (holdQueuedLocalAction(current.text, targetSessionId)) return;
+    const target = displayedQueueTarget(cur.board);
+    if (!target || !sameQueueTarget(options.reviewed ?? current.target, target)) {
+      heldQueuesRef.current.add(expectedKey);
+      if (!target) pushToast('warning', 'Reopen the chat to review this queued message.');
+      else if (options.auto) pushToast('warning', 'A queued message is paused. Review it and choose Send next.');
+      else offerQueueTransfer(current, target);
+      return;
+    }
     clearFast();
     drainingRef.current = expectedKey;
     try {
@@ -3759,7 +3833,7 @@ export function App() {
           ...(options.focus ? { focusSignal: s.focusSignal + 1 } : null),
         }));
         try {
-          const result = await sendDisplayed(before.board, current.text, undefined, queuedOverrides);
+          const result = await sendDisplayed(before.board, current.text, undefined, queuedOverrides, null, target);
           const nextHistory = recordPrompt(promptHistoryRef.current, current.text);
           promptHistoryRef.current = nextHistory;
           savePromptHistory(nextHistory);
@@ -3795,7 +3869,7 @@ export function App() {
         ...(options.focus ? { focusSignal: s.focusSignal + 1 } : null),
       }));
       try {
-        const result = await sendDisplayed(before.board, current.text, undefined, queuedOverrides);
+        const result = await sendDisplayed(before.board, current.text, undefined, queuedOverrides, null, target);
         // Prompt history records prompts when they are actually sent, never
         // when they are merely queued.
         const nextHistory = recordPrompt(promptHistoryRef.current, current.text);
@@ -3924,7 +3998,13 @@ export function App() {
     // T91: a typed custom command keeps its per-invocation overrides with the
     // queued item (agent/model/subtask/title); ordinary prompts pass null.
     const overrides = expanded?.overrides ?? null;
+    const target = displayedQueueTarget(cur.board);
+    if (!target || !sameQueueTarget(target, displayedQueueTarget(now))) {
+      pushToast('warning', 'The chat changed. Reopen it before queuing a message.');
+      return;
+    }
     const result = enqueuePrompt(queuesRef.current, sessionId, expanded?.text ?? cur.draft, {
+      target,
       quotes: cur.quotes,
       now: Date.now(),
       overrides,
@@ -4930,14 +5010,17 @@ export function App() {
       const overview = await getSettingsOverview();
       if (seq !== settingsSeqRef.current) return;
       update((s) =>
-        s.phase === 'ready'
-          ? { ...s, settingsWorkspace: workspace, settingsOverview: overview, settingsLoading: false, settingsError: null }
+        s.phase === 'ready' && s.board.workspacePath === workspace
+          ? {
+            ...s, settingsWorkspace: workspace, settingsOverview: overview, settingsLoading: false,
+            settingsError: null, compatibleSkillsError: null,
+          }
           : s,
       );
     } catch (reason) {
       if (seq !== settingsSeqRef.current) return;
       update((s) =>
-        s.phase === 'ready'
+        s.phase === 'ready' && s.board.workspacePath === workspace
           ? { ...s, settingsLoading: false, settingsError: describeError(reason) }
           : s,
       );
@@ -5163,14 +5246,35 @@ export function App() {
     return title && title.length > 0 ? title : 'Untitled session';
   }
 
-  function handleToggleModelVisibility(modelId: string) {
-    updatePreferences({
-      hiddenModels: toggleHiddenModel(ref.current.preferences.hiddenModels, modelId),
-    });
+  // Visibility only changes this profile's picker. Use the reviewed catalog,
+  // never the new owner of a route after setup or a workspace transition.
+  function canChangeVisibility() {
+    const cur = ref.current;
+    return cur.view === 'settings' && cur.settingsTab === 'models' &&
+      cur.board.workspacePath === board.workspacePath && cur.board.models === board.models &&
+      !cur.board.busy && !cur.compactionPending && !cur.titleModelPending && !cur.subagentModelPending &&
+      !cur.generalModelPending && !settingsActionLocked(cur);
+  }
+
+  function applyVisibility(ids: readonly string[], visible: boolean): boolean {
+    const hidden = ref.current.preferences.hiddenModels;
+    const current = new Set(hidden);
+    if (!ids.some((id) => current.has(id) === visible)) return false;
+    const hiddenModels = setProviderModelsVisible(hidden, ids, visible);
+    if (updatePreferences({ hiddenModels }, true)) return true;
+    pushToast('warning', 'Could not save model visibility. Try again.');
+    return false;
+  }
+
+  function handleToggleModelVisibility(modelId: string, providerId: string, visible: boolean) {
+    if (!canChangeVisibility() || !modelId || modelId !== modelId.trim() ||
+        ref.current.board.models.find((model) => model.id === modelId)?.provider !== providerId) return;
+    applyVisibility([modelId], visible);
   }
 
   function handleShowAllModels() {
-    updatePreferences({ hiddenModels: [] });
+    if (!canChangeVisibility()) return;
+    applyVisibility(firstModelChoices(board.models).map((model) => model.id), true);
   }
 
   /** Star/unstar a model in the searchable picker (persisted UI preference). */
@@ -5288,39 +5392,29 @@ export function App() {
     }
   }
 
-  // Settings → Models: show/hide every model of one provider in the composer
-  // picker. Pure frontend preference over the existing hidden-model ids; the
-  // active model label and the runtime catalog are untouched.
-  function handleSetProviderVisibility(providerId: string, visible: boolean) {
-    const cur = ref.current;
-    const modelIds = firstModelChoices(cur.board.models)
-      .filter((model) => model.provider === providerId)
-      .map((model) => model.id);
-    if (modelIds.length === 0) return;
-    updatePreferences({
-      hiddenModels: setProviderModelsVisible(
-        cur.preferences.hiddenModels,
-        modelIds,
-        visible,
-      ),
-    });
-    pushToast(
-      'success',
-      visible
-        ? `All ${modelIds.length} ${providerLabel(providerId)} models shown.`
-        : `All ${modelIds.length} ${providerLabel(providerId)} models hidden.`,
-    );
+  function handleSetProviderVisibility(providerId: string, visible: boolean, review: ModelGroupReview) {
+    if (!canChangeVisibility()) return;
+    const ids = reviewedModelGroup(ref.current.board.models, providerId, review);
+    if (!ids || !applyVisibility(ids, visible)) return;
+    const matching = review.query.trim() || review.price !== 'all' ? 'matching ' : '';
+    const count = ids.length + ' ' + matching + providerLabel(providerId) + (ids.length === 1 ? ' model' : ' models');
+    pushToast('success', count + (visible ? ' shown.' : ' hidden.'));
   }
 
   // The runtime can reload only while idle. Keep all switches at their
   // last confirmed values and serialize saves across these preferences.
-  async function saveToolOptIn(key: ToolOptIn, enabled: boolean) {
+  async function saveToolOptIn(
+    key: ToolOptIn, enabled: boolean, review?: { workspace: string; overview: SettingsOverview | null },
+  ) {
     const cur = ref.current;
     if (cur.view !== 'settings' || settingsActionLocked(cur) || cur.toolOptInPending ||
         cur.artifactsPending || cur.formatPending || cur.settingsLoading ||
         cur.board.busy || runningSessionIdsOf(cur.board).length ||
         !hasOptInState(cur.settingsOverview, key) || cur.settingsOverview?.[key] === enabled) return;
 
+    const skills = key === 'compatible_skills';
+    if (skills && (!review || review.workspace !== cur.board.workspacePath ||
+        review.overview !== cur.settingsOverview || compatibleSkillsLocked(cur))) return;
     const { veto, error, label } = TOOL_OPT_INS[key];
     if (error === 'localFeatureError' && (cur.settingsError || !cur.board.workspacePath)) return;
     const sequence = ++settingsSeqRef.current;
@@ -5328,8 +5422,11 @@ export function App() {
     try {
       const saved = await (key === 'session_control' ? setSessionControl(enabled)
         : key === 'openai_decisions' ? setOpenaiDecisions(enabled)
+        : key === 'compatible_skills' ? setCompatibleSkills(cur.board.workspacePath, enabled)
         : setLocalFeature(cur.board.workspacePath, key, enabled));
-      if (!hasOptInState(saved, key) || saved[key] !== enabled) throw new Error();
+      if (!hasOptInState(saved, key) || saved[key] !== enabled ||
+          (skills && saved.compatible_skills_workspace !== cur.board.workspacePath)) throw new Error();
+      if (skills) refreshSkillChoices(cur.board.workspacePath);
       if (settingsSeqRef.current !== sequence || ref.current.board.workspacePath !== cur.board.workspacePath) {
         // A project's veto must never appear in another workspace.
         void refreshSettingsOverview();
@@ -5341,11 +5438,13 @@ export function App() {
           ...s.settingsOverview,
           [key]: enabled,
           [veto]: saved[veto],
+          ...(skills ? { compatible_skill_rows: enabled && !saved[veto] ? saved.compatible_skill_rows : [] } : {}),
         },
       }));
     } catch {
-      if (ref.current.board.workspacePath === cur.board.workspacePath) {
-        const hint = error === 'localFeatureError'
+      if (ref.current.board.workspacePath === cur.board.workspacePath &&
+          (!skills || settingsSeqRef.current === sequence)) {
+        const hint = error === 'localFeatureError' || skills
           ? 'Finish any running chats and check your global config before trying again.'
           : 'Finish any running turns and try again.';
         update((s) => ({ ...s, [error]: 'Could not save ' + label + '. ' + hint }));
@@ -5353,6 +5452,23 @@ export function App() {
     } finally {
       update((s) => ({ ...s, toolOptInPending: false }));
     }
+  }
+
+  function compatibleSkillsLocked(s: AppState): boolean {
+    return s.view !== 'settings' || s.settingsTab !== 'skills' || compactionLocked(s) ||
+      s.compactionPending || s.autoResumePending || s.websearchProviderPending || s.board.busy ||
+      runningSessionIdsOf(s.board).length > 0 || s.settingsLoading || s.settingsError !== null ||
+      s.settingsWorkspace !== s.board.workspacePath ||
+      s.settingsOverview?.compatible_skills_workspace !== s.board.workspacePath;
+  }
+
+  // A failed menu refresh must never keep a disabled or removed skill
+  // selectable. Preserve the other groups while reading the current owner.
+  function refreshSkillChoices(workspace: string) {
+    update((s) => s.board.workspacePath === workspace && s.composerMenu?.skills?.length
+      ? { ...s, composerMenu: { ...s.composerMenu, skills: [] } } : s);
+    composerMenuAtRef.current = 0;
+    void refreshComposerMenu(true);
   }
 
   async function handleSetLocalArtifacts(enabled: boolean) {
@@ -6095,26 +6211,32 @@ export function App() {
   // deferred displayed-runtime refresh on the next idle snapshot. Returns the
   // clean host error (or null on success) so the editor/delete dialogs can show
   // it inline.
+  function applySkillEdit(workspace: string, sequence: number, overview: SettingsOverview): boolean {
+    refreshSkillChoices(workspace);
+    if (sequence !== settingsSeqRef.current || ref.current.board.workspacePath !== workspace ||
+        (overview.compatible_skills_workspace !== undefined && overview.compatible_skills_workspace !== workspace)) {
+      void refreshSettingsOverview();
+      return false;
+    }
+    update((s) => ({ ...s, settingsOverview: overview, settingsLoading: false, settingsError: null }));
+    void resync();
+    return true;
+  }
+
   async function handleSaveCustomSkill(input: CustomSkillInput): Promise<string | null> {
     const cur = ref.current;
-    if (cur.phase !== 'ready' || cur.resyncing || isUpdateInFlight(cur.update.phase)) {
+    if (cur.phase !== 'ready' || cur.resyncing || isUpdateInFlight(cur.update.phase) ||
+        cur.toolOptInPending || cur.board.workspacePath !== board.workspacePath ||
+        cur.settingsWorkspace !== board.workspacePath) {
       const message = 'Settings are read-only right now; try again in a moment.';
       pushToast('error', message);
       return message;
     }
     const wasBusy = cur.board.busy;
-    settingsSeqRef.current += 1;
+    const sequence = ++settingsSeqRef.current;
     try {
       const overview = await saveCustomSkill(input);
-      update((s) => ({
-        ...s,
-        settingsOverview: overview,
-        settingsLoading: false,
-        settingsError: null,
-      }));
-      composerMenuAtRef.current = 0;
-      void refreshComposerMenu(true);
-      void resync();
+      if (!applySkillEdit(cur.board.workspacePath, sequence, overview)) return null;
       const scopeLabel = input.scope === 'project' ? 'project' : 'global';
       pushToast(
         'success',
@@ -6132,24 +6254,18 @@ export function App() {
 
   async function handleDeleteCustomSkill(id: string, scope: CustomSkillScope): Promise<string | null> {
     const cur = ref.current;
-    if (cur.phase !== 'ready' || cur.resyncing || isUpdateInFlight(cur.update.phase)) {
+    if (cur.phase !== 'ready' || cur.resyncing || isUpdateInFlight(cur.update.phase) ||
+        cur.toolOptInPending || cur.board.workspacePath !== board.workspacePath ||
+        cur.settingsWorkspace !== board.workspacePath) {
       const message = 'Settings are read-only right now; try again in a moment.';
       pushToast('error', message);
       return message;
     }
     const wasBusy = cur.board.busy;
-    settingsSeqRef.current += 1;
+    const sequence = ++settingsSeqRef.current;
     try {
       const overview = await deleteCustomSkill(id, scope);
-      update((s) => ({
-        ...s,
-        settingsOverview: overview,
-        settingsLoading: false,
-        settingsError: null,
-      }));
-      composerMenuAtRef.current = 0;
-      void refreshComposerMenu(true);
-      void resync();
+      if (!applySkillEdit(cur.board.workspacePath, sequence, overview)) return null;
       pushToast(
         'success',
         wasBusy
@@ -6581,10 +6697,11 @@ export function App() {
     if (pending.length === 0) return { board, changed: false, dropped: 0 };
     let store = queuesRef.current;
     let dropped = 0;
+    const target = board.activeSessionId === sessionId ? displayedQueueTarget(board) : undefined;
     for (const turn of pending) {
       const text = turn.request?.text ?? '';
       if (text.trim().length === 0) continue;
-      const result = enqueuePrompt(store, sessionId, text, { now: Date.now() });
+      const result = enqueuePrompt(store, sessionId, text, { now: Date.now(), target });
       if (result.ok) store = result.store;
       else dropped += 1;
     }
@@ -8183,14 +8300,16 @@ export function App() {
         // Only a confirmed manual change counts. Agent routing, draft
         // restoration, and presets changing only the effort stay out.
         const provider = request.provider ?? preset?.provider;
+        const selected = board.models.find((model) => model.id === board.modelId);
         if (provider && board.modelId !== current.board.modelId && board.modelId === request.model &&
             !current.preferences.hiddenModels.includes(board.modelId) &&
-            board.models.find((model) => model.id === board.modelId)?.provider === provider) {
+            selected?.provider === provider) {
           setRecentModels(recordRecentModel({ id: board.modelId, provider }));
         }
         dismissModelNotice();
+        const label = selected ? modelName(selected, 'route') : modelDisplayName(board.modelId);
         pushToast('success', preset ? `Preset ${preset.slot} · ${presetLabel(preset)}`
-          : `Model switched to ${modelDisplayName(board.modelId)}.`, { modelSwitch: true });
+          : `Model switched to ${label}.`, { modelSwitch: true });
       }
     } catch (reason) {
       if (ref.current.selection !== selection) return;
@@ -17684,6 +17803,7 @@ export function App() {
     actionsRef.current.openSessionLink(id, sessionLinkIndex.owner(id), state.composerOwner);
   }, [sessionLinkIndex, state.composerOwner]);
   const turns = board.turns;
+  const transcriptDetail = useMemo(() => timelineDetail(state.preferences), [state.preferences]);
   const previewTurn = !board.busy && !workerParent && !state.workspaceBusy &&
     state.settingsOverview?.mcp_app_views !== false && !state.settingsOverview?.mcp_app_views_blocked
     ? turns.at(-1) : undefined;
@@ -19457,6 +19577,18 @@ export function App() {
         autoResumePending={state.autoResumePending}
         formatPending={state.formatPending || state.toolOptInPending}
         onSetFormatOnEdit={handleSetFormatOnEdit}
+        compatibleSkills={{
+          current: state.settingsWorkspace === board.workspacePath &&
+            (state.settingsOverview?.compatible_skills_workspace === undefined ||
+              state.settingsOverview.compatible_skills_workspace === board.workspacePath),
+          locked: compatibleSkillsLocked(state),
+          pending: state.toolOptInPending,
+          busy: board.busy || runningSessionIds.length > 0,
+          error: state.compatibleSkillsError,
+          onSet: (enabled) => void saveToolOptIn('compatible_skills', enabled, {
+            workspace: board.workspacePath, overview: state.settingsOverview,
+          }),
+        }}
         localFeatures={{
           pending: toolOptInLocked || !board.workspacePath || !!state.settingsError,
           error: state.localFeatureError,
@@ -19949,6 +20081,7 @@ export function App() {
                           onOpenSessionLink={handleOpenSessionLink}
                           navigation={fileNavigation}
                           foldUserMessages={state.preferences.foldUserMessages}
+                          detail={transcriptDetail}
                           showSources={state.preferences.showSources}
                           revealPrompts={state.findOpen}
                           onPromptResize={handleScroll}

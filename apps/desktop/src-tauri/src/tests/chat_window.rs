@@ -90,6 +90,7 @@ async fn detached_chat_is_bound_to_one_primary_and_never_invokes_workbench_comma
         "end_dictation",
         "get_settings_overview",
         "set_local_feature",
+        "set_compatible_skills",
         "set_compaction",
         "subscribe_settings_window",
         "read_image_attachment",

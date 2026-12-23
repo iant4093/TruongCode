@@ -11427,12 +11427,21 @@ async fn composer_menu_lists_loaded_skills_with_scope_and_project_override() {
     assert_eq!(release.scope, "project");
     assert_eq!(
         release.path,
-        opencode_core::normalize_path(
-            &fixture
+        format!(
+            "{}/.opencode/skills/release-notes/SKILL.md",
+            workspace_key(&fixture.workspace)
+        ),
+        "project read rules and the menu must use the same workspace path",
+    );
+    assert_eq!(
+        std::fs::canonicalize(&release.path).expect("menu points to a real skill"),
+        std::fs::canonicalize(
+            fixture
                 .paths
                 .project_skills_dir
                 .join("release-notes/SKILL.md")
         )
+        .expect("original project skill"),
     );
     let shared = &menu.skills[2];
     assert_eq!(shared.name, "Shared Project");
@@ -12916,7 +12925,14 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
     let overview = invoke_ipc(&webview, "get_settings_overview", json!({}))
         .expect("get_settings_overview IPC ok");
     let object = overview.as_object().expect("overview object");
-    assert_eq!(object.len(), 29, "exact overview keys: {object:?}");
+    assert_eq!(object.len(), 33, "exact overview keys: {object:?}");
+    assert_eq!(overview["compatible_skills"], false);
+    assert_eq!(overview["compatible_skills_blocked"], false);
+    assert_eq!(
+        overview["compatible_skills_workspace"],
+        workspace_key(&fixture.workspace)
+    );
+    assert_eq!(overview["compatible_skill_rows"], json!([]));
     let defaults = json!({
         "automatic":true, "background":false, "buffer":null, "keep_tokens":null,
         "model":null, "native_models":[],
@@ -27659,7 +27675,18 @@ async fn custom_commands_crud_updates_overview_and_slash_menu_live_and_preserves
     assert_eq!(row.argument_hint.as_deref(), Some("<focus>"));
     assert_eq!(row.template, "Review the following carefully: $ARGUMENTS");
     assert_eq!(row.scope, "project");
-    assert_eq!(row.path, opencode_core::normalize_path(&project_path));
+    assert_eq!(
+        row.path,
+        format!(
+            "{}/.opencode/commands/review2.md",
+            workspace_key(&fixture.workspace)
+        ),
+        "command locations must stay anchored to the active project on reload",
+    );
+    assert_eq!(
+        std::fs::canonicalize(&row.path).expect("command location exists"),
+        std::fs::canonicalize(&project_path).expect("original command file"),
+    );
     assert!(!row.overrides_global);
     assert!(!row.shadowed);
     assert!(row.extra_fields.is_empty());
@@ -37212,6 +37239,7 @@ mod session_control;
 mod session_delete;
 mod session_effort;
 mod session_imports;
+mod session_ownership;
 mod settings_window;
 mod stats;
 mod task_replay;

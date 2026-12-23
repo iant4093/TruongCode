@@ -20,16 +20,14 @@
 //! * `limit` defaults to [`SEARCH_DEFAULT_LIMIT`] and is clamped to
 //!   `1..=SEARCH_MAX_LIMIT` (`--limit 0` still returns at most one hit).
 //!
-//! Archived/hidden session flags are a desktop-only UI overlay, so like the
-//! desktop backend this search is archive-agnostic and returns every matching
-//! session.
-
-use std::borrow::Cow;
+//! The global search includes both archive states. Project-scoped and
+//! archived listings recheck their requested state at the transcript read.
 
 use serde::Serialize;
 
-use opencode_core::message::{MessagePart, Role};
-use opencode_storage::repository::{SessionRecord, SqliteRepository};
+use opencode_storage::repository::{
+    RecordingSearch, SearchBudget, SessionRecord, SqliteRepository,
+};
 
 /// Shortest trimmed query (in Unicode scalar values) that runs a search.
 pub const SEARCH_MIN_QUERY_CHARS: usize = 2;
@@ -146,6 +144,16 @@ pub fn search_sessions(
     raw_query: &str,
     limit: Option<u32>,
 ) -> Result<Vec<SessionSearchHit>, String> {
+    search_sessions_scoped(repository, sessions, raw_query, limit, None)
+}
+
+pub(super) fn search_sessions_scoped(
+    repository: &SqliteRepository,
+    sessions: &[SessionRecord],
+    raw_query: &str,
+    limit: Option<u32>,
+    archived: Option<bool>,
+) -> Result<Vec<SessionSearchHit>, String> {
     let query = normalize_query(raw_query);
     if query.chars().count() < SEARCH_MIN_QUERY_CHARS {
         return Ok(Vec::new());
@@ -166,47 +174,40 @@ pub fn search_sessions(
     });
 
     let mut hits: Vec<SessionSearchHit> = Vec::new();
-    let mut messages_scanned = 0usize;
-    let mut bytes_scanned = 0usize;
-
+    const UNAVAILABLE: &str = "Could not search the saved conversations.";
+    let archives = if archived.is_none() {
+        repository.session_archives().map_err(|_| UNAVAILABLE)?
+    } else {
+        Default::default()
+    };
+    let mut budget = SearchBudget::new(MAX_MESSAGES_SCANNED, MAX_TEXT_BYTES, MAX_PART_SCAN_CHARS);
     for session in candidates.into_iter().take(SEARCH_MAX_SESSIONS_SCANNED) {
-        if messages_scanned >= MAX_MESSAGES_SCANNED || bytes_scanned >= MAX_TEXT_BYTES {
+        if budget.exhausted() {
             break;
         }
+        let expected_archive =
+            archived.unwrap_or_else(|| archives.get(&session.id).copied().unwrap_or(false));
         let mut accumulator = SessionAccumulator::new(session);
         accumulator.add_matches(SearchSource::Title, &session.title, &needle);
-
-        let messages = repository.load_messages(session.id).map_err(|error| {
-            format!(
-                "failed to search session `{}`: could not load its transcript: {error}",
-                session.id
+        let current = repository
+            .visit_search_fields(
+                session,
+                expected_archive,
+                RecordingSearch::KindAndName,
+                &mut budget,
+                |field| {
+                    let source = if field.tool {
+                        SearchSource::Tool
+                    } else {
+                        SearchSource::Message
+                    };
+                    accumulator.add_matches(source, field.text, &needle);
+                },
             )
-        })?;
-        'messages: for message in &messages {
-            if messages_scanned >= MAX_MESSAGES_SCANNED || bytes_scanned >= MAX_TEXT_BYTES {
-                break 'messages;
-            }
-            messages_scanned += 1;
-            // System prompts are runtime configuration, never searched.
-            if message.role == Role::System {
-                continue;
-            }
-            let text_source = if message.role == Role::Tool {
-                SearchSource::Tool
-            } else {
-                SearchSource::Message
-            };
-            for part in &message.parts {
-                let Some((source, text)) = part_search_text(part, text_source) else {
-                    continue;
-                };
-                let text = truncate_to_chars(text.as_ref(), MAX_PART_SCAN_CHARS);
-                bytes_scanned = bytes_scanned.saturating_add(text.len());
-                accumulator.add_matches(source, text, &needle);
-                if bytes_scanned >= MAX_TEXT_BYTES {
-                    break 'messages;
-                }
-            }
+            .map_err(|_| UNAVAILABLE)?;
+        // Skip stale title matches along with their transcript fields.
+        if !current {
+            continue;
         }
         if let Some(hit) = accumulator.finish() {
             hits.push(hit);
@@ -308,108 +309,6 @@ impl<'a> SessionAccumulator<'a> {
 // ---------------------------------------------------------------------------
 // Transcript text extraction
 // ---------------------------------------------------------------------------
-
-/// Extract searchable text from one message part. `text_source` is `Tool` for
-/// tool-role messages and `Message` otherwise; tool-call/tool-result parts are
-/// always `Tool`. Hidden reasoning and step telemetry are not searchable.
-fn part_search_text<'a>(
-    part: &'a MessagePart,
-    text_source: SearchSource,
-) -> Option<(SearchSource, Cow<'a, str>)> {
-    match part {
-        MessagePart::Text { text } => Some((text_source, Cow::Borrowed(text.as_str()))),
-        MessagePart::Compaction { summary, .. } => {
-            Some((SearchSource::Message, Cow::Borrowed(summary.as_str())))
-        }
-        MessagePart::ToolCall {
-            name, arguments, ..
-        } => {
-            let mut text = String::new();
-            append_token(&mut text, name, MAX_PART_SCAN_CHARS * 4);
-            flatten_json(arguments, &mut text, MAX_PART_SCAN_CHARS * 4);
-            Some((SearchSource::Tool, Cow::Owned(text)))
-        }
-        MessagePart::ToolResult { name, output, .. } => {
-            let mut text = String::with_capacity(name.len() + output.len() + 1);
-            append_token(&mut text, name, MAX_PART_SCAN_CHARS * 4);
-            append_token(&mut text, output, MAX_PART_SCAN_CHARS * 4);
-            Some((SearchSource::Tool, Cow::Owned(text)))
-        }
-        // Image and PDF bytes are opaque; only the optional display filename
-        // is searchable text (never the base64 payload).
-        MessagePart::Image { name, .. } | MessagePart::Document { name, .. } => name
-            .as_deref()
-            .map(|name| (text_source, Cow::Borrowed(name))),
-        MessagePart::Recording {
-            media_type, name, ..
-        } => {
-            let kind = opencode_core::recording::recording_kind(media_type)?;
-            let label =
-                opencode_core::recording::sanitize_recording_name(media_type, name.as_deref());
-            Some((text_source, Cow::Owned(format!("{kind} {label}"))))
-        }
-        MessagePart::Reasoning { .. }
-        | MessagePart::ProviderReplay(_)
-        | MessagePart::StepMeta { .. } => None,
-    }
-}
-
-/// Flatten tool-call arguments into readable plain text (object keys, string
-/// values, numbers and booleans; arrays and nested objects are visited in
-/// order). Output is bounded by `max_bytes`.
-fn flatten_json(value: &serde_json::Value, out: &mut String, max_bytes: usize) {
-    if out.len() >= max_bytes {
-        return;
-    }
-    match value {
-        serde_json::Value::Null => {}
-        serde_json::Value::Bool(flag) => {
-            append_token(out, if *flag { "true" } else { "false" }, max_bytes);
-        }
-        serde_json::Value::Number(number) => {
-            append_token(out, &number.to_string(), max_bytes);
-        }
-        serde_json::Value::String(text) => append_token(out, text, max_bytes),
-        serde_json::Value::Array(items) => {
-            for item in items {
-                flatten_json(item, out, max_bytes);
-                if out.len() >= max_bytes {
-                    return;
-                }
-            }
-        }
-        serde_json::Value::Object(map) => {
-            for (key, item) in map {
-                append_token(out, key, max_bytes);
-                flatten_json(item, out, max_bytes);
-                if out.len() >= max_bytes {
-                    return;
-                }
-            }
-        }
-    }
-}
-
-/// Append one whitespace-normalized token, stopping once `max_bytes` is hit.
-fn append_token(out: &mut String, token: &str, max_bytes: usize) {
-    if out.len() >= max_bytes {
-        return;
-    }
-    if !out.is_empty() && !out.ends_with(' ') {
-        out.push(' ');
-    }
-    for character in token.chars() {
-        let replacement = if character.is_control() || character.is_whitespace() {
-            ' '
-        } else {
-            character
-        };
-        if out.len() + replacement.len_utf8() > max_bytes {
-            return;
-        }
-        out.push(replacement);
-    }
-}
 
 /// Borrow the first `max_chars` characters of `text`.
 fn truncate_to_chars(text: &str, max_chars: usize) -> &str {
@@ -562,4 +461,31 @@ fn sanitize_snippet_text(raw: &str) -> String {
         out.push(character);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opencode_storage::repository::NewSession;
+
+    #[test]
+    fn search_scopes_recheck_archive_transitions_after_listing() {
+        let db = SqliteRepository::open_in_memory().unwrap();
+        let row = db
+            .create_session(&NewSession::new("workspace", "model").with_title("match"))
+            .unwrap();
+        let listed = [row.clone()];
+        let hits = |archived| {
+            search_sessions_scoped(&db, &listed, "match", None, archived)
+                .unwrap()
+                .len()
+        };
+        assert_eq!((hits(Some(false)), hits(Some(true)), hits(None)), (1, 0, 1));
+        db.set_session_archived(row.id, true).unwrap();
+        assert_eq!((hits(Some(false)), hits(Some(true)), hits(None)), (0, 1, 1));
+        db.set_session_archived(row.id, false).unwrap();
+        assert_eq!((hits(Some(false)), hits(Some(true)), hits(None)), (1, 0, 1));
+        db.update_session_title(row.id, "replaced").unwrap();
+        assert_eq!((hits(Some(false)), hits(Some(true)), hits(None)), (0, 0, 0));
+    }
 }

@@ -5,10 +5,10 @@
 // the composer picker, Projects reads the live Home overview, Providers reads
 // get_setup_info and opens the existing guided setup, About hosts the existing
 // Updates card and external links.
-import { memo, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { memo, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { providerBlurb, type ProviderAction } from '../lib/onboarding';
 import type { ProjectNames } from '../lib/projectNames';
-import { Check, ExternalLink, Folder, KeyRound, MoreHorizontal, Play, Plus, RefreshCw, RotateCcw, Search, X } from 'lucide-react';
+import { Check, ChevronLeft, ChevronRight, ExternalLink, Folder, KeyRound, MoreHorizontal, Play, Plus, RefreshCw, RotateCcw, Search, X } from 'lucide-react';
 import type {
   CustomAgentSetting,
   HomeOverview,
@@ -28,10 +28,13 @@ import { UpdateSettingsCard } from './UpdateSettingsCard';
 import { versionLabel } from '../lib/update';
 import type { UpdateState } from '../lib/update';
 import { modelDisplayName } from '../lib/format';
+import { modelName, modelRoutes } from '../lib/modelLabel';
+import { modelCost } from '../lib/modelPicker';
 import { modelDisplayLabel, providerLabel } from '../lib/view';
 import { sameProjectPath } from '../lib/projects';
 import { openExternalUrl } from '../lib/tauri';
 import type { DisplayPrefs } from '../lib/settingsWindow';
+import { activePreset, DETAIL_FIELDS, DETAIL_KEYS, DETAIL_PRESETS, placementLabel, validPlacement } from '../lib/timelineDetail';
 import { trayAvailable } from '../lib/tray';
 import {
   CODE_FONT_OPTIONS,
@@ -126,9 +129,13 @@ import {
   filterSetupProviders,
   groupModelsByProvider,
   type ModelGroup,
+  type ModelGroupReview,
+  type ModelPriceFilter,
   providerKeySourceLabel,
   providerModelCount,
   splitProvidersByConnection,
+  validateGeneralModel,
+  validateSubagentModel,
 } from '../lib/settings';
 
 const REPO_URL = 'https://github.com/iant4093/TruongCode';
@@ -166,8 +173,7 @@ export function ToggleSwitch({
   );
 }
 
-function LocalFeatureRows({ controls, locked }: { controls: LocalFeatureControls; locked: boolean }) {
-  const { overview, pending, error, onSet } = controls;
+export function useSwitchFocusRestore(pending: boolean, locked: boolean) {
   const restore = useRef<HTMLButtonElement | null>(null);
   // Native disabled buttons can lose keyboard focus until the save settles.
   // Restore that one switch only if the user hasn't moved on in the meantime.
@@ -189,6 +195,16 @@ function LocalFeatureRows({ controls, locked }: { controls: LocalFeatureControls
       for (const event of events) document.removeEventListener(event, moved, true);
     };
   }, [pending, locked]);
+  return (descriptionId: string) => {
+    const active = document.activeElement;
+    restore.current = active instanceof HTMLButtonElement &&
+      active.getAttribute('aria-describedby') === descriptionId ? active : null;
+  };
+}
+
+function LocalFeatureRows({ controls, locked }: { controls: LocalFeatureControls; locked: boolean }) {
+  const { overview, pending, error, onSet } = controls;
+  const remember = useSwitchFocusRestore(pending, locked);
   return (
     <>
       {(['anthropic_thinking_titles', 'mcp_app_views'] as const).map((key) => {
@@ -211,9 +227,7 @@ function LocalFeatureRows({ controls, locked }: { controls: LocalFeatureControls
               checked={overview?.[key] === true}
               disabled={locked || pending || !hasOptInState(overview, key)}
               onChange={(enabled) => {
-                const active = document.activeElement;
-                restore.current = active instanceof HTMLButtonElement &&
-                  active.getAttribute('aria-describedby') === descriptionId ? active : null;
+                remember(descriptionId);
                 onSet(key, enabled);
               }}
             />
@@ -1109,6 +1123,7 @@ export function PreferencesPanel({
 // ---------------------------------------------------------------------------
 
 export function TimelinePanel({ preferences, onChangePreferences }: DisplayPanelProps) {
+  const preset = activePreset(preferences);
   return (
     <section aria-labelledby="settings-timeline-title">
       <div className="settings-page-head">
@@ -1118,6 +1133,36 @@ export function TimelinePanel({ preferences, onChangePreferences }: DisplayPanel
         </div>
       </div>
       <div className="card settings-pref-card settings-timeline" role="group" aria-label="Timeline">
+        <Row title="Timeline detail" className="settings-timeline-detail"
+          description="Choose how much activity to show alongside replies. Running tasks and errors stay visible.">
+          <select className="settings-select" aria-label="Timeline detail" value={preset}
+            onChange={(event) => {
+              const match = DETAIL_PRESETS.find(p => p.name === event.currentTarget.value);
+              if (match) onChangePreferences({ ...match.values });
+            }}>
+            {DETAIL_PRESETS.map(p => <option key={p.name} value={p.name}>{p.title}</option>)}
+            {preset === 'custom' && <option value="custom">Custom</option>}
+          </select>
+        </Row>
+        <details className="settings-activity-options">
+          <summary>Customize activity</summary>
+          <p className="muted settings-pref-desc">Hidden items can be revealed on each turn. Copy and export keep the original messages.</p>
+          {DETAIL_KEYS.map(key => {
+            const { title, options } = DETAIL_FIELDS[key];
+            return (
+              <label key={key} className="settings-activity-row">
+                <span>{title}</span>
+                <select className="settings-select" aria-label={title} value={preferences[key]}
+                  onChange={(event) => {
+                    const value = event.currentTarget.value;
+                    if (validPlacement(key, value)) onChangePreferences({ [key]: value });
+                  }}>
+                  {options.map(value => <option key={value} value={value}>{placementLabel(key, value)}</option>)}
+                </select>
+              </label>
+            );
+          })}
+        </details>
         <Row title="Timeline width" className="settings-timeline-width"
           description="Set the maximum width of messages and the composer.">
           <SegmentedControl
@@ -1358,13 +1403,18 @@ export function AppearancePanel({ preferences, onChangePreferences }: DisplayPan
 // The same full catalog appears in several selects. Typing in the model
 // search should only rebuild the filtered results below those controls.
 export const CatalogModelOptions = memo(function CatalogModelOptions({
-  groups,
-}: { groups: readonly ModelGroup[] }) {
+  groups, validate,
+}: { groups: readonly ModelGroup[]; validate?: (id: string) => string | null }) {
   return groups.map((group) => (
     <optgroup key={group.providerId} label={group.providerLabel}>
-      {group.models.map((entry) => (
-        <option key={entry.id} value={entry.id}>{modelDisplayName(entry.id)}</option>
-      ))}
+      {group.models.map((entry) => {
+        const issue = validate?.(entry.id);
+        return (
+          <option key={entry.id} title={issue ?? entry.id} value={entry.id} disabled={!!issue}>
+            {modelName(entry, 'route')}{issue && ' — ' + issue}
+          </option>
+        );
+      })}
     </optgroup>
   ));
 });
@@ -1438,12 +1488,14 @@ function ModelOverrideCard({
             className={`text-input settings-${kind}-model-select`}
             aria-label={label}
             value={model ?? ''}
+            title={model ?? undefined}
             onChange={(event) => onSelect(event.target.value === '' ? null : event.target.value)}
             disabled={controlsDisabled}
             aria-busy={pending || undefined}
           >
             <option value="">Automatic</option>
-            <CatalogModelOptions groups={groups} />
+            <CatalogModelOptions groups={groups}
+              validate={kind === 'subagent' ? validateSubagentModel : kind === 'general' ? validateGeneralModel : undefined} />
             {missingFromCatalog && model !== null && (
               <option value={model}>{modelDisplayName(model)} (not in catalog)</option>
             )}
@@ -1496,15 +1548,23 @@ function agentModeLabel(mode: string): string {
  * prompt body never leaves the backend.
  */
 function CustomAgentsCard({
+  models,
   customAgents,
   notices,
   onManageAgents,
 }: {
+  models: readonly ModelDto[];
   customAgents: readonly CustomAgentSetting[];
   notices: readonly string[];
   /** T82: deep-link to the full Settings → Agents manager. */
   onManageAgents?: () => void;
 }) {
+  const routes = useMemo(() => customAgents.length ? modelRoutes(models) : null, [models, customAgents.length]);
+  function agentModel(id: string | null): string {
+    if (id === null) return 'Automatic';
+    const model = routes?.get(id);
+    return model ? modelName(model, 'route') : modelDisplayName(id);
+  }
   return (
     <section
       className="card settings-custom-agents"
@@ -1562,7 +1622,7 @@ function CustomAgentsCard({
               <p className="settings-custom-agent-description">{agent.description}</p>
               <div className="settings-custom-agent-meta muted">
                 <span>
-                  Model: {agent.model === null ? 'Automatic' : modelDisplayName(agent.model)}
+                  Model: {agentModel(agent.model)}
                 </span>
                 <span aria-hidden="true">·</span>
                 <span>Tools: {agent.tools}</span>
@@ -1582,7 +1642,159 @@ function CustomAgentsCard({
   );
 }
 
+const MODELS_PER_PAGE = 64;
+const COST_LABEL = { priced: 'Priced', free: 'Free', unknown: 'Unknown price' };
+
+type ProviderView = { folded: boolean; page: number };
+
+interface ModelVisibilityActions {
+  onToggleModel: (modelId: string, providerId: string, visible: boolean) => void;
+  onSetProviderVisibility: (providerId: string, visible: boolean, review: ModelGroupReview) => void;
+}
+
+// Keep every route reachable through normal tab order without building a
+// switch for every entry in large gateway catalogs. Search covers all pages.
+function ProviderModels({
+  group, label, total, query, price, hidden, view, onView, disabled, onToggleModel, onSetProviderVisibility,
+  returnLink,
+}: ModelVisibilityActions & {
+  group: ModelGroup;
+  label: string;
+  total: number;
+  query: string;
+  price: ModelPriceFilter;
+  hidden: ReadonlySet<string>;
+  view?: ProviderView;
+  returnLink?: ReactNode;
+  onView: (next: ProviderView) => void;
+  disabled: boolean;
+}) {
+  const id = useId();
+  const pageSelect = useRef<HTMLSelectElement>(null);
+  const { folded, page } = view ?? { folded: false, page: 0 };
+  const { providerId, models } = group;
+  const ids = useMemo(() => models.map((model) => model.id), [models]);
+  const pages = Math.ceil(models.length / MODELS_PER_PAGE);
+  const current = Math.min(page, pages - 1);
+  const first = current * MODELS_PER_PAGE;
+  const setPage = (next: number) => onView({ folded, page: next });
+  const onFold = () => onView({ folded: !folded, page: current });
+  const summary = providerVisibilitySummary(models, hidden);
+  const partial = total !== summary.total;
+  const action = summary.allVisible ? 'Hide' : 'Show';
+  const matchLabel = summary.total === 1 ? 'match' : 'matches';
+  const target = partial
+    ? `${summary.total} matching ${label} ${summary.total === 1 ? 'model' : 'models'}`
+    : 'all ' + label + ' models';
+  const control = id + '-models';
+  return (
+    <section className="card settings-model-group" aria-labelledby={id}>
+      {returnLink}
+      <div className="settings-model-group-head">
+        <h4 className="settings-model-group-title" id={id}>
+          <button
+            type="button"
+            className="settings-model-group-heading"
+            data-model-provider={providerId}
+            aria-expanded={!folded}
+            aria-controls={control}
+            aria-label={label + ' models'}
+            aria-describedby={id + '-count'}
+            onClick={onFold}
+            onKeyDown={(event) => {
+              if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.nativeEvent.isComposing) return;
+              if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+              event.preventDefault();
+              if (folded === (event.key === 'ArrowRight')) onFold();
+            }}
+          >
+            <ChevronRight size={13} aria-hidden="true" />
+            <span>{label}</span>
+            <span id={id + '-count'} className="settings-model-group-count muted">
+              {summary.visible}/{summary.total} {partial && matchLabel + ' '}visible
+            </span>
+          </button>
+        </h4>
+        <div className="settings-model-group-actions">
+          <span className="settings-model-group-toggle-label muted" aria-hidden="true">
+            {summary.allVisible ? 'All shown' : partial ? 'Show ' + matchLabel : 'Show all'}
+          </span>
+          <ToggleSwitch
+            checked={summary.allVisible}
+            disabled={disabled}
+            onChange={(visible) => onSetProviderVisibility(providerId, visible, { ids, query, price })}
+            label={action + ' ' + target}
+            descriptionId={id + '-count'}
+          />
+        </div>
+      </div>
+      <div id={control} hidden={folded}>
+        {!folded && <>
+          {pages > 1 && (
+            <div className="settings-model-pages">
+              <button
+                type="button" className="icon-button" aria-label={'Previous page of ' + label + ' models'}
+                aria-disabled={current === 0} onClick={() => current > 0 && setPage(current - 1)}
+              ><ChevronLeft size={14} aria-hidden="true" /></button>
+              <select
+                ref={pageSelect} className="settings-select" aria-label={'Page of ' + label + ' models'}
+                value={current} onChange={(event) => setPage(Number(event.target.value))}
+              >
+                {Array.from({ length: pages }, (_, index) => (
+                  <option value={index} key={index}>
+                    {index * MODELS_PER_PAGE + 1}–{Math.min((index + 1) * MODELS_PER_PAGE, models.length)} of {models.length}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button" className="icon-button" aria-label={'Next page of ' + label + ' models'}
+                aria-disabled={current + 1 === pages} onClick={() => current + 1 < pages && setPage(current + 1)}
+              ><ChevronRight size={14} aria-hidden="true" /></button>
+            </div>
+          )}
+          <div className="settings-model-list">
+            {models.slice(first, first + MODELS_PER_PAGE).map((model, index) => {
+              const modelId = model.id;
+              const visible = !hidden.has(modelId);
+              const name = label + ' / ' + modelName(model);
+              const choice = label + ' / ' + modelName(model, 'route');
+              const cost = control + '-' + index;
+              return (
+                <div key={modelId} className={`settings-model-row${visible ? '' : ' is-hidden'}`} data-model={modelId}>
+                  <div className="settings-model-copy">
+                    <div className="settings-model-name" title={name}>{name}</div>
+                    <div className="muted settings-model-id mono" id={cost + '-route'} title={modelId}>{modelId}</div>
+                  </div>
+                  <span className="muted settings-model-cost" id={cost}>{COST_LABEL[modelCost(model)]}</span>
+                  <ToggleSwitch
+                    checked={visible}
+                    disabled={disabled}
+                    descriptionId={choice.includes(modelId) ? cost : cost + '-route ' + cost}
+                    onChange={(next) => onToggleModel(modelId, providerId, next)}
+                    label={`Show ${choice} in the model picker`}
+                  />
+                </div>
+              );
+            })}
+          </div>
+          {current + 1 < pages && (
+            <button type="button" className="button button-quiet settings-next-models" onClick={() => {
+              setPage(current + 1);
+              pageSelect.current?.focus();
+              pageSelect.current?.scrollIntoView({ block: 'center' });
+            }}>
+              More {label} models
+              <ChevronRight size={14} aria-hidden="true" />
+            </button>
+          )}
+        </>}
+      </div>
+    </section>
+  );
+}
+
 export function ModelsPanel({
+  providerOrigin,
   models,
   preferences,
   onToggleModel,
@@ -1611,12 +1823,11 @@ export function ModelsPanel({
   customAgents,
   customAgentNotices,
   onManageAgents,
-}: {
+}: ModelVisibilityActions & {
+  providerOrigin?: { id: string; disabled: boolean; onBack: () => void };
   models: readonly ModelDto[];
   preferences: UiPreferences;
-  onToggleModel: (modelId: string) => void;
   onShowAllModels: () => void;
-  onSetProviderVisibility: (providerId: string, visible: boolean) => void;
   importSettings?: ReactNode;
   summaries?: ReactNode;
   summaryPending?: boolean;
@@ -1656,17 +1867,47 @@ export function ModelsPanel({
   onManageAgents?: () => void;
 }) {
   const [query, setQuery] = useState('');
+  const [price, setPrice] = useState<ModelPriceFilter>('all');
+  // A temporary search exposes every matching group without changing the
+  // user's browsing page and folds. Clearing both filters restores them.
+  const [browse, setBrowse] = useState(() => new Map<string, ProviderView>());
+  const [results, setResults] = useState(() => new Map<string, ProviderView>());
+  const search = useRef<HTMLInputElement>(null);
   const catalog = useMemo(() => groupModelsByProvider(models, ''), [models]);
-  const filtering = query.trim().length > 0;
-  const grouping = useMemo(() => filtering ? groupModelsByProvider(models, query) : catalog,
-    [catalog, filtering, models, query]);
-  const { counts, hidden, visibility } = useMemo(() => {
+  const filtering = query.trim().length > 0 || price !== 'all';
+  const grouping = useMemo(() => filtering ? groupModelsByProvider(models, query, price) : catalog,
+    [catalog, filtering, models, price, query]);
+  const disabled = locked || modelBusy || summaryPending || titleModelPending || subagentModelPending || generalModelPending;
+  const { totals, labels } = useMemo(() => {
+    const totals = new Map<string, number>();
+    const labels = new Map<string, number>();
+    for (const group of catalog.groups) {
+      totals.set(group.providerId, group.models.length);
+      labels.set(group.providerLabel, (labels.get(group.providerLabel) ?? 0) + 1);
+    }
+    return { totals, labels };
+  }, [catalog]);
+  const { hidden, visible } = useMemo(() => {
     const hidden = new Set(preferences.hiddenModels);
-    const visibility = new Map(catalog.groups.map((group) =>
-      [group.providerId, providerVisibilitySummary(group.models, preferences.hiddenModels)]));
-    const invisible = Array.from(visibility.values()).reduce((total, group) => total + group.hidden, 0);
-    return { hidden, visibility, counts: { total: catalog.total, hidden: invisible, visible: catalog.total - invisible } };
+    const visible = catalog.groups.reduce((n, group) => n + providerVisibilitySummary(group.models, hidden).visible, 0);
+    return { hidden, visible };
   }, [catalog, preferences.hiddenModels]);
+  function filter(text: string, cost: ModelPriceFilter) {
+    setQuery(text);
+    setPrice(cost);
+    setResults(new Map());
+  }
+  const views = filtering ? results : browse;
+  const setViews = filtering ? setResults : setBrowse;
+  const returnLink = providerOrigin && (
+    <button
+      type="button" className="button button-quiet settings-provider-return"
+      onClick={providerOrigin.onBack} disabled={providerOrigin.disabled}
+    >
+      <ChevronLeft size={14} aria-hidden="true" />
+      Back to providers
+    </button>
+  );
   return (
     <section aria-labelledby="settings-models-title">
       <div className="settings-page-head">
@@ -1677,9 +1918,9 @@ export function ModelsPanel({
         </div>
         <div className="settings-page-actions settings-model-actions">
           {importSettings}
-          {counts.hidden > 0 && (
-            <button type="button" className="button button-quiet" onClick={onShowAllModels}>
-              Show all models ({counts.hidden} hidden)
+          {!filtering && visible < catalog.total && (
+            <button type="button" className="button button-quiet" disabled={disabled} onClick={onShowAllModels}>
+              Show all models ({catalog.total - visible} hidden)
             </button>
           )}
         </div>
@@ -1760,6 +2001,7 @@ export function ModelsPanel({
       {summaries}
 
       <CustomAgentsCard
+        models={models}
         customAgents={customAgents}
         notices={customAgentNotices}
         onManageAgents={onManageAgents}
@@ -1773,8 +2015,9 @@ export function ModelsPanel({
             className="text-input settings-search-input"
             placeholder="Search models…"
             aria-label="Search models"
+            ref={search}
             value={query}
-            onChange={(event) => setQuery(event.target.value)}
+            onChange={(event) => filter(event.target.value, price)}
             autoComplete="off"
             spellCheck={false}
           />
@@ -1782,7 +2025,7 @@ export function ModelsPanel({
             <button
               type="button"
               className="icon-button settings-search-clear"
-              onClick={() => setQuery('')}
+              onClick={() => { filter('', price); search.current?.focus(); }}
               aria-label="Clear model search"
               title="Clear model search"
             >
@@ -1790,25 +2033,35 @@ export function ModelsPanel({
             </button>
           )}
         </div>
+        <select
+          className="settings-select settings-model-price" aria-label="Filter models by cost"
+          value={price} onChange={(event) => filter(query, event.target.value as ModelPriceFilter)}
+        >
+          <option value="all">All prices</option>
+          <option value="free">Free</option>
+          <option value="priced">Priced</option>
+          <option value="unknown">Unknown price</option>
+        </select>
         <span className="settings-models-count muted" aria-live="polite">
-          {counts.visible} of {counts.total} models visible
+          {visible} of {catalog.total} models visible
           {filtering ? ` · ${grouping.matching} matching` : ''}
         </span>
       </div>
 
+      {providerOrigin && !grouping.groups.some((group) => group.providerId === providerOrigin.id) && returnLink}
       {grouping.groups.length === 0 ? (
         <div className="card settings-models-empty">
           <div className="card-body stack-sm">
             <div className="settings-card-title">
-              {filtering ? 'No models match “' + query.trim() + '”' : 'No models available'}
+              {!filtering ? 'No models available' : query.trim() ? 'No models match “' + query.trim() + '”' : 'No matching prices'}
             </div>
             <p className="muted settings-card-description">
-              {filtering ? 'Try a model name, version or provider.' : 'Connect a provider to load models.'}
+              {filtering ? 'Try another model name, version, provider or price.' : 'Connect a provider to load models.'}
             </p>
             {filtering && (
               <div>
-                <button type="button" className="button" onClick={() => setQuery('')}>
-                  Clear search
+                <button type="button" className="button" onClick={() => { filter('', 'all'); search.current?.focus(); }}>
+                  Clear filters
                 </button>
               </div>
             )}
@@ -1816,69 +2069,23 @@ export function ModelsPanel({
         </div>
       ) : (
         <div className="settings-model-groups">
-          {grouping.groups.map((group) => {
-            const summary = visibility.get(group.providerId);
-            if (!summary) return null;
-            const bulkVisible = !summary.allVisible;
-            const bulkLabel = summary.allVisible
-              ? `Hide all ${group.providerLabel} models`
-              : `Show all ${group.providerLabel} models`;
-            return (
-            <section
+          {grouping.groups.map((group) => (
+            <ProviderModels
               key={group.providerId}
-              className="card settings-model-group"
-              aria-labelledby={`settings-models-${group.providerId}`}
-            >
-              <div className="settings-model-group-head">
-                <div className="settings-model-group-heading">
-                  <h4
-                    id={`settings-models-${group.providerId}`}
-                    className="settings-model-group-title"
-                  >
-                    {group.providerLabel}
-                  </h4>
-                  <span className="settings-model-group-count muted">
-                    {summary.visible}/{summary.total} visible
-                    {filtering ? ` · ${group.models.length} matching` : ''}
-                  </span>
-                </div>
-                <div className="settings-model-group-actions">
-                  <span className="settings-model-group-toggle-label muted" aria-hidden="true">
-                    {summary.allVisible ? 'All shown' : 'Show all'}
-                  </span>
-                  <ToggleSwitch
-                    checked={summary.allVisible}
-                    onChange={() => onSetProviderVisibility(group.providerId, bulkVisible)}
-                    label={bulkLabel}
-                  />
-                </div>
-              </div>
-              <div className="settings-model-list">
-                {group.models.map((model) => {
-                  const visible = !hidden.has(model.id);
-                  const label = modelDisplayLabel([model], model.id);
-                  return (
-                    <div
-                      key={model.id}
-                      className={`settings-model-row${visible ? '' : ' is-hidden'}`}
-                      data-model={model.id}
-                    >
-                      <div className="settings-model-copy">
-                        <div className="settings-model-name">{label}</div>
-                        <div className="muted settings-model-id mono">{model.id}</div>
-                      </div>
-                      <ToggleSwitch
-                        checked={visible}
-                        onChange={() => onToggleModel(model.id)}
-                        label={`Show ${label} in the model picker`}
-                      />
-                    </div>
-                  );
-                })}
-              </div>
-            </section>
-            );
-          })}
+              group={group}
+              label={labels.get(group.providerLabel) === 1 ? group.providerLabel : group.providerLabel + ' · ' + group.providerId}
+              total={totals.get(group.providerId) ?? group.models.length}
+              query={query}
+              price={price}
+              hidden={hidden}
+              returnLink={providerOrigin?.id === group.providerId && returnLink}
+              view={views.get(group.providerId)}
+              onView={(view) => setViews((old) => new Map(old).set(group.providerId, view))}
+              disabled={disabled}
+              onToggleModel={onToggleModel}
+              onSetProviderVisibility={onSetProviderVisibility}
+            />
+          ))}
         </div>
       )}
 
@@ -2107,6 +2314,9 @@ function ProviderMark({ provider }: { provider: SetupProvider }) {
 }
 
 export function ProvidersPanel({
+  modelLinks,
+  onViewModels,
+  initialSearch = '',
   phase,
   info,
   loading,
@@ -2115,6 +2325,9 @@ export function ProvidersPanel({
   onOpenSetup,
   canChangeSetup,
 }: {
+  modelLinks?: ReadonlyMap<string, readonly string[]>;
+  onViewModels?: (id: string, search: string) => void;
+  initialSearch?: string;
   phase: ShellPhase;
   info: SetupInfo | null;
   loading: boolean;
@@ -2123,8 +2336,9 @@ export function ProvidersPanel({
   onOpenSetup: (action?: ProviderAction) => void;
   canChangeSetup: boolean;
 }) {
-  const [query, setQuery] = useState('');
+  const [query, setQuery] = useState(initialSearch);
   const providers = info?.providers ?? [];
+  const linked = (id: string) => onViewModels && modelLinks?.has(id);
   // Count before filtering so an ID stays visible even when its namesake
   // is hidden by the search query or in the other connection section.
   const labels = new Map<string, number>();
@@ -2262,20 +2476,36 @@ export function ProvidersPanel({
                           <Badge tone="ok">Connected</Badge>
                         </div>
                         <div className="muted settings-provider-desc">
-                          {providerKeySourceLabel(provider)} · {providerModelCount(provider)}
+                          {providerKeySourceLabel(provider)}
+                          {!linked(provider.id) && ' · ' + providerModelCount(provider)}
                           {provider.key_required ? '' : ' · local endpoints may omit the key'}
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        className="button"
-                        onClick={() => onOpenSetup(provider)}
-                        disabled={!canChangeSetup || loading || !!error}
-                        aria-label={`Manage ${provider.label} (${provider.id})`}
-                        title={`Manage ${provider.label} in guided setup (rotate key / change model)`}
-                      >
-                        Manage
-                      </button>
+                      <div className="settings-provider-links">
+                        <button
+                          type="button"
+                          className="button"
+                          onClick={() => onOpenSetup(provider)}
+                          disabled={!canChangeSetup || loading || !!error}
+                          aria-label={`Manage ${provider.label} (${provider.id})`}
+                          title={`Manage ${provider.label} in guided setup (rotate key / change model)`}
+                        >
+                          Manage
+                        </button>
+                        {linked(provider.id) && (
+                          <button
+                            type="button"
+                            className="button button-quiet"
+                            data-provider-models={provider.id}
+                            disabled={!canChangeSetup || loading || !!error}
+                            aria-label={`View ${providerModelCount(provider)} for ${provider.label} (${provider.id})`}
+                            onClick={() => onViewModels?.(provider.id, query)}
+                          >
+                            {providerModelCount(provider)}
+                            <ChevronRight size={13} aria-hidden="true" />
+                          </button>
+                        )}
+                      </div>
                     </div>
                   ))}
                 </div>

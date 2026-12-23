@@ -1124,6 +1124,13 @@ impl Host {
             event,
             Event::Resize(_, _) | Event::FocusLost | Event::Paste(_)
         ) {
+            self.state.invalidate_local_scope();
+            if let Some(menu) = &mut self.state.skill_menu {
+                menu.painted = None;
+            }
+            if let Some(menu) = &mut self.state.agent_menu {
+                menu.painted = false;
+            }
             self.state.status_typed = false;
             self.state.status_folder = None;
         }
@@ -1183,6 +1190,7 @@ impl Host {
                     && matches!(
                         self.state.overlay,
                         Overlay::Diff(_)
+                            | Overlay::Agent { .. }
                             | Overlay::Handoffs(_)
                             | Overlay::Aside(_)
                             | Overlay::Goal(_)
@@ -1190,6 +1198,39 @@ impl Host {
                     )
                 {
                     self.state.close_overlay();
+                    return true;
+                }
+                if let Overlay::Skills {
+                    matches, selected, ..
+                } = &self.state.overlay
+                {
+                    if self.state.prompt_available()
+                        && key.code == crossterm::event::KeyCode::Enter
+                        && !matches.get(*selected).is_some_and(|index| {
+                            self.state.skill_menu.as_ref().and_then(|m| m.painted) == Some(*index)
+                        })
+                    {
+                        self.state.suppress_repeat = true;
+                        return true;
+                    }
+                }
+                // The host requires a painted, complete identity. The state
+                // reducer separately checks that the selected profile still
+                // belongs to this chat and the active roster.
+                if matches!(self.state.overlay, Overlay::Agent { .. })
+                    && self.state.prompt_available()
+                    && matches!(
+                        key.code,
+                        crossterm::event::KeyCode::Enter | crossterm::event::KeyCode::Tab
+                    )
+                    && (self.active_job.is_some()
+                        || self.active_agent != self.state.active_agent
+                        || !self
+                            .state
+                            .current_agent_menu()
+                            .is_some_and(|menu| menu.painted))
+                {
+                    self.state.suppress_repeat = true;
                     return true;
                 }
                 let show_folder = local && !clipboard && self.state.wants_status_folder(key);
@@ -1611,6 +1652,7 @@ impl Host {
                     | Effect::RunShell { .. }
                     | Effect::ChangeDirectory { .. }
                     | Effect::OpenSkills(_)
+                    | Effect::InsertSkill { .. }
                     | Effect::OpenVariants
                     | Effect::SetVariant(_)
                     | Effect::CycleVariant
@@ -1680,6 +1722,7 @@ impl Host {
             Effect::RunShell { session } => self.start_user_shell(session),
             Effect::ChangeDirectory { session, path } => self.start_directory_change(session, path),
             Effect::OpenSkills(query) => self.open_skills(&query).await,
+            Effect::InsertSkill { ticket, index } => self.insert_checked_skill(ticket, index).await,
             Effect::OpenVariants => self.open_variants(),
             Effect::SetVariant(effort) => {
                 if let Some(clear_draft) = self.state.take_variant(&effect) {
@@ -1873,6 +1916,10 @@ impl Host {
                 }
             }
             Effect::OpenSessions => self.open_sessions(),
+            Effect::SessionScope { session, all } => self.change_session_scope(session, all),
+            Effect::OpenScopedSession { ticket, id } => {
+                Box::pin(self.open_scoped_session(ticket, id)).await
+            }
             Effect::FindSession { session, id } => {
                 if self.session_id != session
                     || self.state.session_id != Some(session)
@@ -2208,7 +2255,7 @@ impl Host {
         }
     }
 
-    fn recording_route_current(&self) -> bool {
+    fn primary_route_current(&self) -> bool {
         let Some(chat) = self.prompt_owner(self.session_id) else {
             return false;
         };
@@ -2243,7 +2290,7 @@ impl Host {
         if request.current(&self.state) && (self.runner.is_cancelled() || self.mcp_runner_stale()) {
             self.rebuild_runner();
         }
-        if !request.current(&self.state) || !self.recording_route_current() {
+        if !request.current(&self.state) || !self.primary_route_current() {
             self.state.push_notice(
                 NoticeKind::Warning,
                 "The recording draft or model changed. Check the chat and try again.",
@@ -4210,6 +4257,7 @@ pub(crate) fn report_mcp_outcomes(runtime: &Runtime) {
 
 #[cfg(test)]
 mod tests {
+    mod agent_picker;
     mod aside;
     mod attention;
     mod clipboard_image;
@@ -4256,6 +4304,7 @@ mod tests {
     mod session_delete;
     mod session_settings;
     mod sidebar;
+    mod skill_menu;
     mod stats;
     mod tab_history;
     mod tab_pointer;

@@ -2759,6 +2759,33 @@ fn decisions_require_global_opt_in_and_allow_project_veto_only() {
 }
 
 #[test]
+fn compatible_skills_require_global_opt_in_and_allow_project_veto_only() {
+    for (global, project, enabled) in [
+        ("", "", false),
+        ("", "true", false),
+        ("false", "true", false),
+        ("'yes'", "true", false),
+        ("true", "", true),
+        ("true", "true", true),
+        ("true", "false", false),
+        ("true", "'bad'", false),
+    ] {
+        let f = Fixture::new();
+        if !global.is_empty() {
+            f.write_global(&format!("compatible_skills = {global}\n"));
+        }
+        if !project.is_empty() {
+            f.write_project(&format!("compatible_skills = {project}\n"));
+        }
+        assert_eq!(
+            load_config(&f.paths).unwrap().compatible_skills,
+            enabled,
+            "global {global:?} project {project:?}"
+        );
+    }
+}
+
+#[test]
 fn subagent_depth_requires_a_global_integer_opt_in_and_projects_can_only_narrow() {
     assert_eq!(Config::default().subagent_depth, 1);
     let one = "[experimental]\nsubagent_depth = 1";

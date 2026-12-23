@@ -6,6 +6,7 @@
 
 import type { ModelDto, SessionDto } from '../contract';
 import { formatRelativeTime, modelDisplayName } from './format';
+import { modelName } from './modelLabel';
 import {
   KEYMAP_ACTIONS,
   ariaKeyshortcuts,
@@ -315,11 +316,14 @@ export function providerLabel(providerId: string): string {
  * `Meta / Muse Ember 1.1`, `Anthropic / Claude Sonnet 4.5`, `OpenAI / GPT-4.1`).
  * The raw catalog id stays in the button tooltip and the option values.
  */
-export function modelDisplayLabel(models: readonly ModelDto[], modelId: string): string {
-  const friendly = modelDisplayName(modelId);
+export function modelDisplayLabel(
+  models: readonly ModelDto[],
+  modelId: string,
+  style: 'brief' | 'route' = 'brief',
+): string {
   const model = models.find((entry) => entry.id === modelId);
-  if (!model) return friendly;
-  return `${providerLabel(model.provider)} / ${friendly}`;
+  if (!model) return modelDisplayName(modelId);
+  return `${providerLabel(model.provider)} / ${modelName(model, style)}`;
 }
 
 /**
@@ -335,7 +339,7 @@ export function modelOptions(
   modelId: string,
 ): Array<readonly [string, string, string]> {
   const options: Array<readonly [string, string, string]> = models.map(
-    (model) => [model.id, modelDisplayName(model.id), providerLabel(model.provider)] as const,
+    (model) => [model.id, modelName(model, 'route'), providerLabel(model.provider)] as const,
   );
   if (modelId.length > 0 && !options.some(([id]) => id === modelId)) {
     const prefix = modelId.includes('/') ? modelId.slice(0, modelId.indexOf('/')) : '';

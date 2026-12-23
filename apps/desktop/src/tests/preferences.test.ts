@@ -141,6 +141,9 @@ describe('UI preference defaults', () => {
       autoAcceptPermissions: false,
       followUpBehavior: 'steer',
       questionSubmitKey: 'enter',
+      timelineShell: 'grouped', timelineEdits: 'grouped', timelineReasoning: 'grouped',
+      timelineWorkers: 'grouped', timelineNotices: 'separate', timelineTools: 'grouped',
+      timelineCommentary: 'separate',
       timelineWidth: 'comfortable',
       wrapCodeBlocks: false,
       wrapFileLines: false,
@@ -1134,6 +1137,18 @@ describe('model visibility helpers', () => {
     expect(toggleFavouriteModel(['a'], '   ')).toEqual(['a']);
     // Backward-compatible prefs without favouriteModels default to no favourites.
     expect(parsePreferences({ hiddenModels: ['a'] }).favouriteModels).toEqual([]);
+  });
+
+  it('counts exact filtered IDs using a shared index and keeps other hidden preferences idempotently', () => {
+    const hidden = ['gone', 'unmatched', 'a'];
+    const group = [{ id: 'a' }, { id: 'b' }];
+    const ids = new Set(hidden);
+    expect(providerVisibilitySummary(group, ids)).toEqual(providerVisibilitySummary(group, hidden));
+    expect(modelVisibilityCounts(group, ids)).toEqual({ total: 2, visible: 1, hidden: 1 });
+    const next = setProviderModelsVisible(hidden, ['a', 'b'], false);
+    expect(next).toEqual(['gone', 'unmatched', 'a', 'b']);
+    expect(setProviderModelsVisible(next, ['a', 'b'], false)).toEqual(next);
+    expect(setProviderModelsVisible(next, ['a', 'b'], true)).toEqual(['gone', 'unmatched']);
   });
 
   it('computes per-provider visibility and bulk-sets every model of one provider (T19)', () => {

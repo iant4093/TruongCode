@@ -1,9 +1,12 @@
 import type { LocalFeature, SettingsOverview } from '../contract';
 
-// These opt-ins share one idle-host save. Patch only the two fields belonging
+// These opt-ins share one idle-host save. Patch only the fields belonging
 // to the chosen preference when the host confirms the change.
 export const TOOL_OPT_INS = {
   openai_decisions: { veto: 'decisions_blocked', error: 'decisionsError', label: 'OpenAI classifications' },
+  compatible_skills: {
+    veto: 'compatible_skills_blocked', error: 'compatibleSkillsError', label: 'compatible project skills',
+  },
   session_control: { veto: 'session_control_blocked', error: 'sessionControlError', label: 'chat handoffs' },
   anthropic_thinking_titles: {
     veto: 'thinking_titles_blocked', error: 'localFeatureError', label: 'Anthropic thinking titles',

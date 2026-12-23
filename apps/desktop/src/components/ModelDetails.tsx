@@ -2,7 +2,8 @@ import { useId, useState } from 'react';
 import { ChevronDown } from 'lucide-react';
 import type { ModelDto, ReasoningEffort } from '../contract';
 import { modelDisplayName } from '../lib/format';
-import { modelRelease } from '../lib/modelSearch';
+import { modelRelease } from '../lib/modelLabel';
+import { modelCost } from '../lib/modelPicker';
 import { mediaConflict, mediaHints, type StagedMedia } from '../lib/inputMedia';
 import { providerLabel } from '../lib/view';
 
@@ -24,9 +25,7 @@ export function ModelDetails({ model, effort, staged, unavailable }: {
   const conflict = model && staged && mediaConflict(model.input_media, staged);
   const features = [model?.supports_thinking && 'Thinking', model?.supports_caching && 'Prompt caching',
     model?.supports_fast && 'Fast mode'].filter(Boolean);
-  const prices = model && !model.pricing_unknown &&
-    [model.input_cost_per_mtok, model.output_cost_per_mtok].every((n) => Number.isFinite(n) && n >= 0) &&
-    (model.provider !== 'opencode' || model.input_cost_per_mtok > 0 || model.output_cost_per_mtok > 0);
+  const prices = model && modelCost(model) !== 'unknown';
   return (
     <aside className="model-details" data-expanded={expanded} aria-label="Model details">
       <button className="model-details-toggle" type="button" aria-expanded={expanded}

@@ -47,9 +47,12 @@ mod import;
 mod move_session;
 mod recording_export;
 mod request_draft;
+mod runner_store;
+mod search_projection;
 mod session_delete;
 #[cfg(test)]
 mod session_delete_tests;
+mod timeline_projection;
 mod tool_exchange;
 mod worker_tree;
 mod workers;
@@ -59,7 +62,9 @@ pub use goals::SessionGoal;
 pub use move_session::SessionMoveReview;
 pub use recording_export::SessionExportHistory;
 pub use request_draft::ReviewedRequest;
+pub use search_projection::{RecordingSearch, SearchBudget, SearchField};
 pub use session_delete::{DeleteReplacement, SessionDeleteReview};
+pub use timeline_projection::TimelineProjection;
 pub use workers::{WorkerInventory, WorkerRecord};
 
 // Read-modify-write transactions reserve the writer slot before their
@@ -587,10 +592,24 @@ impl SqliteRepository {
         }
         let mut connection = self.lock()?;
         let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let Some(mut row) = select_session(&tx, id)? else {
+        let Some(row) = select_session(&tx, id)? else {
             return Ok(None);
         };
-        if !applies(&row) || row.title == title || tx.query_row(
+        if !applies(&row) {
+            return Ok(None);
+        }
+        let changed = Self::apply_title(&tx, row, title)?;
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    fn apply_title(
+        tx: &Transaction<'_>,
+        mut row: SessionRecord,
+        title: &str,
+    ) -> Result<Option<SessionRecord>, StorageError> {
+        let id = row.id;
+        if title.trim().is_empty() || row.title == title || tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM session_archives WHERE session_id = ?1 AND archived = 1)",
             [id.to_string()], |record| record.get::<_, bool>(0),
         )? {
@@ -598,8 +617,7 @@ impl SqliteRepository {
         }
         row.title = title.to_owned();
         row.updated_at = now_millis().max(row.updated_at.saturating_add(1));
-        Self::write_session_fields(&tx, &row)?;
-        tx.commit()?;
+        Self::write_session_fields(tx, &row)?;
         Ok(Some(row))
     }
 
@@ -755,29 +773,30 @@ impl SqliteRepository {
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let existing =
             select_session(&transaction, id)?.ok_or(StorageError::SessionNotFound(id))?;
-        let SessionRecord {
-            parent_id,
-            title: existing_title,
-            workspace_path,
-            mode: existing_mode,
-            model_id: existing_model_id,
-            created_at,
-            updated_at: existing_updated_at,
-            ..
-        } = existing;
-        let updated = SessionRecord {
-            id,
-            parent_id,
-            title: title.unwrap_or(existing_title),
-            workspace_path,
-            mode: mode.unwrap_or(existing_mode),
-            model_id: model_id.unwrap_or(existing_model_id),
-            created_at,
-            updated_at: now_millis().max(existing_updated_at.saturating_add(1)),
-        };
-        Self::write_session_fields(&transaction, &updated)?;
+        let updated = Self::update_fields_on(&transaction, existing, title, mode, model_id)?;
         transaction.commit()?;
         Ok(updated)
+    }
+
+    fn update_fields_on(
+        tx: &Transaction<'_>,
+        mut row: SessionRecord,
+        title: Option<String>,
+        mode: Option<AgentMode>,
+        model_id: Option<String>,
+    ) -> Result<SessionRecord, StorageError> {
+        if let Some(title) = title {
+            row.title = title;
+        }
+        if let Some(mode) = mode {
+            row.mode = mode;
+        }
+        if let Some(model_id) = model_id {
+            row.model_id = model_id;
+        }
+        row.updated_at = now_millis().max(row.updated_at.saturating_add(1));
+        Self::write_session_fields(tx, &row)?;
+        Ok(row)
     }
 
     pub(crate) fn write_session_fields(
@@ -841,45 +860,7 @@ impl SqliteRepository {
         let transaction =
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         ensure_session_exists(&transaction, message.session_id)?;
-        let existing = transaction
-            .query_row(
-                "SELECT session_id, seq FROM messages WHERE id = ?1",
-                params![message.id.to_string()],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-            )
-            .optional()?;
-        let seq = match existing {
-            Some((stored_session_id, seq)) => {
-                let stored_session_id = parse_uuid("messages.session_id", &stored_session_id)?;
-                if stored_session_id != message.session_id {
-                    return Err(StorageError::MessageSessionMismatch {
-                        id: message.id,
-                        expected: message.session_id,
-                        actual: stored_session_id,
-                    });
-                }
-                transaction.execute(
-                    "UPDATE messages SET role = ?1, created_at = ?2 WHERE id = ?3",
-                    params![
-                        message.role.as_str(),
-                        message.created_at,
-                        message.id.to_string(),
-                    ],
-                )?;
-                crate::native_compaction::invalidate_rewrite(
-                    &transaction,
-                    message.session_id,
-                    seq,
-                )?;
-                replace_parts(&transaction, message.id, &message.parts)?;
-                seq
-            }
-            None => {
-                let next_seq = next_message_seq(&transaction, message.session_id)?;
-                insert_message_row(&transaction, message, next_seq)?;
-                next_seq
-            }
-        };
+        let seq = save_message_on(&transaction, message)?;
         transaction.commit()?;
         Ok(seq)
     }
@@ -932,6 +913,46 @@ impl SqliteRepository {
             ],
         )
     }
+}
+
+// The caller checks session ownership inside this same writer transaction.
+fn save_message_on(transaction: &Transaction<'_>, message: &Message) -> Result<i64, StorageError> {
+    let existing = transaction
+        .query_row(
+            "SELECT session_id, seq FROM messages WHERE id = ?1",
+            params![message.id.to_string()],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()?;
+    let seq = match existing {
+        Some((stored_session_id, seq)) => {
+            let stored_session_id = parse_uuid("messages.session_id", &stored_session_id)?;
+            if stored_session_id != message.session_id {
+                return Err(StorageError::MessageSessionMismatch {
+                    id: message.id,
+                    expected: message.session_id,
+                    actual: stored_session_id,
+                });
+            }
+            transaction.execute(
+                "UPDATE messages SET role = ?1, created_at = ?2 WHERE id = ?3",
+                params![
+                    message.role.as_str(),
+                    message.created_at,
+                    message.id.to_string(),
+                ],
+            )?;
+            crate::native_compaction::invalidate_rewrite(transaction, message.session_id, seq)?;
+            replace_parts(transaction, message.id, &message.parts)?;
+            seq
+        }
+        None => {
+            let next_seq = next_message_seq(transaction, message.session_id)?;
+            insert_message_row(transaction, message, next_seq)?;
+            next_seq
+        }
+    };
+    Ok(seq)
 }
 
 /// Load every message of `session_id` in display order on an existing
@@ -1451,16 +1472,19 @@ impl MessageStore for SqliteRepository {
         };
         let record = SqliteRepository::create_session(self, &new)
             .map_err(|error| AgentError::Storage(error.to_string()))?;
-        Ok(opencode_core::agent::SessionInfo {
-            id: record.id,
-            parent_id: record.parent_id,
-            title: record.title,
-            workspace_path: record.workspace_path,
-            mode: record.mode,
-            model_id: record.model_id,
-            created_at: record.created_at,
-            updated_at: record.updated_at,
-        })
+        Ok(session_info(record))
+    }
+}
+fn session_info(record: SessionRecord) -> opencode_core::agent::SessionInfo {
+    opencode_core::agent::SessionInfo {
+        id: record.id,
+        parent_id: record.parent_id,
+        title: record.title,
+        workspace_path: record.workspace_path,
+        mode: record.mode,
+        model_id: record.model_id,
+        created_at: record.created_at,
+        updated_at: record.updated_at,
     }
 }
 

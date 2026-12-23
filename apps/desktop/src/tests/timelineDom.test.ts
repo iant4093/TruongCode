@@ -330,8 +330,84 @@ it.each(['steer', 'queue'] as const)('places one busy request before existing wo
   expect(bridge.invoke.mock.calls.some(([name]) => name === 'send_prompt' || name === 'steer_prompt')).toBe(false);
   displayed = { ...displayed, busy: false, running_session_id: null, running_session_ids: [] };
   await act(async () => bridge.agent?.({ payload: { type: 'turn_finished', session_id: SESSION_ID, reason: 'completed', steps: 1 } }));
-  expect(bridge.invoke).toHaveBeenCalledWith('send_prompt', { prompt: 'Do this first' });
+  expect(bridge.invoke).toHaveBeenCalledWith('send_prompt', {
+    prompt: 'Do this first',
+    queueTarget: { kind: 'chat', workspace: displayed.workspace_path, sessionId: SESSION_ID, createdAt: session().created_at },
+  });
   expect(queueForSession(loadQueueStore(), SESSION_ID).map((entry) => entry.text)).toEqual(['Already waiting']);
+});
+
+const queueOwner = {
+  kind: 'chat' as const, sessionId: SESSION_ID, workspace: '/work/demo', createdAt: session().created_at,
+};
+const sendHere = '[aria-label="Send the reviewed queued message to the current chat"]';
+const sends = () => bridge.invoke.mock.calls.filter(([cmd]) => cmd === 'send_prompt' || cmd === 'send_prompt_to_session');
+
+it.each([
+  { source: 'legacy', target: undefined },
+  { source: 'moved', target: { ...queueOwner, workspace: '/other/private' } },
+  { source: 'replaced', target: { ...queueOwner, createdAt: queueOwner.createdAt - 1 } },
+])('requires review of one $source message after a turn finishes, then sends only to the confirmed owner', async ({ target }) => {
+  const store = enqueuePrompt({}, SESSION_ID, 'Check before sending', { target }).store;
+  saveQueueStore(enqueuePrompt(store, SESSION_ID, 'Still waiting').store);
+  await mount({}, { busy: true });
+  displayed = { ...displayed, busy: false, running_session_id: null, running_session_ids: [] };
+  await act(async () => bridge.agent?.({ payload: { type: 'turn_finished', session_id: SESSION_ID, reason: 'completed', steps: 1 } }));
+  expect(sends()).toEqual([]);
+  expect(queueForSession(loadQueueStore(), SESSION_ID)).toHaveLength(2);
+  await click('.followup-queue-send-next');
+  expect(sends()).toEqual([]);
+  expect(get(sendHere)).toBeTruthy();
+  expect(container.textContent).not.toContain('/other/private');
+  await click(sendHere);
+  expect(sends()).toEqual([['send_prompt', { prompt: 'Check before sending', queueTarget: queueOwner }]]);
+  expect(queueForSession(loadQueueStore(), SESSION_ID).map((item) => item.text)).toEqual(['Still waiting']);
+});
+
+it('rejects a transfer notice after editing its message and keeps the original destination on a failed retry', async () => {
+  const target = { ...queueOwner, workspace: '/original/private' };
+  saveQueueStore(enqueuePrompt({}, SESSION_ID, 'Prior version', { target }).store);
+  await mount();
+  await click('.followup-queue-send-next');
+  await click('.followup-queue-edit');
+  await type('.followup-queue-edit-input', 'Reviewed again');
+  await click('.followup-queue-edit-save');
+  await click(sendHere);
+  expect(sends()).toEqual([]);
+  await click('.followup-queue-send-next');
+  const invoke = bridge.invoke.getMockImplementation()!;
+  bridge.invoke.mockImplementation((name: string, args: unknown) =>
+    name === 'send_prompt' ? Promise.reject('Rejected after review') : invoke(name, args));
+  await click(sendHere);
+  expect(sends()).toEqual([['send_prompt', { prompt: 'Reviewed again', queueTarget: queueOwner }]]);
+  expect(queueForSession(loadQueueStore(), SESSION_ID)[0]).toMatchObject({ text: 'Reviewed again', target });
+  await click('.followup-queue-send-next');
+  expect(get(sendHere)).toBeTruthy();
+  expect(sends()).toHaveLength(1);
+});
+
+it.each(['same', 'unbound', 'different'] as const)('checks a hidden %s owner before handing off its queue', async (variant) => {
+  const id = 'hidden-primary';
+  const owner = { ...queueOwner, sessionId: id };
+  const target = variant === 'unbound' ? undefined : variant === 'different' ? { ...owner, createdAt: 7 } : owner;
+  saveQueueStore(enqueuePrompt({}, id, 'Hidden message', { target }).store);
+  const invoke = bridge.invoke.getMockImplementation()!;
+  let running = true;
+  bridge.invoke.mockImplementation((name: string, args: unknown) => {
+    if (name === 'bootstrap') return Promise.resolve({ ...displayed,
+      sessions: [session(), session({ id })],
+      running_session_ids: running ? [id] : [], running_session_id: running ? id : null,
+    });
+    if (name === 'send_prompt_to_session') return Promise.resolve({ session_id: id });
+    return invoke(name, args);
+  });
+  await mount();
+  running = false;
+  await act(async () => bridge.agent?.({ payload: { type: 'turn_finished', session_id: id, reason: 'completed', steps: 1 } }));
+  expect(sends()).toEqual(variant === 'same'
+    ? [['send_prompt_to_session', { sessionId: id, prompt: 'Hidden message', queueTarget: owner }]] : []);
+  expect(queueForSession(loadQueueStore(), id)).toHaveLength(variant === 'same' ? 0 : 1);
+  expect(get('.followup-queue')).toBeNull();
 });
 
 it('keeps worker transcripts read-only even with both local shortcuts configured', async () => {
@@ -585,4 +661,30 @@ it('keeps expanded plain text selectable across containment boundaries and finds
   expect(body.textContent).toBe(text);
   await key('Escape', {});
   expect(get('.prompt-chunk')).toBeTruthy();
+});
+
+it('changes a whole activity preset in one edit and persists a custom preference without replacing the draft', async () => {
+  await mount();
+  await type('.composer-input', 'Keep this local text');
+  await key('o', { code: 'KeyO', ctrlKey: true });
+  await type('.palette-search-input', 'timeline detail');
+  await click('.palette-setting-row[aria-label="Timeline detail"]');
+  await act(async () => { await vi.dynamicImportSettled(); });
+  const select = (label: string) => get('select[aria-label="' + label + '"]') as HTMLSelectElement;
+  const choose = (label: string, value: string) => act(async () => {
+    const field = select(label);
+    field.value = value;
+    field.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  expect(select('Timeline detail').value).toBe('compact');
+  await choose('Timeline detail', 'everything');
+  expect(loadPreferences()).toMatchObject({ timelineShell: 'expanded', timelineReasoning: 'expanded', timelineTools: 'separate' });
+  await click('.settings-activity-options summary');
+  await choose('Shell commands', 'hidden');
+  expect(select('Timeline detail').value).toBe('custom');
+  expect(loadPreferences()).toMatchObject({ timelineShell: 'hidden', timelineReasoning: 'expanded', timelineTools: 'separate' });
+  await choose('Timeline detail', 'compact');
+  expect(select('Shell commands').value).toBe('grouped');
+  await click('.settings-back-link');
+  expect((get('.composer-input') as HTMLTextAreaElement).value).toBe('Keep this local text');
 });

@@ -14,7 +14,7 @@ use super::model::{catalog_for, resolve_model, ResolvedModel};
 use super::paths::ConfigPaths;
 use super::prompt::{load_system_prompt, SystemPrompt};
 use super::settings::{load_config, Config};
-use super::skills::{load_skills, SkillDefinition};
+use super::skills::{load_skills_with_compatibility, SkillDefinition};
 
 /// Everything loaded for one workspace by [`ConfigLoader::load`].
 #[derive(Debug, Clone, PartialEq)]
@@ -157,7 +157,7 @@ impl ConfigLoader {
         let catalog = catalog_for(paths)?;
         let instructions = load_instructions_for(paths, working_dir.as_ref())?;
         let commands = load_commands(paths)?;
-        let skills = load_skills(paths)?;
+        let skills = load_skills_with_compatibility(paths, config.compatible_skills)?;
         let custom_agents = load_custom_agents(paths)?;
         let system_prompt = load_system_prompt(paths)?;
         Ok(LoadedConfig {

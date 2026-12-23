@@ -3,9 +3,10 @@
 //! Skills are discovered by `opencode-integrations`
 //! (`.opencode/skills/<id>/SKILL.md` project + `<global config>/skills/<id>/SKILL.md`,
 //! with project overriding global) and handed to this tool as an in-memory
-//! registry of [`SkillInfo`] values. The tool never touches the filesystem:
-//! it looks the requested id up in that registry, so a skill id can never
-//! escape the loaded set (no path traversal, no reading arbitrary files).
+//! registry of [`SkillInfo`] values. The id only selects a loaded skill.
+//! Instructions are read from that registry. An explicit request for
+//! supporting files can additionally sample names from an approved project
+//! skill directory, never file contents or paths supplied by the model.
 //!
 //! Execution mirrors OpenCode's `skill` tool contract:
 //!
@@ -24,6 +25,8 @@
 //!   with an explicit continuation that works for global skills too;
 //! * unknown ids fail with [`ToolError::NotFound`] listing the available ids.
 
+mod files;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -32,7 +35,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use opencode_core::path_util::normalize_path;
-use opencode_core::permission::PermissionAction;
+use opencode_core::permission::{PermissionAction, PermissionRequester};
 use opencode_core::tool::{Tool, ToolContext, ToolDefinition, ToolError, ToolOutput};
 
 /// Stable tool name used in tool-call JSON, permission targets and prompts.
@@ -82,9 +85,12 @@ pub struct SkillInfo {
     pub name: String,
     /// Optional frontmatter description shown in the prompt listing.
     pub description: Option<String>,
+    /// False suppresses discovery in the prompt and error messages.
+    /// Exact user references are still resolved and permission checked.
+    pub autoinvoke: bool,
     /// Markdown body returned when the skill is loaded.
     pub body: String,
-    /// Source `SKILL.md` path (display only).
+    /// Loaded manifest, also the anchor for project file discovery.
     pub path: PathBuf,
     /// Global or project layer.
     pub scope: SkillScope,
@@ -103,6 +109,20 @@ impl SkillInfo {
     }
 }
 
+/// Inspect read denials without granting a permission or opening a skill.
+/// Suggestions, prompt entries and explicit requests use the same identity.
+pub fn skill_denied(
+    permissions: &dyn PermissionRequester,
+    id: &str,
+    manifest: &std::path::Path,
+) -> bool {
+    let read = PermissionAction::Read;
+    permissions.is_explicitly_denied(read, &format!("skill:{id}"))
+        || manifest
+            .ancestors()
+            .any(|path| permissions.is_explicitly_denied(read, &normalize_path(path)))
+}
+
 /// Arguments accepted by the `skill` tool.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -110,6 +130,8 @@ struct SkillArgs {
     /// Skill id (a loaded directory name, or the id from an `@<id>` mention).
     id: String,
     cursor: Option<String>,
+    #[serde(default)]
+    files: bool,
 }
 
 /// Loads a loaded skill's full instructions into the current conversation.
@@ -159,11 +181,19 @@ impl SkillTool {
         self.skills.get(without_prefix)
     }
 
-    fn unknown_skill_message(&self, requested: &str) -> String {
-        if self.skills.is_empty() {
+    fn unknown_skill_message(&self, requested: &str, ctx: &ToolContext) -> String {
+        let available = self
+            .skills
+            .values()
+            .filter(|s| {
+                s.autoinvoke && !skill_denied(ctx.permission_requester.as_ref(), &s.id, &s.path)
+            })
+            .map(|s| s.id.as_str())
+            .take(100)
+            .collect::<Vec<_>>();
+        if available.is_empty() {
             return format!("unknown skill `{requested}`; no skills are available");
         }
-        let available: Vec<&str> = self.skills.keys().map(String::as_str).collect();
         format!(
             "unknown skill `{requested}`; available skills: {}",
             available.join(", ")
@@ -194,6 +224,10 @@ impl Tool for SkillTool {
             json!({
                 "type": "object",
                 "properties": {
+                    "files": {
+                        "type":"boolean",
+                        "description":"On the first page, sample up to ten relative supporting file names for a project skill. Requires directory read access. Read selected files separately."
+                    },
                     "cursor": {
                         "type":"string",
                         "description":"Use only the continuation token returned by the previous page for this skill."
@@ -242,11 +276,32 @@ impl Tool for SkillTool {
         // Validate against the in-memory registry before asking for permission:
         // an unknown id is not a promptable action, and no path is ever touched.
         let Some(skill) = self.resolve(requested) else {
-            return Err(ToolError::NotFound(self.unknown_skill_message(requested)));
+            return Err(ToolError::NotFound(
+                self.unknown_skill_message(requested, ctx),
+            ));
         };
 
-        ctx.check_permission(PermissionAction::Read, format!("skill:{}", skill.id))
+        let target = format!("skill:{}", skill.id);
+        // A path-specific denial can veto the logical skill permission.
+        // Still make an actual denied request so the CLI records it.
+        if let Some(denied) = skill.path.ancestors().map(normalize_path).find(|path| {
+            ctx.permission_requester
+                .is_explicitly_denied(PermissionAction::Read, path)
+        }) {
+            ctx.check_permission(PermissionAction::Read, denied).await?;
+            return Err(ToolError::PermissionDenied {
+                action: PermissionAction::Read,
+                target,
+            });
+        }
+        ctx.check_permission(PermissionAction::Read, target.clone())
             .await?;
+        if skill_denied(ctx.permission_requester.as_ref(), &skill.id, &skill.path) {
+            return Err(ToolError::PermissionDenied {
+                action: PermissionAction::Read,
+                target,
+            });
+        }
 
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
@@ -254,6 +309,14 @@ impl Tool for SkillTool {
         let start = match args.cursor {
             Some(token) => page_start(&token, ctx, skill)?,
             None => 0,
+        };
+        let files = if args.files && start == 0 && skill.scope == SkillScope::Project
+        // A standalone Markdown skill shares its parent with unrelated skills.
+        && skill.path.file_name().is_some_and(|name| name == "SKILL.md")
+        {
+            files::sample(ctx, skill).await?
+        } else {
+            String::new()
         };
         let body = page(&skill.body[start..]);
         let end = start + body.len();
@@ -265,7 +328,7 @@ impl Tool for SkillTool {
         let name_text = escape_text(&skill.name);
 
         let mut content = format!(
-            "<skill_content name=\"{name_attribute}\">\n# Skill: {name_text}\n\n{body}\n\nBase directory for this skill: {directory}\nSkill source: {path} ({scope} skills)\nRelative paths in this skill (e.g. scripts/, references/) are relative to this base directory.\n</skill_content>",
+            "<skill_content name=\"{name_attribute}\">\n# Skill: {name_text}\n\n{body}\n\nBase directory for this skill: {directory}\nSkill source: {path} ({scope} skills)\nRelative paths in this skill (e.g. scripts/, references/) are relative to this base directory.{files}\n</skill_content>",
             scope = skill.scope.as_str(),
         );
         if let Some(token) = &next_cursor {
@@ -396,10 +459,25 @@ fn collapse_description(text: &str, max_chars: usize) -> String {
 /// The section is model-agnostic: it is appended after model-specific prompt
 /// optimization and before `AGENTS.md` instructions, which always stay last.
 pub fn render_available_skills(skills: &[SkillInfo]) -> Option<String> {
-    if skills.is_empty() {
+    render_index(skills, "Skills provide specialized instructions and workflows for specific tasks. Use the `skill` \
+         tool to load a skill's instructions when a task matches its description, or when the user \
+         references a skill with `@<skill-id>` in their message. Always call the `skill` tool \
+         with the skill id before following a skill's instructions; do not guess a skill's \
+         content.")
+}
+
+/// A custom primary may retain the project index for interpreting user
+/// mentions while its allowlist excludes the loader. Do not tell that
+/// profile to issue an impossible tool call or to read a manifest directly.
+pub fn render_skill_mentions(skills: &[SkillInfo]) -> Option<String> {
+    render_index(skills, "This profile has only skill descriptions. Use these to recognize user mentions. The skill loader is unavailable. Never infer instructions or delegate a skill lookup to bypass this limit.")
+}
+
+fn render_index(skills: &[SkillInfo], guidance: &str) -> Option<String> {
+    let mut sorted: Vec<&SkillInfo> = skills.iter().filter(|s| s.autoinvoke).collect();
+    if sorted.is_empty() {
         return None;
     }
-    let mut sorted: Vec<&SkillInfo> = skills.iter().collect();
     sorted.sort_by(|left, right| left.id.cmp(&right.id));
     let mut entries = String::new();
     for skill in sorted {
@@ -420,12 +498,6 @@ pub fn render_available_skills(skills: &[SkillInfo]) -> Option<String> {
         entries.push_str("  </skill>\n");
     }
     Some(format!(
-        "## Available skills\n\n\
-         Skills provide specialized instructions and workflows for specific tasks. Use the `skill` \
-         tool to load a skill's instructions when a task matches its description, or when the user \
-         references a skill with `@<skill-id>` in their message. Always call the `skill` tool \
-         with the skill id before following a skill's instructions; do not guess a skill's \
-         content.\n\n\
-         <available_skills>\n{entries}</available_skills>"
+        "## Available skills\n\n{guidance}\n\n<available_skills>\n{entries}</available_skills>"
     ))
 }

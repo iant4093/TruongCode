@@ -15,8 +15,8 @@
 //! runtime/config data, not transcript text, and are never copied into a hit
 //! or snippet. Subagent child sessions (`parent_id != null`) are excluded so
 //! the list matches Home/Search; their transcripts stay reachable from the
-//! parent thread. Archive pin/archive state is a UI-only overlay, so this
-//! backend is archive-agnostic and returns every matching session.
+//! parent thread. Search includes both archive states for the desktop's
+//! Show archived filter. Recheck each candidate against the selected state.
 //!
 //! Matching is a literal, case-insensitive substring test (Unicode-aware
 //! lowercasing; no SQL `LIKE`, so `%`, `_` and `\` are ordinary characters).
@@ -32,9 +32,8 @@
 //!
 //! # Bounding
 //!
-//! The storage crate is behind its frozen public repository API, so the
-//! desktop host loads transcripts through `SqliteRepository::load_messages`
-//! (one JOIN per session) and scans them newest-session-first under explicit
+//! The storage query returns only bounded searchable fields and skips media
+//! data, reasoning and provider replay. Scan newest-session-first under explicit
 //! budgets: at most [`SEARCH_MAX_SESSIONS_SCANNED`] sessions, at most
 //! [`SEARCH_MAX_MESSAGES_SCANNED`] messages, at most [`SEARCH_MAX_TEXT_BYTES`]
 //! of part text, and at most [`SEARCH_MAX_PART_SCAN_CHARS`] characters of any
@@ -44,10 +43,9 @@
 //! (the units JavaScript `String.prototype.slice` uses) computed on the
 //! sanitized plain text.
 
-use std::borrow::Cow;
-
-use opencode_core::message::{MessagePart, Role};
-use opencode_storage::repository::{SessionRecord, SqliteRepository};
+use opencode_storage::repository::{
+    RecordingSearch, SearchBudget, SessionRecord, SqliteRepository,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::dto::HomeSessionDto;
@@ -180,7 +178,7 @@ pub fn rank_score(title_matches: u32, match_count: u32) -> u32 {
 /// and their stored transcripts for `raw_query`.
 ///
 /// Returns ranked [`SessionSearchHit`] rows, at most the resolved `limit`.
-/// Archived sessions are included: archive state is frontend-only.
+/// Archived sessions are included for the optional Show archived view.
 pub fn search_sessions(
     repository: &SqliteRepository,
     sessions: &[SessionRecord],
@@ -209,61 +207,50 @@ pub fn search_sessions(
     });
 
     let mut hits: Vec<SessionSearchHit> = Vec::new();
-    let mut messages_scanned = 0usize;
-    let mut bytes_scanned = 0usize;
-
+    const UNAVAILABLE: &str = "Could not search the saved conversations.";
+    let archives = repository.session_archives().map_err(|_| UNAVAILABLE)?;
+    let mut budget = SearchBudget::new(
+        SEARCH_MAX_MESSAGES_SCANNED,
+        SEARCH_MAX_TEXT_BYTES,
+        SEARCH_MAX_PART_SCAN_CHARS,
+    );
     for session in candidates.into_iter().take(SEARCH_MAX_SESSIONS_SCANNED) {
-        if messages_scanned >= SEARCH_MAX_MESSAGES_SCANNED || bytes_scanned >= SEARCH_MAX_TEXT_BYTES
-        {
+        if budget.exhausted() {
             break;
         }
+        let expected_archive = archives.get(&session.id).copied().unwrap_or(false);
         let mut accumulator = SessionAccumulator::new(session);
         accumulator.add_matches(SearchSource::Title, &session.title, &needle, None);
-
-        let messages = repository.load_messages(session.id).map_err(|error| {
-            format!(
-                "failed to search session `{}`: could not load its transcript: {error}",
-                session.id
+        let current = repository
+            .visit_search_fields(
+                session,
+                expected_archive,
+                RecordingSearch::FileName,
+                &mut budget,
+                |field| {
+                    let source = if field.tool {
+                        SearchSource::Tool
+                    } else {
+                        SearchSource::Message
+                    };
+                    accumulator.add_matches(source, field.text, &needle, field.message_id);
+                },
             )
-        })?;
-        'messages: for message in &messages {
-            if messages_scanned >= SEARCH_MAX_MESSAGES_SCANNED
-                || bytes_scanned >= SEARCH_MAX_TEXT_BYTES
-            {
-                break 'messages;
-            }
-            messages_scanned += 1;
-            // System prompts are runtime configuration, never searched.
-            if message.role == Role::System {
-                continue;
-            }
-            let text_source = if message.role == Role::Tool {
-                SearchSource::Tool
-            } else {
-                SearchSource::Message
-            };
-            for part in &message.parts {
-                let Some((source, text)) = part_search_text(part, text_source) else {
-                    continue;
-                };
-                let text = truncate_to_chars(text.as_ref(), SEARCH_MAX_PART_SCAN_CHARS);
-                bytes_scanned = bytes_scanned.saturating_add(text.len());
-                let message_id = (matches!(message.role, Role::User | Role::Assistant)
-                    && matches!(part, MessagePart::Text { .. })
-                    && message.session_id == session.id
-                    && !message.id.is_nil())
-                .then_some(message.id);
-                accumulator.add_matches(source, text, &needle, message_id);
-                if bytes_scanned >= SEARCH_MAX_TEXT_BYTES {
-                    break 'messages;
-                }
-            }
+            .map_err(|_| UNAVAILABLE)?;
+        // Skip stale title matches along with their transcript fields.
+        if !current {
+            continue;
         }
         if let Some(hit) = accumulator.finish() {
             hits.push(hit);
         }
     }
 
+    rank_and_truncate(&mut hits, limit);
+    Ok(hits)
+}
+
+fn rank_and_truncate(hits: &mut Vec<SessionSearchHit>, limit: usize) {
     hits.sort_by(|left, right| {
         right
             .score
@@ -273,7 +260,6 @@ pub fn search_sessions(
             .then_with(|| left.session.id.cmp(&right.session.id))
     });
     hits.truncate(limit);
-    Ok(hits)
 }
 
 // ---------------------------------------------------------------------------
@@ -367,108 +353,6 @@ impl<'a> SessionAccumulator<'a> {
 // ---------------------------------------------------------------------------
 // Transcript text extraction
 // ---------------------------------------------------------------------------
-
-/// Extract searchable text from one message part. `text_source` is `Tool` for
-/// tool-role messages and `Message` otherwise; tool-call/tool-result parts are
-/// always `Tool`. Hidden reasoning and step telemetry are not searchable.
-fn part_search_text<'a>(
-    part: &'a MessagePart,
-    text_source: SearchSource,
-) -> Option<(SearchSource, Cow<'a, str>)> {
-    match part {
-        MessagePart::Text { text } => Some((text_source, Cow::Borrowed(text.as_str()))),
-        MessagePart::Compaction { summary, .. } => {
-            Some((SearchSource::Message, Cow::Borrowed(summary.as_str())))
-        }
-        MessagePart::ToolCall {
-            name, arguments, ..
-        } => {
-            let mut text = String::new();
-            append_token(&mut text, name, SEARCH_MAX_PART_SCAN_CHARS * 4);
-            flatten_json(arguments, &mut text, SEARCH_MAX_PART_SCAN_CHARS * 4);
-            Some((SearchSource::Tool, Cow::Owned(text)))
-        }
-        MessagePart::ToolResult { name, output, .. } => {
-            let mut text = String::with_capacity(name.len() + output.len() + 1);
-            append_token(&mut text, name, SEARCH_MAX_PART_SCAN_CHARS * 4);
-            append_token(&mut text, output, SEARCH_MAX_PART_SCAN_CHARS * 4);
-            Some((SearchSource::Tool, Cow::Owned(text)))
-        }
-        MessagePart::Recording {
-            media_type, name, ..
-        } => name.as_deref().and_then(|name| {
-            opencode_core::recording::recording_kind(media_type)?;
-            let safe = opencode_core::recording::sanitize_recording_name(media_type, Some(name));
-            Some((text_source, Cow::Owned(safe)))
-        }),
-        // Image and PDF bytes are opaque; only the optional display filename
-        // is searchable text (never the base64 payload). T115 adds PDFs.
-        MessagePart::Image { name, .. } | MessagePart::Document { name, .. } => name
-            .as_deref()
-            .map(|name| (text_source, Cow::Borrowed(name))),
-        MessagePart::Reasoning { .. }
-        | MessagePart::ProviderReplay(_)
-        | MessagePart::StepMeta { .. } => None,
-    }
-}
-
-/// Flatten tool-call arguments into readable plain text (object keys, string
-/// values, numbers and booleans; arrays and nested objects are visited in
-/// order). Whitespace/control characters become spaces; output is bounded by
-/// `max_bytes` so a giant write argument cannot allocate unbounded text.
-fn flatten_json(value: &serde_json::Value, out: &mut String, max_bytes: usize) {
-    if out.len() >= max_bytes {
-        return;
-    }
-    match value {
-        serde_json::Value::Null => {}
-        serde_json::Value::Bool(flag) => {
-            append_token(out, if *flag { "true" } else { "false" }, max_bytes);
-        }
-        serde_json::Value::Number(number) => {
-            append_token(out, &number.to_string(), max_bytes);
-        }
-        serde_json::Value::String(text) => append_token(out, text, max_bytes),
-        serde_json::Value::Array(items) => {
-            for item in items {
-                flatten_json(item, out, max_bytes);
-                if out.len() >= max_bytes {
-                    return;
-                }
-            }
-        }
-        serde_json::Value::Object(map) => {
-            for (key, item) in map {
-                append_token(out, key, max_bytes);
-                flatten_json(item, out, max_bytes);
-                if out.len() >= max_bytes {
-                    return;
-                }
-            }
-        }
-    }
-}
-
-/// Append one whitespace-normalized token, stopping once `max_bytes` is hit.
-fn append_token(out: &mut String, token: &str, max_bytes: usize) {
-    if out.len() >= max_bytes {
-        return;
-    }
-    if !out.is_empty() && !out.ends_with(' ') {
-        out.push(' ');
-    }
-    for character in token.chars() {
-        let replacement = if character.is_control() || character.is_whitespace() {
-            ' '
-        } else {
-            character
-        };
-        if out.len() + replacement.len_utf8() > max_bytes {
-            return;
-        }
-        out.push(replacement);
-    }
-}
 
 /// Borrow the first `max_chars` characters of `text`.
 fn truncate_to_chars(text: &str, max_chars: usize) -> &str {
@@ -766,7 +650,7 @@ fn strip_inline_markdown(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use opencode_core::{Message, Role};
+    use opencode_core::{Message, MessagePart, Role};
     use opencode_storage::repository::NewSession;
     use uuid::Uuid;
 
@@ -1240,15 +1124,28 @@ mod tests {
             );
             ids.push(record.id);
         }
-        // Force identical timestamps so only the id tiebreaker decides.
         let db = repository;
         let mut sessions = db.list_sessions().expect("list");
+        let mut first = search_sessions(&db, &sessions, "composer", None).expect("search");
+        let mut second = search_sessions(&db, &sessions, "composer", None).expect("search");
+        // A fabricated timestamp is not the owner selected in SQLite.
         for session in &mut sessions {
             session.updated_at = 1_700_000_000_000;
             session.created_at = 1_700_000_000_000;
         }
-        let first = search_sessions(&db, &sessions, "composer", None).expect("search");
-        let second = search_sessions(&db, &sessions, "composer", None).expect("search");
+        assert!(search_sessions(&db, &sessions, "composer", None)
+            .unwrap()
+            .is_empty());
+
+        // Tie the actual hit timestamps after the owner-checked reads, so
+        // the same ranking function must resolve both incoming orders by id.
+        second.reverse();
+        for hit in first.iter_mut().chain(&mut second) {
+            hit.session.updated_at = 1_700_000_000_000;
+            hit.session.created_at = 1_700_000_000_000;
+        }
+        rank_and_truncate(&mut first, SEARCH_DEFAULT_LIMIT as usize);
+        rank_and_truncate(&mut second, SEARCH_DEFAULT_LIMIT as usize);
         let first_ids: Vec<Uuid> = first.iter().map(|hit| hit.session.id).collect();
         let second_ids: Vec<Uuid> = second.iter().map(|hit| hit.session.id).collect();
         assert_eq!(first_ids, second_ids);
@@ -1619,5 +1516,188 @@ mod tests {
         assert!(query_range.1 >= query_range.0);
         assert_eq!(normalize_query("  abc  "), "abc");
         assert_eq!(normalize_query(&"é".repeat(250)).chars().count(), 200);
+    }
+
+    #[test]
+    fn desktop_and_cli_share_visible_matches_and_reject_stale_titles() {
+        let db = SqliteRepository::open_in_memory().unwrap();
+        let row = session(&db, WORKSPACE_A, "Signal summary");
+        let other = session(&db, WORKSPACE_B, "Unrelated");
+        append(
+            &db,
+            row.id,
+            Role::User,
+            vec![
+                MessagePart::text("signal report"),
+                MessagePart::recording(
+                    "audio/wav",
+                    "never-leak",
+                    Some("secret-folder/chime.wav".into()),
+                ),
+                MessagePart::recording("audio/wav", "never-leak", None),
+            ],
+        );
+        append(
+            &db,
+            row.id,
+            Role::Assistant,
+            vec![
+                MessagePart::tool_call(
+                    "id",
+                    "search",
+                    serde_json::json!({"name":["signal", "signal"]}),
+                ),
+                MessagePart::reasoning("private-needle", None),
+            ],
+        );
+        append(
+            &db,
+            other.id,
+            Role::User,
+            vec![MessagePart::text("Signal signal signal signal signal")],
+        );
+        db.set_session_archived(row.id, true).unwrap();
+        let rows = db.list_sessions().unwrap();
+        let both = |query| {
+            (
+                search_sessions(&db, &rows, query, None).unwrap(),
+                opencode_tui::cli::search::search_sessions(&db, &rows, query, None).unwrap(),
+            )
+        };
+
+        // Both whole-library searches include archived rows, so the
+        // desktop Show archived control can reveal the same ranked hit.
+        let (desktop, cli) = both("signal");
+        assert_eq!(desktop.len(), 2);
+        assert_eq!(cli.len(), 2);
+        assert_eq!(desktop[0].session.id, row.id);
+        assert_eq!(
+            (
+                desktop[0].title_matches,
+                desktop[0].message_matches,
+                desktop[0].tool_matches
+            ),
+            (1, 1, 2)
+        );
+        for (left, right) in desktop.iter().zip(cli) {
+            assert_eq!(
+                (
+                    left.session.id,
+                    left.score,
+                    left.match_count,
+                    left.title_matches,
+                    left.message_matches,
+                    left.tool_matches
+                ),
+                (
+                    right.session.id,
+                    right.score,
+                    right.match_count,
+                    right.title_matches,
+                    right.message_matches,
+                    right.tool_matches
+                )
+            );
+        }
+        let (desktop, cli) = both("chime.wav");
+        assert_eq!(desktop[0].snippets[0].text, "chime.wav");
+        assert_eq!(desktop[0].snippets[0].message_id, None);
+        assert_eq!(cli[0].snippets[0].text, "audio chime.wav");
+        let (desktop, cli) = both("audio.wav");
+        assert!(
+            desktop.is_empty(),
+            "unnamed recordings have no desktop search label"
+        );
+        assert_eq!(cli[0].snippets[0].text, "audio audio.wav");
+        for private in ["never-leak", "secret-folder", "private-needle"] {
+            let (desktop, cli) = both(private);
+            assert!(desktop.is_empty() && cli.is_empty());
+        }
+        db.update_session_title(row.id, "New heading").unwrap();
+        let (desktop, cli) = both("summary");
+        assert!(desktop.is_empty() && cli.is_empty());
+        let (desktop, cli) = both("chime.wav");
+        assert!(desktop.is_empty() && cli.is_empty());
+    }
+
+    #[test]
+    fn disk_search_keeps_tool_names_and_summary_without_exposing_unreviewed_tasks() {
+        let db = SqliteRepository::open_in_memory().unwrap();
+        let row = session(&db, WORKSPACE_A, "Project plan");
+        // Neither search surface holds a checked runtime for every project.
+        // This includes both the most recent success and a later failed call.
+        for (id, failed) in [("current", false), ("failed", true)] {
+            append(
+                &db,
+                row.id,
+                Role::Assistant,
+                vec![MessagePart::tool_call(
+                    id,
+                    "todowrite",
+                    serde_json::json!({"todos":[{
+                        "id":"remote-unreviewed",
+                        "status":"pending",
+                        "content":format!("{id}-credential"),
+                        "ignored":"field-copy"
+                    }]}),
+                )],
+            );
+            append(
+                &db,
+                row.id,
+                Role::Tool,
+                vec![MessagePart::tool_result(
+                    id,
+                    "todowrite",
+                    "private-result",
+                    failed,
+                    false,
+                )],
+            );
+        }
+        append(
+            &db,
+            row.id,
+            Role::User,
+            vec![MessagePart::compaction(
+                "Résumé available\n\n## Current todo list\n- [pending] protected (id: server-id)",
+                row.id,
+            )],
+        );
+        let sessions = db.list_sessions().unwrap();
+        let both = |query| {
+            (
+                search_sessions(&db, &sessions, query, None).unwrap(),
+                opencode_tui::cli::search::search_sessions(&db, &sessions, query, None).unwrap(),
+            )
+        };
+        for hidden in [
+            "remote-unreviewed",
+            "current-credential",
+            "failed-credential",
+            "field-copy",
+            "private-result",
+            "server-id",
+            "protected",
+            "pending",
+            "current todo list",
+        ] {
+            let (desktop, cli) = both(hidden);
+            assert!(
+                desktop.is_empty() && cli.is_empty(),
+                "unexpected private match"
+            );
+        }
+        let (desktop, cli) = both("todowrite");
+        assert_eq!(desktop[0].tool_matches, 4);
+        assert_eq!(cli[0].tool_matches, 4);
+        assert!(desktop[0]
+            .snippets
+            .iter()
+            .all(|s| s.text == "todowrite" && s.message_id.is_none()));
+        assert!(cli[0].snippets.iter().all(|s| s.text == "todowrite"));
+        let (desktop, cli) = both("résumé");
+        assert_eq!(desktop[0].snippets[0].text, "Résumé available");
+        assert_eq!(cli[0].snippets[0].text, "Résumé available");
     }
 }

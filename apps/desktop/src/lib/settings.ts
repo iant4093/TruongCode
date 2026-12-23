@@ -18,11 +18,12 @@ import type {
   ModelDto,
   PermissionEffect,
   PermissionSetting,
+  SetupInfo,
   SetupProvider,
 } from '../contract';
-import { modelDisplayName } from './format';
-import { providerLabel } from './view';
+import { modelDisplayLabel, providerLabel } from './view';
 import { firstModelChoices, matchModels } from './modelSearch';
+import { modelCost, type ModelCost } from './modelPicker';
 
 export type SettingsTabId =
   | 'preferences'
@@ -85,6 +86,8 @@ export const SETTINGS_TABS: readonly SettingsTab[] = [
 // Models page helpers (T9)
 // ---------------------------------------------------------------------------
 
+export type ModelPriceFilter = ModelCost | 'all';
+
 export interface ModelGroup {
   providerId: string;
   providerLabel: string;
@@ -107,19 +110,42 @@ export interface ModelGroupsResult {
 export function groupModelsByProvider(
   models: readonly ModelDto[],
   query: string,
+  price: ModelPriceFilter = 'all',
 ): ModelGroupsResult {
   const catalog = firstModelChoices(models);
-  const { matches } = matchModels(catalog, query);
+  const candidates = price === 'all' ? catalog : catalog.filter((model) => modelCost(model) === price);
+  const { matches } = matchModels(candidates, query);
   const groups = new Map<string, ModelGroup>();
-  for (const model of matches) {
-    let group = groups.get(model.provider);
-    if (!group) {
-      group = { providerId: model.provider, providerLabel: providerLabel(model.provider), models: [] };
-      groups.set(model.provider, group);
+  // A provider should stay in the same position even when its first model
+  // is filtered out, especially while navigating the headings by keyboard.
+  for (const { provider } of catalog) {
+    if (!groups.has(provider)) {
+      groups.set(provider, { providerId: provider, providerLabel: providerLabel(provider), models: [] });
     }
-    group.models.push(model);
   }
-  return { groups: Array.from(groups.values()), matching: matches.length, total: catalog.length };
+  for (const model of matches) groups.get(model.provider)?.models.push(model);
+  return {
+    groups: Array.from(groups.values()).filter((group) => group.models.length > 0),
+    matching: matches.length, total: catalog.length,
+  };
+}
+
+export interface ModelGroupReview {
+  query: string;
+  price: ModelPriceFilter;
+  ids: readonly string[];
+}
+
+/** An arriving catalog can add a matching route, change its price, or give
+ * an ID to a different serving provider. Never expand a click to a new set. */
+export function reviewedModelGroup(
+  models: readonly ModelDto[], providerId: string, review: ModelGroupReview,
+): readonly string[] | null {
+  const current = groupModelsByProvider(models, review.query, review.price).groups
+    .find((group) => group.providerId === providerId)?.models;
+  if (!current?.length || current.length !== review.ids.length ||
+      current.some(({ id }, i) => id !== review.ids[i] || !id || id.trim() !== id)) return null;
+  return review.ids;
 }
 
 // ---------------------------------------------------------------------------
@@ -129,6 +155,36 @@ export function groupModelsByProvider(
 export interface ProviderSections {
   connected: SetupProvider[];
   available: SetupProvider[];
+}
+
+/** The setup card and runtime catalog arrive independently. A connected
+ * count may link to a heading only if it describes that exact group. */
+export function providerModelLinks(
+  setup: SetupInfo | null, workspace: string, models: readonly ModelDto[],
+): Map<string, readonly string[]> {
+  const links = new Map<string, readonly string[]>();
+  if (!workspace || setup?.workspace_path !== workspace) return links;
+  const routes = new Map<string, string[]>();
+  for (const { provider, id } of firstModelChoices(models)) {
+    const entries = routes.get(provider);
+    if (entries) entries.push(id);
+    else routes.set(provider, [id]);
+  }
+  const seen = new Set<string>();
+  for (const provider of setup.providers) {
+    const { id, key_source: source } = provider;
+    if (seen.has(id)) {
+      links.delete(id);
+      continue;
+    }
+    seen.add(id);
+    const ids = routes.get(id);
+    if (!id || !ids?.length || (source !== 'stored' && source !== 'environment') ||
+        ids.length !== provider.models.length) continue;
+    const declared = new Set(provider.models.map((model) => model.id));
+    if (ids.every((route) => route && declared.has(route))) links.set(id, ids);
+  }
+  return links;
 }
 
 /** Split setup providers into connected (env/stored key) and available. */
@@ -321,10 +377,7 @@ export function permissionRulesLabel(setting: Pick<PermissionSetting, 'rules'>):
  * groups; this is used for summaries/toasts.
  */
 function modelChoiceLabel(models: readonly ModelDto[], modelId: string | null): string {
-  if (modelId === null) return 'Automatic';
-  const model = models.find((entry) => entry.id === modelId);
-  if (!model) return modelDisplayName(modelId);
-  return `${providerLabel(model.provider)} / ${modelDisplayName(modelId)}`;
+  return modelId === null ? 'Automatic' : modelDisplayLabel(models, modelId, 'route');
 }
 
 /** Friendly label for the configured title-generation model (`null` = Automatic). */

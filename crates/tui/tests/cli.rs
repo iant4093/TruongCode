@@ -3534,6 +3534,11 @@ async fn runtime_custom_primary_runner_uses_prompt_tools_model_temperature_and_s
     let skills_at = prompt
         .find("Available skills")
         .expect("skills listing present");
+    assert!(prompt.contains("<id>review</id>"));
+    assert!(prompt.contains("<description>Reviews diffs</description>"));
+    assert!(prompt.contains("skill loader is unavailable"));
+    assert!(!prompt.contains("Always call the `skill` tool"));
+    assert!(!prompt.contains("Skill body."));
     let body_at = prompt.find("COACH PROMPT BODY").expect("body present");
     let agents_at = prompt
         .find("PROJECT_AGENTS_MARKER_LAST")
@@ -4641,4 +4646,66 @@ async fn reserved_final_step_rejects_a_real_edit_even_under_yes_and_retains_its_
     let prompt = body["system"][0]["text"].as_str().unwrap();
     assert!(prompt.contains("Tools are disabled") && prompt.ends_with(AGENTS_INSTRUCTIONS));
     server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_primary_and_standalone_command_stores_stop_after_move() {
+    let env = TestEnv::new();
+    env.write_models("http://127.0.0.1:9");
+    let paths = ConfigPaths::from_roots(&env.config_home, &env.data_home, &env.workspace)
+        .with_model_catalog(&env.models_path);
+    paths
+        .auth_store()
+        .save_api_key("anthropic", TEST_API_KEY)
+        .unwrap();
+    std::fs::write(
+        &env.config_path,
+        format!("default_model = \"{TEST_MODEL}\"\n[agents.explore]\nmodel = \"{CHEAP_MODEL}\"\n"),
+    )
+    .unwrap();
+    let runtime = Runtime::build(
+        RuntimeOptions::new(&env.workspace)
+            .with_paths(paths)
+            .with_state_root(&env.state_home),
+    )
+    .await
+    .unwrap();
+    let repo = &runtime.repository;
+    let primary = repo
+        .create_session(&NewSession::new(&runtime.workspace_key, TEST_MODEL))
+        .unwrap();
+    let child = repo
+        .create_session(
+            &NewSession::new(&runtime.workspace_key, CHEAP_MODEL)
+                .with_parent_id(primary.id)
+                .with_mode(AgentMode::Explore),
+        )
+        .unwrap();
+    let runner = runtime.runner_for(&primary);
+    let command = runtime
+        .command_subtask_runner(&child, "explore", false)
+        .unwrap();
+    let targets = [(&runner, primary.id), (&command, child.id)];
+    for (live, id) in targets {
+        assert_eq!(live.config().session_id, id);
+        live.config()
+            .store
+            .save_message(&Message::text(id, Role::User, "initial", 1))
+            .unwrap();
+    }
+    let moved = repo
+        .move_session_to_workspace(primary.id, "/different/owner")
+        .unwrap();
+    assert_eq!(moved.moved_session_ids, vec![primary.id, child.id]);
+    for (live, id) in targets {
+        let store = &live.config().store;
+        assert!(store.load_messages(id).is_err());
+        assert!(store
+            .save_message(&Message::text(id, Role::Assistant, "stale response", 2))
+            .is_err());
+        assert_eq!(repo.load_messages(id).unwrap().len(), 1);
+    }
+    let stale = runtime.runner_for(&moved.session);
+    assert!(stale.config().store.load_messages(primary.id).is_err());
+    runtime.shutdown().await;
 }

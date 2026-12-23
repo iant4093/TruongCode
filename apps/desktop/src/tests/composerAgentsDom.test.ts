@@ -12,7 +12,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { domOverlayOpen } from '../lib/browser';
 import { Composer } from '../components/Composer';
-import type { AgentOption, ComposerSkill, HomeSession } from '../contract';
+import type { AgentOption, ComposerSkill, HomeSession, ModelDto } from '../contract';
+import { model } from './fixtures';
 import { buildDesktopCommands } from '../lib/composer';
 import { effectiveKeymap, type KeymapOverrides } from '../lib/keymap';
 
@@ -79,6 +80,8 @@ describe('Composer — custom primary agent picker + @agents (T65)', () => {
   });
 
   interface Options {
+    models?: ModelDto[];
+    modelId?: string;
     value?: string;
     onChange?: (next: string) => void;
     agents?: AgentOption[];
@@ -123,8 +126,8 @@ describe('Composer — custom primary agent picker + @agents (T65)', () => {
       cycleAgentHint: options.cycleAgentHint ?? '',
       accessMode: 'ask' as const,
       onAccessMode: noop,
-      modelId: 'test-model',
-      models: [],
+      modelId: options.modelId ?? 'test-model',
+      models: options.models ?? [],
       modelBusy: false,
       modelPickerOpen: false,
       onOpenModelPicker: noop,
@@ -172,6 +175,25 @@ describe('Composer — custom primary agent picker + @agents (T65)', () => {
     });
     return { onAgent, onChange, onSend, onQueue, onSteer };
   }
+
+  it('keeps a brief release name and its exact route after switching and drops stale metadata', () => {
+    const release = { name: 'Nébuleuse 4', family: 'sky', released: '2025-03-04' };
+    const first = model({ id: 'opaque-first', provider: 'openai', release });
+    const second = model({ id: 'opaque-second', provider: 'openai', release });
+    const button = () => container.querySelector<HTMLButtonElement>('[data-testid="composer-model-button"]')!;
+    for (const modelId of [first.id, second.id]) {
+      render({ models: [first, second], modelId });
+      expect(button().textContent).toBe('OpenAI / ' + release.name);
+      expect(button().getAttribute('aria-description')).toBe(modelId);
+      expect(button().title).toBe('OpenAI / ' + release.name + ' · ' + modelId);
+    }
+    render({ models: [first, { ...second, release: undefined }], modelId: second.id });
+    expect(button().title).toContain(second.id);
+    expect(button().textContent).not.toContain(release.name);
+    render({ models: [first], modelId: second.id });
+    expect(button().title).not.toContain(release.name);
+    expect(button().getAttribute('aria-description')).toBe(second.id);
+  });
 
   it('lets supported engines fit a prompt without forced layout during edits, IME and resize', () => {
     const supports = vi.fn(() => true);

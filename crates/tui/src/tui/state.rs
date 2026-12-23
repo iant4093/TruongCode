@@ -287,6 +287,8 @@ pub enum Effect {
     OpenVariants,
     /// Load skill metadata for the local picker.
     OpenSkills(String),
+    /// Recheck a particular selection against current files and agent access.
+    InsertSkill { ticket: Uuid, index: usize },
     /// Set an in-memory reasoning preference for this chat.
     SetVariant(Option<ReasoningEffort>),
     /// Move the active runner to its next supported effort, including Default.
@@ -326,6 +328,10 @@ pub enum Effect {
     },
     /// Load the session list and open the manager overlay.
     OpenSessions,
+    /// Switch an idle picker between current and all projects. No chat opens.
+    SessionScope { session: Uuid, all: bool },
+    /// Verify the exact local record selected after a change of scope.
+    OpenScopedSession { ticket: Uuid, id: Uuid },
     /// Open the workspace session picker at an exact ID without switching.
     FindSession { session: Uuid, id: Uuid },
     /// Revalidate a single visible file match against the current policy.
@@ -714,6 +720,7 @@ pub fn format_tokens(tokens: u64) -> String {
 
 #[path = "activity.rs"]
 mod activity;
+mod agent_menu;
 #[path = "diff.rs"]
 pub(super) mod diff;
 mod edit;
@@ -1553,6 +1560,9 @@ pub struct AppState {
     /// T98: loaded agents for `/agent` and per-command validation (Build
     /// first, then custom definitions in name order).
     pub agents: Vec<AgentChoice>,
+    pub(super) local_scope: Option<Box<super::sessions::LocalScope>>,
+    pub(super) skill_menu: Option<Box<super::navigation::SkillMenu>>,
+    pub(super) agent_menu: Option<Box<agent_menu::AgentMenu>>,
     /// T98: the session's persisted primary agent (`None` = Build/default).
     pub active_agent: Option<String>,
     /// Workspace files indexed for `@file` completion.
@@ -1761,6 +1771,9 @@ impl AppState {
             expanded_prompt: None,
             commands: tui_builtin_commands(),
             agents: Vec::new(),
+            local_scope: None,
+            skill_menu: None,
+            agent_menu: None,
             active_agent: None,
             workspace_files: Vec::new(),
             editor_context: None,
@@ -1875,6 +1888,8 @@ impl AppState {
     /// T98: replace the loaded agent rows after a runtime rebuild (for example
     /// a `/model` switch refreshes Build's effective model).
     pub fn set_agents(&mut self, agents: Vec<AgentChoice>) {
+        self.skill_menu = None;
+        self.agent_menu = None;
         self.agents = agents;
     }
 
@@ -2099,6 +2114,9 @@ impl AppState {
         self.goal_run = None;
         self.reply_groups = Default::default();
         self.session_id = Some(session.id);
+        self.local_scope = None;
+        self.skill_menu = None;
+        self.agent_menu = None;
         self.model_menu.invalidate();
         self.model_menu.query.clear();
         self.model_menu.stored_model = session.model_id.clone();
@@ -3032,6 +3050,7 @@ impl AppState {
     /// first). Starts in browse mode with an empty filter; typing any
     /// printable character begins filtering immediately.
     pub fn open_sessions(&mut self, sessions: Vec<SessionRecord>) {
+        self.local_scope = None;
         self.reset_interrupt();
         self.overlay = Overlay::Sessions {
             matches: (0..sessions.len()).collect(),
@@ -3048,6 +3067,78 @@ impl AppState {
     // -----------------------------------------------------------------------
     // T117: `/sessions` manager — filtering, inline rename, delete confirm
     // -----------------------------------------------------------------------
+
+    pub(super) fn restore_local_scope(
+        &mut self,
+        session: Uuid,
+        filter: String,
+        focus: Option<Uuid>,
+    ) {
+        let Overlay::Sessions {
+            matches,
+            selected,
+            sessions,
+            query,
+            archived,
+            pins,
+            ..
+        } = &mut self.overlay
+        else {
+            return;
+        };
+        *query = filter;
+        *matches = pins.matches(sessions, archived, query);
+        *selected = matches
+            .iter()
+            .position(|&i| Some(sessions[i].id) == focus)
+            .unwrap_or_default();
+        self.local_scope = Some(Box::new(super::sessions::LocalScope {
+            session,
+            ticket: Uuid::new_v4(),
+            painted: None,
+        }));
+    }
+
+    pub(super) fn invalidate_local_scope(&mut self) {
+        if let Some(view) = &mut self.local_scope {
+            view.painted = None;
+            view.ticket = Uuid::new_v4();
+        }
+    }
+
+    /// Pasting into a browse filter is all-or-nothing. A clipped or
+    /// multiline UUID cannot silently leave the previously selected row armed.
+    pub(super) fn paste_session_filter(&mut self, text: &str) {
+        self.invalidate_local_scope();
+        let Overlay::Sessions {
+            action: SessionAction::Browse,
+            query,
+            pins,
+            selected,
+            matches,
+            sessions,
+            archived,
+            error,
+        } = &mut self.overlay
+        else {
+            return;
+        };
+        pins.disarm();
+        *selected = 0;
+        if text.len() > 4 * MAX_SESSION_FILTER_CHARS
+            || !super::sessions::transferable_query(text)
+            || query.chars().count() + text.chars().count() > MAX_SESSION_FILTER_CHARS
+        {
+            matches.clear();
+            *error = Some(format!(
+                "Use one line up to {MAX_SESSION_FILTER_CHARS} characters."
+            ));
+            return;
+        }
+        query.push_str(text);
+        *matches = pins.matches(sessions, archived, query);
+        *error = None;
+    }
 
     /// Indices into the overlay's `sessions` in ranked display order for the
     /// current filter query. Empty when the overlay is not open.
@@ -3087,6 +3178,7 @@ impl AppState {
     /// best-ranked result; the query is capped at [`MAX_SESSION_FILTER_CHARS`]
     /// characters and never accepts control characters.
     pub fn push_session_filter_char(&mut self, ch: char) -> bool {
+        self.invalidate_local_scope();
         if ch.is_control() {
             return false;
         }
@@ -3116,6 +3208,7 @@ impl AppState {
 
     /// Remove the last filter character.
     pub fn backspace_session_filter(&mut self) -> bool {
+        self.invalidate_local_scope();
         let Overlay::Sessions {
             pins,
             archived,
@@ -3143,6 +3236,7 @@ impl AppState {
     /// F2: open the inline rename editor for the highlighted session,
     /// prefilled with its current title and the cursor at the end.
     pub fn begin_session_rename(&mut self) -> bool {
+        self.invalidate_local_scope();
         let Some(session) = self.selected_session_record().cloned() else {
             return false;
         };
@@ -3161,6 +3255,7 @@ impl AppState {
     /// Delete: open the inline delete confirmation for the highlighted
     /// session.
     pub fn begin_session_delete(&mut self) -> bool {
+        self.invalidate_local_scope();
         let Some(session) = self.selected_session_record().cloned() else {
             return false;
         };
@@ -3266,6 +3361,7 @@ impl AppState {
     /// only while its target still exists. Returns `false` when the overlay is
     /// not open.
     pub fn apply_sessions_refresh(&mut self, mut sessions: Vec<SessionRecord>) -> bool {
+        self.invalidate_local_scope();
         let Overlay::Sessions {
             pins,
             archived,
@@ -3501,23 +3597,21 @@ impl AppState {
             );
             return;
         }
-        let indices = self.primary_agent_indices();
-        if indices.is_empty() {
+        if self.worker_parent.is_some() {
+            self.worker_notice();
+            return;
+        }
+        if !self.tab_idle() {
+            return;
+        }
+        let Some((menu, selected)) = agent_menu::AgentMenu::open(self) else {
             self.push_notice(
                 NoticeKind::Warning,
                 "No primary agents are loaded — add .opencode/agents/<name>.md with mode: primary",
             );
             return;
-        }
-        let current = self.active_agent.as_deref().unwrap_or("build");
-        let selected = indices
-            .iter()
-            .position(|&index| {
-                self.agents
-                    .get(index)
-                    .is_some_and(|agent| agent.id == current)
-            })
-            .unwrap_or(0);
+        };
+        self.agent_menu = Some(menu);
         self.overlay = Overlay::Agent { selected };
     }
 
@@ -3927,6 +4021,10 @@ impl AppState {
         self.selection.clear();
         self.variant_request = None;
         self.interrupt_queue();
+        self.invalidate_local_scope();
+        if let Some(menu) = &mut self.agent_menu {
+            menu.painted = false;
+        }
         self.model_menu.invalidate();
         if let Overlay::Workspaces(menu) = &mut self.overlay {
             menu.invalidate();
@@ -3943,6 +4041,7 @@ impl AppState {
             self.overlay,
             Overlay::Diagnostics(_)
                 | Overlay::SavedDrafts(_)
+                | Overlay::Skills { .. }
                 | Overlay::McpPrompt(_)
                 | Overlay::Jobs(_)
                 | Overlay::Workers(_)
@@ -3977,7 +4076,11 @@ impl AppState {
     pub fn present_permission(&mut self, request: PermissionRequest) {
         let interrupted_review = matches!(
             self.overlay,
-            Overlay::Aside(_) | Overlay::Goal(_) | Overlay::DirectoryCopy(_)
+            Overlay::Aside(_)
+                | Overlay::Goal(_)
+                | Overlay::DirectoryCopy(_)
+                | Overlay::Skills { .. }
+                | Overlay::Agent { .. }
         );
         if !matches!(&self.overlay, Overlay::Jobs(menu) if menu.owns(&request)) {
             self.interrupt_review();
@@ -4155,6 +4258,9 @@ impl AppState {
 
     /// Close any popup/overlay and reset the idle double-tap state.
     pub fn close_overlay(&mut self) {
+        self.local_scope = None;
+        self.skill_menu = None;
+        self.agent_menu = None;
         self.overlay = Overlay::None;
         self.reset_interrupt();
     }
@@ -4177,7 +4283,12 @@ impl AppState {
             self.model_menu.invalidate();
             return;
         }
-        let agent_rows = self.primary_agent_indices().len();
+        if let Overlay::Agent { selected } = self.overlay {
+            if let Some(menu) = self.current_agent_menu() {
+                self.position_agent(wrap_index(selected, menu.rows.len(), delta));
+            }
+            return;
+        }
         let stashed = self.stash_len();
         match &mut self.overlay {
             Overlay::SavedDrafts(panel) => panel.step(delta),
@@ -4259,13 +4370,15 @@ impl AppState {
                 selected, matches, ..
             } => {
                 *selected = wrap_index(*selected, matches.len(), delta);
+                self.invalidate_local_scope();
             }
-            Overlay::Agent { selected } => {
-                *selected = wrap_index(*selected, agent_rows, delta);
-            }
+            Overlay::Agent { .. } => {}
             Overlay::Skills {
                 selected, matches, ..
             } => {
+                if let Some(menu) = &mut self.skill_menu {
+                    menu.painted = None;
+                }
                 *selected = wrap_index(*selected, matches.len(), delta);
             }
             Overlay::Navigation {
@@ -4348,6 +4461,19 @@ impl AppState {
             let Some(id) = self.selected_session_record().map(|row| row.id) else {
                 return Vec::new();
             };
+            if let Some(view) = &self.local_scope {
+                if view.painted != Some(id)
+                    || Some(view.session) != self.session_id
+                    || !self.tab_idle()
+                    || self.worker_parent.is_some()
+                {
+                    return vec![];
+                }
+                return vec![Effect::OpenScopedSession {
+                    ticket: view.ticket,
+                    id,
+                }];
+            }
             self.overlay = Overlay::None;
             return vec![Effect::LoadSession(id)];
         }
@@ -4358,8 +4484,14 @@ impl AppState {
             ..
         } = &self.overlay
         {
-            if let Some((id, _)) = matches.get(*selected).and_then(|&i| rows.get(i)) {
-                self.insert_skill(id.clone());
+            let Some(menu) = self.skill_menu.as_ref() else {
+                return Vec::new();
+            };
+            if let Some(&index) = matches.get(*selected).filter(|&&i| i < rows.len()) {
+                return vec![Effect::InsertSkill {
+                    ticket: menu.ticket,
+                    index,
+                }];
             }
             return Vec::new();
         }
@@ -4426,16 +4558,7 @@ impl AppState {
             | Overlay::Fork(_)
             | Overlay::Export(_)
             | Overlay::Tabs { .. } => Vec::new(),
-            Overlay::Agent { selected } => {
-                self.overlay = Overlay::None;
-                let Some(index) = self.primary_agent_indices().get(selected).copied() else {
-                    return Vec::new();
-                };
-                let Some(agent) = self.agents.get(index).cloned() else {
-                    return Vec::new();
-                };
-                self.switch_agent(&agent.id)
-            }
+            Overlay::Agent { .. } => self.accept_agent(),
             Overlay::Navigation {
                 owner,
                 prompts_only,

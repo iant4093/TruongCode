@@ -44,6 +44,60 @@ fn selected(host: &Host) -> &str {
 }
 
 #[tokio::test]
+async fn model_connect_tracks_only_the_painted_provider_under_a_family_search() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    add_provider(&fixture, "http://127.0.0.1:9/v1");
+    let file = fixture.paths.model_catalog.as_ref().unwrap();
+    let mut catalog = std::fs::read_to_string(file).unwrap();
+    catalog.push_str(
+        "release={name=\"Glacier View\",released=\"2026-01-07\",family=\"winter-core\"}\n",
+    );
+    std::fs::write(file, catalog).unwrap();
+    let mut host = test_host(&fixture).await;
+    workspace_shortcut(&mut host, 'm').await;
+    host.state.handle_paste("WINTER-CORE 2026");
+    assert_eq!(selected(&host), "test-extra");
+    let stale = request(&mut host);
+    host.state.handle_paste(" mismatch");
+    host.execute_effect(stale).await;
+    assert!(matches!(&host.state.overlay, Overlay::Model { .. }));
+    assert!(host.state.selected_model().is_none());
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    workspace_shortcut(&mut host, 'm').await;
+    host.state.handle_paste("glcr vw");
+    assert_eq!(selected(&host), "test-extra");
+    fork_picker::draw(&mut host, 9, 4);
+    connect(&mut host).await;
+    assert!(matches!(&host.state.overlay, Overlay::Model { .. }));
+    let screen = draw(&mut host);
+    for label in [
+        "test-extra",
+        "Glacier View",
+        "winter-core",
+        "2026-01-07",
+        "second",
+        "Ctrl+A",
+    ] {
+        assert!(screen.contains(label), "{label} {screen}");
+    }
+    connect(&mut host).await;
+    let Target::Providers {
+        rows,
+        selected: index,
+    } = &form(&host).target
+    else {
+        panic!("expected providers")
+    };
+    assert_eq!(rows[*index].id, "second");
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert_eq!(selected(&host), "test-extra");
+    assert_eq!(host.state.model_menu.query, "glcr vw");
+    assert_local(&host, &provider);
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn model_connect_highlights_unconfigured_provider_and_esc_restores_search_and_draft() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);

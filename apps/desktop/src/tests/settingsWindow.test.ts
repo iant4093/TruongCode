@@ -10,9 +10,11 @@ const preferences = displayPrefs({
   openTabs: [{ id: 'tab', sessionId: 'private' }], activeTabId: 'tab',
 });
 
-it('exports exactly the seventeen presentation fields and accepts each valid full update and patch', () => {
+it('exports exactly the twenty-four presentation fields and accepts each valid full update and patch', () => {
   expect(Object.keys(preferences).sort()).toEqual([
     'colorScheme', 'themePreset', 'uiFont', 'codeFont', 'textRendering', 'zoom', 'reduceMotion', 'screenReader',
+    'timelineShell', 'timelineEdits', 'timelineReasoning', 'timelineWorkers', 'timelineTools',
+    'timelineNotices', 'timelineCommentary',
     'timelineWidth', 'wrapCodeBlocks', 'wrapFileLines', 'foldUserMessages', 'scrollToBottomOnSubmit',
     'findPreviews', 'interfaceLayout', 'sidebarVisible', 'rememberChatPanels',
   ].sort());

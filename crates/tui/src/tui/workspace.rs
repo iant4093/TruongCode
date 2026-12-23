@@ -110,6 +110,7 @@ pub struct WorkspaceMenu {
     pub(super) review: Option<Box<MoveReview>>,
     pub(super) checkout: Option<Box<super::checkout::Form>>,
     pub(super) visible_chat: Option<Uuid>,
+    pub(super) scope_error: Option<&'static str>,
     // Captures the exact destination and its displayed session metadata.
     pub(super) visible_folder: Option<Box<WorkspaceRow>>,
 }
@@ -142,6 +143,7 @@ impl WorkspaceMenu {
             review: None,
             checkout: None,
             visible_chat: None,
+            scope_error: None,
             visible_folder: None,
         };
         menu.edit(Some(query));
@@ -180,6 +182,7 @@ impl WorkspaceMenu {
 
     pub(super) fn invalidate(&mut self) {
         self.visible_chat = None;
+        self.scope_error = None;
         self.visible_folder = None;
         if let Some(review) = self.review.as_mut() {
             review.visible = false;
@@ -205,6 +208,20 @@ impl WorkspaceMenu {
             self.query.pop();
         }
         let query = self.query.to_lowercase();
+        // The local picker treats a full UUID as an identity. Keep that
+        // invariant when crossing scopes, even if a title imitates it.
+        if self.list.is_chats() && query.len() == 36 {
+            if let Ok(id) = Uuid::parse_str(&query) {
+                self.selected = 0;
+                self.matches = self
+                    .rows
+                    .iter()
+                    .position(|row| row.target.session == Some(id))
+                    .into_iter()
+                    .collect();
+                return;
+            }
+        }
         self.selected = 0;
         self.matches = self
             .rows
@@ -345,6 +362,43 @@ impl AppState {
             session,
             action: WorkspaceAction::Move(review),
         }]
+    }
+
+    pub(super) fn can_change_session_scope(&self) -> bool {
+        let Some(session) = self.session_id else {
+            return false;
+        };
+        self.worker_parent.is_none()
+            && self.tab_idle()
+            && match &self.overlay {
+                Overlay::Sessions { action, .. } => {
+                    action.is_browse()
+                        && self
+                            .local_scope
+                            .as_ref()
+                            .is_none_or(|view| view.session == session)
+                }
+                Overlay::Workspaces(menu) => {
+                    menu.session == session
+                        && menu.list.is_chats()
+                        && menu.checkout.is_none()
+                        && menu.review.is_none()
+                }
+                _ => false,
+            }
+    }
+
+    pub(super) fn switch_session_scope(&mut self) -> Vec<Effect> {
+        let Some(session) = self.session_id.filter(|_| self.can_change_session_scope()) else {
+            return vec![];
+        };
+        self.suppress_repeat = true;
+        let all = matches!(self.overlay, Overlay::Sessions { .. });
+        if let Overlay::Workspaces(menu) = &mut self.overlay {
+            menu.invalidate();
+        }
+        self.invalidate_local_scope();
+        vec![Effect::SessionScope { session, all }]
     }
 
     pub(super) fn toggle_workspace_chats(&mut self) -> Vec<Effect> {

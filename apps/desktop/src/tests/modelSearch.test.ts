@@ -3,7 +3,33 @@ import { model } from './fixtures';
 import { buildModelPicker, isFreeModel, modelSearchHaystack } from '../lib/modelPicker';
 import { groupModelsByProvider } from '../lib/settings';
 import { incompatiblePreset } from '../lib/modelPresets';
-import { firstModelChoices, matchModels, modelRelease } from '../lib/modelSearch';
+import { firstModelChoices, matchModels } from '../lib/modelSearch';
+import { modelName, modelRelease, modelRoutes } from '../lib/modelLabel';
+import { generalModelLabel, subagentModelLabel, titleModelLabel } from '../lib/settings';
+import { modelDisplayLabel, modelOptions } from '../lib/view';
+
+it('uses verified release metadata for all role labels without losing the original route or old-host fallback', () => {
+  const release = { name: 'Série 4.2', family: 'field', released: '2025-07-12' };
+  const first = model({ id: 'opaque-a', provider: 'openai', release });
+  const rows = [first, model({ id: 'opaque-b', provider: 'openai', release })];
+  expect(modelDisplayLabel(rows, first.id)).toBe('OpenAI / Série 4.2');
+  expect(modelOptions(rows, first.id)).toEqual([
+    ['opaque-a', 'Série 4.2 · opaque-a', 'OpenAI'],
+    ['opaque-b', 'Série 4.2 · opaque-b', 'OpenAI'],
+  ]);
+  for (const label of [titleModelLabel, subagentModelLabel, generalModelLabel]) {
+    expect(label(rows, first.id)).toBe('OpenAI / Série 4.2 · opaque-a');
+    expect(label(rows, 'opaque-b')).toBe('OpenAI / Série 4.2 · opaque-b');
+    expect(label(rows, null)).toBe('Automatic');
+  }
+  expect(modelRoutes([...rows, { ...first, provider: 'changed' }]).get(first.id)).toBe(first);
+  expect(modelName({ ...first, release: { ...release, name: first.id } }, 'route')).toBe(first.id);
+  release.name = 'Série 4.3';
+  expect(modelName(first)).toBe('Série 4.3');
+  release.name = 'unsafe\nhidden';
+  expect(modelName(first, 'route')).toBe(modelName({ ...first, release: undefined }));
+  expect(modelDisplayLabel(rows, first.id)).not.toContain('unsafe');
+});
 
 const catalog = [
   model({ id: 'gpt-5.6-sol', provider: 'openai' }),

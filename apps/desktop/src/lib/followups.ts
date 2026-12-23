@@ -24,7 +24,7 @@
 // No React/DOM/Tauri here so the logic is unit-testable in isolation.
 
 import { isPrivateCommand } from './secretCommands';
-import type { CommandOverrides } from '../contract';
+import type { CommandOverrides, QueueTarget, SessionDto } from '../contract';
 import { cleanCommandOverrides } from './commands';
 import {
   composePromptWithQuotes, MAX_QUOTES, quoteSourceName, validQuoteComment, type MessageQuote,
@@ -37,6 +37,8 @@ export interface FollowUpStorage {
 
 /** One queued prompt (id is unique within its bucket). */
 export interface QueuedPrompt {
+  /** Older or unverified messages stay readable, but cannot run unattended. */
+  target?: QueueTarget;
   id: string;
   text: string;
   createdAt: number;
@@ -76,6 +78,7 @@ export type QueueEditFailure = 'local-command' | 'empty' | 'too-long' | 'missing
 export type ComposerSubmitAction = 'newline' | 'queue' | 'send' | 'steer' | 'ignore';
 
 export interface EnqueueOptions {
+  target?: QueueTarget;
   /** Insert ahead of other queued messages. Does not interrupt a turn. */
   position?: 'first' | 'last';
   inPlace?: boolean;
@@ -132,8 +135,77 @@ export function isQueueBucketKey(key: string): boolean {
   );
 }
 
+// An id can survive a move and a path can host a different chat. Keep the
+// exact workspace string returned by the host, including Windows separators.
+function cleanTarget(raw: unknown, bucket: string): QueueTarget | undefined {
+  if (!isRecord(raw) || typeof raw.workspace !== 'string' || !raw.workspace.trim() ||
+      raw.workspace.includes('\0') || raw.workspace.length > 32_768) return;
+  const workspace = raw.workspace;
+  if (raw.kind === 'draft' && bucket === NEW_THREAD_QUEUE_KEY && Object.keys(raw).length === 2) {
+    return { kind: 'draft', workspace };
+  }
+  if (raw.kind === 'chat' && Object.keys(raw).length === 4 && typeof raw.sessionId === 'string' &&
+      raw.sessionId.length > 0 && raw.sessionId.length <= 128 && raw.sessionId.trim() === raw.sessionId &&
+      !raw.sessionId.includes('\0') && bucket === queueStorageKey(raw.sessionId) &&
+      typeof raw.createdAt === 'number' && Number.isSafeInteger(raw.createdAt) && raw.createdAt >= 0) {
+    return { kind: 'chat', workspace, sessionId: raw.sessionId, createdAt: raw.createdAt };
+  }
+  return;
+}
+
+export function queueTarget(
+  workspace: string,
+  sessionId: string | null,
+  createdAt?: number,
+): QueueTarget | undefined {
+  return cleanTarget(sessionId === null
+    ? { kind: 'draft', workspace }
+    : { kind: 'chat', workspace, sessionId, createdAt }, queueStorageKey(sessionId));
+}
+
+type QueueView = {
+  activeSessionId: string | null;
+  activeSession: SessionDto | null;
+  workspacePath: string;
+  sessions: readonly SessionDto[];
+};
+
+/** Require the displayed primary row. A list entry alone is never sufficient. */
+export function displayedQueueTarget(view: QueueView): QueueTarget | undefined {
+  const { activeSessionId: id, activeSession: row, workspacePath } = view;
+  if (id === null) return row ? undefined : queueTarget(workspacePath, null);
+  if (!row || row.id !== id || row.parent_id !== null || view.sessions.some((known) =>
+    known.id === id && (known.parent_id !== null || known.created_at !== row.created_at))) return;
+  return queueTarget(workspacePath, id, row.created_at);
+}
+
+export function sameQueueTarget(a: QueueTarget | undefined, b: QueueTarget | undefined): boolean {
+  return !!a && !!b && a.workspace === b.workspace && (a.kind === 'draft'
+    ? b.kind === 'draft'
+    : b.kind === 'chat' && a.sessionId === b.sessionId && a.createdAt === b.createdAt);
+}
+
+/** A hidden chat can be absent from both views. A known conflicting row
+ * vetoes dispatch. Only the host can authorize an unseen row at reservation. */
+export function hiddenQueueTarget(
+  item: QueuedPrompt,
+  id: string,
+  displayed: QueueView,
+  cached?: QueueView,
+): Extract<QueueTarget, { kind: 'chat' }> | undefined {
+  const target = item.target;
+  if (target?.kind !== 'chat' || target.sessionId !== id) return;
+  for (const view of [displayed, cached]) {
+    if (!view) continue;
+    if (view.activeSessionId === id && !sameQueueTarget(target, displayedQueueTarget(view))) return;
+    if (view.sessions.some((row) => row.id === id && (row.parent_id !== null ||
+      view.workspacePath !== target.workspace || row.created_at !== target.createdAt))) return;
+  }
+  return target;
+}
+
 /** Normalise one stored item; `null` drops invalid or duplicate entries. */
-function cleanItem(value: unknown, seen: Set<string>): QueuedPrompt | null {
+function cleanItem(value: unknown, seen: Set<string>, bucket: string): QueuedPrompt | null {
   if (!isRecord(value)) return null;
   const rawId = typeof value.id === 'string' ? value.id.trim() : '';
   const rawText = typeof value.text === 'string' ? value.text.trim() : '';
@@ -148,15 +220,16 @@ function cleanItem(value: unknown, seen: Set<string>): QueuedPrompt | null {
       ? Math.trunc(value.createdAt)
       : 0;
   const overrides = cleanCommandOverrides(value.overrides);
-  return { id: rawId, text: rawText, createdAt, ...(overrides !== null ? { overrides } : {}) };
+  const target = cleanTarget(value.target, bucket);
+  return { id: rawId, text: rawText, createdAt, ...(overrides ? { overrides } : {}), ...(target ? { target } : {}) };
 }
 
-function cleanItems(source: unknown): QueuedPrompt[] {
+function cleanItems(source: unknown, bucket: string): QueuedPrompt[] {
   if (!Array.isArray(source)) return [];
   const seen = new Set<string>();
   const result: QueuedPrompt[] = [];
   for (const entry of source) {
-    const item = cleanItem(entry, seen);
+    const item = cleanItem(entry, seen, bucket);
     if (item === null) continue;
     result.push(item);
     if (result.length >= MAX_QUEUE_ITEMS) break;
@@ -169,7 +242,7 @@ function cleanStore(source: Record<string, unknown>): QueueStore {
   for (const [rawKey, value] of Object.entries(source)) {
     const key = rawKey.trim();
     if (!isQueueBucketKey(key)) continue;
-    const items = cleanItems(value);
+    const items = cleanItems(value, key);
     if (items.length === 0) continue;
     entries.push([key, items]);
   }
@@ -296,7 +369,9 @@ export function enqueuePrompt(
       ? Math.trunc(options.now)
       : Date.now();
   const overrides = cleanCommandOverrides(options.overrides);
+  const target = cleanTarget(options.target, key);
   const item: QueuedPrompt = {
+    ...(target ? { target } : {}),
     id: uniqueQueueId(current, now, options.id),
     text,
     createdAt: now,
@@ -417,6 +492,7 @@ export function restoreQueuedPrompt(
 export function migrateNewThreadQueue(
   store: QueueStore,
   sessionId: string | null | undefined,
+  receipt?: QueueTarget,
 ): QueueMigrationResult {
   const targetKey = queueStorageKey(sessionId);
   if (targetKey === NEW_THREAD_QUEUE_KEY) return { store, moved: 0 };
@@ -425,7 +501,16 @@ export function migrateNewThreadQueue(
   const target = store[targetKey] ?? [];
   const seen = new Set<string>();
   const merged: QueuedPrompt[] = [];
-  for (const item of [...source, ...target]) {
+  // Only the first-send receipt may promote this project's draft messages.
+  // Older unbound entries and existing session messages keep their status.
+  const destination = cleanTarget(receipt, targetKey);
+  const adopted = source.map((item): QueuedPrompt => {
+    if (!item.target) return item;
+    const { target: previous, ...unbound } = item;
+    return previous.kind === 'draft' && destination?.kind === 'chat' &&
+      previous.workspace === destination.workspace ? { ...unbound, target: destination } : unbound;
+  });
+  for (const item of [...adopted, ...target]) {
     if (seen.has(item.id)) continue;
     seen.add(item.id);
     merged.push(item);

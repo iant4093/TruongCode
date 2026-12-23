@@ -27,7 +27,7 @@ fn layout(area: Rect, menu: &WorkspaceMenu) -> Layout {
     // Header, one result, ID and the full path must all be visible. Never
     // arm a switch based only on a possibly duplicated truncated chat title.
     let id = selected
-        .filter(|_| !path.is_empty() && available >= 3 + path.len())
+        .filter(|_| menu.scope_error.is_none() && !path.is_empty() && available >= 3 + path.len())
         .map(|chat| chat.destination.id);
     let detail = if id.is_some() { 1 + path.len() } else { 1 };
     let rows = menu
@@ -61,7 +61,9 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &WorkspaceMenu, theme: &
     let width = usize::from(inner.width);
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);
-    let hint = if menu.query.is_empty() {
+    let hint = if let Some(error) = menu.scope_error {
+        error.to_owned()
+    } else if menu.query.is_empty() {
         format!("› Title, folder or ID · up to {RECENT_CHAT_LIMIT} recent chats")
     } else {
         format!("› {}▌", markdown::sanitize(&menu.query))

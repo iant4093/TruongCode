@@ -472,6 +472,23 @@ describe('pending project drafts', () => {
     expectNoSideEffects();
   });
 
+  it('retires a legacy queue review when switching projects without moving or sending the message', async () => {
+    saveWorkspaceDrafts({ entries: [{ workspace: alpha, queue, held: true }] });
+    await mount();
+    await click('[aria-label="Send next queued prompt"]');
+    const selector = '[aria-label="Send the reviewed queued message in a new chat in this project"]';
+    expect(container.querySelector(selector)).toBeTruthy();
+    await click('[aria-label="Send next queued prompt"]');
+    expect(container.querySelectorAll(selector)).toHaveLength(1);
+    await project(bravo);
+    expect(container.querySelector(selector)).toBeNull();
+    expect(queueView()).toBeNull();
+    await project(alpha);
+    expect(container.querySelector(selector)).toBeNull();
+    expect(draftAt(loadWorkspaceDrafts(), alpha)?.queue).toEqual(queue);
+    expect(bridge.send).not.toHaveBeenCalled();
+  });
+
   it.each(['admitted', 'rejected'])('keeps a late %s command in its original queue after switching projects', async (outcome) => {
     const command = { id: 'before', text: 'Review the fixture', createdAt: 1,
       overrides: { agent: 'general', subtask: true, model: null } };
@@ -485,7 +502,13 @@ describe('pending project drafts', () => {
     bridge.send.mockImplementation(() => new Promise((resolve, fail) => { finish = resolve; reject = fail; }));
     await mount();
     await click('[aria-label="Send next queued prompt"]');
+    expect(bridge.send).not.toHaveBeenCalled();
+    expect(container.textContent).toContain('This queued message has no verified destination.');
+    await click('[aria-label="Send the reviewed queued message in a new chat in this project"]');
     expect(bridge.send).toHaveBeenCalledTimes(1);
+    expect(bridge.invoke).toHaveBeenCalledWith('send_prompt', {
+      prompt: command.text, overrides: command.overrides, queueTarget: { kind: 'draft', workspace: alpha },
+    });
     await project(bravo);
     await act(async () => {
       if (outcome === 'admitted') finish({ session_id: SESSION_ID, created_workspace: alpha });
@@ -1092,8 +1115,15 @@ describe('Git draft workspace commands', () => {
       await mount();
       let finish!: (result: object) => void;
       bridge.send.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
-      if (result === 'switched') await click('[aria-label="Send next queued prompt"]');
-      else {
+      if (result === 'switched') {
+        await click('[aria-label="Send next queued prompt"]');
+        expect(bridge.send).not.toHaveBeenCalled();
+        await click('[aria-label="Send the reviewed queued message in a new chat in this project"]');
+        expect(bridge.invoke).toHaveBeenCalledWith('send_prompt', {
+          prompt: 'Send in alpha', overrides: { agent: 'general', subtask: true, model: null },
+          queueTarget: { kind: 'draft', workspace: alpha },
+        });
+      } else {
         await type('Send in alpha');
         await enter();
       }

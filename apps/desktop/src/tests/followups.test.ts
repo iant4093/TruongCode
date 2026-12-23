@@ -2,6 +2,7 @@
 // persistence, new-thread migration, auto-drain / Stop decisions, Alt+Enter
 // submit semantics and drafts/history interactions.
 import { describe, expect, it } from 'vitest';
+import { session } from './fixtures';
 import { composePromptWithQuotes } from '../lib/messageQuotes';
 import {
   AUTO_DRAIN_STOP_REASONS,
@@ -12,6 +13,10 @@ import {
   NEW_THREAD_QUEUE_KEY,
   classifySteerFailure,
   clearQueuedPrompts,
+  displayedQueueTarget,
+  hiddenQueueTarget,
+  queueTarget,
+  sameQueueTarget,
   enqueuePrompt,
   isQueueBucketKey,
   loadQueueStore,
@@ -866,5 +871,87 @@ describe('queued custom-command overrides (T91)', () => {
     expect(items[2]?.overrides).toBeUndefined();
     expect(items[3]?.overrides).toBeUndefined();
     expect(items[4]?.overrides).toBeUndefined();
+  });
+});
+
+describe('queued destination ownership', () => {
+  const owner = { kind: 'chat' as const, workspace: 'C:\\work\\工具', sessionId: 'a', createdAt: 37 };
+  const draft = { kind: 'draft' as const, workspace: owner.workspace };
+  const row = session({ id: 'a', created_at: owner.createdAt });
+  const active = { activeSessionId: 'a', activeSession: row, sessions: [row], workspacePath: owner.workspace };
+
+  it('preserves the exact target through edits, retries, reordering and both store boundaries', () => {
+    const initial = enqueuePrompt({}, 'a', 'First', {
+      target: owner, id: 'a1', now: 99, overrides: { subtask: true, agent: null, model: null }, inPlace: true,
+    });
+    expect(initial.ok).toBe(true);
+    const plus = enqueuePrompt(initial.store, 'a', 'Second', { target: owner, id: 'a2' });
+    const edited = updateQueuedPrompt(plus.store, 'a', 'a1', 'Edited');
+    const moved = moveQueuedPrompt(edited.store, 'a', 'a1', 'down');
+    const failed = queueForSession(moved, 'a')[1];
+    const restored = restoreQueuedPrompt(removeQueuedPrompt(moved, 'a', 'a1'), 'a', failed);
+    const storage = memoryStorage();
+    saveQueueStore(restored, storage);
+    expect(queueForSession(loadQueueStore(storage), 'a')[0]).toEqual({
+      id: 'a1', createdAt: 99, text: 'Edited', target: owner, overrides: { subtask: true, agent: null, model: null },
+    });
+    expect(queueForSession(loadQueueStore(storage), 'a')[1].target).toEqual(owner);
+  });
+
+  it('keeps malformed, mismatched and older items readable but never auto-authorized', () => {
+    const targets = [
+      undefined, null, {}, draft, { ...owner, sessionId: 'b' }, { ...owner, createdAt: -1 },
+      { ...owner, workspace: '' }, { ...owner, workspace: 'x'.repeat(32_769) },
+      { ...owner, workspace: 'C:\\bad\0name' }, { ...owner, createdAt: '37' }, { ...owner, extra: true },
+      { ...owner, createdAt: Number.MAX_SAFE_INTEGER + 1 }, { ...owner, createdAt: 4.5 },
+    ];
+    const stored = parseQueueStore({ version: 1, queues: {
+      'session:a': targets.map((target, i) => ({ ...item('q' + i, 'Kept'), target })),
+      new: [{ ...item('d', 'Legacy draft'), target: owner }],
+    } });
+    expect(queueForSession(stored, 'a')).toHaveLength(targets.length);
+    for (const message of [...stored.new, ...queueForSession(stored, 'a')]) {
+      expect(message.target).toBeUndefined();
+      expect(hiddenQueueTarget(message, 'a', active)).toBeUndefined();
+    }
+    expect(sameQueueTarget(undefined, undefined)).toBe(false);
+    expect(queueTarget('/p', 'a')).toBeUndefined();
+  });
+
+  it('binds a confirmed first receipt only to fresh draft items of the same project', () => {
+    const old = item('old', 'Legacy first');
+    const store = enqueuePrompt({ new: [old] }, null, 'Fresh', { target: draft, id: 'fresh' }).store;
+    const existing = enqueuePrompt(store, 'a', 'Previous', { id: 'earlier' }).store;
+    const stored = parseQueueStore({ version: 1, queues: existing });
+    expect(stored.new[1].target).toEqual(draft);
+    for (const [receipt, expected] of [
+      [owner, owner], [undefined, undefined], [{ ...owner, sessionId: 'b' }, undefined],
+      [{ ...owner, workspace: 'another' }, undefined], [{ ...owner, createdAt: 1.5 }, undefined],
+    ] as const) {
+      const migrated = migrateNewThreadQueue(stored, 'a', receipt);
+      expect(migrated.moved).toBe(2);
+      const queue = queueForSession(migrated.store, 'a');
+      expect(queue.map((entry) => entry.id)).toEqual(['old', 'fresh', 'earlier']);
+      expect(queue.map((entry) => entry.target)).toEqual([undefined, expected, undefined]);
+    }
+    expect(stored.new[1].target).toEqual(draft);
+  });
+
+  it('uses the displayed row and rejects contradictory local or hidden state', () => {
+    const message = { ...item('q', 'Follow'), target: owner };
+    const elsewhere = { activeSessionId: null, activeSession: null, sessions: [], workspacePath: '/other' };
+    expect(displayedQueueTarget(active)).toEqual(owner);
+    expect(displayedQueueTarget({ ...active, activeSession: null })).toBeUndefined();
+    expect(displayedQueueTarget({ ...active, activeSessionId: null })).toBeUndefined();
+    expect(displayedQueueTarget({ ...active, activeSession: { ...row, parent_id: 'p' } })).toBeUndefined();
+    expect(sameQueueTarget(owner, { ...owner, createdAt: 38 })).toBe(false);
+    expect(hiddenQueueTarget(message, 'b', active)).toBeUndefined();
+    expect(hiddenQueueTarget(message, 'a', elsewhere, active)).toEqual(owner);
+    expect(hiddenQueueTarget(message, 'a', elsewhere)).toEqual(owner);
+    expect(hiddenQueueTarget(message, 'a', { ...elsewhere, sessions: [row] })).toBeUndefined();
+    const replaced = { ...row, created_at: 38 };
+    expect(displayedQueueTarget({ ...active, sessions: [replaced] })).toBeUndefined();
+    expect(hiddenQueueTarget(message, 'a', elsewhere, { ...active, activeSession: replaced })).toBeUndefined();
+    expect(hiddenQueueTarget(message, 'a', active, { ...active, sessions: [replaced] })).toBeUndefined();
   });
 });

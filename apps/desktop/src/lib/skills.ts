@@ -4,7 +4,9 @@
 // No React, DOM or Tauri here so every rule is unit-testable and shared by
 // `SkillsPanel.tsx`.
 
-import type { CustomSkillInput, CustomSkillRow, CustomSkillScope } from '../contract';
+import type {
+  CompatibleSkillRow, CustomSkillInput, CustomSkillRow, CustomSkillScope, SettingsOverview,
+} from '../contract';
 
 /** Largest accepted skill id length (characters), mirroring the host. */
 export const SKILL_ID_MAX_CHARS = 32;
@@ -74,6 +76,58 @@ function isWindowsReservedDeviceName(name: string): boolean {
   const lower = name.toLowerCase();
   if (lower === 'con' || lower === 'prn' || lower === 'aux' || lower === 'nul') return true;
   return /^(?:com|lpt)[1-9]$/.test(lower);
+}
+
+export type CompatibleSkillControls = {
+  current: boolean;
+  locked: boolean;
+  pending: boolean;
+  busy: boolean;
+  error: string | null;
+  onSet: (enabled: boolean) => void;
+};
+
+// Mirror the host's display bounds. Paths are inert labels, never inputs to
+// native editing or file-open actions, even for a hand-written skill.
+const unsafeLabel = /[\p{Cc}\p{Cs}\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/u;
+const hiddenFolder = /^(?:node_modules|vendor|target|dist|build|out|coverage|__pycache__|venv|bower_components)$/i;
+
+function compatiblePath(path: string, id: string): boolean {
+  if (typeof path !== 'string' || path.length > 1024 || unsafeLabel.test(path) ||
+      /[:\\]/.test(path) || new TextEncoder().encode(path).length > 1024) return false;
+  const [root, skills, ...parts] = path.split('/');
+  if (!['.opencode', '.agents', '.claude'].includes(root) || skills !== 'skills') return false;
+  if (parts.length === 1) return parts[0] === id + '.md';
+  // Direct .opencode/skills/<id>/SKILL.md files belong to the native editor.
+  return parts.length >= (root === '.opencode' ? 3 : 2) && parts.length <= 7 &&
+    parts.at(-1) === 'SKILL.md' && parts.at(-2) === id &&
+    parts.every((part) => part && !part.startsWith('.') && !/[. ]$/.test(part) && !hiddenFolder.test(part));
+}
+
+/** Null indicates missing or malformed metadata. Never display a partial list.
+ * Discovery IDs can contain uppercase letters and dots, unlike new editor IDs. */
+export function compatibleSkillRows(
+  settings: Pick<SettingsOverview,
+    'compatible_skills' | 'compatible_skills_blocked' | 'compatible_skill_rows' | 'custom_skill_rows'>,
+): CompatibleSkillRow[] | null {
+  if (settings.compatible_skills !== true || settings.compatible_skills_blocked !== false) return [];
+  const rows = settings.compatible_skill_rows;
+  if (!Array.isArray(rows) || rows.length > 64) return null;
+  const seen = new Set(settings.custom_skill_rows?.map((row) => row.id.toLowerCase()));
+  const result: CompatibleSkillRow[] = [];
+  for (const row of rows) {
+    if (!row || typeof row !== 'object') return null;
+    const { id, name, path, autoinvoke } = row;
+    if (typeof id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(id) ||
+        id.endsWith('.') || isWindowsReservedDeviceName(id.split('.')[0]) ||
+        isReservedSkillId(id.toLowerCase()) || seen.has(id.toLowerCase()) ||
+        typeof name !== 'string' || name.length > 240 || !name.trim() || unsafeLabel.test(name) ||
+        [...name].length > SKILL_DISPLAY_NAME_MAX_CHARS || typeof autoinvoke !== 'boolean' ||
+        !compatiblePath(path, id)) return null;
+    seen.add(id.toLowerCase());
+    result.push({ id, name, path, autoinvoke });
+  }
+  return result;
 }
 
 /** True when `id` is one of the reserved skill machinery names. */

@@ -5,6 +5,105 @@ use super::{
     state::{AppState, Effect, NoticeKind, Overlay, RelativeSession, TranscriptEntry, UserShell},
 };
 
+use opencode_integrations::config::{ConfigScope, SkillDefinition};
+use std::hash::{BuildHasher, RandomState};
+use uuid::Uuid;
+
+/// The public overlay contains labels only. Keep a private, short-lived
+/// fingerprint for each eligible definition so a body-only edit, origin
+/// change or newly shadowed skill cannot silently replace a selection.
+pub(super) struct SkillMenu {
+    pub(super) ticket: Uuid,
+    pub(super) painted: Option<usize>,
+    keys: RandomState,
+    owner: u64,
+    rows: Vec<u64>,
+}
+
+impl std::fmt::Debug for SkillMenu {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SkillMenu").finish_non_exhaustive()
+    }
+}
+
+impl SkillMenu {
+    pub(super) fn new(state: &AppState) -> Self {
+        let keys = RandomState::new();
+        Self {
+            ticket: Uuid::new_v4(),
+            painted: None,
+            owner: Self::owner(&keys, state),
+            keys,
+            rows: Vec::new(),
+        }
+    }
+
+    fn owner(keys: &RandomState, state: &AppState) -> u64 {
+        keys.hash_one((
+            state.session_id,
+            &state.workspace_root,
+            state.transcript_epoch,
+            state.mode,
+            &state.active_agent,
+            state.displayed_model(),
+            state.composer.chars(),
+            state.composer.cursor(),
+            state.composer.selection(),
+        ))
+    }
+
+    pub(super) fn current(&self, state: &AppState) -> bool {
+        Self::owner(&self.keys, state) == self.owner
+    }
+
+    fn fingerprint(&self, skill: &SkillDefinition) -> u64 {
+        self.keys.hash_one((
+            &skill.id,
+            &skill.name,
+            &skill.description,
+            skill.autoinvoke,
+            &skill.path,
+            skill.scope == ConfigScope::Project,
+            &skill.body,
+        ))
+    }
+
+    pub(super) fn remember(&mut self, skill: &SkillDefinition) {
+        self.rows.push(self.fingerprint(skill));
+    }
+
+    pub(super) fn unchanged(&self, index: usize, skill: &SkillDefinition) -> bool {
+        self.rows.get(index) == Some(&self.fingerprint(skill))
+    }
+}
+
+fn safe_skill_filter(ch: char) -> bool {
+    !super::palette::unsafe_character(ch)
+        && !matches!(
+            ch,
+            '\u{00ad}' | '\u{180e}' | '\u{200b}' | '\u{2060}'..='\u{2065}' | '\u{feff}'
+        )
+}
+
+pub(super) fn skill_label(skill: &SkillDefinition) -> String {
+    let fields = [
+        skill.name.as_str(),
+        skill.description.as_deref().unwrap_or_default(),
+    ];
+    let mut label = fields
+        .into_iter()
+        .filter(|field| !field.is_empty() && *field != skill.id)
+        .filter(|field| {
+            !super::editor::sensitive_line(field) && field.chars().all(safe_skill_filter)
+        })
+        .collect::<Vec<_>>()
+        .join(" · ");
+    if !skill.autoinvoke {
+        label.insert_str(0, "Manual · ");
+    }
+    label.chars().take(256).collect()
+}
+
 const QUERY_LIMIT: usize = 256;
 
 impl AppState {
@@ -332,6 +431,10 @@ impl AppState {
             self.close_overlay();
             return;
         }
+        let skill = matches!(self.overlay, Overlay::Skills { .. });
+        if let Some(menu) = &mut self.skill_menu {
+            menu.painted = None;
+        }
         let query = match &mut self.overlay {
             Overlay::Navigation { query, .. } | Overlay::Skills { query, .. } => query,
             _ => return,
@@ -339,7 +442,21 @@ impl AppState {
         let before = query.trim().to_owned();
         if let Some(text) = input {
             let remaining = QUERY_LIMIT.saturating_sub(query.chars().count());
-            query.extend(text.chars().filter(|ch| !ch.is_control()).take(remaining));
+            if skill {
+                if text.len() > remaining * 4
+                    || text.chars().count() > remaining
+                    || !text.chars().all(safe_skill_filter)
+                {
+                    if let Overlay::Skills { matches, .. } = &mut self.overlay {
+                        matches.clear();
+                    }
+                    self.suppress_repeat = true;
+                    return;
+                }
+                query.push_str(text);
+            } else {
+                query.extend(text.chars().filter(|ch| !ch.is_control()).take(remaining));
+            }
         } else {
             query.pop();
         }
@@ -365,7 +482,12 @@ impl AppState {
                 matches.clear();
                 *selected = 0;
                 for (index, (id, label)) in rows.iter().enumerate() {
-                    if id.contains(&needle) || label.to_lowercase().contains(&needle) {
+                    if id.to_ascii_lowercase().contains(&needle)
+                        || label.to_lowercase().contains(&needle)
+                    {
+                        if id == query.trim().trim_start_matches('@') {
+                            *selected = matches.len();
+                        }
                         matches.push(index);
                     }
                 }
@@ -378,7 +500,7 @@ impl AppState {
         self.close_overlay();
         self.suppress_repeat = true;
         if self.worker_parent.is_some()
-            || opencode_integrations::config::validate_skill_id_format(&id).is_err()
+            || !opencode_integrations::config::valid_skill_mention_id(&id)
         {
             return;
         }

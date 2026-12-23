@@ -39,9 +39,12 @@ use thiserror::Error;
 
 use super::error::ConfigError;
 use super::frontmatter;
+
+mod compatibility;
 use super::fs_util::{guard_discovery_parent, project_path, read_definition, PROJECT_FILE_LIMIT};
 use super::instructions::ConfigScope;
 use super::paths::ConfigPaths;
+pub use compatibility::valid_id as valid_skill_mention_id;
 
 /// Filename of the skill definition inside a skill directory.
 pub const SKILL_FILENAME: &str = "SKILL.md";
@@ -73,6 +76,9 @@ pub struct SkillDefinition {
     pub name: String,
     /// Optional frontmatter `description`.
     pub description: Option<String>,
+    /// Advertise this skill for matching tasks. A manual skill remains
+    /// available by explicit ID, subject to the same read permission.
+    pub autoinvoke: bool,
     /// Markdown body after the optional frontmatter, with surrounding
     /// whitespace trimmed.
     pub body: String,
@@ -88,6 +94,13 @@ pub struct SkillDefinition {
 /// replaces a global skill with the same id. Ordering is deterministic (key
 /// order).
 pub fn load_skills(paths: &ConfigPaths) -> Result<BTreeMap<String, SkillDefinition>, ConfigError> {
+    load_skills_with_compatibility(paths, compatibility::enabled(paths))
+}
+
+pub(super) fn load_skills_with_compatibility(
+    paths: &ConfigPaths,
+    enabled: bool,
+) -> Result<BTreeMap<String, SkillDefinition>, ConfigError> {
     let mut skills = BTreeMap::new();
     load_directory(
         &paths.workspace_root,
@@ -101,6 +114,9 @@ pub fn load_skills(paths: &ConfigPaths) -> Result<BTreeMap<String, SkillDefiniti
         ConfigScope::Project,
         &mut skills,
     )?;
+    if enabled {
+        compatibility::collect(paths, &mut skills, &mut Vec::new());
+    }
     Ok(skills)
 }
 
@@ -179,6 +195,30 @@ fn parse_skill(
     Ok(skill)
 }
 
+/// Respect a direct OpenCode metadata setting before the interoperable
+/// opt-out. Look at direct children only. A nested map in another plugin's
+/// metadata cannot turn a hidden skill back on.
+fn autoinvoke(document: &frontmatter::Document) -> bool {
+    fn flag(value: &str) -> Option<bool> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "true" | "yes" | "on" | "1" => Some(true),
+            "false" | "no" | "off" | "0" => Some(false),
+            _ => None,
+        }
+    }
+    let explicit = document.get_block("metadata").and_then(|block| {
+        let indent = block.lines.iter().map(|line| line.indent).min()?;
+        block
+            .lines
+            .iter()
+            .rev()
+            .find(|line| line.indent == indent && line.key == "opencode/autoinvoke")
+            .and_then(|line| flag(&line.value))
+    });
+    explicit
+        .unwrap_or_else(|| document.get("disable-model-invocation").and_then(flag) != Some(true))
+}
+
 /// Parse one `SKILL.md` source into a definition plus the unknown frontmatter
 /// key names (in declaration order) that the manager preserves on edit.
 fn skill_from_source(
@@ -218,6 +258,7 @@ fn skill_from_source(
             id: id.to_owned(),
             name,
             description,
+            autoinvoke: autoinvoke(&document),
             body: document.body,
             path: path.to_path_buf(),
             scope,
@@ -255,6 +296,10 @@ pub struct SkillFileEntry {
 pub struct LoadedCustomSkillManager {
     /// Effective skills (project overrides global), keyed by id.
     pub skills: BTreeMap<String, SkillDefinition>,
+    /// Extra workspace definitions with no editable native file row.
+    pub compatible_ids: BTreeSet<String>,
+    /// Effective consent for this exact inventory (including a project veto).
+    pub compatible_enabled: bool,
     /// Every valid project/global file row: for each id the project entry
     /// first, then the global entry when both exist.
     pub entries: Vec<SkillFileEntry>,
@@ -268,7 +313,9 @@ pub struct LoadedCustomSkillManager {
 /// folders or `SKILL.md` files and unreadable files are skipped with a
 /// human-readable notice instead of failing the whole load. Folders without a
 /// `SKILL.md`, hidden folders and plain files directly under `skills/` are
-/// ignored exactly like the strict loader. Only a directory that exists but
+/// ignored by the native loader. With global consent, additional skills
+/// are read-only and appear in the effective map and compatible ID set.
+/// Only a native directory that exists but
 /// cannot be listed is a typed [`ConfigError::Read`].
 pub fn load_custom_skill_manager(
     paths: &ConfigPaths,
@@ -318,8 +365,16 @@ pub fn load_custom_skill_manager(
         }
     }
 
+    let compatible_enabled = compatibility::enabled(paths);
+    let compatible_ids = if compatible_enabled {
+        compatibility::collect(paths, &mut skills, &mut notices)
+    } else {
+        BTreeSet::new()
+    };
     Ok(LoadedCustomSkillManager {
         skills,
+        compatible_ids,
+        compatible_enabled,
         entries,
         notices,
     })

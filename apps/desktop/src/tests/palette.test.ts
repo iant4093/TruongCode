@@ -14,12 +14,65 @@ import {
   firstSelectableIndex,
   isPaletteEntrySelectable,
   movePaletteIndex,
+  movePaletteSection,
+  paletteMove,
+  paletteSectionStarts,
   paletteCommands,
   paletteEntryKey,
   paletteResults,
   type PaletteCommandInput,
   type PaletteEntry,
 } from '../lib/palette';
+
+describe('palette section keys', () => {
+  it('skips disabled leading entries and entire unavailable sections in either direction', () => {
+    const command = (disabled: boolean): PaletteEntry => ({
+      kind: 'command', command: { id: 'home', label: 'Home', description: '', keywords: [], disabled },
+    });
+    const first = command(true);
+    const file: PaletteEntry = { kind: 'file', file: { path: 'a', name: 'a', dir: '' } };
+    const project: PaletteEntry = { kind: 'project', project: {
+      name: 'chat', path: '/work/chat', updatedAt: 7, sessionCount: 2, isCurrent: true,
+    }, disabledReason: 'Unavailable' };
+    const entries: PaletteEntry[] = [first, command(false), command(false), project, file, file, {
+      kind: 'session', session: session(),
+    }];
+    const starts = paletteSectionStarts(entries);
+    expect(starts).toEqual([1, 4, 6]);
+    expect(entries.map((_, i) => movePaletteSection(starts, i, 1))).toEqual([1, 4, 4, 4, 6, 6, 1]);
+    expect(entries.map((_, i) => movePaletteSection(starts, i, -1))).toEqual([6, 6, 1, 1, 1, 4, 4]);
+    for (const direction of [-1, 1] as const) {
+      expect(movePaletteSection(starts, -1, direction)).toBe(direction === -1 ? 6 : 1);
+      expect(movePaletteSection([4], 4, direction)).toBe(4);
+      expect(movePaletteSection(paletteSectionStarts([first, project]), -1, direction)).toBe(-1);
+    }
+  });
+
+  it('respects text selection, physical Mac shortcuts on non-Latin layouts and platform key differences', () => {
+    for (const mac of [true, false]) {
+      expect(paletteMove({ key: 'ArrowDown', altKey: true }, mac)).toBe('next-section');
+      expect(paletteMove({ key: 'ArrowUp', altKey: true }, mac)).toBe('previous-section');
+      expect(paletteMove({ key: 'ArrowUp', metaKey: true }, mac)).toBe(mac ? 'previous-section' : null);
+      expect(paletteMove({ key: 'ArrowDown', metaKey: true }, mac)).toBe(mac ? 'next-section' : null);
+      expect(paletteMove({ key: 'n', code: 'KeyP', ctrlKey: true }, mac)).toBe(mac ? 'next' : null);
+      expect(paletteMove({ key: 'P', ctrlKey: true }, mac)).toBe(mac ? 'previous' : null);
+      expect(paletteMove({ key: 'т', code: 'KeyN', ctrlKey: true }, mac)).toBe(mac ? 'next' : null);
+      expect(paletteMove({ key: 'π', code: 'KeyP', ctrlKey: true }, mac)).toBe(mac ? 'previous' : null);
+      for (const key of ['ArrowUp', 'ArrowDown', 'Home', 'End']) {
+        for (const init of [{ shiftKey: true }, { shiftKey: true, altKey: true }, { ctrlKey: true },
+          { ctrlKey: true, altKey: true }, { isComposing: true }, { keyCode: 229 }]) {
+          expect(paletteMove({ key, ...init }, mac)).toBeNull();
+        }
+      }
+      for (const key of ['x', 'Dead', 'Process', 'Unidentified', 'ñ', 'Enter']) {
+        expect(paletteMove({ key, code: 'KeyN', ctrlKey: true }, mac)).toBeNull();
+      }
+      expect(paletteMove({ key: 'n' }, mac)).toBeNull();
+      expect(paletteMove({ key: 'p', ctrlKey: true, shiftKey: true }, mac)).toBeNull();
+      expect(paletteMove({ key: 'p', ctrlKey: true, altKey: true }, mac)).toBeNull();
+    }
+  });
+});
 
 const HINTS = shortcutHints(true);
 const BASE: PaletteCommandInput = {

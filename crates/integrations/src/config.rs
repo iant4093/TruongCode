@@ -258,11 +258,12 @@ pub use settings::{
 };
 pub use skills::{
     delete_custom_skill, load_custom_skill_manager, load_skills, save_custom_skill,
-    validate_skill_body, validate_skill_description, validate_skill_display_name,
-    validate_skill_id, validate_skill_id_format, CustomSkillInput, LoadedCustomSkillManager,
-    SkillDefinition, SkillFileEntry, SkillStoreError, CUSTOM_SKILL_BODY_MAX_BYTES,
-    CUSTOM_SKILL_DESCRIPTION_MAX_CHARS, CUSTOM_SKILL_DISPLAY_NAME_MAX_CHARS,
-    CUSTOM_SKILL_NAME_MAX_CHARS, RESERVED_SKILL_NAMES, SKILL_FILENAME,
+    valid_skill_mention_id, validate_skill_body, validate_skill_description,
+    validate_skill_display_name, validate_skill_id, validate_skill_id_format, CustomSkillInput,
+    LoadedCustomSkillManager, SkillDefinition, SkillFileEntry, SkillStoreError,
+    CUSTOM_SKILL_BODY_MAX_BYTES, CUSTOM_SKILL_DESCRIPTION_MAX_CHARS,
+    CUSTOM_SKILL_DISPLAY_NAME_MAX_CHARS, CUSTOM_SKILL_NAME_MAX_CHARS, RESERVED_SKILL_NAMES,
+    SKILL_FILENAME,
 };
 pub use worktree::{
     apply_worktree_startup, raw_worktree_startup, validate_worktree_startup,

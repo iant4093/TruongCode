@@ -965,6 +965,166 @@ fn slash_palette_lists_builtins_filters_and_runs_each_command() {
     assert!(matches!(state.overlay, Overlay::None));
 }
 
+fn released(id: &str, provider: &str, name: &str, day: &str, family: &str) -> ModelSpec {
+    let mut model = model_spec(id);
+    model.provider = provider.into();
+    model.release = Some(opencode_core::model::ModelRelease {
+        name: name.into(),
+        released: day.into(),
+        family: Some(family.into()),
+    });
+    model
+}
+
+#[test]
+fn model_picker_release_search_keeps_each_active_version_and_resolves_exact_ids() {
+    let old = released(
+        "keep-old",
+        "vercel",
+        "Élan 東京",
+        "2025-02-15",
+        "bright-ray",
+    );
+    let new = released(
+        "keep-new",
+        "vercel",
+        "Élan 東京",
+        "2026-05-14",
+        "bright-ray",
+    );
+    let mut hidden = old.clone();
+    hidden.id = "never-expose".into();
+    hidden.retired_replacement = Some(new.id.clone());
+    let alias = released(
+        "label-only",
+        "different",
+        "test-model",
+        "2025-02-15",
+        "different",
+    );
+    let catalog = vec![
+        hidden,
+        alias,
+        new,
+        old,
+        model_spec("test-model"),
+        model_spec("Test-Model"),
+    ];
+    let now = Instant::now();
+    for (query, expected) in [
+        ("VERCEL AI Gateway 2025-02", "keep-old"),
+        ("BRIGHT-RAY 2026", "keep-new"),
+        ("élan 東京 2025", "keep-old"),
+        ("kpnw", "keep-new"),
+        ("VERCEL/KEEP-OLD", "keep-old"),
+        ("test-model", "test-model"),
+        ("Test-Model", "Test-Model"),
+        ("anthropic/Test-Model", "Test-Model"),
+        ("different test-model", "label-only"),
+    ] {
+        let mut state = dashboard_state().with_catalog(catalog.clone());
+        state.open_models();
+        type_text(&mut state, query, now);
+        let screen = buffer_text(&render_at(&state, 115, 22));
+        assert!(
+            screen.contains(expected) && !screen.contains("never-expose"),
+            "{query} {screen}"
+        );
+        assert_eq!(
+            state.handle_key(press(KeyCode::Enter), now),
+            vec![Effect::SwitchModel(expected.to_string())],
+            "{query} {screen}"
+        );
+    }
+    let mut state = dashboard_state().with_catalog(catalog);
+    state.open_models();
+    type_text(&mut state, "2025-05", now);
+    assert!(buffer_text(&render_at(&state, 110, 28)).contains("No matching models"));
+    state.handle_key(press(KeyCode::Esc), now);
+    state.open_models();
+    type_text(&mut state, "bright-ray", now);
+    let screen = buffer_text(&render_at(&state, 110, 28));
+    assert_contains(
+        &screen,
+        &[
+            "keep-old",
+            "keep-new",
+            "2026-05-14",
+            "bright-ray",
+            "Élan",
+            "東",
+            "京",
+        ],
+        "model family",
+    );
+    assert!(!screen.contains("never-expose"));
+    state.handle_key(press(KeyCode::End), now);
+    assert!(buffer_text(&render_at(&state, 110, 28)).contains("2025-02-15"));
+    assert_eq!(
+        state.handle_key(press(KeyCode::Tab), now),
+        vec![Effect::SwitchModel("keep-old".into())]
+    );
+}
+
+#[test]
+fn model_picker_release_details_resize_without_hiding_costs_or_switching_aliases() {
+    let route = "provider/deployment-containing-a-long-prefix-and-a-distinct-suffix-134";
+    let mut model = released(route, "anthropic", "Fjord mini", "2026-03-08", "northern");
+    model.supports_tools = Some(false);
+    let mut state = dashboard_state().with_catalog(vec![model, model_spec("test-model")]);
+    state.open_models();
+    let now = Instant::now();
+    type_text(&mut state, "fj mini", now);
+    let wide = buffer_text(&render_at(&state, 130, 32));
+    assert_contains(
+        &wide,
+        &[
+            route,
+            "Fjord mini · northern · 2026-03-08",
+            "anthropic",
+            "Chat only",
+            "200000 ctx",
+            "16384 output",
+            "$1.00 in / $2.00 out",
+            "Ctrl+A Connect",
+            "Ctrl+F Add favorite",
+        ],
+        "selected release",
+    );
+    let narrow = buffer_text(&render_at(&state, 40, 10));
+    assert_contains(
+        &narrow,
+        &[
+            "provider/deployment",
+            "distinct-suffix-134",
+            "Fjord mini",
+            "2026-03-08",
+            "Chat only",
+            "Ctrl+A",
+        ],
+        "compact route",
+    );
+    for (width, height) in [
+        (10, 4),
+        (12, 6),
+        (22, 9),
+        (40, 8),
+        (54, 10),
+        (58, 11),
+        (110, 28),
+    ] {
+        let frame = render_at(&state, width, height);
+        assert_eq!(frame.area.width, width);
+        assert_eq!(frame.area.height, height);
+    }
+    let restored = buffer_text(&render_at(&state, 130, 32));
+    assert_eq!(wide, restored);
+    assert_eq!(
+        state.handle_key(press(KeyCode::Enter), now),
+        vec![Effect::SwitchModel(route.to_owned())]
+    );
+}
+
 #[test]
 fn model_picker_session_switcher_and_help_overlays_render_and_select() {
     let now = Instant::now();

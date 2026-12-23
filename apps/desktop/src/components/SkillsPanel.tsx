@@ -31,6 +31,8 @@ import {
   SKILL_DESCRIPTION_MAX_CHARS,
   SKILL_DISPLAY_NAME_MAX_CHARS,
   SKILL_ID_MAX_CHARS,
+  compatibleSkillRows,
+  type CompatibleSkillControls,
   customSkillBodyPreview,
   customSkillDescription,
   customSkillDisplayName,
@@ -46,6 +48,8 @@ import {
   type CustomSkillFormErrors,
   type CustomSkillFormState,
 } from '../lib/skills';
+import { hasOptInState } from '../lib/localFeatures';
+import { ToggleSwitch, useSwitchFocusRestore } from './SettingsPages';
 import { describeError } from '../lib/format';
 import type { ShellPhase } from './Sidebar';
 import { useDialogKeyboard } from '../lib/dialogKeyboard';
@@ -563,13 +567,85 @@ export function CustomSkillDeleteModal({
   );
 }
 
+function CompatibleSkills({
+  controls, overview, locked, onRetry,
+}: {
+  controls: CompatibleSkillControls;
+  overview: SettingsOverview;
+  locked: boolean;
+  onRetry: () => void;
+}) {
+  const available = controls.current && !!overview.compatible_skills_workspace &&
+    hasOptInState(overview, 'compatible_skills');
+  const enabled = available && overview.compatible_skills === true;
+  const veto = enabled && overview.compatible_skills_blocked === true;
+  const rows = enabled && !veto ? compatibleSkillRows(overview) : [];
+  const disabled = !available || locked || controls.locked || controls.busy;
+  const remember = useSwitchFocusRestore(controls.pending, disabled);
+  const label = 'Compatible project skills';
+  const note = 'compatible-skills-note';
+  return (
+    <div className="card settings-pref-card compatible-skills">
+      <div className="settings-pref-row">
+        <div className="settings-pref-title">{label}</div>
+        <div className="settings-pref-control">
+          <ToggleSwitch
+            label={label}
+            descriptionId={note}
+            checked={enabled}
+            disabled={disabled || controls.pending}
+            onChange={(next) => {
+              remember(note);
+              controls.onSet(next);
+            }}
+          />
+        </div>
+        <div className="muted settings-pref-desc" id={note}>
+          Look in <code>.agents/skills</code> and <code>.claude/skills</code>, plus nested folders
+          and standalone files in <code>.opencode/skills</code>. Off by default. Applies to every
+          project unless it opts out.
+          <p>
+            Enable only for projects you trust. The model may see names and descriptions.
+            Calling the <code>skill</code> tool loads the full instructions.
+          </p>
+          <div role="status">
+            {!available ? 'Update the desktop app to use compatible project skills.'
+              : controls.pending ? 'Saving…'
+              : veto ? 'Enabled globally but disabled in this project.'
+              : enabled && rows?.length === 0 ? 'No compatible skills found in this project.' : null}
+            {available && controls.busy && ' Finish running chats before changing this setting.'}
+          </div>
+        </div>
+      </div>
+      {controls.error && <div className="error-banner settings-error-row" role="alert">{controls.error}</div>}
+      {rows === null ? (
+        <RetryRow error="Could not verify the skills for this project." onRetry={onRetry} />
+      ) : rows.length > 0 && (
+        <details>
+          <summary>{rows.length} read-only project {rows.length === 1 ? 'skill' : 'skills'}</summary>
+          <ul aria-label="Read-only project skills">
+            {rows.map(({ id, name, path, autoinvoke }) => (
+              <li key={id}>
+                <span><bdi>{name}</bdi> <code dir="ltr">@{id}</code></span>
+                <span className="muted">{autoinvoke ? 'Eligible for model guidance' : 'Explicit ID only'}</span>
+                <code className="muted" dir="ltr">{path}</code>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </div>
+  );
+}
+
 /**
  * Settings → Skills page: list of project/global custom skills with
  * New/Edit/Delete, notices, loading/error/retry and empty state. Saving and
  * deleting are allowed while a turn runs (`@Skills` is read live; the running
- * turn is untouched); only an in-flight app update locks the controls.
+ * turn is untouched). Discovery changes require an idle runtime.
  */
 export function SkillsPanel({
+  compatibility,
   phase,
   locked,
   overview,
@@ -582,6 +658,7 @@ export function SkillsPanel({
   phase: ShellPhase;
   /** True while an app update is installing. */
   locked: boolean;
+  compatibility?: CompatibleSkillControls;
   overview: SettingsOverview | null;
   loading: boolean;
   error: string | null;
@@ -596,6 +673,7 @@ export function SkillsPanel({
   const deleteBusyRef = useRef(false);
   deleteBusyRef.current = deleting;
 
+  const editLocked = locked || !!compatibility?.pending;
   const rows = overview?.custom_skill_rows ?? [];
   const notices = overview?.custom_skill_notices ?? [];
   const effectiveCount = rows.filter((row) => !row.shadowed).length;
@@ -639,12 +717,9 @@ export function SkillsPanel({
         <span id="settings-skills-title">Skills</span>
       </SectionTitle>
       <p className="settings-note">
-        Skills are reusable instructions the model loads on demand. Each one is a{' '}
-        <code>SKILL.md</code> file in the active workspace&apos;s{' '}
-        <code>.opencode/skills/&lt;id&gt;/</code> folder (Project) or the global{' '}
-        <code>skills/&lt;id&gt;/</code> folder. Mention <code>@&lt;id&gt;</code> in a message or
-        let the <code>skill</code> tool load it when its description matches the task. Project
-        skills override global skills with the same id.
+        Skills are reusable instructions. Mention <code>@&lt;id&gt;</code> in a message or
+        let the model load a matching skill on demand. Editable project skills
+        in <code>.opencode/skills/&lt;id&gt;/SKILL.md</code> override global skills with the same id.
       </p>
       {phase !== 'ready' ? (
         <div className="card settings-unavailable">
@@ -673,6 +748,14 @@ export function SkillsPanel({
           {error !== null && (
             <RetryRow error={`Could not refresh custom skills: ${error}`} onRetry={onRetry} />
           )}
+          {compatibility && (
+            <CompatibleSkills
+              controls={compatibility}
+              overview={overview}
+              locked={locked || loading || !!error || !!editor || !!pendingDelete}
+              onRetry={onRetry}
+            />
+          )}
           <div className="mcp-toolbar commands-toolbar">
             <div className="mcp-toolbar-copy">
               <span className="mcp-count">
@@ -687,7 +770,7 @@ export function SkillsPanel({
                 type="button"
                 className="button button-primary commands-add"
                 onClick={() => setEditor('new')}
-                disabled={locked}
+                disabled={editLocked}
                 title={locked ? 'An update is installing' : 'Create a custom skill'}
               >
                 <Plus size={14} aria-hidden="true" />
@@ -735,7 +818,7 @@ export function SkillsPanel({
                     type="button"
                     className="button commands-empty-add"
                     onClick={() => setEditor('new')}
-                    disabled={locked}
+                    disabled={editLocked}
                   >
                     <Plus size={14} aria-hidden="true" />
                     Add a skill…
@@ -825,7 +908,7 @@ export function SkillsPanel({
                         type="button"
                         className="button button-quiet commands-edit"
                         onClick={() => setEditor(row)}
-                        disabled={locked || !editable}
+                        disabled={editLocked || !editable}
                         title={locked ? 'An update is installing' : title}
                         aria-label={`Edit @${row.id} (${customSkillScopeLabel(row.scope)})`}
                       >
@@ -839,7 +922,7 @@ export function SkillsPanel({
                           setDeleteError(null);
                           setPendingDelete(row);
                         }}
-                        disabled={locked}
+                        disabled={editLocked}
                         title={`Delete @${row.id} (${customSkillScopeLabel(row.scope)})`}
                         aria-label={`Delete @${row.id} (${customSkillScopeLabel(row.scope)})`}
                       >
@@ -866,7 +949,7 @@ export function SkillsPanel({
       {editor !== null && (
         <CustomSkillModal
           row={editor === 'new' ? null : editor}
-          disabled={locked}
+          disabled={editLocked}
           onCancel={() => setEditor(null)}
           onSave={async (input) => {
             const message = await save(input);

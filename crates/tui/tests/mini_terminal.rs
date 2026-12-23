@@ -3099,6 +3099,282 @@ fn mini_pty_activity_switching_keeps_both_panels_and_permissions_private() {
 }
 
 #[test]
+fn terminal_model_release_filter_survives_resize_and_never_echoes_to_scrollback() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = export_workspace(root.path());
+        fs::write(&paths.project_config, "default_model=\"model-0\"\n").unwrap();
+        let catalog = root.path().join("models.toml");
+        fs::write(
+            &catalog,
+            r#"
+[[providers]]
+id="anthropic"
+kind="anthropic"
+base_url="http://127.0.0.1:1"
+api_key_env="PICKER_TEST_API_KEY"
+[[models]]
+id="model-0"
+provider="anthropic"
+context_window=12000
+max_output=2048
+release={name="Nimbus Core",family="cloud-nine",released="2026-02-03"}
+[[models]]
+id="other-route"
+provider="anthropic"
+context_window=8192
+max_output=2048
+release={name="Nimbus Archive",family="cloud-nine",released="2025-09-14"}
+"#,
+        )
+        .unwrap();
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let row = db
+            .create_session(&NewSession::new(
+                normalize_path(&paths.workspace_root),
+                "model-0",
+            ))
+            .unwrap();
+        db.append_message(&Message::text(
+            row.id,
+            Role::Assistant,
+            "PICKER_READY",
+            row.created_at,
+        ))
+        .unwrap();
+        let args = if mini {
+            vec!["mini", "--scrollback", "--replay-limit", "1"]
+        } else {
+            vec!["tui"]
+        };
+        let mut cmd = export_command(root.path(), &paths.workspace_root, &args);
+        cmd.env("OPENCODE_RS_MODELS", catalog)
+            .args(["-s", &row.id.to_string()]);
+        let mut term = Pty::attach(cmd, false);
+        term.wait("PICKER_READY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        term.send(b"\x18m");
+        term.wait("switch model");
+        term.wait("other-route");
+        term.wait("Ctrl+A Connect");
+        term.wait("2026-02-03");
+        term.send(b"\x1b[200~CLOUD-NINE 2025\x1b[201~");
+        term.wait("CLOUD-NINE 2025");
+        term.wait("\x1b[?25l");
+        term.resize(17, 80);
+        term.wait("switch model");
+        term.wait("CLOUD-NINE 2025");
+        term.wait("other-route");
+        term.wait("Nimbus Archive");
+        term.wait("2025-09-14");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b");
+        // Wait for the composer. Sending Ctrl+C immediately after Esc
+        // would be read by some terminals as a single Alt+Ctrl+C chord.
+        if mini {
+            term.wait("Scrollback on");
+        } else {
+            term.wait("\x1b[?25h");
+        }
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for marker in [
+            "CLOUD-NINE",
+            "switch model",
+            "Nimbus Archive",
+            "other-route",
+            "2025-09-14",
+        ] {
+            assert!(!public.contains(marker));
+        }
+        assert_eq!(db.get_session(row.id).unwrap().unwrap().model_id, "model-0");
+        assert_eq!(db.load_messages(row.id).unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn terminal_skill_menu_rechecks_live_manifest_and_clipped_id_in_both_layouts() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let source = paths
+            .workspace_root
+            .join(".agents/skills/Release.v2.unusually.long.name.md");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::create_dir_all(paths.global_config.parent().unwrap()).unwrap();
+        fs::write(&paths.global_config, "compatible_skills = true\n").unwrap();
+        let write = |body: &str| {
+            fs::write(&source,format!("---\ndescription: PRIVATE_SKILL_DESCRIPTION\ndisable-model-invocation: true\n---\n{body}")).unwrap()
+        };
+        write("PRIVATE_FIRST_BODY");
+        term.send(b"/skills rElEaSe.V2\r");
+        term.wait("Skills");
+        term.wait("@Release.v2.unusually.long.name");
+        term.wait("PRIVATE_SKILL_DESCRIPTION");
+        term.wait("\x1b[?25l");
+        term.resize(13, 27);
+        term.wait("Widen to view ID");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        term.wait("\x1b[?25l");
+        term.resize(22, 98);
+        term.wait("@Release.v2.unusually.long.name");
+        term.wait("PRIVATE_SKILL_DESCRIPTION");
+        term.wait("\x1b[?25l");
+        write("PRIVATE_NEW_BODY");
+        term.send(b"\r");
+        if mini {
+            term.wait("Notice available");
+            term.send(F12);
+            term.wait(ENTER);
+        }
+        term.wait("Skill or access changed");
+        term.send(b"\x1b[15~");
+        term.wait("PRIVATE_SKILL_DESCRIPTION");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        term.wait("\x1b[?25h");
+        term.resize(21, 93);
+        term.wait_for_draft_frame("@Release.v2.unusually.long.name");
+        term.shutdown();
+        let all = String::from_utf8_lossy(&term.bytes);
+        assert!(!all.contains("PRIVATE_FIRST_BODY") && !all.contains("PRIVATE_NEW_BODY"));
+        let public = Pty::primary(&term.bytes);
+        for private in [
+            "PRIVATE_SKILL_DESCRIPTION",
+            "Widen to view ID",
+            "rElEaSe.V2",
+            "Skill or access changed",
+            "Release.v2.unusually",
+        ] {
+            assert!(!public.contains(private), "exposed {private}");
+        }
+    }
+}
+
+#[test]
+fn terminal_primary_agent_filter_keeps_private_choices_off_scrollback_until_selected() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = export_workspace(root.path());
+        fs::write(&paths.project_config, "default_model=\"fixture\"\n").unwrap();
+        let catalog = root.path().join("models.toml");
+        fs::write(
+            &catalog,
+            r#"
+[[providers]]
+id="anthropic"
+kind="anthropic"
+base_url="http://127.0.0.1:1"
+api_key_env="PICKER_TEST_API_KEY"
+[[models]]
+id="fixture"
+provider="anthropic"
+context_window=12000
+max_output=2048
+"#,
+        )
+        .unwrap();
+        let agents = paths.workspace_root.join(".opencode/agents");
+        fs::create_dir_all(&agents).unwrap();
+        fs::write(agents.join("coach.md"),"---\ndescription: Release guide\nmode: primary\ntools: read, glob\n---\nPRIVATE_COACH_BODY").unwrap();
+        fs::write(
+            agents.join("inspector.md"),
+            "---\ndescription: HIDDEN_WORKER\nmode: subagent\n---\nHIDDEN_WORKER_BODY",
+        )
+        .unwrap();
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let row = db
+            .create_session(&NewSession::new(
+                normalize_path(&paths.workspace_root),
+                "fixture",
+            ))
+            .unwrap();
+        db.append_message(&Message::text(
+            row.id,
+            Role::Assistant,
+            "AGENT_READY",
+            row.created_at,
+        ))
+        .unwrap();
+        let args = if mini {
+            vec!["mini", "--scrollback", "--replay-limit", "1"]
+        } else {
+            vec!["tui"]
+        };
+        let mut cmd = export_command(root.path(), &paths.workspace_root, &args);
+        cmd.env("OPENCODE_RS_MODELS", catalog)
+            .args(["-s", &row.id.to_string()]);
+        let mut term = Pty::attach(cmd, false);
+        term.wait("AGENT_READY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        term.send(b"/agent\r");
+        term.wait("agent · current build");
+        term.wait("Search agents");
+        term.wait("Release guide");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[200~RLS GDE glob\x1b[201~");
+        term.wait("RLS GDE glob");
+        term.wait("\x1b[?25l");
+        assert_eq!(db.get_session_agent(row.id).unwrap(), None);
+        term.resize(6, 27);
+        term.wait("Enlarge");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        term.wait("\x1b[?25l");
+        assert_eq!(db.get_session_agent(row.id).unwrap(), None);
+        term.resize(18, 94);
+        term.wait("agent · current build");
+        term.wait("RLS GDE glob");
+        term.wait("coach");
+        term.wait("Release guide");
+        term.wait("tools: Only: read, glob");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        if mini {
+            term.wait("Scrollback on");
+        } else {
+            term.wait("\x1b[?25h");
+        }
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for marker in [
+            "Search agents",
+            "RLS GDE glob",
+            "Release guide",
+            "tools: Only: read, glob",
+        ] {
+            assert!(!public.contains(marker), "revealed {marker}");
+        }
+        let raw = String::from_utf8_lossy(&term.bytes);
+        assert!(!raw.contains("PRIVATE_COACH_BODY") && !raw.contains("HIDDEN_WORKER"));
+        assert_eq!(
+            db.get_session_agent(row.id).unwrap().as_deref(),
+            Some("coach")
+        );
+        assert_eq!(db.load_messages(row.id).unwrap().len(), 1);
+    }
+}
+
+#[test]
 fn mini_pty_model_connect_keeps_search_and_masked_entry_off_scrollback() {
     let root = tempfile::tempdir().unwrap();
     let mut term = Pty::launch(root.path(), "http://127.0.0.1:1", &["--no-replay"]);
@@ -3398,6 +3674,103 @@ fn mini_pty_folder_selection_requires_the_complete_path_before_enter() {
         assert!(!public.contains(private));
     }
     assert_eq!(db.list_sessions().unwrap().len(), 2);
+}
+
+#[test]
+fn terminal_session_scope_keeps_the_filter_and_requires_a_fresh_visible_local_choice() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let local = canonicalize_workspace(&paths.workspace_root).unwrap();
+        let other = root.path().join("SCOPE_FOREIGN_FOLDER");
+        fs::create_dir(&other).unwrap();
+        let remote = canonicalize_workspace(&other).unwrap();
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let row = db
+            .create_session(
+                &NewSession::new(normalize_path(&local), "fixture").with_title("SCOPE_LOCAL_CHAT"),
+            )
+            .unwrap();
+        let foreign = db
+            .create_session(
+                &NewSession::new(normalize_path(&remote), "fixture")
+                    .with_title("SCOPE_FOREIGN_CHAT"),
+            )
+            .unwrap();
+        db.append_message(&Message::text(
+            foreign.id,
+            Role::Assistant,
+            "SCOPE_FOREIGN_BODY",
+            foreign.created_at,
+        ))
+        .unwrap();
+        let start = db.list_sessions().unwrap();
+        term.send(b"/sessions\r");
+        term.wait("sessions ·");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[200~sCoPe_\x1b[201~");
+        term.wait("sCoPe_");
+        term.wait("\x1b[?25l");
+        term.send(b"\x01");
+        term.wait("\x1b[?25l");
+        term.resize(22, 104);
+        term.wait("Chats across projects");
+        term.wait("sCoPe_");
+        term.wait("SCOPE_FOREIGN_CHAT");
+        term.wait(&row.id.to_string());
+        term.wait("\x1b[?25l");
+        term.send(b"\x01");
+        term.wait("\x1b[?25l");
+        term.resize(23, 96);
+        term.wait("sessions ·");
+        term.wait("sCoPe_");
+        term.wait(&row.id.to_string());
+        term.wait("SCOPE_LOCAL_CHAT");
+        term.wait("\x1b[?25l");
+        term.resize(13, 30);
+        term.wait("Widen for chat ID");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        term.wait("\x1b[?25l");
+        term.resize(23, 102);
+        term.wait("sessions ·");
+        term.wait(&row.id.to_string());
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b");
+        if mini {
+            term.wait("Scrollback on");
+        } else {
+            term.wait("\x1b[?25h");
+        }
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for hidden in [
+            "SCOPE_FOREIGN_CHAT",
+            "SCOPE_LOCAL_CHAT",
+            "sCoPe_",
+            "Widen for chat ID",
+            row.id.to_string().as_str(),
+        ] {
+            assert!(!public.contains(hidden), "revealed {hidden}");
+        }
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("SCOPE_FOREIGN_BODY"));
+        assert_eq!(db.list_sessions().unwrap(), start);
+        assert_eq!(db.load_messages(foreign.id).unwrap().len(), 1);
+    }
 }
 
 #[test]

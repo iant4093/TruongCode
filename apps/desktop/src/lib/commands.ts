@@ -16,7 +16,7 @@ import type {
   ModelDto,
 } from '../contract';
 import { parseCommandArguments } from './composer';
-import { modelDisplayName } from './format';
+import { modelName, modelRoutes } from './modelLabel';
 import { providerLabel } from './view';
 
 /** Largest accepted command name length (characters), mirroring the host. */
@@ -657,7 +657,7 @@ export interface CommandModelGroup {
 /** Group the catalog by provider (catalog order), labelled for the editor. */
 export function commandModelGroups(models: readonly ModelDto[]): CommandModelGroup[] {
   const groups = new Map<string, CommandModelGroup>();
-  for (const model of models) {
+  for (const model of modelRoutes(models).values()) {
     let group = groups.get(model.provider);
     if (group === undefined) {
       group = {
@@ -667,7 +667,7 @@ export function commandModelGroups(models: readonly ModelDto[]): CommandModelGro
       };
       groups.set(model.provider, group);
     }
-    group.models.push({ id: model.id, label: modelDisplayName(model.id) });
+    group.models.push({ id: model.id, label: modelName(model, 'route') });
   }
   return [...groups.values()];
 }
@@ -681,7 +681,7 @@ export function commandModelLabel(
   if (value.length === 0) return '';
   const model = models.find((candidate) => candidate.id === value);
   if (model === undefined) return value;
-  return `${providerLabel(model.provider)} / ${modelDisplayName(model.id)}`;
+  return `${providerLabel(model.provider)} / ${modelName(model, 'route')}`;
 }
 
 /**

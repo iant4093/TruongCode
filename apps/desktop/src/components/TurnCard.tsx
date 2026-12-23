@@ -59,6 +59,7 @@ import { quoteMessageZone, resolveQuoteSelection } from '../lib/messageQuotesDom
 import type { TurnRequest, TurnView } from '../lib/ledger';
 import type { DraftAction } from '../lib/requestDraft';
 import { turnCopyText, turnFeed } from '../lib/ledger';
+import { COMPACT, presentTimeline, type TimelineDetail } from '../lib/timelineDetail';
 import {
   sessionLinkLabel,
   sessionLinkTitle,
@@ -91,7 +92,11 @@ const MESSAGE_MENU_ICONS: Record<string, ContextMenuIcon> = {
 
 type CopyState = 'idle' | 'copied' | 'failed';
 
-const ReasoningBlock = memo(function ReasoningBlock({ text, run }: { text: string; run?: symbol }) {
+function renderNotice(notice: TurnView['notices'][number]) {
+  return <NoticeBanner key={notice.id} kind={notice.kind} text={notice.text} className="turn-notice" />;
+}
+
+const ReasoningBlock = memo(function ReasoningBlock({ text, run, expanded }: { text: string; run?: symbol; expanded: boolean }) {
   const body = useRef<HTMLDivElement>(null);
   const previous = useRef<symbol | undefined>(undefined);
   // React replaces a text child on every change and clears any selection.
@@ -111,7 +116,7 @@ const ReasoningBlock = memo(function ReasoningBlock({ text, run }: { text: strin
   }, [text, run]);
 
   return (
-    <details className="reasoning">
+    <details className="reasoning" open={expanded || undefined}>
       <summary>
         <ChevronRight size={13} className="reasoning-chevron" aria-hidden="true" />
         <span className="reasoning-label">Reasoning</span>
@@ -303,6 +308,7 @@ function TurnCardImpl({
   onOpenSessionLink,
   navigation,
   foldUserMessages = false,
+  detail = COMPACT,
   showSources = false,
   revealPrompts = false,
   onPromptResize,
@@ -326,6 +332,7 @@ function TurnCardImpl({
   onOpenSessionLink: (sessionId: string) => void;
   navigation?: FileNavigation;
   foldUserMessages?: boolean;
+  detail?: TimelineDetail;
   showSources?: boolean;
   revealPrompts?: boolean;
   onPromptResize?: () => void;
@@ -342,6 +349,10 @@ function TurnCardImpl({
   loadedPosition?: string;
 }) {
   const feed = useMemo(() => turnFeed(turn), [turn]);
+  const [reveal, setReveal] = useState(false);
+  const activity = useMemo(() => presentTimeline(
+    turn, feed, detail, selectedCallId, appViews, reveal, revealPrompts || navigationTarget,
+  ), [turn, feed, detail, selectedCallId, appViews, reveal, revealPrompts, navigationTarget]);
   const selectPrompt = useRef<(() => void) | null>(null);
   // T46 source anchors recorded with a quote: the request message for user
   // quotes, the last visible assistant message for assistant quotes (never the
@@ -672,10 +683,18 @@ function TurnCardImpl({
               data-quote-role="assistant"
               data-quote-message-id={assistantQuoteMessageId ?? undefined}
             >
-              {feed.map((item, itemIndex) =>
+              {activity.hidden > 0 && (
+                <button type="button" className="turn-activity-toggle" data-quote-ignore="true"
+                  aria-expanded={reveal} onClick={() => setReveal(value => !value)}>
+                  <ChevronRight size={13} aria-hidden="true" />
+                  {reveal ? 'Hide activity' : 'Show hidden activity'} ({activity.hidden})
+                </button>
+              )}
+              {activity.items.map((item, itemIndex) =>
                 item.kind === 'block' ? (
                   item.block.kind === 'reasoning' ? (
-                    <ReasoningBlock key={item.block.id} text={item.block.text} run={liveRun(item.block)} />
+                    <ReasoningBlock key={item.block.id} text={item.block.text} run={liveRun(item.block)}
+                      expanded={detail.timelineReasoning === 'expanded'} />
                   ) : item.block.kind === 'compaction' ? (
                     <details className="compaction-block" key={item.block.id}>
                       <summary className="compaction-summary-row">
@@ -702,6 +721,18 @@ function TurnCardImpl({
                         />
                       </div>
                     </details>
+                  ) : item.collapsed ? (
+                    <details key={item.block.id} className="turn-progress-message">
+                      <summary data-quote-ignore="true">Progress message</summary>
+                      <StreamingText
+                        streaming={false}
+                        text={item.block.text}
+                        sessionLinks={sessionLinks}
+                        navigation={navigation}
+                        onOpenSessionLink={onOpenSessionLink}
+                        mermaid="closed"
+                      />
+                    </details>
                   ) : (
                     <StreamingText
                       key={item.block.id}
@@ -717,8 +748,10 @@ function TurnCardImpl({
                   )
                 ) : (
                   <ToolTimeline
-                    key={`tools-${item.tools[0]?.callId ?? itemIndex}`}
+                    key={JSON.stringify(['tools', item.tools[0]?.messageId, item.tools[0]?.callId ?? itemIndex])}
                     tools={item.tools}
+                    allTools={turn.tools}
+                    placement={item.placement}
                     appViews={appViews}
                     navigation={navigation}
                     selectedCallId={selectedCallId}
@@ -730,16 +763,14 @@ function TurnCardImpl({
           </>
         )}
 
-        {turn.notices.length > 0 && (
+        {turn.notices.length > 0 && activity.notices !== 'hidden' && (
           <div className="turn-notices" aria-label="Turn notices">
-            {turn.notices.map((notice) => (
-              <NoticeBanner
-                key={notice.id}
-                kind={notice.kind}
-                text={notice.text}
-                className="turn-notice"
-              />
-            ))}
+            {activity.notices === 'grouped' ? (
+              <details className="turn-progress-message">
+                <summary>{turn.notices.length === 1 ? '1 notice' : turn.notices.length + ' notices'}</summary>
+                {turn.notices.map(renderNotice)}
+              </details>
+            ) : turn.notices.map(renderNotice)}
           </div>
         )}
 

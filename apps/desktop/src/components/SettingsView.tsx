@@ -9,7 +9,7 @@
 // / Connect provider footer actions can deep-link to Models / Providers.
 import { resolveSetupDestination, type ProviderAction, type SetupDestination } from '../lib/onboarding';
 import type { ProjectNames } from '../lib/projectNames';
-import { useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { SettingsSearch } from './SettingsSearch';
 import type { SettingHit } from '../lib/settingsSearch';
 import type { LocalFeatureControls } from '../lib/localFeatures';
@@ -56,7 +56,7 @@ import type { WorkbenchState } from '../lib/workbench';
 import { isUpdateInFlight, versionLabel } from '../lib/update';
 import type { UpdateState } from '../lib/update';
 import type { RemoteStatus } from '../contract';
-import { SETTINGS_TABS, type SettingsTabId } from '../lib/settings';
+import { providerModelLinks, SETTINGS_TABS, type ModelGroupReview, type SettingsTabId } from '../lib/settings';
 import { ServerPanel } from './ServerPanel';
 import type { SaveShortcuts, UiPreferences } from '../lib/preferences';
 import type { ContextMenuPoint } from '../lib/contextMenu';
@@ -66,6 +66,7 @@ import { CompactionCard, type CompactionControls } from './CompactionCard';
 import { OpenCodeSettings, type OpenCodeSettingsControls } from './OpenCodeSettings';
 import { AgentsPanel } from './AgentsPanel';
 import { SkillsPanel } from './SkillsPanel';
+import type { CompatibleSkillControls } from '../lib/skills';
 import { McpPanel, PermissionsPanel, ShortcutsPanel } from './SettingsPanels';
 import { WorktreesPanel, type WorktreesPanelProps } from './WorktreesPanel';
 import { SecretsPanel } from './SecretsPanel';
@@ -100,6 +101,15 @@ const SETTINGS_TAB_ICONS = {
   mcp: Server,
   secrets: KeyRound,
 } as const;
+
+interface ProviderVisit {
+  tab: 'models' | 'providers';
+  workspace: string;
+  provider: string;
+  ids: readonly string[];
+  search: string;
+  focus: boolean;
+}
 
 export function SettingsView({
   appVersion,
@@ -156,6 +166,7 @@ export function SettingsView({
   onDeleteCustomCommand,
   onSaveCustomAgent,
   onDeleteCustomAgent,
+  compatibleSkills,
   onSaveCustomSkill,
   onDeleteCustomSkill,
   setupInfo,
@@ -274,9 +285,9 @@ export function SettingsView({
   onSaveShortcuts: SaveShortcuts;
   notificationsPermission: 'unknown' | 'granted' | 'denied' | 'unsupported';
   onRequestNotificationPermission: () => void;
-  onToggleModelVisibility: (modelId: string) => void;
+  onToggleModelVisibility: (modelId: string, providerId: string, visible: boolean) => void;
   onShowAllModels: () => void;
-  onSetProviderVisibility: (providerId: string, visible: boolean) => void;
+  onSetProviderVisibility: (providerId: string, visible: boolean, review: ModelGroupReview) => void;
   onSetTitleModel: (model: string | null) => void;
   onSetAutoResume: (enabled: boolean) => void;
   onSetWebsearchProvider: (provider: WebsearchProviderId) => void;
@@ -293,6 +304,7 @@ export function SettingsView({
   onSaveCustomAgent: (input: CustomAgentInput) => Promise<string | null>;
   /** T82: delete one project/global custom agent; resolves with the host error or null. */
   onDeleteCustomAgent: (name: string, scope: CustomAgentScope) => Promise<string | null>;
+  compatibleSkills?: CompatibleSkillControls;
   /** T86: save (create/edit) one custom skill; resolves with the host error or null. */
   onSaveCustomSkill: (input: CustomSkillInput) => Promise<string | null>;
   /** T86: delete one project/global custom skill; resolves with the host error or null. */
@@ -426,12 +438,64 @@ export function SettingsView({
   const inFlight = isUpdateInFlight(update.phase);
   const canChangeSetup = phase === 'ready' && !board.busy && !inFlight && !setupBlocked;
 
-  // Switching tabs starts the new panel at the top of the settings scroller;
-  // focus stays on the tab (or moves to the newly activated tab for arrows).
-  useEffect(() => {
+  const [visit, setVisit] = useState<ProviderVisit>();
+  const focusedVisit = useRef<ProviderVisit | undefined>(undefined);
+  const sourcePanel = useRef<Element | null>(null);
+  const providerPage = activeTab === 'providers' || !!visit;
+  const links = useMemo(
+    () => providerModelLinks(providerPage ? setupInfo : null, board.workspacePath, board.models),
+    [providerPage, setupInfo, board.workspacePath, board.models],
+  );
+  const ids = visit && links.get(visit.provider);
+  const destination = visit && visit.tab === activeTab && visit.workspace === board.workspacePath &&
+    ids && ids.length === visit.ids.length && ids.every((id, i) => id === visit.ids[i]) ? visit : undefined;
+  const canVisit = canChangeSetup && !setupLoading && !setupError;
+
+  function followVisit(next: ProviderVisit) {
+    // A WebKit pointer click can focus the tab panel instead of its button.
+    // React keeps that panel mounted when the content changes.
+    const panel = rootRef.current?.querySelector('.settings-tab-panel');
+    sourcePanel.current = panel === document.activeElement ? panel : null;
+    setVisit(next);
+    onSelectTab(next.tab);
+  }
+
+  function openProviderModels(provider: string, search: string) {
+    if (activeTab !== 'providers' || !canVisit) return;
+    const current = providerModelLinks(setupInfo, board.workspacePath, board.models).get(provider);
+    const shown = links.get(provider);
+    if (!current || current.length !== shown?.length || !current.every((id, i) => id === shown[i])) return;
+    followVisit({ provider, tab: 'models', workspace: board.workspacePath, ids: current, search, focus: true });
+  }
+
+  // Resolve once, in the tab commit. A later catalog refresh must never
+  // move focus from a new control or resurrect a cancelled destination.
+  useLayoutEffect(() => {
     const scroller = rootRef.current?.closest('.content-viewport');
     if (scroller instanceof HTMLElement) scroller.scrollTop = 0;
   }, [activeTab]);
+  useLayoutEffect(() => {
+    const from = sourcePanel.current;
+    sourcePanel.current = null;
+    if (!destination) {
+      focusedVisit.current = undefined;
+      if (visit) setVisit(undefined);
+      return;
+    }
+    if (!visit || focusedVisit.current === visit) return;
+    focusedVisit.current = visit;
+    const root = rootRef.current;
+    const active = document.activeElement;
+    if (!root || !canVisit || !visit.focus || document.querySelector('[aria-modal="true"]') ||
+        (active && active !== document.body && active !== from)) return;
+    const attribute = visit.tab === 'models' ? 'data-model-provider' : 'data-provider-models';
+    const button = Array.from(root.querySelectorAll<HTMLButtonElement>('button[' + attribute + ']'))
+      .find((button) => button.getAttribute(attribute) === visit.provider);
+    if (button && !button.disabled) {
+      button.focus({ preventScroll: true });
+      button.scrollIntoView?.({ block: 'center' });
+    }
+  }, [visit, destination, canVisit]);
 
   // Wait for the refreshed rows after cancellation. Only focus the same
   // provider or the general setup action, and never steal focus from a user.
@@ -459,6 +523,9 @@ export function SettingsView({
   }, [reveal]);
 
   function selectTab(next: SettingsTabId) {
+    // A regular tab or arrow action keeps focus on the tab strip.
+    setVisit(destination?.tab === 'models' && next === 'providers'
+      ? { ...destination, tab: 'providers', focus: false } : undefined);
     if (next === 'shortcuts' && activeTab === next) resetShortcutsView();
     onSelectTab(next);
   }
@@ -646,6 +713,10 @@ export function SettingsView({
           )}
           {activeTab === 'providers' && (
             <ProvidersPanel
+              key={board.workspacePath}
+              modelLinks={links}
+              onViewModels={openProviderModels}
+              initialSearch={destination?.search}
               phase={phase}
               info={setupInfo}
               loading={setupLoading}
@@ -658,6 +729,15 @@ export function SettingsView({
 
           {activeTab === 'models' && (
             <ModelsPanel
+              key={board.workspacePath}
+              providerOrigin={destination && {
+                id: destination.provider,
+                disabled: !canVisit,
+                onBack: () => {
+                  if (!canVisit) return;
+                  followVisit({ ...destination, tab: 'providers', focus: true });
+                },
+              }}
               models={board.models}
               preferences={preferences}
               onToggleModel={onToggleModelVisibility}
@@ -736,9 +816,11 @@ export function SettingsView({
 
           {activeTab === 'skills' && (
             <SkillsPanel
+              key={board.workspacePath}
               phase={phase}
               locked={inFlight}
-              overview={overview}
+              compatibility={compatibleSkills}
+              overview={compatibleSkills?.current === false ? null : overview}
               loading={overviewLoading}
               error={overviewError}
               onRetry={onRefreshOverview}

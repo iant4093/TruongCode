@@ -113,6 +113,9 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
 /// PageUp/PageDown can use ordinary scroll offsets regardless of wrapping.
 pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     let start = Instant::now();
+    if let Some(menu) = &mut state.agent_menu {
+        menu.painted = false;
+    }
     if !state.selectable_chat() {
         state.selection.clear();
     }
@@ -435,6 +438,16 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
             && state.pending_secret.is_none();
     }
     let (viewport, modals) = draw_frame(frame, state, true);
+    if let Some(view) = &mut state.local_scope {
+        view.painted = modals.local_session;
+    }
+    if let Some(menu) = &mut state.skill_menu {
+        menu.painted = modals.painted_skill;
+    }
+    if let (Some(menu), Some(page)) = (&mut state.agent_menu, modals.agent_page) {
+        menu.page = page;
+        menu.painted = true;
+    }
     state.bind_recent(modals.file_path.as_ref().and_then(|shown| shown.recent));
     if matches!(state.overlay, Overlay::Files { .. }) {
         // Use the actual painted popup. Images and status rows can shrink
@@ -488,6 +501,9 @@ struct Viewport {
 
 #[derive(Default)]
 struct ModalLayout {
+    agent_page: Option<usize>,
+    painted_skill: Option<usize>,
+    local_session: Option<uuid::Uuid>,
     file_path: Option<FilePaint>,
     navigation: Option<super::find::Selection>,
     tabs: Option<tab_strip::Projection>,
@@ -516,6 +532,9 @@ fn draw_frame(
         return (
             None,
             ModalLayout {
+                agent_page: None,
+                painted_skill: None,
+                local_session: None,
                 file_path: None,
                 tabs: None,
                 navigation: None,
@@ -2162,11 +2181,17 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
                 add_key_hint(&mut spans, "Esc", "cancel", theme);
             }
             SessionAction::Browse if sessions.is_empty() => {
+                if state.can_change_session_scope() {
+                    add_key_hint(&mut spans, "Ctrl+A", "all projects", theme);
+                }
                 add_key_hint(&mut spans, "Ctrl+N", "new session", theme);
                 add_key_hint(&mut spans, "Esc", "close", theme);
             }
             SessionAction::Browse => {
                 add_key_hint(&mut spans, "Enter", "open", theme);
+                if state.can_change_session_scope() {
+                    add_key_hint(&mut spans, "Ctrl+A", "all projects", theme);
+                }
                 add_key_hint(&mut spans, "F2", "rename", theme);
                 if let Some(row) = state
                     .selected_session_record()
@@ -2201,6 +2226,10 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             add_key_hint(&mut spans, "↑ ↓", "choose agent", theme);
             add_key_hint(&mut spans, "Enter", "switch", theme);
             add_key_hint(&mut spans, "Esc", "cancel", theme);
+            add_key_hint(&mut spans, "type", "filter", theme);
+            add_key_hint(&mut spans, "Ctrl+U", "clear", theme);
+            add_key_hint(&mut spans, "PgUp/PgDn", "page", theme);
+            add_key_hint(&mut spans, "Home/End", "first/last", theme);
         }
         Overlay::SavedDrafts(panel) => {
             if panel.visible {
@@ -2442,6 +2471,9 @@ pub fn footer_line(state: &AppState, theme: &Theme) -> Line<'static> {
             add_key_hint(&mut spans, "Esc", "close", theme);
         }
         Overlay::Workspaces(menu) if menu.list.is_chats() => {
+            if state.can_change_session_scope() {
+                add_key_hint(&mut spans, "Ctrl+A", "this project", theme);
+            }
             if menu.visible_chat.is_some() {
                 add_key_hint(&mut spans, "Enter", "open chat", theme);
             }
@@ -3157,9 +3189,14 @@ fn render_modal_overlays(
 ) -> ModalLayout {
     let mut help = None;
     let mut navigation = None;
+    let mut agent_page = None;
+    let mut painted_skill = None;
+    let mut local_session = None;
     match &state.overlay {
         Overlay::Model { selected } => models::render_picker(frame, area, state, *selected, theme),
-        Overlay::Sessions { .. } => render_session_picker(frame, area, state, theme),
+        Overlay::Sessions { .. } => {
+            local_session = render_session_picker(frame, area, state, theme)
+        }
         Overlay::Credentials(form) if state.credential_owner() => {
             credentials::draw(frame, area, form, theme)
         }
@@ -3189,10 +3226,12 @@ fn render_modal_overlays(
         Overlay::Export(menu) => export::draw(frame, area, menu, theme),
         Overlay::Fork(menu) => fork::draw(frame, area, menu, theme),
         Overlay::Fast(review) => render_fast_review(frame, area, review, theme),
-        Overlay::Agent { selected } => render_agent_picker(frame, area, state, *selected, theme),
+        Overlay::Agent { selected } => {
+            agent_page = render_agent_picker(frame, area, state, *selected, theme)
+        }
         Overlay::Navigation { .. } if super::find::active(state) => {}
         Overlay::Skills { .. } | Overlay::Navigation { .. } => {
-            navigation = render_navigation(frame, area, state, theme, width)
+            navigation = render_navigation(frame, area, state, theme, width, &mut painted_skill)
         }
         Overlay::SavedDrafts(panel)
             if state.tab_idle()
@@ -3267,6 +3306,9 @@ fn render_modal_overlays(
         render_question_modal(frame, area, modal, theme);
     }
     ModalLayout {
+        agent_page,
+        painted_skill,
+        local_session,
         file_path: None,
         navigation,
         tabs: None,
@@ -3662,9 +3704,14 @@ fn editor_spans(
     ]
 }
 
-fn render_session_picker(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
+fn render_session_picker(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    theme: &Theme,
+) -> Option<uuid::Uuid> {
     if area.width < 20 || area.height < 5 {
-        return;
+        return None;
     }
     let Overlay::Sessions {
         sessions,
@@ -3676,7 +3723,7 @@ fn render_session_picker(frame: &mut Frame, area: Rect, state: &AppState, theme:
         ..
     } = &state.overlay
     else {
-        return;
+        return None;
     };
     let width = area.width.saturating_sub(2).clamp(24, 92).min(area.width);
     let inner_width = usize::from(width.saturating_sub(2)).max(1);
@@ -3694,6 +3741,22 @@ fn render_session_picker(frame: &mut Frame, area: Rect, state: &AppState, theme:
         theme,
     };
     let (mut content, focus) = view.prefix_lines();
+    let mut shown = None;
+    let reviewed = state
+        .local_scope
+        .as_ref()
+        .filter(|view| Some(view.session) == state.session_id && state.can_change_session_scope())
+        .and_then(|_| state.selected_session_record());
+    if let Some(session) = reviewed {
+        if inner_width >= 36 {
+            content.push(Line::styled(session.id.to_string(), theme.muted_style()));
+        } else {
+            content.push(Line::styled(
+                truncate_display("Widen for chat ID", inner_width),
+                theme.muted_style(),
+            ));
+        }
+    }
     let max_height = area.height.saturating_sub(2).max(4).min(area.height);
     let max_inner = usize::from(max_height.saturating_sub(2));
     // The height is capped by the terminal, so only lay out as many filtered
@@ -3705,6 +3768,12 @@ fn render_session_picker(frame: &mut Frame, area: Rect, state: &AppState, theme:
         let window = visible_window(selected, matches.len(), visible_rows);
         for position in window..(window + visible_rows).min(matches.len()) {
             if let Some(session) = matches.get(position).and_then(|&index| sessions.get(index)) {
+                if position == selected
+                    && inner_width >= 36
+                    && reviewed.is_some_and(|row| row.id == session.id)
+                {
+                    shown = Some(session.id);
+                }
                 content.push(view.row_line(session, position == selected));
             }
         }
@@ -3764,7 +3833,7 @@ fn render_session_picker(frame: &mut Frame, area: Rect, state: &AppState, theme:
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     if inner.height == 0 || inner.width == 0 {
-        return;
+        return None;
     }
     let visible: Vec<Line<'static>> = content
         .into_iter()
@@ -3772,6 +3841,7 @@ fn render_session_picker(frame: &mut Frame, area: Rect, state: &AppState, theme:
         .take(usize::from(inner.height))
         .collect();
     frame.render_widget(Paragraph::new(Text::from(visible)), inner);
+    shown.filter(|_| offset == 0 && !more_below)
 }
 
 /// T98: `/agent` primary-agent picker. Rows are the default Build agent plus
@@ -3784,17 +3854,42 @@ fn render_agent_picker(
     state: &AppState,
     selected: usize,
     theme: &Theme,
-) {
+) -> Option<usize> {
+    let mut notice = |text: &str| {
+        let rect = centered_rect(area, 60, 1);
+        frame.render_widget(Clear, rect);
+        frame.render_widget(
+            Paragraph::new(truncate_display(text, usize::from(rect.width)))
+                .style(Style::new().fg(theme.warning)),
+            rect,
+        );
+    };
     if area.width < 30 || area.height < 7 {
-        return;
+        notice("Enlarge · Esc cancel");
+        return None;
     }
-    let rows = state.primary_agent_indices();
+    let Some(menu) = state.current_agent_menu() else {
+        if state.prompt_available() {
+            notice("The chat or agents changed. Esc to close.");
+        }
+        return None;
+    };
+    let rows = &menu.rows;
     let count = rows.len().max(1);
-    let only_build = rows.len() <= 1;
+    let only_build = state.agents.iter().filter(|row| row.primary).count() <= 1 && area.height >= 8;
     let extra_hint = usize::from(only_build);
-    let width = area.width.saturating_sub(8).clamp(46, 96).min(area.width);
+    let selected_width = rows
+        .get(selected)
+        .and_then(|&index| state.agents.get(index))
+        .map_or(0, |row| Span::raw(&row.id).width().saturating_add(4));
+    let width = area
+        .width
+        .saturating_sub(8)
+        .clamp(46, 96)
+        .max(u16::try_from(selected_width).unwrap_or(u16::MAX))
+        .min(area.width);
     let max_height = area.height.saturating_sub(2).max(4);
-    let desired = u16::try_from(count * 2 + extra_hint + 2).unwrap_or(u16::MAX);
+    let desired = u16::try_from(count * 2 + extra_hint + 3).unwrap_or(u16::MAX);
     let height = desired.min(max_height).max(4);
     let rect = centered_rect(area, width, height);
     frame.render_widget(Clear, rect);
@@ -3805,21 +3900,55 @@ fn render_agent_picker(
     );
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
-    if inner.height == 0 || inner.width == 0 {
-        return;
-    }
     let inner_width = usize::from(inner.width);
     let inner_height = usize::from(inner.height);
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    let visible_rows = (inner_height.saturating_sub(extra_hint) / 2).max(1);
+    let visible_rows = (inner_height.saturating_sub(1 + extra_hint) / 2).max(1);
+    let complete = rows
+        .get(selected)
+        .and_then(|&index| state.agents.get(index))
+        .is_some_and(|agent| Span::raw(&agent.id).width() + 2 <= inner_width);
+    let (hint, color) = if menu.invalid {
+        (
+            "Use one line up to 128 characters. Ctrl+U clears.".to_owned(),
+            theme.warning,
+        )
+    } else if !complete && !rows.is_empty() {
+        ("Widen to see the full agent ID.".to_owned(), theme.warning)
+    } else if menu.query.is_empty() {
+        (
+            if inner_width < 48 {
+                "Search agents · ↑↓ Enter Esc"
+            } else {
+                "Search agents · name, description, model or tools"
+            }
+            .to_owned(),
+            theme.accent,
+        )
+    } else {
+        (
+            format!(
+                "› {}▌",
+                tail_display(&menu.query, inner_width.saturating_sub(3))
+            ),
+            theme.accent,
+        )
+    };
+    let mut lines = vec![Line::styled(
+        truncate_display(&hint, inner_width),
+        Style::new().fg(color),
+    )];
+    if rows.is_empty() {
+        lines.push(Line::styled(
+            "No matching primary agents",
+            theme.muted_style(),
+        ));
+    }
     let window = visible_window(selected, count, visible_rows);
     let current_id = state.active_agent.as_deref().unwrap_or("build");
     for (position, &agent_index) in rows.iter().enumerate().skip(window).take(visible_rows) {
-        let Some(agent) = state.agents.get(agent_index) else {
-            continue;
-        };
+        let [id, description, model, tools] = state.agents.get(agent_index)?.picker_fields()?;
         let is_selected = position == selected;
-        let is_current = agent.id == current_id;
+        let is_current = id == current_id;
         let marker = if is_selected {
             "▸ "
         } else if is_current {
@@ -3839,11 +3968,14 @@ fn render_agent_picker(
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!("{:<14}", agent.id),
+                format!(
+                    "{:<14}",
+                    truncate_display(id, inner_width.saturating_sub(2))
+                ),
                 Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!("model: {}", agent.model),
+                format!("  model: {model}"),
                 Style::new().fg(theme.secondary),
             ),
         ];
@@ -3863,7 +3995,7 @@ fn render_agent_picker(
         }
         lines.push(line);
 
-        let detail = format!("{}  ·  tools: {}", agent.description, agent.tools);
+        let detail = format!("{description}  ·  tools: {tools}");
         let mut second = Line::from(vec![
             Span::styled("  ", Style::new()),
             Span::styled(
@@ -3893,6 +4025,7 @@ fn render_agent_picker(
         )));
     }
     frame.render_widget(Paragraph::new(Text::from(lines)), inner);
+    (complete && !menu.invalid).then_some(visible_rows)
 }
 
 fn render_stash(
@@ -4667,6 +4800,7 @@ fn render_navigation(
     state: &AppState,
     theme: &Theme,
     transcript_width: usize,
+    painted_skill: &mut Option<usize>,
 ) -> Option<super::find::Selection> {
     let mut hits = Vec::new();
     let mut projection = None;
@@ -4707,7 +4841,11 @@ fn render_navigation(
             matches,
             selected,
         } => (
-            format!("Skills · {} results", matches.len()),
+            format!(
+                "Skills · {} result{}",
+                matches.len(),
+                if matches.len() == 1 { "" } else { "s" }
+            ),
             query,
             matches,
             selected,
@@ -4748,6 +4886,18 @@ fn render_navigation(
         };
         if let Some(rows) = skills {
             if let Some((id, label)) = rows.get(index) {
+                // IDs use ASCII. Never arm a selection when truncation
+                // would make two distinct entries look identical.
+                if id.len().saturating_add(3) > width {
+                    lines.push(Line::styled(
+                        truncate_display("Widen to view ID", width),
+                        theme.muted_style(),
+                    ));
+                    continue;
+                }
+                if pos == *selected && state.prompt_available() {
+                    *painted_skill = Some(index);
+                }
                 let row = format!("{marker} @{id}  {label}");
                 lines.push(Line::styled(truncate_display(&row, width), style));
             }

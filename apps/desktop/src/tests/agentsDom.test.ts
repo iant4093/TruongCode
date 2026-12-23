@@ -9,6 +9,7 @@ import type { ComponentProps } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentsPanel } from '../components/AgentsPanel';
+import { AGENT_MODEL_MAX_CHARS, validateAgentModel } from '../lib/agents';
 import type {
   CustomAgentInput,
   CustomAgentRow,
@@ -726,6 +727,48 @@ describe('AgentsPanel — custom agents list (T82)', () => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
     });
     expect(container.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it('validates agent choices without trimming an ID or re-reading every route for each option', () => {
+    const limit = 'x'.repeat(AGENT_MODEL_MAX_CHARS);
+    let reads = 0;
+    const rows = Array.from({ length: 250 }, (_, i) => ({
+      ...MODELS[0], get id() { reads++; return 'route-' + i; },
+    }));
+    renderPanel({ models: [...rows, { ...MODELS[0], id: limit }, { ...MODELS[0], id: limit + 'y' }] });
+    act(() => container.querySelector<HTMLButtonElement>('button.agents-edit')!.click());
+    const field = select(container, 'agent-model');
+    expect(field.options).toHaveLength(rows.length + 3);
+    expect(reads).toBeLessThan(rows.length * 20);
+    const [exact, long] = Array.from(field.options).slice(-2);
+    expect(exact.value).toBe(limit);
+    expect(exact.disabled).toBe(false);
+    expect(long.value).toBe(limit + 'y');
+    expect(long.disabled).toBe(true);
+    expect(long.textContent).toContain(validateAgentModel(long.value));
+    expect(long.title).toBe(validateAgentModel(long.value));
+  });
+
+  it('distinguishes equal release names and keeps literal model IDs on retired option collisions', async () => {
+    const release = { name: '月明 3.1', released: '2025-06-01' };
+    const exact = { ...MODELS[0], id: '__custom__:retired-model', release };
+    const other = { ...exact, id: 'another-id' };
+    const { onSave } = renderPanel({
+      overview: overview([agent({ model: 'retired-model' })]),
+      models: [exact, other, { ...exact, provider: 'second', release: { ...release, name: 'Later duplicate' } }],
+    });
+    act(() => container.querySelector<HTMLButtonElement>('button.agents-edit')!.click());
+    const field = select(container, 'agent-model');
+    expect(field.value).toBe('retired-model');
+    expect(Array.from(field.options, (row) => row.value)).toEqual(['', exact.id, other.id, 'retired-model']);
+    expect(field.options[1].textContent).toContain(release.name + ' · ' + exact.id);
+    expect(field.options[2].textContent).toContain(release.name + ' · ' + other.id);
+    expect(field.textContent).not.toContain('Later duplicate');
+    act(() => choose(container, 'agent-model', exact.id));
+    expect(field.value).toBe(exact.id);
+    expect(field.title).toBe(exact.id);
+    await act(async () => container.querySelector<HTMLButtonElement>('button.agents-save')!.click());
+    expect(onSave).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ model: exact.id }));
   });
 
   it('offers Automatic, catalog models and a fallback option for an unknown saved model id', async () => {

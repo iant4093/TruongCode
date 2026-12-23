@@ -1,0 +1,716 @@
+//! Read only the transcript fields used for local search, in sequence order.
+//! A single SQLite snapshot ties those fields to the selected primary chat.
+use super::{parse_role, Role, SessionRecord, SqliteRepository, StorageError};
+use opencode_core::agent::TODO_SECTION_HEADING;
+use opencode_core::recording::{recording_kind, sanitize_recording_name};
+use rusqlite::{params, types::ValueRef, Row};
+use uuid::Uuid;
+
+// Guard the SQLite JSON parser separately from the much smaller returned
+// fields. This covers the largest supported recording after base64 encoding.
+const MAX_PART_BYTES: usize = 32 * 1024 * 1024;
+// Empty fields and null nodes in tool arguments cost work even when they
+// contribute no searchable text. Share their ceiling across all candidates.
+const MAX_ROWS: usize = 1_000_000;
+const MAX_CHARS: usize = 16_000;
+
+/// Match the existing recording labels in each search view.
+#[derive(Clone, Copy)]
+pub enum RecordingSearch {
+    /// Desktop searches explicit attachment names only.
+    FileName,
+    /// The terminal displays an audio/video label and a safe default name.
+    KindAndName,
+}
+
+/// One bounded, borrowed field. Only chat prose can be a jump target.
+pub struct SearchField<'a> {
+    /// Plain transcript field or flattened tool text.
+    pub text: &'a str,
+    /// True for a tool call, result, or tool-role text or filename.
+    pub tool: bool,
+    /// User or assistant text message, if available.
+    pub message_id: Option<Uuid>,
+}
+
+/// Work remaining across a single ranked search, including nonmatching rows.
+pub struct SearchBudget {
+    messages: usize,
+    bytes: usize,
+    chars: usize,
+    rows: usize,
+}
+
+impl SearchBudget {
+    /// Apply caller limits up to the supported search ceilings.
+    pub fn new(messages: usize, bytes: usize, chars_per_part: usize) -> Self {
+        Self {
+            messages: messages.min(20_000),
+            bytes: bytes.min(8_000_000),
+            chars: chars_per_part.min(MAX_CHARS),
+            rows: MAX_ROWS,
+        }
+    }
+
+    /// Stop before visiting another candidate when any budget is consumed.
+    pub fn exhausted(&self) -> bool {
+        self.messages == 0 || self.bytes == 0 || self.chars == 0 || self.rows == 0
+    }
+
+    fn field(
+        &mut self,
+        text: &str,
+        tool: bool,
+        message_id: Option<Uuid>,
+        visit: &mut impl FnMut(SearchField<'_>),
+    ) {
+        let slice = match text.char_indices().nth(self.chars) {
+            Some((end, _)) => &text[..end],
+            None => text,
+        };
+        // Account for the entire last bounded field, as in the original
+        // search. Do not split a character or a match at the byte boundary.
+        self.bytes = self.bytes.saturating_sub(slice.len());
+        visit(SearchField {
+            text: slice,
+            tool,
+            message_id,
+        });
+    }
+}
+
+// Only the first 4 bytes per allowed character can be needed, including
+// multi-byte Unicode. Use byte substrings to preserve embedded NULs. Media
+// yields one bounded tuple from one extraction, never the data member.
+// A left join keeps the message budget exact even for system/empty messages.
+// json_tree streams argument keys and scalar values, without returning whole
+// objects, arrays or tool-result images. Column 4 marks continuation rows.
+// Disk search has no live task guard. Keep the public todowrite name,
+// suppress arguments and outputs, and strip only the generated task suffix
+// recognized by desktop task replay. Both operands of instr are blobs so
+// its byte offset remains correct for Unicode and embedded NULs.
+const FIELDS: &str = "
+SELECT m.seq,m.id,m.role,p.kind,node.parent IS NOT NULL,
+    CASE
+      WHEN node.parent IS NOT NULL OR p.kind IS NULL OR octet_length(p.payload_json)>?2 THEN NULL
+      WHEN p.kind IN ('image','document','recording') THEN
+        substr(CAST(json_extract(p.payload_json,'$.type','$.media_type','$.name') AS BLOB),1,4096)
+      WHEN json_extract(p.payload_json,'$.type') IS NOT p.kind THEN NULL
+      WHEN p.kind='text' AND json_type(p.payload_json,'$.text')='text' THEN
+        substr(CAST(json_extract(p.payload_json,'$.text') AS BLOB),1,?3)
+      WHEN p.kind='compaction' AND json_type(p.payload_json,'$.summary')='text' THEN
+        substr(CAST(json_extract(p.payload_json,'$.summary') AS BLOB),1,
+          min(?3,coalesce(nullif(instr(CAST(json_extract(p.payload_json,'$.summary') AS BLOB),?6),0)-1,?3)))
+      WHEN p.kind IN ('tool_call','tool_result') AND json_type(p.payload_json,'$.name')='text' THEN
+        substr(CAST(json_extract(p.payload_json,'$.name') AS BLOB),1,?3)
+    END,
+    CASE WHEN p.kind='tool_result' AND octet_length(p.payload_json)<=?2 THEN
+      CASE
+        WHEN json_extract(p.payload_json,'$.type') IS NOT 'tool_result' THEN NULL
+        WHEN json_extract(p.payload_json,'$.name')='todowrite' THEN x''
+        WHEN json_type(p.payload_json,'$.output')='text' THEN
+          substr(CAST(json_extract(p.payload_json,'$.output') AS BLOB),1,?3)
+      END
+    END,
+    CASE WHEN node.parent IS NOT NULL AND typeof(node.key)='text' THEN
+      substr(CAST(node.key AS BLOB),1,?3)
+    END,
+    node.type,
+    CASE
+      WHEN node.type='text' THEN substr(CAST(node.atom AS BLOB),1,?3)
+      -- json_tree rounds u64 above i64 to REAL. Keep its original spelling
+      -- for ordinary calls, without a second path walk per integer in huge
+      -- argument lists. Never use a rounded number as a searchable ID.
+      WHEN node.type='integer' AND typeof(node.atom)='real' THEN
+        CASE WHEN octet_length(p.payload_json)<=64000 THEN
+          substr(CAST(p.payload_json -> node.fullkey AS BLOB),1,21)
+        END
+      ELSE node.atom
+    END
+FROM messages m
+LEFT JOIN message_parts p ON p.message_id=m.id
+    AND m.role IN ('user','assistant','tool')
+    AND p.kind IN ('text','compaction','image','document','recording','tool_call','tool_result')
+LEFT JOIN json_tree(
+    CASE WHEN p.kind='tool_call' AND octet_length(p.payload_json)<=?2 THEN
+      CASE WHEN json_extract(p.payload_json,'$.type')='tool_call'
+        AND json_type(p.payload_json,'$.name')='text'
+        AND json_extract(p.payload_json,'$.name')!='todowrite'
+        THEN p.payload_json END
+    END, '$.arguments'
+) node ON true
+WHERE m.session_id=?1 AND m.seq<=coalesce((
+    SELECT seq FROM messages WHERE session_id=?1 ORDER BY seq LIMIT 1 OFFSET ?4
+),9223372036854775807)
+ORDER BY m.seq,p.seq LIMIT ?5";
+
+impl SqliteRepository {
+    /// Visit fields from the exact primary, workspace and archive state
+    /// selected by the caller. False skips the entire candidate, including
+    /// title matches. The callback runs inside a read snapshot and must not
+    /// re-enter the repository. Discard accumulated matches on error.
+    pub fn visit_search_fields(
+        &self,
+        expected: &SessionRecord,
+        archived: bool,
+        labels: RecordingSearch,
+        budget: &mut SearchBudget,
+        mut visit: impl FnMut(SearchField<'_>),
+    ) -> Result<bool, StorageError> {
+        if budget.exhausted()
+            || expected.parent_id.is_some()
+            || expected.workspace_path.trim().is_empty()
+        {
+            return Ok(false);
+        }
+        let mut db = self.lock()?;
+        let tx = db.transaction()?;
+        let active = crate::archive::unarchived_filter(&tx)?;
+        let filter = if archived {
+            if active.is_empty() {
+                return Ok(false);
+            }
+            "AND EXISTS(SELECT 1 FROM session_archives WHERE session_id=s.id AND archived=1)"
+        } else {
+            active
+        };
+        let id = expected.id.to_string();
+        let owned: bool = tx
+            .prepare_cached(&format!(
+                "SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.id=?1 AND s.parent_id IS NULL
+             AND workspace_path=?2 AND created_at=?3 AND updated_at=?4
+             AND mode=?5 AND model_id=?6 AND title=?7 {filter})"
+            ))?
+            .query_row(
+                params![
+                    id,
+                    expected.workspace_path,
+                    expected.created_at,
+                    expected.updated_at,
+                    expected.mode.as_str(),
+                    expected.model_id,
+                    expected.title
+                ],
+                |row| row.get(0),
+            )?;
+        if !owned {
+            return Ok(false);
+        }
+        let max_bytes = budget.chars * 4;
+        let marker = format!("\n\n{TODO_SECTION_HEADING}\n- [");
+        let mut statement = tx.prepare_cached(FIELDS)?;
+        let mut rows = statement.query(params![
+            id,
+            MAX_PART_BYTES as i64,
+            max_bytes as i64,
+            (budget.messages - 1) as i64,
+            budget.rows as i64,
+            marker.as_bytes(),
+        ])?;
+        let mut previous = None;
+        let mut call = None::<String>;
+        while let Some(row) = rows.next()? {
+            budget.rows -= 1;
+            if row.get::<_, bool>(4)? {
+                if let Some(text) = call.as_mut() {
+                    append_argument(row, text, max_bytes)?;
+                }
+                continue;
+            }
+            if let Some(text) = call.take() {
+                budget.field(&text, true, None, &mut visit);
+                if budget.bytes == 0 {
+                    break;
+                }
+            }
+            let seq: i64 = row.get(0)?;
+            if previous != Some(seq) {
+                budget.messages -= 1;
+                previous = Some(seq);
+            }
+            let Some(field) = prefix(row, 5)? else {
+                continue;
+            };
+            let role = parse_role(row.get_ref(2)?.as_str().unwrap_or_default())?;
+            let kind = row.get_ref(3)?.as_str().unwrap_or_default();
+            match kind {
+                "tool_call" => {
+                    let mut text = String::new();
+                    append_token(&mut text, field, max_bytes);
+                    append_argument(row, &mut text, max_bytes)?;
+                    call = Some(text);
+                }
+                "tool_result" => {
+                    let Some(output) = prefix(row, 6)? else {
+                        continue;
+                    };
+                    let mut text = String::new();
+                    append_token(&mut text, field, max_bytes);
+                    if field != "todowrite" {
+                        append_token(&mut text, output, max_bytes);
+                    }
+                    budget.field(&text, true, None, &mut visit);
+                }
+                "text" => {
+                    let jump = matches!(role, Role::User | Role::Assistant)
+                        .then(|| row.get_ref(1).ok()?.as_str().ok()?.parse::<Uuid>().ok())
+                        .flatten()
+                        .filter(|id| !id.is_nil());
+                    budget.field(field, role == Role::Tool, jump, &mut visit);
+                }
+                "compaction" => budget.field(field, false, None, &mut visit),
+                "image" | "document" | "recording" => {
+                    if let Some(label) = attachment_name(field, kind, role, labels) {
+                        budget.field(&label, role == Role::Tool, None, &mut visit);
+                    }
+                }
+                _ => {}
+            }
+            if budget.bytes == 0 {
+                break;
+            }
+        }
+        if let Some(text) = call {
+            budget.field(&text, true, None, &mut visit);
+        }
+        Ok(true)
+    }
+}
+
+fn attachment_name(raw: &str, kind: &str, role: Role, labels: RecordingSearch) -> Option<String> {
+    let (tag, mime, name): (String, Option<String>, Option<String>) =
+        serde_json::from_str(raw).ok()?;
+    if tag != kind {
+        return None;
+    }
+    if kind != "recording" {
+        return name;
+    }
+    if role != Role::User {
+        return None;
+    }
+    let mime = mime?;
+    let category = recording_kind(&mime)?;
+    match labels {
+        RecordingSearch::FileName => name
+            .as_deref()
+            .map(|n| sanitize_recording_name(&mime, Some(n))),
+        RecordingSearch::KindAndName => Some(format!(
+            "{category} {}",
+            sanitize_recording_name(&mime, name.as_deref())
+        )),
+    }
+}
+
+fn prefix<'a>(row: &'a Row<'_>, index: usize) -> Result<Option<&'a str>, StorageError> {
+    let ValueRef::Blob(bytes) = row.get_ref(index)? else {
+        return Ok(None);
+    };
+    Ok(match std::str::from_utf8(bytes) {
+        Ok(value) => Some(value),
+        Err(e) if e.error_len().is_none() => std::str::from_utf8(&bytes[..e.valid_up_to()]).ok(),
+        Err(_) => None,
+    })
+}
+
+fn append_argument(row: &Row<'_>, text: &mut String, limit: usize) -> Result<(), StorageError> {
+    if text.len() >= limit {
+        return Ok(());
+    }
+    if let Some(key) = prefix(row, 7)? {
+        append_token(text, key, limit);
+    }
+    match row.get_ref(8)?.as_str().unwrap_or_default() {
+        "text" => {
+            if let Some(value) = prefix(row, 9)? {
+                append_token(text, value, limit);
+            }
+        }
+        kind @ ("true" | "false") => append_token(text, kind, limit),
+        "integer" | "real" => match row.get_ref(9)? {
+            ValueRef::Integer(value) => append_token(text, &value.to_string(), limit),
+            ValueRef::Blob(raw) => {
+                if let Ok(number) = serde_json::from_slice::<u64>(raw) {
+                    append_token(text, &number.to_string(), limit);
+                }
+            }
+            ValueRef::Real(value) => {
+                if let Some(number) = serde_json::Number::from_f64(value) {
+                    append_token(text, &number.to_string(), limit);
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+    Ok(())
+}
+
+fn append_token(out: &mut String, token: &str, max_bytes: usize) {
+    if out.len() >= max_bytes {
+        return;
+    }
+    if !out.is_empty() && !out.ends_with(' ') {
+        out.push(' ');
+    }
+    for character in token.chars() {
+        let replacement = if character.is_control() || character.is_whitespace() {
+            ' '
+        } else {
+            character
+        };
+        if out.len() + replacement.len_utf8() > max_bytes {
+            return;
+        }
+        out.push(replacement);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repository::NewSession;
+    use opencode_core::{Message, MessagePart};
+    use serde_json::json;
+
+    type Hits = Vec<(bool, Option<Uuid>, String)>;
+    fn search(
+        db: &SqliteRepository,
+        owner: &SessionRecord,
+        archived: bool,
+        budget: &mut SearchBudget,
+    ) -> Option<Hits> {
+        let mut hits = vec![];
+        db.visit_search_fields(owner, archived, RecordingSearch::FileName, budget, |part| {
+            hits.push((part.tool, part.message_id, part.text.into()));
+        })
+        .unwrap()
+        .then_some(hits)
+    }
+    fn budget() -> SearchBudget {
+        SearchBudget::new(20_000, 8_000_000, 16_000)
+    }
+
+    #[test]
+    fn search_projects_one_ordered_query_without_hidden_payloads_or_materialized_tool_trees() {
+        let db = SqliteRepository::open_in_memory().unwrap();
+        let owner = db
+            .create_session(&NewSession::new("here", "model"))
+            .unwrap();
+        let user = Message::new(
+            owner.id,
+            Role::User,
+            vec![
+                MessagePart::text("hello\0世界"),
+                MessagePart::recording(
+                    "audio/wav",
+                    "private-recording",
+                    Some("path/chime.wav".into()),
+                ),
+                MessagePart::image("image/png", "private-image", Some("sketch.png".into())),
+                MessagePart::document(
+                    "application/pdf",
+                    "private-document",
+                    Some("brief.pdf".into()),
+                ),
+                MessagePart::recording("audio/wav", "private-recording", None),
+                MessagePart::recording(
+                    "audio/wav",
+                    "private-recording",
+                    Some("https://example.test/private.wav".into()),
+                ),
+            ],
+            1,
+        );
+        db.append_message(&user).unwrap();
+        db.append_message(&Message::text(owner.id, Role::System, "hidden", 2))
+            .unwrap();
+        let reply = Message::new(
+            owner.id,
+            Role::Assistant,
+            vec![
+                MessagePart::reasoning("hidden", None),
+                MessagePart::tool_call(
+                    "a",
+                    "inspect",
+                    json!({"key":["value",false,1,{"second":"line\nbreak"}],"last":true}),
+                ),
+                MessagePart::tool_call("b", "read", json!("file.rs")),
+                MessagePart::tool_call("c", "lookup", json!({"ids":[u64::MAX,1.5]})),
+                MessagePart::tool_result("a", "inspect", "returned\ttext", false, false),
+                MessagePart::text("reply"),
+                MessagePart::compaction("summary", user.id),
+            ],
+            3,
+        );
+        db.append_message(&reply).unwrap();
+        db.lock().unwrap().execute(
+            "UPDATE message_parts SET payload_json = 'not JSON' WHERE kind='reasoning' OR message_id IN (SELECT id FROM messages WHERE role='system')",[]
+        ).unwrap();
+        assert!(db.load_messages(owner.id).is_err());
+        let owner = db.get_session(owner.id).unwrap().unwrap();
+        let hits = search(&db, &owner, false, &mut budget()).unwrap();
+        assert_eq!(
+            hits,
+            [
+                (false, Some(user.id), "hello\0世界".into()),
+                (false, None, "chime.wav".into()),
+                (false, None, "sketch.png".into()),
+                (false, None, "brief.pdf".into()),
+                (false, None, "audio.wav".into()),
+                (
+                    true,
+                    None,
+                    "inspect key value false 1 second line break last true".into()
+                ),
+                (true, None, "read file.rs".into()),
+                (true, None, "lookup ids 18446744073709551615 1.5".into()),
+                (true, None, "inspect returned text".into()),
+                (false, Some(reply.id), "reply".into()),
+                (false, None, "summary".into()),
+            ]
+        );
+        assert_eq!(
+            search(&db, &owner, false, &mut SearchBudget::new(2, 5000, 16_000)).unwrap(),
+            &hits[..5]
+        );
+        assert_eq!(
+            search(&db, &owner, false, &mut SearchBudget::new(10, 1, 16_000)).unwrap(),
+            &hits[..1]
+        );
+    }
+
+    #[test]
+    fn stale_and_archived_candidates_never_emit_results_for_the_wrong_owner() {
+        let db = SqliteRepository::open_in_memory().unwrap();
+        let row = db.create_session(&NewSession::new("here", "test")).unwrap();
+        db.append_message(&Message::text(row.id, Role::User, "answer", 1))
+            .unwrap();
+        let row = db.get_session(row.id).unwrap().unwrap();
+        assert!(search(&db, &row, true, &mut budget()).is_none());
+        db.set_session_archived(row.id, true).unwrap();
+        assert!(search(&db, &row, false, &mut budget()).is_none());
+        assert_eq!(search(&db, &row, true, &mut budget()).unwrap().len(), 1);
+        for stale in [
+            SessionRecord {
+                workspace_path: "elsewhere".into(),
+                ..row.clone()
+            },
+            SessionRecord {
+                created_at: row.created_at + 1,
+                ..row.clone()
+            },
+            SessionRecord {
+                title: "previous".into(),
+                ..row.clone()
+            },
+            SessionRecord {
+                parent_id: Some(Uuid::new_v4()),
+                ..row.clone()
+            },
+        ] {
+            let valid = db
+                .visit_search_fields(
+                    &stale,
+                    true,
+                    RecordingSearch::KindAndName,
+                    &mut budget(),
+                    |_| panic!("foreign candidate"),
+                )
+                .unwrap();
+            assert!(!valid);
+        }
+        db.set_session_archived(row.id, false).unwrap();
+        assert!(search(&db, &row, true, &mut budget()).is_none());
+        db.lock()
+            .unwrap()
+            .execute("UPDATE sessions SET workspace_path='elsewhere'", [])
+            .unwrap();
+        assert!(search(&db, &row, false, &mut budget()).is_none());
+    }
+
+    #[test]
+    fn maximum_recording_projects_one_small_name_once_without_sorting_the_session() {
+        use opencode_core::recording::{validate_recording_bytes, MAX_RECORDING_BYTES};
+        use rusqlite::StatementStatus;
+        let temp = tempfile::tempdir().unwrap();
+        let repo = SqliteRepository::open(temp.path().join("large.sqlite")).unwrap();
+        let row = repo
+            .create_session(&NewSession::new("here", "test"))
+            .unwrap();
+        let mut wave=b"RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x02\0\0\0\0\0".to_vec();
+        wave.resize(MAX_RECORDING_BYTES, 0);
+        wave[4..8].copy_from_slice(
+            &u32::try_from(MAX_RECORDING_BYTES - 8)
+                .unwrap()
+                .to_le_bytes(),
+        );
+        wave[40..44].copy_from_slice(
+            &u32::try_from(MAX_RECORDING_BYTES - 44)
+                .unwrap()
+                .to_le_bytes(),
+        );
+        validate_recording_bytes("audio/wav", &wave).unwrap();
+        let data = opencode_core::encode_base64(&wave);
+        drop(wave);
+        repo.append_message(&Message::new(
+            row.id,
+            Role::User,
+            vec![MessagePart::recording(
+                "audio/wav",
+                data,
+                Some("meeting.wav".into()),
+            )],
+            1,
+        ))
+        .unwrap();
+        for n in 0..30 {
+            repo.append_message(&Message::text(row.id, Role::Assistant, "after", n + 2))
+                .unwrap();
+        }
+        let current = repo.get_session(row.id).unwrap().unwrap();
+        let hits = search(&repo, &current, false, &mut budget()).unwrap();
+        assert_eq!(hits.len(), 31);
+        assert_eq!(hits[0], (false, None, "meeting.wav".into()));
+        assert!(hits
+            .iter()
+            .skip(1)
+            .all(|(_, id, text)| id.is_some() && text == "after"));
+        let db = repo.lock().unwrap();
+        let cached = db.prepare_cached(FIELDS).unwrap();
+        assert_eq!(cached.get_status(StatementStatus::Run), 1);
+        assert_eq!(cached.get_status(StatementStatus::Sort), 0);
+    }
+
+    #[test]
+    fn empty_rows_consume_message_budget_before_the_next_body_is_touched() {
+        let repo = SqliteRepository::open_in_memory().unwrap();
+        let owner = repo
+            .create_session(&NewSession::new("here", "test"))
+            .unwrap();
+        {
+            let db = repo.lock().unwrap();
+            db.execute("WITH RECURSIVE items(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM items WHERE n<20000)
+                      INSERT INTO messages(id,session_id,seq,role,created_at)
+                      SELECT printf('00000000-0000-4000-8000-%012x',n),?1,n,'user',1 FROM items",
+                      [owner.id.to_string()]).unwrap();
+            db.execute("INSERT INTO message_parts (id,message_id,seq,kind,payload_json)
+                 SELECT id,id,0,'text',CASE WHEN seq=19999 THEN json_object('type','text','text','found') ELSE 'broken' END
+                 FROM messages WHERE seq>=19999",[]).unwrap();
+        }
+        let mut remaining = budget();
+        let hits = search(&repo, &owner, false, &mut remaining).unwrap();
+        assert!(remaining.exhausted());
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].2, "found");
+    }
+
+    #[test]
+    fn untrusted_fields_never_expand_into_blob_search_and_unicode_limits_are_character_safe() {
+        let db = SqliteRepository::open_in_memory().unwrap();
+        let owner = db.create_session(&NewSession::new("here", "test")).unwrap();
+        let item = Message::new(
+            owner.id,
+            Role::User,
+            vec![
+                MessagePart::recording("audio/wav", "data", Some("a".repeat(4097))),
+                MessagePart::recording("unsupported", "data", Some("private".into())),
+                MessagePart::recording("audio/wav", "data", Some("oversized".into())),
+                MessagePart::image("image/png", "data", Some("forged".into())),
+                MessagePart::text("ab😀XYZ"),
+            ],
+            1,
+        );
+        db.append_message(&item).unwrap();
+        {
+            let raw = db.lock().unwrap();
+            raw.execute(
+                "UPDATE message_parts SET payload_json=zeroblob(?1) WHERE seq=2",
+                [(MAX_PART_BYTES + 1) as i64],
+            )
+            .unwrap();
+            raw.execute("UPDATE message_parts SET payload_json=json_object('type','image','name',json_object('data','private')) WHERE seq=3",[]).unwrap();
+        }
+        let owner = db.get_session(owner.id).unwrap().unwrap();
+        let hits = search(&db, &owner, false, &mut SearchBudget::new(5, 1024, 3)).unwrap();
+        assert_eq!(hits, [(false, Some(item.id), "ab😀".into())]);
+    }
+
+    #[test]
+    fn task_search_omits_the_argument_tree_and_masks_generated_summaries_at_byte_boundaries() {
+        let db = SqliteRepository::open_in_memory().unwrap();
+        let row = db.create_session(&NewSession::new("here", "test")).unwrap();
+        let summary =
+            format!("Révision 🧭\0summary\n\n{TODO_SECTION_HEADING}\n- [pending] secret (id: raw)");
+        let ordinary = format!("Public\n\n{TODO_SECTION_HEADING}\nordinary explanation");
+        for (role, parts) in [
+            (
+                Role::Assistant,
+                vec![MessagePart::tool_call(
+                    "one",
+                    "todowrite",
+                    json!({"todos":[{"content":"secret"}],"unreviewed":vec!["private";1000]}),
+                )],
+            ),
+            (
+                Role::Tool,
+                vec![MessagePart::tool_result(
+                    "one",
+                    "todowrite",
+                    "secret output",
+                    false,
+                    false,
+                )],
+            ),
+            (
+                Role::User,
+                vec![
+                    MessagePart::compaction(summary, row.id),
+                    MessagePart::compaction(&ordinary, row.id),
+                ],
+            ),
+            (
+                Role::Assistant,
+                vec![MessagePart::tool_call(
+                    "two",
+                    "mcp_notes_todowrite",
+                    json!("public command"),
+                )],
+            ),
+            (
+                Role::Tool,
+                vec![MessagePart::tool_result(
+                    "two",
+                    "mcp_notes_todowrite",
+                    "ordinary output",
+                    false,
+                    false,
+                )],
+            ),
+        ] {
+            db.append_message(&Message::new(row.id, role, parts, 1))
+                .unwrap();
+        }
+        let row = db.get_session(row.id).unwrap().unwrap();
+        let before = db.load_messages(row.id).unwrap();
+        let mut remaining = budget();
+        let fields = search(&db, &row, false, &mut remaining).unwrap();
+        assert_eq!(
+            MAX_ROWS - remaining.rows,
+            6,
+            "the hidden tree must not consume any argument rows"
+        );
+        assert_eq!(
+            fields,
+            [
+                (true, None, "todowrite".into()),
+                (true, None, "todowrite".into()),
+                (false, None, "Révision 🧭\0summary".into()),
+                (false, None, ordinary),
+                (true, None, "mcp_notes_todowrite public command".into()),
+                (true, None, "mcp_notes_todowrite ordinary output".into())
+            ]
+        );
+        assert_eq!(db.load_messages(row.id).unwrap(), before);
+    }
+}

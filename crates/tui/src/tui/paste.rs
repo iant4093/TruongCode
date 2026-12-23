@@ -155,6 +155,12 @@ impl AppState {
             menu.cancel_remove();
             return;
         }
+        if matches!(self.overlay, super::state::Overlay::Agent { .. }) {
+            if !text.is_empty() {
+                self.edit_agent_query(Some(text));
+            }
+            return;
+        }
         if matches!(self.overlay, super::state::Overlay::Model { .. }) {
             if self.pending_permission.is_none() {
                 self.edit_model_query(Some(text));
@@ -182,6 +188,12 @@ impl AppState {
         if let super::state::Overlay::Mcp(menu) = &mut self.overlay {
             if self.pending_permission.is_none() && text.len() <= MAX_PASTE_BYTES {
                 menu.edit(Some(text));
+            }
+            return;
+        }
+        if matches!(self.overlay, super::state::Overlay::Sessions { .. }) {
+            if self.prompt_available() {
+                self.paste_session_filter(text);
             }
             return;
         }
