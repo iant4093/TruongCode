@@ -15343,9 +15343,11 @@ export function App() {
         return;
       case 'inspect-diagnostics':
       case 'open-diagnostics':
+      case 'export-logs':
       case 'save-diagnostics':
         if (cur.paletteOpen) openDiagnostics(
-          id === 'open-diagnostics' ? 'open' : id === 'save-diagnostics' ? 'save' : 'inspect',
+          id === 'open-diagnostics' ? 'open' : id === 'save-diagnostics' ? 'save' :
+            id === 'export-logs' ? 'support' : 'inspect',
           paletteAnchor,
         );
         return;

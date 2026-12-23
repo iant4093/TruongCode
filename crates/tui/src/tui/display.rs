@@ -1021,6 +1021,7 @@ impl AppState {
                 }
                 TranscriptEntry::Tool(card)
                     if card.status == ToolStatus::Completed
+                        && !self.active_worker_at(end)
                         && !card.is_error
                         && !card.expanded
                         && self.selected_tool != Some(first_tool + cards) =>

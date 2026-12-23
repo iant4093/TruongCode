@@ -220,6 +220,7 @@ describe('paletteCommands', () => {
       'open-artifacts',
       'inspect-diagnostics',
       'save-diagnostics',
+      'export-logs',
       'open-diagnostics',
       'cycle-agent',
       'reverse-cycle-agent',
@@ -228,7 +229,7 @@ describe('paletteCommands', () => {
       'manage-secrets',
       'toggle-auto-accept',
     ]);
-    expect(commands).toHaveLength(72);
+    expect(commands).toHaveLength(73);
     const byId = Object.fromEntries(commands.map((c) => [c.id, c]));
     expect(byId['new-session']?.label).toBe('New session');
     expect(byId['new-session']?.shortcut).toBe('⌘T');
@@ -366,11 +367,16 @@ describe('paletteCommands', () => {
     expect(reasoning['cycle-variant']?.disabled).toBeFalsy();
   });
 
-  it('exposes the three offline diagnostics actions with preview and modal guards', () => {
+  it('exposes the four offline diagnostics actions with preview and modal guards', () => {
     const actions = (input: Partial<PaletteCommandInput>) =>
       filterPaletteCommands(paletteCommands(commandInput(input)), 'diagnostics');
     const native = actions({ diagnosticsFiles: true, busy: true, hasSession: false });
-    expect(native.map((item) => item.id)).toEqual(['inspect-diagnostics', 'save-diagnostics', 'open-diagnostics']);
+    expect(native.map((item) => item.id)).toEqual(['inspect-diagnostics', 'save-diagnostics', 'export-logs', 'open-diagnostics']);
+    for (const query of ['export logs', 'logs_export', 'support log']) {
+      const hits = filterPaletteCommands(native, query);
+      expect(hits.map((item) => item.id)).toEqual(['export-logs']);
+      expect(hits[0]?.disabled).toBe(false);
+    }
     for (const name of ['inspect', 'save', 'open']) {
       const hits = filterPaletteCommands(native, 'diag.' + name + '_capture');
       expect(hits.map((item) => item.id)).toEqual([name + '-diagnostics']);
@@ -380,9 +386,9 @@ describe('paletteCommands', () => {
       expect(filterPaletteCommands(paletteCommands(commandInput({ diagnosticsFiles: true })), query)
         .map((item) => item.id)).toContain('inspect-diagnostics');
     }
-    expect(actions({ diagnosticsFiles: false }).map((item) => item.disabled)).toEqual([false, true, true]);
+    expect(actions({ diagnosticsFiles: false }).map((item) => item.disabled)).toEqual([false, true, true, true]);
     expect(actions({ diagnosticsFiles: true, diagnosticsBlocked: 'Busy' })
-      .map((item) => item.disabledReason)).toEqual(['Busy', 'Busy', 'Busy']);
+      .map((item) => item.disabledReason)).toEqual(['Busy', 'Busy', 'Busy', 'Busy']);
   });
 
   it('explains Fast mode availability and cycles to standard without binding existing shortcuts', () => {
@@ -558,6 +564,7 @@ describe('filterPaletteCommands', () => {
     ]);
     expect(filterPaletteCommands(commands, 'JSON file').map((c) => c.id)).toEqual([
       'save-session-export',
+      'export-logs',
     ]);
     expect(filterPaletteCommands(commands, 'export markdown').map((c) => c.id)).toEqual([
       'save-session-markdown',
@@ -683,13 +690,13 @@ describe('paletteResults + keyboard navigation', () => {
 
   it('orders matching commands first, then sessions, and keys entries stably', () => {
     const all = paletteResults(commands, sessions, '');
-    expect(all.commands).toHaveLength(72);
+    expect(all.commands).toHaveLength(73);
     expect(all.sessions).toHaveLength(2);
-    expect(all.entries).toHaveLength(74);
+    expect(all.entries).toHaveLength(75);
     expect(all.entries[0]?.kind).toBe('command');
-    expect(all.entries[72]?.kind).toBe('session');
+    expect(all.entries[73]?.kind).toBe('session');
     expect(paletteEntryKey(all.entries[0] as PaletteEntry)).toBe('command:new-session');
-    expect(paletteEntryKey(all.entries[72] as PaletteEntry)).toBe('session:tc-1');
+    expect(paletteEntryKey(all.entries[73] as PaletteEntry)).toBe('session:tc-1');
 
     const filtered = paletteResults(commands, sessions, 'session');
     expect(filtered.commands.map((c) => c.id)).toEqual([

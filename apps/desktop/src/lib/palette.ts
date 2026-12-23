@@ -122,6 +122,7 @@ export type PaletteCommandId =
   | 'open-artifacts'
   | 'inspect-diagnostics'
   | 'save-diagnostics'
+  | 'export-logs'
   | 'open-diagnostics'
   | 'cycle-agent'
   | 'reverse-cycle-agent'
@@ -744,6 +745,8 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
     ['diag.inspect_capture', 'inspect live capture', 'troubleshooting', 'provider check', 'key source'], undefined, diagnostics);
   add('save-diagnostics', 'Save diagnostics…', 'Save a redacted capture to a new .tcdiag file',
     ['diag.save_capture', 'save capture'], undefined, files);
+  add('export-logs', 'Export support log…', 'Review app details and event counts before saving a new JSON file',
+    ['export logs', 'logs_export', 'support bundle', 'troubleshooting', 'diagnostics'], undefined, files);
   add('open-diagnostics', 'Open diagnostics…', 'Inspect a .tcdiag capture offline',
     ['diag.open_capture', 'open capture'], undefined, files);
   add('cycle-agent', 'Next agent', 'Cycle primary agents', ['agent.cycle'], hints.cycleAgent, agentBlocked);

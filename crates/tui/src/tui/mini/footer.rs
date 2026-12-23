@@ -184,6 +184,8 @@ impl Preview {
             } else if matches!(state.transcript.last(),Some(TranscriptEntry::Tool(card)) if card.status==ToolStatus::Running)
             {
                 "Running tool"
+            } else if !state.mini_quiet && state.worker_active() {
+                "Worker active"
             } else {
                 "Working"
             }

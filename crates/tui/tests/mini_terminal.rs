@@ -2323,6 +2323,132 @@ fn file_line_edit_uses_the_last_selected_path_and_current_lines_in_both_layouts(
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_worker_activity_follows_the_running_child_after_launch_and_stops_on_cancel() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        fs::create_dir_all(paths.global_config.parent().unwrap()).unwrap();
+        fs::write(paths.global_config, "[permissions]\nsubagent=\"allow\"\n").unwrap();
+        let launch = approval_cassette(
+            "subagent",
+            serde_json::json!({
+                "thread":"private-worker-thread",
+                "prompt":"WORKER_PRIVATE_PROMPT",
+                "background":true,
+            }),
+        );
+        let reply = launch.lines().last().unwrap();
+        let cassette = root.path().join("held-worker.jsonl");
+        fs::write(&cassette, format!("{launch}\n{reply}\n{reply}\n")).unwrap();
+        // Hold both the parent's follow-up and the child's first request.
+        // They may reach the server in either order.
+        let (mut gates, mut arrivals, mut releases) = (vec![None], Vec::new(), Vec::new());
+        for _ in 0..2 {
+            let (arrived, ready) = tokio::sync::oneshot::channel();
+            let (release, held) = tokio::sync::oneshot::channel();
+            gates.push(Some((arrived, held)));
+            arrivals.push(ready);
+            releases.push(release);
+        }
+        let server = MockCassetteServer::start_with_gates(cassette, gates).await;
+        let mut term = if mini {
+            Pty::launch(root.path(), server.base_url(), &["--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), server.base_url(), &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+        term.send(b"research test\r");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while server.request_count() < 3 {
+            term.pump();
+            assert!(
+                Instant::now() < deadline && term.child.try_wait().unwrap().is_none(),
+                "only {} calls",
+                server.request_count()
+            );
+        }
+        for ready in arrivals {
+            tokio::time::timeout(Duration::from_secs(5), ready)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        if mini {
+            term.wait("Worker active");
+            term.send(F12);
+            term.wait(ENTER);
+        }
+        term.resize(30, 119);
+        term.wait("Worker active");
+        term.wait("\x1b[?25l");
+        let visible = term.mark;
+        term.resize(29, 115);
+        term.wait("Worker active");
+        term.wait("\x1b[?25l");
+        let frame = String::from_utf8_lossy(&term.bytes[visible..term.mark]);
+        assert!(
+            frame.contains("subagent")
+                && !frame.contains("private-worker-thread")
+                && !frame.contains("WORKER_PRIVATE_PROMPT"),
+            "{frame}"
+        );
+        term.send(b"\x1b");
+        term.wait_for_draft_frame("Turn cancelled");
+        let cancelled = term.mark;
+        term.resize(31, 116);
+        term.wait_for_draft_frame("Turn cancelled");
+        assert!(
+            !String::from_utf8_lossy(&term.bytes[cancelled..term.mark]).contains("Worker active")
+        );
+        assert_eq!(server.request_count(), 3);
+        // A cancelled turn sets exit status 130. Confirm a fresh, successful
+        // turn can run and that the old worker status cannot reappear.
+        if mini {
+            term.send(F12);
+            term.wait(LEAVE);
+            term.wait("Cancelled");
+            term.wait("Notice available");
+            term.wait("Type to edit");
+        }
+        let fresh = term.mark;
+        term.send(b"finish now\r");
+        if mini {
+            term.wait("All done");
+            term.wait("Scrollback on");
+            term.wait("Type to edit");
+            let native = Pty::primary(&term.bytes[fresh..term.mark]);
+            assert!(
+                native.contains("\r\n  Assistant\r\n  All done\r\n  Done "),
+                "{native:?}"
+            );
+            assert_eq!(native.matches("All done").count(), 1, "{native:?}");
+            assert!(
+                native.contains(" Ready ") && native.ends_with("Type to edit"),
+                "{native:?}"
+            );
+        } else {
+            term.wait_for_draft_frame("Turn complete");
+        }
+        assert!(!String::from_utf8_lossy(&term.bytes[fresh..term.mark]).contains("Worker active"));
+        term.shutdown();
+        assert_eq!(server.request_count(), 4);
+        let primary = Pty::primary(&term.bytes);
+        assert!(
+            !primary.contains("WORKER_PRIVATE_PROMPT")
+                && !primary.contains("private-worker-thread"),
+            "{primary}"
+        );
+        drop(releases);
+        server.shutdown().await;
+    }
+}
+
 #[test]
 fn worker_details_keep_exact_ancestry_and_history_private_in_both_layouts() {
     for mini in [true, false] {

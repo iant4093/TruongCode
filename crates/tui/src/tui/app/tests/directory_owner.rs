@@ -1,8 +1,46 @@
 use super::*;
 
+fn pin(path: &std::path::Path) -> crate::worktrees::WorkspaceDirectory {
+    let path = crate::runtime::strip_verbatim_prefix(path.canonicalize().unwrap());
+    crate::worktrees::WorkspaceDirectory::open(&path).unwrap()
+}
+
+fn relocate(src: &std::path::Path, dest: &std::path::Path) {
+    std::fs::rename(src, dest)
+        .unwrap_or_else(|err| panic!("rename {} to {}: {err}", src.display(), dest.display()));
+}
+
 fn replace_folder(path: &std::path::Path) {
-    std::fs::rename(path, path.with_extension("old")).unwrap();
+    let former = pin(path);
+    relocate(path, &path.with_extension("old"));
     std::fs::create_dir(path).unwrap();
+    assert!(!former.is_current());
+}
+
+// Windows won't rename an ancestor of an open directory. Park each
+// pinned descendant separately, deepest first, then put the original
+// children back. Only the directory under test changes identity.
+fn replace_ancestor(fixture: &TuiFixture, root: bool) {
+    let workspace = &fixture.workspace;
+    let source = workspace.join("initial");
+    let target = source.join("desired");
+    let original_target = pin(&target);
+    let original_source = pin(&source);
+    let parked_target = workspace.with_extension("target");
+    relocate(&target, &parked_target);
+    if root {
+        let config = fixture.read_workspace_file("opencode.toml");
+        let parked_source = workspace.with_extension("source");
+        relocate(&source, &parked_source);
+        replace_folder(workspace);
+        fixture.write_workspace_file("opencode.toml", &config);
+        relocate(&parked_source, &source);
+    } else {
+        replace_folder(&source);
+    }
+    relocate(&parked_target, &target);
+    assert!(original_target.is_current());
+    assert_eq!(original_source.is_current(), root);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -56,25 +94,8 @@ async fn manual_cd_keeps_the_newer_folder_and_denies_replaced_owners_and_physica
                 }
                 "policy" => fixture.write_global_config("[permissions]\nread=\"deny\"\n"),
                 "destination" => replace_folder(&fixture.workspace.join("initial/desired")),
-                "same source" => {
-                    let source = fixture.workspace.join("initial");
-                    replace_folder(&source);
-                    std::fs::rename(
-                        fixture.workspace.join("initial.old/desired"),
-                        source.join("desired"),
-                    )
-                    .unwrap();
-                }
-                "root" => {
-                    let config = fixture.read_workspace_file("opencode.toml");
-                    replace_folder(&fixture.workspace);
-                    fixture.write_workspace_file("opencode.toml", &config);
-                    std::fs::rename(
-                        fixture.workspace.with_extension("old").join("initial"),
-                        fixture.workspace.join("initial"),
-                    )
-                    .unwrap();
-                }
+                "same source" => replace_ancestor(&fixture, false),
+                "root" => replace_ancestor(&fixture, true),
                 _ => unreachable!(),
             }
             if !granted {

@@ -53,6 +53,7 @@ impl<R: tauri::Runtime> EventSink for TauriEventSink<R> {
     }
     fn emit(&self, event: &AgentEvent) {
         use tauri::Emitter;
+        crate::diagnostics_capture::support::observe(&self.app, event);
         crate::chat_window::observe(&self.app, event);
         if let Err(error) = self.app.emit_filter(
             AGENT_EVENT_NAME,

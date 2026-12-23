@@ -12756,6 +12756,30 @@ html:is([data-text-rendering='legibility'], [data-text-rendering='precision'])
   font-variant-numeric: tabular-nums;
 }
 
+.diagnostics-dialog .support-log-preview {
+  margin: 0 0 14px;
+  padding: 10px 12px;
+  max-height: min(32vh, 260px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  user-select: text;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  line-height: 1.5;
+  background: var(--surface-main);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+}
+
+@media (max-width: 440px) {
+  .diagnostics-dialog .segmented-control {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.diagnostics-dialog footer [aria-disabled="true"] { opacity: 0.55; cursor: default; }
 .diagnostics-notice { margin: 12px 0; line-height: 1.45; }
 .diagnostics-notice[role="alert"] { color: var(--danger-text); }
 

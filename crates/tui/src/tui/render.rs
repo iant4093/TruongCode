@@ -1526,10 +1526,7 @@ fn transcript_layout(
                     || card.status == ToolStatus::Error
                     || card.message_id.is_none()
                 {
-                    let paired = card
-                        .message_id
-                        .is_some_and(|id| state.paired_outputs.get(&entry_index) == Some(&id));
-                    render_tool_card(&mut out, card, state, selected, paired, width, theme);
+                    render_tool_card(&mut out, card, state, selected, entry_index, width, theme);
                     if card.status != ToolStatus::Running && !card.output.is_empty() {
                         outputs.push((entry_index, ordinal));
                     }
@@ -1642,13 +1639,18 @@ fn render_tool_card(
     card: &ToolCard,
     state: &AppState,
     selected: bool,
-    paired: bool,
+    entry: usize,
     width: usize,
     theme: &Theme,
 ) {
     let now = Instant::now();
+    let worker = state.active_worker_at(entry);
     let (glyph, glyph_style) = match card.status {
         ToolStatus::Running => (
+            activity_glyph(state).to_owned(),
+            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+        ),
+        ToolStatus::Completed if worker => (
             activity_glyph(state).to_owned(),
             Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
         ),
@@ -1681,7 +1683,7 @@ fn render_tool_card(
             Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
         ),
     ];
-    let arguments = if state.view.hide_tool_details {
+    let arguments = if state.view.hide_tool_details || worker {
         String::new()
     } else {
         card.arguments_summary()
@@ -1699,6 +1701,7 @@ fn render_tool_card(
             Some(ms) => format!(" · running {:.1}s", ms as f64 / 1000.0),
             None => " · running".to_owned(),
         },
+        ToolStatus::Completed if worker => " · Worker active".to_owned(),
         ToolStatus::Completed => match card.elapsed_ms(now) {
             Some(ms) => format!(" · {:.1}s", ms as f64 / 1000.0),
             None => String::new(),
@@ -1790,7 +1793,9 @@ fn render_tool_card(
                 if state.tab_idle()
                     && !state.quiet_mini()
                     && state.worker_parent.is_none()
-                    && paired
+                    && card
+                        .message_id
+                        .is_some_and(|id| state.paired_outputs.get(&entry) == Some(&id))
                     && card.name != "request_secret"
                 {
                     let shortcut = state.view.leader_label();

@@ -11,6 +11,7 @@ import { isTauri } from './lib/tauri';
 import type { ImageMime } from './lib/attachments';
 import { RECORDING_EXTENSIONS, type RecordingMime } from './lib/recordings';
 import { captureJson, checkedCapture, type DiagnosticCapture } from './lib/diagnostics';
+import { checkedSupportLog, checkedSupportTicket, type SupportLogPreview } from './lib/supportLog';
 import { normalizeUpdateFeed, normalizeUpdateProgress } from './lib/update';
 
 /** The native recognizer only returns final text. Audio stays out of the webview. */
@@ -2933,6 +2934,26 @@ export function setAutoResume(enabled: boolean): Promise<SettingsOverview> {
 
 export function setFormatOnEdit(enabled: boolean): Promise<SettingsOverview> {
   return invoke<SettingsOverview>('set_format_on_edit', { enabled });
+}
+
+export async function previewSupportLog(capture: DiagnosticCapture): Promise<SupportLogPreview> {
+  if (!isTauri()) throw new Error('Support logs require the desktop app.');
+  const source = checkedCapture(capture);
+  if (source.runtime !== 'desktop') throw new Error('Invalid diagnostics capture.');
+  const data = await invoke<unknown>('preview_support_log', { capture: captureJson(source) });
+  return checkedSupportLog(data, source);
+}
+
+// Only a short-lived receipt ever goes back to the native save dialog.
+export async function saveSupportLog(ticket: string): Promise<boolean> {
+  if (!isTauri()) throw new Error('Support logs require the desktop app.');
+  const saved = await invoke<unknown>('save_support_log', { ticket: checkedSupportTicket(ticket) });
+  if (typeof saved !== 'boolean') throw new Error('Could not save support log.');
+  return saved;
+}
+
+export async function discardSupportLog(ticket: string): Promise<void> {
+  if (isTauri()) await invoke('discard_support_log', { ticket: checkedSupportTicket(ticket) });
 }
 
 /** The host owns both pickers. No file path or unvalidated file content

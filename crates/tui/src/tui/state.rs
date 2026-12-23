@@ -2072,6 +2072,9 @@ pub struct AppState {
     // Transcript indices are append-only until reset. Inline results may
     // outlive a duplicate completion, but inspection needs an exact pair.
     pub(super) paired_outputs: HashMap<usize, Uuid>,
+    // Freshly matched transcript positions only. Neither the child ID,
+    // worker title, prompt nor launch output belongs in a status hint.
+    active_launches: Vec<usize>,
     /// A replay may merge text from adjacent parts before drawing. Reject
     /// ambiguous source identities before rebinding a reading position.
     pub(super) bookmark_rows_valid: bool,
@@ -2213,6 +2216,68 @@ impl AppState {
         std::mem::swap(&mut self.stash, &mut saved.stash);
     }
 
+    pub(super) fn can_show_workers(&self) -> bool {
+        self.busy
+            && !self.cancelling
+            && self.worker_parent.is_none()
+            && !self.view.hide_tool_details
+            && !self.quiet_mini()
+    }
+
+    // A successful subagent call confirms launch only. Use the runner's
+    // live direct jobs, never arguments, child messages or stored cards.
+    pub(super) fn bind_worker_activity(&mut self, launches: &[(Uuid, String)]) {
+        self.active_launches.clear();
+        if launches.is_empty() || !self.can_show_workers() {
+            return;
+        }
+        for launch @ (owner, call) in launches {
+            if self.restored_rows.contains(owner)
+                || owner.is_nil()
+                || call.is_empty()
+                || launches.iter().filter(|other| *other == launch).count() != 1
+            {
+                continue;
+            }
+            // Duplicates are ambiguous even when only one card completed.
+            let mut matches = self
+                .transcript
+                .iter()
+                .enumerate()
+                .filter_map(|(index, row)| {
+                    let TranscriptEntry::Tool(card) = row else {
+                        return None;
+                    };
+                    (card.message_id == Some(*owner) && card.call_id == *call)
+                        .then_some((index, card))
+                });
+            let Some((index, card)) = matches.next() else {
+                continue;
+            };
+            if matches.next().is_none()
+                && card.name == "subagent"
+                && card.status == ToolStatus::Completed
+                && !card.is_error
+                && !card.truncated
+                && self.paired_outputs.get(&index) == Some(owner)
+            {
+                self.active_launches.push(index);
+            }
+        }
+    }
+
+    pub(super) fn active_worker_at(&self, index: usize) -> bool {
+        self.active_launches.contains(&index)
+            && self.can_show_workers()
+            && self.paired_outputs.contains_key(&index)
+    }
+
+    pub(super) fn worker_active(&self) -> bool {
+        self.active_launches
+            .iter()
+            .any(|&index| self.active_worker_at(index))
+    }
+
     pub(super) fn worker_notice(&mut self) {
         self.push_notice(
             NoticeKind::Warning,
@@ -2290,6 +2355,7 @@ impl AppState {
             transcript: Vec::new(),
             restored_rows: HashSet::new(),
             paired_outputs: HashMap::new(),
+            active_launches: Vec::new(),
             bookmark_rows_valid: true,
             rewind_window: Default::default(),
             turn_redo: None,
@@ -2675,6 +2741,7 @@ impl AppState {
         self.selection.clear();
         self.transcript.clear();
         self.paired_outputs.clear();
+        self.active_launches.clear();
         self.output_target = None;
         self.restored_rows.clear();
         self.bookmark_rows_valid = true;

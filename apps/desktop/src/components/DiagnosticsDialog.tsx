@@ -8,6 +8,7 @@ import { DiagnosticSummary, DiagnosticsReplay } from './DiagnosticsReplay';
 import { getContextMenuRequest } from './ContextMenu';
 import { useDialogKeyboard } from '../lib/dialogKeyboard';
 import { Badge } from './ui';
+import { SupportLog } from './SupportLog';
 import { ProviderDiagnostics } from './ProviderDiagnostics';
 import type { ProviderReport } from '../lib/providerDiagnostics';
 
@@ -21,7 +22,7 @@ interface Props {
   recording?: { history: DiagnosticHistory; onRecord: (resume: boolean) => void };
 }
 
-type View = 'snapshot' | 'replay' | { owner: object; report: ProviderReport | null };
+type View = 'snapshot' | 'replay' | 'support' | { owner: object; report: ProviderReport | null };
 type Operation = 'open' | 'save' | 'copy';
 const errors = {
   open: 'Could not open this capture. Choose a valid TruongCode v1 .tcdiag file up to 4 KB.',
@@ -33,7 +34,10 @@ const pendingText = { open: 'Opening…', save: 'Saving…', copy: 'Copying…' 
 /** Local snapshots stay still while the user reviews them. Copy and Save
  * always use exactly the displayed capture, including after opening a file. */
 export function DiagnosticsDialog({ action, capture, onRefresh, onClose, replay, recording, provider }: Props) {
-  const [view, setView] = useState<View>(recording && replay && action === 'inspect' ? 'replay' : 'snapshot');
+  const files = capture.runtime === 'desktop';
+  const [view, setView] = useState<View>(action === 'support' && files ? 'support'
+    : recording && replay && action === 'inspect' ? 'replay' : 'snapshot');
+  const support = view === 'support' && files;
   const review = view === 'replay';
   const panel = useRef<HTMLDivElement>(null);
   const close = useRef<HTMLButtonElement>(null);
@@ -42,7 +46,6 @@ export function DiagnosticsDialog({ action, capture, onRefresh, onClose, replay,
   const [shown, setShown] = useState({ data: capture, fromFile: false });
   const [pending, setPending] = useState<Operation | null>(null);
   const [notice, setNotice] = useState<{ error: boolean; text: string } | null>(null);
-  const files = capture.runtime === 'desktop';
   const checking = typeof view === 'object' && files && !!provider;
   useDialogKeyboard(panel, { blocked: () => getContextMenuRequest() !== null, onCancel: onClose });
 
@@ -95,7 +98,7 @@ export function DiagnosticsDialog({ action, capture, onRefresh, onClose, replay,
     // until the mount survives StrictMode's setup/cleanup rehearsal.
     let disposed = false;
     queueMicrotask(() => {
-      if (!disposed && action !== 'inspect') void perform(action);
+      if (!disposed && (action === 'open' || action === 'save')) void perform(action);
     });
     return () => { disposed = true; active.current = false; };
   }, []);
@@ -109,25 +112,29 @@ export function DiagnosticsDialog({ action, capture, onRefresh, onClose, replay,
       <header>
         <Activity size={17} aria-hidden="true" />
         <h3 id="diagnostics-title">Diagnostics</h3>
-        <Badge tone="muted">{checking ? 'Local check' : review ? 'In memory' : (shown.fromFile ? 'Saved file' : 'This window') + ' · v1'}</Badge>
-        <button ref={close} type="button" className="icon-button" aria-label="Close diagnostics"
+        <Badge tone="muted">{support ? 'Since launch' : checking ? 'Local check' : review ? 'In memory' : (shown.fromFile ? 'Saved file' : 'This window') + ' · v1'}</Badge>
+        <button ref={close} type="button" tabIndex={0} className="icon-button" aria-label="Close diagnostics"
           title="Close (Esc)" onClick={onClose}><X size={16} aria-hidden="true" /></button>
       </header>
-      {(recording || (provider && files)) && <div className="segmented-control" role="group" aria-label="Diagnostics view">
-        <button type="button" className="button" tabIndex={0} disabled={!!pending} aria-pressed={!review && !checking}
+      {(recording || files) && <div className="segmented-control" role="group" aria-label="Diagnostics view">
+        <button type="button" className="button" tabIndex={0} disabled={!!pending} aria-pressed={!review && !checking && !support}
           onClick={() => setView('snapshot')}>Snapshot</button>
         {recording && <button type="button" className="button" tabIndex={0} disabled={!!pending} aria-pressed={review}
           onClick={() => setView('replay')}>Replay</button>}
         {files && provider && <button type="button" className="button" tabIndex={0} disabled={!!pending}
           aria-pressed={checking} onClick={() => !checking && void inspectProvider()}>Provider</button>}
+        {files && <button type="button" className="button" tabIndex={0} disabled={!!pending} aria-pressed={support}
+          onClick={() => setView('support')}>Support log</button>}
       </div>}
       <p id="diagnostics-privacy">
-        {checking
+        {support
+          ? 'Includes app details, a current window snapshot and event counts across chats since launch. No paths, prompts, keys or raw logs. Nothing is uploaded.'
+          : checking
           ? 'Reads local settings for the selected model. No provider request or key test. Excluded from snapshots and replay.'
           : review ? 'Replay stays in memory. No prompts, paths, keys or logs are stored. Nothing is uploaded.'
           : 'This snapshot excludes prompts, logs, paths, names and credentials. Nothing is uploaded.'}
       </p>
-      {checking ? <ProviderDiagnostics
+      {support ? <SupportLog captureNow={onRefresh} /> : checking ? <ProviderDiagnostics
         report={view.owner === provider.owner ? view.report : { status: 'changed' }}
         onRefresh={inspectProvider}
       /> : review && recording ? <DiagnosticsReplay {...recording} /> : <>
@@ -137,19 +144,19 @@ export function DiagnosticsDialog({ action, capture, onRefresh, onClose, replay,
             ? 'Refresh to capture the current window again.' : 'Open and Save are available in the desktop app.')}
         </div>
         <footer>
-          <button className="button button-quiet" type="button" disabled={!!pending} onClick={() => {
+          <button className="button button-quiet" type="button" tabIndex={0} disabled={!!pending} onClick={() => {
             setShown({ data: onRefresh(), fromFile: false });
             setNotice({ error: false, text: 'Captured the current window.' });
           }}>
             <RefreshCw size={14} aria-hidden="true" /> {shown.fromFile ? 'Show current' : 'Refresh'}
           </button>
-          <button className="button" type="button" disabled={!!pending || !files} onClick={() => void perform('open')}>
+          <button className="button" type="button" tabIndex={0} disabled={!!pending || !files} onClick={() => void perform('open')}>
             <FolderOpen size={14} aria-hidden="true" /> Open…
           </button>
-          <button className="button" type="button" disabled={!!pending || !files} onClick={() => void perform('save')}>
+          <button className="button" type="button" tabIndex={0} disabled={!!pending || !files} onClick={() => void perform('save')}>
             <FileDown size={14} aria-hidden="true" /> Save…
           </button>
-          <button className="button button-primary" type="button" disabled={!!pending} onClick={() => void perform('copy')}>
+          <button className="button button-primary" type="button" tabIndex={0} disabled={!!pending} onClick={() => void perform('copy')}>
             <Copy size={14} aria-hidden="true" /> Copy JSON
           </button>
         </footer>

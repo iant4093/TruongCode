@@ -1038,6 +1038,7 @@ impl Host {
             if dirty && !buffered {
                 colors.apply(self.state.colors, self.state.view.colors);
                 self.prepare_file_search(true);
+                self.refresh_worker_launches();
                 if !title_failed && super::terminal::title::update(&self.state).is_err() {
                     title_failed = true;
                     self.state.push_notice(
@@ -2667,6 +2668,48 @@ impl Host {
                     );
                 }
             }
+        }
+    }
+
+    fn refresh_worker_launches(&mut self) {
+        self.state.bind_worker_activity(&[]);
+        if !self.state.can_show_workers()
+            || self.quitting
+            || self.subtask.is_some()
+            || self.state.session_id != Some(self.session_id)
+            || self.state.workspace_root != self.runtime.workspace_root
+            || !self.pending_turn.as_ref().is_some_and(|turn| {
+                turn.session == self.session_id
+                    && Some(turn.job) == self.active_job
+                    && turn.finished.is_none()
+            })
+        {
+            return;
+        }
+        let Some(runner) = &self.turn_runner else {
+            return;
+        };
+        if runner.session_id() != self.session_id
+            || runner.config().workspace_root != self.runtime.workspace_root
+        {
+            return;
+        }
+        let launches = runner.active_worker_launches();
+        if !launches.is_empty()
+            && self.workspace_identity_matches()
+            && self
+                .runtime
+                .repository
+                .get_session(self.session_id)
+                .ok()
+                .flatten()
+                .is_some_and(|row| {
+                    row.parent_id.is_none()
+                        && row.workspace_path == self.runtime.workspace_key
+                        && self.visible_copy_owner(&row)
+                })
+        {
+            self.state.bind_worker_activity(&launches);
         }
     }
 
@@ -5236,6 +5279,7 @@ mod tests {
     mod tool_output;
     mod usage;
     mod user_shell;
+    mod worker_activity;
     mod workers;
     mod workspace_projects;
 

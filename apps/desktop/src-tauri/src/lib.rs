@@ -410,6 +410,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
         // a generic fs plugin) performs the actual file write.
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
+        .manage(diagnostics_capture::support::Log::default())
         .manage(chat_window::Bridge::default())
         .manage(settings_window::Bridge::default())
         .manage(dictation::Sessions::default())
@@ -493,6 +494,9 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             export_session_json,
             export_sanitized_session_json,
             write_session_export,
+            diagnostics_capture::support::preview_support_log,
+            diagnostics_capture::support::save_support_log,
+            diagnostics_capture::support::discard_support_log,
             diagnostics_capture::save_diagnostics_capture,
             diagnostics_capture::open_diagnostics_capture,
             import_session_file,

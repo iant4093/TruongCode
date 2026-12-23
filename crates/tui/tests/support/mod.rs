@@ -101,6 +101,15 @@ impl MockCassetteServer {
         cassette_path: impl AsRef<Path>,
         gate: Option<ResponseGate>,
     ) -> Self {
+        Self::start_with_gates(cassette_path, vec![gate]).await
+    }
+
+    /// Hold specific connections while independent requests are in flight.
+    /// None and all connections after the supplied list respond immediately.
+    pub async fn start_with_gates(
+        cassette_path: impl AsRef<Path>,
+        gates: Vec<Option<ResponseGate>>,
+    ) -> Self {
         let turns = load_cassette(cassette_path.as_ref());
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -116,7 +125,7 @@ impl MockCassetteServer {
             Arc::clone(&remaining),
             Arc::clone(&requests),
             ready_sender,
-            gate,
+            gates.into_iter(),
         ));
         ready_receiver
             .await
@@ -179,7 +188,7 @@ async fn run_server(
     turns: Arc<Mutex<VecDeque<CassetteTurn>>>,
     requests: Arc<Mutex<Vec<RecordedRequest>>>,
     ready: oneshot::Sender<()>,
-    mut gate: Option<ResponseGate>,
+    mut gates: std::vec::IntoIter<Option<ResponseGate>>,
 ) {
     // The listener is already bound; signal readiness right before accepting.
     let _ = ready.send(());
@@ -189,7 +198,7 @@ async fn run_server(
         };
         let turns = Arc::clone(&turns);
         let requests = Arc::clone(&requests);
-        let gate = gate.take();
+        let gate = gates.next().flatten();
         tokio::spawn(async move {
             if let Err(error) = handle_connection(stream, turns, requests, gate).await {
                 eprintln!("cassette mock connection failed: {error}");

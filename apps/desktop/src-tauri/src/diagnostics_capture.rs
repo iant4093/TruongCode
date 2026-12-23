@@ -2,6 +2,8 @@
 //! labels, nested data, or content to render. Only a new file chosen in a native
 //! dialog can be written. Keep the flat schema in sync with lib/diagnostics.ts.
 
+pub(crate) mod support;
+
 use std::fs::{self, Metadata, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
@@ -101,10 +103,14 @@ fn decode(bytes: &[u8]) -> Result<DiagnosticCapture, &'static str> {
 }
 
 fn valid_path(path: &Path) -> bool {
+    local_file(path, "tcdiag")
+}
+
+fn local_file(path: &Path, extension: &str) -> bool {
     if !path.is_absolute()
         || !path
             .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("tcdiag"))
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
         || path
             .file_name()
             .is_none_or(|name| name.to_string_lossy().contains(':'))
@@ -174,12 +180,16 @@ fn write_capture(path: &Path, data: &DiagnosticCapture) -> Result<(), &'static s
     }
     // Always re-encode the verified struct. Never write webview bytes directly.
     let bytes = serde_json::to_vec_pretty(data).map_err(|_| SAVE_FAILED)?;
+    persist_private(path, &bytes)
+}
+
+fn persist_private(path: &Path, bytes: &[u8]) -> Result<(), &'static str> {
     if bytes.len() as u64 > MAX_BYTES {
         return Err(SAVE_FAILED);
     }
     let parent = path.parent().ok_or(SAVE_FAILED)?;
     let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|_| SAVE_FAILED)?;
-    file.write_all(&bytes)
+    file.write_all(bytes)
         .and_then(|()| file.as_file().sync_all())
         .map_err(|_| SAVE_FAILED)?;
     file.persist_noclobber(path).map_err(|_| SAVE_FAILED)?;
@@ -251,7 +261,7 @@ mod tests {
     use serde_json::{json, Value};
     use tauri::{test::mock_builder, WebviewWindowBuilder};
 
-    fn sample() -> Value {
+    pub(super) fn sample() -> Value {
         json!({
             "format": "truongcode.diagnostics.v1",
             "version": "0.88.3",
@@ -360,15 +370,33 @@ mod tests {
             .build()
             .unwrap();
         let args = json!({"capture": sample().to_string()});
-        for command in ["save_diagnostics_capture", "open_diagnostics_capture"] {
+        for command in [
+            "save_diagnostics_capture",
+            "open_diagnostics_capture",
+            "preview_support_log",
+        ] {
             assert_eq!(
                 invoke_ipc(&child, command, args.clone()),
                 Err(json!(MAIN_ONLY))
             );
         }
+        let preview = invoke_ipc(&main, "preview_support_log", args.clone()).unwrap();
+        let ticket = json!({"ticket":preview["ticket"]});
+        for command in ["save_support_log", "discard_support_log"] {
+            assert_eq!(
+                invoke_ipc(&child, command, ticket.clone()),
+                Err(json!(MAIN_ONLY))
+            );
+        }
+        invoke_ipc(&main, "discard_support_log", ticket.clone()).unwrap();
+        assert!(invoke_ipc(&main, "save_support_log", ticket).is_err());
         let mut invalid = sample();
         invalid["workspace"] = json!("PRIVATE");
         let args = json!({"capture": invalid.to_string()});
+        assert_eq!(
+            invoke_ipc(&main, "preview_support_log", args.clone()),
+            Err(json!(INVALID))
+        );
         assert_eq!(
             invoke_ipc(&main, "save_diagnostics_capture", args),
             Err(json!(INVALID))

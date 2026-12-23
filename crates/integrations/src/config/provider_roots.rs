@@ -147,7 +147,22 @@ mod tests {
         fs::write(&path, ENTRY).unwrap();
         let dir = root.join("dir");
         fs::create_dir(&dir).unwrap();
-        assert!(load(&dir.join("../roots")).is_none());
+        // PathBuf::join removes ".." when appending to a Windows verbatim
+        // path. Supply the actual unresolved input a user could put in the
+        // environment, for both the native temp path and its canonical form.
+        assert!(load(&path).is_some());
+        for parent in [tmp.path(), root.as_path()] {
+            let mut raw = parent.join("dir").into_os_string();
+            for part in ["..", "roots"] {
+                raw.push(std::path::MAIN_SEPARATOR_STR);
+                raw.push(part);
+            }
+            let raw = Path::new(&raw);
+            assert!(raw
+                .components()
+                .any(|c| c == std::path::Component::ParentDir));
+            assert!(load(raw).is_none());
+        }
         assert!(load(Path::new("roots")).is_none());
         fs::hard_link(&path, root.join("also")).unwrap();
         assert!(load(&path).is_none());

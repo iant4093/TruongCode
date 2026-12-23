@@ -2,7 +2,7 @@ import type { PlatformKind } from './openIn';
 import { countDiagnostics } from './ledger';
 import type { WorkbenchState } from './workbench';
 
-export type DiagnosticAction = 'inspect' | 'open' | 'save';
+export type DiagnosticAction = 'inspect' | 'open' | 'save' | 'support';
 
 const FORMAT = 'truongcode.diagnostics.v1';
 const MAX_COUNT = 65535;

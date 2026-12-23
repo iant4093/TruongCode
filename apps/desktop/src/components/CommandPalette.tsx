@@ -140,6 +140,7 @@ const COMMAND_ICONS: Record<PaletteCommandId, typeof Plus> = {
   'open-artifacts': Library,
   'inspect-diagnostics': Activity,
   'save-diagnostics': FileDown,
+  'export-logs': FileDown,
   'open-diagnostics': FileUp,
   'cycle-agent': Bot,
   'reverse-cycle-agent': Bot,

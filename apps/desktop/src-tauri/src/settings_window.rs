@@ -208,9 +208,11 @@ pub(crate) fn scoped<R: Runtime>(
             // Preserve the established diagnostic-specific refusal while
             // rejecting the request before any command arguments are read.
             let reason = match invoke.message.command() {
-                "save_diagnostics_capture" | "open_diagnostics_capture" => {
-                    crate::diagnostics_capture::MAIN_ONLY
-                }
+                "save_diagnostics_capture"
+                | "open_diagnostics_capture"
+                | "preview_support_log"
+                | "save_support_log"
+                | "discard_support_log" => crate::diagnostics_capture::MAIN_ONLY,
                 _ => DENIED,
             };
             invoke.resolver.reject(reason);
