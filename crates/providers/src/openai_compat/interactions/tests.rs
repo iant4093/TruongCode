@@ -963,3 +963,29 @@ fn tool_document_guard_rejects_ineligible_routes_and_mispaired_or_malformed_resu
         );
     }
 }
+
+#[test]
+fn google_delivers_whole_pdf_reads_but_rejects_attaching_a_file_to_a_page_request() {
+    use crate::tool_documents::test;
+    for (arguments, eligible) in [
+        (json!({"path":"manual.pdf","native_pdf":true}), true),
+        (
+            json!({"path":"manual.pdf","pages":"1","native_pdf":true}),
+            false,
+        ),
+        (json!({"path":"manual.pdf"}), false),
+        (json!({"path":"output://other","native_pdf":true}), false),
+    ] {
+        let mut req = request();
+        test::attach(&mut req);
+        req.messages[1].parts[1] = MessagePart::tool_call("two", "read", arguments);
+        if let MessagePart::ToolResult { name, .. } = &mut req.messages[2].parts[1] {
+            *name = "read".into();
+        }
+        if eligible {
+            assert_eq!(prepare(&req)["input"][4]["result"][1]["data"], test::pdf());
+        } else {
+            assert!(direct().prepare(&req, false).is_err());
+        }
+    }
+}

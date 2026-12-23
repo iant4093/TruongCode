@@ -107,7 +107,7 @@ import { fileQueryPosition, fileQueryTarget } from '../lib/files';
 import type { SettingHit } from '../lib/settingsSearch';
 import { homeSessionProject, homeSessionTitle } from '../lib/home';
 import { parseSessionReference } from '../lib/sessionReference';
-import { SESSION_MENTION_PREFIX } from '../lib/sessionMentions';
+import { parseSessionMention } from '../lib/sessionMentions';
 import type { ClosedHit } from '../lib/closedTabs';
 import type { WorkerChoice } from '../lib/workerTranscript';
 
@@ -392,7 +392,7 @@ export function CommandPalette({
     ? 'Search projects, sessions, files and settings' : 'Search commands, files, sessions and settings';
   const trimmedQuery = commandsOnly ? query.trimStart().slice(1).trim() : query.trim();
   const showQuickActions = switcher && selected === 'quick' && !!trimmedQuery;
-  const mention = trimmedQuery.startsWith(SESSION_MENTION_PREFIX) && parseSessionReference(trimmedQuery);
+  const mention = parseSessionMention(trimmedQuery);
   const fileTarget = fileQueryTarget(
     !drill && !mention && (currentMode === 'all' || currentMode === 'quick') ? trimmedQuery : '',
   );
@@ -447,8 +447,8 @@ export function CommandPalette({
   );
   // Keep every existing row in place as message results arrive. A return
   // restores just the query and exact key and always requests fresh hits.
-  const entries = useMemo(() => messages.rows.length ? [...results.entries, ...messages.rows] : results.entries,
-    [results.entries, messages.rows]);
+  const entries = useMemo(() => !mention && messages.rows.length ? [...results.entries, ...messages.rows] : results.entries,
+    [results.entries, messages.rows, mention]);
   const order: PaletteGroup[] = messages.pending || messages.failed || messages.rows.length
     ? [...results.order, 'message'] : results.order;
   const sections = useMemo(() => paletteSectionStarts(entries), [entries]);
@@ -461,6 +461,11 @@ export function CommandPalette({
     if (activeKey !== null) {
       return entries.findIndex((entry) => isPaletteEntrySelectable(entry) && selectionKey(entry) === activeKey);
     }
+    if (mention) {
+      // Notes mentioning this token remain clickable and arrow-selectable.
+      // Enter on a pasted ID can open only its exact visible chat.
+      return entries.findIndex(entry => entry.kind === 'session' && entry.session.id === mention && entry.reference);
+    }
     // A recent chat must not receive Enter while the most recently
     // closed view is awaiting verification. Explicit selections work.
     // Archived is a manual restore action. Query changes clear the pick.
@@ -470,7 +475,7 @@ export function CommandPalette({
     const first = firstSelectableIndex(entries);
     if (entries[first]?.kind === 'message' && filesLoading) return -1;
     return showQuickActions && entries[first]?.kind === 'command' ? -1 : first;
-  }, [entries, activeKey, checkingClosed, restoreChat, showQuickActions, filesLoading]);
+  }, [entries, activeKey, checkingClosed, restoreChat, showQuickActions, filesLoading, mention]);
   const activeEntry = activeIndex >= 0 ? entries[activeIndex] : undefined;
   const activeOptionId = activeEntry ? optionDomId(paletteEntryKey(activeEntry)) : undefined;
 
@@ -545,7 +550,7 @@ export function CommandPalette({
   }
 
   function execute(entry: PaletteEntry | undefined) {
-    if (composing.current || !entry || !isPaletteEntrySelectable(entry)) return;
+    if (composing.current || !entry || inputRef.current?.value !== query || !isPaletteEntrySelectable(entry)) return;
     if (drill) {
       if (entry.kind === 'session' && entry.scoped && inventory?.source && !blocked && entries.includes(entry)) {
         onPickProjectChat?.(entry.session, inventory.source);
@@ -692,7 +697,7 @@ export function CommandPalette({
       'aria-disabled': disabled || undefined,
       className: `palette-row palette-${entry.kind}-row${active ? ' is-active' : ''}${disabled ? ' is-disabled' : ''}`,
       onMouseMove: () => {
-        if (!disabled && !restoreChat && !(showQuickActions && entry.kind === 'command')) setActiveKey(selectionKey(entry));
+        if (!disabled && !restoreChat && !mention && !(showQuickActions && entry.kind === 'command')) setActiveKey(selectionKey(entry));
       },
       onClick: () => execute(entry),
     };
@@ -951,6 +956,7 @@ export function CommandPalette({
               <p className="palette-empty-hint">
                 {currentMode === 'closed' && !filtered ? 'Chats you close will appear here.' : fileQuery && filesError !== null
                   ? 'File search failed. Try a command or session title.'
+                  : mention ? 'Check the session ID or search by title.'
                   : includeSettings ? 'Try a page, setting, file or session title.' : display.empty}
               </p>
               {filtered && <button

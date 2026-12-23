@@ -12,6 +12,7 @@ struct LivePdf {
     message: Uuid,
     index: usize,
     call: String,
+    tool: String,
     file: DocumentAttachment,
 }
 
@@ -38,6 +39,35 @@ fn native(model: &ModelSpec) -> bool {
         && model.input_media.as_ref().and_then(|m| m.pdf) == Some(PdfInput::Native)
 }
 
+pub(super) fn supported(config: &AgentRunnerConfig) -> bool {
+    native(&config.model) && config.provider.supports_tool_documents(&config.model.id)
+}
+
+/// Dynamic schemas also apply when a command or child overrides the model.
+pub(super) fn configure_read(
+    config: &AgentRunnerConfig,
+    definitions: &mut [crate::ToolDefinition],
+) {
+    let Some(read) = definitions.iter_mut().find(|def| def.name == "read") else {
+        return;
+    };
+    let Some(fields) = read
+        .parameters
+        .get_mut("properties")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return;
+    };
+    if !fields.contains_key("native_pdf") {
+        return;
+    }
+    if supported(config) {
+        read.description.push_str(" For scans, diagrams or layout, use native_pdf=true with only path to send the entire PDF for this turn.");
+    } else {
+        fields.remove("native_pdf");
+    }
+}
+
 impl ToolDocuments {
     pub(super) fn capture(
         &mut self,
@@ -50,18 +80,23 @@ impl ToolDocuments {
                 continue;
             }
             let documents = std::mem::take(&mut result.documents);
-            if result.name != RESOURCE
+            if (result.name != RESOURCE && result.name != "read")
                 || result.is_error
                 || result.cancelled
                 || result.call_id.is_empty()
             {
                 continue;
             }
-            if !native(&config.model) || !config.provider.supports_tool_documents(&config.model.id)
-            {
+            if !supported(config) {
                 result.output.push_str(
                     "\n[PDF omitted. This model route does not accept native tool PDFs.]",
                 );
+                continue;
+            }
+            if result.name == "read" && documents.len() != 1 {
+                result
+                    .output
+                    .push_str("\n[PDF omitted. A file read must return exactly one PDF.]");
                 continue;
             }
             let before = self.count;
@@ -82,6 +117,7 @@ impl ToolDocuments {
                     message: row.id,
                     index,
                     call: result.call_id.clone(),
+                    tool: result.name.clone(),
                     file,
                 });
                 self.count += 1;
@@ -133,7 +169,7 @@ impl ToolDocuments {
             else {
                 return false;
             };
-            if name != RESOURCE || *call_id != entry.call {
+            if *name != entry.tool || *call_id != entry.call {
                 return false;
             }
             documents.push(entry.file.clone());
@@ -163,6 +199,7 @@ mod tests {
                 message: row.id,
                 index: 0,
                 call: "shared".into(),
+                tool: RESOURCE.into(),
                 file: DocumentAttachment {
                     media_type: "application/pdf".into(),
                     data: crate::encode_base64(b"%PDF-1.6\n%%EOF"),

@@ -928,3 +928,216 @@ async fn session_scope_rejects_stale_rows_owners_archives_filters_and_permission
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn session_literal_scope_ignores_a_title_that_impersonates_a_foreign_chat() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let current = host.session_id;
+    host.state.composer.insert_str("original draft");
+    let remote = saved(
+        &host,
+        &second_workspace(&fixture),
+        "Foreign chat",
+        "test-model",
+    );
+    let marker = format!("@session:{}", remote.id);
+    let impostor = saved(&host, &host.runtime.workspace_root, &marker, "test-model");
+    host.open_sessions();
+    host.state.handle_paste(&marker);
+    assert_eq!(
+        local(&host),
+        (marker.as_str(), None),
+        "title impostor {}",
+        impostor.id
+    );
+    scope(&mut host).await;
+    assert_eq!(menu(&host).query, marker);
+    assert_eq!(menu(&host).matches.len(), 1);
+    assert_eq!(
+        menu(&host).selection().unwrap().target.session,
+        Some(remote.id)
+    );
+    scope(&mut host).await;
+    assert_eq!(local(&host), (marker.as_str(), None));
+    let _ = frame(&mut host, 100, 23);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, current);
+    assert_eq!(host.state.composer.text(), "original draft");
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+#[tokio::test]
+async fn session_literal_invalid_paste_never_reuses_or_constructs_a_reference() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let current = host.session_id;
+    host.rename_session(current, "Author".into());
+    host.new_session();
+    let active = host.session_id;
+    let marker = format!("@session:{current}");
+    host.state.composer.insert_str("kept");
+    for all in [false, true] {
+        for bad in [
+            marker.replace(':', ":\n"),
+            marker.replace(':', ":\u{200b}"),
+            "x".repeat(65537),
+        ] {
+            for armed in [false, true] {
+                if all {
+                    host.open_sessions();
+                    scope(&mut host).await;
+                } else {
+                    host.state.browse_tabs(String::new(), None, false);
+                }
+                if armed {
+                    host.state.handle_paste(&marker);
+                    let screen = frame(&mut host, 102, 24);
+                    assert!(screen.contains(&current.to_string()), "{screen}");
+                }
+                host.state.handle_paste(&bad);
+                let _ = frame(&mut host, 102, 24);
+                let previous = if armed { marker.as_str() } else { "" };
+                if all {
+                    assert_eq!(menu(&host).query, previous);
+                    assert!(
+                        menu(&host).selection().is_none() && menu(&host).visible_chat.is_none()
+                    );
+                } else {
+                    assert!(
+                        matches!(&host.state.overlay,Overlay::Tabs{query,matches,painted:None,..} if query==previous && matches.is_empty())
+                    );
+                }
+                host_key_plain(&mut host, KeyCode::Enter).await;
+                assert_eq!(host.session_id, active);
+                host_key_plain(&mut host, KeyCode::Esc).await;
+                assert_eq!(host.state.composer.text(), "kept");
+            }
+        }
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn session_literal_stale_records_and_explicit_denials_cannot_open_a_saved_chat() {
+    let provider = MockAnthropic::start().await;
+    for change in [
+        "geometry",
+        "rename",
+        "archive",
+        "owner",
+        "policy",
+        "changed_policy",
+        "selection",
+        "refresh",
+    ] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        if change == "policy" {
+            fixture.write_global_config("[permissions.read]\n'history://search'='deny'\n");
+        }
+        let mut host = test_host(&fixture).await;
+        let current = host.session_id;
+        host.state.composer.insert_str("original");
+        let target = saved(
+            &host,
+            &host.runtime.workspace_root,
+            "Review me",
+            "test-model",
+        );
+        let marker = format!("@session:{}", target.id);
+        host.open_sessions();
+        host.state.handle_paste(&marker);
+        assert!(frame(&mut host, 102, 24).contains(&target.id.to_string()));
+        let mut effects = host.state.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            Instant::now(),
+        );
+        assert_eq!(effects.len(), 1);
+        let repo = host.runtime.repository.clone();
+        match change {
+            "geometry" => host
+                .state
+                .check_lookup_screen(ratatui::layout::Size::new(32, 16)),
+            "rename" => {
+                repo.update_session_title(target.id, "Changed").unwrap();
+            }
+            "owner" => {
+                repo.update_session_title(current, "Changed owner").unwrap();
+            }
+            "archive" => repo.set_session_archived(target.id, true).unwrap(),
+            "selection" => host_key_plain(&mut host, KeyCode::Backspace).await,
+            "refresh" => host_key_plain(&mut host, KeyCode::F(5)).await,
+            "changed_policy" => fixture.write_global_config("[permissions]\nread='deny'\n"),
+            "policy" => {}
+            _ => unreachable!(),
+        }
+        let _ = frame(&mut host, 102, 24);
+        host.execute_effect(effects.remove(0)).await;
+        assert_eq!(host.session_id, current, "{change}");
+        assert_eq!(host.state.composer.text(), "original", "{change}");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+#[tokio::test]
+async fn session_literal_project_lookup_only_opens_after_a_fresh_authorized_choice() {
+    let provider = MockAnthropic::start().await;
+    for case in [
+        "ready", "geometry", "resize", "rename", "retype", "archive", "denied",
+    ] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        if case == "denied" {
+            fixture.write_global_config("[permissions.read]\n'history://search'='deny'\n");
+        }
+        let mut host = test_host(&fixture).await;
+        let original = host.session_id;
+        let dir = second_workspace(&fixture);
+        let target = saved(&host, &dir, "Other project", "test-model");
+        let marker = format!("@session:{}", target.id);
+        let _ = saved(&host, &host.runtime.workspace_root, &marker, "test-model");
+        host.state.composer.insert_str("keep this");
+        host.open_sessions();
+        host.state.handle_paste(&marker);
+        scope(&mut host).await;
+        assert!(host.state.choose_workspace(false).is_empty());
+        assert!(frame(&mut host, 112, 31).contains(&target.id.to_string()));
+        let mut effects = host.state.choose_workspace(false);
+        assert_eq!(effects.len(), 1, "{case}");
+        let repo = host.runtime.repository.clone();
+        match case {
+            "geometry" => host
+                .state
+                .check_lookup_screen(ratatui::layout::Size::new(30, 12)),
+            "resize" => {
+                host.handle_terminal_event(Event::Resize(100, 32)).await;
+            }
+            "rename" => {
+                repo.update_session_title(target.id, "Changed").unwrap();
+            }
+            "archive" => repo.set_session_archived(target.id, true).unwrap(),
+            "retype" => {
+                host_key_plain(&mut host, KeyCode::Backspace).await;
+                host.state.handle_paste(&marker[marker.len() - 1..]);
+            }
+            "ready" | "denied" => {}
+            _ => unreachable!(),
+        }
+        let _ = frame(&mut host, 112, 31);
+        host.execute_effect(effects.remove(0)).await;
+        if case == "ready" {
+            assert_eq!(host.session_id, target.id);
+            assert_eq!(
+                normalize_path(&host.runtime.workspace_root),
+                normalize_path(&dir)
+            );
+        } else {
+            assert_eq!(host.session_id, original, "{case}");
+            assert_eq!(host.state.composer.text(), "keep this", "{case}");
+        }
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

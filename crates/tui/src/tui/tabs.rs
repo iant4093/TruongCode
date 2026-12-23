@@ -16,6 +16,7 @@ use crate::cli::attachments::PendingFiles;
 
 const CLOSED_LIMIT: usize = 25;
 const FILTER_CHARS: usize = 256;
+const INVALID_QUERY: &str = "Use one plain line of up to 256 characters.";
 pub(super) const MAX_BOOKMARK_BYTES: usize = 256 * 1024;
 const VISIT_LIMIT: usize = 100;
 
@@ -273,6 +274,13 @@ impl Tab {
             updated: record.updated_at,
             seen: opencode_core::now_millis(),
         }
+    }
+
+    pub(super) fn current_mention(&self, record: &SessionRecord) -> bool {
+        self.parent.is_none()
+            && self.owns(record)
+            && self.updated == record.updated_at
+            && self.title == title_text(&record.title)
     }
 
     pub(super) fn owns(&self, record: &SessionRecord) -> bool {
@@ -564,6 +572,14 @@ impl Tabs {
     }
 
     fn filter(&self, query: &str, closed: bool) -> Vec<Uuid> {
+        if let Some(id) = super::sessions::literal_id(query) {
+            return self
+                .entries(closed)
+                .find(|tab| tab.id == id && !id.is_nil() && tab.parent.is_none())
+                .map(|tab| tab.id)
+                .into_iter()
+                .collect();
+        }
         let query = query.to_lowercase();
         self.entries(closed)
             .filter(|tab| {
@@ -708,6 +724,25 @@ impl AppState {
             );
             return Vec::new();
         }
+        if matches!(&self.overlay, Overlay::Tabs{query,..} if super::sessions::literal_id(query).is_some())
+            && matches!(
+                action,
+                TabAction::Select(_) | TabAction::Restore(_) | TabAction::Close(_)
+            )
+        {
+            if self.selected_mention_tab(&action).is_some() {
+                // Retain the row until the host can recheck its current identity.
+                let Some(ticket) = self.tab_lookup_ticket else {
+                    return Vec::new();
+                };
+                return vec![Effect::MentionTab {
+                    session,
+                    ticket,
+                    action,
+                }];
+            }
+            return Vec::new();
+        }
         if slash {
             self.composer.clear();
         }
@@ -716,8 +751,40 @@ impl AppState {
         vec![Effect::Tab { session, action }]
     }
 
+    pub(super) fn selected_mention_tab(&self, action: &TabAction) -> Option<&Tab> {
+        let Overlay::Tabs {
+            query,
+            closed,
+            painted: Some(painted),
+            matches,
+            selected,
+        } = &self.overlay
+        else {
+            return None;
+        };
+        let id = match action {
+            TabAction::Select(id) | TabAction::Close(id) if !closed => *id,
+            TabAction::Restore(id) if *closed => *id,
+            _ => return None,
+        };
+        if id.is_nil()
+            || *painted != id
+            || matches.get(*selected) != Some(&id)
+            || super::sessions::literal_id(query) != Some(id)
+        {
+            return None;
+        }
+        self.tabs
+            .entries(*closed)
+            .find(|tab| tab.id == id && tab.parent.is_none())
+    }
+
     pub(super) fn tab_command(&mut self, args: &str) -> Vec<Effect> {
         let args = args.trim();
+        if !super::sessions::plain_filter(args, FILTER_CHARS) {
+            self.push_notice(NoticeKind::Warning, INVALID_QUERY);
+            return Vec::new();
+        }
         let action = match args.to_ascii_lowercase().as_str() {
             "close" => {
                 let Some(id) = self.session_id else {
@@ -765,13 +832,13 @@ impl AppState {
         self.tab_request(action, true)
     }
 
-    pub(super) fn browse_tabs(&mut self, mut query: String, focus: Option<Uuid>, closed: bool) {
+    pub(super) fn browse_tabs(&mut self, query: String, focus: Option<Uuid>, closed: bool) {
         self.tab_link = None;
-        query = query
-            .chars()
-            .filter(|ch| !ch.is_control())
-            .take(FILTER_CHARS)
-            .collect();
+        self.tab_lookup_ticket = None;
+        if !super::sessions::plain_filter(&query, FILTER_CHARS) {
+            self.push_notice(NoticeKind::Warning, INVALID_QUERY);
+            return;
+        }
         let matches = self.tabs.filter(&query, closed);
         let selected = focus
             .and_then(|id| matches.iter().position(|&target| target == id))
@@ -786,6 +853,7 @@ impl AppState {
     }
 
     pub(super) fn edit_tab_query(&mut self, text: Option<&str>) {
+        self.tab_lookup_ticket = None;
         let Overlay::Tabs {
             closed,
             painted,
@@ -802,7 +870,14 @@ impl AppState {
             }
             Some(text) => {
                 let room = FILTER_CHARS.saturating_sub(query.chars().count());
-                query.extend(text.chars().filter(|c| !c.is_control()).take(room));
+                if !super::sessions::plain_filter(text, room) {
+                    *painted = None;
+                    matches.clear();
+                    *selected = 0;
+                    self.push_notice(NoticeKind::Warning, INVALID_QUERY);
+                    return;
+                }
+                query.push_str(text);
             }
         }
         *painted = None;

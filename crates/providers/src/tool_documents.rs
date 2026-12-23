@@ -36,7 +36,7 @@ pub(crate) fn check(
             }
             if row.role != Role::Tool
                 || *is_error
-                || name != "read_mcp_resource"
+                || !(name == "read_mcp_resource" || (name == "read" && documents.len() == 1))
                 || call_id.trim().is_empty()
                 || !provider.supports_tool_documents(&request.model_id)
                 || documents.len() > MAX_TURN_TOOL_DOCUMENTS - count
@@ -52,7 +52,8 @@ pub(crate) fn check(
                 || previous.session_id != row.session_id
                 || !previous.parts.iter().any(|p| {
                     matches!(p,
-                    MessagePart::ToolCall {call_id:id,name:tool,..} if id==call_id && tool==name)
+                    MessagePart::ToolCall {call_id:id,name:tool,arguments} if id==call_id && tool==name
+                        && (name!="read" || opencode_core::document::native_pdf_read(arguments)))
                 })
                 || previous
                     .parts

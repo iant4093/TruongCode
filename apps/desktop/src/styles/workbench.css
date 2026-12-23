@@ -24836,6 +24836,17 @@ html[data-resolved-scheme='light'] .browser-url-field.has-error {
   white-space: nowrap;
 }
 
+/* Keep a match in the displayed title visible even on a narrow transcript. */
+.session-find-bar + .workbench-scroll .session-link {
+  border-radius: 10px;
+}
+
+.session-find-bar + .workbench-scroll .session-link-label {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-overflow: clip;
+}
+
 .md-body .session-link {
   margin: 0 1px;
 }

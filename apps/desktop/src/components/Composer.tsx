@@ -194,10 +194,12 @@ import { describeError } from '../lib/format';
 import { goalCommand, isPrivateCommand, isPrivatePrefix, setupCommand, sideCommand } from '../lib/secretCommands';
 import { MAX_QUEUE_ITEMS, resolveComposerSubmitAction } from '../lib/followups';
 import { homeSessionTitle } from '../lib/home';
+import { SESSION_STATE_STORAGE_KEY } from '../lib/sessionState';
 import {
   isMentionableSessionId,
   sessionMentionMeta,
   sessionMentionTarget,
+  sessionQueryId,
 } from '../lib/sessionMentions';
 import {
   COMPOSER_QUOTE_PLACEHOLDER,
@@ -270,6 +272,7 @@ interface PopupChoice {
   kind: 'slash' | 'mention' | 'directory';
   start: number;
   end: number;
+  retiredSession?: string;
   /** Null after a refresh invalidates this choice, until a fresh gesture. */
   item: PopupItem | null;
 }
@@ -301,6 +304,7 @@ function ComposerImpl({
   files,
   skills,
   sessions,
+  sessionMentionCurrent,
   mode,
   agents = [],
   agent = 'build',
@@ -492,6 +496,7 @@ function ComposerImpl({
    * thread and archived/hidden/pending-delete threads are never passed.
    */
   sessions: readonly HomeSession[] | (() => readonly HomeSession[]);
+  sessionMentionCurrent?: (row: HomeSession) => boolean;
   /**
    * T65: loaded custom primary agents. Empty hides the composer agent picker
    * entirely (matching OpenCode with no custom agents); Build is implicit.
@@ -958,6 +963,7 @@ function ComposerImpl({
     [agents],
   );
   const mentioning = trigger?.kind === 'mention';
+  const exactSession = mentioning ? sessionQueryId(trigger.query) : null;
   const searchOwner = useMemo(() => ({}), [pasteOwner, historySignal]);
   const sample = useMemo(() => mentioning ? composerSample(workspacePath, files) : [], [mentioning, workspacePath, files]);
   // A literal # in an existing menu path wins over parsing a range. Such
@@ -970,18 +976,21 @@ function ComposerImpl({
     current: localContextEnabled && !local && !editingComment && !dictation.recording &&
       !attachmentBusy && !plusBusy && !preview && !plusOpen && !agentOpen && !accessOpen
       ? ownsDictation : undefined,
-    trigger: mentioning && !literal ? trigger : null,
+    trigger: mentioning && !literal && !exactSession ? trigger : null,
   });
   // After success the fresh query replaces the small menu sample. A removed
   // match must not be reintroduced by an older list or by a late response.
   const mentionFiles = fileSearch.paths ?? sample;
   // T44: only top-level sessions with a valid UUID can be one `@session:` token.
   // Archived/hidden/pending-delete/active filtering is done by App.
+  const retired = popupChoice?.retiredSession;
   const mentionSessions = useMemo(() => {
-    if (!mentioning) return [];
-    if (typeof sessions === 'function') return sessions();
-    return sessions.filter((session) => session.parent_id === null && isMentionableSessionId(session.id));
-  }, [mentioning, sessions]);
+    if (!mentioning || (exactSession && exactSession === sessionId)) return [];
+    const rows = typeof sessions === 'function' ? sessions() : sessions;
+    if (retired) return rows.filter(row => row.id !== retired);
+    if (exactSession || typeof sessions === 'function') return rows;
+    return rows.filter(row => row.parent_id === null && isMentionableSessionId(row.id));
+  }, [mentioning, sessions, exactSession, sessionId, retired]);
 
   const items = useMemo<PopupItem[]>(() => {
     if (trigger === null) return [];
@@ -995,7 +1004,7 @@ function ComposerImpl({
         command,
       }));
     }
-    const media = matchingAttachments(choices, trigger.query)
+    const media = exactSession ? [] : matchingAttachments(choices, trigger.query)
       .map((choice) => ({ kind: 'attachment' as const, choice }));
     return [...media, ...buildMentionItems(
       mentionFiles,
@@ -1011,7 +1020,7 @@ function ComposerImpl({
       mentionAgents,
       fileSearch.query ?? trigger.query,
     )];
-  }, [trigger, commands, mentionFiles, fileSearch.query, directories, choices, mentionSkills, mentionAgents, mentionSessions]);
+  }, [trigger, commands, mentionFiles, fileSearch.query, directories, choices, mentionSkills, mentionAgents, mentionSessions, exactSession]);
 
   // Sections are rendered whenever the popup can offer skills, agents or
   // sessions, so the `@` popup reads "Skills" / "Agents" / "Sessions" /
@@ -1047,6 +1056,27 @@ function ComposerImpl({
       setPopupChoice({ ...popupChoice, item: null });
     }
   }
+  function validateSession(row: HomeSession) {
+    if (!trigger) return false;
+    if (!sessionMentionCurrent || sessionMentionCurrent(row)) return true;
+    setPopupChoice({
+      owner: pasteOwner, historySignal, value, item: null, retiredSession: row.id,
+      kind: trigger.kind, start: trigger.start, end: trigger.end,
+    });
+    return false;
+  }
+  // Bind even the default exact hit to the identity that was displayed.
+  // A different window may hide the chat without updating this inventory.
+  useLayoutEffect(() => {
+    const row = items[0];
+    if (!exactSession || row?.kind !== 'session' || !validateSession(row.session)) return;
+    if (!popupChoice) highlight(0);
+    const check = (event: StorageEvent) => {
+      if (event.key === null || event.key === SESSION_STATE_STORAGE_KEY) validateSession(row.session);
+    };
+    window.addEventListener('storage', check);
+    return () => window.removeEventListener('storage', check);
+  }, [exactSession, popupChoice, items, sessionMentionCurrent]);
   function highlight(index: number) {
     const item = items[index];
     if (!trigger || !item || (popupChoice && active === index)) return;
@@ -1060,8 +1090,9 @@ function ComposerImpl({
   const invalidRange = mentioning && !items.length && hash > 0 && contextEnabled && isTauri() &&
     trigger.query.length <= 528 && !workspaceMention(trigger.query) &&
     !!composerFileQuery(workspacePath, trigger.query.slice(0, hash));
-  const unresolvedFile = invalidRange || (!items.length && fileSearch.incomplete);
-  const mentionEmpty = !invalidRange && !changedChoice && !fileSearch.hint && mentioning && items.length === 0;
+  const missingSession = !!exactSession && !items.length;
+  const unresolvedMention = missingSession || invalidRange || (!items.length && fileSearch.incomplete);
+  const mentionEmpty = !missingSession && !invalidRange && !changedChoice && !fileSearch.hint && mentioning && items.length === 0;
   const popupOpen = trigger !== null && (items.length > 0 || mentioning || changedChoice);
   const choice = items[active];
   const reviewPath = choice?.kind === 'file' && !choice.path.includes('#') && fileSearch.review &&
@@ -1074,6 +1105,7 @@ function ComposerImpl({
   const changeHint = changedChoice && !checkingChoice
     ? items.length ? 'Suggestions changed. Choose again or press Esc to dismiss.'
       : 'Suggestion unavailable. Edit the prompt or press Esc to dismiss.'
+    : missingSession ? 'Session unavailable. Press Esc to keep the token as text.'
     : invalidRange ? 'Use #7, #7-12 or #7- for up to 200 lines. Press Esc to keep plain text.' : fileSearch.hint;
   const [historySearch, setHistorySearch] = useState<{
     source: PromptHistorySource; entries: string[]; signal: number;
@@ -1404,7 +1436,7 @@ function ComposerImpl({
     // A slash menu can remain visible when the command is selected in the
     // native field. Editing that selection must never launch the command.
     if (!item || trigger === null || !field || field.value !== value ||
-        field.selectionStart !== field.selectionEnd) return;
+        field.selectionStart !== field.selectionEnd || (item.kind === 'session' && !validateSession(item.session))) return;
     if (item.kind === 'attachment') {
       mentionAttachment(item.choice, true);
       return;
@@ -2361,7 +2393,7 @@ function ComposerImpl({
     const selectedDirectory = hasSelection && submitting && directoryArgument(value) !== undefined;
     // A vanished row must not turn the same keystroke into a send, queue,
     // steer or history recall. Require a new choice, an edit or Escape.
-    const guarded = changedChoice || unresolvedFile || editingSelection;
+    const guarded = changedChoice || unresolvedMention || editingSelection;
     const accepts = submitting || (event.key === 'Tab' && !event.shiftKey);
     if (selectedDirectory || (guarded && (accepts || (step && (!items.length || event.repeat))))) {
       event.preventDefault();
@@ -2723,6 +2755,7 @@ function ComposerImpl({
           aria-label={
             completingDirectory ? 'Workspace directories' : trigger?.kind === 'slash'
               ? 'Slash commands'
+              : exactSession ? 'Mention session'
               : choices.length > 0 ? 'Mention attachments and workspace context'
               : showMentionSections
                 ? mentionAgents.length > 0

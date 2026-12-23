@@ -969,15 +969,30 @@ impl Host {
             return true;
         }
         match &self.state.overlay {
+            Overlay::Sessions { query, action, .. }
+                if action.is_browse() && super::sessions::literal_id(query).is_some() =>
+            {
+                self.state
+                    .local_scope
+                    .as_ref()
+                    .is_some_and(|view| view.painted.is_none())
+                    && self.state.selected_session_record().is_some()
+            }
+            Overlay::Workspaces(menu)
+                if menu.list.is_chats() && super::sessions::literal_id(&menu.query).is_some() =>
+            {
+                menu.visible_chat.is_none() && menu.selection().is_some()
+            }
             Overlay::Tabs {
                 matches,
                 selected,
-                closed: false,
+                closed,
+                query,
                 painted: None,
-                ..
-            } => matches
-                .get(*selected)
-                .is_some_and(|id| *id != self.session_id),
+            } => matches.get(*selected).is_some_and(|id| {
+                (!closed && *id != self.session_id)
+                    || super::sessions::literal_id(query) == Some(*id)
+            }),
             Overlay::Fast(review) => !review.visible,
             Overlay::PendingSteers(menu) => menu.screen.is_none(),
             Overlay::Media(menu) if menu.removing() => !menu.confirmation_visible,
@@ -1209,6 +1224,9 @@ impl Host {
                                 if link.screen!=Some(terminal.size()?) {
                                     link.screen=None;
                                 }
+                            }
+                            if self.state.lookup_screen.is_some(){
+                                self.state.check_lookup_screen(terminal.size()?);
                             }
                             if let Some(receipt)=self.state.tab_mention.as_ref() {
                                 if receipt.screen!=terminal.size()? {
@@ -1602,6 +1620,40 @@ impl Host {
                 })
     }
 
+    fn permits_mention(&self, id: Uuid) -> bool {
+        let access = super::saved_search::scan::Access {
+            base: self.runtime.permission_requester.clone(),
+            agent: self.runner.config().permission_requester.clone(),
+        };
+        !id.is_nil()
+            && self.state.active_agent == self.active_agent
+            && self.state.model_id == self.runner.config().model.id
+            && self.owns_tool_output()
+            && self.directory_policy_current()
+            && access.permits(id)
+    }
+
+    fn mention_tab_current(&self, session: Uuid, action: &super::state::TabAction) -> bool {
+        let Some(tab) = self.state.selected_mention_tab(action) else {
+            return false;
+        };
+        let repo = &self.runtime.repository;
+        if session != self.session_id
+            || !self.permits_mention(tab.id)
+            || self.live_tabs.contains_key(&tab.id)
+        {
+            return false;
+        }
+        let Ok(Some(row)) = repo.get_session(tab.id) else {
+            return false;
+        };
+        row.workspace_path == self.runtime.workspace_key
+            && tab.current_mention(&row)
+            && repo
+                .unarchived_session_owners(&[row.id], false)
+                .is_ok_and(|owners| owners == [(row.id, row.workspace_path, row.created_at)])
+    }
+
     fn inspect_tool_output(&mut self, source: super::tool_output::Source) {
         use super::tool_output::{Menu, STALE};
         let review = (|| {
@@ -1644,9 +1696,10 @@ impl Host {
             self.state.tab_mention = None;
             if let Some(link) = &mut self.state.tab_link {
                 link.screen = None;
-                if let Overlay::Tabs { painted, .. } = &mut self.state.overlay {
-                    *painted = None;
-                }
+            }
+            self.state.tab_lookup_ticket = None;
+            if let Overlay::Tabs { painted, .. } = &mut self.state.overlay {
+                *painted = None;
             }
         }
         if matches!(event, Event::Resize(_, _) | Event::FocusLost) {
@@ -2442,6 +2495,28 @@ impl Host {
                 self.fork_picker_action(session, action).await
             }
             Effect::Tab { session, action } => self.tab_action(session, action).await,
+            Effect::MentionTab {
+                session,
+                ticket,
+                action,
+            } => {
+                if Some(ticket) != self.state.tab_lookup_ticket {
+                    return;
+                }
+                self.state.tab_lookup_ticket = None;
+                if !self.mention_tab_current(session, &action) {
+                    if let Overlay::Tabs { painted, .. } = &mut self.state.overlay {
+                        *painted = None;
+                    }
+                    self.state.push_notice(
+                        NoticeKind::Warning,
+                        "Chat unavailable or changed. Refresh tabs with F5.",
+                    );
+                    return;
+                }
+                self.state.close_overlay();
+                self.tab_action(session, action).await;
+            }
             Effect::Lineage { session, ticket } => {
                 Box::pin(self.lineage_action(session, ticket)).await;
             }
@@ -2689,9 +2764,35 @@ impl Host {
             Effect::OpenSessions => self.open_sessions(),
             Effect::SessionScope { session, all } => self.change_session_scope(session, all),
             Effect::OpenScopedSession { ticket, id } => {
+                if let Overlay::Workspaces(menu) = &self.state.overlay {
+                    let Some(target) = menu.lookup_target(ticket, id) else {
+                        return;
+                    };
+                    if !self.state.can_change_session_scope() || !self.permits_mention(id) {
+                        self.state.close_overlay();
+                        self.state
+                            .push_notice(NoticeKind::Warning, "Chat unavailable or changed.");
+                        return;
+                    }
+                    let session = menu.session;
+                    self.state.close_overlay();
+                    let action = super::workspace::WorkspaceAction::Switch(target);
+                    Box::pin(self.workspace_action(session, action)).await;
+                    return;
+                }
+                let literal = match &self.state.overlay {
+                    Overlay::Sessions { query, .. } => super::sessions::literal_id(query),
+                    _ => return,
+                };
+                if literal.is_some_and(|target| target != id || !self.permits_mention(id)) {
+                    self.state.invalidate_local_scope();
+                    self.state
+                        .push_notice(NoticeKind::Warning, "Chat unavailable or changed.");
+                    return;
+                }
                 Box::pin(self.open_scoped_session(ticket, id)).await
             }
-            Effect::FindSession { session, id } => {
+            Effect::FindSession { session, id } | Effect::FindMention { session, id } => {
                 if self.session_id != session
                     || self.state.session_id != Some(session)
                     || !self.state.tab_idle()
@@ -2702,6 +2803,10 @@ impl Host {
                     return;
                 }
                 self.open_sessions();
+                if matches!(effect, Effect::FindMention { .. }) {
+                    self.state.paste_session_filter(&format!("@session:{id}"));
+                    return;
+                }
                 if let Overlay::Sessions {
                     sessions,
                     matches,

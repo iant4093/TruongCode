@@ -93,6 +93,9 @@ impl Pins {
                     .collect();
             }
         }
+        if crate::tui::sessions::literal_id(query).is_some_and(|id| archived.contains(&id)) {
+            return Vec::new();
+        }
         let mut order = filter_session_indices(sessions, query);
         if !self.rank.is_empty() {
             order.sort_by_key(|&index| {

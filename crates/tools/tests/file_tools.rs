@@ -5605,3 +5605,132 @@ async fn read_directory_skips_special_files_and_keeps_control_names_on_one_row()
     assert_eq!(output.content, "a�b\nsub/\n");
     assert_eq!(output.metadata["total_entries"], 2);
 }
+
+#[tokio::test]
+async fn native_pdf_read_delivers_a_scan_on_the_guarded_handle_without_persisting_its_bytes() {
+    let bytes = PdfFixture::new()
+        .raw_page(b"0 0 1 RG 72 72 200 100 re S")
+        .build();
+    let read = ReadTool::for_agent();
+    for mode in [AgentMode::Build, AgentMode::Plan, AgentMode::Explore] {
+        let h = Harness::new(mode);
+        let file = h.write_fixture("scan.pdf", &bytes);
+        let out = read
+            .execute(json!({"path":"scan.pdf","native_pdf":true}), &h.ctx)
+            .await
+            .unwrap();
+        assert_eq!(out.documents.len(), 1);
+        let file_input = &out.documents[0];
+        assert_eq!(file_input.media_type, "application/pdf");
+        assert!(file_input.name.is_none());
+        assert_eq!(
+            opencode_core::decode_base64(&file_input.data).unwrap(),
+            bytes
+        );
+        assert_eq!(out.metadata["pages"], 1);
+        assert!(out.content.contains("1 page"));
+        assert!(!out.content.contains("scan.pdf"));
+        assert!(!serde_json::to_string(&out).unwrap().contains("JVBERi0"));
+        assert_eq!(
+            h.permissions.requests(),
+            [(PermissionAction::Read, normalize_path(&file))]
+        );
+        let preview = h.permissions.previews.lock().unwrap()[0].clone().unwrap();
+        assert!(preview.contains("entire PDF") && preview.contains("metadata"));
+        assert!(h.tracker.get(&file).is_none());
+        assert!(h.snapshots.calls().is_empty());
+        assert!(expect_invalid_input(
+            read.execute(json!({"path":"scan.pdf"}), &h.ctx)
+                .await
+                .unwrap_err()
+        )
+        .contains("No extractable text"));
+    }
+}
+
+#[tokio::test]
+async fn native_pdf_read_never_upgrades_a_page_request_or_bypasses_permission_and_containment() {
+    let h = Harness::new(AgentMode::Build);
+    let read = ReadTool::for_agent();
+    let bytes = PdfFixture::new().text_page(&["keep this private"]).build();
+    h.write_fixture("protected.pdf", &bytes);
+    for property in ["pages", "page_char", "offset", "limit", "column", "query"] {
+        let mut args = json!({"path":"protected.pdf","native_pdf":true});
+        args[property] = if property == "pages" {
+            json!("1")
+        } else {
+            json!(1)
+        };
+        assert!(read.execute(args, &h.ctx).await.is_err(), "{property}");
+    }
+    let outside = tempfile::tempdir().unwrap();
+    let external = outside.path().join("outside.pdf");
+    std::fs::write(&external, &bytes).unwrap();
+    assert!(read
+        .execute(json!({"path":external,"native_pdf":true}), &h.ctx)
+        .await
+        .is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&external, h.root().join("linked.pdf")).unwrap();
+        assert!(read
+            .execute(json!({"path":"linked.pdf","native_pdf":true}), &h.ctx)
+            .await
+            .is_err());
+    }
+    assert!(h.permissions.requests().is_empty());
+    h.permissions.deny_target_containing("protected.pdf");
+    let denied = read
+        .execute(json!({"path":"protected.pdf","native_pdf":true}), &h.ctx)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        denied,
+        ToolError::PermissionDenied {
+            action: PermissionAction::Read,
+            ..
+        }
+    ));
+    h.write_fixture("other.pdf", &bytes);
+    h.ctx.cancel.cancel();
+    assert!(matches!(
+        read.execute(json!({"path":"other.pdf","native_pdf":true}), &h.ctx)
+            .await,
+        Err(ToolError::Cancelled)
+    ));
+}
+
+#[tokio::test]
+async fn native_pdf_read_checks_size_page_count_and_content_without_a_binary_fallback() {
+    use opencode_core::document::MAX_TOOL_DOCUMENT_BYTES;
+    let h = Harness::new(AgentMode::Build);
+    let read = ReadTool::for_agent();
+    let mut many = PdfFixture::new();
+    for _ in 0..201 {
+        many = many.raw_page(b"0 0 1 RG 72 72 200 100 re S");
+    }
+    let ordinary = PdfFixture::new().text_page(&["hello"]);
+    let args = json!({"path":"read.pdf","native_pdf":true});
+    for invalid in [
+        opencode_core::decode_base64(PDF_ENCRYPTED_USER_B64).unwrap(),
+        opencode_core::decode_base64(PDF_ENCRYPTED_OWNER_B64).unwrap(),
+        PdfFixture::new().build(),
+        many.build(),
+        b"%PDF-1.7\nmalformed\n%%EOF".to_vec(),
+        b"plain".to_vec(),
+        b"\x89PNG\r\n\x1a\n".to_vec(),
+        pdf_at_exact_size(&ordinary, MAX_TOOL_DOCUMENT_BYTES + 1),
+    ] {
+        h.write_fixture("read.pdf", &invalid);
+        let err = read.execute(args.clone(), &h.ctx).await.unwrap_err();
+        assert!(matches!(err, ToolError::InvalidInput(_)), "{err}");
+        assert!(!err.to_string().contains("JVBERi0"));
+    }
+    let exact = pdf_at_exact_size(&ordinary, MAX_TOOL_DOCUMENT_BYTES);
+    h.write_fixture("read.pdf", &exact);
+    let out = read.execute(args, &h.ctx).await.unwrap();
+    assert_eq!(
+        opencode_core::decode_base64(&out.documents[0].data).unwrap(),
+        exact
+    );
+}

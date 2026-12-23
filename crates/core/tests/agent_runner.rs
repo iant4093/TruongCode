@@ -6335,3 +6335,106 @@ async fn resource_pdf_budget_counts_decoded_bytes_across_calls_and_estimates_onl
     assert_eq!(counts, [0, 2000]);
     assert_eq!(step_finished(h.events())[1].usage.input_tokens, 80);
 }
+
+#[tokio::test]
+async fn native_pdf_read_requires_explicit_unpaginated_args_and_checks_the_route_before_dispatch() {
+    let whole = json!({"path":"drawing.pdf","native_pdf":true});
+    for (args, direct, called, attached) in [
+        (whole.clone(), true, true, true),
+        (whole, false, false, false),
+        (json!({"path":"drawing.pdf"}), true, true, false),
+        (
+            json!({"path":"drawing.pdf","native_pdf":false}),
+            true,
+            true,
+            false,
+        ),
+        (
+            json!({"path":"drawing.pdf","native_pdf":true,"pages":"1"}),
+            true,
+            false,
+            false,
+        ),
+        (
+            json!({"path":"drawing.pdf","native_pdf":true,"offset":2}),
+            true,
+            false,
+            false,
+        ),
+        (
+            json!({"path":"history://search","native_pdf":true}),
+            true,
+            false,
+            false,
+        ),
+        (
+            json!({"path":"output://123","native_pdf":true}),
+            true,
+            false,
+            false,
+        ),
+    ] {
+        let mut output = ToolOutput::text("read");
+        output.documents.push(tool_pdf(b"%PDF-1.7\nprivate\n%%EOF"));
+        let (read, calls) = mock_tool_with_output("read", true, vec![], output);
+        let mut model = live_pdf_model();
+        if !direct {
+            model.id = "proxy".into();
+        }
+        let mut h = harness(
+            Options::new(vec![
+                Script::ok(vec![
+                    call_start("r", "read"),
+                    call_args("r", &args.to_string()),
+                    done(),
+                ]),
+                Script::ok(vec![text("done"), done()]),
+            ])
+            .with_model(model)
+            .with_tools(vec![read]),
+        );
+        h.run("read").await.unwrap();
+        assert_eq!(calls.lock().unwrap().len(), usize::from(called), "{args}");
+        let requests = h.requests();
+        let result = requests[1].messages.last().unwrap();
+        assert_eq!(tool_result_of(result).3, !called);
+        assert_eq!(
+            live_pdfs(&requests[1].messages).len(),
+            usize::from(attached)
+        );
+        assert!(live_pdfs(&h.messages()).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn native_pdf_read_rejects_multiple_files_even_when_each_is_valid() {
+    let mut output = ToolOutput::text("read");
+    output.documents = vec![
+        tool_pdf(b"%PDF-1.7\none\n%%EOF"),
+        tool_pdf(b"%PDF-1.7\ntwo\n%%EOF"),
+    ];
+    let (read, calls) = mock_tool_with_output("read", true, vec![], output);
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("a", "read"),
+                call_args(
+                    "a",
+                    &json!({"path":"one.pdf","native_pdf":true}).to_string(),
+                ),
+                done(),
+            ]),
+            Script::ok(vec![text("done"), done()]),
+        ])
+        .with_model(live_pdf_model())
+        .with_tools(vec![read]),
+    );
+    h.run("read").await.unwrap();
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    let requests = h.requests();
+    assert!(live_pdfs(&requests[1].messages).is_empty());
+    assert!(tool_result_of(requests[1].messages.last().unwrap())
+        .2
+        .contains("exactly one PDF"));
+    assert!(live_pdfs(&h.messages()).is_empty());
+}

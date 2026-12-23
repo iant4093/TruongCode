@@ -1086,3 +1086,128 @@ async fn cli_json_mcp_pdf_on_a_custom_endpoint_is_text_only_even_with_a_native_c
     assert!(paired);
     h.shutdown().await;
 }
+
+fn drawing_pdf() -> Vec<u8> {
+    let mut bytes = b"%PDF-1.7\n".to_vec();
+    let mut xref = "xref\n0 5\n0000000000 65535 f \n".to_owned();
+    let graphic = "25 40 50 60 re S\n";
+    let stream = format!(
+        "<< /Length {} >>\nstream\n{graphic}endstream",
+        graphic.len()
+    );
+    for (i, body) in [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+        "<< /Type /Page /MediaBox [0 0 200 200] /Parent 2 0 R /Resources << >> /Contents 4 0 R >>",
+        stream.as_str(),
+    ]
+    .iter()
+    .enumerate()
+    {
+        xref.push_str(&format!("{:010} 00000 n \n", bytes.len()));
+        bytes.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+    }
+    let offset = bytes.len();
+    bytes.extend_from_slice(
+        format!("{xref}trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{offset}\n%%EOF\n")
+            .as_bytes(),
+    );
+    bytes
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_pdf_read_schema_follows_the_runtime_model_and_sends_the_verified_scan_without_saving(
+) {
+    use opencode_core::{
+        CompletionRequest, MessagePart, Provider, ProviderError, ProviderStream, Role, StreamChunk,
+    };
+    use std::sync::Arc;
+    struct Reader {
+        origin: Arc<dyn Provider>,
+        accepts: bool,
+    }
+    #[async_trait::async_trait]
+    impl Provider for Reader {
+        fn name(&self) -> &str {
+            "scan-receiver-test"
+        }
+        fn supports_tool_documents(&self, model: &str) -> bool {
+            self.accepts && model == TEST_MODEL
+        }
+        async fn stream(
+            &self,
+            request: CompletionRequest,
+        ) -> Result<ProviderStream, ProviderError> {
+            if let Some(def) = request.tools.iter().find(|def| def.name == "read") {
+                assert_eq!(
+                    def.parameters["properties"].get("native_pdf").is_some(),
+                    self.accepts
+                );
+            }
+            if let Some(message) = request.messages.last().filter(|m| m.role == Role::Tool) {
+                let [MessagePart::ToolResult {
+                    call_id,
+                    documents,
+                    output,
+                    is_error,
+                    ..
+                }] = message.parts.as_slice()
+                else {
+                    panic!("missing scan")
+                };
+                assert_eq!(call_id, "read-drawing");
+                assert_ne!(*is_error, self.accepts, "{output}");
+                if self.accepts {
+                    assert_eq!(documents.len(), 1);
+                    assert_eq!(
+                        opencode_core::decode_base64(&documents[0].data).unwrap(),
+                        drawing_pdf()
+                    );
+                    assert_eq!(documents[0].name.as_deref(), Some("resource.pdf"));
+                    assert!(output.contains("1 page"));
+                } else {
+                    assert!(documents.is_empty());
+                }
+                assert_no_pdf(output);
+                return Ok(Box::pin(futures::stream::iter([
+                    Ok(StreamChunk::TextDelta("scan route checked".into())),
+                    Ok(StreamChunk::Done {
+                        stop_reason: "end_turn".into(),
+                    }),
+                ])));
+            }
+            self.origin.stream(request).await
+        }
+    }
+    for accepts in [false, true] {
+        let mut lines = vec![tool_use_turn(
+            "read-drawing",
+            "read",
+            &json!({"path":"drawing.pdf","native_pdf":true}),
+        )];
+        lines.extend(filler_turns());
+        let mut h = harness("plain", AgentMode::Plan, lines).await;
+        let runtime = &mut h.runtime;
+        std::fs::write(runtime.workspace_root.join("drawing.pdf"), drawing_pdf()).unwrap();
+        runtime.model.input_media = Some(opencode_core::InputMedia {
+            pdf: Some(opencode_core::PdfInput::Native),
+            ..Default::default()
+        });
+        runtime.provider = Arc::new(Reader {
+            origin: runtime.provider.clone(),
+            accepts,
+        });
+        let session = runtime.create_session().unwrap();
+        let turn = runtime
+            .runner_for_agent_with_model(&session, None, true)
+            .run_turn("inspect drawing")
+            .await
+            .unwrap();
+        assert_eq!(turn.final_text.as_deref(), Some("scan route checked"));
+        let messages = runtime.repository.load_messages(session.id).unwrap();
+        let saved = serde_json::to_string(&messages).unwrap();
+        assert_no_pdf(&saved);
+        assert_eq!(saved.contains("this turn only"), accepts);
+        h.shutdown().await;
+    }
+}

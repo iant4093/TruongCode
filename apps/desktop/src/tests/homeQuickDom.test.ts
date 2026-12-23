@@ -251,3 +251,24 @@ describe('Home title matches', () => {
     expect(input()).toBeNull();
   });
 });
+
+it('rejects exact mention title impostors while retaining intentional visible notes', async () => {
+  const token = '@session:' + other.id;
+  const copied = { ...rows[2]!, title: token };
+  const descriptive = { ...rows[3]!, title: 'Discuss ' + token };
+  const sampled = { ...overview, sessions: [first, other, copied, descriptive] };
+  await render({ overview: sampled, hiddenIds: [other.id] });
+  await type(token);
+  expect(choices()).toHaveLength(1);
+  expect(choices()[0]?.textContent).toContain(descriptive.title);
+  expect(active()).toBeNull();
+  expect(key('ArrowDown')).toBe(true);
+  expect(key('Enter')).toBe(true);
+  expect(pick).toHaveBeenCalledExactlyOnceWith(descriptive);
+  await render({ overview: sampled });
+  await type(' ');
+  await type(token);
+  expect(choices()).toHaveLength(2);
+  expect(choices()[0]?.textContent).toContain(other.title);
+  expect(choices()[1]?.textContent).toContain(descriptive.title);
+});

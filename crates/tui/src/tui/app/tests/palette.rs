@@ -527,3 +527,37 @@ async fn palette_stash_rechecks_draft_file_batch_latest_entry_workspace_and_owne
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn session_literal_palette_looks_up_only_the_indicated_chat_and_never_an_id_like_title() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let current = host.session_id;
+    let target = saved_session(&host, "Real chat", None);
+    let marker = format!("@session:{}", target.id);
+    let impostor = saved_session(&host, &marker, None);
+    host.state.composer.insert_str("my draft");
+    search(&mut host, &marker).await;
+    assert_eq!(
+        menu(&host).rows.len(),
+        1,
+        "exact marker must offer Find session by ID"
+    );
+    assert!(fork_picker::draw(&mut host, 106, 28).contains("Find session by ID"));
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(matches!(&host.state.overlay, Overlay::Sessions {query,..} if query==&marker));
+    assert_eq!(host.state.selected_session_record().unwrap().id, target.id);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(
+        host.session_id, current,
+        "typeahead must not activate the lookup"
+    );
+    let frame = fork_picker::draw(&mut host, 106, 28);
+    assert!(frame.contains("Real chat") && frame.contains(&target.id.to_string()));
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, target.id);
+    assert_ne!(host.session_id, impostor.id);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

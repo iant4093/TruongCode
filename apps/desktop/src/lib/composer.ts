@@ -18,6 +18,7 @@ import {
   MAX_SESSION_ITEMS,
   filterMentionSessions,
   isMentionableSessionId,
+  sessionQueryId,
 } from './sessionMentions';
 
 export { MAX_SESSION_ITEMS };
@@ -450,6 +451,9 @@ export function buildMentionItems(
   const agentLimit = limits.agents ?? MAX_AGENT_ITEMS;
   const sessionLimit = limits.sessions ?? MAX_SESSION_ITEMS;
   const fileLimit = limits.files ?? MAX_COMPOSER_ITEMS;
+  if (sessionQueryId(query)) {
+    return filterMentionSessions(sessions, query, sessionLimit).map(session => ({ kind: 'session', session }));
+  }
   const mentionable = skills.filter((skill) => isMentionableSkillId(skill.id));
   const skillItems: MentionItem[] = filterSkills(mentionable, query, skillLimit).map((skill) => ({
     kind: 'skill' as const,

@@ -3,6 +3,7 @@
 // Only the active query owns this cache. Closing Find releases all of it.
 import { findSnippet } from './find';
 import { findAnchor, findHitPosition, type FindAnchor } from './findAnchor';
+import { sessionChipText } from './sessionChip';
 import { compileLiteralSearch } from './textSearch';
 
 export interface FindOverlayRect {
@@ -61,10 +62,10 @@ const INLINE = new Set([
 ]);
 
 interface Piece { node: Text; from: number }
-type Matches = { pieces: Piece[]; text: string; offsets: number[]; first: number };
+type Matches = { pieces: Piece[]; text: string; offsets: number[]; first: number; chip?: HTMLButtonElement };
 type Index = { root: HTMLElement; blocks: Matches[]; total: number };
 
-function walkRuns(root: HTMLElement, visit: (pieces: Piece[], text: string) => void) {
+function walkRuns(root: HTMLElement, visit: (pieces: Piece[], text: string, chip?: HTMLButtonElement) => void) {
   let pieces: Piece[] = [];
   let text = '';
   const flush = () => {
@@ -93,6 +94,12 @@ function walkRuns(root: HTMLElement, visit: (pieces: Piece[], text: string) => v
     if (element !== root) {
       if (element.matches(SKIP_SELECTOR) || element.style?.display === 'none' || element.style?.visibility === 'hidden') {
         flush();
+        // One renderer-owned text run. Never descend into controls or
+        // join a title to the prose on either side of the token.
+        if (element instanceof HTMLButtonElement) {
+          const label = sessionChipText(element);
+          if (label) visit([{ node: label, from: 0 }], label.data, element);
+        }
         continue;
       }
       if (!INLINE.has(element.tagName)) {
@@ -108,6 +115,27 @@ function walkRuns(root: HTMLElement, visit: (pieces: Piece[], text: string) => v
     for (let child = element.lastChild; child; child = child.previousSibling) stack.push(child);
   }
   flush();
+}
+
+// Only measure chips matching this query. A transcript can be offscreen
+// and still searchable, but a concealed or clipped title must not surface.
+function visibleTitle(node: Text) {
+  const span = node.parentElement!;
+  if (span.checkVisibility) {
+    if (!span.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
+  } else {
+    for (let el: HTMLElement | null = span; el; el = el.parentElement) {
+      const style = getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+    }
+  }
+  const box = span.getBoundingClientRect();
+  if (!box.width || !box.height) return false;
+  const range = node.ownerDocument.createRange();
+  range.selectNodeContents(node);
+  const text = range.getBoundingClientRect?.();
+  return !!text && text.width > 0 && text.height > 0 && text.left >= box.left && text.right <= box.right &&
+    text.top >= box.top && text.bottom <= box.bottom;
 }
 
 function pieceAt(pieces: Piece[], offset: number): Piece {
@@ -165,7 +193,8 @@ function previewPage({ blocks, total }: Index, first: number) {
   if (!Number.isSafeInteger(first) || first < 0 || first >= total) return [];
   const rows: FindPreview[] = [];
   for (let index = first; index < Math.min(total, first + FIND_PREVIEW_LIMIT); index++) {
-    const { pieces, offsets, text, first: base } = blockAt(blocks, index);
+    const { pieces, offsets, text, first: base, chip } = blockAt(blocks, index);
+    if (chip && sessionChipText(chip) !== pieces[0]!.node) return [];
     const offset = (index - base) * 2;
     const start = offsets[offset]!;
     const source = sourceFor(pieceAt(pieces, start).node);
@@ -213,7 +242,7 @@ export function createTranscriptScanner(query: string) {
   function collect(root: HTMLElement): Index {
     const blocks: Matches[] = [];
     let total = 0;
-    walkRuns(root, (pieces, text) => {
+    walkRuns(root, (pieces, text, chip) => {
       const first = pieces[0]!.node;
       let cached = cache.get(first);
       if (!cached || cached.text !== text) {
@@ -222,8 +251,8 @@ export function createTranscriptScanner(query: string) {
         cached = { text, offsets };
         cache.set(first, cached);
       }
-      if (!cached.offsets.length) return;
-      blocks.push({ pieces, text, offsets: cached.offsets, first: total });
+      if (!cached.offsets.length || (chip && !visibleTitle(first))) return;
+      blocks.push({ pieces, text, offsets: cached.offsets, first: total, chip });
       total += cached.offsets.length / 2;
     });
     return { root, blocks, total };

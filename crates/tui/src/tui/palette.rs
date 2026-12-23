@@ -468,6 +468,21 @@ impl AppState {
     }
 
     fn filter_palette(&mut self) {
+        let Overlay::Palette(menu) = &mut self.overlay else {
+            return;
+        };
+        if let Some(id) = super::sessions::literal_id(&menu.query) {
+            menu.rows = vec![Row::new(
+                Action::Locate(id),
+                "Find session by ID",
+                "Session",
+                "",
+            )];
+            menu.selected = 0;
+            menu.invalid = false;
+            menu.limited = false;
+            return;
+        }
         let Overlay::Palette(menu) = &self.overlay else {
             return;
         };
@@ -797,6 +812,15 @@ impl AppState {
             );
             return Vec::new();
         }
+        let literal = super::sessions::literal_id(&menu.query);
+        if literal.is_some_and(|id| row.action != Action::Locate(id)) {
+            return Vec::new();
+        }
+        if let Action::Locate(id) = row.action {
+            if literal.or_else(|| Uuid::parse_str(menu.query.trim()).ok()) != Some(id) {
+                return Vec::new();
+            }
+        }
         let row = row.clone();
         let session = menu.session;
         self.close_overlay();
@@ -904,6 +928,9 @@ impl AppState {
             },
             Action::Debug(target) => return self.open_debug(target, false),
             Action::Setting(selected) => self.overlay = Overlay::Transcript { selected },
+            Action::Locate(id) if literal.is_some() => {
+                return vec![Effect::FindMention { session, id }]
+            }
             Action::Locate(id) => return vec![Effect::FindSession { session, id }],
             Action::McpPrompts => self.open_mcp_prompts(None),
             Action::OpenChats => {

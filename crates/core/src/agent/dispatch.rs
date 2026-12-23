@@ -256,6 +256,15 @@ impl AgentRunner {
         };
 
         let args = call.argument_value();
+        let native_pdf = call.name == "read"
+            && args.get("native_pdf").and_then(serde_json::Value::as_bool) == Some(true);
+        if native_pdf
+            && (!crate::document::native_pdf_read(&args)
+                || !super::tool_documents::supported(&self.config))
+        {
+            return self.error_outcome(call,
+                "This read cannot send a whole PDF. Native PDFs require a supported direct model and only path and native_pdf. Omit native_pdf for text extraction.".into());
+        }
         if call.name == "cd" && directory.multiple_changes {
             return self.error_outcome(
                 call,
@@ -338,7 +347,11 @@ impl AgentRunner {
                         truncated: truncated.truncated || output.truncated,
                         diff: output.diff,
                         images: sanitized_images.images,
-                        documents: output.documents,
+                        documents: if call.name == "read_mcp_resource" || native_pdf {
+                            output.documents
+                        } else {
+                            Vec::new()
+                        },
                         cancelled: false,
                     },
                     Err(error) => self.error_outcome(

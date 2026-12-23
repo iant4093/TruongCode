@@ -113,6 +113,7 @@ pub struct WorkspaceMenu {
     pub(super) review: Option<Box<MoveReview>>,
     pub(super) checkout: Option<Box<super::checkout::Form>>,
     pub(super) visible_chat: Option<Uuid>,
+    pub(super) lookup_ticket: Option<Uuid>,
     pub(super) scope_error: Option<&'static str>,
     // Captures the exact destination and its displayed session metadata.
     pub(super) visible_folder: Option<Box<WorkspaceRow>>,
@@ -151,6 +152,7 @@ impl WorkspaceMenu {
             review: None,
             checkout: None,
             visible_chat: None,
+            lookup_ticket: None,
             scope_error: None,
             visible_folder: None,
             projects: None,
@@ -192,8 +194,23 @@ impl WorkspaceMenu {
             .and_then(|&index| self.rows.get(index))
     }
 
+    pub(super) fn lookup_target(&self, ticket: Uuid, id: Uuid) -> Option<WorkspaceTarget> {
+        if !self.list.is_chats()
+            || self.loading()
+            || self.lookup_ticket != Some(ticket)
+            || self.visible_chat != Some(id)
+            || super::sessions::literal_id(&self.query) != Some(id)
+        {
+            return None;
+        }
+        self.selection()
+            .filter(|row| row.target.session == Some(id) && row.target.chat.is_some())
+            .map(|row| row.target.clone())
+    }
+
     pub(super) fn invalidate(&mut self) {
         self.visible_chat = None;
+        self.lookup_ticket = None;
         self.scope_error = None;
         self.visible_folder = None;
         self.inspecting = None;
@@ -228,6 +245,12 @@ impl WorkspaceMenu {
         self.invalidate();
         if let Some(text) = text {
             let room = 256usize.saturating_sub(self.query.chars().count());
+            if self.list.is_chats() && !super::sessions::plain_filter(text, room) {
+                self.selected = 0;
+                self.matches.clear();
+                self.scope_error = Some("Use one plain line of up to 256 characters.");
+                return;
+            }
             self.query.extend(
                 text.chars()
                     .filter(|&c| !super::palette::unsafe_character(c))
@@ -239,8 +262,15 @@ impl WorkspaceMenu {
         let query = self.query.to_lowercase();
         // The local picker treats a full UUID as an identity. Keep that
         // invariant when crossing scopes, even if a title imitates it.
-        if self.list.is_chats() && query.len() == 36 {
-            if let Ok(id) = Uuid::parse_str(&query) {
+        if self.list.is_chats() {
+            let exact = super::sessions::literal_id(&self.query).or_else(|| {
+                if query.len() == 36 {
+                    Uuid::parse_str(&query).ok()
+                } else {
+                    None
+                }
+            });
+            if let Some(id) = exact {
                 self.selected = 0;
                 self.matches = self
                     .rows
@@ -346,9 +376,18 @@ impl AppState {
             if move_requested
                 || menu.visible_chat.is_none()
                 || menu.visible_chat != row.target.session
+                || super::sessions::literal_id(&menu.query)
+                    .is_some_and(|id| Some(id) != row.target.session)
                 || row.target.chat.is_none()
             {
                 return Vec::new();
+            }
+            if let Some(id) = super::sessions::literal_id(&menu.query) {
+                let Some(ticket) = menu.lookup_ticket else {
+                    return Vec::new();
+                };
+                self.suppress_repeat = true;
+                return vec![Effect::OpenScopedSession { ticket, id }];
             }
         } else if menu.visible_folder.as_deref() != Some(row) {
             return Vec::new();

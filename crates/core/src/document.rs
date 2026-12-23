@@ -156,6 +156,23 @@ pub const MAX_TOOL_DOCUMENT_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_TURN_TOOL_DOCUMENTS: usize = 2;
 pub const MAX_TURN_TOOL_DOCUMENT_BYTES: usize = 6 * 1024 * 1024;
 
+/// Only a dedicated whole-file read can opt into native PDF delivery.
+/// A page or history request must never be widened to the original file.
+pub fn native_pdf_read(arguments: &serde_json::Value) -> bool {
+    arguments.as_object().is_some_and(|args| {
+        args.len() == 2
+            && args.get("native_pdf").and_then(serde_json::Value::as_bool) == Some(true)
+            && args
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|path| {
+                    !path.trim().is_empty()
+                        && !path.starts_with("history://")
+                        && !path.starts_with("output://")
+                })
+    })
+}
+
 /// Return the decoded size for an inline tool PDF with a canonical MIME,
 /// header at offset zero and a complete end marker. This is a framing
 /// check only. Do not open the file, interpret its contents or pass on
@@ -165,12 +182,19 @@ pub fn tool_pdf_size(media_type: &str, data: &str) -> Option<usize> {
         return None;
     }
     let bytes = decode_document(media_type, data).ok()?;
-    (bytes.len() <= MAX_TOOL_DOCUMENT_BYTES
-        && bytes.starts_with(b"%PDF-")
-        && bytes.get(7).is_some_and(u8::is_ascii_digit)
+    tool_pdf_bytes_valid(&bytes).then_some(bytes.len())
+}
+
+/// Shared size and framing check before handing a tool result to a PDF
+/// parser or model. This does not validate the page tree or any contents.
+pub fn tool_pdf_bytes_valid(bytes: &[u8]) -> bool {
+    let valid_version = bytes.starts_with(b"%PDF-2.0")
+        || (bytes.starts_with(b"%PDF-1.") && matches!(bytes.get(7), Some(b'0'..=b'7')));
+    bytes.len() <= MAX_TOOL_DOCUMENT_BYTES
+        && valid_version
+        && matches!(bytes.get(8), Some(b'\n' | b'\r'))
         && bytes.trim_ascii_end().ends_with(b"%%EOF")
-        && !bytes.windows(8).any(|w| w == b"/Encrypt"))
-    .then_some(bytes.len())
+        && !bytes.windows(8).any(|w| w == b"/Encrypt")
 }
 
 #[cfg(test)]
@@ -183,6 +207,10 @@ mod tests {
     fn tool_pdf_has_its_own_framing_and_size_limits() {
         let check = |bytes: &[u8]| tool_pdf_size(PDF_MEDIA_TYPE, &crate::encode_base64(bytes));
         assert_eq!(check(MINIMAL_PDF), Some(MINIMAL_PDF.len()));
+        for bytes in [b"%PDF-1.0\r%%EOF".as_slice(), b"%PDF-2.0\r\n%%EOF\n"] {
+            assert!(tool_pdf_bytes_valid(bytes));
+            assert_eq!(check(bytes), Some(bytes.len()));
+        }
         assert_eq!(tool_pdf_size("application/pdf", "!!"), None);
         assert_eq!(
             tool_pdf_size("Application/PDF", &crate::encode_base64(MINIMAL_PDF)),
@@ -193,6 +221,10 @@ mod tests {
             b"%PDF-1.4\n%%EO",
             b"%PDF-1.4\n%%EOF extra",
             b"%PDF-1.A\n%%EOF",
+            b"%PDF-1.8\n%%EOF",
+            b"%PDF-2.1\n%%EOF",
+            b"%PDF-1.70\n%%EOF",
+            b"%PDF-1.7%%EOF",
             b"%PDF-1.4\n/Encrypt 2 0 R\n%%EOF",
         ] {
             assert_eq!(check(invalid), None);

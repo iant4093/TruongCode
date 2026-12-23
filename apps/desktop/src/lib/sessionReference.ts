@@ -2,7 +2,7 @@ import type { HomeOverview, HomeSession } from '../contract';
 import { closedOwner } from './closedTabHistory';
 import { searchHomeSessions } from './home';
 import type { HomeBoard } from './homeQuick';
-import { normalizeSessionId, SESSION_MENTION_PREFIX } from './sessionMentions';
+import { normalizeSessionId, parseSessionMention, SESSION_MENTION_PREFIX } from './sessionMentions';
 import { validAccessWorkspace } from './workspaceAccess';
 
 export interface ReferenceInventory {
@@ -35,17 +35,17 @@ export function referenceMatch(
 ): HomeSession | null {
   const id = parseSessionReference(query);
   if (!id) return null;
-  const matches = rows.filter((row) => row.id === id);
+  const matches = rows.filter((row) => normalizeSessionId(row.id) === id);
   const row = matches[0];
-  if (matches.length !== 1 || !row || row.parent_id !== null || !validAccessWorkspace(row.workspace_path) ||
+  if (matches.length !== 1 || row?.id !== id || row.parent_id !== null || !validAccessWorkspace(row.workspace_path) ||
       !Number.isSafeInteger(row.created_at) || row.created_at <= 0) return null;
   if (!inventory) return row;
   const { board, source, loading, error, hidden, archived, pending } = inventory;
   if (!source || loading || error || source.workspace_path !== board.workspacePath ||
       !validAccessWorkspace(board.workspacePath) || hidden.includes(id) || archived.includes(id) || pending.includes(id) ||
       source.projects.filter((project) => project.path === row.workspace_path).length !== 1 ||
-      source.sessions.filter((item) => item.id === id).length > 1 ||
-      board.sessions.filter((item) => item.id === id).length > 1) return null;
+      source.sessions.filter((item) => normalizeSessionId(item.id) === id).length > 1 ||
+      board.sessions.filter((item) => normalizeSessionId(item.id) === id).length > 1) return null;
   const owner = closedOwner({ board, overview: source }, id);
   return owner?.workspace === row.workspace_path && owner.createdAt === row.created_at ? row : null;
 }
@@ -54,6 +54,18 @@ export function referenceFirst(matches: HomeSession[], row: HomeSession | null):
   return row ? [row, ...matches.filter((item) => item.id !== row.id)] : matches;
 }
 
-export function matchSessionTitles(rows: readonly HomeSession[], query: string, pinned: readonly string[]) {
-  return referenceFirst(searchHomeSessions(rows, query, pinned), referenceMatch(rows, query));
+export function matchSessionTitles(
+  rows: readonly HomeSession[], query: string, pinned: readonly string[], inventory?: ReferenceInventory,
+) {
+  const titles = searchHomeSessions(rows, query, pinned);
+  const id = parseSessionMention(query);
+  const reference = referenceMatch(rows, query, inventory);
+  if (!id) return referenceFirst(titles, reference);
+  // A chat named after a copied token must never stand in for its owner.
+  // Keep real notes mentioning it available for a deliberate title search.
+  const token = SESSION_MENTION_PREFIX + id;
+  const excluded = inventory ? new Set([...inventory.hidden, ...inventory.pending, ...inventory.archived]) : null;
+  const notes = titles.filter(row => row.parent_id === null && normalizeSessionId(row.id) !== id && !excluded?.has(row.id) &&
+    /[\p{L}\p{N}]/u.test(row.title.toLowerCase().replaceAll(token, '')));
+  return referenceFirst(notes, reference);
 }

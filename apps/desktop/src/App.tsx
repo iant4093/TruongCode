@@ -19934,6 +19934,15 @@ export function App() {
   }, state.overview, board.activeSessionId, sidebarHiddenIds, state.sessionUi.archived, pendingDeletedIds),
   [board.workspacePath, board.sessions, board.activeSession, state.overview, board.activeSessionId,
     sidebarHiddenIds, state.sessionUi.archived, pendingDeletedIds]);
+  const sessionMentionCurrent = useCallback((row: HomeSession) => {
+    const s = ref.current;
+    if (!ownsAction() || s.preferences.activeTabId !== state.preferences.activeTabId ||
+        s.pendingSessionId || s.workspaceBusy || s.navigating || row.id === s.board.activeSessionId ||
+        !sessionLinkIndex.sameSources(s.board, s.overview) || !sessionLinkIndex.suggestions().includes(row) ||
+        !currentSessionLink(s, row.id, { workspace: row.workspace_path, createdAt: row.created_at })) return false;
+    const saved = readSessionState();
+    return !!saved && !saved.hidden.includes(row.id) && !saved.archived.includes(row.id);
+  }, [ownsAction, state.preferences.activeTabId, sessionLinkIndex]);
   const handleOpenSessionLink = useCallback((id: string) => {
     actionsRef.current.openSessionLink(id, sessionLinkIndex.owner(id), state.composerOwner);
   }, [sessionLinkIndex, state.composerOwner]);
@@ -20738,7 +20747,8 @@ export function App() {
     const mutations = new MutationObserver(schedule);
     mutations.observe(content, {
       childList: true, subtree: true, characterData: true, attributes: true,
-      attributeFilter: ['hidden', 'aria-hidden', 'open', 'class', 'style'],
+      attributeFilter: ['hidden', 'aria-hidden', 'open', 'class', 'style', 'disabled', 'inert',
+        'data-session-id', 'data-session-raw'],
     });
     const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(schedule);
     resize?.observe(scroller);
@@ -22383,6 +22393,7 @@ export function App() {
               files={composerFiles}
               skills={composerSkills}
               sessions={sessionLinkIndex.suggestions}
+              sessionMentionCurrent={sessionMentionCurrent}
               onCommand={onComposerCommandStable}
               onMenuOpen={handleComposerMenuOpen}
               onSend={onSendStable}

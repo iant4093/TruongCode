@@ -49,6 +49,15 @@ impl GuardedPath {
         self.permission_with_preview(ctx, action, None).await
     }
 
+    /// Use the ordinary guarded read target and explain the scope when
+    /// delivering the entire document, including graphics and metadata.
+    pub(crate) async fn check_document_read(&self, ctx: &ToolContext) -> Result<(), ToolError> {
+        self.permission_with_preview(
+            ctx,PermissionAction::Read,
+            Some("Send the entire PDF to the selected model for this turn, including all pages, images and metadata. The file is not saved in the chat.".into())
+        ).await
+    }
+
     /// Show only the model's proposed change. Keep the denial check on
     /// every alias and the normal permission target for the requested path.
     pub(crate) async fn check_edit(

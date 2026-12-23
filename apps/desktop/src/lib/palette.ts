@@ -14,7 +14,8 @@ import type { WorkerChoice, WorkerFamily } from './workerTranscript';
 import { sessionDescendants } from './sessionTree';
 import { closedSearchRows, type ClosedSearch, type ClosedHit } from './closedTabs';
 import { homeSessionProject, homeSessionTitle, sortHomeSessions } from './home';
-import { parseSessionReference, referenceFirst, referenceMatch, type ReferenceInventory } from './sessionReference';
+import { matchSessionTitles, parseSessionReference, referenceFirst, referenceMatch, type ReferenceInventory } from './sessionReference';
+import { parseSessionMention } from './sessionMentions';
 import { orderPinnedFirst } from './sessionState';
 import type { SidebarProject } from './sidebarProjects';
 import type { ShortcutHints } from './view';
@@ -829,6 +830,10 @@ export function filterPaletteSessions(
   scope?: ReferenceInventory | 'archived',
 ): HomeSession[] {
   const needle = query.trim().toLowerCase();
+  if (parseSessionMention(query)) {
+    return scope === 'archived' ? []
+      : matchSessionTitles(sessions, query, pinned, scope).slice(0, Math.max(0, Math.trunc(limit)));
+  }
   // A stale or ambiguous reference cannot re-enter as a same-ID literal
   // title match. Keep other chats mentioning the token searchable.
   const id = scope === 'archived' ? null : parseSessionReference(query);
@@ -937,6 +942,22 @@ export function paletteResults(
   scope: PaletteScope = {},
 ): PaletteResults {
   const { mode = 'all' } = scope;
+  // A full token targets session metadata only. In particular, a similarly
+  // named folder or command must not become the default action on a miss.
+  const mention = parseSessionMention(query);
+  if (mention) {
+    const normal = mode === 'all' || mode === 'quick' || mode === 'sessions';
+    const matches = normal ? filterPaletteSessions(sessions, query,
+      mode === 'all' ? PALETTE_SESSION_LIMIT : Number.MAX_SAFE_INTEGER, pinned, scope.inventory) : [];
+    return {
+      order: ['session'], projects: [], commands: [], sessions: matches, files: [],
+      entries: matches.map((session) => ({
+        kind: 'session', session,
+        ...(session.id === mention && { reference: true }),
+        ...(scope.verifySelection && { verified: true }),
+      })),
+    };
+  }
   if (mode === 'workers') {
     const workers = scope.workers ?? [];
     const needle = query.trim().normalize().toLowerCase();

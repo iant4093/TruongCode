@@ -366,6 +366,7 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState, prior_question: Option<Que
     state.prepare_permission_frame();
     // A very small viewport falls back to a borderless prompt at full width.
     let area = frame.area();
+    state.check_lookup_screen(area.as_size());
     let borderless = area.width < 4
         || (!compact_prompt(state) && area.height < 4 + u16::from(show_footer(state)));
     state.composer_width = usize::from(if borderless {
@@ -379,10 +380,21 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState, prior_question: Option<Que
             matches,
             selected,
             painted,
+            query,
             ..
         } = &mut state.overlay
         {
-            *painted = matches.get(*selected).copied().filter(|_| visible);
+            *painted = matches
+                .get(*selected)
+                .copied()
+                .filter(|_| visible && tab_query_fits(area, query));
+            if painted.is_some() && *painted == super::sessions::literal_id(query) {
+                state
+                    .tab_lookup_ticket
+                    .get_or_insert_with(uuid::Uuid::new_v4);
+            } else {
+                state.tab_lookup_ticket = None;
+            }
         }
         state.tab_mention = super::tabs::Mention::capture(state, area.as_size());
         if let Some(link) = &mut state.tab_link {
@@ -435,6 +447,13 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState, prior_question: Option<Que
         } else {
             None
         };
+        if menu.visible_chat.is_some()
+            && menu.visible_chat == super::sessions::literal_id(&menu.query)
+        {
+            menu.lookup_ticket.get_or_insert_with(uuid::Uuid::new_v4);
+        } else {
+            menu.lookup_ticket = None;
+        }
         let folder = if browsing && !menu.list.is_chats() && workspace_paths::fits(area, menu) {
             menu.selection()
         } else {
@@ -613,6 +632,15 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState, prior_question: Option<Que
     if let Some(view) = &mut state.local_scope {
         view.painted = modals.local_session;
     }
+    let armed = match &state.overlay {
+        Overlay::Tabs { .. } => state.tab_lookup_ticket.is_some(),
+        Overlay::Workspaces(menu) => menu.lookup_ticket.is_some(),
+        Overlay::Sessions { query, .. } => {
+            modals.local_session.is_some() && super::sessions::literal_id(query).is_some()
+        }
+        _ => false,
+    };
+    state.lookup_screen = armed.then(|| area.as_size());
     if let Some(menu) = &mut state.skill_menu {
         menu.painted = modals.painted_skill;
     }
@@ -4174,7 +4202,7 @@ impl SessionPickerView<'_> {
         let mut spans = vec![Span::styled(label, Style::new().fg(theme.muted))];
         if self.query.is_empty() {
             spans.push(Span::styled(
-                truncate_display("Type to filter…", text_width),
+                truncate_display("Type to filter… · paste @session:ID", text_width),
                 Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
             ));
         } else {
@@ -5459,6 +5487,12 @@ fn tab_picker_fits(area: Rect) -> bool {
     area.width >= 38 && area.height >= 8
 }
 
+fn tab_query_fits(area: Rect, query: &str) -> bool {
+    // Outer margin, border, query prefix, full marker and cursor.
+    super::sessions::literal_id(query).is_none()
+        || usize::from(area.width) >= 7 + super::tabs::MENTION_LEN
+}
+
 fn render_tab_picker(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let Overlay::Tabs {
         query,
@@ -5508,13 +5542,23 @@ fn render_tab_picker(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
     let inner = block.inner(rect);
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);
+    if !tab_query_fits(area, query) {
+        frame.render_widget(Paragraph::new("Widen for chat ID"), inner);
+        return;
+    }
     if closed && !tab_picker_fits(area) {
         frame.render_widget(Paragraph::new("Resize to reopen a tab"), inner);
         return;
     }
     let width = usize::from(inner.width);
     let query = if query.is_empty() {
-        "Type to filter".to_owned()
+        if width >= 44 {
+            "Type to filter · paste @session:ID".to_owned()
+        } else {
+            "Type to filter".to_owned()
+        }
+    } else if super::sessions::literal_id(query).is_some() {
+        query.trim().to_owned()
     } else {
         tail_display(query, width.saturating_sub(3))
     };

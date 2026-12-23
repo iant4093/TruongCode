@@ -35,6 +35,7 @@ use opencode_core::tool::{Tool, ToolContext, ToolDefinition, ToolError, ToolOutp
 use crate::path_guard::{guard_workspace_path, DenyFilter};
 
 pub mod instructions;
+mod native_pdf;
 mod page;
 mod pdf;
 mod source;
@@ -82,6 +83,8 @@ struct ReadArgs {
     limit: Option<usize>,
     pages: Option<String>,
     page_char: Option<usize>,
+    #[serde(default)]
+    native_pdf: bool,
 }
 
 /// Reads a UTF-8 text file and prefixes every returned line with its 1-based
@@ -169,7 +172,7 @@ impl Tool for ReadTool {
              line number followed by `: `. The prefix is not part of the file content. {paging} PNG, JPEG, WebP and GIF images \
              are detected by their bytes and attached to the result as an image (whole image; \
              offset and limit are ignored, images are capped at 4 MiB). PDFs are detected by \
-             their %PDF- header and their extracted text is returned page by page with \
+             their %PDF- header. Ordinary PDF reads return extracted text page by page with \
              `--- Page N ---` separators (no OCR; scanned/image-only, encrypted and malformed \
              PDFs are rejected; capped at 32 MiB, 200 pages, 200000 extracted characters and \
              15 seconds; offset and limit are ignored for PDFs). Use pages to select PDF pages \
@@ -209,6 +212,10 @@ impl Tool for ReadTool {
         if self.agent_pages {
             let fields = &mut definition.parameters["properties"];
             fields["path"]["description"] = json!("File or directory inside the workspace");
+            fields["native_pdf"] = json!({
+                "type":"boolean",
+                "description":"Set true to inspect a scan or graphics by sending the entire PDF, including metadata, to this model for this turn only. Up to 4 MiB and 200 pages. Use only with path. Omit for ordinary text extraction."
+            });
             fields["offset"] = json!({
                 "type": "integer",
                 "description": "First line or directory entry (1-based). Negative for text tails. Zero is invalid."
@@ -228,6 +235,11 @@ impl Tool for ReadTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        if args.get("native_pdf") == Some(&Value::Bool(true))
+            && (!self.agent_pages || !opencode_core::document::native_pdf_read(&args))
+        {
+            return Err(ToolError::InvalidInput("A native PDF read requires an agent and only path and native_pdf. For a page range, omit native_pdf.".into()));
+        }
         let args: ReadArgs = serde_json::from_value(args)
             .map_err(|error| ToolError::InvalidArguments(format!("Invalid arguments: {error}")))?;
         let pages = PageRange::parse(args.pages.as_deref(), args.page_char)?;
@@ -253,9 +265,13 @@ impl Tool for ReadTool {
         // request: a workspace symlink that points outside is a containment
         // failure, not something a permission prompt can authorize.
         let guarded = guard_workspace_path(ctx, &args.path)?;
-        guarded
-            .check_permission(ctx, PermissionAction::Read)
-            .await?;
+        if args.native_pdf {
+            guarded.check_document_read(ctx).await?;
+        } else {
+            guarded
+                .check_permission(ctx, PermissionAction::Read)
+                .await?;
+        }
         let resolved = guarded.logical.clone();
         let read_path = guarded.canonical.clone();
         let target = normalize_path(&resolved);
@@ -284,6 +300,9 @@ impl Tool for ReadTool {
                 Err(e) => return Err(read_error(&target, e)),
             };
             if kind.is_dir() {
+                if args.native_pdf {
+                    return Err(native_pdf::not_pdf());
+                }
                 if pages.is_some() {
                     return Err(pdf_only());
                 }
@@ -314,6 +333,11 @@ impl Tool for ReadTool {
             .read_to_end(&mut bytes)
             .await
             .map_err(|e| read_error(&target, e))?;
+        if args.native_pdf {
+            let output = native_pdf::read(file, bytes, &target, &ctx.cancel).await?;
+            source.verify(ctx, &guarded, &args.path).await?;
+            return Ok(output);
+        }
         let page_requested = args.offset.is_some() || args.limit.is_some();
         if let Some(media_type) = image_mime_for_bytes(&bytes) {
             if pages.is_some() {

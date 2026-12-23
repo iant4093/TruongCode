@@ -71,7 +71,8 @@ import {
 } from '../lib/sessionMentions';
 import { emitToast } from '../lib/toastBus';
 import { showContextMenu, toContextSections, type ContextMenuIcon } from './ContextMenu';
-import { bindSessionChip, MarkdownView, sessionChipToken } from './MarkdownView';
+import { bindSessionChip, sessionChipToken } from '../lib/sessionChip';
+import { MarkdownView } from './MarkdownView';
 import { StreamingText } from './StreamingText';
 import type { FileNavigation } from '../lib/fileNavigation';
 import { NoticeBanner } from './Notice';
@@ -151,7 +152,7 @@ function SessionChip({
   onOpen: (sessionId: string) => void;
 }) {
   const bind = useCallback((button: HTMLButtonElement | null) =>
-    button ? bindSessionChip(button, { id, raw }) : undefined, [id, raw]);
+    button ? bindSessionChip(button, { id, raw }, label) : undefined, [id, raw, label]);
   return (
     <button
       type="button"

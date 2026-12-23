@@ -428,3 +428,128 @@ async fn tab_mentions_never_trigger_file_completion_when_moving_through_the_toke
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+async fn literal_tab_rows(closed: bool) {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let target = prepare(&mut host);
+    let marker = format!("@session:{target}");
+    let impostor = host.session_id;
+    host.rename_session(impostor, marker.clone());
+    host.new_session();
+    let current = host.session_id;
+    host.state.composer.insert_str("kept draft");
+    if closed {
+        host.tab_action(current, TabAction::Close(target)).await;
+        host.tab_action(current, TabAction::Close(impostor)).await;
+    }
+    host.state.browse_tabs(String::new(), None, closed);
+    host.state.handle_paste(&marker);
+    let Overlay::Tabs { matches, .. } = &host.state.overlay else {
+        panic!("tabs unavailable")
+    };
+    assert_eq!(matches.as_slice(), [target], "title impostor {impostor}");
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, current);
+    assert!(frame(&mut host).contains("Referent chat"));
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, target);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn session_literal_open_tabs_ignore_a_title_impostor() {
+    literal_tab_rows(false).await;
+}
+
+#[tokio::test]
+async fn session_literal_closed_tabs_ignore_a_title_impostor() {
+    literal_tab_rows(true).await;
+}
+#[tokio::test]
+async fn session_literal_tab_activation_requires_current_size_metadata_access_and_lookup() {
+    let provider = MockAnthropic::start().await;
+    for case in [
+        "narrow", "geometry", "resize", "focus", "policy", "rename", "archive", "owner", "refresh",
+        "repeat", "retype",
+    ] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        if case == "policy" {
+            fixture.write_global_config("[permissions.read]\n'history://search'='deny'\n");
+        }
+        let mut host = test_host(&fixture).await;
+        let target = prepare(&mut host);
+        let active = host.session_id;
+        let marker = format!("@session:{target}");
+        host.state.composer.insert_str("initial draft");
+        host.state.browse_tabs(String::new(), None, false);
+        host.state.handle_paste(&marker);
+        assert!(frame(&mut host).contains(&marker));
+        let repo = host.runtime.repository.clone();
+        if case == "narrow" {
+            assert!(fork_picker::draw(&mut host, 51, 24).contains("Widen for chat ID"));
+        }
+        let mut key = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        if case == "repeat" {
+            key.kind = KeyEventKind::Repeat;
+        }
+        let effects = host.state.handle_key(key, Instant::now());
+        if matches!(case, "repeat" | "narrow") {
+            assert!(effects.is_empty());
+        } else {
+            assert_eq!(effects.len(), 1);
+            match case {
+                "geometry" => host
+                    .state
+                    .check_lookup_screen(ratatui::layout::Size::new(51, 24)),
+                "resize" => {
+                    host.handle_terminal_event(Event::Resize(92, 28)).await;
+                }
+                "focus" => {
+                    host.handle_terminal_event(Event::FocusLost).await;
+                }
+                "rename" => {
+                    repo.update_session_title(target, "renamed").unwrap();
+                }
+                "archive" => repo.set_session_archived(target, true).unwrap(),
+                "owner" => host.state.workspace_root.push("replaced"),
+                "refresh" => host_key_plain(&mut host, KeyCode::F(5)).await,
+                "retype" => {
+                    host.state.edit_tab_query(None);
+                    host.state.edit_tab_query(Some(&marker[marker.len() - 1..]));
+                }
+                "policy" => {}
+                _ => unreachable!(),
+            }
+            let _ = frame(&mut host);
+            for effect in effects {
+                host.execute_effect(effect).await;
+            }
+        }
+        assert_eq!(host.session_id, active, "{case}");
+        assert_eq!(host.state.composer.text(), "initial draft", "{case}");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+#[tokio::test]
+async fn session_literal_tab_command_rejects_control_filtered_ids_and_accepts_an_exact_filter() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let target = prepare(&mut host);
+    let current = host.session_id;
+    let invalid = format!("@session:\n{target}");
+    host.state.composer.set_text(&format!("/tabs {invalid}"));
+    assert!(host.state.tab_command(&invalid).is_empty());
+    assert_eq!(host.state.composer.text(), format!("/tabs {invalid}"));
+    let valid = format!("@session:{target}");
+    host.state.composer.set_text(&format!("/tabs {valid}"));
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(frame(&mut host).contains(&valid));
+    assert_eq!(host.session_id, current);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

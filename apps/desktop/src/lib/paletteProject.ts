@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { matchSessionTitles, type ReferenceInventory } from './sessionReference';
+import { matchSessionTitles, parseSessionReference, type ReferenceInventory } from './sessionReference';
 import { quickScopeRows } from './quickSwitch';
 import type { PaletteResults } from './palette';
 import { useSearchRecents } from './searchRecents';
@@ -38,9 +38,12 @@ export function useProjectChats(
   const results = useMemo<PaletteResults | null>(() => {
     if (!project) return null;
     const sessions = matchSessionTitles(visible, query, pinned);
+    const reference = parseSessionReference(query);
     return {
       order: ['session'], sessions, commands: [], projects: [], files: [],
-      entries: sessions.map((session) => ({ kind: 'session', session, scoped: true })),
+      entries: sessions.map((session) => ({
+        kind: 'session', session, scoped: true, ...(reference === session.id && { reference: true }),
+      })),
     };
   }, [visible, query, pinned, project]);
   return {

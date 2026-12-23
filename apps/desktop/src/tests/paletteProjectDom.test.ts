@@ -584,3 +584,76 @@ describe('project chat browsing in the desktop switcher', () => {
     }]]);
   });
 });
+
+describe('pasted session identity', () => {
+  it.each(['quick', 'all', 'sessions'] as const)(
+    'never defaults to a note or impersonator in %s and keeps explicit note search available', async mode => {
+      const token = '@session:' + local.id;
+      const impostor = { ...visible, title: token };
+      const note = { ...muted, title: 'See ' + token };
+      const onOpenSession = vi.fn();
+      await render({ mode, sessions: [impostor, note], onOpenSession });
+      await type(token);
+      expect(titles()).toEqual([note.title]);
+      const row = host.querySelector('.palette-session-row')!;
+      await act(async () => { row.dispatchEvent(new MouseEvent('mousemove', { bubbles: true })); });
+      expect(active()).toBeNull();
+      await key('Enter');
+      await key('Enter', { repeat: true });
+      expect(onOpenSession).not.toHaveBeenCalled();
+      expect(pick).not.toHaveBeenCalled();
+      expect(open).not.toHaveBeenCalled();
+      await key('ArrowDown');
+      expect(active()?.textContent).toContain('See ');
+      await key('Enter');
+      expect(onOpenSession).toHaveBeenCalledExactlyOnceWith(note.id);
+      expect(files).not.toHaveBeenCalled();
+    },
+  );
+
+  it('keeps pasted references scoped to the selected project, including pending and hidden targets', async () => {
+    const ids = [local.id, rows[4]!.id, rows[5]!.id];
+    const impostors = ids.map((id, i) => ({
+      ...visible, id: '97777777-1111-4111-8111-11111111111' + i, title: '@session:' + id,
+    }));
+    const sessions = [...remote.sessions, ...impostors];
+    invoke.mockResolvedValueOnce({ ...remote, sessions, projects: [{ ...groups[1]!, session_count: sessions.length }] });
+    await render();
+    await drill();
+    expect(titles()).toEqual(expect.arrayContaining(['Muted', ...impostors.map(row => row.title)]));
+    for (const row of impostors) {
+      await type(row.title);
+      expect(titles()).toEqual([]);
+      expect(active()).toBeNull();
+      await key('ArrowDown');
+      await key('Enter');
+    }
+    expect(pick).not.toHaveBeenCalled();
+    await type('@session:' + muted.id);
+    expect(active()?.textContent).toContain('Muted');
+    expect(active()?.textContent).toContain('ID match');
+    await key('Enter');
+    expect(pick).toHaveBeenCalledExactlyOnceWith(muted, source);
+    expect(files).not.toHaveBeenCalled();
+  });
+
+  it('blocks an older Enter before an edit is committed or after a replacement owner arrives', async () => {
+    const before = '@session:' + local.id;
+    const later = { ...local, created_at: local.created_at + 1 };
+    await render();
+    await type(before);
+    expect(active()?.textContent).toContain('ID match');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input(), '@session:' + visible.id);
+    await key('Enter');
+    expect(pick).not.toHaveBeenCalled();
+    await render({ sessions: [later], inventory: {
+      ...inventory, source: { ...source, sessions: [later] }, board: { ...inventory.board, sessions: [later], activeSession: later },
+    } });
+    expect(active()).toBeNull();
+    await key('Enter');
+    expect(pick).not.toHaveBeenCalled();
+    await key('ArrowDown');
+    await key('Enter');
+    expect(pick.mock.calls[0]?.[0]).toBe(later);
+  });
+});

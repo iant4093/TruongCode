@@ -212,6 +212,14 @@ export function parseSessionMention(text: string): string | null {
   return match.id;
 }
 
+/** The composer supplies the token body (without the leading @). */
+export function sessionQueryId(query: string): string | null {
+  if (query.length !== SESSION_MENTION_TARGET_PREFIX.length + 36 || !query.startsWith(SESSION_MENTION_TARGET_PREFIX)) {
+    return null;
+  }
+  return normalizeSessionId(query.slice(SESSION_MENTION_TARGET_PREFIX.length));
+}
+
 /** A chip's trimmed full title may be copied only from trusted session
  * metadata. Skip synthetic short labels, malformed and multi-line titles. */
 export function copyableSessionTitle(value: unknown): string | null {
@@ -507,6 +515,16 @@ export function filterMentionSessions(
 ): HomeSession[] {
   const cap = Math.trunc(limit);
   if (!(cap > 0)) return [];
+  const exact = sessionQueryId(query) ?? parseSessionMention(query);
+  if (exact) {
+    // A copied token identifies a chat, never another row's title or folder.
+    // Suggestions are already scoped and deduplicated by the directory.
+    const matches = sessions.filter(row => normalizeSessionId(row.id) === exact);
+    const row = matches[0];
+    return matches.length === 1 && row?.id === exact && row.parent_id === null &&
+      exact !== '00000000-0000-0000-0000-000000000000' && validAccessWorkspace(row.workspace_path) &&
+      Number.isSafeInteger(row.created_at) && row.created_at > 0 ? matches : [];
+  }
   let needle = query.trim().toLowerCase();
   if (needle.startsWith('@')) needle = needle.slice(1);
   if (needle.startsWith(SESSION_MENTION_TARGET_PREFIX)) {

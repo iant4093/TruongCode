@@ -7644,6 +7644,102 @@ fn tool_control(term: &mut Pty, rows: u16, cols: u16, label: &str) -> (u16, u16)
 }
 
 #[test]
+fn terminal_session_literal_paste_needs_the_full_identity_and_fresh_enter_in_both_layouts() {
+    for mini in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root, url, &["--quiet", "--replay-limit", "2"])
+        } else {
+            Pty::launch_mode(root, url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let local = canonicalize_workspace(&paths.workspace_root).unwrap();
+        let create = |title: &str, body: &str| {
+            let row = db
+                .create_session(
+                    &NewSession::new(normalize_path(&local), "fixture").with_title(title),
+                )
+                .unwrap();
+            db.append_message(&Message::text(
+                row.id,
+                Role::Assistant,
+                body,
+                row.created_at,
+            ))
+            .unwrap();
+            row.id
+        };
+        let id = create("LITERAL_TARGET_CHAT", "LITERAL_TARGET_BODY");
+        let marker = format!("@session:{id}");
+        let fake = create(&marker, "LITERAL_IMPOSTOR_BODY");
+        let before = db.load_messages(id).unwrap();
+        let impostor = db.load_messages(fake).unwrap();
+
+        term.send(b"\x1b[200~private edit\x1b[201~");
+        term.wait_for_draft_frame("private edit");
+        term.send(b"\x10");
+        term.wait("Commands");
+        term.wait("\x1b[?25l");
+        term.send(format!("\x1b[200~{marker}\x1b[201~").as_bytes());
+        term.wait("@session:");
+        term.wait("\x1b[?25l");
+        // A UUID can share individual cells with the placeholder and
+        // Ratatui skips unchanged cells. Verify both rows after a full paint.
+        term.resize(34, 112);
+        term.wait(&marker);
+        term.wait("Find session by ID");
+        term.wait("Find this exact session ID in the current workspace.");
+        term.wait("\x1b[?25l");
+        let start = term.mark;
+        term.send(b"\r\r");
+        term.wait("\x1b[?25l");
+        term.resize(35, 110);
+        term.wait("sessions ·");
+        term.wait("LITERAL_TARGET_CHAT");
+        term.wait("\x1b[?25l");
+        term.resize(13, 30);
+        term.wait("Widen for chat ID");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        term.wait("\x1b[?25l");
+        term.resize(31, 104);
+        term.wait("sessions ·");
+        term.wait(&marker);
+        term.wait(&id.to_string());
+        term.wait("LITERAL_TARGET_CHAT");
+        term.wait("\x1b[?25l");
+        assert!(
+            !String::from_utf8_lossy(&term.bytes[start..term.mark]).contains("LITERAL_TARGET_BODY")
+        );
+        term.send(b"\r");
+        term.wait("\x1b[?25h");
+        term.resize(32, 105);
+        term.wait_for_draft_frame("LITERAL_TARGET_BODY");
+        term.shutdown();
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        assert_eq!(db.load_messages(fake).unwrap(), impostor);
+        let all = String::from_utf8_lossy(&term.bytes);
+        assert!(!all.contains("LITERAL_IMPOSTOR_BODY") && !all.contains("\x1b]52;"));
+        let public = Pty::primary(&term.bytes);
+        for hidden in [
+            "private edit",
+            &marker,
+            "LITERAL_TARGET_CHAT",
+            "LITERAL_TARGET_BODY",
+            "Find session by ID",
+        ] {
+            assert!(!public.contains(hidden));
+        }
+    }
+}
+
+#[test]
 fn terminal_follow_session_links_requires_a_fresh_choice_in_private_and_regular_views() {
     for mini in [false, true] {
         let temp = tempfile::tempdir().unwrap();

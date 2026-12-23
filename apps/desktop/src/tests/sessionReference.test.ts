@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { filterPaletteSessions, paletteResults } from '../lib/palette';
 import { matchSessionTitles, parseSessionReference, referenceMatch } from '../lib/sessionReference';
-import { sessionMentionToken } from '../lib/sessionMentions';
+import { filterMentionSessions, sessionMentionToken } from '../lib/sessionMentions';
+import { buildMentionItems } from '../lib/composer';
 import { NOW, session } from './fixtures';
 
 const local = 'C:/demo';
@@ -68,5 +69,63 @@ describe('exact copied session references', () => {
     const localOnly = { ...inventory, source: { ...source, sessions: [] } };
     expect(referenceMatch([note], note.id, localOnly)).toBe(note);
     expect(referenceMatch([note], note.id, { ...inventory, board: { ...board, sessions: [note, note] } })).toBeNull();
+  });
+});
+
+describe('full session tokens only identify their visible owner', () => {
+  const spoof = { ...note, title: mention };
+  const command = { id: 'open-folder' as const, label: mention, description: mention, keywords: [mention] };
+  const file = { path: mention, name: mention, dir: '' };
+  const project = { path: '/' + mention, name: mention, sessionCount: 1, isCurrent: false, updatedAt: NOW };
+  it('excludes same-title tricks, including punctuation and formatting, without losing ordinary searches', () => {
+    for (const title of [mention, '  ' + mention.toUpperCase() + ' ', '\u200b(' + mention + ')\u200e', mention + mention]) {
+      const falseHit = { ...spoof, title };
+      expect(matchSessionTitles([falseHit], mention, [])).toEqual([]);
+      expect(filterPaletteSessions([falseHit, target], mention, 10, [spoof.id])).toEqual([target]);
+      expect(filterPaletteSessions([falseHit], mention.slice(0, -1))).toEqual([falseHit]);
+      expect(filterPaletteSessions([falseHit], id)).toEqual([falseHit]);
+    }
+    expect(matchSessionTitles([note, target], mention, [])).toEqual([target, note]);
+    expect(matchSessionTitles([note], 'See ' + mention, [])).toEqual([note]);
+    expect(matchSessionTitles([{ ...target, title: mention }], mention, [])).toHaveLength(1);
+  });
+
+  it('prevents fallback across every switcher and command scope, including an untrusted stale inventory', () => {
+    for (const mode of ['quick', 'sessions', 'all', 'archived', 'projects', 'commands', 'workers', 'closed'] as const) {
+      for (const changes of [
+        { loading: true }, { error: true }, { source: undefined }, { archived: [id] }, { pending: [id] },
+        { hidden: [id] }, { source: { ...source, sessions: [target, target] } },
+        { source: { ...source, sessions: [target, { ...target, id: id.toUpperCase() }] } },
+        { source: { ...source, sessions: [{ ...target, created_at: NOW + 1 }] } },
+        { source: { ...source, sessions: [{ ...target, parent_id: note.id }] } },
+      ]) {
+        expect(paletteResults([command], [spoof, target], mention, [spoof.id], [file], {
+          mode, inventory: { ...inventory, ...changes }, projects: [project], archived: [spoof],
+          recentFiles: [file], showQuickActions: true, includeSettings: true,
+        }).entries).toEqual([]);
+      }
+    }
+    for (const changes of [{ hidden: [note.id] }, { pending: [note.id] }, { archived: [note.id] }]) {
+      expect(filterPaletteSessions([note], mention, 10, [], { ...inventory, ...changes })).toEqual([]);
+    }
+  });
+
+  it('requires one exact eligible session, ignoring ambiguous roots, files, skills and agents', () => {
+    const body = 'session:' + id.toUpperCase();
+    const agent = { name: body, mode: 'primary', scope: 'project', description: '', model: null, tools: 'inherit' };
+    const skill = { id: body, name: body, description: null, path: body, scope: 'project' as const };
+    for (const rows of [
+      [note], [spoof], [target, target], [target, { ...target, created_at: NOW + 1 }],
+      [{ ...target, parent_id: note.id }], [{ ...target, workspace_path: '../elsewhere' }],
+      [{ ...target, created_at: 0 }], [target, { ...target, parent_id: note.id }],
+    ]) {
+      expect(filterMentionSessions(rows, body)).toEqual([]);
+      expect(buildMentionItems([body], [skill], rows, body, {}, [agent])).toEqual([]);
+    }
+    expect(filterMentionSessions([target, spoof], mention, 0)).toEqual([]);
+    expect(buildMentionItems([body], [skill], [spoof, target], body, {}, [agent]))
+      .toEqual([{ kind: 'session', session: target }]);
+    expect(filterMentionSessions([spoof], 'session:abcd')).toEqual([spoof]);
+    expect(filterMentionSessions([spoof], id)).toEqual([spoof]);
   });
 });

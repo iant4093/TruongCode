@@ -2030,6 +2030,7 @@ impl AgentRunner {
             let active_tools = self.tools_for_mode(step_mode);
             let mut tool_definitions: Vec<ToolDefinition> =
                 active_tools.iter().map(|tool| tool.definition()).collect();
+            super::tool_documents::configure_read(config, &mut tool_definitions);
             if !skill_ids.is_empty() {
                 if let Some(skill) = tool_definitions
                     .iter_mut()

@@ -31,32 +31,14 @@ import { markdownSyntaxBudget, whenMarkdownIdle } from '../lib/markdownSyntax';
 import { replyTarget, type FileNavigation } from '../lib/fileNavigation';
 import { splitMermaidFences } from '../lib/mermaidFences';
 import { APPEARANCE_CHANGE_EVENT } from '../lib/preferences';
+import { bindSessionChip, sessionChipToken, type ChipToken } from '../lib/sessionChip';
 import {
-  parseSessionMention,
   sessionLinkLabel,
   sessionLinkTitle,
   SESSION_MENTION_PREFIX,
   type SessionLinkLookup,
 } from '../lib/sessionMentions';
 import { MermaidDiagram } from './MermaidDiagram';
-
-// Bind actions to the renderer's token. Repeated labels, altered data
-// attributes and cloned markup must never reassign a chip to another chat.
-type ChipToken = { id: string; raw: string };
-const chipTokens = new WeakMap<HTMLButtonElement, ChipToken>();
-
-export function bindSessionChip(button: HTMLButtonElement, token: ChipToken) {
-  if (parseSessionMention(token.raw) !== token.id || button.dataset.sessionId !== token.id ||
-      button.dataset.sessionRaw !== token.raw) return;
-  chipTokens.set(button, token);
-  return () => { if (chipTokens.get(button) === token) chipTokens.delete(button); };
-}
-
-export function sessionChipToken(button: HTMLButtonElement) {
-  const token = chipTokens.get(button);
-  return token && button.isConnected && !button.disabled && !button.closest('[inert],[hidden]') &&
-    button.dataset.sessionId === token.id && button.dataset.sessionRaw === token.raw ? token : null;
-}
 
 const MarkdownViewImpl: FC<{
   text: string;
@@ -186,12 +168,13 @@ const MarkdownViewImpl: FC<{
   }, [rendered, previewTab]);
 
   useLayoutEffect(() => {
-    if (!chips.length || !root.current) return;
+    const mention = renderOptions.sessionMention;
+    if (!chips.length || !root.current || !mention) return;
     const buttons = root.current.querySelectorAll<HTMLButtonElement>('button.md-session-link');
     if (buttons.length !== chips.length) return;
-    const release = chips.map((token, index) => bindSessionChip(buttons[index], token));
+    const release = chips.map((token, index) => bindSessionChip(buttons[index], token, mention.label(token.id)));
     return () => { for (const unbind of release) unbind?.(); };
-  }, [chips]);
+  }, [chips, renderOptions]);
 
   // Keep the same subscription during streaming unless the missing
   // languages or active palette change. Never retry on each text delta.

@@ -44,10 +44,27 @@ pub(super) struct LocalScope {
     pub(super) session: Uuid,
     pub(super) ticket: Uuid,
     pub(super) painted: Option<Uuid>,
+    // A scope entered via Ctrl+A survives filter changes. A local exact
+    // mention only borrows that checked workflow while the token is whole.
+    pub(super) literal_only: bool,
+}
+
+/// A complete explicit chat reference never ranks as a title, even
+/// when there is no matching record in the current scope.
+pub(super) fn literal_id(query: &str) -> Option<Uuid> {
+    let token = query.trim();
+    (token.len() == super::tabs::MENTION_LEN)
+        .then(|| super::tabs::mention_at(token))
+        .flatten()
 }
 
 pub(super) fn transferable_query(query: &str) -> bool {
-    query.chars().count() <= MAX_SESSION_FILTER_CHARS
+    plain_filter(query, MAX_SESSION_FILTER_CHARS)
+}
+
+pub(super) fn plain_filter(query: &str, room: usize) -> bool {
+    query.len() <= room.saturating_mul(4)
+        && query.chars().count() <= room
         && !query.chars().any(|c| {
             super::palette::unsafe_character(c)
                 || matches!(
@@ -259,6 +276,7 @@ impl SessionAction {
 ///
 /// * An empty or whitespace-only query keeps every session in the supplied
 ///   (newest-first) order.
+/// * A standalone `@session:<uuid>` selects only that primary by identity.
 /// * Every whitespace-separated token must match the session. A token matches
 ///   the title (case-insensitive substring, or an in-order fuzzy subsequence),
 ///   the model id (substring), the mode (`build`/`plan`/`explore` prefix) or
@@ -270,6 +288,13 @@ impl SessionAction {
 /// * A blank persisted title matches the word `untitled`, matching the
 ///   `(untitled session)` label shown in the overlay.
 pub fn filter_session_indices(sessions: &[SessionRecord], query: &str) -> Vec<usize> {
+    if let Some(id) = literal_id(query) {
+        return sessions
+            .iter()
+            .position(|row| row.id == id && !id.is_nil() && row.parent_id.is_none())
+            .into_iter()
+            .collect();
+    }
     let tokens: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
     if tokens.is_empty() {
         return (0..sessions.len()).collect();

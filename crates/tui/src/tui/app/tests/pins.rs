@@ -712,3 +712,69 @@ async fn local_assignments_switch_live_tabs_or_pins_without_swapping_drafts() {
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn session_literal_pins_cannot_outrank_a_referenced_chat() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let target = saved_session(&host, "Referenced chat", None);
+    let marker = format!("@session:{}", target.id);
+    let spoof = saved_session(&host, &marker, None);
+    focus(&mut host, &spoof).await;
+    pin(&mut host).await;
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    host.open_sessions();
+    host.state.handle_paste(&marker);
+    assert_eq!(listed(&host), [target.id], "pinned impostor {}", spoof.id);
+    host_key_plain(&mut host, KeyCode::F(5)).await;
+    assert_eq!(listed(&host), [target.id]);
+    assert!(host.runtime.repository.delete_session(target.id).unwrap());
+    host_key_plain(&mut host, KeyCode::F(5)).await;
+    assert!(listed(&host).is_empty());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+#[tokio::test]
+async fn session_literal_stays_primary_only_and_preserves_ordinary_title_and_bare_id_searches() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let active = host.session_id;
+    let target = saved_session(&host, "Review design", None);
+    let child = saved_session(&host, "Child task", Some(target.id));
+    let repo = host.runtime.repository.clone();
+    repo.set_session_archived(target.id, true).unwrap();
+    for id in [child.id, target.id] {
+        let marker = format!("@session:{id}");
+        let _ = saved_session(&host, &marker, None);
+        host.open_sessions();
+        host.state.handle_paste(&marker);
+        assert!(listed(&host).is_empty());
+        let _ = fork_picker::draw(&mut host, 100, 22);
+        host_key_plain(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.session_id, active);
+        host.open_sessions();
+        host.state.handle_paste(&id.to_string());
+        assert_eq!(listed(&host), [id]);
+    }
+    repo.set_session_archived(target.id, false).unwrap();
+    host.open_sessions();
+    assert!(fork_picker::draw(&mut host, 108, 24).contains("paste @session:ID"));
+    for ch in format!(
+        "\u{00a0} @session:{}  ",
+        target.id.to_string().to_uppercase()
+    )
+    .chars()
+    {
+        assert!(host.state.push_session_filter_char(ch));
+    }
+    assert_eq!(listed(&host), [target.id]);
+    assert!(host.state.local_scope.is_some());
+    while host.state.backspace_session_filter() {}
+    assert!(host.state.local_scope.is_none());
+    host.state.handle_paste("design Review");
+    assert_eq!(listed(&host), [target.id]);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

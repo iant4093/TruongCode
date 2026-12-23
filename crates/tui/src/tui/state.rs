@@ -360,6 +360,14 @@ pub enum Effect {
     OpenScopedSession { ticket: Uuid, id: Uuid },
     /// Open the workspace session picker at an exact ID without switching.
     FindSession { session: Uuid, id: Uuid },
+    /// Resolve one literal chat reference in this workspace for review.
+    FindMention { session: Uuid, id: Uuid },
+    /// Recheck the painted tab and owner before following a literal reference.
+    MentionTab {
+        session: Uuid,
+        ticket: Uuid,
+        action: TabAction,
+    },
     /// Revalidate a single visible file match against the current policy.
     ChooseWorkspaceFile(Uuid),
     /// Continue only the visible review of the current file selection.
@@ -2207,6 +2215,9 @@ pub struct AppState {
     pub(super) scrollbar_input: Option<scrollbar::Pointer>,
     pub(super) tab_pointer: super::render::tab_strip::Pointer,
     pub(super) tab_mention: Option<Box<super::tabs::Mention>>,
+    // Only the currently painted literal lookup can authorize a tab effect.
+    pub(super) tab_lookup_ticket: Option<Uuid>,
+    pub(super) lookup_screen: Option<ratatui::layout::Size>,
     pub(super) tab_link: Option<Box<super::tabs::Link>>,
     /// Only the complete, unobscured Ctrl+B footer hint in the last frame.
     pub(super) background_hint: Option<ratatui::layout::Rect>,
@@ -2522,6 +2533,8 @@ impl AppState {
             scrollbar_input: None,
             tab_pointer: Default::default(),
             tab_mention: None,
+            tab_lookup_ticket: None,
+            lookup_screen: None,
             tab_link: None,
             background_hint: None,
             selection: Default::default(),
@@ -2946,6 +2959,8 @@ impl AppState {
         self.scrollbar_input = None;
         self.tab_pointer.clear();
         self.tab_mention = None;
+        self.tab_lookup_ticket = None;
+        self.lookup_screen = None;
         self.tab_link = None;
         self.background_hint = None;
         self.selection.clear();
@@ -4076,7 +4091,47 @@ impl AppState {
             session,
             ticket: Uuid::new_v4(),
             painted: None,
+            literal_only: false,
         }));
+    }
+
+    // A key can precede Resize on Windows or follow an unreported size
+    // change. Positively recheck geometry for the displayed lookup.
+    pub(super) fn check_lookup_screen(&mut self, size: ratatui::layout::Size) {
+        if self.lookup_screen.is_none_or(|seen| seen == size) {
+            return;
+        }
+        self.lookup_screen = None;
+        match &mut self.overlay {
+            Overlay::Tabs { painted, .. } if self.tab_lookup_ticket.take().is_some() => {
+                *painted = None
+            }
+            Overlay::Workspaces(menu) if menu.lookup_ticket.is_some() => menu.invalidate(),
+            Overlay::Sessions { query, .. } if super::sessions::literal_id(query).is_some() => {
+                self.invalidate_local_scope()
+            }
+            _ => {}
+        }
+    }
+
+    fn sync_literal_scope(&mut self) {
+        if self
+            .local_scope
+            .as_ref()
+            .is_some_and(|view| !view.literal_only)
+        {
+            return;
+        }
+        let exact = matches!(&self.overlay,Overlay::Sessions{query,..}
+            if super::sessions::literal_id(query).is_some());
+        self.local_scope = self.session_id.filter(|_| exact).map(|session| {
+            Box::new(super::sessions::LocalScope {
+                session,
+                ticket: Uuid::new_v4(),
+                painted: None,
+                literal_only: true,
+            })
+        });
     }
 
     pub(super) fn invalidate_local_scope(&mut self) {
@@ -4118,6 +4173,7 @@ impl AppState {
         query.push_str(text);
         *matches = pins.matches(sessions, archived, query);
         *error = None;
+        self.sync_literal_scope();
     }
 
     /// Indices into the overlay's `sessions` in ranked display order for the
@@ -4183,6 +4239,7 @@ impl AppState {
         *selected = 0;
         *matches = pins.matches(sessions, archived, query);
         *error = None;
+        self.sync_literal_scope();
         true
     }
 
@@ -4210,6 +4267,7 @@ impl AppState {
         *selected = 0;
         *matches = pins.matches(sessions, archived, query);
         *error = None;
+        self.sync_literal_scope();
         true
     }
 
@@ -5003,6 +5061,8 @@ impl AppState {
         self.scrollbar_input = None;
         self.tab_pointer.clear();
         self.tab_mention = None;
+        self.tab_lookup_ticket = None;
+        self.lookup_screen = None;
         self.tab_link = None;
         self.background_hint = None;
         self.selection.clear();
@@ -5256,6 +5316,8 @@ impl AppState {
     /// Close any popup/overlay and reset the idle double-tap state.
     pub fn close_overlay(&mut self) {
         self.tab_link = None;
+        self.tab_lookup_ticket = None;
+        self.lookup_screen = None;
         self.painted_delete = None;
         self.local_scope = None;
         self.saved_search = None;
@@ -5459,13 +5521,28 @@ impl AppState {
         if matches!(self.overlay, Overlay::Workspaces(_)) {
             return self.choose_workspace(false);
         }
-        if let Overlay::Sessions { action, .. } = &self.overlay {
+        if let Overlay::Sessions {
+            action,
+            query,
+            archived,
+            ..
+        } = &self.overlay
+        {
             if !action.is_browse() {
                 return Vec::new();
             }
-            let Some(id) = self.selected_session_record().map(|row| row.id) else {
+            let Some(row) = self.selected_session_record() else {
                 return Vec::new();
             };
+            let id = row.id;
+            if super::sessions::literal_id(query).is_some_and(|target| {
+                self.local_scope.is_none()
+                    || id != target
+                    || row.parent_id.is_some()
+                    || archived.contains(&id)
+            }) {
+                return Vec::new();
+            }
             if let Some(view) = &self.local_scope {
                 if view.painted != Some(id)
                     || Some(view.session) != self.session_id

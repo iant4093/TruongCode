@@ -6,7 +6,7 @@ import { Composer } from '../components/Composer';
 import type { ComposerCommand } from '../contract';
 import { buildDesktopCommands } from '../lib/composer';
 import { effectiveKeymap } from '../lib/keymap';
-import { SESSION_ID, SESSION_ID_2 } from './fixtures';
+import { session, SESSION_ID, SESSION_ID_2 } from './fixtures';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 type Props = ComponentProps<typeof Composer>;
@@ -384,5 +384,70 @@ it('uses the active keymap in sent-prompt search, with no draft change or recall
   expect(input.value).toBe('');
   expect(send('Escape', {})).toBe(true);
   expect(document.activeElement).toBe(input);
+  unchanged();
+});
+
+const exactToken = '@session:' + SESSION_ID_2;
+const original = { ...session({ id: SESSION_ID_2, title: 'Exact chat' }), workspace_path: '/work' };
+const impersonator = { ...original, id: '90000000-1111-4111-8111-111111111111', title: exactToken };
+
+it('refuses a pasted token without its exact chat until Escape, including aliases, repeats and staged names', () => {
+  const { key, host, input, selected, unchanged, onSend } = mount({
+    value: exactToken, files: [exactToken.slice(1)], sessions: [impersonator],
+    attachments: [{ id: 'draft', name: exactToken + '.png', media_type: 'image/png', size: 1, data: 'eA==', previewUrl: '' }],
+  });
+  expect(host.querySelector('.composer-popup')?.textContent).toContain('Press Esc to keep the token as text');
+  expect(host.querySelector('[role=option]')).toBeNull();
+  expect(input.getAttribute('aria-activedescendant')).toBeNull();
+  for (const mods of [{}, { altKey: true }, { metaKey: true }, { ctrlKey: true }, { repeat: true }]) {
+    expect(key('Enter', mods)).toBe(true);
+  }
+  expect(key('Tab')).toBe(true);
+  expect(key('ArrowDown')).toBe(true);
+  expect(key('Enter', { isComposing: true })).toBe(false);
+  expect(key('Enter', { shiftKey: true })).toBe(false);
+  expect(selected()).toBeNull();
+  expect(input.value).toBe(exactToken);
+  unchanged();
+  expect(key('Escape')).toBe(true);
+  expect(host.querySelector('.composer-popup')).toBeNull();
+  expect(input.value).toBe(exactToken);
+  expect(key('Enter', { repeat: true })).toBe(true);
+  unchanged();
+  expect(key('Enter')).toBe(true);
+  expect(onSend).toHaveBeenCalledTimes(1);
+});
+
+it('keeps an exact token tied to the displayed owner through replacement and disappearance', () => {
+  const { key, host, input, selected, unchanged, refresh, onChange } =
+    mount({ value: exactToken, sessions: [impersonator, original] });
+  expect(host.querySelectorAll('[role=option]')).toHaveLength(1);
+  expect(selected()?.textContent).toContain('Exact chat');
+  const newer = { ...original, created_at: original.created_at + 1 };
+  refresh({ sessions: [impersonator, newer] });
+  expect(selected()).toBeNull();
+  expect(key('Enter')).toBe(true);
+  refresh({ sessions: [impersonator] });
+  refresh({ sessions: [original] });
+  expect(selected()).toBeNull();
+  expect(key('Tab')).toBe(true);
+  expect(input.value).toBe(exactToken);
+  unchanged();
+  expect(key('ArrowDown')).toBe(true);
+  expect(selected()?.textContent).toContain('Exact chat');
+  expect(key('Enter')).toBe(true);
+  expect(onChange.mock.calls[0]?.[0]).toBe(exactToken + ' ');
+});
+
+it('keeps an active-chat or ambiguous worker token literal and protects a pending follow-up', () => {
+  const { key, host, unchanged, refresh } = mount({
+    busy: true, value: exactToken, sessions: [original, { ...original, parent_id: SESSION_ID }, impersonator],
+  });
+  expect(host.querySelector('[role=option]')).toBeNull();
+  expect(key('Enter')).toBe(true);
+  expect(key('Enter', { altKey: true })).toBe(true);
+  refresh({ sessionId: original.id, sessions: [original] });
+  expect(host.querySelector('[role=option]')).toBeNull();
+  expect(key('Enter', { ctrlKey: true })).toBe(true);
   unchanged();
 });
