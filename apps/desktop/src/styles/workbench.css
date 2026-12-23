@@ -12585,6 +12585,19 @@ html:is([data-text-rendering='legibility'], [data-text-rendering='precision'])
 
 .diagnostic-controls strong,
 .diagnostic-transport > span { margin-right: auto; }
+.diagnostic-retries {
+  display: grid;
+  gap: 6px;
+  padding: 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.diagnostic-retries ol { list-style: none; margin: 0; padding: 0; }
+.diagnostic-retries li { display: flex; gap: 12px; padding: 3px 0; }
+.diagnostic-retries li span:first-child { min-width: 8ch; color: var(--text-secondary); }
+.diagnostic-retries button[aria-disabled="true"] { opacity: 0.55; cursor: default; }
 .diagnostic-controls .button,
 .diagnostic-recording-bar .button {
   min-height: 28px;
@@ -16061,6 +16074,32 @@ button.file-viewer-ln[aria-pressed="true"] {
 
 /* Markdown reuses the transcript MarkdownView (existing .md-* styles, light
    and dark aware): readable measure with room for tables/code to scroll. */
+.file-preview-markdown-wrap { position: relative; }
+
+.file-preview-link-notice {
+  position: absolute;
+  z-index: 3;
+  inset: auto 10px 10px auto;
+  max-width: min(560px, calc(100% - 20px));
+  max-height: calc(100% - 20px);
+  overflow: auto;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-card);
+  color: var(--text-primary);
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.16);
+  font-size: 12px;
+}
+
+.file-preview-link-notice[data-top] { bottom: auto; top: 10px; }
+.file-preview-link-notice span { flex: 1 1 14em; min-width: 0; overflow-wrap: anywhere; }
+.file-preview-link-notice .button { min-height: 25px; padding: 3px 8px; }
+
 .file-preview-markdown-wrap .file-preview-scroll {
   padding: 20px 28px 30px;
 }

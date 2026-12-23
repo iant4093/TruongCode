@@ -169,6 +169,7 @@ import {
   isExternalTerminal,
 } from '../lib/openIn';
 import { openExternalUrl } from '../lib/tauri';
+import { previewLinkCurrent, terminalBrowserDestination } from '../lib/browserTerminalLink';
 import {
   initialImageZoom,
   type ImageZoomState,
@@ -199,6 +200,22 @@ type MediaState =
   | { status: 'ready'; media: WorkspaceMedia; playbackUrl: string | null }
   | { status: 'error'; error: string };
 
+interface PreviewLink {
+  anchor: HTMLAnchorElement;
+  root: HTMLElement;
+  target: ReturnType<typeof terminalBrowserDestination>;
+  visible: () => boolean;
+  keyboard: boolean;
+  top: boolean;
+  deadline: number;
+  chosen: boolean;
+}
+
+type LinkNotice = {
+  link: PreviewLink;
+  stage: 'checking' | 'offer' | 'opening' | 'failed';
+};
+
 function isSvgFile(file: WorkspaceFileContent): boolean {
   return (file.extension ?? file.name.split('.').pop() ?? '').toLowerCase() === 'svg';
 }
@@ -212,6 +229,7 @@ export function FileViewer({
   initialEndLine,
   initialHeading,
   currentFile,
+  onOpenPreviewLink,
   onHeadingHandled,
   position,
   onRemember,
@@ -241,6 +259,7 @@ export function FileViewer({
   /** One destination from the winning read of a linked Markdown document. */
   initialHeading?: string;
   currentFile?: () => boolean;
+  onOpenPreviewLink?: (url: string, current: () => boolean) => Promise<boolean>;
   onHeadingHandled?: () => void;
   position?: FilePosition;
   onRemember?: (position: FilePosition) => void;
@@ -543,6 +562,97 @@ export function FileViewer({
     return region?.isConnected && !region.closest('[hidden], [inert]') ? region : null;
   }
 
+  // Keep recovery inside the modal. A shell denial alone never opens a
+  // page, and notices expire with this exact read, even at the same path.
+  const linkNotice = useRef<HTMLDivElement>(null);
+  const linkAction = useRef<HTMLButtonElement>(null);
+  const pendingLink = useRef<PreviewLink | null>(null);
+  const [notice, setNotice] = useState<LinkNotice | null>(null);
+  const request = notice?.link;
+  function linkCurrent(link: PreviewLink) {
+    const focus = document.activeElement;
+    return pendingLink.current === link && performance.now() < link.deadline &&
+      (focus === link.anchor || !!linkNotice.current?.contains(focus)) &&
+      link.visible() && currentMarkdown() === link.root;
+  }
+  function clearLink(link: PreviewLink, restore = false) {
+    if (pendingLink.current !== link) return;
+    pendingLink.current = null;
+    if (restore && linkNotice.current?.contains(document.activeElement) && link.visible() &&
+        currentMarkdown() === link.root) link.anchor.focus({ preventScroll: true });
+    setNotice(null);
+  }
+  useLayoutEffect(() => {
+    setNotice(null);
+    return () => { pendingLink.current = null; };
+  }, [expectedWorkspace, path, file, previewReady, mode, watchEvent?.seq, mediaRefreshKey]);
+  useLayoutEffect(() => {
+    if (!request) return;
+    const check = () => { if (!linkCurrent(request)) clearLink(request); };
+    const cancel = () => clearLink(request);
+    const timer = window.setTimeout(() => clearLink(request, true), Math.max(0, request.deadline - performance.now()));
+    window.addEventListener('blur', cancel);
+    document.addEventListener('visibilitychange', cancel);
+    document.addEventListener('selectionchange', check);
+    document.addEventListener('focusin', check);
+    document.addEventListener('scroll', check, true);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('blur', cancel);
+      document.removeEventListener('visibilitychange', cancel);
+      document.removeEventListener('selectionchange', check);
+      document.removeEventListener('focusin', check);
+      document.removeEventListener('scroll', check, true);
+    };
+  }, [request]);
+  useLayoutEffect(() => {
+    if (!request) return;
+    if (!linkCurrent(request)) clearLink(request);
+    else if (request.keyboard && notice?.stage === 'offer' && document.activeElement === request.anchor) {
+      linkAction.current?.focus({ preventScroll: true });
+    }
+  });
+
+  async function followPreviewLink(root: HTMLElement, anchor: HTMLAnchorElement, raw: string, keyboard: boolean) {
+    if (pendingLink.current?.anchor === anchor || pendingLink.current?.chosen) return;
+    const visible = previewLinkCurrent(root, anchor);
+    if (!visible()) return;
+    anchor.focus({ preventScroll: true });
+    if (document.activeElement !== anchor) return;
+    const bounds = (root.closest('.file-preview-scroll') ?? root).getBoundingClientRect();
+    const link: PreviewLink = {
+      root, anchor, visible, keyboard, chosen: false,
+      target: onOpenPreviewLink && !file?.truncated && anchor.getAttribute('href') === raw
+        ? terminalBrowserDestination(raw) : null,
+      deadline: performance.now() + 10_000,
+      top: anchor.getBoundingClientRect().top > bounds.top + bounds.height / 2,
+    };
+    pendingLink.current = link;
+    setNotice({ link, stage: 'checking' });
+    try {
+      await openExternalUrl(raw);
+      clearLink(link);
+    } catch {
+      if (!linkCurrent(link)) return clearLink(link);
+      setNotice({ link, stage: link.target ? 'offer' : 'failed' });
+    }
+  }
+  async function approveLink(link: PreviewLink) {
+    if (link.chosen || !link.target || !onOpenPreviewLink) return;
+    if (!linkCurrent(link) || terminalBrowserDestination(link.anchor.getAttribute('href') ?? '')?.url !== link.target.url) {
+      clearLink(link);
+      return;
+    }
+    link.chosen = true;
+    setNotice({ link, stage: 'opening' });
+    const opened = await onOpenPreviewLink(link.target.url, () => linkCurrent(link)).catch(() => false);
+    if (opened || !linkCurrent(link)) clearLink(link);
+    else {
+      if (linkNotice.current?.contains(document.activeElement)) link.anchor.focus({ preventScroll: true });
+      setNotice({ link, stage: 'failed' });
+    }
+  }
+
   // Seek after restoring the tab's saved position. Only this read may use
   // the fragment, even on a missing heading, failed render or interruption.
   useLayoutEffect(() => {
@@ -784,7 +894,14 @@ export function FileViewer({
   });
 
   useFileViewerKeys({
-    tabs, suspended: suspended || !!command, onClose, panel: panelRef, handleFind: find.handleKey,
+    tabs, suspended: suspended || !!command, onClose, panel: panelRef,
+    handleFind: event => {
+      if (event.key !== 'Escape' || !request) return find.handleKey(event);
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) clearLink(request, true);
+      return true;
+    },
     fullscreen: imageFullscreen, exitFullscreen: () => setImageFullscreen(false),
   });
 
@@ -859,7 +976,7 @@ export function FileViewer({
     if (!root?.contains(anchor)) return;
     const action = previewDestination(anchor.getAttribute('href') ?? '', displayPath);
     if (action.kind === 'external') {
-      void openExternalUrl(action.url).catch(() => undefined);
+      if (event.isTrusted && event.detail < 2) void followPreviewLink(root, anchor, action.url, event.detail === 0);
     } else if (action.kind === 'line') {
       // The same file and line reuse the viewer key if the user switched
       // back to Preview after an earlier source jump.
@@ -929,7 +1046,12 @@ export function FileViewer({
     // truncation notice above the preview).
     const renderMermaid = !loaded.truncated && markdownMermaidAllowed(loaded);
     return (
-      <div className="file-preview file-preview-markdown-wrap" data-preview-kind="markdown">
+      <div className="file-preview file-preview-markdown-wrap" data-preview-kind="markdown"
+        onKeyDownCapture={event => {
+          if (!(event.target instanceof Element && event.target.closest('a[href],.file-preview-link-notice'))) return;
+          if ((event.key === 'Enter' || event.key === ' ') &&
+              (event.repeat || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229)) event.preventDefault();
+        }}>
         {model.notices.map((notice) => (
           <div className="file-viewer-notice" role="status" key={notice}>
             {notice}
@@ -951,6 +1073,28 @@ export function FileViewer({
             find={find.markdown}
             onClick={handlePreviewClick}
           />
+        )}
+        {notice && notice.stage !== 'checking' && (
+          <div className="file-preview-link-notice" ref={linkNotice} data-top={notice.link.top || undefined}
+            onMouseDown={event => { if (event.button === 0) event.preventDefault(); }}>
+            <span role="status">
+              {notice.stage === 'failed' || !notice.link.target ? 'Could not open this link.' :
+                notice.stage === 'opening' ? 'Opening ' + notice.link.target.host + '…' :
+                  'Could not open ' + notice.link.target.host + ' in the system browser.'}
+            </span>
+            {notice.link.target && notice.stage !== 'failed' && (
+              <button type="button" className="button" ref={linkAction}
+                aria-label={'Open ' + notice.link.target.host + ' in a new Browser tab'}
+                aria-disabled={notice.stage === 'opening'}
+                onClick={event => {
+                  if (event.isTrusted && event.button === 0 && event.detail < 2 && notice.stage === 'offer') {
+                    void approveLink(notice.link);
+                  }
+                }}>View in Browser</button>
+            )}
+            <button type="button" className="icon-button" aria-label="Dismiss link notice"
+              onClick={() => clearLink(notice.link, true)}><X size={14} aria-hidden="true" /></button>
+          </div>
         )}
       </div>
     );

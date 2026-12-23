@@ -46,7 +46,7 @@ use crate::tui::sessions::{
 use crate::tui::state::scrollbar::{Track, THUMB};
 use crate::tui::state::{
     AppState, HelpScroll, NoticeKind, Overlay, PermissionModal, PermissionViewport, QuestionModal,
-    SecretModal, ToolCard, ToolStatus, TranscriptEntry, UserShell, MAX_COMPOSER_ROWS,
+    QuestionPage, SecretModal, ToolCard, ToolStatus, TranscriptEntry, UserShell, MAX_COMPOSER_ROWS,
 };
 use crate::tui::theme::Theme;
 
@@ -118,6 +118,8 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
 /// PageUp/PageDown can use ordinary scroll offsets regardless of wrapping.
 pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     let start = Instant::now();
+    // Early returns for other screens revoke the old question viewport.
+    let prior_question = state.question_page.take();
     state.painted_tool = None;
     state.painted_delete = None;
     if let Some(menu) = &mut state.agent_menu {
@@ -254,13 +256,13 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
             menu.layout = layout;
         }
     } else {
-        draw_chat(frame, state);
+        draw_chat(frame, state, prior_question);
     }
     super::theme::colors::finish(frame, state.monochrome());
     state.debug.painted(start.elapsed());
 }
 
-fn draw_chat(frame: &mut Frame, state: &mut AppState) {
+fn draw_chat(frame: &mut Frame, state: &mut AppState, prior_question: Option<QuestionPage>) {
     state.prepare_permission_frame();
     // A very small viewport falls back to a borderless prompt at full width.
     let area = frame.area();
@@ -487,7 +489,9 @@ fn draw_chat(frame: &mut Frame, state: &mut AppState) {
             && state.pending_question.is_none()
             && state.pending_secret.is_none();
     }
+    state.question_page = prior_question;
     let (viewport, modals) = draw_frame(frame, state, true);
+    state.question_page = modals.question;
     if modals.delete_visible {
         state.mark_delete_frame();
     }
@@ -558,6 +562,7 @@ struct Viewport {
 
 #[derive(Default)]
 struct ModalLayout {
+    question: Option<QuestionPage>,
     steer_visible: bool,
     secret_visible: bool,
     delete_visible: bool,
@@ -592,6 +597,7 @@ fn draw_frame(
         return (
             None,
             ModalLayout {
+                question: None,
                 steer_visible: false,
                 secret_visible: false,
                 delete_visible: false,
@@ -3426,10 +3432,9 @@ fn render_modal_overlays(
     });
     // T101: drawn last so the ask-user form owns the screen when both it and a
     // permission prompt are somehow pending (the question keys win too).
-    if let Some(modal) = &state.pending_question {
-        render_question_modal(frame, area, modal, theme);
-    }
+    let question = render_question_modal(frame, area, state, theme);
     ModalLayout {
+        question,
         steer_visible: false,
         secret_visible,
         delete_visible,
@@ -5974,13 +5979,19 @@ fn secret_modal_layout(
 /// Render the active ask-user question form as a centered Copper Tide modal.
 /// The body scrolls to keep the highlighted row visible when the terminal is
 /// short; a `▲/▼ more` cue is appended to the title while content is clipped.
-fn render_question_modal(frame: &mut Frame, area: Rect, modal: &QuestionModal, theme: &Theme) {
+fn render_question_modal(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    theme: &Theme,
+) -> Option<QuestionPage> {
+    let modal = state.pending_question.as_ref()?;
     if area.width < 12 || area.height < 5 {
-        return;
+        return None;
     }
     let width = area.width.saturating_sub(4).clamp(24, 88).min(area.width);
     let inner_width = usize::from(width.saturating_sub(2)).max(1);
-    let (content, focus) = question_modal_layout(modal, inner_width, theme);
+    let (content, focus, required) = question_modal_layout(modal, inner_width, theme);
     let max_height = area.height.saturating_sub(2).max(4).min(area.height);
     let desired = u16::try_from(content.len() + 2).unwrap_or(u16::MAX);
     let height = desired.min(max_height).max(4.min(area.height));
@@ -5998,9 +6009,20 @@ fn render_question_modal(frame: &mut Frame, area: Rect, modal: &QuestionModal, t
         }
         offset.min(content.len().saturating_sub(visible_height))
     };
+    let page = state.question_layout(
+        (inner_width, visible_height),
+        content.len(),
+        offset,
+        required,
+    )?;
+    let offset = page.offset;
     let more_above = offset > 0;
     let more_below = offset + visible_height < content.len();
-    let mut title = format!("question · {}", modal.progress_label());
+    let mut title = if inner_width >= 32 {
+        format!("question · {}", modal.progress_label())
+    } else {
+        modal.progress_label()
+    };
     match (more_above, more_below) {
         (true, true) => title.push_str(" · ▲▼"),
         (true, false) => title.push_str(" · ▲"),
@@ -6008,11 +6030,33 @@ fn render_question_modal(frame: &mut Frame, area: Rect, modal: &QuestionModal, t
         (false, false) => {}
     }
 
-    let block = modal_block(title, theme.accent, theme);
+    let fits = inner_width >= 22
+        && visible_height >= 3
+        && required != 0
+        && content.iter().all(|row| row.width() <= inner_width);
+    let hint = if modal.submitting {
+        ""
+    } else if !fits {
+        "Resize to answer"
+    } else if !page.ready && page.first > 0 {
+        "PgUp to read"
+    } else if !page.ready {
+        "PgDn to read"
+    } else if more_above || more_below {
+        "PgUp/PgDn · Enter"
+    } else if !modal.editing_custom
+        && modal.question().is_some_and(|q| q.multiple)
+        && inner_width >= 38
+    {
+        "Space toggles · Enter to continue"
+    } else {
+        "Enter to continue"
+    };
+    let block = modal_block(title, theme.accent, theme).title_bottom(hint);
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     if inner.height == 0 || inner.width == 0 {
-        return;
+        return None;
     }
     let visible: Vec<Line<'static>> = content
         .into_iter()
@@ -6020,6 +6064,7 @@ fn render_question_modal(frame: &mut Frame, area: Rect, modal: &QuestionModal, t
         .take(usize::from(inner.height))
         .collect();
     frame.render_widget(Paragraph::new(Text::from(visible)), inner);
+    (fits && !modal.submitting).then_some(page)
 }
 
 /// Build the lines shown inside the ask-user modal. Exposed for state/render
@@ -6033,19 +6078,20 @@ pub fn question_modal_lines(
 }
 
 /// Layout result: the full wrapped content and the inclusive/exclusive line
-/// span of the row that must stay visible (scroll-to-focus on short screens).
+/// span to keep focused and the last exclusive line of the proposed answer.
+/// Review covers the question, any selected rows and the current choice.
 fn question_modal_layout(
     modal: &QuestionModal,
     inner_width: usize,
     theme: &Theme,
-) -> (Vec<Line<'static>>, (usize, usize)) {
+) -> (Vec<Line<'static>>, (usize, usize), usize) {
     let width = inner_width.max(1);
     let mut lines: Vec<Line<'static>> = Vec::new();
     let Some(question) = modal.question() else {
-        return (lines, (0, 0));
+        return (lines, (0, 0), 0);
     };
     let Some(draft) = modal.draft() else {
-        return (lines, (0, 0));
+        return (lines, (0, 0), 0);
     };
 
     // Header badge (or a quiet QUESTION label) with a multi-select cue.
@@ -6082,6 +6128,10 @@ fn question_modal_layout(
             }
             lines.push(Line::from(spans));
         }
+    }
+
+    if let Some(header) = lines.pop() {
+        lines.extend(markdown::wrap_line(header, width, WrapMode::Word, &[]));
     }
 
     // The question prompt wrapped under a copper rail; newlines are kept.
@@ -6180,6 +6230,7 @@ fn question_modal_layout(
         row_ends[index] = lines.len();
     }
 
+    let mut custom_preview = false;
     if let Some(other_index) = custom_row {
         let start = lines.len();
         let highlighted = modal.highlighted == other_index;
@@ -6220,6 +6271,7 @@ fn question_modal_layout(
                 let cursor = draft.cursor.min(draft.custom.len());
                 let (start_char, end_char, leading, trailing) =
                     custom_window(&draft.custom, cursor, field_width);
+                custom_preview = leading || trailing;
                 if leading {
                     spans.push(Span::styled("…", field_bg.fg(theme.muted)));
                 }
@@ -6333,7 +6385,30 @@ fn question_modal_layout(
         .filter(|(start, end)| end > start)
         .map(|(start, end)| (*start, *end))
         .unwrap_or((0, lines.len()));
-    (lines, focus)
+    let mut required = focus.1;
+    for row in &draft.selected {
+        if let Some(end) = row_ends.get(*row) {
+            required = required.max(*end);
+        }
+    }
+    if let Some(answer) = draft.custom_answer() {
+        if let Some(end) = custom_row.and_then(|row| row_ends.get(row)) {
+            required = required.max(*end);
+        }
+        if custom_preview {
+            // Keep the horizontal caret window for editing. Review the exact
+            // answer separately when that window needs ellipses.
+            lines.push(Line::styled("  Full answer", Style::new().fg(theme.muted)));
+            lines.extend(markdown::wrap_line(
+                Line::styled(answer, Style::new().fg(theme.accent_soft)),
+                width,
+                WrapMode::Hard,
+                &[],
+            ));
+            required = lines.len();
+        }
+    }
+    (lines, focus, required)
 }
 
 /// Pad and tint a highlighted question row to the full inner width.

@@ -3,6 +3,13 @@ import { checkedCapture, type DiagnosticCapture } from './diagnostics';
 export const SAMPLE_MS = 250;
 export const MAX_RECORDING_MS = 60_000;
 export const MAX_FRAMES = MAX_RECORDING_MS / SAMPLE_MS;
+export const MAX_RETRY_NOTICES = 100;
+
+type RetryCategory = 'network' | 'rateLimit' | 'server' | 'other';
+export interface RecordedRetries {
+  readonly notices: readonly { readonly offsetMs: number; readonly category: RetryCategory }[];
+  readonly truncated: boolean;
+}
 
 export interface DiagnosticFrame {
   readonly offsetMs: number;
@@ -16,6 +23,8 @@ interface Recording {
   readonly status: Status;
   readonly frames: readonly DiagnosticFrame[];
   readonly reason?: Reason;
+  /** Independent of the sampled frames and never part of a saved capture. */
+  readonly retries?: RecordedRetries;
 }
 
 const empty: Recording = Object.freeze({ status: 'empty', frames: Object.freeze([]) });
@@ -39,8 +48,8 @@ export class DiagnosticHistory {
     return () => { this.listeners.delete(listener); };
   };
 
-  private publish(status: Status, frames: readonly DiagnosticFrame[], reason?: Reason) {
-    this.state = status === 'empty' ? empty : Object.freeze({ status, frames, reason });
+  private publish(status: Status, frames: readonly DiagnosticFrame[], reason?: Reason, retries = this.state.retries) {
+    this.state = status === 'empty' ? empty : Object.freeze({ status, frames, reason, retries });
     for (const listener of this.listeners) listener();
   }
 
@@ -94,6 +103,24 @@ export class DiagnosticHistory {
     }
     this.publish('recording', frames);
     this.schedule(observe, generation);
+  }
+
+  /** A retry can start and end between two samples. Accept only its status,
+   * discard the number immediately, and keep elapsed time excluding pauses. */
+  observeRetry(status: number | null) {
+    if (this.state.status !== 'recording' ||
+        (status !== null && (!Number.isInteger(status) || status < 100 || status > 599))) return;
+    const offsetMs = this.offset();
+    if (offsetMs >= MAX_RECORDING_MS) return this.finish('limit');
+    this.elapsed = offsetMs;
+    const category: RetryCategory = status === null ? 'network' :
+      status === 429 ? 'rateLimit' : status >= 500 ? 'server' : 'other';
+    const old = this.state.retries?.notices ?? [];
+    const latest = Object.freeze({ offsetMs, category });
+    this.publish('recording', this.state.frames, undefined, Object.freeze({
+      notices: Object.freeze([latest, ...old.slice(0, MAX_RETRY_NOTICES - 1)]),
+      truncated: old.length === MAX_RETRY_NOTICES,
+    }));
   }
 
   start(observe: Observe) {

@@ -245,6 +245,7 @@ import {
   getRemoteStatus,
   openBrowserTab,
   openTerminalBrowserLink,
+  openPreviewBrowserLink,
   readWorkspaceFile,
   readViewerSnapshot,
   readDiagnosticFile,
@@ -1755,6 +1756,15 @@ function effortBlocked(cur: AppState): string | undefined {
   return cur.modelPickerOpen ? 'Choose a model first' : pickerBlocked(cur) ?? effortDisabledReason(cur.board);
 }
 
+/** Provider retries precede the first chunk of a new assistant message.
+ * A message already visible in this chat cannot be opening its stream. */
+function freshRetryMessage(board: WorkbenchState, id: string) {
+  return typeof id === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id) &&
+    !board.turns.some((turn) => turn.request?.id === id ||
+      turn.blocks.some((block) => block.kind !== 'compaction' && block.messageId === id) ||
+      turn.tools.some((tool) => tool.messageId === id));
+}
+
 function diagnosticsBlocked(s: AppState): string | undefined {
   if (s.phase !== 'ready' || s.setupReconfigure || s.workspaceOpen || s.workspaceBusy ||
       s.pendingSessionId || s.navigating || s.importing || s.deleting || s.moving || s.resyncing ||
@@ -3137,7 +3147,7 @@ export function App() {
       // Only the confirmed root's early stream may fill this turn. An early
       // permission was already shown and is never auto-approved retroactively.
       for (const event of first.early) {
-        if ('session_id' in event && event.session_id === id) handleAgentEvent(event);
+        if ('session_id' in event && event.session_id === id) handleAgentEvent(event, 'buffered');
       }
       if (first.needsSync) void resync();
       return { ...result, migrated, confirmed: true };
@@ -7556,7 +7566,7 @@ export function App() {
     }
   }
 
-  function handleAgentEvent(event: AgentEvent) {
+  function handleAgentEvent(event: AgentEvent, delivery: 'live' | 'buffered' = 'live') {
     if (ref.current.phase !== 'ready') return;
     // Observe an exact receipt even after the user has switched away. The
     // ordinary transcript reducer below still owns cards and notifications.
@@ -7780,6 +7790,17 @@ export function App() {
       ? tabFailure(cur, event.session_id, permissionScope(cur.board, event.session_id)) : undefined;
 
     let nextBoard = applyAgentEvent(ref.current.board, event);
+
+    // Do not replay pre-receipt notices into a recording that may have been
+    // started later. Only the foreground reducer can accept a live retry.
+    if (event.type === 'provider_retry' && delivery === 'live' && cur === ref.current &&
+        nextBoard !== cur.board && nextBoard.retryStatus && diagnosticHistory.snapshot().status === 'recording' &&
+        windowFocusedRef.current && !streamDocumentHidden() && cur.view === 'workbench' && !cur.shellMode &&
+        !cur.selection && !diagnosticsBlocked(cur) && cur.board.activeSessionId === event.session_id &&
+        cur.board.activeSession?.id === event.session_id && runningIdsAtEvent.includes(event.session_id) &&
+        !cur.pendingDelete?.hiddenIds.includes(event.session_id) && freshRetryMessage(cur.board, event.message_id)) {
+      diagnosticHistory.observeRetry(event.status);
+    }
 
     // A modern host verifies unconfirmed steers separately. Only a legacy
     // host still moves its unconfirmed cards into the follow-up queue.
@@ -17984,9 +18005,28 @@ export function App() {
     return fileLinkAvailable(cur) && !cur.fileViewerLoading && !!cur.fileViewerFile &&
       cur.fileViewerHeading === state.fileViewerHeading &&
       cur.fileViewerFile === state.fileViewerFile && cur.fileViewerPath === state.fileViewerPath &&
-      cur.fileViewerWatch.seq === state.fileViewerWatch.seq && cur.composerOwner === state.composerOwner &&
-      cur.preferences.activeTabId === state.preferences.activeTabId && sameComposerOrigin(cur.board, state.board) &&
+      cur.fileViewerWatch.seq === state.fileViewerWatch.seq && sameFileOwner(cur, state) &&
       filesForBoard(cur.fileTabs, cur.board) === openFiles && openFiles.active === cur.fileViewerPath;
+  }
+
+  async function openPreviewLink(url: string, current: () => boolean) {
+    const target = terminalBrowserDestination(url);
+    const available = () => {
+      const cur = ref.current;
+      return current() && currentFileLink() &&
+        cur.board.activeSessionId === (cur.board.activeSession?.id ?? null) &&
+        !cur.permissionPending && !cur.board.permissions.length && !cur.questions.pending.length &&
+        !cur.secretRequests.pending.length && !getContextMenuRequest() && !document.querySelector('[data-source-editor]');
+    };
+    if (!target || url !== target.url || !available()) return false;
+    await openPreviewBrowserLink(target.url, board.workspacePath, terminalChat(board.activeSession));
+    if (!available()) return false;
+    const anchor = fileViewerReturnFocusRef.current;
+    closeFileViewer(false);
+    if (ref.current.fileViewerOpen) return false;
+    if (dockTabOpen(ref.current.workspaceDock, 'browser')) restoreShellFocus(anchor);
+    else openBrowser(anchor);
+    return true;
   }
 
   function currentFileContext() {
@@ -21214,6 +21254,7 @@ export function App() {
               initialEndLine={state.fileViewerEndLine}
               initialHeading={state.fileViewerHeading?.file ? state.fileViewerHeading.heading : undefined}
               currentFile={currentFileLink}
+              onOpenPreviewLink={openPreviewLink}
               onHeadingHandled={() => update((s) => s.fileViewerHeading === state.fileViewerHeading
                 ? { ...s, fileViewerHeading: undefined } : s)}
               position={filePositions.current.get(filePositionKey)}

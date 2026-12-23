@@ -5549,3 +5549,59 @@ async fn read_rechecks_explicit_denial_after_a_suspended_permission_request() {
         assert!(h.tracker.get(&file).is_none());
     }
 }
+
+#[tokio::test]
+async fn read_directory_ranks_a_bounded_prefix_but_counts_every_visible_entry() {
+    let h = Harness::new(AgentMode::Explore);
+    let read = ReadTool::for_agent();
+    for n in (0..417).rev() {
+        h.write_fixture(&format!("items/f{n:03}"), "");
+    }
+    let mut rows = Vec::new();
+    for offset in [1, 200, 399] {
+        let output = read
+            .execute(
+                json!({"path":"items","offset":offset,"limit":1000000}),
+                &h.ctx,
+            )
+            .await
+            .unwrap();
+        let count = output.metadata["entries_returned"].as_u64().unwrap() as usize;
+        assert_eq!(output.metadata["total_entries"], 417);
+        assert_eq!(output.metadata["offset"], offset);
+        assert_eq!(count, if offset == 399 { 19 } else { 199 });
+        assert!(output.content.lines().count() <= 200);
+        rows.extend(output.content.lines().take(count).map(str::to_owned));
+        assert_eq!(output.truncated, offset != 399);
+        if output.truncated {
+            assert_eq!(output.metadata["next_offset"], rows.len() + 1);
+        }
+    }
+    assert_eq!(
+        rows,
+        (0..417).map(|n| format!("f{n:03}")).collect::<Vec<_>>()
+    );
+    let empty = read
+        .execute(json!({"path":"items","offset":i64::MAX}), &h.ctx)
+        .await
+        .unwrap();
+    assert!(!empty.truncated);
+    assert_eq!(empty.metadata["total_entries"], 417);
+    assert_eq!(empty.metadata["entries_returned"], 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn read_directory_skips_special_files_and_keeps_control_names_on_one_row() {
+    let h = Harness::new(AgentMode::Build);
+    h.write_fixture("items/a\nb", "ok");
+    h.write_fixture("items/sub/item", "ok");
+    std::os::unix::fs::symlink("sub", h.root().join("items/alias")).unwrap();
+    let _listener = std::os::unix::net::UnixListener::bind(h.root().join("items/socket")).unwrap();
+    let output = ReadTool::for_agent()
+        .execute(json!({"path":"items"}), &h.ctx)
+        .await
+        .unwrap();
+    assert_eq!(output.content, "a�b\nsub/\n");
+    assert_eq!(output.metadata["total_entries"], 2);
+}

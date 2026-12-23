@@ -136,6 +136,26 @@ pub(super) fn fit_step(
     header
 }
 
+/// Fit one tool-free auxiliary question and a short text reply. The entire
+/// reviewed message must be sent verbatim, so account for every UTF-8 byte
+/// rather than clipping the prompt or relying on a provider tokenizer.
+/// Keep framing space plus a useful answer (or a lower configured ceiling).
+/// A missing model limit never enables a new billable request.
+pub fn fit_auxiliary_text(
+    model: &ModelSpec,
+    system: &str,
+    body: &str,
+    ceiling: u32,
+) -> Option<u32> {
+    let maximum = ceiling.min(model.max_output);
+    let input = system.len().checked_add(body.len())?.checked_add(256)?;
+    let room = model
+        .context_window
+        .checked_sub(u32::try_from(input).ok()?)?;
+    let fitted = room.min(maximum);
+    (fitted != 0 && fitted >= maximum.min(256)).then_some(fitted)
+}
+
 /// Summaries and titles have distinct instructions, tool sets and message
 /// projections. Counts from a normal step cannot be used for either.
 pub(super) fn fit_summary(request: &mut CompletionRequest, model: &ModelSpec) {

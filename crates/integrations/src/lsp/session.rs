@@ -115,12 +115,15 @@ struct SessionInner {
 
 #[derive(Default)]
 struct DiagnosticsState {
-    /// Monotonic counter bumped on every `publishDiagnostics` notification.
+    /// Advance only for a publication accepted for a synchronized file.
     seq: u64,
     entries: HashMap<PathBuf, StoredDiagnostics>,
 }
 
+#[derive(Default)]
 struct StoredDiagnostics {
+    expected: i32,
+    versioned: bool,
     seq: u64,
     diagnostics: Vec<LspDiagnostic>,
 }
@@ -222,13 +225,36 @@ impl SessionInner {
             .unwrap_or(0)
     }
 
-    fn store_diagnostics(&self, key: PathBuf, diagnostics: Vec<LspDiagnostic>) {
+    /// Register before enqueueing didOpen/didChange, even for an immediate
+    /// response. Servers without versions keep their last-known fallback.
+    fn begin_version(&self, key: &Path, version: i32) -> u64 {
         let mut state = lock_unpoisoned(&self.diagnostics);
-        state.seq = state.seq.wrapping_add(1);
-        let seq = state.seq;
-        state
-            .entries
-            .insert(key, StoredDiagnostics { seq, diagnostics });
+        let entry = state.entries.entry(key.to_owned()).or_default();
+        entry.expected = version;
+        if entry.versioned {
+            // Explicitly bound to the previous revision. Never relabel it
+            // as current, even if we time out waiting for the next result.
+            entry.diagnostics.clear();
+            entry.versioned = false;
+        }
+        entry.seq
+    }
+
+    fn store_diagnostics(&self, key: &Path, version: Option<i32>, diagnostics: Vec<LspDiagnostic>) {
+        let mut state = lock_unpoisoned(&self.diagnostics);
+        let seq = state.seq.wrapping_add(1);
+        let Some(entry) = state.entries.get_mut(key) else {
+            // Some servers publish entire workspaces. Only a document
+            // actually synchronized through this session can fill its cache.
+            return;
+        };
+        if version.is_some_and(|revision| revision != entry.expected) {
+            return;
+        }
+        entry.seq = seq;
+        entry.versioned = version.is_some();
+        entry.diagnostics = diagnostics;
+        state.seq = seq;
         drop(state);
         self.changed.notify_waiters();
     }
@@ -434,7 +460,7 @@ impl ServerSession {
                     tracing::debug!(path = %path.display(), "cannot build a file URI for LSP document sync");
                     return Vec::new();
                 };
-                let before_seq = self.inner.latest_seq(&key);
+                let before_seq = self.inner.begin_version(&key, version);
                 let params = json!({
                     "textDocument": {
                         "uri": uri.as_str(),
@@ -456,7 +482,7 @@ impl ServerSession {
                     tracing::debug!(path = %path.display(), "cannot build a file URI for LSP document sync");
                     return Vec::new();
                 };
-                let before_seq = self.inner.latest_seq(&key);
+                let before_seq = self.inner.begin_version(&key, version);
                 let params = json!({
                     "textDocument": {
                         "uri": uri.as_str(),
@@ -479,6 +505,17 @@ impl ServerSession {
         self.wait_for_fresh(&key, before_seq).await;
         if !self.inner.is_alive() {
             // The server crashed or closed the connection while we waited.
+            return Vec::new();
+        }
+        // The file can change again while the server is computing. Check
+        // the same approved path and exact content before returning ranges.
+        let Some(live) = document.read().await else {
+            return Vec::new();
+        };
+        if lock_unpoisoned(&self.documents)
+            .get(&key)
+            .is_none_or(|synced| synced.text != live)
+        {
             return Vec::new();
         }
         self.inner.cached_diagnostics(&key, path)
@@ -721,7 +758,7 @@ fn handle_notification(inner: &SessionInner, method: &str, params: Option<&Value
     };
     match serde_json::from_value::<PublishDiagnosticsParams>(params.clone()) {
         Ok(publish) => match normalize_publish(&publish) {
-            Some((key, diagnostics)) => inner.store_diagnostics(key, diagnostics),
+            Some((key, diagnostics)) => inner.store_diagnostics(&key, publish.version, diagnostics),
             None => tracing::trace!(
                 uri = %publish.uri.as_str(),
                 "ignoring diagnostics published for a non-file URI"
@@ -730,5 +767,33 @@ fn handle_notification(inner: &SessionInner, method: &str, params: Option<&Value
         Err(error) => {
             tracing::debug!(error = %error, "ignoring malformed publishDiagnostics notification");
         }
+    }
+}
+
+#[cfg(test)]
+mod revision_tests {
+    use super::*;
+
+    #[test]
+    fn unsolicited_foreign_and_out_of_order_publications_do_not_advance_a_wait() {
+        let (inner, _rx) = SessionInner::new(None);
+        let key = Path::new("review.rs");
+        for i in 0..200 {
+            inner.store_diagnostics(Path::new(&format!("other-{i}.rs")), None, vec![]);
+        }
+        assert!(lock_unpoisoned(&inner.diagnostics).entries.is_empty());
+        let initial = inner.begin_version(key, 1);
+        inner.store_diagnostics(key, Some(1), vec![]);
+        let before = inner.begin_version(key, 2);
+        assert!(before > initial);
+        for version in [-1, 0, 1, 3, i32::MAX] {
+            inner.store_diagnostics(key, Some(version), vec![]);
+            assert_eq!(inner.latest_seq(key), before);
+        }
+        inner.store_diagnostics(key, Some(2), vec![]);
+        let current = inner.latest_seq(key);
+        assert!(current > before);
+        inner.store_diagnostics(key, Some(1), vec![]);
+        assert_eq!(inner.latest_seq(key), current);
     }
 }

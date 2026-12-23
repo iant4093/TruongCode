@@ -85,14 +85,25 @@ const TIMEOUT: &str = "The answer timed out. The provider may have charged for t
 pub(crate) const MAX_BODY: usize = 8192;
 const MAX_ANSWER: usize = 32768;
 
-/// Maximum approved body in UTF-8 bytes and maximum output tokens.
-/// Reserve space for the system message, request framing and answer.
+/// Excerpt budget in UTF-8 bytes and the normal answer allowance.
+/// Optional context must never reduce the available answer. A longer
+/// question alone can use some of that room after an explicit review.
 pub fn limits(model: &ModelSpec) -> (usize, u32) {
     let output = model.max_output.min(1024).min(model.context_window / 4);
     let input = (model.context_window.saturating_sub(output) as usize)
         .saturating_sub(SYSTEM.len() + 256)
         .min(MAX_BODY);
     (input, output)
+}
+
+/// Use the same limit for review and transmission, including JSON escapes
+/// and non-ASCII characters in the exact message shown to the user.
+pub(crate) fn fitted_output(model: &ModelSpec, body: &str) -> Result<u32, &'static str> {
+    const TOO_LONG: &str = "This side question does not fit the active model.";
+    if body.len() > MAX_BODY || body.trim().is_empty() {
+        return Err(TOO_LONG);
+    }
+    opencode_core::agent::fit_auxiliary_text(model, SYSTEM, body, limits(model).1).ok_or(TOO_LONG)
 }
 
 /// Send exactly the reviewed user message with no tools or attachments.
@@ -106,10 +117,7 @@ pub async fn collect(
     body: &str,
     meter: &mut AuxiliaryMeter<'_>,
 ) -> Result<PrivateText, &'static str> {
-    let (input, output) = limits(model);
-    if output == 0 || body.len() > input || body.trim().is_empty() {
-        return Err("This side question does not fit the active model.");
-    }
+    let output = fitted_output(model, body)?;
     tokio::time::timeout(Duration::from_secs(90), async {
         let request = CompletionRequest {
             model_id: model.id.clone(),

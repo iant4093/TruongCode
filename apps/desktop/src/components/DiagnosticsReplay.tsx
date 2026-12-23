@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Pause, Play } from 'lucide-react';
 import type { DiagnosticCapture } from '../lib/diagnostics';
-import type { DiagnosticHistory } from '../lib/diagnosticHistory';
+import { MAX_RETRY_NOTICES, type DiagnosticHistory, type RecordedRetries } from '../lib/diagnosticHistory';
 import { recordingTime } from './RecordingIndicator';
 
 export { RecordingIndicator } from './RecordingIndicator';
@@ -55,13 +55,51 @@ export function DiagnosticSummary({ data, previous }: { data: DiagnosticCapture;
   </>;
 }
 
+const retryLabels = {
+  network: 'Network', rateLimit: 'Rate limit', server: 'Server error', other: 'Other HTTP response',
+};
+const RETRIES_PER_PAGE = 5;
+
+/** Notices are observations across the recording, independent of the
+ * selected frame. A short retry may have no corresponding sample at all. */
+function RetryNotices({ retries, live }: { retries: RecordedRetries; live: boolean }) {
+  const [pageStart, setPageStart] = useState(0);
+  const total = retries.notices.length;
+  const start = pageStart < total ? pageStart : 0;
+  const end = Math.min(start + RETRIES_PER_PAGE, total);
+  return <section className="diagnostic-retries" aria-label="Provider retries">
+    <div className="diagnostic-controls">
+      <strong>Provider retries</strong>
+      <span aria-live={live ? 'off' : 'polite'}>{total > RETRIES_PER_PAGE
+        ? (start + 1) + '–' + end + ' of ' + total : total}</span>
+    </div>
+    {retries.truncated && <p>Only the latest {MAX_RETRY_NOTICES} retries are kept. Earlier notices were dropped.</p>}
+    <p className="muted">Whole recording, newest first. Times exclude pauses.</p>
+    <ol id="recorded-retry-list" role="list">
+      {retries.notices.slice(start, end).map(({ offsetMs, category }, index) => (
+        <li key={start + index}>
+          <span>{(offsetMs / 1000).toFixed(3)} s</span><span>{retryLabels[category]}</span>
+        </li>
+      ))}
+    </ol>
+    {!live && total > RETRIES_PER_PAGE && <div className="diagnostic-controls">
+      <button type="button" tabIndex={0} className="button" aria-controls="recorded-retry-list"
+        aria-disabled={start === 0}
+        onClick={() => start > 0 && setPageStart(start - RETRIES_PER_PAGE)}>Newer retries</button>
+      <button type="button" tabIndex={0} className="button" aria-controls="recorded-retry-list"
+        aria-disabled={end === total}
+        onClick={() => end < total && setPageStart(end)}>Older retries</button>
+    </div>}
+  </section>;
+}
+
 interface ReplayProps {
   history: DiagnosticHistory;
   onRecord: (resume: boolean) => void;
 }
 
 export function DiagnosticsReplay({ history, onRecord }: ReplayProps) {
-  const { status, frames, reason } = useSyncExternalStore(history.subscribe, history.snapshot);
+  const { status, frames, reason, retries } = useSyncExternalStore(history.subscribe, history.snapshot);
   const [cursor, setCursor] = useState<number | null>(null);
   const [playing, setPlaying] = useState(false);
   const panel = useRef<HTMLDivElement>(null);
@@ -127,6 +165,10 @@ export function DiagnosticsReplay({ history, onRecord }: ReplayProps) {
         Sample this window’s status, counts and model capabilities four times per second for up to a minute.
         Recording continues when you close Diagnostics. Approvals pause it. Switching projects clears it.
       </p>
+      <p>
+        For the chat in focus, Replay also keeps the latest {MAX_RETRY_NOTICES} provider retry notices.
+        Only elapsed times and reason categories are kept. Background chats are excluded.
+      </p>
       <button type="button" className="button button-primary" data-replay-focus
         onClick={() => transition(() => onRecord(false))}>Start recording</button>
     </> : <>
@@ -190,6 +232,7 @@ export function DiagnosticsReplay({ history, onRecord }: ReplayProps) {
           }} />}
         {live && <span className="muted">Pause or stop to replay. Close Diagnostics to keep working.</span>}
         <DiagnosticSummary data={frame.capture} previous={frames[index - 1]?.capture} />
+        {retries && <RetryNotices key={live ? 'live' : 'review'} retries={retries} live={live} />}
       </>}
     </>}
   </div>;

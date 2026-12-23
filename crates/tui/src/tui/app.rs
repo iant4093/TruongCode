@@ -869,7 +869,8 @@ impl Host {
     /// The normal key handlers still own that input, including immediate
     /// cancellation. The next stage (or page) must earn its own fresh key.
     fn awaiting_confirmation_frame(&self) -> bool {
-        if self.state.awaiting_tool_frame()
+        if self.state.awaiting_question_frame()
+            || self.state.awaiting_tool_frame()
             || self.state.restored_review().is_some_and(|r| !r.painted)
         {
             return true;
@@ -1232,6 +1233,24 @@ impl Host {
         })
     }
 
+    /// Recheck the form against the broker that will receive this answer,
+    /// including when the requesting tool belongs to a foreground child.
+    fn can_answer_question(&self) -> bool {
+        let Some(form) = self.state.pending_question.as_ref() else {
+            return false;
+        };
+        !self.state.cancelling
+            && self.state.question_frame_ready()
+            && self.confirmation_owner()
+            && self.is_current_session_or_child(form.session_id)
+            && self.questions.pending().iter().any(|pending| {
+                pending.id == form.question_id
+                    && pending.session_id == form.session_id
+                    && pending.call_id == form.call_id
+                    && pending.questions == form.questions
+            })
+    }
+
     fn confirmation_owner(&self) -> bool {
         if self.quitting
             || self.terminal_action.is_some()
@@ -1274,6 +1293,7 @@ impl Host {
             }
             self.suspend_directory_view();
         } else if matches!(event, Event::FocusGained) {
+            self.state.question_page = None;
             self.state.composer.invalidate_steer();
             self.state.painted_tool = None;
             self.state.painted_delete = None;
@@ -1283,6 +1303,7 @@ impl Host {
             event,
             Event::Resize(_, _) | Event::FocusLost | Event::Paste(_)
         ) {
+            self.state.question_page = None;
             self.state.composer.invalidate_steer();
             self.state.painted_tool = None;
             self.state.painted_delete = None;
@@ -1346,6 +1367,12 @@ impl Host {
         }
         match event {
             Event::Key(key) => {
+                if self.state.question_answer_key(key) && !self.can_answer_question() {
+                    // Keep the read position if more of the form is hidden.
+                    // A missing frame cannot be created by pressing Enter.
+                    self.state.reject_question_answer();
+                    return true;
+                }
                 if self.state.tool_grant_key(key) && !self.can_grant_tool() {
                     self.state.painted_tool = None;
                     return true;

@@ -1549,6 +1549,19 @@ impl AppState {
         }]
     }
 
+    /// Opening an empty Other field edits the form without exposing any
+    /// answer. Advancing, including a default choice, needs fresh consent.
+    pub(super) fn question_answer_key(&self, key: KeyEvent) -> bool {
+        key.code == KeyCode::Enter
+            && key.kind == KeyEventKind::Press
+            && key.modifiers.is_empty()
+            && self.pending_question.as_ref().is_some_and(|form| {
+                form.editing_custom
+                    || form.other_row() != Some(form.highlighted)
+                    || form.draft().is_some_and(|d| d.custom_answer().is_some())
+            })
+    }
+
     fn handle_question_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         self.reset_interrupt();
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -1560,6 +1573,16 @@ impl AppState {
             self.clear_questions();
             return vec![Effect::CancelTurn];
         }
+        if key.code == KeyCode::Enter
+            && (key.kind != KeyEventKind::Press || !key.modifiers.is_empty())
+        {
+            return Vec::new();
+        }
+        if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) && key.modifiers.is_empty() {
+            self.page_question(key.code == KeyCode::PageDown);
+            return Vec::new();
+        }
+        self.question_page = None;
         let Some(modal) = self.pending_question.as_mut() else {
             return Vec::new();
         };

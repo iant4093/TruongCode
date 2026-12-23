@@ -11,7 +11,7 @@ use opencode_integrations::{
     env_secrets::EnvSecretStore,
 };
 use opencode_storage::repository::ChatWindowMessage;
-use opencode_tui::runtime::aside::{collect, limits, Guard, PrivateText};
+use opencode_tui::runtime::aside::{collect, Guard, PrivateText};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -221,6 +221,7 @@ struct Stamp {
     horizon: Option<Uuid>,
     body: PrivateText,
     excerpts: usize,
+    output_limit: u32,
 }
 
 struct Review {
@@ -336,14 +337,10 @@ impl Read {
             None => messages.len(),
         };
         let horizon = messages[..end].last().map(|m| m.id);
-        let (budget, output) = limits(&self.runner.config().model);
-        if output == 0 {
-            return Err(STALE);
-        }
-        let (body, excerpts) = guard.body(
+        let (body, excerpts, output_limit) = guard.review(
+            &self.runner.config().model,
             &question.text,
             messages[..end].iter().rev().take(128).filter_map(visible),
-            budget,
         )?;
         if !runtime.can_forward_verbatim(&body)
             || !db
@@ -363,6 +360,7 @@ impl Read {
                 horizon,
                 body,
                 excerpts,
+                output_limit,
             },
             guard,
         ))
@@ -580,7 +578,7 @@ impl AppRuntime {
             model: model.id.clone(),
             body: stamp.body.to_string(),
             excerpts: stamp.excerpts,
-            output_limit: limits(model).1,
+            output_limit: stamp.output_limit,
             rates: stamp.rates,
         };
         state.aside.as_mut().ok_or(STALE)?.phase =

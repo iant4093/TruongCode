@@ -1279,3 +1279,44 @@ async fn shared_guard_checks_selected_secret_fragments_in_both_question_orders()
     assert!(endpoint.turn_requests().is_empty());
     endpoint.shutdown();
 }
+
+#[tokio::test]
+async fn shared_aside_review_fits_only_the_question_and_sends_the_exact_allowance() {
+    use crate::runtime::aside::{limits, Guard};
+    let provider = MockAnthropic::start_scripted(vec![text_sse("concise answer")]).await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let host = test_host(&fixture).await;
+    let guard = Guard::new(&host.runtime, &host.secret_store).unwrap();
+    let mut model = host.runner.config().model.clone();
+    model.context_window = 2048;
+    let question = "β".repeat(600);
+    let (budget, ceiling) = limits(&model);
+    let (body, entries, cap) = guard
+        .review(
+            &model,
+            &question,
+            [("user", "avoid spending response budget here")],
+        )
+        .unwrap();
+    assert_eq!(entries, 0);
+    assert!(body.len() > budget);
+    assert!((256..ceiling).contains(&cap));
+    assert_eq!(body.as_str(), format!("Side question: \"{question}\""));
+    let (short, _, maximum) = guard
+        .review(&model, "why?", [("user", question.as_str())])
+        .unwrap();
+    assert!(!short.contains(&question));
+    assert_eq!(maximum, ceiling);
+    assert!(guard.review(&model, &"β".repeat(900), []).is_err());
+    assert!(provider.turn_requests().is_empty());
+    assert_eq!(
+        shared_request(&host, &model, &body).await.unwrap().as_str(),
+        "concise answer"
+    );
+    let requests = provider.turn_requests();
+    assert_eq!(requests.len(), 1);
+    let wire: serde_json::Value = serde_json::from_str(&requests[0]).unwrap();
+    assert_eq!(wire["max_tokens"], cap);
+    assert_eq!(wire["messages"][0]["content"][0]["text"], body.as_str());
+    assert_eq!(usage(&host).input_tokens, 12);
+}

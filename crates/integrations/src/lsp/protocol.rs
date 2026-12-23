@@ -191,7 +191,7 @@ pub(crate) fn initialize_params(root: Option<&Path>) -> Value {
                 },
                 "publishDiagnostics": {
                     "relatedInformation": false,
-                    "versionSupport": false,
+                    "versionSupport": true,
                 },
             },
             "window": {

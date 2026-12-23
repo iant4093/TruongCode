@@ -10,7 +10,7 @@ import { DiagnosticHistory } from '../lib/diagnosticHistory';
 import { captureJson, createDiagnosticCapture } from '../lib/diagnostics';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import { initialState } from '../lib/workbench';
-import { MESSAGE_ID, SESSION_ID, SESSION_ID_2, session, snapshot, userMessage } from './fixtures';
+import { MESSAGE_ID, MESSAGE_ID_2, SESSION_ID, SESSION_ID_2, session, snapshot, userMessage } from './fixtures';
 
 const host = vi.hoisted(() => ({
   invoke: vi.fn(), copy: vi.fn(), receive: null as ((e: { payload: AgentEvent }) => void) | null,
@@ -236,7 +236,61 @@ it('revokes ready and pending provider checks on each route or settings change w
   expect(read).toHaveBeenCalledTimes(3);
 });
 
-async function mount() {
+it('labels opt-in retry capture and offers a bounded list without changing replay or saved captures', async () => {
+  const history = new DiagnosticHistory();
+  const observe = () => initial;
+  const onRecord = (resume: boolean) => resume ? history.resume(observe) : history.start(observe);
+  await act(async () => root.render(createElement(DiagnosticsDialog, {
+    action: 'inspect', replay: true, capture: initial, recording: { history, onRecord },
+    onRefresh: observe, onClose: vi.fn(),
+  })));
+  expect(dialog().textContent).toContain('latest 100 provider retry notices');
+  expect(dialog().textContent).toContain('Background chats are excluded');
+  const notices = () => [...dialog().querySelectorAll('#recorded-retry-list li')].map((item) => item.textContent);
+  expect(notices()).toHaveLength(0);
+  await click('Start recording');
+  await act(async () => {
+    for (let i = 0; i < 102; i++) {
+      vi.advanceTimersByTime(1);
+      history.observeRetry(i < 10 ? null : i < 100 ? 408 : 429);
+    }
+  });
+  expect(notices()).toEqual([
+    '0.102 sRate limit', '0.101 sRate limit', '0.100 sOther HTTP response',
+    '0.099 sOther HTTP response', '0.098 sOther HTTP response',
+  ]);
+  expect(dialog().textContent).toContain('Earlier notices were dropped');
+  expect(button('Older retries')).toBeUndefined();
+  await tick(500);
+  await click('Pause recording');
+  expect(slider().value).toBe('2');
+  await key(slider(), 'Home');
+  expect(slider().value).toBe('0');
+  expect(notices()).toHaveLength(5);
+  const older = button('Older retries');
+  older.focus();
+  for (let i = 0; i < 20; i++) await click('Older retries');
+  expect(document.activeElement).toBe(older);
+  expect(older.getAttribute('aria-disabled')).toBe('true');
+  expect(notices().at(-1)).toBe('0.003 sNetwork');
+  expect(slider().value).toBe('0');
+  await click('Newer retries');
+  expect(notices().at(-1)).toBe('0.008 sNetwork');
+  await click('Resume recording');
+  expect(notices()[0]).toBe('0.102 sRate limit');
+  await click('Stop recording');
+  await click('Snapshot');
+  await click('Copy JSON');
+  expect(host.copy.mock.calls).toEqual([[captureJson(initial)]]);
+  await click('Replay');
+  await click('Clear recording');
+  expect(notices()).toHaveLength(0);
+  expect(dialog().textContent).not.toContain('Earlier notices were dropped');
+  expect(host.invoke).not.toHaveBeenCalled();
+  expect(localStorage.length).toBe(0);
+});
+
+async function mount(running = false) {
   const main = session({ title: 'PRIVATE title' });
   const other = session({ id: SESSION_ID_2, title: 'Other project' });
   const workspace = '/PRIVATE/project';
@@ -245,6 +299,7 @@ async function mount() {
     const selected = id === SESSION_ID ? main : other;
     return snapshot({
       session: selected, sessions: [selected], workspace_path: selected === main ? workspace : remote,
+      ...(running && { busy: true, running_session_id: id, running_session_ids: id === SESSION_ID ? [id, SESSION_ID_2] : [id] }),
       warnings: ['PRIVATE warning'], messages: [userMessage(MESSAGE_ID, 'PRIVATE prompt', undefined, id)],
     });
   };
@@ -323,6 +378,92 @@ async function start() {
   expect(dialog()).toBeNull();
   expect(indicator().textContent).toContain('Recording diagnostics');
 }
+
+it('never backfills a first-send retry from before the host confirmed chat ownership', async () => {
+  vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+  let confirm!: () => void;
+  const pending = new Promise((resolve) => {
+    confirm = () => resolve({ session_id: SESSION_ID_2, created_workspace: '/work/demo' });
+  });
+  host.invoke.mockImplementation(async (name) => {
+    switch (name) {
+      case 'bootstrap': return snapshot({ session: null });
+      case 'send_prompt': return pending;
+      case 'get_home_overview': return { workspace_path: '/work/demo', projects: [], sessions: [] };
+      case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
+      case 'list_projects': case 'list_empty_sessions': case 'pending_questions': case 'pending_secret_requests': return [];
+      default: throw new Error('Unsupported fixture request');
+    }
+  });
+  await act(async () => root.render(createElement(App)));
+  await tick(100);
+  await start();
+  const input = one('.composer-input');
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, 'PRIVATE draft');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await key(input, 'Enter');
+  expect(host.invoke.mock.calls.filter(([name]) => name === 'send_prompt')).toHaveLength(1);
+  const retry = {
+    type: 'provider_retry', session_id: SESSION_ID_2, message_id: MESSAGE_ID_2,
+    attempt: 1, delay_ms: 123, status: 429,
+  } as const;
+  await act(async () => host.receive!({ payload: retry }));
+  await act(async () => confirm());
+  await act(async () => host.receive!({ payload: { ...retry, attempt: 2, status: 503 } }));
+  await click('Review', indicator());
+  const list = one('#recorded-retry-list');
+  expect(list.querySelectorAll('li')).toHaveLength(1);
+  expect(list.textContent).toContain('Server error');
+  expect(dialog().textContent).not.toMatch(/PRIVATE|429|503|Rate limit/);
+});
+
+it('retains only accepted visible live retries before the first chunk and pauses for private prompts', async () => {
+  vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+  await mount(true);
+  const emit = (payload: AgentEvent) => act(async () => host.receive!({ payload }));
+  const retry = {
+    type: 'provider_retry', session_id: SESSION_ID, message_id: MESSAGE_ID_2,
+    attempt: 27, delay_ms: 731, status: 429,
+  } as const;
+  const next = { ...retry, message_id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', status: 503 };
+  await emit(retry);
+  await start();
+  await emit({ ...retry, session_id: SESSION_ID_2 });
+  await emit({ ...retry, attempt: 0 });
+  await emit({ ...retry, status: 600 });
+  await emit({ ...retry, delay_ms: -1 });
+  await emit({ ...retry, message_id: 'PRIVATE message' });
+  await emit({ ...retry, message_id: MESSAGE_ID });
+  const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+  await emit(retry);
+  hidden.mockRestore();
+  await emit(retry);
+  await emit({ type: 'text_delta', session_id: SESSION_ID, message_id: MESSAGE_ID_2, delta: 'PRIVATE answer' });
+  await emit(retry);
+  await click('Review', indicator());
+  const notices = () => [...dialog().querySelectorAll('#recorded-retry-list li')].map((item) => item.textContent);
+  expect(notices()).toEqual(['0.030 sRate limit']);
+  expect(dialog().textContent).not.toMatch(/PRIVATE|731|429|bbbbbbbb/);
+  await click('Pause recording');
+  await emit(next);
+  expect(notices()).toHaveLength(1);
+  await click('Resume recording');
+  await emit(next);
+  expect(notices()).toEqual(['0.030 sServer error', '0.030 sRate limit']);
+  await emit({ type: 'permission_requested', request: {
+    id: 'PRIVATE approval', session_id: SESSION_ID, action: 'read', target: 'PRIVATE target',
+  } });
+  expect(dialog()).toBeNull();
+  expect(indicator().textContent).toContain('Diagnostics paused');
+  await emit(next);
+  await emit({ type: 'permission_resolved', request_id: 'PRIVATE approval', decision: 'deny' });
+  await tick(50);
+  await click('Review', indicator());
+  expect(notices()).toHaveLength(2);
+  expect(dialog().textContent).not.toMatch(/PRIVATE|731|429|bbbbbbbb/);
+});
 
 it('keeps a visible recording bar, samples structural counters only and automatically pauses for approval', async () => {
   await mount();

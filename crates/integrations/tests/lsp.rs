@@ -2074,3 +2074,81 @@ async fn workspace_root_retarget_and_literal_backslashes_keep_a_stable_scope() {
         1
     );
 }
+
+async fn send_revision(io: &mut FakeServerIo, uri: &Value, version: i32, detail: &str) {
+    io.send(&json!({
+        "jsonrpc":"2.0","method":"textDocument/publishDiagnostics",
+        "params":{"uri":uri,"version":version,"diagnostics":[diagnostic_error(detail)]}
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn versioned_diagnostics_ignore_wrong_revisions_and_never_relabel_old_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.rs");
+    std::fs::write(&file, "fn first() {}").unwrap();
+    let server = fake_server(|mut io| async move {
+        let init = accept_initialize(&mut io, 0).await;
+        assert_eq!(
+            init["params"]["capabilities"]["textDocument"]["publishDiagnostics"]["versionSupport"],
+            true
+        );
+        let open = io.expect_recv("first document").await;
+        let uri = &open["params"]["textDocument"]["uri"];
+        send_revision(&mut io, uri, 1, "first source").await;
+        let change = io.expect_recv("second version").await;
+        assert_eq!(change["params"]["textDocument"]["version"], 2);
+        send_revision(&mut io, uri, 1, "late first source").await;
+        send_revision(&mut io, uri, 3, "premature third source").await;
+        // Neither wrong version can satisfy the current wait, and its
+        // timeout must not fall back to the first version.
+        let change = io.expect_recv("third version").await;
+        assert_eq!(change["params"]["textDocument"]["version"], 3);
+        send_revision(&mut io, uri, 3, "actual third source").await;
+        send_revision(&mut io, uri, 2, "late second source").await;
+        serve_until_shutdown(&mut io).await;
+    });
+    let manager =
+        server.manager(base_config(dir.path()).with_wait_timeout(Duration::from_millis(350)));
+    let first = manager.diagnostics(&file).await;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].message, "first source");
+    std::fs::write(&file, "fn second() {}").unwrap();
+    assert!(manager.diagnostics(&file).await.is_empty());
+    assert!(manager.diagnostics(&file).await.is_empty());
+    std::fs::write(&file, "fn third() {}").unwrap();
+    let third = manager.diagnostics(&file).await;
+    assert_eq!(third.len(), 1);
+    assert_eq!(third[0].message, "actual third source");
+    assert_eq!(manager.diagnostics(&file).await, third);
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn diagnostics_do_not_apply_to_different_contents_saved_while_the_server_computes() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("edited.rs");
+    std::fs::write(&file, "fn previous() {}").unwrap();
+    let edited = file.clone();
+    let server = fake_server(move |mut io| async move {
+        accept_initialize(&mut io, 0).await;
+        let open = io.expect_recv("first document").await;
+        let uri = &open["params"]["textDocument"]["uri"];
+        std::fs::write(edited, "fn replacement() {}").unwrap();
+        send_revision(&mut io, uri, 1, "old location").await;
+        let change = io.expect_recv("re-synchronized document").await;
+        assert_eq!(
+            change["params"]["contentChanges"][0]["text"],
+            "fn replacement() {}"
+        );
+        send_revision(&mut io, uri, 2, "new location").await;
+        serve_until_shutdown(&mut io).await;
+    });
+    let manager = server.manager(base_config(dir.path()).with_wait_timeout(Duration::from_secs(1)));
+    assert!(manager.diagnostics(&file).await.is_empty());
+    let current = manager.diagnostics(&file).await;
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].message, "new location");
+    manager.shutdown().await;
+}

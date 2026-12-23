@@ -6036,3 +6036,110 @@ fn mini_pty_optional_f11_guide_matches_ctrl_x_and_stays_private() {
     let public = term.quit();
     assert!(!public.contains("F11 leader") && !public.contains("Ctrl+X Enter"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_question_requires_fresh_input_after_advancing_or_editing_a_hidden_answer() {
+    use serde_json::json;
+    for mini in [true, false] {
+        for multiple in [false, true] {
+            let prompts = if multiple {
+                json!({"questions":[{"question":"Select the project components you want to focus on for this change","options":[{"label":"AUTH_FIRST","description":"Authentication and sign in with the platform client and a long line of ordinary text. This explanation is meant to wrap across several rows in a small window."},{"label":"NEVER_SECOND"}],"multiple":true}]})
+            } else {
+                json!({"questions":[{"question":"Choose a workflow","options":[{"label":"READ_FILES"},{"label":"DESCRIBE_CHANGES"}]},{"question":"Which destination?","options":[{"label":"SHOULD_NOT_INFER"},{"label":"EXPLICIT_DESTINATION"}]}]})
+            };
+            let root = tempfile::tempdir().unwrap();
+            let cassette = root.path().join("questions.jsonl");
+            fs::write(&cassette, approval_cassette("question", prompts)).unwrap();
+            let server = MockCassetteServer::start(cassette).await;
+            let mut term = if mini {
+                Pty::launch(root.path(), server.base_url(), &["--replay-limit", "1"])
+            } else {
+                Pty::launch_mode(root.path(), server.base_url(), &["tui"], None, None)
+            };
+            term.wait("RECENT_REPLY");
+            if mini {
+                term.wait("Scrollback on");
+            }
+            term.send(b"test options\r");
+            term.wait(if multiple {
+                "Question 1 of 1"
+            } else {
+                "Question 1 of 2"
+            });
+            term.wait("\x1b[?25l");
+            if multiple {
+                // The first row wraps and its prompt scrolls out of view.
+                term.resize(12, 41);
+                term.wait("AUTH_FIRST");
+                term.wait("PgUp to read");
+                term.wait("\x1b[?25l");
+                term.send(b" \r");
+                term.wait("☑");
+                term.wait("\x1b[?25l");
+                term.send(b"\x1b[6~\r");
+                term.wait("NEVER_SECOND");
+                term.wait("\x1b[?25l");
+                term.send(b"\x1b[A\x1b[200~MORE_CUSTOM\x1b[201~\r");
+                term.wait("MORE_CUSTOM");
+                term.wait("\x1b[?25l");
+            } else {
+                // Two presses in one write may answer only the first page.
+                term.send(b"\r\r");
+                term.wait("SHOULD_NOT_INFER");
+                term.wait("\x1b[?25l");
+                term.send(b"\x1b[B\r");
+                term.wait("EXPLICIT_DESTINATION");
+                term.wait("\x1b[?25l");
+            }
+            term.resize(32, 112);
+            if multiple {
+                term.wait("AUTH_FIRST");
+                term.wait("NEVER_SECOND");
+                term.wait("MORE_CUSTOM");
+            } else {
+                term.wait("Question 2 of 2");
+                term.wait("SHOULD_NOT_INFER");
+                term.wait("EXPLICIT_DESTINATION");
+            }
+            term.wait("Enter to continue");
+            term.wait("\x1b[32;1H");
+            term.wait("\x1b[?25l");
+            assert_eq!(server.request_count(), 1);
+            term.send(b"\r");
+            wait_for_approval_reply(&mut term, mini);
+            term.shutdown();
+            assert_eq!(server.request_count(), 2);
+            let requests = server.recorded_requests();
+            let body: serde_json::Value = serde_json::from_str(&requests[1].body).unwrap();
+            let answer = &body["messages"].as_array().unwrap().last().unwrap()["content"][0];
+            assert_eq!(answer["type"], "tool_result");
+            let result = answer["content"].as_str().unwrap();
+            if multiple {
+                assert!(result.contains("\"AUTH_FIRST, MORE_CUSTOM\""), "{result}");
+                assert!(!result.contains("NEVER_SECOND"));
+            } else {
+                assert!(
+                    result.contains("\"Choose a workflow\"=\"READ_FILES\""),
+                    "{result}"
+                );
+                assert!(
+                    result.contains("\"Which destination?\"=\"EXPLICIT_DESTINATION\""),
+                    "{result}"
+                );
+                assert!(!result.contains("SHOULD_NOT_INFER"));
+            }
+            let primary = Pty::primary(&term.bytes);
+            for marker in [
+                "READ_FILES",
+                "SHOULD_NOT_INFER",
+                "EXPLICIT_DESTINATION",
+                "AUTH_FIRST",
+                "MORE_CUSTOM",
+                "NEVER_SECOND",
+            ] {
+                assert!(!primary.contains(marker), "{primary}");
+            }
+            server.shutdown().await;
+        }
+    }
+}

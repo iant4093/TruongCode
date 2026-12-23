@@ -3,6 +3,59 @@ use crate::{chat_window, settings_window};
 use tauri::ipc::InvokeResponseBody;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preview_link_approval_requires_the_same_live_chat_and_a_restricted_destination() {
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    let main = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let sink = Arc::new(TauriEventSink::new(app.handle().clone()));
+    let runtime = AppRuntime::start(fixture.options(), sink).await;
+    app.manage(runtime.clone());
+    let manager = Arc::new(crate::browser::BrowserManager::detached());
+    app.manage(manager.clone());
+    let workspace = workspace_key(&fixture.workspace);
+    let session = runtime.new_session().await.unwrap().session;
+    let owner = json!({"sessionId":session.id,"createdAt":session.created_at,"parentId":null});
+    let open = |project: &str, chat: &Value, url: &str| {
+        invoke_ipc(
+            &main,
+            "browser_open_preview_link",
+            json!({"workspace":project,"chat":chat,"url":url}),
+        )
+        .expect_err("a detached manager cannot create a webview")
+    };
+    let docs = "https://docs.example.com/reference";
+    let detached = json!(crate::browser::NO_WINDOW_ERROR);
+    for target in [
+        "https://localhost/",
+        "https://secret@docs.example.com/",
+        "https://docs.example.com/?key=private",
+        "file:///etc/notes",
+        "about:blank",
+    ] {
+        let reason = open(&workspace, &owner, target);
+        assert_eq!(
+            reason,
+            json!("This preview link cannot open in the browser.")
+        );
+    }
+    assert_ne!(open("stale", &owner, docs), detached);
+    assert_ne!(open(&workspace, &Value::Null, docs), detached);
+    let replaced = json!({"sessionId":session.id,"createdAt":session.created_at+1});
+    assert_ne!(open(&workspace, &replaced, docs), detached);
+    assert_eq!(open(&workspace, &owner, docs), detached);
+    runtime.new_session().await.unwrap();
+    assert_ne!(open(&workspace, &owner, docs), detached);
+    assert!(manager.state().tabs.is_empty());
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn detached_chat_is_bound_to_one_primary_and_never_invokes_workbench_commands() {
     let provider = MockProvider::start(vec![]).await;
     let fixture = WorkspaceFixture::new(&provider.base_url);
@@ -81,6 +134,7 @@ async fn detached_chat_is_bound_to_one_primary_and_never_invokes_workbench_comma
         "open_chat_window",
         "terminal_open",
         "browser_open_terminal_link",
+        "browser_open_preview_link",
         "terminal_attach",
         "open_in_terminal",
         "list_mcp_prompts",

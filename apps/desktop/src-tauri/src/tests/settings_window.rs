@@ -164,6 +164,7 @@ async fn even_local_child_webviews_cannot_invoke_workbench_commands_or_plugins()
             "send_prompt",
             "terminal_open",
             "browser_open_terminal_link",
+            "browser_open_preview_link",
             "terminal_attach",
             "open_in_terminal",
             "list_mcp_prompts",

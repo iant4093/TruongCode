@@ -96,10 +96,6 @@ impl Host {
         if target.len() > 256 || !guard.safe(&target) || target.chars().any(char::is_control) {
             return Err(PRIVATE);
         }
-        let (budget, limit) = aside::limits(model);
-        if limit == 0 || budget == 0 {
-            return Err(STALE);
-        }
         let transcript = if menu.include {
             let visible = &self.state.transcript;
             let end = menu.turn.map_or(visible.len(), |turn| turn.entries);
@@ -115,7 +111,7 @@ impl Host {
             .take(128)
             .take_while(|(_, row)| !matches!(row, TranscriptEntry::Compaction { .. }))
             .filter_map(|(index, _)| visible.as_ref()?.part(index));
-        let (body, entries) = guard.body(&menu.question, excerpts, budget)?;
+        let (body, entries, limit) = guard.review(model, &menu.question, excerpts)?;
         if menu.turn.is_some() {
             // Auto-titling and recency can advance during a running turn.
             // Neither is sent. Keep every ownership field for comparison.

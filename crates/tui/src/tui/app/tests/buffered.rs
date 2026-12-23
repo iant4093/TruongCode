@@ -386,3 +386,252 @@ async fn secret_grant_requires_the_exact_destination_and_edit_after_a_full_frame
     assert!(secret_store_for(&host).list_global().unwrap().is_empty());
     endpoint.shutdown();
 }
+
+fn ask_form(
+    host: &mut Host,
+    session: Uuid,
+    prompts: serde_json::Value,
+) -> crate::questions::QuestionWait {
+    let prompts: Vec<crate::questions::QuestionPrompt> =
+        serde_json::from_value(prompts["questions"].clone()).unwrap();
+    let wait = host
+        .questions
+        .ask(
+            session,
+            format!("form-{session}"),
+            crate::questions::validate_questions(&prompts).unwrap(),
+        )
+        .unwrap();
+    pump_question_events(host);
+    wait
+}
+
+async fn answers(wait: crate::questions::QuestionWait) -> Vec<crate::questions::AnswerValue> {
+    let crate::questions::QuestionOutcome::Answered(values) = wait.into_receiver().1.await.unwrap()
+    else {
+        panic!("Expected answers")
+    };
+    values
+}
+
+#[tokio::test]
+async fn question_submission_uses_a_fresh_frame_for_each_prompt_and_selection() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.composer.set_text("private draft");
+    let session = host.session_id;
+    let wait = ask_form(&mut host, session, question_args_two());
+    terminal_key(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.pending_question.as_ref().unwrap().index, 0);
+    assert!(host.awaiting_confirmation_frame());
+    assert!(paint(&mut host).contains("Which framework"));
+    assert!(host.can_answer_question());
+    terminal_key(&mut host, KeyCode::Down).await;
+    terminal_key(&mut host, KeyCode::Enter).await;
+    let form = host.state.pending_question.as_ref().unwrap();
+    assert_eq!(form.index, 0);
+    assert!(form.draft().unwrap().selected.is_empty());
+    assert!(paint(&mut host).contains("Svelte"));
+    terminal_key(&mut host, KeyCode::Enter).await;
+    assert!(host.awaiting_confirmation_frame());
+    terminal_key(&mut host, KeyCode::Enter).await;
+    let form = host.state.pending_question.as_ref().unwrap();
+    assert_eq!(form.index, 1);
+    assert!(form.error.is_none());
+    assert!(paint(&mut host).contains("Which features"));
+    for key in [
+        KeyCode::Char(' '),
+        KeyCode::Down,
+        KeyCode::Char(' '),
+        KeyCode::Enter,
+    ] {
+        terminal_key(&mut host, key).await;
+    }
+    assert!(host.awaiting_confirmation_frame());
+    let text = paint(&mut host);
+    assert!(text.contains("☑ Auth") && text.contains("☑ Billing"));
+    host.handle_terminal_event(held(KeyCode::Enter)).await;
+    host.handle_terminal_event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::SHIFT,
+    )))
+    .await;
+    assert!(host.can_answer_question());
+    host.handle_terminal_event(Event::Resize(60, 14)).await;
+    terminal_key(&mut host, KeyCode::Enter).await;
+    super::fork_picker::draw(&mut host, 17, 5);
+    terminal_key(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.questions.pending().len(), 1);
+    paint(&mut host);
+    terminal_key(&mut host, KeyCode::Enter).await;
+    assert!(host.questions.pending().is_empty());
+    let result = answers(wait).await;
+    assert_eq!(result[0].labels, ["Svelte"]);
+    assert_eq!(result[1].labels, ["Auth", "Billing"]);
+    assert_eq!(host.state.composer.text(), "private draft");
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn question_submission_disarms_for_other_edits_hidden_tabs_and_a_replaced_child() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    let session = host.session_id;
+    let child = Uuid::new_v4();
+    host.active_job = Some(9);
+    host.turn_children.insert(child);
+    let wait = ask_form(&mut host, child, question_args_one());
+    let backlog = ask_form(&mut host, session, question_args_one());
+    for key in [
+        KeyCode::Up,
+        KeyCode::Enter,
+        KeyCode::Char('雪'),
+        KeyCode::Enter,
+    ] {
+        terminal_key(&mut host, key).await;
+    }
+    assert!(host.awaiting_confirmation_frame());
+    assert!(paint(&mut host).contains('雪'));
+    host.handle_terminal_event(Event::Paste("答案".into()))
+        .await;
+    terminal_key(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.questions.pending().len(), 2);
+    let screen = paint(&mut host);
+    // TestBackend reserves a following cell for each wide glyph.
+    assert!(screen.contains("雪 答 案 ▏"), "{screen}");
+    assert_eq!(
+        host.state
+            .pending_question
+            .as_ref()
+            .unwrap()
+            .draft()
+            .unwrap()
+            .custom_text(),
+        "雪答案"
+    );
+    host.handle_terminal_event(Event::FocusLost).await;
+    host.handle_terminal_event(Event::FocusGained).await;
+    terminal_key(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.questions.pending().len(), 2);
+    paint(&mut host);
+    host.state.session_id = Some(Uuid::new_v4());
+    terminal_key(&mut host, KeyCode::Enter).await;
+    host.state.session_id = Some(session);
+    assert!(host.awaiting_confirmation_frame());
+    paint(&mut host);
+    host.turn_children.remove(&child);
+    terminal_key(&mut host, KeyCode::Enter).await;
+    host.turn_children.insert(child);
+    assert!(host.awaiting_confirmation_frame());
+    paint(&mut host);
+    let form = host.state.pending_question.as_mut().unwrap();
+    let id = std::mem::take(&mut form.call_id);
+    terminal_key(&mut host, KeyCode::Enter).await;
+    host.state.pending_question.as_mut().unwrap().call_id = id;
+    assert!(host.awaiting_confirmation_frame());
+    assert_eq!(host.questions.pending().len(), 2);
+    paint(&mut host);
+    terminal_key(&mut host, KeyCode::Enter).await;
+    let result = answers(wait).await;
+    assert_eq!(result[0].custom.as_deref(), Some("雪答案"));
+    pump_question_events(&mut host);
+    assert!(host.awaiting_confirmation_frame());
+    terminal_key(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.questions.pending()[0].id, backlog.id());
+    terminal_key(&mut host, KeyCode::Esc).await;
+    assert!(matches!(
+        backlog.into_receiver().1.await.unwrap(),
+        crate::questions::QuestionOutcome::Skipped
+    ));
+    pump_question_events(&mut host);
+    assert!(host.state.pending_question.is_none());
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn question_submission_waits_for_every_wrapped_answer_and_its_prompt_on_small_screens() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    let session = host.session_id;
+    let long = "猫".repeat(91);
+    let prompts = serde_json::json!({"questions":[{
+        "question":format!("Read this question {} done","test ".repeat(38)),
+        "header":"long multi-select header",
+        "options":[{"label":"One","description":long},{"label":"Two","description":"second choice"}],
+        "multiple":true
+    }]});
+    let wait = ask_form(&mut host, session, prompts);
+    for key in [KeyCode::Char(' '), KeyCode::Down, KeyCode::Char(' ')] {
+        terminal_key(&mut host, key).await;
+    }
+    let first = super::fork_picker::draw(&mut host, 40, 11);
+    assert!(
+        first.contains("☑ Two") && !first.contains("Read this question"),
+        "{first}"
+    );
+    assert!(first.contains("PgUp to read"));
+    assert!(!host.can_answer_question());
+    terminal_key(&mut host, KeyCode::Enter).await;
+    let mut screens = String::new();
+    for _ in 0..15 {
+        terminal_key(&mut host, KeyCode::PageUp).await;
+        terminal_key(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.questions.pending().len(), 1);
+        screens.push_str(&super::fork_picker::draw(&mut host, 40, 11));
+        if host.can_answer_question() {
+            break;
+        }
+    }
+    assert!(
+        screens.contains("☑ One") && screens.contains("Read this question"),
+        "{screens}"
+    );
+    assert!(host.can_answer_question());
+    let resized = super::fork_picker::draw(&mut host, 36, 11);
+    assert!(!host.can_answer_question(), "{resized}");
+    terminal_key(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.questions.pending().len(), 1);
+    // A longer Other answer cannot hide behind the horizontal caret window.
+    terminal_key(&mut host, KeyCode::Down).await;
+    let value = format!("first {} last", "雪".repeat(111));
+    host.handle_terminal_event(Event::Paste(value.clone()))
+        .await;
+    let cropped = super::fork_picker::draw(&mut host, 40, 11);
+    assert!(
+        cropped.contains("last▏") && !cropped.contains("first"),
+        "{cropped}"
+    );
+    assert!(!host.can_answer_question());
+    let mut seen = String::new();
+    for _ in 0..20 {
+        let frame = super::fork_picker::draw(&mut host, 40, 11);
+        seen.push_str(&frame);
+        if host.can_answer_question() {
+            break;
+        }
+        terminal_key(&mut host, KeyCode::Enter).await;
+        let key = if frame.contains("PgUp to read") {
+            KeyCode::PageUp
+        } else {
+            assert!(frame.contains("PgDn to read"), "{frame}");
+            KeyCode::PageDown
+        };
+        terminal_key(&mut host, key).await;
+        assert!(host.awaiting_confirmation_frame());
+        terminal_key(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.questions.pending().len(), 1);
+    }
+    assert!(seen.contains("Full answer") && seen.contains("first") && seen.contains("last"));
+    assert!(host.can_answer_question());
+    terminal_key(&mut host, KeyCode::Enter).await;
+    let result = answers(wait).await;
+    assert_eq!(result[0].labels, ["One", "Two"]);
+    assert_eq!(result[0].custom.as_deref(), Some(value.as_str()));
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}

@@ -650,6 +650,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             browser::browser_open_external,
             browser::browser_tabs_open,
             browser::terminal_link::browser_open_terminal_link,
+            browser::terminal_link::browser_open_preview_link,
             browser::browser_tabs_focus,
             browser::browser_tabs_close,
             browser::browser_close_all,

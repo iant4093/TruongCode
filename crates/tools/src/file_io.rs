@@ -34,6 +34,8 @@ pub(crate) fn linked(metadata: &fs::Metadata) -> bool {
     metadata.is_symlink()
 }
 
+mod entries;
+pub(crate) use entries::Listing;
 mod transaction;
 pub(crate) use transaction::{check_file_size, check_size, commit, Change};
 

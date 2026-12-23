@@ -64,7 +64,31 @@ impl Guard {
         context_newest_first: impl IntoIterator<Item = (&'r str, &'a str)>,
         budget: usize,
     ) -> Result<(PrivateText, usize), &'static str> {
-        let budget = budget.min(MAX_BODY);
+        self.compose(question, context_newest_first, budget, budget)
+    }
+
+    /// Prepare the exact body and maximum reply together, for both hosts.
+    /// The question can claim space from the reply. Optional excerpts cannot.
+    pub fn review<'r, 'a>(
+        &self,
+        model: &opencode_core::ModelSpec,
+        question: &str,
+        context_newest_first: impl IntoIterator<Item = (&'r str, &'a str)>,
+    ) -> Result<(PrivateText, usize, u32), &'static str> {
+        let (normal, _) = crate::runtime::aside::limits(model);
+        let (body, count) = self.compose(question, context_newest_first, MAX_BODY, normal)?;
+        let output = crate::runtime::aside::fitted_output(model, &body)?;
+        Ok((body, count, output))
+    }
+
+    fn compose<'r, 'a>(
+        &self,
+        question: &str,
+        context_newest_first: impl IntoIterator<Item = (&'r str, &'a str)>,
+        question_limit: usize,
+        excerpt_limit: usize,
+    ) -> Result<(PrivateText, usize), &'static str> {
+        let budget = question_limit.min(MAX_BODY);
         if question.trim().is_empty() || question.len() > MAX_QUESTION || !self.safe(question) {
             return Err(PRIVATE);
         }
@@ -73,7 +97,7 @@ impl Guard {
         if text.len() > budget {
             return Err("This question is too long for the active model.");
         }
-        let mut remaining = budget.saturating_sub(text.len() + 64);
+        let mut remaining = budget.min(excerpt_limit).saturating_sub(text.len() + 64);
         let mut context = Vec::new();
         for (role, value) in context_newest_first.into_iter().take(128) {
             if context.len() == MAX_CONTEXT {

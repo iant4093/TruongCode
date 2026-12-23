@@ -1,5 +1,5 @@
-//! An explicit second action can open a terminal documentation link. This
-//! constrains navigation URLs to the approved HTTPS origin. It cannot police
+//! An explicit second action can open a terminal or preview documentation link.
+//! Navigation URLs are restricted to the approved HTTPS origin. This cannot police
 //! DNS resolution, rebinding or subresource requests inside a web page.
 
 use super::{is_allowed_browser_url, validate_browser_url, BrowserManager, BrowserTab};
@@ -131,6 +131,27 @@ pub(crate) async fn browser_open_terminal_link(
     let reserved = runtime
         .with_terminal_directory(&workspace, chat, |_, _, project| {
             terminals.verify_web_link(project, &id)?;
+            manager.reserve_tab(None, Some(site))
+        })
+        .await?;
+    manager.open_reserved(reserved, Some(url)).map(|_| ())
+}
+
+/// A visible Markdown link already belongs to the reviewed preview in the
+/// main window. Accept no filename or contents. Reuse the displayed chat
+/// check, including the blank-draft case, before allocating a restricted tab.
+#[tauri::command]
+pub(crate) async fn browser_open_preview_link(
+    manager: State<'_, Arc<BrowserManager>>,
+    runtime: State<'_, Arc<AppRuntime>>,
+    url: String,
+    workspace: String,
+    chat: Option<TerminalChat>,
+) -> Result<(), String> {
+    let (url, site) =
+        destination(&url).map_err(|_| "This preview link cannot open in the browser.")?;
+    let reserved = runtime
+        .with_terminal_directory(&workspace, chat, |_, _, _| {
             manager.reserve_tab(None, Some(site))
         })
         .await?;

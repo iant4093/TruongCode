@@ -296,14 +296,14 @@ impl<'a> ActiveGoal<'a> {
             "successful_tools": self.tools
         })
         .to_string();
-        let tokens = model.max_output.min(1536).min(model.context_window / 3);
-        // Use a conservative byte bound. A verdict about a clipped answer
-        // could incorrectly turn an unfinished task into a completed goal.
-        if tokens == 0
-            || CHECK.len() + body.len() + 256 > model.context_window.saturating_sub(tokens) as usize
-        {
-            return None;
-        }
+        // A verdict about a clipped answer could incorrectly mark an
+        // unfinished goal complete. Fit the reply to the full JSON input.
+        let tokens = super::budget::fit_auxiliary_text(
+            model,
+            CHECK,
+            &body,
+            1536.min(model.context_window / 3),
+        )?;
         Some(CompletionRequest {
             model_id: model.id.clone(),
             system_prompt: CHECK.into(),

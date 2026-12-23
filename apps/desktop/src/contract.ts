@@ -4946,6 +4946,11 @@ export function openTerminalBrowserLink(url: string, id: string, workspace: stri
   return invoke<void>('browser_open_terminal_link', { url, id, workspace, chat });
 }
 
+/** Only the destination and displayed owner are needed, never the source document. */
+export function openPreviewBrowserLink(url: string, workspace: string, chat: TerminalChat | null) {
+  return invoke<void>('browser_open_preview_link', { url, workspace, chat });
+}
+
 /** Switch to an existing browser tab (its hidden webview is shown; page state preserved). */
 export function focusBrowserTab(tabId: string, owner: BrowserControl, suggestedAt?: number): Promise<BrowserState> {
   if (suggestedAt === undefined) return invoke<BrowserState>('browser_tabs_focus', { tabId, owner });

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { DiagnosticHistory, MAX_FRAMES, MAX_RECORDING_MS, SAMPLE_MS } from '../lib/diagnosticHistory';
+import { DiagnosticHistory, MAX_FRAMES, MAX_RECORDING_MS, MAX_RETRY_NOTICES, SAMPLE_MS } from '../lib/diagnosticHistory';
 import { createDiagnosticCapture } from '../lib/diagnostics';
 import { initialState } from '../lib/workbench';
 
@@ -75,6 +75,78 @@ it('never samples while paused, excludes the pause from offsets and rejects a st
   expect(observe).toHaveBeenCalledTimes(3);
   expect(history.snapshot().frames).toHaveLength(1);
   expect(history.snapshot().frames[0].capture.models).toBe(3);
+  history.clear();
+});
+
+it('keeps brief observations between samples as fixed categories with only relative times', () => {
+  const history = new DiagnosticHistory();
+  const observe = vi.fn(() => capture);
+  history.observeRetry(429);
+  expect(history.snapshot().retries).toBeUndefined();
+  history.start(observe);
+  const first = history.snapshot();
+  for (const invalid of [NaN, Infinity, -1, 4.5, 99, 600, '429', undefined, {}]) {
+    history.observeRetry(invalid as number);
+  }
+  expect(history.snapshot()).toBe(first);
+  for (const status of [null, 429, 500, 529, 599, 408]) {
+    vi.advanceTimersByTime(2);
+    history.observeRetry(status);
+  }
+  const latest = history.snapshot();
+  expect(latest.frames).toBe(first.frames);
+  expect(latest.retries).toEqual({ truncated: false, notices: [
+    { offsetMs: 12, category: 'other' }, { offsetMs: 10, category: 'server' },
+    { offsetMs: 8, category: 'server' }, { offsetMs: 6, category: 'server' },
+    { offsetMs: 4, category: 'rateLimit' }, { offsetMs: 2, category: 'network' },
+  ] });
+  expect(Object.isFrozen(latest.retries)).toBe(true);
+  expect(Object.isFrozen(latest.retries!.notices)).toBe(true);
+  expect(latest.retries!.notices.every(Object.isFrozen)).toBe(true);
+  expect(observe).toHaveBeenCalledOnce();
+  expect(vi.getTimerCount()).toBe(1);
+  vi.advanceTimersByTime(SAMPLE_MS - 12);
+  expect(history.snapshot().retries).toBe(latest.retries);
+  expect(history.snapshot().frames[1]).toEqual({ offsetMs: SAMPLE_MS, capture });
+  history.pause(true);
+  vi.advanceTimersByTime(10_000);
+  history.observeRetry(429);
+  expect(history.snapshot().retries).toBe(latest.retries);
+  history.resume(observe);
+  vi.advanceTimersByTime(3);
+  history.observeRetry(null);
+  expect(history.snapshot().retries!.notices[0]).toEqual({ offsetMs: SAMPLE_MS + 3, category: 'network' });
+  history.stop();
+  const done = history.snapshot();
+  history.observeRetry(503);
+  expect(history.snapshot()).toBe(done);
+  history.clear();
+  expect(history.snapshot()).toEqual({ status: 'empty', frames: [] });
+});
+
+it('bounds retry notices, flags displaced entries and ignores a late callback after suspension', () => {
+  const history = new DiagnosticHistory();
+  history.start(() => capture);
+  for (let i = 0; i < MAX_RETRY_NOTICES; i++) {
+    vi.advanceTimersByTime(1);
+    history.observeRetry(429);
+  }
+  expect(history.snapshot().retries?.truncated).toBe(false);
+  history.observeRetry(null);
+  const kept = history.snapshot().retries!;
+  expect(kept.truncated).toBe(true);
+  expect(kept.notices).toHaveLength(100);
+  expect(kept.notices[0].category).toBe('network');
+  expect(kept.notices.at(-1)?.offsetMs).toBe(2);
+  const time = vi.spyOn(performance, 'now').mockReturnValue(performance.now() + MAX_RECORDING_MS);
+  history.observeRetry(502);
+  expect(history.snapshot()).toMatchObject({ status: 'stopped', reason: 'limit' });
+  expect(history.snapshot().retries).toBe(kept);
+  expect(vi.getTimerCount()).toBe(0);
+  time.mockRestore();
+  history.clear();
+  history.start(() => capture);
+  expect(history.snapshot().retries).toBeUndefined();
   history.clear();
 });
 

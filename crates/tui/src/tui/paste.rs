@@ -54,6 +54,7 @@ impl AppState {
             return;
         }
         if let Some(form) = self.pending_question.as_mut() {
+            self.question_page = None;
             if form.submitting
                 || (!form.editing_custom && form.other_row() != Some(form.highlighted))
             {

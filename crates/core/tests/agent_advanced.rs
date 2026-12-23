@@ -1379,6 +1379,42 @@ mod reviewed_goals {
     }
 
     #[tokio::test]
+    async fn goal_fits_the_review_budget_to_unclipped_json_and_skips_impossible_requests() {
+        // Include multibyte text and escapes. Estimate the wire data, not
+        // the unescaped assistant string or the chat's measured usage.
+        let answer = "🪐\"".repeat(110);
+        let h = harness(
+            Options::new(vec![reply(&answer), reply(FINISHED)])
+                .with_model(model_with_context(2048)),
+        );
+        let goal = Approval::new(&h);
+        h.runner.run_goal_turn(&goal).await.unwrap();
+        let requests = h.requests();
+        assert_eq!(requests.len(), 2);
+        let check = &requests[1];
+        let body = text_of(&check.messages[0]);
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["answer"], answer);
+        assert_eq!(parsed["objective"], OBJECTIVE);
+        assert!((256..2048 / 3).contains(&check.max_tokens));
+        assert_eq!(
+            check.system_prompt.len() + body.len() + 256 + check.max_tokens as usize,
+            2048
+        );
+        assert!(check.tools.is_empty());
+        assert!(goal.latest().complete);
+
+        let too_long = "🪐".repeat(320);
+        let h = harness(Options::new(vec![reply(&too_long)]).with_model(model_with_context(2048)));
+        let goal = Approval::new(&h);
+        h.runner.run_goal_turn(&goal).await.unwrap();
+        assert_eq!(h.requests().len(), 1);
+        assert!(!goal.latest().complete);
+        assert_eq!(goal.latest().rounds, 0);
+        assert!(goal.latest().reason.contains("context limit"));
+    }
+
+    #[tokio::test]
     async fn goal_never_extends_step_limit_reviews_failed_tools_or_reuses_stale_work() {
         for options in [
             Options::new(vec![reply("answer")]).with_max_steps(1),

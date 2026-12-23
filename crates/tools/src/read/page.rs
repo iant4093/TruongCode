@@ -117,41 +117,75 @@ pub(super) async fn directory(
             "Directory offsets start at 1. Negative offsets apply only to text files.".into(),
         )
     })?;
+    let guarded = directory.clone();
+    let worker = ctx.clone();
+    let target = target.to_owned();
+    let task = tokio::task::spawn_blocking(move || {
+        directory_page(&guarded, &target, offset, limit, &worker)
+    });
+    tokio::select! {
+        biased;
+        _=ctx.cancel.cancelled()=>Err(ToolError::Cancelled),
+        result=task=>result.map_err(|e|ToolError::Other(format!("Directory worker failed: {e}")))?,
+    }
+}
+
+fn directory_page(
+    directory: &GuardedPath,
+    target: &str,
+    offset: usize,
+    limit: usize,
+    ctx: &ToolContext,
+) -> Result<ToolOutput, ToolError> {
+    use crate::{file_io::Listing, search};
+    if ctx.cancel.is_cancelled() {
+        return Err(ToolError::Cancelled);
+    }
     let filter = DenyFilter::new(ctx, PermissionAction::Read)?;
-    let mut dir = tokio::fs::read_dir(&directory.canonical)
-        .await
-        .map_err(|e| read_error(target, e))?;
-    let mut names = Vec::new();
-    while let Some(entry) = dir.next_entry().await.map_err(|e| read_error(target, e))? {
+    let visible = |entry: &std::ffi::OsStr| {
+        filter.visible(
+            &directory.logical.join(entry),
+            &directory.canonical.join(entry),
+        )
+    };
+    let listing = Listing::open(&directory.canonical).map_err(|e| read_error(target, e))?;
+    let mut names = search::Ranked::new(search::Page {
+        offset,
+        limit: limit.min(MAX_TOOL_OUTPUT_LINES - 1),
+    });
+    let mut total = 0usize;
+    for entry in listing.entries().map_err(|e| read_error(target, e))? {
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
-        if !filter.visible(&directory.logical.join(entry.file_name()), &entry.path()) {
+        let (raw, is_dir) = entry.map_err(|e| read_error(target, e))?;
+        if !visible(&raw) {
             continue;
         }
-        // file_type does not follow links. No target outside the guarded
-        // directory needs to be inspected to list immediate children.
-        let kind = entry.file_type().await.map_err(|e| read_error(target, e))?;
-        if !kind.is_dir() && !kind.is_file() {
-            continue;
-        }
-        let mut name = entry
-            .file_name()
-            .to_string_lossy()
-            .replace(char::is_control, "�");
-        if kind.is_dir() {
+        let mut name = raw.to_string_lossy().replace(char::is_control, "�");
+        if is_dir {
             name.push('/');
         }
-        names.push(name);
+        let bytes = name.capacity() + raw.capacity();
+        names.push((name, raw), bytes)?;
+        total += 1;
     }
-    names.sort_unstable();
-    let total = names.len();
+    let stale = || ToolError::StaleFile("Directory changed. Read it again.".into());
     let mut page = Page::new(offset, limit, true);
-    for name in names.into_iter().skip(offset - 1) {
+    for (name, raw) in names.select().0 {
         if !page.wants(offset) {
             break;
         }
+        if !visible(&raw) {
+            return Err(stale());
+        }
         page.push(name);
+    }
+    if ctx.cancel.is_cancelled() {
+        return Err(ToolError::Cancelled);
+    }
+    if !listing.current() {
+        return Err(stale());
     }
     Ok(page.finish(target, total, true))
 }

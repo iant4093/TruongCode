@@ -1130,6 +1130,119 @@ pub struct QuestionModal {
     pub error: Option<String>,
 }
 
+/// A viewport contains only row numbers and request identity. It never
+/// retains answers. Input invalidates the viewport on each edit or move.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct QuestionPage {
+    owner: Option<Uuid>,
+    epoch: u64,
+    request: Uuid,
+    requester: Uuid,
+    index: usize,
+    highlighted: usize,
+    editing: bool,
+    size: (usize, usize),
+    total: usize,
+    pub(super) offset: usize,
+    pub(super) first: usize,
+    pub(super) until: usize,
+    pub(super) shown: bool,
+    pub(super) ready: bool,
+}
+
+impl AppState {
+    fn current_question_page(&self) -> Option<QuestionPage> {
+        let modal = self.pending_question.as_ref()?;
+        self.question_page.filter(|view| {
+            !modal.submitting
+                && view.owner == self.session_id
+                && view.epoch == self.transcript_epoch
+                && view.request == modal.question_id
+                && view.requester == modal.session_id
+                && view.index == modal.index
+                && view.highlighted == modal.highlighted
+                && view.editing == modal.editing_custom
+        })
+    }
+
+    pub(super) fn awaiting_question_frame(&self) -> bool {
+        self.pending_question
+            .as_ref()
+            .is_some_and(|m| !m.submitting)
+            && !self.current_question_page().is_some_and(|p| p.shown)
+    }
+
+    pub(super) fn reject_question_answer(&mut self) {
+        if self
+            .current_question_page()
+            .is_none_or(|p| p.shown && p.ready)
+        {
+            self.question_page = None;
+        }
+    }
+
+    pub(super) fn question_frame_ready(&self) -> bool {
+        self.current_question_page()
+            .is_some_and(|p| p.shown && p.ready)
+    }
+
+    /// Only the next or previous overlapping page can be requested. The
+    /// visited row range is therefore contiguous. Reflow starts a new range.
+    pub(super) fn question_layout(
+        &self,
+        size: (usize, usize),
+        total: usize,
+        focus: usize,
+        required: usize,
+    ) -> Option<QuestionPage> {
+        let modal = self.pending_question.as_ref()?;
+        let mut page = self
+            .current_question_page()
+            .filter(|p| p.size == size && p.total == total)
+            .unwrap_or(QuestionPage {
+                owner: self.session_id,
+                epoch: self.transcript_epoch,
+                request: modal.question_id,
+                requester: modal.session_id,
+                index: modal.index,
+                highlighted: modal.highlighted,
+                editing: modal.editing_custom,
+                size,
+                total,
+                offset: focus,
+                first: focus,
+                until: focus,
+                shown: false,
+                ready: false,
+            });
+        page.first = page.first.min(page.offset);
+        page.until = page
+            .until
+            .max(page.offset.saturating_add(size.1).min(total));
+        page.shown = true;
+        page.ready = page.first == 0 && page.until >= required;
+        Some(page)
+    }
+
+    pub(super) fn page_question(&mut self, down: bool) {
+        if let Some(mut page) = self.current_question_page().filter(|p| p.shown) {
+            let step = page.size.1.saturating_sub(1).max(1);
+            let offset = if down {
+                page.offset
+                    .saturating_add(step)
+                    .min(page.total.saturating_sub(page.size.1))
+            } else {
+                page.offset.saturating_sub(step)
+            };
+            if offset != page.offset {
+                page.offset = offset;
+                page.shown = false;
+                self.question_page = Some(page);
+            }
+        }
+    }
+}
+
 impl QuestionModal {
     /// Open a pending question set at its first question. A custom-only first
     /// question (no options) starts directly in the Other… editor.
@@ -1857,6 +1970,7 @@ pub struct AppState {
     pub permission_backlog: VecDeque<PermissionRequest>,
     /// T101: active ask-user question form, if the model is waiting for an answer.
     pub pending_question: Option<QuestionModal>,
+    pub(super) question_page: Option<QuestionPage>,
     /// T101: pending question sets queued behind the active form (several
     /// read-only `question` calls may wait in one batch; shown one at a time).
     pub question_backlog: VecDeque<PendingQuestion>,
@@ -2041,6 +2155,7 @@ impl AppState {
             permission_layout: None,
             permission_backlog: VecDeque::new(),
             pending_question: None,
+            question_page: None,
             question_backlog: VecDeque::new(),
             pending_secret: None,
             secret_backlog: VecDeque::new(),

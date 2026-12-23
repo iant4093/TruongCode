@@ -45,3 +45,22 @@ export function terminalBrowserDestination(raw: string): { host: string; url: st
       target.href.length > 2048) return null;
   return { host: target.hostname, url: target.href };
 }
+
+/** A preview link can change without a file switch, e.g. a rerender,
+ * selection, scroll or replaced anchor. Keep the original DOM identity. */
+export function previewLinkCurrent(root: HTMLElement, anchor: HTMLAnchorElement): () => boolean {
+  const href = anchor.getAttribute('href');
+  const label = anchor.textContent;
+  const region = root.closest<HTMLElement>('.file-preview-scroll') ?? root;
+  return () => {
+    if (!href || !root.isConnected || !root.contains(anchor) || !region.contains(root) ||
+        anchor.getAttribute('href') !== href || anchor.textContent !== label ||
+        anchor.closest('[hidden],[inert],[aria-hidden=true],[data-md-mermaid]') ||
+        document.hidden || !document.hasFocus() || document.getSelection()?.isCollapsed === false) return false;
+    const style = getComputedStyle(anchor);
+    if (style.visibility !== 'visible' || style.display === 'none') return false;
+    const viewport = region.getBoundingClientRect();
+    return Array.from(anchor.getClientRects()).some(rect => rect.width > 0 && rect.height > 0 &&
+      rect.left < viewport.right && rect.right > viewport.left && rect.top < viewport.bottom && rect.bottom > viewport.top);
+  };
+}

@@ -346,3 +346,44 @@ async fn answers_with_protected_values_controls_or_tool_calls_are_discarded() {
     runtime.shutdown().await;
     provider.shutdown().await;
 }
+
+#[tokio::test]
+async fn aside_preview_matches_the_fitted_request_and_impossible_questions_do_not_send() {
+    let provider = MockProvider::start(vec![ScriptedTurn::new(text_turn("Short answer."))]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let path = fixture.paths.model_catalog.as_ref().unwrap();
+    let source = std::fs::read_to_string(path).unwrap();
+    std::fs::write(
+        path,
+        source.replacen("context_window = 200000", "context_window = 2048", 1),
+    )
+    .unwrap();
+    let (runtime, _) = start_runtime(&fixture).await;
+    runtime.new_session().await.unwrap();
+    let snapshot = runtime.bootstrap().await.unwrap();
+    assert!(runtime
+        .prepare_aside(Uuid::new_v4(), owner(&snapshot), "β".repeat(900), false)
+        .await
+        .is_err());
+    let request = Uuid::new_v4();
+    let question = "β".repeat(600);
+    let preview = runtime
+        .prepare_aside(request, owner(&snapshot), question.clone(), true)
+        .await
+        .unwrap();
+    assert_eq!(preview.body, format!("Side question: \"{question}\""));
+    assert_eq!(preview.excerpts, 0);
+    assert!((256..512).contains(&preview.output_limit));
+    assert!(provider.requests().is_empty());
+    assert_eq!(
+        runtime.ask_aside(request, preview.review_id).await.unwrap(),
+        "Short answer."
+    );
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1);
+    let wire: Value = serde_json::from_str(&requests[0]).unwrap();
+    assert_eq!(wire["max_tokens"], preview.output_limit);
+    assert_eq!(wire["messages"][0]["content"][0]["text"], preview.body);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
