@@ -95,7 +95,7 @@ import {
   WrapText,
   X,
 } from 'lucide-react';
-import type { OpenInEditor, PermissionRequest, WorkspaceFileContent, WorkspaceMedia } from '../contract';
+import type { OpenedDefinition, OpenInEditor, PermissionRequest, WorkspaceFileContent, WorkspaceMedia } from '../contract';
 import { readWorkspaceMedia, workspaceFileStat } from '../contract';
 import { copyFilePath, filePathMenu, filePaths, matchesFileLabel } from '../lib/filePathCopy';
 import { describeError } from '../lib/format';
@@ -190,6 +190,7 @@ import { FileSource, type FileContextActions, type FileSelectionCommand } from '
 import { indexOffice } from '../lib/officeFind';
 import { OfficeReader } from './OfficeReader';
 import { useFileOutline, type OutlineJump } from './FileOutline';
+import { useFileDefinition } from './FileDefinition';
 import { FileFindBar, FileFindButton, useFileFind } from './FileFindBar';
 import { useFileViewerKeys } from '../lib/fileViewerKeys';
 import { FileTabsBar, type FileTabControls } from './FileTabsBar';
@@ -232,6 +233,7 @@ export function FileViewer({
   currentFile,
   outlineSession,
   outlinePermission,
+  onOpenDefinition,
   onOpenPreviewLink,
   onHeadingHandled,
   position,
@@ -264,6 +266,7 @@ export function FileViewer({
   currentFile?: () => boolean;
   outlineSession?: string;
   outlinePermission?: PermissionRequest | null;
+  onOpenDefinition?: (opened: OpenedDefinition) => void;
   onOpenPreviewLink?: (url: string, current: () => boolean) => Promise<boolean>;
   onHeadingHandled?: () => void;
   position?: FilePosition;
@@ -924,12 +927,14 @@ export function FileViewer({
   // FileSource consumes the jump in its layout effect. Never replay it
   // when toggling back to Source, refreshing or reopening the tab.
   useLayoutEffect(() => { if (symbolJump) setSymbolJump(undefined); }, [symbolJump]);
+  const lookupBusy = commentOpen || !!command || find.open || !!request || headingTarget;
+  const lookupCurrent = () => !refreshInFlightRef.current && activePathRef.current === path && !!currentFile?.();
   const outline = useFileOutline({
     file: sourceReady && currentFile ? file : null, kind: previewKind,
     workspace: expectedWorkspace, session: outlineSession, watch: watchEvent?.seq,
     permission: outlinePermission,
-    suspended: suspended || commentOpen || !!command || find.open || !!request || headingTarget,
-    current: () => !refreshInFlightRef.current && activePathRef.current === path && !!currentFile?.(),
+    suspended: suspended || lookupBusy,
+    current: lookupCurrent,
     onJump: (jump) => {
       setLine(undefined);
       setModeChoice('source');
@@ -937,10 +942,21 @@ export function FileViewer({
     },
   });
 
+  const definition = useFileDefinition({
+    owner: onOpenDefinition && mode === 'source' && !lookupBusy ? outline.owner : null,
+    viewer: panelRef, permission: outlinePermission, current: lookupCurrent, suspended,
+    onOpen: opened => {
+      if (!lookupCurrent() || !file || panelRef.current?.querySelector('[data-source-editor]')) return;
+      if (opened.file.path === path) {
+        setSymbolJump({ file, line: opened.line, column: opened.column, current: lookupCurrent, clearSelection: true });
+      } else onOpenDefinition?.(opened);
+    },
+  });
+
   useFileViewerKeys({
     tabs, suspended: suspended || !!command, onClose, panel: panelRef,
     handleFind: event => {
-      if (outline.escape(event)) return true;
+      if (definition.handleKey(event) || outline.escape(event)) return true;
       if (event.key !== 'Escape' || !request) return find.handleKey(event);
       event.preventDefault();
       event.stopPropagation();
@@ -1742,6 +1758,7 @@ export function FileViewer({
           <div className="file-viewer-actions">
             <FileFindButton find={find} />
             {outline.button}
+            {definition.button}
             {mode === 'source' && find.available && onWrapLinesChange && (
               <button type="button" className="icon-button file-wrap-toggle" aria-label="Wrap file lines"
                 aria-pressed={wrapLines} title={wrapLines ? 'Stop wrapping file lines' : 'Wrap file lines'}
@@ -1894,6 +1911,7 @@ export function FileViewer({
         <div className="file-viewer-body" id={tabs ? 'file-tab-body' : undefined}
           role={tabs ? 'tabpanel' : undefined} aria-label={tabs ? displayPath : undefined}>
           {outline.panel}
+          {definition.panel}
           {loading ? (
             <div className="file-viewer-message" role="status">
               <Loader2 size={18} className="spin" aria-hidden="true" />

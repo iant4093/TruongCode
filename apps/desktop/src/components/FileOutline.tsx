@@ -10,20 +10,23 @@ import { fileOutline, outlineError, outlineReadApproval, validOutlineTicket } fr
 import { searchConsumerId } from '../lib/searchConsumer';
 import { getContextMenuRequest } from './ContextMenu';
 
-export type OutlineJump = { file: WorkspaceFileContent; line: number; column: number; current: () => boolean };
+export type OutlineJump = {
+  file: WorkspaceFileContent; line: number; column: number; current: () => boolean;
+  clearSelection?: boolean;
+};
 
-type Owner = {
+export type LookupOwner = {
   file: WorkspaceFileContent; workspace: string; session: string; ticket: string;
   path: string; content: string; size: number; mtime: number;
 };
-function intact(owner: Owner) {
+export function intactLookup(owner: LookupOwner) {
   const { file } = owner;
   return file.path === owner.path && matchesFileLabel(file) && file.size === owner.size &&
     file.mtime_ms === owner.mtime && file.content === owner.content && file.outline_ticket === owner.ticket &&
     file.binary === false && file.truncated === false && file.office === undefined;
 }
 type Panel = {
-  owner: Owner; current: () => boolean; visible: boolean;
+  owner: LookupOwner; current: () => boolean; visible: boolean;
   loading?: boolean; result?: FileSymbols; error?: string;
 };
 
@@ -36,7 +39,7 @@ export function useFileOutline({
   current: () => boolean; permission?: PermissionRequest | null; watch?: number;
   suspended: boolean; onJump: (jump: OutlineJump) => void;
 }) {
-  const owner = useMemo<Owner | null>(() => {
+  const owner = useMemo<LookupOwner | null>(() => {
     if (!file || !session || !workspace || !validOutlineTicket(file.outline_ticket) ||
         !matchesFileLabel(file) || !filePaths(workspace, file.path) || !completeFileText(file, kind)) return null;
     return { file, workspace, session, ticket: file.outline_ticket,
@@ -54,7 +57,7 @@ export function useFileOutline({
   const [panel, setPanel] = useState<Panel | null>(null);
   const [query, setQuery] = useState('');
   const [index, setIndex] = useState(0);
-  const same = !!owner && !!panel && panel.owner === owner && intact(owner);
+  const same = !!owner && !!panel && panel.owner === owner && intactLookup(owner);
   const open = same && panel.visible;
   // A read prompt suspends the viewer and makes current() false. Retain
   // only its own lookup, even if the result arrives before the dialog closes.
@@ -107,7 +110,7 @@ export function useFileOutline({
     const button = trigger.current;
     return !!owner && !suspended && !!button?.isConnected && !button.closest('[inert], [hidden]') &&
       !button.closest('.file-viewer-panel')?.querySelector('[data-source-editor]') &&
-      !getContextMenuRequest() && current() && intact(owner);
+      !getContextMenuRequest() && current() && intactLookup(owner);
   }
   function toggle() {
     if (open) return close(true);
@@ -155,6 +158,7 @@ export function useFileOutline({
   }, [active, rows, index]);
 
   return {
+    owner,
     escape(event: KeyboardEvent) {
       if (!open || event.key !== 'Escape') return false;
       event.preventDefault();

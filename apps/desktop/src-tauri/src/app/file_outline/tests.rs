@@ -291,6 +291,7 @@ async fn preview_ipc_binds_main_window_and_cancel_before_start() {
 #[derive(Default)]
 struct MemoryServer {
     launches: std::sync::atomic::AtomicUsize,
+    definitions: Vec<(&'static str, u32, u32, u32)>,
     requests: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
 }
 
@@ -304,6 +305,7 @@ impl LspTransport for MemoryServer {
         assert_eq!(language, Language::Rust);
         self.launches.fetch_add(1, Ordering::SeqCst);
         let events = self.requests.clone();
+        let definitions = self.definitions.clone();
         let (client, peer) = tokio::io::duplex(8192);
         tokio::spawn(async move {
             let mut stream = BufReader::new(peer);
@@ -324,9 +326,20 @@ impl LspTransport for MemoryServer {
                 events.lock().unwrap().push(msg.clone());
                 let answer = match msg["method"].as_str().unwrap() {
                     "initialize" => {
-                        json!({"capabilities":{"textDocumentSync":1,"documentSymbolProvider":true}})
+                        json!({"capabilities":{"textDocumentSync":1,"documentSymbolProvider":true,"definitionProvider":true}})
                     }
                     "initialized" | "textDocument/didOpen" | "textDocument/didClose" => continue,
+                    "textDocument/definition" => {
+                        let (base, _) = msg["params"]["textDocument"]["uri"]
+                            .as_str()
+                            .unwrap()
+                            .rsplit_once('/')
+                            .unwrap();
+                        serde_json::Value::Array(definitions.iter().map(|(path,line,col,end)| {
+                            let uri=if path.contains("://"){(*path).to_owned()}else{format!("{base}/{path}")};
+                            json!({"uri":uri,"range":{"start":{"line":line,"character":col},"end":{"line":line,"character":end}}})
+                        }).collect())
+                    }
                     "textDocument/documentSymbol" => {
                         let range = json!({"start":{"line":0,"character":0},"end":{"line":1,"character":0}});
                         let name = json!({"start":{"line":0,"character":3},"end":{"line":0,"character":8}});
@@ -426,5 +439,333 @@ async fn main_viewer_sends_only_the_explicitly_requested_revision_and_projects_d
             );
         }
     }
+    f.stop().await;
+}
+
+const DEFINITION: &str = "source\r\n🦀foo\r\n";
+
+impl Fixture {
+    async fn define(&self, targets: Vec<(&'static str, u32, u32, u32)>) -> Arc<MemoryServer> {
+        std::fs::write(
+            self.fixture.workspace_root().join("src/target.rs"),
+            DEFINITION,
+        )
+        .unwrap();
+        let server = Arc::new(MemoryServer {
+            definitions: targets,
+            ..MemoryServer::default()
+        });
+        let mut state = self.host.inner.lock().await;
+        let runtime = Arc::get_mut(state.runtime.as_mut().unwrap()).unwrap();
+        runtime.lsp = Arc::new(LspManager::with_transport(
+            runtime.lsp.config().clone(),
+            server.clone(),
+        ));
+        server
+    }
+
+    fn definitions(
+        &self,
+        ticket: Uuid,
+        request: SearchRequest,
+    ) -> tokio::task::JoinHandle<Result<DefinitionLocations, String>> {
+        let host = self.host.clone();
+        let key = self.key.clone();
+        tokio::spawn(async move {
+            host.viewer_definitions(ticket, "src/main.rs", &key, (1, 4), request)
+                .await
+        })
+    }
+
+    async fn resolved(&self, id: Uuid) {
+        // A successful reply wakes the requester. The capture sink retires
+        // its visible prompt separately when it observes resolution.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while self
+                .host
+                .check_permission_pending(&id.to_string())
+                .await
+                .unwrap()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn approve(&self, expected: &str, decision: PermissionDecision) {
+        let request = self.pending().await;
+        assert_eq!(request.action, PermissionAction::Read);
+        assert_eq!(request.target, format!("{}/src/{expected}.rs", self.key));
+        assert_eq!(
+            request.description.as_deref(),
+            Some(if expected == "main" {
+                "Send the displayed source to its configured local language server to find definitions."
+            } else {
+                "Read a local definition returned by the configured language server."
+            })
+        );
+        assert!(self
+            .host
+            .reply_permission(&request.id.to_string(), decision)
+            .await
+            .unwrap());
+        self.resolved(request.id).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn definitions_ipc_opens_only_the_selected_revision_from_the_main_window_once() {
+    let f = Fixture::start(true, "allow").await;
+    let server = f
+        .define(vec![
+            ("target.rs", 1, 2, 5),
+            ("target.rs", 1, 2, 4),
+            ("main.rs", 0, 3, 8),
+            ("target.rs", 1, 1, 4),
+            ("target.rs", 1, 5, 5),
+            ("target.rs", 2, 0, 0),
+            ("https://example.invalid/private", 0, 0, 0),
+            ("file:///etc/passwd", 0, 0, 0),
+        ])
+        .await;
+    let ticket = f.open().await;
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    app.manage(f.host.clone());
+    let main = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let other = WebviewWindowBuilder::new(&app, "settings", Default::default())
+        .build()
+        .unwrap();
+    let args = || {
+        json!({"ticket":ticket,"path":"src/main.rs","expectedWorkspace":f.key,"line":1,"column":4,
+        "request":{"consumer":Uuid::new_v4(),"sequence":1}})
+    };
+    let find = "workspace_file_definitions";
+    let open = "open_workspace_definition";
+    assert!(invoke_ipc(&other, find, args()).is_err());
+    let mut invalid = args();
+    invalid["column"] = json!(SOURCE.trim_end().len() + 1);
+    assert!(invoke_ipc(&main, find, invalid).is_err());
+    let cancelled = args();
+    invoke_ipc(
+        &main,
+        "cancel_workspace_file_symbols",
+        json!({"request":cancelled["request"]}),
+    )
+    .unwrap();
+    assert!(invoke_ipc(&main, find, cancelled).is_err());
+    assert_eq!(server.launches.load(Ordering::SeqCst), 0);
+    let result = invoke_ipc(&main, find, args()).unwrap();
+    let target = &result["locations"][0]["id"];
+    let local = &result["locations"][1]["id"];
+    for id in [target, local] {
+        assert!(!Uuid::parse_str(id.as_str().unwrap()).unwrap().is_nil());
+    }
+    assert_ne!(target, local);
+    assert_eq!(
+        result,
+        json!({"locations":[
+        {"id":target,"path":"src/target.rs","line":2,"column":3},
+        {"id":local,"path":"src/main.rs","line":1,"column":4}
+    ],"truncated":true})
+    );
+    let follow = |id: &serde_json::Value| {
+        let mut opts = args();
+        opts["id"] = id.clone();
+        opts
+    };
+    assert!(invoke_ipc(&other, open, follow(target)).is_err());
+    let mut wrong = follow(target);
+    wrong["path"] = json!("src/target.rs");
+    assert!(invoke_ipc(&main, open, wrong).is_err());
+    let mut opts = follow(target);
+    opts["targetPath"] = json!("src/private.rs");
+    let opened = invoke_ipc(&main, open, opts).unwrap();
+    assert_eq!(opened["file"]["content"], DEFINITION);
+    assert_eq!(opened["file"]["path"], "src/target.rs");
+    assert!(opened["file"]["outline_ticket"].is_string());
+    assert_ne!(opened["file"]["outline_ticket"], json!(ticket));
+    assert_eq!(opened["line"], 2);
+    assert_eq!(opened["column"], 3);
+    assert!(invoke_ipc(&main, open, follow(target)).is_err());
+    let later = invoke_ipc(&main, find, args()).unwrap();
+    assert!(invoke_ipc(&main, open, follow(local)).is_err());
+    let target = &later["locations"][0]["id"];
+    std::fs::write(f.fixture.workspace_root().join("src/target.rs"), OTHER).unwrap();
+    assert_eq!(
+        invoke_ipc(&main, open, follow(target)).unwrap_err(),
+        "The definition changed or expired. Find definitions again."
+    );
+    std::fs::write(f.fixture.workspace_root().join("src/main.rs"), OTHER).unwrap();
+    assert_eq!(
+        invoke_ipc(&main, open, follow(&later["locations"][1]["id"])).unwrap_err(),
+        CHANGED
+    );
+    {
+        let sent = server.requests.lock().unwrap();
+        let calls: Vec<_> = sent
+            .iter()
+            .filter(|row| row["method"] == "textDocument/definition")
+            .collect();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0]["params"]["position"],
+            json!({"line":0,"character":3})
+        );
+        assert_eq!(
+            sent.iter()
+                .filter(|row| row["method"] == "textDocument/didOpen")
+                .count(),
+            1
+        );
+        assert!(!sent.iter().any(|msg| msg.to_string().contains("target.rs")));
+    }
+    f.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn definitions_skip_hidden_protected_aliased_binary_and_ineligible_paths() {
+    let f = Fixture::start(true, "allow").await;
+    let src = f.fixture.workspace_root().join("src");
+    std::fs::write(src.join("secrets.rs"), OTHER).unwrap();
+    std::fs::write(src.join(".hidden.rs"), OTHER).unwrap();
+    std::fs::write(src.join("binary.rs"), [b'x', 0, 42]).unwrap();
+    std::fs::write(src.join("large.rs"), vec![b'z'; MAX_READ_BYTES + 1]).unwrap();
+    std::fs::hard_link(src.join("secrets.rs"), src.join("alias.rs")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(src.join("secrets.rs"), src.join("other.rs")).unwrap();
+    f.define(vec![
+        ("secrets.rs", 0, 0, 1),
+        (".hidden.rs", 0, 0, 1),
+        ("other.rs", 0, 0, 1),
+        ("alias.rs", 0, 0, 1),
+        ("large.rs", 0, 0, 1),
+        ("binary.rs", 0, 0, 1),
+        ("../src/main.rs", 0, 0, 1),
+        ("target.rs", 1, 2, 4),
+    ])
+    .await;
+    let ticket = f.open().await;
+    let result =
+        serde_json::to_value(f.definitions(ticket, sequence()).await.unwrap().unwrap()).unwrap();
+    let id = &result["locations"][0]["id"];
+    assert!(id.is_string());
+    assert_eq!(
+        result,
+        json!({"locations":[{"id":id,"path":"src/target.rs","line":2,"column":3}],"truncated":true})
+    );
+    f.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn definition_permissions_cover_source_and_each_target_and_die_with_the_batch() {
+    let f = Fixture::start(true, "ask").await;
+    let server = f
+        .define(vec![
+            ("main.rs", 0, 3, 8),
+            ("target.rs", 1, 2, 5),
+            ("target.rs", 0, 1, 5),
+        ])
+        .await;
+    let ticket = f.open().await;
+    let first = f.definitions(ticket, sequence());
+    f.approve("main", PermissionDecision::Deny).await;
+    assert_eq!(
+        first.await.unwrap().unwrap_err(),
+        "Reading the source for a definition lookup was not approved."
+    );
+    assert_eq!(server.launches.load(Ordering::SeqCst), 0);
+    let second = f.definitions(ticket, sequence());
+    f.approve("main", PermissionDecision::Allow).await;
+    f.approve("target", PermissionDecision::Deny).await;
+    let partial = serde_json::to_value(second.await.unwrap().unwrap()).unwrap();
+    assert_eq!(partial["truncated"], true);
+    assert_eq!(partial["locations"].as_array().unwrap().len(), 1);
+    assert_eq!(partial["locations"][0]["path"], "src/main.rs");
+
+    let request = sequence();
+    let cancelling = f.definitions(ticket, request);
+    f.approve("main", PermissionDecision::Allow).await;
+    let pending = f.pending().await;
+    assert!(pending.target.ends_with("/src/target.rs"));
+    f.host.outline_requests.cancel("main", request).unwrap();
+    assert!(cancelling.await.unwrap().is_err());
+    assert!(!f
+        .host
+        .reply_permission(&pending.id.to_string(), PermissionDecision::Allow)
+        .await
+        .unwrap());
+    f.resolved(pending.id).await;
+
+    let allowed = f.definitions(ticket, sequence());
+    f.approve("main", PermissionDecision::Allow).await;
+    f.approve("target", PermissionDecision::Allow).await;
+    let complete = serde_json::to_value(allowed.await.unwrap().unwrap()).unwrap();
+    assert_eq!(complete["truncated"], false);
+    assert_eq!(complete["locations"].as_array().unwrap().len(), 3);
+    assert!(f.host.pending_permissions().await.is_empty());
+    let selected = Uuid::parse_str(complete["locations"][1]["id"].as_str().unwrap()).unwrap();
+    let open = f
+        .host
+        .viewer_open_definition(ticket, "src/main.rs", &f.key, selected, sequence())
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(open).unwrap()["file"]["content"],
+        DEFINITION
+    );
+    assert!(f.host.pending_permissions().await.is_empty());
+    let other = Uuid::parse_str(complete["locations"][2]["id"].as_str().unwrap()).unwrap();
+    std::fs::write(
+        &f.fixture.paths().project_config,
+        "[permissions]\nread='deny'\n",
+    )
+    .unwrap();
+    assert!(f
+        .host
+        .viewer_open_definition(ticket, "src/main.rs", &f.key, other, sequence())
+        .await
+        .is_err());
+    f.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn definitions_revalidate_both_files_around_idle_approval_and_a_replaced_lookup() {
+    let f = Fixture::start(true, "ask").await;
+    f.define(vec![("target.rs", 1, 2, 5)]).await;
+    let ticket = f.open().await;
+    let first = f.definitions(ticket, sequence());
+    f.approve("main", PermissionDecision::Allow).await;
+    assert!(f.pending().await.target.ends_with("/src/target.rs"));
+    std::fs::write(
+        f.fixture.workspace_root().join("src/target.rs"),
+        "new text\n🦀another function",
+    )
+    .unwrap();
+    f.approve("target", PermissionDecision::Allow).await;
+    assert_eq!(
+        serde_json::to_value(first.await.unwrap().unwrap()).unwrap(),
+        json!({"locations":[],"truncated":true})
+    );
+    let old = f.definitions(ticket, sequence());
+    let old_request = f.pending().await;
+    let new = f.definitions(ticket, sequence());
+    assert!(old.await.unwrap().is_err());
+    assert!(!f
+        .host
+        .reply_permission(&old_request.id.to_string(), PermissionDecision::Allow)
+        .await
+        .unwrap());
+    f.resolved(old_request.id).await;
+    f.approve("main", PermissionDecision::Allow).await;
+    assert!(f.pending().await.target.ends_with("/src/target.rs"));
+    std::fs::write(f.fixture.workspace_root().join("src/main.rs"), OTHER).unwrap();
+    f.approve("target", PermissionDecision::Allow).await;
+    assert_eq!(new.await.unwrap().unwrap_err(), CHANGED);
     f.stop().await;
 }

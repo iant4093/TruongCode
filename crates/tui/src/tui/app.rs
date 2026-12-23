@@ -280,6 +280,53 @@ enum Background {
     Subtask(Box<SubtaskOutcome>),
 }
 
+/// Ratatui may already have drawn the new geometry on an animation tick
+/// before Crossterm delivers the matching resize. Only acknowledge that
+/// *one* event for the exact page. Never transfer it across input, pages
+/// or a real second change in screen size.
+#[derive(Default)]
+struct QuestionScreen {
+    drawn: Option<ratatui::layout::Size>,
+    reflow: Option<super::state::QuestionPage>,
+}
+
+impl QuestionScreen {
+    fn painted(&mut self, size: ratatui::layout::Size, state: &AppState) {
+        let page = state.question_page.filter(|page| page.shown);
+        if state.pending_question.is_none() {
+            *self = Self::default();
+        } else if self.drawn.replace(size).is_some_and(|prior| prior != size) {
+            self.reflow = page;
+        } else if self.reflow != page {
+            self.reflow = None;
+        }
+    }
+
+    fn verify(&mut self, physical: ratatui::layout::Size, state: &mut AppState) {
+        if self.drawn.is_some_and(|size| size != physical) {
+            state.question_page = None;
+            state.question_pointer.cancel();
+            *self = Self::default();
+        }
+    }
+
+    fn acknowledged(&mut self, event: &Event, state: &AppState) -> bool {
+        let reflow = self.reflow.take();
+        let Event::Resize(width, height) = event else {
+            return false;
+        };
+        if self.drawn == Some(ratatui::layout::Size::new(*width, *height))
+            && reflow.is_some()
+            && reflow == state.question_page
+        {
+            true
+        } else {
+            self.drawn = None;
+            false
+        }
+    }
+}
+
 /// Event-loop host owning the runtime, the current runner/session and state.
 pub(crate) struct Host {
     runtime: Runtime,
@@ -318,6 +365,7 @@ pub(crate) struct Host {
     bells: attention::Signals,
     job_seq: u64,
     /// Only this turn and this visible transcript may repair lost deltas.
+    live_prompt: Option<rewind_host::LivePrompt>,
     lagged_turn: Option<(Uuid, u64, u64)>,
     active_job: Option<u64>,
     /// T98: session's persisted primary agent (`None` = Build).
@@ -337,6 +385,7 @@ pub(crate) struct Host {
     shell_listener: tokio::task::JoinHandle<()>,
     /// T101: pending-question broker shared with the attached `question` tool.
     questions: Arc<QuestionBroker>,
+    question_screen: QuestionScreen,
     /// T101: broker lifecycle events consumed by the event loop (asked /
     /// resolved) so the ask-user overlay follows the waiting tool exactly.
     question_rx: mpsc::UnboundedReceiver<QuestionEvent>,
@@ -665,6 +714,7 @@ impl Host {
             file_index,
             bells: Default::default(),
             job_seq: 0,
+            live_prompt: None,
             lagged_turn: None,
             active_job: None,
             active_agent: agent,
@@ -676,6 +726,7 @@ impl Host {
             terminal_action: None,
             shell_listener,
             questions,
+            question_screen: QuestionScreen::default(),
             question_rx,
             secrets,
             secret_store,
@@ -948,7 +999,11 @@ impl Host {
             }
             // A key already waiting before a new prompt was drawn cannot
             // confirm it. Leave the prompt unarmed until typeahead drains.
-            let buffered = if dirty && self.awaiting_confirmation_frame() {
+            // A spinner tick can also reveal a new question layout. Drain
+            // queued input before any such redraw as well.
+            let buffered = if dirty
+                && (self.awaiting_confirmation_frame() || self.state.question_page.is_some())
+            {
                 std::future::poll_fn(|cx| {
                     std::task::Poll::Ready(std::pin::Pin::new(&mut input).poll_peek(cx).is_ready())
                 })
@@ -1013,13 +1068,15 @@ impl Host {
                             self.state.push_notice(NoticeKind::Warning, "Could not change mouse capture in this terminal. Use PgUp and PgDn to scroll.");
                         }
                     }
-                    terminal
+                    let completed = terminal
                         .draw(|frame| {
                             self.sync_prompt_images(frame.area());
                             self.prepare_session_images();
                             render::draw_interactive(frame, &mut self.state);
                         })
                         .map_err(TuiError::Io)?;
+                    self.question_screen
+                        .painted(completed.area.as_size(), &self.state);
                     self.request_session_image();
                 }
                 let mode = if native
@@ -1074,6 +1131,9 @@ impl Host {
                     match maybe_input {
                         Some(Ok(event)) => {
                             bell.input(&event);
+                            if self.question_screen.drawn.is_some() {
+                                self.question_screen.verify(terminal.size()?, &mut self.state);
+                            }
                             if !mouse_capture && matches!(event, Event::Mouse(_)) {
                                 self.state.tab_pointer.clear();
                                 self.state.scrollbar_input = None;
@@ -1289,6 +1349,7 @@ impl Host {
     // repeated drag reports that leave the viewport unchanged.
     async fn handle_terminal_event(&mut self, event: Event) -> bool {
         use crossterm::event::MouseEventKind;
+        let reflowed = self.question_screen.acknowledged(&event, &self.state);
         if !matches!(event, Event::Mouse(_)) {
             self.state.question_pointer.cancel();
             self.state.tab_pointer.clear();
@@ -1315,7 +1376,9 @@ impl Host {
             event,
             Event::Resize(_, _) | Event::FocusLost | Event::Paste(_)
         ) {
-            self.state.question_page = None;
+            if !reflowed {
+                self.state.question_page = None;
+            }
             self.state.composer.invalidate_steer();
             self.state.painted_tool = None;
             self.state.painted_delete = None;
@@ -2843,6 +2906,15 @@ impl Host {
         } else {
             Vec::new()
         };
+        // Only ordinary direct prompt rows can become editable timeline
+        // anchors. Jobs, handoffs, attachments and automatic queue drains
+        // must not infer ownership from an identical string.
+        self.live_prompt = None;
+        let observe = if matches!(source, TurnSource::Prompt) && files.is_empty() {
+            self.record_live_prompt(job_id, &prompt)
+        } else {
+            None
+        };
         tokio::spawn(async move {
             let result = match source {
                 TurnSource::Goal(approved) => runner.run_goal_turn(approved.as_ref()).await,
@@ -2851,7 +2923,11 @@ impl Host {
                 }
                 TurnSource::ConfirmedFast => runner.run_turn_with_fast_mode(&prompt, files).await,
                 TurnSource::Prompt | TurnSource::Recording | TurnSource::Queue => {
-                    runner.run_turn_with_attachments(&prompt, files).await
+                    if let Some(observe) = observe {
+                        runner.run_turn_with_saved_messages(&prompt, observe).await
+                    } else {
+                        runner.run_turn_with_attachments(&prompt, files).await
+                    }
                 }
             };
             reply.send(result);
@@ -4550,6 +4626,10 @@ impl Host {
                 self.state.debug.finish();
                 let denied =
                     self.runtime.permission_tracker.is_denied() && !self.denied_at_turn_start;
+                self.settle_live_prompt(
+                    job_id,
+                    result.as_ref().ok().filter(|_| can_continue && !denied),
+                );
                 match result {
                     Ok(outcome) => {
                         self.recover_usage(&outcome);

@@ -288,6 +288,11 @@ impl Pty {
     }
 
     fn resize(&self, rows: u16, cols: u16) {
+        self.set_geometry(rows, cols);
+        self.notify_resize();
+    }
+
+    fn set_geometry(&self, rows: u16, cols: u16) {
         // SAFETY: the initialized winsize is live throughout this ioctl.
         assert_eq!(
             unsafe {
@@ -299,6 +304,9 @@ impl Pty {
             },
             0
         );
+    }
+
+    fn notify_resize(&self) {
         // SAFETY: signal only our unreaped, positive child PID. There
         // is no controlling terminal group to receive automatic SIGWINCH.
         let pid = libc::pid_t::try_from(self.child.id()).unwrap();
@@ -1768,6 +1776,98 @@ fn timeline_rewind_requires_fresh_confirmation_and_never_resends_the_restored_dr
             assert!(!public.contains(private), "released {private}");
         }
         assert_eq!(public.matches("RECENT_REPLY").count(), usize::from(mini));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timeline_live_prompt_offers_the_saved_clock_fork_and_rewind_without_reopening() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let cassette = root.path().join("answer.jsonl");
+        let answer = include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+            .lines()
+            .nth(3)
+            .unwrap();
+        fs::write(&cassette, format!("{answer}\n")).unwrap();
+        let server = MockCassetteServer::start(cassette).await;
+        let mut term = if mini {
+            Pty::launch(
+                root.path(),
+                server.base_url(),
+                &["--quiet", "--replay-limit", "2"],
+            )
+        } else {
+            Pty::launch_mode(root.path(), server.base_url(), &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let row = db.list_sessions().unwrap().pop().unwrap();
+        let before = db.load_messages(row.id).unwrap();
+        term.send(b"private_live_question\r");
+        if mini {
+            term.wait("All done");
+            term.wait("Scrollback on");
+            term.wait("Type to edit");
+        } else {
+            term.wait_for_draft_frame("Turn complete");
+        }
+        assert_eq!(db.load_messages(row.id).unwrap().len(), before.len() + 2);
+        term.send(b"/timeline live_question\r");
+        term.wait("1 results");
+        term.wait("Tab Preview");
+        term.wait(" UTC");
+        term.wait("\x1b[?25l");
+        term.send(b"\t");
+        term.wait("R Rewind");
+        term.wait("F Fork");
+        term.wait("Ctrl+Y Copy");
+        term.wait("\x1b[?25l");
+        term.send(b"r");
+        // Differential frames can position the cursor over unchanged
+        // blanks between words. Inspect the entire count on a fresh paint.
+        term.wait("Ctrl+R Rewind");
+        term.wait("\x1b[?25l");
+        term.resize(22, 96);
+        term.wait("Rewind from this prompt?");
+        term.wait("Remove 2 messages");
+        term.wait("0 file paths");
+        term.wait("No workspace files will change.");
+        term.wait("Permanent");
+        term.wait("Ctrl+R Rewind");
+        term.wait("\x1b[?25l");
+        term.send(b"\x12\r");
+        term.wait_for_draft_frame("Restored prompt");
+        assert_eq!(db.load_messages(row.id).unwrap(), before);
+        term.resize(24, 110);
+        term.wait("private_live_question");
+        term.wait_for_draft_frame("Restored prompt");
+        term.shutdown();
+        assert_eq!(db.load_messages(row.id).unwrap(), before);
+        let public = Pty::primary(&term.bytes);
+        for private in [
+            "private_live_question",
+            "private_followup",
+            "private_question",
+            "R Rewind",
+            "F Fork",
+            " UTC",
+            "Restored prompt",
+        ] {
+            assert!(!public.contains(private), "released {private}");
+        }
+        for reply in ["RECENT_REPLY", "All done"] {
+            assert_eq!(public.matches(reply).count(), usize::from(mini));
+        }
+        assert_eq!(server.request_count(), 1);
+        server.shutdown().await;
     }
 }
 
@@ -6433,6 +6533,15 @@ async fn terminal_question_review_skip_never_sends_a_partial_custom_answer() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn terminal_question_pointer_clicks_navigate_and_wheel_pages_never_submit() {
+    check_pointer_review(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_question_fresh_enter_survives_delayed_resize_after_visible_review() {
+    check_pointer_review(true).await;
+}
+
+async fn check_pointer_review(delay_resize: bool) {
     for mini in [true, false] {
         let root = tempfile::tempdir().unwrap();
         let prompts = serde_json::json!({"questions":[
@@ -6477,13 +6586,22 @@ async fn terminal_question_pointer_clicks_navigate_and_wheel_pages_never_submit(
         term.wait("EXPLICIT_DESTINATION");
         term.wait("Enter submit");
         term.wait("\x1b[?25l");
-        term.resize(32, 112);
+        if delay_resize {
+            // Trigger the automatic redraw at the new dimensions while
+            // keeping the OS resize notification back until it is visible.
+            term.set_geometry(32, 112);
+        } else {
+            term.resize(32, 112);
+        }
         term.wait("Review answers");
         term.wait("DESCRIBE_CHANGES");
         term.wait("EXPLICIT_DESTINATION");
         term.wait("Enter submit");
         term.wait("\x1b[?25l");
         assert_eq!(server.request_count(), 1);
+        if delay_resize {
+            term.notify_resize();
+        }
         term.send(b"\r");
         wait_for_approval_reply(&mut term, mini);
         term.shutdown();

@@ -2106,6 +2106,45 @@ pub(crate) async fn workspace_file_symbols<R: tauri::Runtime>(
 }
 
 #[tauri::command]
+pub(crate) async fn workspace_file_definitions<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    ticket: uuid::Uuid,
+    path: String,
+    expected_workspace: String,
+    line: u32,
+    column: u32,
+    request: crate::session_search::SearchRequest,
+) -> Result<crate::app::file_outline::DefinitionLocations, String> {
+    if webview.label() != "main" {
+        return Err("Open the file in the main window.".into());
+    }
+    let state = webview
+        .try_state::<Arc<AppRuntime>>()
+        .ok_or("The main window is unavailable.")?;
+    state
+        .viewer_definitions(ticket, &path, &expected_workspace, (line, column), request)
+        .await
+}
+
+#[tauri::command]
+pub(crate) async fn open_workspace_definition<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    ticket: uuid::Uuid,
+    path: String,
+    expected_workspace: String,
+    id: uuid::Uuid,
+    request: crate::session_search::SearchRequest,
+) -> Result<crate::app::file_outline::OpenedDefinition, String> {
+    if webview.label() != "main" {
+        return Err("Open the file in the main window.".into());
+    }
+    state
+        .viewer_open_definition(ticket, &path, &expected_workspace, id, request)
+        .await
+}
+
+#[tauri::command]
 pub(crate) fn cancel_workspace_file_symbols<R: tauri::Runtime>(
     webview: tauri::Webview<R>,
     state: State<'_, Arc<AppRuntime>>,

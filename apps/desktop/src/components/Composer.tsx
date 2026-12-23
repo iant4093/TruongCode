@@ -111,6 +111,7 @@ import {
   type LocalCopy,
 } from '../lib/composerPaste';
 import { fileMentionEdit, type FileMentionTarget } from '../lib/fileMention';
+import { availableBehindDock } from '../lib/workspaceDockOverlay';
 import { ReferencePicker } from './ReferencePicker';
 import {
   ATTACHMENT_ERRORS,
@@ -1415,18 +1416,19 @@ function ComposerImpl({
     if (!mentionReady || !editablePrompt(field) || !card || field.value !== value) return null;
     const { selectionStart, selectionEnd, selectionDirection } = field;
     const at = selectionDirection === 'backward' ? selectionStart : selectionEnd;
+    const edit = fileMentionEdit(value, at, path, attachments);
+    if (!edit) return null;
     const version = mentionVersion.current;
     const current = () => mentionVersion.current === version && !reader.current &&
       field === textareaRef.current && editablePrompt(field) && field.isConnected && !field.dataset.composing &&
-      !field.closest('[hidden],[inert]') && field.value === value && field.selectionStart === selectionStart &&
+      availableBehindDock(field) && field.value === value && field.selectionStart === selectionStart &&
       field.selectionEnd === selectionEnd && field.selectionDirection === selectionDirection;
     if (!current()) return null;
     return {
       card, current,
       insert() {
-        if (!current()) return;
-        const edit = fileMentionEdit(value, at, path, attachments);
-        if (edit) applyMediaEdit(field, edit, 'path');
+        if (!current() || field.closest('[inert]')) return;
+        applyMediaEdit(field, edit, 'path');
       },
     };
   });

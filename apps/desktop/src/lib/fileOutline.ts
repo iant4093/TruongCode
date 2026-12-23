@@ -23,6 +23,21 @@ export function outlineError(reason: unknown): string {
     ? reason : 'Could not load file symbols. Refresh this file and try again.';
 }
 
+const definitionErrors = new Set([
+  'Reading the source for a definition lookup was not approved.',
+  'The definition changed or expired. Find definitions again.',
+  'Use a valid one-based line and UTF-16 character in this file.',
+  'Too many searches are running. Try again.',
+  'The search changed. Try again.',
+]);
+
+export function definitionError(reason: unknown): string {
+  if (reason === changed) return 'The source or chat changed. Refresh the file before finding definitions.';
+  if (reason === 'Use a readable UTF-8 workspace file of at most 2 MiB.') return 'The source is unavailable.';
+  return typeof reason === 'string' && (definitionErrors.has(reason) || failures.has(reason))
+    ? reason : 'Definition lookup failed. Check the file and try again.';
+}
+
 export function validOutlineTicket(value: unknown): value is string {
   return typeof value === 'string' && value.length === 36 &&
     /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(value) && !/^0+(?:-0+)+$/.test(value);

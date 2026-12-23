@@ -618,6 +618,8 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             search_workspace_files,
             commands::cancel_workspace_file_search,
             commands::workspace_file_symbols,
+            commands::workspace_file_definitions,
+            commands::open_workspace_definition,
             commands::cancel_workspace_file_symbols,
             read_workspace_file,
             read_workspace_media,

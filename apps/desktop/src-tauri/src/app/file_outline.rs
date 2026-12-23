@@ -6,7 +6,7 @@ use super::{
     AgentRunner, AppRuntime, Inner, Runtime, SessionOwner, Uuid,
 };
 use crate::{
-    session_search::SearchRequest,
+    session_search::{SearchRequest, SearchTask},
     workspace_files::{read_file, TreeOwner, WorkspaceFileContent, MAX_READ_BYTES},
 };
 use opencode_core::{normalize_path, PermissionAction, PermissionDecision, PermissionRequest};
@@ -19,10 +19,14 @@ use std::{
 };
 use tokio::sync::watch;
 
+mod definitions;
+pub(crate) use definitions::{DefinitionLocations, OpenedDefinition};
+
 const MAX_PREVIEWS: usize = 32;
 const CHANGED: &str = "The source or chat changed. Refresh the file to see its symbols.";
 const REFUSED: &str = "Reading this file for a symbol lookup was not approved.";
 
+#[derive(Clone)]
 struct Owner {
     runtime: Weak<Runtime>,
     session: SessionOwner,
@@ -42,7 +46,7 @@ impl Owner {
             || runner.config().session_id != row.id
             || runner.config().workspace_root != runtime.workspace_root
             || !runner.config().tools.iter().any(|t| t.name() == "lsp")
-            || !visible_path(path)
+            || !viewer_path(workspace, path)
             || runtime.loaded.config.lsp.route(Path::new(path)).is_none()
         {
             return None;
@@ -96,6 +100,7 @@ struct Issued {
     // The only sender belongs to the registry. Eviction, reload and session
     // changes drop it, waking every in-flight lookup on this ticket.
     lifetime: watch::Sender<()>,
+    definitions: Option<definitions::Batch>,
 }
 
 #[derive(Default)]
@@ -117,26 +122,44 @@ impl Tickets {
         self.0.push_back(Issued {
             proof: Arc::new(proof),
             lifetime: watch::channel(()).0,
+            definitions: None,
         });
     }
 
-    fn get(
-        &self,
-        ticket: Uuid,
-        path: &str,
-        workspace: &str,
-    ) -> Result<(Arc<Proof>, watch::Receiver<()>), String> {
-        let item = self
-            .0
-            .iter()
+    fn get(&mut self, ticket: Uuid, path: &str, workspace: &str) -> Result<&mut Issued, String> {
+        self.0
+            .iter_mut()
             .find(|item| {
                 item.proof.ticket == ticket
                     && item.proof.path == path
                     && item.proof.owner.session.workspace == workspace
             })
-            .ok_or(CHANGED)?;
-        Ok((item.proof.clone(), item.lifetime.subscribe()))
+            .ok_or_else(|| CHANGED.to_owned())
     }
+}
+
+fn viewer_path(workspace: &str, path: &str) -> bool {
+    if !visible_path(path)
+        || workspace.encode_utf16().count() + 1 + path.encode_utf16().count() > 8192
+        || workspace
+            .chars()
+            .chain(path.chars())
+            .any(|ch| ch.is_control() || super::format_control(ch))
+    {
+        return false;
+    }
+    // A valid Unix name can be a device alias on a Windows workspace.
+    let windows = workspace.starts_with("//") || workspace.as_bytes().get(1) == Some(&b':');
+    !windows
+        || !path.split('/').any(|name| {
+            let lower = name.to_ascii_lowercase();
+            let stem = lower.split('.').next().unwrap_or_default().trim_end();
+            name.contains(['<', '>', '|', '"', '?', '*'])
+                || stem
+                    .strip_prefix("com")
+                    .or_else(|| stem.strip_prefix("lpt"))
+                    .is_some_and(|end| matches!(end, "¹" | "²" | "³"))
+        })
 }
 
 fn eligible(file: &WorkspaceFileContent, path: &str) -> bool {
@@ -145,6 +168,7 @@ fn eligible(file: &WorkspaceFileContent, path: &str) -> bool {
         && !file.binary
         && file.office.is_none()
         && !file.content.is_empty()
+        && !file.content.contains('\0')
         && file.content.len() <= MAX_READ_BYTES
         && file.size == file.content.len() as u64
 }
@@ -152,7 +176,13 @@ fn eligible(file: &WorkspaceFileContent, path: &str) -> bool {
 impl Proof {
     /// Fresh project settings can veto an older approval. An edit to either
     /// the effective server or the read rules requires a runtime refresh.
-    fn permitted(&self, runtime: &Runtime, runner: &AgentRunner, root: &Path) -> Option<()> {
+    fn permitted(
+        &self,
+        runtime: &Runtime,
+        runner: &AgentRunner,
+        root: &Path,
+        path: &str,
+    ) -> Option<()> {
         let fresh = load_config(&runtime.loaded.paths).ok()?;
         if fresh.lsp != runtime.loaded.config.lsp
             || fresh.permission_rules() != runtime.loaded.config.permission_rules()
@@ -170,17 +200,16 @@ impl Proof {
                 &runtime.workspace_root,
             )
             .ok()?;
-            if filter.selection_blocked(
-                &runtime.workspace_root.join(&self.path),
-                &root.join(&self.path),
-            ) || Path::new(&self.path).ancestors().any(|part| {
-                let part = if part.as_os_str().is_empty() {
-                    ".".into()
-                } else {
-                    normalize_path(part)
-                };
-                policy.is_explicitly_denied(PermissionAction::Read, &part)
-            }) {
+            if filter.selection_blocked(&runtime.workspace_root.join(path), &root.join(path))
+                || Path::new(path).ancestors().any(|part| {
+                    let part = if part.as_os_str().is_empty() {
+                        ".".into()
+                    } else {
+                        normalize_path(part)
+                    };
+                    policy.is_explicitly_denied(PermissionAction::Read, &part)
+                })
+            {
                 return None;
             }
         }
@@ -188,66 +217,93 @@ impl Proof {
     }
 
     async fn verify(self: &Arc<Self>, app: &AppRuntime) -> Result<(PathBuf, String), String> {
+        let (path, file) = self.verify_file(app).await?;
+        Ok((path, file.content))
+    }
+
+    async fn verify_file(
+        self: &Arc<Self>,
+        app: &AppRuntime,
+    ) -> Result<(PathBuf, WorkspaceFileContent), String> {
+        self.guarded(app, &self.path, |proof, root, path| {
+            let exact = || visible_file(root, path).as_ref() == Some(&proof.stamp);
+            if !exact() {
+                return Err(CHANGED.into());
+            }
+            let file = read_file(root, path).map_err(|_| CHANGED)?;
+            if !eligible(&file, path)
+                || blake3::hash(file.content.as_bytes()) != proof.digest
+                || !exact()
+            {
+                return Err(CHANGED.into());
+            }
+            Ok((root.join(path), file))
+        })
+        .await
+    }
+
+    /// Both pre-approval metadata checks and approved reads run off the UI
+    /// thread, inside the same workspace, session and policy boundary.
+    async fn guarded<T: Send + 'static>(
+        self: &Arc<Self>,
+        app: &AppRuntime,
+        path: &str,
+        read: impl FnOnce(&Self, &Path, &str) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
         let proof = self.clone();
-        let app_handle = app.handle.upgrade().ok_or(CHANGED)?;
-        let checked = app
+        let handle = app.handle.upgrade().ok_or(CHANGED)?;
+        let result = app
             .read_preview(
-                &self.path,
+                path,
                 Some(&self.owner.session.workspace),
                 move |workspace, path| {
                     let runtime = proof.owner.runtime.upgrade().ok_or(CHANGED)?;
                     let runner = proof.owner.runner.upgrade().ok_or(CHANGED)?;
-                    proof
-                        .owner
-                        .check(&app_handle, &app_handle.inner.blocking_lock())?;
+                    proof.owner.check(&handle, &handle.inner.blocking_lock())?;
                     proof.owner.session.read(&runtime).map_err(|_| CHANGED)?;
                     if !proof.root.current(&runtime) {
                         return Err(CHANGED.into());
                     }
                     let root = workspace.canonicalize().map_err(|_| CHANGED)?;
-                    proof.permitted(&runtime, &runner, &root).ok_or(REFUSED)?;
-                    let exact = || visible_file(&root, path).as_ref() == Some(&proof.stamp);
-                    if !exact() {
-                        return Err(CHANGED.into());
-                    }
-                    let file = read_file(&root, path).map_err(|_| CHANGED)?;
-                    if !eligible(&file, path)
-                        || blake3::hash(file.content.as_bytes()) != proof.digest
-                        || !exact()
-                    {
-                        return Err(CHANGED.into());
-                    }
-                    Ok((root.join(path), file.content))
+                    proof
+                        .permitted(&runtime, &runner, &root, path)
+                        .ok_or(REFUSED)?;
+                    read(&proof, &root, path)
                 },
             )
             .await?;
         self.owner.check(app, &*app.inner.lock().await)?;
-        Ok(checked)
+        Ok(result)
     }
 
-    async fn request(self: &Arc<Self>, app: &AppRuntime) -> Result<DocumentOutline, String> {
-        // Check for a changed file before displaying any approval dialog.
-        self.verify(app).await?;
+    async fn ask(&self, path: &str, description: &str) -> Result<bool, String> {
         let runtime = self.owner.runtime.upgrade().ok_or(CHANGED)?;
         let runner = self.owner.runner.upgrade().ok_or(CHANGED)?;
-        let permission=PermissionRequest{
-            id:Uuid::new_v4(),
-            session_id:self.owner.session.id,
-            action:PermissionAction::Read,
-            target:normalize_path(&runtime.workspace_root.join(&self.path)),
-            description:Some("Send the displayed source to its configured local language server to list symbols.".into()),
+        let permission = PermissionRequest {
+            id: Uuid::new_v4(),
+            session_id: self.owner.session.id,
+            action: PermissionAction::Read,
+            target: normalize_path(&runtime.workspace_root.join(path)),
+            description: Some(description.to_owned()),
         };
         let decision = runner
             .config()
             .permission_requester
             .request(permission)
             .await;
-        if !matches!(
+        Ok(matches!(
             decision,
             Ok(PermissionDecision::Allow | PermissionDecision::AllowAlways)
-        ) {
+        ))
+    }
+
+    async fn request(self: &Arc<Self>, app: &AppRuntime) -> Result<DocumentOutline, String> {
+        // Check for a changed file before displaying any approval dialog.
+        self.verify(app).await?;
+        if !self.ask(&self.path, "Send the displayed source to its configured local language server to list symbols.").await? {
             return Err(REFUSED.into());
         }
+        let runtime = self.owner.runtime.upgrade().ok_or(CHANGED)?;
         let (path, text) = self.verify(app).await?;
         let result = runtime.lsp.preview_symbols(&path, &text).await;
         self.verify(app).await?;
@@ -310,31 +366,82 @@ impl AppRuntime {
         workspace: &str,
         request: SearchRequest,
     ) -> Result<DocumentOutline, String> {
-        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        let (mut lookup, ()) = self
+            .viewer_lookup(ticket, path, workspace, request, |item| {
+                Ok((item.lifetime.subscribe(), ()))
+            })
+            .await?;
+        let source = lookup.source.clone();
+        let result = lookup.run(source.request(self)).await?;
+        lookup.finish(self).await.map(|_| result)
+    }
+
+    async fn viewer_lookup<T>(
+        &self,
+        ticket: Uuid,
+        path: &str,
+        workspace: &str,
+        request: SearchRequest,
+        lease: impl FnOnce(&mut Issued) -> Result<(watch::Receiver<()>, T), String>,
+    ) -> Result<(Lookup, T), String> {
         let task = self.outline_requests.start(Some(("main", request)))?;
-        let (proof, mut lifetime) = self
-            .inner
-            .lock()
-            .await
-            .outlines
-            .get(ticket, path, workspace)?;
-        let mut epoch = self.file_search_epoch.subscribe();
-        let result = tokio::select! {
+        let mut state = self.inner.lock().await;
+        task.check()?;
+        let item = state.outlines.get(ticket, path, workspace)?;
+        let source = item.proof.clone();
+        let (lifetime, token) = lease(item)?;
+        let epoch = self.file_search_epoch.subscribe();
+        source.owner.check(self, &state)?;
+        Ok((
+            Lookup {
+                source,
+                task,
+                lifetime,
+                epoch,
+            },
+            token,
+        ))
+    }
+}
+
+struct Lookup {
+    source: Arc<Proof>,
+    task: SearchTask,
+    lifetime: watch::Receiver<()>,
+    epoch: watch::Receiver<()>,
+}
+
+impl Lookup {
+    async fn run<T>(
+        &mut self,
+        work: impl std::future::Future<Output = Result<T, String>>,
+    ) -> Result<T, String> {
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        tokio::select! {
             biased;
-            _=task.cancelled()=>return Err(CHANGED.into()),
-            _=lifetime.changed()=>return Err(CHANGED.into()),
-            _=epoch.changed()=>return Err(CHANGED.into()),
+            _=self.task.cancelled()=>Err(CHANGED.into()),
+            _=self.lifetime.changed()=>Err(CHANGED.into()),
+            _=self.epoch.changed()=>Err(CHANGED.into()),
             result=async{
                 let _permit=SLOTS.acquire().await.map_err(|_|CHANGED)?;
-                proof.request(self).await
+                work.await
             }=>result,
-        };
-        task.check()?;
-        if lifetime.has_changed().unwrap_or(true) || epoch.has_changed().unwrap_or(true) {
+        }
+    }
+
+    // Hold the registry lock through publication. A replaced batch, evicted
+    // preview or closed window can never repopulate an obsolete set of IDs.
+    async fn finish<'a>(
+        &self,
+        app: &'a AppRuntime,
+    ) -> Result<tokio::sync::MutexGuard<'a, Inner>, String> {
+        let state = app.inner.lock().await;
+        self.task.check()?;
+        if self.lifetime.has_changed().unwrap_or(true) || self.epoch.has_changed().unwrap_or(true) {
             return Err(CHANGED.into());
         }
-        proof.owner.check(self, &*self.inner.lock().await)?;
-        result
+        self.source.owner.check(app, &state)?;
+        Ok(state)
     }
 }
 

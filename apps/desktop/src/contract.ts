@@ -4435,6 +4435,38 @@ export function workspaceFileSymbols(
   return invoke<FileSymbols>('workspace_file_symbols', { ticket, path, expectedWorkspace, request });
 }
 
+export interface DefinitionLocation {
+  id: string;
+  path: string;
+  line: number;
+  column: number;
+}
+
+export interface FileDefinitions {
+  locations: DefinitionLocation[];
+  truncated: boolean;
+}
+
+export interface OpenedDefinition {
+  file: WorkspaceFileContent;
+  line: number;
+  column: number;
+}
+
+export function workspaceFileDefinitions(
+  ticket: string, path: string, expectedWorkspace: string, line: number, column: number, request: FileSearchRequest,
+): Promise<FileDefinitions> {
+  return invoke<FileDefinitions>('workspace_file_definitions', { ticket, path, expectedWorkspace, line, column, request });
+}
+
+/** The path is always the original source. The host resolves the destination
+ * from a single-use result ID and revalidates both documents. */
+export function openWorkspaceDefinition(
+  ticket: string, path: string, expectedWorkspace: string, id: string, request: FileSearchRequest,
+): Promise<OpenedDefinition> {
+  return invoke<OpenedDefinition>('open_workspace_definition', { ticket, path, expectedWorkspace, id, request });
+}
+
 export function cancelWorkspaceFileSymbols(request: FileSearchRequest): Promise<void> {
   return invoke<void>('cancel_workspace_file_symbols', { request });
 }

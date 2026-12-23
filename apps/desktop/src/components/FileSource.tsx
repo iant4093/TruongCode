@@ -304,6 +304,12 @@ export function FileSource({
     if (!symbolJump || symbolJump.file !== file || suspended || editingComment || !symbolJump.current()) return;
     const row = root.current?.children.item(symbolJump.line - 1);
     if (!(row instanceof HTMLElement) || row.dataset.line !== String(symbolJump.line)) return;
+    if (symbolJump.clearSelection) {
+      // Only a confirmed definition move consumes the lookup selection.
+      // Never leave Add to chat armed on the previous symbol.
+      if (root.current && selectedRange(root.current)) document.getSelection()?.removeAllRanges();
+      setSelection(null);
+    }
     setFromOutline(true);
     setRequestedLine(symbolJump.line);
     setCursor(symbolJump.line);
@@ -503,6 +509,7 @@ export function FileSource({
       <div className="file-viewer-code-wrap">
         <div ref={root} className={wrapLines ? 'file-viewer-code is-wrapped' : 'file-viewer-code'}
           role="region" aria-label={'Contents of ' + file.path} aria-description={reference}
+          data-source-column={column}
           tabIndex={0} onMouseDown={(event) => {
             if ((event.target as Element).closest('.file-viewer-text')) setSelection(null);
           }}>

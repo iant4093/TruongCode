@@ -2435,8 +2435,20 @@ async fn only_the_approved_preview_may_be_sent_even_during_initialization() {
         off.preview_symbols(&file, original).await,
         Err(NavigationError::Unsupported)
     );
+    assert!(matches!(
+        off.preview_definition(&file, original, 1, 8).await,
+        Err(NavigationError::Unsupported)
+    ));
     config.navigation_enabled = true;
     let manager = server.manager(config);
+    assert!(matches!(
+        manager.preview_definition(&file, changed, 1, 8).await,
+        Err(NavigationError::Changed)
+    ));
+    assert!(matches!(
+        manager.preview_definition(&file, original, 1, 100).await,
+        Err(NavigationError::Position)
+    ));
     assert_eq!(
         manager.preview_symbols(&file, changed).await,
         Err(NavigationError::Changed)

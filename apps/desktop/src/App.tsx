@@ -9,6 +9,7 @@
 // inspector drawer) with the React 19 stack used by the other Truong apps.
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import {
   Activity,
   AlertTriangle,
@@ -513,7 +514,6 @@ import {
 import { normalizeWebsearchProvider, websearchProviderLabel } from './lib/websearch';
 import {
   CLOSED_WORKSPACE_DOCK,
-  WORKSPACE_DOCK_OVERLAY_BREAKPOINT,
   adoptDraftDock,
   chatDockOwner,
   closeWorkspaceDock,
@@ -535,6 +535,7 @@ import {
   type WorkspaceDockState,
   type WorkspaceDockTab,
 } from './lib/workspaceDock';
+import { availableBehindDock, dockCoversWorkbench, useCoveredWorkbench } from './lib/workspaceDockOverlay';
 import {
   createWorkspaceWatchScheduler,
   parseWorkspaceFilesChangedEvent,
@@ -7283,7 +7284,7 @@ export function App() {
     const cur = ref.current;
     return cur.board.activeSessionId === state.board.activeSessionId && cur.board.workspacePath === state.board.workspacePath &&
       cur.displayedQuestion === pending && questionDrafts.get(pending) === form &&
-      cur.questions.busyId === null && !questionObscured(cur);
+      cur.questions.busyId === null && !questionObscured(cur) && !dockCoversWorkbench(cur.workspaceDock);
   }
 
   /** The component submits for the exact form it rendered, never the next head. */
@@ -12520,12 +12521,14 @@ export function App() {
     title.focus({ preventScroll: true });
   }, [state.browseEntry]);
 
+  const coveredWorkbench = useCoveredWorkbench(state.workspaceDock, !!reviewCommentRequest ||
+    !!state.reviewChange || !!state.reviewFile || !!state.planJump);
   const editorFocusSignal = state.browseEntry?.signal === state.focusSignal ? 0 : state.focusSignal;
   const composeInput = useTypeToCompose(state, () => {
     const cur = ref.current;
     if (readingKeys || cur.preferences.screenReader === 'on') return null;
     if (!windowFocusedRef.current || !workbenchInputAvailable(cur) || cur.shellMode ||
-        cur.terminalOpen || dockTabOpen(cur.workspaceDock, 'browser') || cur.workspaceDock.expanded ||
+        cur.terminalOpen || dockTabOpen(cur.workspaceDock, 'browser') || dockCoversWorkbench(cur.workspaceDock) ||
         workerParentId(cur.board) !== null || sendInFlightRef.current || mcpPromptBusyRef.current) return null;
     return cur;
   });
@@ -14692,12 +14695,7 @@ export function App() {
         else enterShell();
         return;
       case 'focus-composer':
-        update((s) => ({
-          ...s,
-          view: 'workbench',
-          setupReconfigure: false,
-          focusSignal: s.focusSignal + 1,
-        }));
+        if (!focusComposer()) restoreShellFocus(paletteAnchor);
         return;
       default:
         return;
@@ -15441,9 +15439,7 @@ export function App() {
       if (panel === 'terminal' && cur.workspaceDock.open && cur.workspaceDock.tab) {
         // A terminal can be opened from the dock itself. In narrow windows
         // and expanded Review the dock covers the entire chat and header.
-        const covered = cur.workspaceDock.expanded ||
-          window.matchMedia?.('(max-width: ' + WORKSPACE_DOCK_OVERLAY_BREAKPOINT + 'px)').matches;
-        if (!target || (covered && target.closest('.workbench-shell'))) {
+        if (!target || (dockCoversWorkbench(cur.workspaceDock) && target.closest('.workbench-viewport'))) {
           const tab = document.getElementById('dock-tab-' + cur.workspaceDock.tab);
           if (tab && !tab.closest('[inert], [hidden]')) {
             tab.focus({ preventScroll: true });
@@ -15714,6 +15710,21 @@ export function App() {
     }
   }
 
+  // Explicit handoffs may dismiss a covering panel. Background refreshes,
+  // failed captures and ordinary typing must leave the current panel alone.
+  function revealWorkbench() {
+    if (!dockCoversWorkbench(ref.current.workspaceDock)) return true;
+    if (reviewCommentBlocksFiles()) return false;
+    closeDock(false);
+    return !ref.current.workspaceDock.open;
+  }
+
+  function focusComposer() {
+    if (!revealWorkbench()) return false;
+    update((s) => ({ ...s, view: 'workbench', setupReconfigure: false, focusSignal: s.focusSignal + 1 }));
+    return true;
+  }
+
   /**
    * T72: the single dock toggle (top-right panel icon). Closing works like the
    * active tab's own close; reopening returns to the remembered tab (Files
@@ -15912,11 +15923,12 @@ export function App() {
       if (result.reason === 'limit') pushToast('info', QUOTE_LIMIT_TOAST);
       else if (result.reason === 'duplicate') pushToast('info', QUOTE_DUPLICATE_TOAST);
       clearTranscriptSelection();
-      if (fromSurface && !fromViewer) {
+      if (fromSurface && !fromViewer && !dockCoversWorkbench(cur.workspaceDock)) {
         update((s) => ({ ...s, focusSignal: s.focusSignal + 1 }));
       }
       return false;
     }
+    if (fromSurface && !revealWorkbench()) return false;
     update((s) => ({
       ...s,
       quotes: result.quotes,
@@ -15958,8 +15970,13 @@ export function App() {
     let opened = false;
     const available = () => {
       const cur = ref.current;
-      return anchor.isConnected && !anchor.disabled && !anchor.closest('[inert], [hidden]') &&
-        focus === document.activeElement && !getContextMenuRequest() &&
+      // Opening Review may itself make this quote inert and clear focus.
+      // A later focusin or edit still cancels the request immediately.
+      const covered = opened && dockCoversWorkbench(cur.workspaceDock);
+      return anchor.isConnected && !anchor.disabled && availableBehindDock(anchor) &&
+        (covered || !anchor.closest('[inert]')) &&
+        (focus === document.activeElement || (covered && document.activeElement === document.body)) &&
+        !getContextMenuRequest() &&
         !document.querySelector('[aria-modal="true"], dialog[open]') &&
         primaryComposerAvailable(cur) && !quoteCommentLocked(cur) && sameFileOwner(origin, cur) &&
         !editingQuoteComment(cur.quotes) && cur.quotes.includes(quote) &&
@@ -17407,12 +17424,7 @@ export function App() {
         // view, exactly like the palette's Focus composer command.
         if (busyGuard) return;
         event.preventDefault();
-        update((s) => ({
-          ...s,
-          view: 'workbench',
-          setupReconfigure: false,
-          focusSignal: s.focusSignal + 1,
-        }));
+        focusComposer();
         return;
       }
       case 'searchSessions': {
@@ -17578,12 +17590,13 @@ export function App() {
     if (!target) return null;
     const { composerOwner, composerRevision, selectionRevision, filesWatchTick, reviewRefreshKey } = ref.current;
     const epoch = fileMentionEpoch.current;
-    const current = () => {
+    const current = (revealed = false) => {
       const s = ref.current;
-      return epoch === fileMentionEpoch.current && s.composerOwner === composerOwner &&
+      return fileMentionEpoch.current === (revealed ? epoch + 1 : epoch) && s.composerOwner === composerOwner &&
         s.composerRevision === composerRevision && s.selectionRevision === selectionRevision &&
         (source === 'files' ? s.filesWatchTick === filesWatchTick : s.reviewRefreshKey === reviewRefreshKey) &&
-        s.board.workspacePath === workspace && dockTabOpen(s.workspaceDock, source) && primaryComposerAvailable(s) &&
+        s.board.workspacePath === workspace && primaryComposerAvailable(s) &&
+        (revealed ? !s.workspaceDock.open : dockTabOpen(s.workspaceDock, source)) &&
         !sendInFlightRef.current && !mcpPromptBusyRef.current && !document.hidden &&
         !document.querySelector('[aria-modal="true"]') && target.current();
     };
@@ -17593,16 +17606,13 @@ export function App() {
       current,
       insert() {
         if (!current()) return;
-        const prior = ref.current;
-        target.insert();
-        const next = ref.current;
-        // In compact windows the dock covers the entire draft. Reveal the
-        // successful edit without moving focus back to a header button.
-        if (next.draft !== prior.draft && next.composerOwner === prior.composerOwner &&
-            next.workspaceDock === prior.workspaceDock &&
-            window.matchMedia?.('(max-width: ' + WORKSPACE_DOCK_OVERLAY_BREAKPOINT + 'px)').matches) {
-          closeDock(false);
+        if (dockCoversWorkbench(ref.current.workspaceDock)) {
+          // Native undo edits the active field. Remove inertness first,
+          // then verify the exact one dock close and the same selection.
+          flushSync(revealWorkbench);
+          if (!current(true)) return;
         }
+        target.insert();
       },
     };
   }, []);
@@ -19079,7 +19089,7 @@ export function App() {
           case 'toggleReview': toggleReview(); break;
           case 'toggleSidebar': toggleSidebar(); break;
           case 'toggleTerminal': toggleTerminalPanel(); break;
-          case 'focusComposer': update((s) => ({ ...s, focusSignal: s.focusSignal + 1 })); break;
+          case 'focusComposer': focusComposer(); break;
         }
       },
     };
@@ -20674,7 +20684,7 @@ export function App() {
           <QuestionDock
             key={questionForm.key}
             saved={questionForm.page}
-            obscured={questionObscured(state)}
+            obscured={coveredWorkbench || questionObscured(state)}
             background={activeQuestion.session_id !== board.activeSessionId &&
               (!questionForm.owner || questionForm.owner.root !== activeAccessRootId ||
                 questionForm.owner.workspace !== board.workspacePath)}
@@ -20937,7 +20947,8 @@ export function App() {
           : ''
       }`}
     >
-      <div className="content-viewport workbench-viewport">
+      <div className="content-viewport workbench-viewport" inert={coveredWorkbench}
+        data-dock-covered={coveredWorkbench || undefined}>
         {sideTabStripVisible && (
           <SessionTabsStrip
             onSnoozedTabs={state.preferences.snoozedTabs.length ? showSnoozedTabs : undefined}
@@ -21470,6 +21481,10 @@ export function App() {
               initialEndLine={state.fileViewerEndLine}
               initialHeading={state.fileViewerHeading?.file ? state.fileViewerHeading.heading : undefined}
               currentFile={currentFileLink}
+              onOpenDefinition={({ file, line, column }) => {
+                if (!currentFileLink() || editingSourceComment()) return;
+                void loadFileViewer(file.path, line, undefined, { preview: file, column });
+              }}
               outlineSession={board.activeSession?.parent_id === null && board.activeSession.id === board.activeSessionId
                 ? board.activeSession.id : undefined}
               outlinePermission={!activeSecretRequest && board.permissions.length === 1 ? permissionRequest : null}
@@ -21562,12 +21577,13 @@ export function App() {
       {activeQuestion !== null &&
         state.phase === 'ready' &&
         !state.setupReconfigure &&
-        state.view !== 'workbench' && (
+        (state.view !== 'workbench' || coveredWorkbench) && (
           <QuestionBanner
             pending={activeQuestion}
             busy={state.questions.busyId === activeQuestion.id}
             recovering={questionProgress?.request === activeQuestion && questionProgress.phase !== 'sending'}
-            onAnswer={() =>
+            onAnswer={() => {
+              if (ref.current.displayedQuestion !== activeQuestion || !revealWorkbench()) return;
               update((s) => s.displayedQuestion !== activeQuestion ? s : ({
                 ...s,
                 view: 'workbench',
@@ -21577,8 +21593,8 @@ export function App() {
                   'review',
                   'inspector',
                 ]),
-              }))
-            }
+              }));
+            }}
           />
         )}
 

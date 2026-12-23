@@ -2288,6 +2288,106 @@ async fn worker_recalculates_its_own_compaction_window_and_honors_parent_policy(
 }
 
 #[tokio::test]
+async fn saved_message_receipts_are_ordered_durable_and_private_to_the_requested_turn() {
+    let child = Arc::new(ScriptedProvider::new(vec![Script::ok(vec![
+        text("worker reply"),
+        done(),
+    ])]));
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("worker", "subagent"),
+                call_args("worker", r#"{"prompt":"check the report"}"#),
+                done(),
+            ]),
+            Script::ok(vec![text("parent reply"), done()]),
+            Script::ok(vec![text("another turn"), done()]),
+        ])
+        .with_subagent(SubagentConfig::new(child, cheap_model())),
+    );
+    let owner = h.session_id;
+    let store = h.store.clone();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let target = seen.clone();
+    let outcome = h
+        .runner
+        .clone()
+        .run_turn_with_saved_messages("investigate", move |message| {
+            assert_eq!(message.session_id, owner);
+            assert_eq!(store.messages_for(owner).last(), Some(message));
+            target.lock().unwrap().push(message.clone());
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    let primary = h.messages(owner);
+    assert_eq!(
+        primary.iter().map(|m| m.role).collect::<Vec<_>>(),
+        [Role::User, Role::Assistant, Role::Tool, Role::Assistant]
+    );
+    assert_eq!(h.store.created_sessions().len(), 1);
+    assert_eq!(*seen.lock().unwrap(), primary);
+    h.run("new turn on original clone").await.unwrap();
+    assert_eq!(h.messages(owner).len(), primary.len() + 2);
+    assert_eq!(*seen.lock().unwrap(), primary);
+    assert_eq!(Arc::strong_count(&seen), 1);
+}
+
+#[tokio::test]
+async fn saved_message_receipts_include_compaction_in_exact_position() {
+    let probe = ProbeTool::new("probe");
+    let h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("c-probe", "probe"),
+                call_args("c-probe", "{}"),
+                usage(700, 100),
+                done(),
+            ]),
+            Script::ok(vec![text("SUMMARY"), done()]),
+            Script::ok(vec![text("completed"), usage(20, 5), done()]),
+        ])
+        .with_model(model_with_context(1000))
+        .with_compaction_threshold(0.80)
+        .with_tools(vec![probe.tool()]),
+    );
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let target = seen.clone();
+    let outcome = h
+        .runner
+        .clone()
+        .run_turn_with_saved_messages("question", move |message| {
+            target.lock().unwrap().push(message.clone());
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    let rows = h.messages(h.session_id);
+    assert_eq!(*seen.lock().unwrap(), rows);
+    assert_eq!(rows.len(), 5);
+    assert!(matches!(
+        rows[3].parts.as_slice(),
+        [MessagePart::Compaction { .. }]
+    ));
+    assert_eq!(Some(rows[4].id), outcome.final_message_id);
+}
+
+#[tokio::test]
+async fn saved_message_receipts_stay_empty_when_cancelled_before_persistence() {
+    let h = harness(Options::new(vec![]));
+    h.cancel.cancel();
+    let outcome = h
+        .runner
+        .clone()
+        .run_turn_with_saved_messages("cancel", |_| panic!("unexpected save"))
+        .await
+        .unwrap();
+    assert_eq!(outcome.reason, TurnStopReason::Cancelled);
+    assert!(h.messages(h.session_id).is_empty());
+    assert!(h.requests().is_empty());
+}
+
+#[tokio::test]
 async fn subagent_tool_runs_explore_child_and_returns_only_its_final_summary() {
     let probe = ProbeTool::new("probe");
     let write = WriteTool::new("write");

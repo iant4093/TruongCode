@@ -97,7 +97,7 @@ pub(crate) mod aside;
 pub(crate) mod chat_window;
 mod compaction;
 mod draft_picks;
-mod file_outline;
+pub(crate) mod file_outline;
 mod file_search;
 pub(crate) mod goal;
 pub(crate) mod jobs;
@@ -11073,6 +11073,19 @@ fn empty_session_candidates(runtime: &Runtime) -> Result<Vec<(Uuid, String)>, St
         .repository
         .empty_session_candidates()
         .map_err(|error| format!("failed to identify empty sessions: {error}"))
+}
+
+/// Match the viewer and composer Unicode formatting checks, including
+/// line/paragraph separators and the reserved slot among bidi isolates.
+fn format_control(c: char) -> bool {
+    matches!(c,
+        '\u{ad}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}'
+        | '\u{890}'..='\u{891}' | '\u{8e2}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+        | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}' | '\u{13430}'..='\u{1343f}'
+        | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0001}'
+        | '\u{e0020}'..='\u{e007f}'
+    )
 }
 
 /// Parse a session id argument or return the clean, user-facing error.

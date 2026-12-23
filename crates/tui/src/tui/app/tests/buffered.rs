@@ -1438,3 +1438,153 @@ async fn question_shortcuts_scroll_review_but_never_confirm_a_page_change() {
     assert!(endpoint.turn_requests().is_empty());
     endpoint.shutdown();
 }
+
+#[tokio::test]
+async fn question_fresh_enter_after_spinner_reflow_survives_late_resize() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    let session = host.session_id;
+    let wait = ask_form(
+        &mut host,
+        session,
+        json!({"questions":[
+            {"question":"Choose a workflow","options":[{"label":"READ_FILES"},{"label":"DESCRIBE_CHANGES"}]},
+            {"question":"Which destination?","options":[{"label":"SHOULD_NOT_INFER"},{"label":"EXPLICIT_DESTINATION"}]}
+        ]}),
+    );
+    for question in ["Choose a workflow", "Which destination?"] {
+        terminal_key(&mut host, KeyCode::Down).await;
+        assert!(paint(&mut host).contains(question));
+        terminal_key(&mut host, KeyCode::Enter).await;
+    }
+    assert!(host.state.reviewing_questions());
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(41, 10)).unwrap();
+    let mut draw = |host: &mut Host, width, height| {
+        terminal.backend_mut().resize(width, height);
+        let frame = terminal
+            .draw(|frame| render::draw_interactive(frame, &mut host.state))
+            .unwrap();
+        host.question_screen
+            .painted(frame.area.as_size(), &host.state);
+        frame
+            .buffer
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>()
+    };
+    assert!(draw(&mut host, 41, 10).contains("PgDn to read"));
+    terminal_key(&mut host, KeyCode::PageDown).await;
+    terminal_key(&mut host, KeyCode::Enter).await;
+    assert!(host.awaiting_confirmation_frame());
+    assert!(draw(&mut host, 41, 10).contains("Enter submit"));
+    // The clock tick can make Ratatui redraw with new backend dimensions
+    // before Crossterm delivers SIGWINCH. The next key comes only after
+    // both answers and the submit prompt are actually on the new screen.
+    let large = draw(&mut host, 112, 32);
+    for label in [
+        "Review answers",
+        "DESCRIBE_CHANGES",
+        "EXPLICIT_DESTINATION",
+        "Enter submit",
+    ] {
+        assert!(large.contains(label), "{label}: {large}");
+    }
+    assert!(host.can_answer_question());
+    assert!(host.question_screen.reflow.is_some());
+    host.question_screen
+        .verify(ratatui::layout::Size::new(112, 32), &mut host.state);
+    host.handle_terminal_event(Event::Resize(112, 32)).await;
+    assert!(host.question_screen.reflow.is_none());
+    host.question_screen
+        .verify(ratatui::layout::Size::new(112, 32), &mut host.state);
+    terminal_key(&mut host, KeyCode::Enter).await;
+    assert!(
+        host.questions.pending().is_empty(),
+        "lost the post-reflow Enter"
+    );
+    let result = answers(wait);
+    assert_eq!(result[0].labels, ["DESCRIBE_CHANGES"]);
+    assert_eq!(result[1].labels, ["EXPLICIT_DESTINATION"]);
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn question_reflow_cannot_outlive_a_changed_or_unpainted_screen() {
+    use ratatui::layout::Size;
+    let endpoint = MockAnthropic::start().await;
+    for case in [
+        "unchanged",
+        "before repaint",
+        "new size",
+        "stale notification",
+        "duplicate",
+        "focus lost",
+        "edit",
+        "unread",
+        "other epoch",
+    ] {
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        let mut host = test_host(&fixture).await;
+        let session = host.session_id;
+        let wait = ask_form(&mut host, session, question_args_one());
+        let show = |host: &mut Host, w, h| {
+            super::fork_picker::draw(host, w, h);
+            host.question_screen.painted(Size::new(w, h), &host.state);
+        };
+        let target = Size::new(110, 30);
+        if case == "unchanged" {
+            show(&mut host, 110, 30);
+        } else {
+            show(&mut host, 100, 24);
+        }
+        if case != "before repaint" {
+            show(&mut host, 110, 30);
+            assert!(host.can_answer_question());
+            assert_eq!(host.question_screen.reflow.is_some(), case != "unchanged");
+        }
+        let resize = Event::Resize(110, 30);
+        match case {
+            "before repaint" => host.question_screen.verify(target, &mut host.state),
+            "new size" => {
+                host.handle_terminal_event(resize).await;
+                host.question_screen
+                    .verify(Size::new(8, 4), &mut host.state);
+            }
+            "stale notification" => {
+                host.handle_terminal_event(Event::Resize(60, 12)).await;
+            }
+            "duplicate" => {
+                host.handle_terminal_event(resize.clone()).await;
+                assert!(host.can_answer_question());
+                host.handle_terminal_event(resize).await;
+            }
+            _ => {
+                match case {
+                    "unchanged" => {}
+                    "focus lost" => {
+                        host.handle_terminal_event(Event::FocusLost).await;
+                    }
+                    "edit" => terminal_key(&mut host, KeyCode::Down).await,
+                    "unread" => host.state.question_page.as_mut().unwrap().ready = false,
+                    "other epoch" => {
+                        host.state.transcript_epoch = host.state.transcript_epoch.wrapping_add(1)
+                    }
+                    _ => unreachable!(),
+                }
+                host.handle_terminal_event(resize).await;
+            }
+        }
+        assert!(!host.can_answer_question(), "{case}");
+        terminal_key(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.questions.pending().len(), 1, "{case}");
+        assert!(host.awaiting_confirmation_frame(), "{case}");
+        terminal_key(&mut host, KeyCode::Esc).await;
+        assert!(host.questions.pending().is_empty(), "{case}");
+        drop(wait);
+    }
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}

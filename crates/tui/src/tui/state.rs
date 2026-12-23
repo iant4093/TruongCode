@@ -2040,6 +2040,7 @@ pub struct AppState {
     /// Exact, ordered rows loaded by replay. Display-only deltas can never
     /// authorize deleting unseen saved messages.
     pub(super) rewind_window: opencode_storage::history::RewindWindow,
+    rewind_through: usize,
     /// Whether the transcript sticks to the latest line.
     pub follow_latest: bool,
     /// Resolve a logical message against the next frame's wrapped lines.
@@ -2245,6 +2246,7 @@ impl AppState {
             transcript: Vec::new(),
             restored_rows: HashSet::new(),
             rewind_window: Default::default(),
+            rewind_through: 0,
             follow_latest: true,
             find_focus: None,
             transcript_width: 1,
@@ -2543,6 +2545,21 @@ impl AppState {
     /// editor and its recall history are local to one workspace and chat.
     pub fn begin_session(&mut self, session: &SessionRecord, messages: &[Message]) {
         self.begin_session_with(session, messages, || None);
+    }
+
+    /// This slice is already restricted to the previously visible window.
+    /// Reapplying the launch limit after live turns would hide earlier
+    /// retained prompts. Keep Mini active and its original limit unchanged.
+    pub(super) fn begin_retained_replay(
+        &mut self,
+        session: &SessionRecord,
+        messages: &[Message],
+        protect: impl FnOnce() -> Option<super::editor::ProtectedValues>,
+    ) {
+        let startup_limit = self.mini_replay;
+        self.mini_replay = startup_limit.map(|_| messages.len());
+        self.begin_session_with(session, messages, protect);
+        self.mini_replay = startup_limit;
     }
 
     pub(super) fn begin_session_with(
@@ -2848,6 +2865,7 @@ impl AppState {
                 }
             }
         }
+        self.rewind_through = self.transcript.len();
         if let Some((_, session, arguments)) = latest_tasks {
             self.restore_todos(session, arguments, protect().as_ref());
         }
@@ -2855,6 +2873,37 @@ impl AppState {
         self.stream_reasoning = None;
         self.selected_tool = None;
         self.follow_latest();
+    }
+
+    pub(super) fn bind_live_prompt(
+        &mut self,
+        index: usize,
+        id: Uuid,
+        created: i64,
+        window: opencode_storage::history::RewindWindow,
+    ) {
+        if !self.restored_rows.insert(id) {
+            return;
+        }
+        self.prompt_rows.insert(index, id);
+        self.prompt_times.insert(id, (index, created));
+        // Never treat a later successful turn as a fresh Mini suffix after
+        // an unverified live turn. Doing so could hide retained messages.
+        if self
+            .transcript
+            .get(self.rewind_through..index)
+            .is_some_and(|gap| {
+                gap.iter().all(|entry| {
+                    matches!(
+                        entry,
+                        TranscriptEntry::Notice { .. } | TranscriptEntry::TurnSummary(_)
+                    )
+                })
+            })
+        {
+            self.rewind_window = window;
+            self.rewind_through = self.transcript.len();
+        }
     }
 
     /// Fold one [`AgentEvent`] into the state.

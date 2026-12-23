@@ -12,20 +12,7 @@ use uuid::Uuid;
 /// A local side question can never become a stored prompt, even through
 /// an older client, a restored queue, or an external window.
 fn local_command(text: &str, name: &str) -> bool {
-    let separator = |c: char| {
-        c.is_whitespace()
-            || c.is_control()
-            // Match format controls in the composer prefix check (Unicode
-            // 17 Cf), retaining the reserved slot in the bidi isolate range.
-            || matches!(c,
-                '\u{ad}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}'
-                | '\u{890}'..='\u{891}' | '\u{8e2}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
-                | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}' | '\u{13430}'..='\u{1343f}'
-                | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0001}'
-                | '\u{e0020}'..='\u{e007f}'
-            )
-    };
+    let separator = |c: char| c.is_whitespace() || c.is_control() || super::format_control(c);
     text.trim_start_matches(separator)
         .split(|c: char| separator(c) || c == '=')
         .next()

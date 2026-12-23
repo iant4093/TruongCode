@@ -412,3 +412,268 @@ async fn rewinding_requires_every_path_even_after_jumping_to_the_last_page() {
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+async fn send_live(host: &mut Host, text: &str) -> (usize, Message) {
+    let index = host.state.transcript.len();
+    submit_draft(host, text).await;
+    assert!(host.live_prompt.is_some());
+    assert!(!host.state.prompt_rows.contains_key(&index));
+    assert_eq!(next_turn(host).await.reason, TurnStopReason::Completed);
+    assert!(host.live_prompt.is_none());
+    let row = stored(host)
+        .into_iter()
+        .rev()
+        .find(|row| row.role == Role::User)
+        .unwrap();
+    assert_eq!(row.parts, [MessagePart::text(text)]);
+    assert_eq!(host.state.prompt_rows.get(&index), Some(&row.id));
+    assert_eq!(
+        host.state.prompt_times.get(&row.id),
+        Some(&(index, row.created_at))
+    );
+    (index, row)
+}
+
+#[tokio::test]
+async fn live_prompt_uses_its_own_receipt_between_identical_turns_and_rewinds_the_tool_span() {
+    let mut scripts = Vec::new();
+    for _ in 0..2 {
+        scripts.extend([
+            text_sse("first answer"),
+            tool_use_sse("todo", "todowrite", &json!({"todos":[]})),
+            text_sse("second answer"),
+        ]);
+    }
+    let provider = MockAnthropic::start_scripted(scripts).await;
+    for mini in [false, true] {
+        let (_f, mut host, initial) = fixture(&provider, mini, false).await;
+        let (first_index, first) = send_live(&mut host, PROMPT).await;
+        let retained = stored(&host);
+        let (index, second) = send_live(&mut host, PROMPT).await;
+        assert_ne!(first.id, second.id);
+        assert_eq!(host.state.prompt_rows.get(&first_index), Some(&first.id));
+        assert_eq!(stored(&host).len(), retained.len() + 4);
+        host.state.open_navigation(true, "edit two");
+        host.bind_timeline();
+        let page = draw(&mut host, 110, 24);
+        assert!(
+            page.contains("UTC") && page.contains("Tab Preview"),
+            "{page}"
+        );
+        plain(&mut host, KeyCode::Tab).await;
+        let page = draw(&mut host, 110, 24);
+        assert!(
+            page.contains("F Fork") && page.contains("R Rewind"),
+            "{page}"
+        );
+        let review = host.state.visible_timeline_review().unwrap();
+        assert_eq!(review.source.index, index);
+        assert_eq!(review.source.message, Some(second.id));
+        plain(&mut host, KeyCode::Char('r')).await;
+        let result = reply(&mut host).await;
+        host.handle_background(result).await;
+        let scope = draw(&mut host, 96, 19);
+        assert!(
+            scope.contains("Remove 4 messages") && scope.contains("Ctrl+R Rewind"),
+            "{scope}"
+        );
+        confirm(&mut host).await;
+        assert_eq!(stored(&host), retained);
+        assert_eq!(host.state.composer.text(), PROMPT);
+        assert_eq!(
+            host.state
+                .prompt_rows
+                .values()
+                .filter(|&&id| id == second.id)
+                .count(),
+            0
+        );
+        assert!(host.state.prompt_rows.values().any(|&id| id == first.id));
+        let restored = draw(&mut host, 104, 24);
+        assert!(!restored.contains("second answer") && !restored.contains("Ctrl+R Rewind"));
+        assert_eq!(restored.contains("HIDDEN_OLD_PROMPT"), !mini);
+        assert_eq!(host.state.mini_replay, mini.then_some(3));
+        assert!(host
+            .state
+            .prompt_rows
+            .values()
+            .any(|&id| id == initial[2].id));
+        assert!(restored.contains("earlier reply"), "{restored}");
+    }
+    assert_eq!(provider.turn_requests().len(), 6);
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn live_prompt_fork_preserves_original_and_stops_before_the_just_saved_row() {
+    let provider = MockAnthropic::start().await;
+    let (_f, mut host, rows) = fixture(&provider, false, false).await;
+    let old = host.session_id;
+    let (_, selected) = send_live(&mut host, "branch from this new question").await;
+    let before = stored(&host);
+    host.state.open_navigation(true, "branch from");
+    host.bind_timeline();
+    draw(&mut host, 99, 24);
+    plain(&mut host, KeyCode::Tab).await;
+    assert!(draw(&mut host, 108, 24).contains("F Fork"));
+    assert_eq!(
+        host.state.visible_timeline_review().unwrap().source.message,
+        Some(selected.id)
+    );
+    plain(&mut host, KeyCode::Char('f')).await;
+    let scope = draw(&mut host, 102, 20);
+    assert!(
+        scope.contains("Fork before prompt #3?") && scope.contains("Ctrl+Y Fork"),
+        "{scope}"
+    );
+    let confirm = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
+    assert!(
+        host.timeline_from_key(confirm, async |_| panic!("clipboard must stay untouched"))
+            .await
+    );
+    assert_ne!(host.session_id, old);
+    assert_eq!(host.state.composer.text(), "branch from this new question");
+    assert_eq!(host.runtime.repository.load_messages(old).unwrap(), before);
+    let fork = stored(&host);
+    assert_eq!(fork.len(), rows.len());
+    for (saved, original) in fork.iter().zip(rows) {
+        assert_eq!(saved.parts, original.parts);
+    }
+    assert_eq!(provider.turn_requests().len(), 1);
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn live_prompt_never_binds_a_failed_stale_lagged_or_transformed_turn() {
+    let provider = MockAnthropic::start().await;
+    for change in [
+        "failed",
+        "stale",
+        "mismatch",
+        "partial",
+        "cancelled",
+        "worker",
+        "lagged",
+        "queue",
+        "anonymous",
+    ] {
+        let (_f, mut host, _) = fixture(&provider, false, false).await;
+        let previous = host.state.rewind_window.clone();
+        let before = host.state.prompt_times.clone();
+        let index = host.state.transcript.len();
+        if change == "queue" {
+            host.state.record_submission(PROMPT);
+            host.start_turn(PROMPT.to_owned(), TurnSource::Queue);
+            assert!(host.live_prompt.is_none());
+        } else {
+            submit_draft(&mut host, PROMPT).await;
+        }
+        let mut response = tokio::time::timeout(Duration::from_secs(16), host.bg_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let Background::Turn { result, .. } = &mut response else {
+            panic!("turn result expected")
+        };
+        let user = stored(&host)
+            .into_iter()
+            .rev()
+            .find(|row| row.role == Role::User)
+            .unwrap();
+        match change {
+            "failed" => *result = Err(AgentError::Storage("synthetic failure".into())),
+            "stale" => host.state.transcript_epoch += 1,
+            "mismatch" => {
+                host.state.transcript[index] = TranscriptEntry::User {
+                    text: "transformed".into(),
+                }
+            }
+            "partial" => {
+                host.state.partial_prompts.insert(index);
+            }
+            "cancelled" => result.as_mut().unwrap().reason = TurnStopReason::Cancelled,
+            "worker" => host.state.worker_parent = Some(Uuid::new_v4()),
+            "lagged" => host.missed_events(1),
+            "anonymous" => result.as_mut().unwrap().final_message_id = None,
+            "queue" => {}
+            _ => unreachable!(),
+        }
+        host.handle_background(response).await;
+        assert!(host.live_prompt.is_none());
+        assert!(!host.state.prompt_rows.contains_key(&index), "{change}");
+        assert!(!host.state.prompt_times.contains_key(&user.id), "{change}");
+        assert_eq!(host.state.prompt_times, before, "{change}");
+        assert_eq!(host.state.rewind_window, previous, "{change}");
+    }
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn live_prompt_discarded_on_real_cancellation_cannot_hide_retained_chat() {
+    let (arrived, started) = tokio::sync::oneshot::channel();
+    let (unblock, hold) = tokio::sync::oneshot::channel();
+    let provider = MockAnthropic::start_with_gate(Vec::new(), Some((arrived, hold))).await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    submit_draft(&mut host, "keep cancelled history").await;
+    tokio::time::timeout(Duration::from_secs(15), started)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored(&host).len(), 1);
+    assert!(host.state.prompt_rows.is_empty());
+    host.runner.cancel();
+    assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Cancelled);
+    let _ = unblock.send(());
+    assert!(host.live_prompt.is_none() && host.state.prompt_rows.is_empty());
+    let (_index, sent) = send_live(&mut host, PROMPT).await;
+    assert_eq!(host.state.prompt_rows.len(), 1);
+    assert!(host.state.prompt_times.contains_key(&sent.id));
+    let before = stored(&host);
+    prepare(&mut host).await;
+    let page = draw(&mut host, 92, 18);
+    assert!(!page.contains("Ctrl+R Rewind"), "{page}");
+    confirm(&mut host).await;
+    assert_eq!(stored(&host), before);
+    assert!(host
+        .state
+        .transcript
+        .iter()
+        .any(|row| matches!(row,TranscriptEntry::User{text}if text=="keep cancelled history")));
+    provider.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_prompt_receipts_never_cross_simultaneous_tabs_with_the_same_text() {
+    let (arrived, started) = tokio::sync::oneshot::channel();
+    let (unblock, hold) = tokio::sync::oneshot::channel();
+    let provider = MockAnthropic::start_with_gate(Vec::new(), Some((arrived, hold))).await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    let left = host.session_id;
+    submit_draft(&mut host, PROMPT).await;
+    tokio::time::timeout(Duration::from_secs(15), started)
+        .await
+        .unwrap()
+        .unwrap();
+    let first = stored(&host)[0].id;
+    let right = live_turns::new_tab(&mut host).await;
+    assert!(host.live_tabs[&left].live_prompt.is_some());
+    assert!(host.live_prompt.is_none());
+    let (_, second) = send_live(&mut host, PROMPT).await;
+    assert_ne!(first, second.id);
+    assert_eq!(second.session_id, right);
+    let _ = unblock.send(());
+    live_turns::wait_for_tab(&mut host, left, false).await;
+    assert_eq!(host.session_id, right);
+    assert_eq!(host.state.prompt_times.len(), 1);
+    assert!(host.state.prompt_times.contains_key(&second.id));
+    assert!(!host.state.prompt_times.contains_key(&first));
+    host.load_session(left).await;
+    assert_eq!(host.session_id, left);
+    assert_eq!(host.state.prompt_times.len(), 1);
+    assert!(host.state.prompt_times.contains_key(&first));
+    assert!(!host.state.prompt_times.contains_key(&second.id));
+    assert_eq!(provider.turn_requests().len(), 2);
+    provider.shutdown();
+}

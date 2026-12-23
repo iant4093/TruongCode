@@ -37,12 +37,20 @@ import {
   type WorkspaceDockState,
   type WorkspaceDockTab,
 } from '../lib/workspaceDock';
-import type { SessionReview } from '../contract';
+import type { PendingQuestion, SessionReview } from '../contract';
 
-const native = vi.hoisted(() => ({ invoke: vi.fn() }));
+const native = vi.hoisted(() => ({
+  invoke: vi.fn(),
+  question: null as null | ((event: { payload: PendingQuestion }) => void),
+}));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: native.invoke }));
 vi.mock('@tauri-apps/api/app', () => ({ getVersion: async () => '1.0.0' }));
-vi.mock('@tauri-apps/api/event', () => ({ listen: async () => () => {} }));
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: async (name: string, receive: typeof native.question) => {
+    if (name === 'question-asked') native.question = receive;
+    return () => { if (name === 'question-asked' && native.question === receive) native.question = null; };
+  },
+}));
 vi.mock('../components/TerminalPanel', () => ({ TerminalPanel: () => null }));
 vi.mock('../contract', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../contract')>();
@@ -380,6 +388,130 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
     await act(async () => root.render(createElement(App)));
     await act(async () => { await vi.dynamicImportSettled(); });
   }
+
+  function responsiveDock() {
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: query === '(max-width: 1100px)' && window.innerWidth <= 1100,
+      addEventListener: vi.fn(), removeEventListener: vi.fn(),
+    }));
+    return (width: number) => act(async () => {
+      window.innerWidth = width;
+      window.dispatchEvent(new Event('resize'));
+    });
+  }
+
+  const typeDraft = (field: HTMLTextAreaElement, text: string) => act(async () => {
+    field.focus();
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, text);
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+
+  it('moves focus out of a covered chat on resize and reveals only the draft requested by Ctrl+L', async () => {
+    const resize = responsiveDock();
+    await mount(false);
+    await activate('.dock-trigger[aria-label="Open Files tab"]');
+    await flushTimer();
+    const field = element('.composer-input') as HTMLTextAreaElement;
+    await typeDraft(field, 'Keep this draft');
+    await resize(1100);
+    expect(field.closest('[inert]')).toBe(element('.workbench-viewport'));
+    expect(document.activeElement).toBe(tabButton('files'));
+    await resize(1101);
+    expect(document.activeElement).toBe(tabButton('files'));
+    expect(field.closest('[inert]')).toBeNull();
+    await shortcut('l', 'KeyL');
+    expect(document.activeElement).toBe(field);
+    expect(state()[0]).toBe('open');
+    await resize(940);
+    await shortcut('l', 'KeyL');
+    expect(state()[0]).toBe('closed');
+    expect(document.activeElement).toBe(field);
+    expect(field.value).toBe('Keep this draft');
+    expect(field.closest('[inert]')).toBeNull();
+  });
+
+  it('reveals the exact path insertion without editing a covered field or replacing selected text', async () => {
+    const resize = responsiveDock();
+    await resize(940);
+    await mount(false);
+    const field = element('.composer-input') as HTMLTextAreaElement;
+    await typeDraft(field, 'One two');
+    field.setSelectionRange(0, 3, 'forward');
+    await activate('.dock-trigger[aria-label="Open Files tab"]');
+    await flushTimer();
+    const row = element('[data-tree-path="README.md"]');
+    act(() => row.focus());
+    expect(field.closest('[inert]')).toBeTruthy();
+    press(row, 'Enter', { shiftKey: true });
+    await settle();
+    expect(state()[0]).toBe('closed');
+    expect(field.closest('[inert]')).toBeNull();
+    expect(document.activeElement).toBe(field);
+    expect(field.value).toBe('One @README.md  two');
+    expect(field.selectionStart).toBe('One @README.md '.length);
+    expect(native.invoke.mock.calls.some(([name]) => name === 'send_prompt')).toBe(false);
+  });
+
+  it.each(['narrow', 'expanded'])('protects an unsaved %s Review comment and reveals the saved quote', async mode => {
+    const resize = responsiveDock();
+    if (mode === 'narrow') await resize(940);
+    await mount(false);
+    const field = element('.composer-input') as HTMLTextAreaElement;
+    await typeDraft(field, 'My draft');
+    await activate('.dock-trigger[aria-label="Open Review tab"]');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flushTimer();
+    if (mode === 'expanded') await activate('[data-testid="review-expand-action"]');
+    expect(field.closest('[inert]')).toBeTruthy();
+    await activate('[data-review-comment-button]');
+    const note = element('[data-review-comment-input]') as HTMLTextAreaElement;
+    await typeDraft(note, 'Pending note');
+    await shortcut('l', 'KeyL');
+    expect(state()[0]).toBe('open');
+    expect(document.activeElement).toBe(note);
+    expect(note.value).toBe('Pending note');
+    expect(field.value).toBe('My draft');
+    await shortcut('k', 'KeyK');
+    await activate('[role="option"][aria-label="Focus composer"]');
+    await act(async () => { await new Promise<void>((done) => requestAnimationFrame(() => done())); });
+    expect(document.activeElement).toBe(note);
+    expect(note.value).toBe('Pending note');
+    await activate('[data-review-comment-action="save-comment"]');
+    await activate('[data-review-comment-action="quote"]');
+    await flushTimer();
+    expect(state()[0]).toBe('closed');
+    expect(document.activeElement).toBe(field);
+    expect(field.closest('[inert]')).toBeNull();
+    expect(field.value).toBe('My draft');
+    expect(element('.composer-quote').textContent).toContain('Pending note');
+    expect(native.invoke.mock.calls.some(([name]) => name === 'send_prompt')).toBe(false);
+  });
+
+  it('flags a covered agent question and opens it only after the current comment is safe', async () => {
+    const resize = responsiveDock();
+    await resize(940);
+    await mount(false);
+    await activate('.dock-trigger[aria-label="Open Review tab"]');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await activate('[data-review-comment-button]');
+    const note = element('[data-review-comment-input]') as HTMLTextAreaElement;
+    await typeDraft(note, 'Do not lose me');
+    await act(async () => native.question!({ payload: {
+      id: 'q1', call_id: 'c1', session_id: SESSION_ID, created_at: 3,
+      questions: [{ question: 'Which project?', options: [{ label: 'Demo' }], multiple: false, custom: true }],
+    } }));
+    expect(element('[data-question-dock]').closest('[inert]')).toBeTruthy();
+    expect(element('[data-question-banner]').closest('[inert]')).toBeNull();
+    await activate('.question-banner-answer');
+    expect(state()[0]).toBe('open');
+    expect(note.value).toBe('Do not lose me');
+    await activate('[data-review-comment-action="cancel-composer"]');
+    await activate('.question-banner-answer');
+    expect(state()[0]).toBe('closed');
+    expect(element('[data-question-banner]')).toBeNull();
+    expect(element('[data-question-dock]').closest('[inert]')).toBeNull();
+    expect(element('[data-question-dock]').contains(document.activeElement)).toBe(true);
+  });
 
 
   it('jumps to the working plan while ordinary Inspector opens still focus its tab', async () => {

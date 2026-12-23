@@ -769,6 +769,10 @@ impl TurnOutcome {
     }
 }
 
+// Borrow each committed row only for the synchronous receipt. An observer
+// belongs to a consumed runner, never its shared config or child registry.
+type SavedMessage = dyn Fn(&Message) + Send + Sync;
+
 /// Drives the provider ↔ tool loop for one session.
 ///
 /// The runner owns the [`AgentRunnerConfig`] and a set of per-path mutation
@@ -801,6 +805,7 @@ pub struct AgentRunner {
     pub(crate) todos: Arc<std::sync::Mutex<Option<Vec<TodoItem>>>>,
     /// One-shot guard: titling is attempted at most once per runner.
     pub(crate) title_attempted: Arc<AtomicBool>,
+    saved_message: Option<Arc<SavedMessage>>,
     one_shot_titles: bool,
     primary_mode_hint: bool,
     background_compaction: bool,
@@ -1248,6 +1253,7 @@ impl AgentRunner {
             mode: Arc::new(RwLock::new(mode)),
             todos: Arc::new(std::sync::Mutex::new(None)),
             title_attempted: Arc::new(AtomicBool::new(false)),
+            saved_message: None,
             one_shot_titles: false,
             primary_mode_hint: false,
             background_compaction: false,
@@ -1471,6 +1477,36 @@ impl AgentRunner {
             PromptWrite::Receipt(on_persisted),
         )
         .await
+    }
+
+    /// Run one text turn and observe durable rows in save order. This
+    /// consumes the supplied runner clone. Other turns and delegated sessions
+    /// never inherit its callback. No message is copied onto the event bus.
+    ///
+    /// A receipt proves only a successful save, including one before a later
+    /// failure. Callers must check the outcome before accepting a whole turn.
+    /// Keep callbacks short. They run after persistence while the turn is held.
+    pub async fn run_turn_with_saved_messages(
+        mut self,
+        prompt: &str,
+        saved: impl Fn(&Message) + Send + Sync + 'static,
+    ) -> Result<TurnOutcome, AgentError> {
+        self.saved_message = Some(Arc::new(saved));
+        self.run_turn(prompt).await
+    }
+
+    fn observe_saved(&self, message: &Message) {
+        if let Some(saved) = &self.saved_message {
+            if message.session_id == self.config.session_id {
+                saved(message);
+            }
+        }
+    }
+
+    pub(super) fn save_turn_message(&self, message: &Message) -> Result<(), AgentError> {
+        self.config.store.save_message(message)?;
+        self.observe_saved(message);
+        Ok(())
     }
 
     /// Run one text turn on an explicitly reviewed conversation.
@@ -1733,6 +1769,7 @@ impl AgentRunner {
             if let Err(error) = write.save(config.store.as_ref(), &user_message) {
                 return Err(self.abort_turn(0, error));
             }
+            self.observe_saved(&user_message);
             history.push(user_message);
         }
 
@@ -2219,7 +2256,7 @@ impl AgentRunner {
                         parts,
                         created_at: now_millis(),
                     };
-                    if let Err(error) = config.store.save_message(&assistant) {
+                    if let Err(error) = self.save_turn_message(&assistant) {
                         return Err(self.abort_turn(steps, error));
                     }
                     self.emit(AgentEvent::StepFinished {
@@ -2246,7 +2283,7 @@ impl AgentRunner {
                     if let Some(result) =
                         finish.skipped_tools(session_id, &calls, report_only, stale_goal)
                     {
-                        if let Err(error) = config.store.save_message(&result) {
+                        if let Err(error) = self.save_turn_message(&result) {
                             return Err(self.abort_turn(steps, error));
                         }
                         history.push(result);
@@ -2506,7 +2543,7 @@ impl AgentRunner {
                         .collect();
                     let tool_message =
                         Message::new(session_id, Role::Tool, result_parts, now_millis());
-                    if let Err(error) = config.store.save_message(&tool_message) {
+                    if let Err(error) = self.save_turn_message(&tool_message) {
                         return Err(self.abort_turn(steps, error));
                     }
                     for outcome in &outcomes {
@@ -2737,7 +2774,7 @@ impl AgentRunner {
                 parts: vec![MessagePart::text(text.clone())],
                 created_at: now_millis(),
             };
-            self.config.store.save_message(&message)?;
+            self.save_turn_message(&message)?;
             history.push(message);
             self.emit(AgentEvent::SteerInjected {
                 session_id,
@@ -2776,7 +2813,7 @@ impl AgentRunner {
                 parts: vec![MessagePart::text(steer.text.clone())],
                 created_at: now_millis(),
             };
-            self.config.store.save_message(&message)?;
+            self.save_turn_message(&message)?;
             history.push(message);
             self.emit(AgentEvent::SteerInjected {
                 session_id,

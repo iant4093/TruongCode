@@ -6,14 +6,17 @@ use crate::tui::{
     find::timeline::{Rewind, Source},
     state::RestoredSteer,
 };
+use crate::tui::{fork_picker, state::TranscriptEntry};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use opencode_core::FileTracker;
-use opencode_storage::{history::RewindReview, snapshots::RewindPreview};
-use std::sync::Arc;
+use opencode_core::{agent::TurnOutcome, FileTracker, Message, MessagePart, Role, TurnStopReason};
+use opencode_storage::{
+    history::{RewindReview, RewindWindow},
+    snapshots::RewindPreview,
+};
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
-const STALE: &str =
-    "Rewind unavailable. Check the saved chat, file access and workspace, then reopen /timeline.";
+const STALE: &str = "Rewind unavailable. Check file access, reopen this chat, then use /timeline.";
 const BUSY: &str =
     "Rewind needs an idle chat, empty draft and no queued prompts or running commands.";
 
@@ -206,7 +209,7 @@ impl Host {
         self.runner_mcp_generation = self.runtime.mcp.tool_generation();
         self.state.scroll_back = 0;
         self.state
-            .begin_session_with(&outcome.session, &replay, || {
+            .begin_retained_replay(&outcome.session, &replay, || {
                 super::excerpt_host::reference_protection(&self.runtime, &self.secret_store).ok()
             });
         self.state.set_model(&self.runtime.model.id);
@@ -225,5 +228,137 @@ impl Host {
             "Rewound. Edit the restored prompt before sending.",
         );
         Ok(())
+    }
+}
+
+// A direct text prompt is visible before the provider runs. Keep only
+// fingerprints while waiting for the matching stream and task to settle.
+pub(super) struct LivePrompt {
+    job: u64,
+    epoch: u64,
+    session: Uuid,
+    index: usize,
+    prefix: RewindWindow,
+    progress: Arc<Mutex<SavedRows>>,
+}
+
+struct SavedRows {
+    window: RewindWindow,
+    first: Option<(Uuid, i64, RewindWindow)>,
+    steps: u32,
+    last: Option<Uuid>,
+}
+
+impl SavedRows {
+    fn observe(&mut self, message: &Message) {
+        if self.first.is_none() {
+            let mut row = RewindWindow::default();
+            row.include(std::slice::from_ref(message));
+            self.first = Some((message.id, message.created_at, row));
+        }
+        if message.role == Role::Assistant {
+            self.steps = self.steps.saturating_add(1);
+            self.last = Some(message.id);
+        }
+        self.window.include(std::slice::from_ref(message));
+    }
+}
+
+impl Host {
+    pub(super) fn record_live_prompt(
+        &mut self,
+        job: u64,
+        prompt: &str,
+    ) -> Option<impl Fn(&Message) + Send + Sync + 'static> {
+        let index = self.state.transcript.len().checked_sub(1)?;
+        if self.state.session_id != Some(self.session_id)
+            || self.state.worker_parent.is_some()
+            || self.state.partial_prompts.contains(&index)
+            || self.state.prompt_rows.contains_key(&index)
+            || !matches!(self.state.transcript.get(index),Some(TranscriptEntry::User{text}) if text==prompt)
+            || !fork_picker::editable_text(prompt)
+            || prompt.trim().is_empty()
+        {
+            return None;
+        }
+        let prefix = self.state.rewind_window.clone();
+        let progress = Arc::new(Mutex::new(SavedRows {
+            window: prefix.clone(),
+            first: None,
+            steps: 0,
+            last: None,
+        }));
+        self.live_prompt = Some(LivePrompt {
+            job,
+            epoch: self.state.transcript_epoch,
+            session: self.session_id,
+            index,
+            prefix,
+            progress: progress.clone(),
+        });
+        Some(move |message: &Message| {
+            if let Ok(mut rows) = progress.lock() {
+                rows.observe(message);
+            }
+        })
+    }
+
+    pub(super) fn settle_live_prompt(&mut self, job: u64, outcome: Option<&TurnOutcome>) {
+        let Some(receipt) = self.live_prompt.take() else {
+            return;
+        };
+        let Some(outcome) = outcome else { return };
+        let Some(last) = outcome.final_message_id else {
+            return;
+        };
+        if receipt.job != job
+            || receipt.epoch != self.state.transcript_epoch
+            || receipt.session != self.session_id
+            || outcome.session_id != receipt.session
+            || self.lagged_turn == Some((receipt.session, job, receipt.epoch))
+            || outcome.reason != TurnStopReason::Completed
+            || !self.state.turn_finished_seen
+            || self.state.last_stop != Some(TurnStopReason::Completed)
+            || !self.state.usage.has_report(last)
+            || self.state.rewind_window != receipt.prefix
+            || !self.can_repair_replay()
+        {
+            return;
+        }
+        // A receipt is consumable only once the observed runner has dropped
+        // the callback. Late writes must never mutate a settled fingerprint.
+        let Some(saved) = Arc::try_unwrap(receipt.progress)
+            .ok()
+            .and_then(|progress| progress.into_inner().ok())
+        else {
+            return;
+        };
+        let Some((id, time, first)) = saved.first else {
+            return;
+        };
+        let Some(TranscriptEntry::User { text }) = self.state.transcript.get(receipt.index) else {
+            return;
+        };
+        if id.is_nil()
+            || saved.last != Some(last)
+            || saved.steps != outcome.steps
+            || self.state.partial_prompts.contains(&receipt.index)
+            || self.state.prompt_rows.contains_key(&receipt.index)
+        {
+            return;
+        }
+        let mut shown = RewindWindow::default();
+        shown.include(&[Message {
+            id,
+            session_id: receipt.session,
+            role: Role::User,
+            parts: vec![MessagePart::text(text)],
+            created_at: time,
+        }]);
+        if first != shown {
+            return;
+        }
+        self.state
+            .bind_live_prompt(receipt.index, id, time, saved.window);
     }
 }

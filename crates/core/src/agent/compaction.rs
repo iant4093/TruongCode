@@ -548,7 +548,7 @@ impl AgentRunner {
             vec![MessagePart::compaction(summary.clone(), cutoff)],
             now_millis(),
         );
-        if let Err(error) = config.store.save_message(&message) {
+        if let Err(error) = self.save_turn_message(&message) {
             return CompactionAttempt::Failed(format!(
                 "failed to persist the compaction summary: {error}"
             ));

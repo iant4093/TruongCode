@@ -1,15 +1,17 @@
 // @vitest-environment jsdom
 import { act, createElement, type ComponentProps } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { selectedPoint } from '../lib/fileDefinition';
 import { FileViewer } from '../components/FileViewer';
 import {
-  cancelWorkspaceFileSymbols, workspaceFileSymbols, workspaceFileStat, type FileSymbols, type WorkspaceFileContent,
+  cancelWorkspaceFileSymbols, openWorkspaceDefinition, workspaceFileDefinitions, workspaceFileSymbols, workspaceFileStat, type FileSymbols, type WorkspaceFileContent,
 } from '../contract';
 
 vi.mock('../contract', async original => ({
   ...await original<typeof import('../contract')>(),
   workspaceFileSymbols: vi.fn(), cancelWorkspaceFileSymbols: vi.fn(),
+  workspaceFileDefinitions: vi.fn(), openWorkspaceDefinition: vi.fn(),
   workspaceFileStat: vi.fn(),
 }));
 
@@ -189,4 +191,223 @@ it('drops a canceled answer after retry and does not expose host error strings o
   expect(lookup.mock.calls.map(call => call[3])).toEqual([1, 2, 3].map(sequence => ({ consumer, sequence })));
   expect(cancel).toHaveBeenCalledExactlyOnceWith({ consumer, sequence: 1 });
   expect(get('[role=option]')).not.toBeNull();
+});
+
+describe('Go to definition', () => {
+  const show = '.file-definition-toggle';
+  const action = '.file-definition .button-primary';
+  const option = '.file-definition [role=option]';
+  const selected = option + '[aria-selected=true]';
+  const input = () => get('.file-definition input') as HTMLInputElement;
+  const enter = vi.fn();
+  const find = vi.mocked(workspaceFileDefinitions);
+  const open = vi.mocked(openWorkspaceDefinition);
+  const props = { onOpenDefinition: enter };
+  const same = { id: 'aabbccdd-4455-4678-9393-777777777771', path, line: 2, column: 4 };
+  const other = { ...same, id: 'aabbccdd-4455-4678-9393-777777777772', path: 'src/other.rs' };
+  const result = { locations: [same, other], truncated: true };
+  const destination = { ...file, path: other.path, name: 'other.rs' };
+  const opened = { file: destination, line: 2, column: 4 };
+
+  const type = (value: string) => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input(), value);
+    input().dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const begin = async () => {
+    await click(show);
+    await type('2:4');
+    await click(action);
+  };
+  beforeEach(() => {
+    find.mockReset().mockResolvedValue(result);
+    open.mockReset().mockResolvedValue(opened);
+    enter.mockReset();
+  });
+  afterEach(() => document.getSelection()?.removeAllRanges());
+
+  it('does not load automatically, on an invalid point or outside a trusted source', async () => {
+    await draw();
+    expect(get(show)).toBeNull();
+    for (const overrides of [
+      { file: { ...file, outline_ticket: undefined } }, { file: { ...file, truncated: true } },
+      { outlineSession: undefined }, { expectedWorkspace: 'C:/Else' }, { currentFile: undefined },
+    ]) {
+      await draw({ ...props, ...overrides });
+      expect(get(show)).toBeNull();
+    }
+    await draw(props);
+    await click(show);
+    expect(document.activeElement).toBe(input());
+    expect(get('.file-definition')?.textContent).toContain('configured local language server');
+    for (const value of ['2:3', '2:5', '0:1', '4:1']) {
+      await type(value);
+      expect(input().getAttribute('aria-invalid')).toBe('true');
+      expect((get(action) as HTMLButtonElement).disabled).toBe(true);
+      await click(action);
+    }
+    await type('2:4');
+    await key('Enter');
+    expect(await key('F12')).toBe(false);
+    expect(await key('Escape')).toBe(true);
+    expect(document.activeElement).toBe(get(show));
+    expect(find).not.toHaveBeenCalled();
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it('uses the start of a reversed DOM selection across syntax runs and rejects mixed source rows', () => {
+    const node = document.createElement('div');
+    node.innerHTML = '<div class="file-viewer-code"><div data-line="1"><code class="file-viewer-text">α<span>🕊z</span>x</code></div>'
+      + '<div data-line="2"><code class="file-viewer-text">next</code></div></div>';
+    host.appendChild(node);
+    const selection = document.getSelection()!;
+    const first = node.querySelector('span')!.firstChild!;
+    const last = node.querySelector('code')!.lastChild!;
+    const lines = ['α🕊zx', 'next'];
+    selection.setBaseAndExtent(last, 1, first, 2);
+    expect(selectedPoint(node, lines)).toBe('1:4');
+    expect(selectedPoint(node, ['other', 'next'])).toBe('');
+    selection.setBaseAndExtent(first, 1, last, 1);
+    expect(selectedPoint(node, lines)).toBe('');
+    selection.setBaseAndExtent(first, 2, node.querySelector('[data-line="2"] code')!.firstChild!, 2);
+    expect(selectedPoint(node, lines)).toBe('');
+    node.remove();
+  });
+
+  it('keeps the original UTF-16 point even when the painted grapheme starts earlier', async () => {
+    const text = 'a\u0301b\n';
+    const source = { ...file, content: text, size: new TextEncoder().encode(text).length };
+    await draw({ ...props, file: source, initialLine: 1, initialColumn: 2 });
+    await click(show);
+    expect(input().value).toBe('1:2');
+    expect(find).not.toHaveBeenCalled();
+  });
+
+  it('never silently normalizes a link into the middle of a surrogate pair', async () => {
+    await draw({ ...props, initialLine: 2, initialColumn: 3 });
+    await click(show);
+    expect(input().value).toBe('');
+    expect((get(action) as HTMLButtonElement).disabled).toBe(true);
+    expect(find).not.toHaveBeenCalled();
+  });
+
+  it('scopes F12 to source, protects IME, and commits a same-file move without an old quote', async () => {
+    await draw(props);
+    const line = '[data-line="1"] button';
+    await click(line);
+    get(line)!.focus();
+    for (const modifier of [{ isComposing: true }, { ctrlKey: true }, { shiftKey: true }, { altKey: true }, { metaKey: true }]) {
+      expect(await key('F12', modifier)).toBe(false);
+    }
+    expect(await key('F12', { repeat: true })).toBe(true);
+    expect(get('.file-definition')).toBeNull();
+    expect(await key('F12')).toBe(true);
+    expect(input().value).toBe('1:1');
+    expect(find).not.toHaveBeenCalled();
+    await click(action);
+    const request = find.mock.calls[0]![5];
+    expect(find).toHaveBeenCalledExactlyOnceWith(file.outline_ticket, path, workspace, 1, 1, request);
+    expect(request.sequence).toBe(1);
+    expect(get('.file-definition')?.textContent).toContain('Some results were omitted.');
+    expect(document.activeElement).toBe(get(selected));
+    expect(await key('Enter', { isComposing: true })).toBe(true);
+    expect(await key('Enter', { repeat: true })).toBe(true);
+    expect(open).not.toHaveBeenCalled();
+    open.mockResolvedValueOnce({ ...opened, file });
+    await click(selected);
+    expect(open).toHaveBeenCalledExactlyOnceWith(file.outline_ticket, path, workspace, same.id, expect.any(Object));
+    expect(open.mock.calls[0]![4].consumer).not.toBe(request.consumer);
+    expect(document.activeElement).toBe(get('[data-line="2"] button'));
+    expect(get('.file-viewer-code')?.getAttribute('aria-description')).toContain('Line 2, column 4');
+    expect(get('[data-selected].file-viewer-line, [data-jump-range], .file-definition')).toBeNull();
+    await click('[data-line="3"] button');
+    get(show)!.focus();
+    await click(show);
+    expect(input().value).toBe('3:1');
+    expect(enter).not.toHaveBeenCalled();
+  });
+
+  it('opens only the verified choice, never following a row path as a link', async () => {
+    await draw(props);
+    await begin();
+    expect(await key('End')).toBe(true);
+    expect(document.activeElement?.textContent).toContain(other.path);
+    expect(await key('ArrowDown')).toBe(true);
+    expect(document.activeElement?.textContent).toContain(path);
+    expect(await key('ArrowUp')).toBe(true);
+    await click(selected);
+    expect(open).toHaveBeenCalledExactlyOnceWith(file.outline_ticket, path, workspace, other.id,
+      { consumer: expect.any(String), sequence: 2 });
+    expect(enter).toHaveBeenCalledExactlyOnceWith(opened);
+  });
+
+  it('refuses malformed or expired results, clears a changed position and retries only on demand', async () => {
+    await draw(props);
+    find.mockRejectedValueOnce('PRIVATE path').mockResolvedValueOnce({ locations: [{ ...other, path: '.env' }], truncated: false });
+    await begin();
+    for (let i = 0; i < 2; i++) {
+      expect(get('.file-definition [role=alert]')).not.toBeNull();
+      expect(get(option)).toBeNull();
+      expect(host.textContent).not.toMatch(/PRIVATE|\.env/);
+      await click(action);
+    }
+    await type('2:2');
+    expect(get(option)).toBeNull();
+    expect(find).toHaveBeenCalledTimes(3);
+    await click(action);
+    open.mockRejectedValueOnce('The definition changed or expired. Find definitions again.');
+    await click(selected);
+    expect(get('.file-definition [role=alert]')?.textContent).toContain('expired');
+    expect(get(option)).toBeNull();
+    await click(action);
+    await click(selected); // Same-file id, mismatched destination.
+    expect(get('.file-definition [role=alert]')).not.toBeNull();
+    expect(get(option)).toBeNull();
+    expect(enter).not.toHaveBeenCalled();
+  });
+
+  it.each(['watch', 'workspace', 'session', 'snapshot', 'suspend', 'owner', 'unmount', 'Escape', 'blur'])(
+    'cancels only this opening and ignores a late arrival after %s', async change => {
+      let complete!: (result: typeof opened) => void;
+      open.mockReturnValueOnce(new Promise(resolve => { complete = resolve; }));
+      await draw(props);
+      await begin();
+      await key('End');
+      await click(selected);
+      const request = open.mock.calls[0]![4];
+      if (change === 'watch') {
+        const refresh = vi.fn(async () => ({ ...file }));
+        await draw({ ...props, onRefresh: refresh, watchEvent: { seq: 3, kind: 'changed' } });
+        expect(refresh).toHaveBeenCalledOnce();
+      }
+      if (change === 'workspace') await draw({ ...props, expectedWorkspace: 'C:/Else' });
+      if (change === 'session') await draw({ ...props, outlineSession: 'new' });
+      if (change === 'snapshot') await draw({ ...props, file: { ...file } });
+      if (change === 'suspend') await draw({ ...props, suspended: true });
+      if (change === 'owner') { current = false; await draw(props); }
+      if (change === 'unmount') act(() => root.render(null));
+      if (change === 'Escape') await key('Escape');
+      if (change === 'blur') await act(async () => { window.dispatchEvent(new Event('blur')); });
+      expect(cancel).toHaveBeenCalledExactlyOnceWith(request);
+      await act(async () => complete(opened));
+      expect(get('.file-definition')).toBeNull();
+      expect(enter).not.toHaveBeenCalled();
+    },
+  );
+
+  it('ignores stale lookups after retry and closes the chooser when switching to outline', async () => {
+    let finish!: (value: typeof result) => void;
+    find.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    await draw(props);
+    await begin();
+    await key('Escape');
+    expect(cancel).toHaveBeenCalledExactlyOnceWith(find.mock.calls[0]![5]);
+    await begin();
+    expect(find.mock.calls[1]![5]).toEqual({ ...find.mock.calls[0]![5], sequence: 2 });
+    await act(async () => finish({ locations: [], truncated: false }));
+    expect(get(selected)?.textContent).toContain(path);
+    await click(toggle);
+    expect(get('.file-definition')).toBeNull();
+    expect(get(panel)).not.toBeNull();
+    expect(lookup).not.toHaveBeenCalled();
+  });
 });

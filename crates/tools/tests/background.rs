@@ -2649,6 +2649,18 @@ async fn trusted_shell_is_shared_by_foreground_background_and_yield() {
         output_body(&waited.content).contains("shell-7140"),
         "{waited:?}"
     );
+    // Reading the finished job has its own approval, separate from
+    // the three executions of the command.
+    let recorded = h.requester.recorded();
+    assert_eq!(recorded.len(), 4);
+    assert_eq!(recorded[3].action, PermissionAction::Shell);
+    assert_eq!(
+        recorded[3].target,
+        format!(
+            "bash_wait {}",
+            background.metadata["shell_id"].as_str().unwrap()
+        )
+    );
     h.cleanup().await;
 }
 
@@ -3238,16 +3250,25 @@ async fn windows_git_bash_keeps_quoted_text_session_and_status_across_transports
         .execute(json!({"command":command,"background":true}), &h.ctx())
         .await
         .unwrap();
+    let calls = h.requester.recorded();
+    assert_eq!(calls.len(), 3);
+    assert!(calls
+        .iter()
+        .all(|call| call.target == command && call.action == PermissionAction::Shell));
     let reply = h
         .wait(json!({"shell_id":job.metadata["shell_id"],"timeout_ms":10000}))
         .await
         .unwrap();
     assert!(reply.content.contains(&expected), "{reply:?}");
     assert_eq!(reply.metadata["exit_code"], 7);
-    let calls = h.requester.recorded();
-    assert_eq!(calls.len(), 3);
-    assert!(calls
-        .iter()
-        .all(|call| call.target == command && call.action == PermissionAction::Shell));
+    // Reading the finished job has its own approval, separate from
+    // the three executions of the command.
+    let recorded = h.requester.recorded();
+    assert_eq!(recorded.len(), 4);
+    assert_eq!(recorded[3].action, PermissionAction::Shell);
+    assert_eq!(
+        recorded[3].target,
+        format!("bash_wait {}", job.metadata["shell_id"].as_str().unwrap())
+    );
     h.cleanup().await;
 }

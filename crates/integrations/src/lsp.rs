@@ -504,6 +504,31 @@ impl LspManager {
             .into_symbols()
     }
 
+    /// Resolve a definition for the exact source revision displayed in a
+    /// preview. Coordinates are one-based UTF-16. No destination is read
+    /// until the caller explicitly approves it via [`PendingLocations`].
+    pub async fn preview_definition(
+        &self,
+        path: &Path,
+        expected: &str,
+        line: u32,
+        column: u32,
+    ) -> Result<PendingLocations, NavigationError> {
+        if !self.config.navigation_enabled {
+            return Err(NavigationError::Unsupported);
+        }
+        let query = NavigationQuery::new(
+            NavigationAction::GoToDefinition,
+            line.try_into().ok(),
+            column.try_into().ok(),
+        )?;
+        query.params("", expected)?;
+        match self.lookup(path, Some(expected), query).await? {
+            NavigationReply::Locations(rows) => Ok(rows),
+            _ => Err(NavigationError::Invalid),
+        }
+    }
+
     /// Query the already authorized canonical source. Before revealing a
     /// destination the caller must also check its read permission, then use
     /// [`PendingLocations::approved`] for guarded coordinate validation.
