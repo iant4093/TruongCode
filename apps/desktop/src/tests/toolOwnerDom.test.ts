@@ -1,0 +1,101 @@
+// @vitest-environment jsdom
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { App } from '../App';
+import {
+  assistantMessage, MESSAGE_ID, MESSAGE_ID_2, snapshot, toolCallPart, toolMessage, toolResultPart, userMessage,
+} from './fixtures';
+
+const invoke = vi.hoisted(() => vi.fn());
+vi.mock('@tauri-apps/api/core', () => ({ invoke }));
+vi.mock('@tauri-apps/api/app', () => ({ getVersion: async () => '1.0.0' }));
+vi.mock('@tauri-apps/api/event', () => ({ listen: async () => () => {} }));
+
+let host: HTMLDivElement;
+let root: Root;
+const scroll = Element.prototype.scrollIntoView;
+const scrollTo = Element.prototype.scrollTo;
+const repeated = 'reused-call';
+function pair(message_id: string, result_id: string, value: string) {
+  const diff = `--- a/${value}.ts\n+++ b/${value}.ts\n@@ -1 +1 @@\n-before\n+saved-${value}\n`;
+  return [
+    assistantMessage(message_id, [toolCallPart(repeated, 'write', { path: 'suggested.ts' })]),
+    { ...toolMessage(result_id, [toolResultPart(repeated, 'write', `wrote ${value}`)]),
+      tool_changes: [{ message_id, result_id, call_id: repeated, name: 'write', diff }] },
+  ];
+}
+
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
+  vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+  Element.prototype.scrollIntoView = vi.fn();
+  Element.prototype.scrollTo = vi.fn();
+  localStorage.clear();
+  host = document.createElement('div');
+  document.body.append(host);
+  root = createRoot(host);
+});
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+  expect(JSON.stringify(localStorage)).not.toMatch(/saved-(first|second)/);
+  localStorage.clear();
+  Element.prototype.scrollIntoView = scroll;
+  Element.prototype.scrollTo = scrollTo;
+  vi.unstubAllGlobals();
+  expect(invoke.mock.calls.filter(([name]) => ['read_workspace_file', 'send_prompt', 'load_session',
+    'fork_session', 'get_session_review', 'open_session_anywhere'].includes(name))).toEqual([]);
+});
+
+function buttons(selector: string) {
+  return [...host.querySelectorAll<HTMLButtonElement>(selector)];
+}
+async function activate(selector: string, index = 0) {
+  const button = buttons(selector)[index];
+  expect(button).toBeDefined();
+  await act(async () => { button.click(); });
+  await act(async () => { await vi.dynamicImportSettled(); });
+}
+const diffText = () => host.querySelector('.inspector-tool .inspector-panel')?.textContent;
+const pressed = () => buttons('.tool-step-main').map((button) => button.getAttribute('aria-pressed'));
+
+it.each([false, true])('routes diff and inspector tabs across repeated IDs in separate prompts (%s)', async (separate) => {
+  const boot = snapshot({ messages: [
+    userMessage('e1000000-1111-4111-8111-111111111111', 'Please update the code'),
+    ...pair(MESSAGE_ID, 'c1000000-1111-4111-8111-111111111111', 'first'),
+    ...(separate ? [userMessage('e2000000-1111-4111-8111-111111111111', 'One more')] : []),
+    ...pair(MESSAGE_ID_2, 'd1000000-1111-4111-8111-111111111111', 'second'),
+  ] });
+  invoke.mockReset().mockImplementation(async (name) => {
+    switch (name) {
+      case 'bootstrap': return boot;
+      case 'get_home_overview': return { workspace_path: boot.workspace_path, projects: [], sessions: boot.sessions };
+      case 'get_session_archives': return {};
+      case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
+      case 'list_projects': case 'search_workspace_files': case 'list_empty_sessions': case 'prune_empty_sessions':
+      case 'pending_questions': case 'pending_secret_requests': return [];
+      case 'cancel_workspace_file_search': return null;
+      default: throw new Error('Unexpected native command ' + name);
+    }
+  });
+  await act(async () => { root.render(createElement(App)); });
+  await act(async () => { await vi.dynamicImportSettled(); });
+  expect(buttons('.tool-view-diff')).toHaveLength(separate ? 2 : 1);
+  if (!separate) expect(buttons('.tool-view-file')).toHaveLength(0);
+  await activate('.tool-view-diff', separate ? 1 : 0);
+  expect(diffText()).toContain('saved-second');
+  expect(diffText()).not.toContain('saved-first');
+  for (const [index] of buttons('.tool-summary-toggle').entries()) await activate('.tool-summary-toggle', index);
+  expect(pressed()).toEqual(['false', 'true']);
+  if (!separate) expect(buttons('.tool-open-file')).toHaveLength(0);
+  await activate('.tool-step-main');
+  expect(pressed()).toEqual(['true', 'false']);
+  expect(diffText()).toContain('saved-first');
+  await activate('.inspector-tabs button', 1);
+  expect(diffText()).toContain('wrote first');
+  await activate('.tool-step-main', 1);
+  expect(pressed()).toEqual(['false', 'true']);
+  expect(diffText()).toContain('saved-second');
+});

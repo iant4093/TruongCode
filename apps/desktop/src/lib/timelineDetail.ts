@@ -96,7 +96,7 @@ export function presentTimeline(
   turn: TurnView,
   feed: readonly TurnFeedItem[],
   settings: TimelineDetail,
-  selected: string | null,
+  selected: string | ToolStepView | null,
   views: readonly McpAppLink[] | undefined,
   reveal: boolean,
   finding: boolean,
@@ -133,7 +133,7 @@ export function presentTimeline(
       let placement = toolPlacement(tool, settings);
       if (placement === 'hidden') {
         const protectedRow = !settled || tool.status !== 'completed' || tool.isError ||
-          tool.truncated || tool.images.length > 0 || tool.callId === selected ||
+          tool.truncated || tool.images.length > 0 || tool === selected || tool.callId === selected ||
           views?.some(view => view.call_id === tool.callId && view.message_id === tool.messageId);
         if (!protectedRow) {
           hidden++;

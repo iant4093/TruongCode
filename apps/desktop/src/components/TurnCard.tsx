@@ -57,7 +57,7 @@ import {
   type QuoteDraft,
 } from '../lib/messageQuotes';
 import { quoteMessageZone, resolveQuoteSelection } from '../lib/messageQuotesDom';
-import type { TurnRequest, TurnView } from '../lib/ledger';
+import type { ToolStepView, TurnRequest, TurnView } from '../lib/ledger';
 import type { DraftAction } from '../lib/requestDraft';
 import { turnCopyText, turnFeed } from '../lib/ledger';
 import { COMPACT, presentTimeline, type TimelineDetail } from '../lib/timelineDetail';
@@ -313,7 +313,8 @@ export interface SessionChipMenu {
 function TurnCardImpl({
   turn,
   appViews,
-  selectedCallId,
+  selectedCallId = null,
+  selectedTool,
   onSelectTool,
   onForkHere,
   onUndoHere,
@@ -335,8 +336,9 @@ function TurnCardImpl({
 }: {
   turn: TurnView;
   appViews?: readonly McpAppLink[];
-  selectedCallId: string | null;
-  onSelectTool: (callId: string) => void;
+  selectedCallId?: string | null;
+  selectedTool?: ToolStepView;
+  onSelectTool: (callId: string, tool: ToolStepView) => void;
   /** T36: fork the conversation through the end of this turn into a new session. */
   onForkHere: (messageId: string) => void;
   onUndoHere?: (messageId: string) => void;
@@ -369,8 +371,8 @@ function TurnCardImpl({
   const feed = useMemo(() => turnFeed(turn), [turn]);
   const [reveal, setReveal] = useState(false);
   const activity = useMemo(() => presentTimeline(
-    turn, feed, detail, selectedCallId, appViews, reveal, revealPrompts || navigationTarget,
-  ), [turn, feed, detail, selectedCallId, appViews, reveal, revealPrompts, navigationTarget]);
+    turn, feed, detail, selectedTool ?? selectedCallId, appViews, reveal, revealPrompts || navigationTarget,
+  ), [turn, feed, detail, selectedTool, selectedCallId, appViews, reveal, revealPrompts, navigationTarget]);
   const selectPrompt = useRef<(() => void) | null>(null);
   // T46 source anchors recorded with a quote: the request message for user
   // quotes, the last visible assistant message for assistant quotes (never the
@@ -804,6 +806,7 @@ function TurnCardImpl({
                     appViews={appViews}
                     navigation={navigation}
                     selectedCallId={selectedCallId}
+                    selectedTool={selectedTool}
                     onSelectTool={onSelectTool}
                   />
                 ),

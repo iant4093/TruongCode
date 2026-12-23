@@ -207,7 +207,7 @@ function compactionSummariesOf(messages: readonly MessageDto[]): Set<string> {
 
 /** A live `TurnView`-shaped view of the hidden running session. */
 export interface LiveRunningView extends Pick<WorkbenchState,
-  'activeSessionId' | 'activeSession' | 'workspacePath' | 'busy' | 'todoInfo'> {
+  'activeSessionId' | 'activeSession' | 'workspacePath' | 'busy' | 'todoInfo' | 'selectedToolOwner'> {
   turns: readonly TurnView[];
   streamingTurnId: string | null;
   todos: readonly TodoItem[];
@@ -309,12 +309,18 @@ function indexLiveTurns(
 function indexToolCalls(persisted: readonly TurnView[], live: readonly TurnView[]) {
   const repeated = new Set<string>();
   const seen = new Set<string>();
+  const owners = new Map<string, string>();
   for (const turns of [persisted, live]) {
     seen.clear();
     for (const turn of turns) {
       for (const tool of turn.tools) {
         if (seen.has(tool.callId)) repeated.add(tool.callId);
         seen.add(tool.callId);
+        if (turn.request?.id) {
+          const owner = owners.get(tool.callId);
+          if (owner && owner !== turn.request.id) repeated.add(tool.callId);
+          owners.set(tool.callId, turn.request.id);
+        }
       }
     }
   }
@@ -330,8 +336,8 @@ function indexToolCalls(persisted: readonly TurnView[], live: readonly TurnView[
  *  * persisted blocks/tools/request stay authoritative (real message ids,
  *    images, tool results), while live-only blocks (the in-flight assistant
  *    message that is not persisted yet) and live-only tools are appended;
- *  * live diff text, measured duration and tool status/notice/usage are
- *    overlaid onto persisted tools/turns (they are not persisted);
+ *  * live timing, status and legacy diff text can fill in missing details.
+ *    A saved change check always takes precedence over the cache;
  *  * status and stop notices come from the live view so a background
  *    finish/cancel/error keeps its outcome when the user opens the session;
  *  * `steerPending` is preserved for optimistic steers that were not injected.
@@ -364,11 +370,15 @@ function mergeTurn(
   let tools = persisted.tools;
   if (live.tools.length) {
     const liveTools = new Map(live.tools.map((tool) => [calls.key(tool), tool]));
+    const checked = new Set<string>();
     for (let i = 0; i < persisted.tools.length; i++) {
       const tool = persisted.tools[i];
+      if (tool.changeChecked) checked.add(tool.callId);
       const current = liveTools.get(calls.key(tool));
-      if (!current) continue;
-      const diff = current.diff ?? tool.diff;
+      if (!current || current.name !== tool.name ||
+          (current.resultId && (current.resultId !== tool.resultId || current.messageId !== tool.messageId)) ||
+          (live.request?.id && persisted.request?.id && live.request.id !== persisted.request.id)) continue;
+      const diff = tool.changeChecked || current.changeChecked ? tool.diff : current.diff ?? tool.diff;
       const durationMs = current.durationMs ?? tool.durationMs;
       const startedAt = current.startedAt ?? tool.startedAt;
       const finishedAt = current.finishedAt ?? tool.finishedAt;
@@ -378,7 +388,7 @@ function mergeTurn(
       tools[i] = { ...tool, diff, durationMs, startedAt, finishedAt };
     }
     for (const tool of live.tools) {
-      if (calls.saved.has(calls.key(tool))) continue;
+      if (tool.changeChecked || calls.saved.has(calls.key(tool)) || checked.has(tool.callId)) continue;
       if (tools === persisted.tools) tools = tools.slice();
       tools.push({ ...tool, seq: sequence++ });
     }
@@ -461,7 +471,10 @@ export function mergeLiveTurns(
     if (usedLive[index]) continue;
     const liveTurn = live.turns[index];
     if (liveTurn.id === live.streamingTurnId) streamingTurnId = liveTurn.id;
-    turns.push(liveTurn);
+    // A removed history row has no authority on this new snapshot.
+    const tools = liveTurn.tools.filter((tool) => !tool.changeChecked &&
+      (!tool.messageId || !persistedMessageIds.has(tool.messageId)));
+    turns.push(tools.length === liveTurn.tools.length ? liveTurn : { ...liveTurn, tools });
   }
 
   if (live.streamingTurnId !== null && streamingTurnId === null) {
@@ -483,6 +496,9 @@ export function overlayLiveSessionExtras(
   board: WorkbenchState,
   live: LiveRunningView,
 ): WorkbenchState {
+  if (!board.activeSession || board.activeSessionId !== live.activeSessionId ||
+      board.activeSession.created_at !== live.activeSession?.created_at ||
+      board.workspacePath !== live.workspacePath) return board;
   return {
     ...board,
     ...reconcileTodos(board, board, live),
@@ -490,5 +506,6 @@ export function overlayLiveSessionExtras(
     alerts: [...live.alerts],
     ledgerNotices: [...live.ledgerNotices],
     selectedToolCallId: live.selectedToolCallId,
+    selectedToolOwner: live.selectedToolOwner,
   };
 }

@@ -269,6 +269,25 @@ pub struct MessageDto {
     // DTO. Part offsets are in public order, after removing provider replay.
     #[serde(skip)]
     previews: Option<std::collections::BTreeMap<usize, RecordingPreview>>,
+    // Result envelopes only. A missing field is a transfer or a legacy
+    // payload. An empty array explicitly withholds all earlier live diffs.
+    #[serde(skip)]
+    tool_changes: Option<Vec<ToolChangeDto>>,
+}
+
+#[derive(Clone, PartialEq, Serialize)]
+struct ToolChangeDto {
+    message_id: Uuid,
+    result_id: Uuid,
+    call_id: String,
+    name: String,
+    diff: String,
+}
+
+impl std::fmt::Debug for ToolChangeDto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToolChangeDto").finish_non_exhaustive()
+    }
 }
 
 impl From<&Message> for MessageDto {
@@ -279,6 +298,7 @@ impl From<&Message> for MessageDto {
             role: message.role,
             parts: message.public_parts().cloned().collect(),
             created_at: message.created_at,
+            tool_changes: None,
             previews: None,
         }
     }
@@ -329,6 +349,28 @@ impl RecordingPreview {
 }
 
 impl MessageDto {
+    pub(crate) fn display_changes(
+        &mut self,
+        changes: Vec<opencode_storage::repository::SavedToolChange>,
+    ) {
+        if self.role != Role::Tool {
+            return;
+        }
+        self.tool_changes = Some(
+            changes
+                .into_iter()
+                .filter(|change| change.result_id == self.id)
+                .map(|change| ToolChangeDto {
+                    message_id: change.message_id,
+                    result_id: change.result_id,
+                    call_id: change.call_id,
+                    name: change.name,
+                    diff: change.diff,
+                })
+                .collect(),
+        );
+    }
+
     /// Ordinary history carries a proof for explicit Restore Draft, never
     /// a copy of the recording. Only transfer and restore call From directly.
     pub(crate) fn history(message: &Message) -> Self {
@@ -369,6 +411,7 @@ impl MessageDto {
             role: message.role,
             parts,
             created_at: message.created_at,
+            tool_changes: None,
             previews: (!previews.is_empty()).then_some(previews),
         }
     }
@@ -396,7 +439,11 @@ impl Serialize for MessageDto {
                 parts.end()
             }
         }
-        let mut row = serializer.serialize_struct("MessageDto", 5)?;
+        let mut row = serializer
+            .serialize_struct("MessageDto", 5 + usize::from(self.tool_changes.is_some()))?;
+        if let Some(changes) = &self.tool_changes {
+            row.serialize_field("tool_changes", changes)?;
+        }
         row.serialize_field("id", &self.id)?;
         row.serialize_field("session_id", &self.session_id)?;
         row.serialize_field("role", &self.role)?;
@@ -410,7 +457,10 @@ fn serialize_transfer<S: serde::Serializer>(
     messages: &[MessageDto],
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    if messages.iter().any(|message| message.previews.is_some()) {
+    if messages
+        .iter()
+        .any(|message| message.previews.is_some() || message.tool_changes.is_some())
+    {
         return Err(serde::ser::Error::custom(
             "A display preview cannot be exported as a session.",
         ));

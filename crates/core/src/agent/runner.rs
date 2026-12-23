@@ -1523,6 +1523,39 @@ impl AgentRunner {
         Ok(())
     }
 
+    fn save_step_results(
+        &self,
+        assistant: Option<&Message>,
+        result: &Message,
+        outcomes: &[super::dispatch::CallOutcome],
+    ) -> Result<(), AgentError> {
+        let Some(assistant) = assistant else {
+            return self.save_turn_message(result);
+        };
+        let changes: Vec<_> = outcomes
+            .iter()
+            .enumerate()
+            .filter(|(_, outcome)| {
+                !outcome.is_error
+                    && !outcome.truncated
+                    && !outcome.cancelled
+                    && matches!(outcome.name.as_str(), "write" | "edit" | "apply_patch")
+            })
+            .filter_map(|(index, outcome)| {
+                let diff = outcome.diff.as_deref()?;
+                (!diff.is_empty()).then_some((index, diff))
+            })
+            .collect();
+        if changes.is_empty() {
+            return self.save_turn_message(result);
+        }
+        self.config
+            .store
+            .save_tool_message(assistant, result, &changes)?;
+        self.observe_saved(result);
+        Ok(())
+    }
+
     /// Run one text turn on an explicitly reviewed conversation.
     ///
     /// After loading the replay, invoke the caller's compare-and-append
@@ -2552,7 +2585,9 @@ impl AgentRunner {
                         .collect();
                     let tool_message =
                         Message::new(session_id, Role::Tool, result_parts, now_millis());
-                    if let Err(error) = self.save_turn_message(&tool_message) {
+                    if let Err(error) =
+                        self.save_step_results(last_assistant.as_ref(), &tool_message, &outcomes)
+                    {
                         return Err(self.abort_turn(steps, error));
                     }
                     for outcome in &outcomes {

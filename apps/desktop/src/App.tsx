@@ -505,8 +505,7 @@ import {
   countDiagnostics,
   currentPermission,
   totalUsage,
-  turnHasTool,
-  turnSelectedCallId,
+  type ToolStepView,
 } from './lib/ledger';
 import {
   describeError,
@@ -633,7 +632,8 @@ import {
 } from './lib/secretPromptReview';
 import { AttachmentFindKeymap } from './components/AttachmentFind';
 import { stepFindIndex } from './lib/find';
-import { createTranscriptScanner, type FindOverlayRect, type FindPreview } from './lib/findDom';
+import { createTranscriptScanner, type FindOverlayRect, type FindPoint, type FindPreview } from './lib/findDom';
+import { captureFindPosition, restoreFindPosition, type FindPosition } from './lib/findPosition';
 import {
   HARD_MAX_OPEN_TABS,
   MAX_CLOSED_TABS,
@@ -982,6 +982,7 @@ import {
   rollbackOptimisticTurn,
   runningSessionIdsOf,
   selectTool,
+  followToolDiff,
   selectedTool,
   setCancelling,
   setMode,
@@ -1394,6 +1395,8 @@ interface AppState {
   /** Only the typed query and target. Fresh visibility is required on return. */
   quickMatch?: SearchTarget;
   findIndex: number;
+  /** An explicit step can reselect the same (or only) match after scrolling. */
+  findVisit: number;
   findTotal: number;
   findRects: FindOverlayRect[];
   findPreviewRows: FindPreview[];
@@ -2201,6 +2204,7 @@ function initialAppState(): AppState {
     findOpen: false,
     findQuery: '',
     findIndex: 0,
+    findVisit: 0,
     findTotal: 0,
     findRects: [],
     findPreviewRows: [],
@@ -2676,6 +2680,16 @@ export function App() {
       next = {
         ...next, findOpen: false, findQuery: '', findMessage: undefined, findIndex: 0, findTotal: 0, findRects: [], findPreviewRows: [],
       };
+    }
+    if (!next.findOpen || promptOwnerChanged) findCursor.current = null;
+    // Opening and closing Find reveals/refolds prompts synchronously.
+    // Capture before React changes those nodes, including palette opens.
+    if (promptOwnerChanged || next.view !== 'workbench' || next.pendingSessionId || next.workspaceBusy ||
+        next.navigating || next.findMessage || previous.findMessage) {
+      pendingFindPosition.current = null;
+    } else if (previous.findOpen !== next.findOpen) {
+      const hit = previous.findRects.find((rect) => rect.index === previous.findIndex);
+      pendingFindPosition.current = captureFindPosition(scrollerRef.current, previous.followLatest, hit);
     }
     if (next.quickMatch && (changedOwner || (!next.findOpen && !(next.paletteOpen && next.paletteMode === 'quick')))) {
       next = { ...next, quickMatch: undefined };
@@ -3406,6 +3420,8 @@ export function App() {
   const focusReturnTicket = useRef(0);
   useLayoutEffect(() => () => { focusReturnTicket.current += 1; }, []);
   const findReturnFocusRef = useRef<HTMLElement | null>(null);
+  const pendingFindPosition = useRef<FindPosition | null>(null);
+  const findCursor = useRef<{ anchor: boolean; previous?: FindPoint } | null>(null);
   const quickOpenReturnFocusRef = useRef<HTMLElement | null>(null);
   const fileViewerReturnFocusRef = useRef<HTMLElement | null>(null);
   const panelOrigins = useRef<Partial<Record<Panel, PanelOrigin>>>({});
@@ -7354,9 +7370,10 @@ export function App() {
     if (sessionId === null) return board;
     const hidden = hiddenRunningRef.current.get(sessionId);
     if (hidden === undefined) return board;
-    if (hidden.workspacePath !== board.workspacePath) {
-      // The cache belongs to another workspace's runtime; it can never be
-      // reconciled with this board.
+    if (hidden.workspacePath !== board.workspacePath ||
+        (hidden.board.activeSession && (hidden.board.activeSession.id !== sessionId ||
+          hidden.board.activeSession.created_at !== board.activeSession?.created_at))) {
+      // Never merge a cached step into a moved or replaced chat.
       hiddenRunningRef.current.delete(sessionId);
       return board;
     }
@@ -8153,18 +8170,11 @@ export function App() {
       }
     }
 
-    if (
-      event.type === 'tool_call_completed' &&
-      event.diff &&
-      event.diff.trim().length > 0 &&
-      // Ignore stale/child-session events that never reached the visible
-      // transcript: only follow a diff that actually belongs to this board.
-      turnHasTool(nextBoard.turns, event.call_id)
-    ) {
+    if (event.type === 'tool_call_completed' && nextBoard !== ref.current.board) {
       // Follow the newest completed diff in state so opening the inspector
       // (icon or View diff) always lands on it. The drawer itself is never
       // auto-opened — an inspector the user opened keeps following new diffs.
-      nextBoard = selectTool(nextBoard, event.call_id);
+      nextBoard = followToolDiff(nextBoard, event);
     }
 
     update((s) => ({
@@ -14245,14 +14255,19 @@ export function App() {
   }
 
   function handleFindQuery(query: string) {
-    update((s) => !s.findOpen || s.findQuery === query ? s : {
+    const cur = ref.current;
+    if (!cur.findOpen || cur.findQuery === query) return;
+    // A new query can choose a visible hit once. A layout change, stream
+    // event or tab transition cannot request a new anchor on its own.
+    findCursor.current = { anchor: true, previous: findCursor.current?.previous };
+    update((s) => ({
       ...s, findQuery: query, findMessage: undefined, findIndex: 0, findTotal: 0, findRects: [], findPreviewRows: [],
-    });
+    }));
   }
 
   function pickFindPreview(row: FindPreview) {
     update((s) => s.findOpen && s.preferences.findPreviews && s.findPreviewRows.includes(row)
-      ? { ...s, findIndex: row.index } : s);
+      ? { ...s, findIndex: row.index, findVisit: s.findVisit + 1 } : s);
   }
 
   function stepFind(delta: 1 | -1) {
@@ -14260,7 +14275,7 @@ export function App() {
     if (!cur.findOpen || cur.findTotal <= 0) return;
     const next = stepFindIndex(cur.findIndex, cur.findTotal, delta);
     if (next < 0) return;
-    update((s) => (s.findOpen ? { ...s, findIndex: next } : s));
+    update((s) => (s.findOpen ? { ...s, findIndex: next, findVisit: s.findVisit + 1 } : s));
   }
 
   function editingSourceComment(): boolean {
@@ -15940,11 +15955,12 @@ export function App() {
   // Inspector tab (switching the dock if another tab was active). The
   // selection is kept when the dock closes, so reopening the Inspector always
   // shows the newest diff the user was looking at.
-  const handleSelectTool = useCallback((callId: string) => {
+  const handleSelectTool = useCallback((callId: string, tool: ToolStepView) => {
+    if (tool.callId !== callId || !ref.current.board.turns.some((turn) => turn.tools.includes(tool))) return;
     rememberPanel('dock');
     update((s) => ({
       ...s,
-      board: selectTool(s.board, callId),
+      board: selectTool(s.board, callId, tool),
       planJump: undefined,
       workspaceDock: openWorkspaceDockTab(s.workspaceDock, 'inspector'),
     }));
@@ -19814,6 +19830,17 @@ export function App() {
     [],
   );
 
+  useLayoutEffect(() => {
+    const position = pendingFindPosition.current;
+    pendingFindPosition.current = null;
+    if (!position || ref.current.findOpen !== state.findOpen || state.findMessage) return;
+    if (!restoreFindPosition(scrollerRef.current, position)) return;
+    if (promptCursor.current?.turnId === position.turnId) {
+      promptCursor.current = { ...promptCursor.current, scrollTop: position.scroller.scrollTop };
+    }
+    handleScroll();
+  }, [state.findOpen, state.findMessage, handleScroll]);
+
   // T17: when find opens, focus (and select on mod+f) the compact input.
   useEffect(() => {
     if (state.findOpen) {
@@ -19840,13 +19867,15 @@ export function App() {
   );
   // A result can be hundreds of screens away. Land on its first
   // highlight directly, then keep normal Find navigation and motion.
-  const searchArrival = useRef<FindOverlayRect[] | null>(null);
+  const searchArrival = useRef<{ rects: FindOverlayRect[]; visible: boolean } | null>(null);
   const navigateFind = useRef<(() => void) | null>(null);
   const hasTranscript = turns.length > 0 || workerParent !== null;
   useLayoutEffect(() => {
     const content = scrollContentRef.current;
     const scroller = scrollerRef.current;
     if (!findScan || !content || !scroller) {
+      findCursor.current = null;
+      searchArrival.current = null;
       if (state.findOpen && state.findTotal) {
         update((s) => ({ ...s, findTotal: 0, findIndex: 0, findRects: [], findPreviewRows: [] }));
       }
@@ -19867,7 +19896,7 @@ export function App() {
         frame = 0;
       }
       const scan = findScan(content, scroller, cur.findIndex, cur.preferences.findPreviews,
-        reuse ? 'navigate' : 'refresh', cur.findMessage);
+        reuse ? 'navigate' : 'refresh', cur.findMessage, findCursor.current ?? { anchor: false });
       if (cur.findMessage && scan.targetIndex === undefined) {
         // The stored text can be a hidden Markdown URL or no longer
         // rendered. Never substitute another message matching the query.
@@ -19875,8 +19904,10 @@ export function App() {
         if (cur.quickMatch) pushToast('info', 'The matching text is not visible in this chat.');
         return;
       }
-      searchArrival.current = cur.findMessage ? scan.rects : null;
-      measured = scan.targetIndex ?? Math.max(0, Math.min(scan.total - 1, cur.findIndex));
+      findCursor.current = { anchor: false, previous: scan.point };
+      searchArrival.current = cur.findMessage || scan.anchor?.visible
+        ? { rects: scan.rects, visible: !!scan.anchor?.visible } : null;
+      measured = scan.targetIndex ?? scan.anchor?.index ?? Math.max(0, Math.min(scan.total - 1, cur.findIndex));
       update((s) => ({
         ...s, findMessage: undefined, findTotal: scan.total, findRects: scan.rects, findPreviewRows: scan.previews,
         findIndex: measured,
@@ -19911,7 +19942,9 @@ export function App() {
   useLayoutEffect(() => { navigateFind.current?.(); }, [state.findIndex]);
 
   // Bring the active match into view (centered in the transcript scroller).
-  const centeredFind = useRef<string | null>(null);
+  const centeredFind = useRef<{
+    query: string; index: number; visit: number; center: number; height: number;
+  } | null>(null);
   useEffect(() => {
     if (!state.findOpen || state.findTotal === 0 || state.findQuery.trim().length === 0) {
       centeredFind.current = null;
@@ -19921,16 +19954,19 @@ export function App() {
     if (!scroller) return;
     const current = state.findRects.find((rect) => rect.index === state.findIndex);
     if (!current) return;
-    const targetKey = JSON.stringify([state.findQuery, state.findIndex, current.top, current.height, scroller.clientHeight]);
-    if (centeredFind.current === targetKey) return;
-    centeredFind.current = targetKey;
-    const arriving = searchArrival.current === state.findRects;
-    searchArrival.current = null;
-    const max = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-    const target = Math.min(
-      max,
-      Math.max(0, current.top + current.height / 2 - scroller.clientHeight / 2),
-    );
+    const arriving = searchArrival.current?.rects === state.findRects ? searchArrival.current : null;
+    if (arriving) searchArrival.current = null;
+    const prior = centeredFind.current;
+    const center = current.top + current.height / 2;
+    const height = scroller.clientHeight;
+    // Re-measurements after a scroll can differ by a CSS pixel at zoom.
+    // Do not snap back when the reader has moved away from the result.
+    if (!arriving && prior && prior.query === state.findQuery && prior.index === state.findIndex &&
+        prior.visit === state.findVisit && prior.height === height && Math.abs(prior.center - center) < 1.5) return;
+    centeredFind.current = { query: state.findQuery, index: state.findIndex, visit: state.findVisit, center, height };
+    if (arriving?.visible) return;
+    const max = Math.max(0, scroller.scrollHeight - height);
+    const target = Math.min(max, Math.max(0, center - height / 2));
     const reduce =
       state.preferences.reduceMotion === 'on' ||
       (state.preferences.reduceMotion === 'system' &&
@@ -19944,6 +19980,7 @@ export function App() {
   }, [
     state.findOpen,
     state.findIndex,
+    state.findVisit,
     state.findTotal,
     state.findRects,
     state.findQuery,
@@ -21598,7 +21635,7 @@ export function App() {
                           appViews={previewTurn === turn ? appViews : undefined}
                           navigationTarget={state.messageNavAnnouncement?.sessionId === board.activeSessionId &&
                             state.messageNavAnnouncement?.turnId === turn.id}
-                          selectedCallId={turnSelectedCallId(turn, board.selectedToolCallId)}
+                          selectedTool={toolSelected && turn.tools.includes(toolSelected) ? toolSelected : undefined}
                           onSelectTool={handleSelectTool}
                           onForkHere={handleForkHere}
                           onUndoHere={handleUndoHere}

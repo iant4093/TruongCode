@@ -56,6 +56,7 @@ mod session_delete;
 mod session_delete_tests;
 mod steering;
 mod timeline_projection;
+mod tool_changes;
 mod tool_exchange;
 mod worker_tree;
 mod workers;
@@ -66,9 +67,11 @@ pub use goals::SessionGoal;
 pub use move_session::SessionMoveReview;
 pub use recording_export::SessionExportHistory;
 pub use request_draft::ReviewedRequest;
+pub use runner_store::ChangeGuard;
 pub use search_projection::{RecordingSearch, SearchBudget, SearchField};
 pub use session_delete::{DeleteReplacement, SessionDeleteReview};
 pub use timeline_projection::TimelineProjection;
+pub use tool_changes::{SavedChangeKey, SavedToolChange};
 pub use workers::{WorkerInventory, WorkerRecord};
 
 // Read-modify-write transactions reserve the writer slot before their
@@ -229,6 +232,7 @@ impl SqliteRepository {
         crate::closed_windows::ensure_table(&connection)?;
         crate::fork_origin::ensure_table(&connection)?;
         crate::output_cache::ensure_table(&connection)?;
+        tool_changes::ensure_table(&connection)?;
         crate::child_threads::ensure_table(&connection)?;
         crate::working_directory::ensure_table(&mut connection)?;
         goals::ensure_table(&connection)?;

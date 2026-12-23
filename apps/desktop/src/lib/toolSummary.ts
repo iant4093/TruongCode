@@ -124,13 +124,17 @@ function progressLabel(tool: ToolStepView, name: string): string {
 
 /** Newest call in the group that produced a diff, or null when none did. */
 export function newestDiffCallId(tools: readonly ToolStepView[]): string | null {
-  let found: string | null = null;
-  for (const tool of tools) {
+  return newestDiffTool(tools)?.callId ?? null;
+}
+
+export function newestDiffTool(tools: readonly ToolStepView[]): ToolStepView | null {
+  for (let i = tools.length - 1; i >= 0; i--) {
+    const tool = tools[i];
     if (tool.diff !== null && tool.diff.trim().length > 0) {
-      found = tool.callId;
+      return tool;
     }
   }
-  return found;
+  return null;
 }
 
 /**

@@ -6296,6 +6296,67 @@ fn mini_pty_diff_file_navigation_keeps_clicks_and_filter_results_private() {
 }
 
 #[test]
+fn terminal_shell_cannot_outlive_a_project_policy_change_during_approval() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--no-replay"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait(if mini {
+            "Scrollback on"
+        } else {
+            "RECENT_REPLY"
+        });
+        term.send(b"!echo PRIVATE_LOCAL > stale-test.txt\r");
+        term.wait("permission required");
+        term.wait("Full screen");
+        term.wait("\x1b[?25l");
+        let project = root.path().join("project");
+        let path = project.join("opencode.toml");
+        let original = fs::read_to_string(&path).unwrap();
+        assert!(original.ends_with("read=\"ask\"\n"));
+        fs::write(&path, format!("{original}shell=\"deny\"\n")).unwrap();
+        term.send(b"y");
+        term.wait("denied");
+        term.resize(33, 124);
+        term.wait("Shell permission denied.");
+        if mini {
+            term.wait("F12");
+            term.send(b"\x1b");
+            term.wait(LEAVE);
+            term.wait("Mini   build   Ready   F12 transcript");
+            term.wait("Notice available   F12 to review   Ctrl+R sessions");
+            term.wait("Type to edit   / commands   F1 help   Ctrl+L clear");
+            term.send(F12);
+            term.wait(ENTER);
+            term.wait("Shell permission denied.");
+            term.wait_for_draft_frame("Ask or type / for commands");
+            term.resize(14, 46);
+            term.wait("Shell permission denied.");
+            term.wait_for_draft_frame("Ask or type / for commands");
+            term.send(F12);
+            term.wait(LEAVE);
+            term.wait("Notice available   Ctrl+R sessions");
+            term.wait("Type to edit  F1 help  Ctrl+L clear");
+        }
+        term.shutdown();
+        assert!(!project.join("stale-test.txt").exists());
+        let public = Pty::primary(&term.bytes);
+        for hidden in [
+            "PRIVATE_LOCAL",
+            "stale-test",
+            "permission required",
+            "Shell permission denied.",
+        ] {
+            assert!(!public.contains(hidden), "{mini}: {hidden}");
+        }
+    }
+}
+
+#[test]
 fn mini_pty_enlarges_shell_permission_without_printing_it_to_scrollback() {
     let root = tempfile::tempdir().unwrap();
     let mut term = Pty::launch(root.path(), "http://127.0.0.1:1", &["--no-replay"]);

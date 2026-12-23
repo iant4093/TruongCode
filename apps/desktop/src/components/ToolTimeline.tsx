@@ -12,7 +12,7 @@ import { timelineTargets, type PatchChange, type TimelineTargets } from '../lib/
 import { fileTargetLabel, type FileNavigation } from '../lib/fileNavigation';
 import { visibleToolRows, type ToolStepView } from '../lib/ledger';
 import type { Placement } from '../lib/timelineDetail';
-import { summarizeTools } from '../lib/toolSummary';
+import { newestDiffTool, summarizeTools } from '../lib/toolSummary';
 import { formatDuration, summarizeToolCall } from '../lib/format';
 import { ToolElapsed } from './ElapsedTime';
 import { ToolResultImageGrid } from './ToolResultImages';
@@ -43,6 +43,7 @@ export function ToolTimeline({
   placement = 'grouped',
   appViews,
   selectedCallId,
+  selectedTool,
   onSelectTool,
   navigation,
 }: {
@@ -52,7 +53,8 @@ export function ToolTimeline({
   placement?: Placement;
   appViews?: readonly McpAppLink[];
   selectedCallId: string | null;
-  onSelectTool: (callId: string) => void;
+  selectedTool?: ToolStepView;
+  onSelectTool: (callId: string, tool: ToolStepView) => void;
   navigation?: FileNavigation;
 }) {
   const listId = useId();
@@ -61,8 +63,7 @@ export function ToolTimeline({
   const [previews, setPreviews] = useState<Record<string, boolean>>({});
   const summary = summarizeTools(tools);
   const rows = visibleToolRows(tools);
-  const diffCallId = summary.diffCallId;
-  const latest = diffCallId === null ? null : rows.find((tool) => tool.callId === diffCallId) ?? null;
+  const latest = newestDiffTool(rows);
   const targets = useMemo(() => {
     const result = new Map<ToolStepView, TimelineTargets>();
     if (!navigation?.sessionId || (!open && !latest)) return result;
@@ -149,14 +150,15 @@ export function ToolTimeline({
             </span>
           )}
         </button>
-        {diffCallId !== null && (
+        {latest && (
           <button
+            key={JSON.stringify([latest.messageId, latest.resultId, latest.callId])}
             type="button"
             className="tool-view-diff"
             aria-label="View diff"
             aria-description={diffHint}
             title={diffHint}
-            onClick={() => onSelectTool(diffCallId)}
+            onClick={() => onSelectTool(latest.callId, latest)}
           >
             <GitCompare size={12} aria-hidden="true" />
             <span>View diff</span>
@@ -181,7 +183,7 @@ export function ToolTimeline({
           {rows.map((tool) => {
             const { file, change, choices } = targets.get(tool) ?? {};
             const callSummary = summarizeToolCall(tool.name, tool.arguments);
-            const selected = selectedCallId === tool.callId;
+            const selected = selectedTool ? selectedTool === tool : selectedCallId === tool.callId;
             const row = JSON.stringify([tool.messageId, tool.callId]);
             const previewOpen = previews[row] ?? placement === 'expanded';
             const app = views?.get(tool);
@@ -204,7 +206,7 @@ export function ToolTimeline({
                     type="button"
                     className="tool-step-main"
                     aria-pressed={selected}
-                    onClick={() => onSelectTool(tool.callId)}
+                    onClick={() => onSelectTool(tool.callId, tool)}
                     title="Open this tool call in the inspector"
                   >
                     <span className={`tool-status tool-status-${tool.status}`} aria-hidden="true">
@@ -331,7 +333,7 @@ export function ToolTimeline({
                             <button
                               type="button"
                               className="button button-quiet tool-preview-open"
-                              onClick={() => onSelectTool(tool.callId)}
+                              onClick={() => onSelectTool(tool.callId, tool)}
                             >
                               Open in inspector
                             </button>

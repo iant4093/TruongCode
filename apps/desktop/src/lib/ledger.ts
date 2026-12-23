@@ -116,6 +116,10 @@ export function normalizeToolResultImages(raw: unknown): ToolResultImage[] {
 export interface ToolStepView {
   callId: string;
   messageId: string | null;
+  /** Exact persisted tool message, once the result has been delivered. */
+  resultId?: string;
+  /** The latest native snapshot supplied an authoritative display policy. */
+  changeChecked?: boolean;
   name: string;
   arguments: unknown;
   argumentsText: string;
@@ -131,7 +135,7 @@ export interface ToolStepView {
    * text-only tools so existing snapshots keep their shape.
    */
   images: ToolResultImage[];
-  /** Unified diff from `tool_call_completed`, when the tool produced one. */
+  /** Native unified diff from completion or an approved local history row. */
   diff: string | null;
   durationMs: number | null;
   /** Local receipt time of `tool_call_started` (ms) for live duration. */
@@ -363,12 +367,14 @@ export function totalSteps(turns: readonly TurnView[]): number {
   return turns.reduce((sum, turn) => sum + turn.steps, 0);
 }
 
+type PreviousTool = ToolStepView & { previousRequestId?: string };
+
 /** Flat map of live tool data (`diff`, timing, output) for resync merging. */
 export function collectToolExtras(
   turns: readonly TurnView[],
   current?: readonly MessageDto[],
-): Map<string, ToolStepView> {
-  const map = new Map<string, ToolStepView>();
+): Map<string, PreviousTool> {
+  const map = new Map<string, PreviousTool>();
   const ambiguous = new Set<string>();
   let retained: Set<string> | undefined;
   for (const turn of turns) {
@@ -381,7 +387,10 @@ export function collectToolExtras(
       }
       if (!retained.has(turn.request.id)) continue;
     }
-    for (const tool of turn.tools) {
+    for (const row of turn.tools) {
+      // A request may survive while only its calls disappear. A later
+      // request cannot inherit those details through the rekey alias.
+      const tool = current && turn.request?.id ? { ...row, previousRequestId: turn.request.id } : row;
       const alias = toolKey(null, tool.callId);
       const previous = map.get(alias);
       if (previous && previous.messageId !== tool.messageId) {
@@ -426,6 +435,7 @@ export function turnStopNotice(
 }
 
 interface ToolResultInfo {
+  id: string;
   name: string;
   output: string;
   isError: boolean;
@@ -510,7 +520,11 @@ function upsertToolCallDraft(
     return existing;
   }
   const result = results.get(toolKey(messageId, part.call_id));
-  const previous = lookupPrevious(messageId, part.call_id);
+  const candidate = lookupPrevious(messageId, part.call_id);
+  // A live event may be rekeyed once as it becomes durable. An already
+  // stored result cannot lend its data to a different assistant or result.
+  const previous = candidate?.name === part.name && (!candidate.resultId ||
+    (candidate.resultId === result?.id && candidate.messageId === messageId)) ? candidate : undefined;
   const seq = turn.sequence;
   turn.sequence += 1;
   return appendToolDraft(turn, index, {
@@ -525,7 +539,8 @@ function upsertToolCallDraft(
     isError: result ? result.isError : (previous?.isError ?? false),
     truncated: result ? result.truncated : (previous?.truncated ?? false),
     images: result ? result.images : (previous?.images ?? []),
-    diff: previous?.diff ?? null,
+    diff: previous?.changeChecked ? null : previous?.diff ?? null,
+    ...(previous?.changeChecked && { changeChecked: true }),
     durationMs: previous?.durationMs ?? null,
     startedAt: previous?.startedAt ?? null,
     finishedAt: previous?.finishedAt ?? null,
@@ -536,12 +551,14 @@ function upsertToolCallDraft(
 function upsertToolResultDraft(
   turn: TurnView,
   index: DraftTools,
+  resultId: string,
   part: Extract<MessageDto['parts'][number], { type: 'tool_result' }>,
   lookupPrevious: (messageId: string | null, callId: string) => ToolStepView | undefined,
 ): void {
   if (isTimelineHiddenTool(part.name)) part = { ...part, output: '', images: [] };
   const existing = index.latest.get(part.call_id);
   if (existing) {
+    existing.resultId = resultId;
     existing.name = part.name || existing.name;
     existing.status = part.is_error ? 'error' : 'completed';
     existing.output = part.output;
@@ -551,12 +568,15 @@ function upsertToolResultDraft(
     existing.progress = '';
     return;
   }
-  const previous = lookupPrevious(null, part.call_id);
+  const candidate = lookupPrevious(null, part.call_id);
+  const previous = candidate?.name === part.name && (!candidate.resultId ||
+    (candidate.resultId === resultId && candidate.messageId === null)) ? candidate : undefined;
   const seq = turn.sequence;
   turn.sequence += 1;
   appendToolDraft(turn, index, {
     callId: part.call_id,
     messageId: previous?.messageId ?? null,
+    resultId,
     name: part.name,
     arguments: previous?.arguments ?? null,
     argumentsText: previous?.argumentsText ?? 'null',
@@ -566,7 +586,8 @@ function upsertToolResultDraft(
     isError: part.is_error,
     truncated: part.truncated,
     images: part.images !== undefined ? normalizeToolResultImages(part.images) : (previous?.images ?? []),
-    diff: previous?.diff ?? null,
+    diff: previous?.changeChecked ? null : previous?.diff ?? null,
+    ...(previous?.changeChecked && { changeChecked: true }),
     durationMs: previous?.durationMs ?? null,
     startedAt: previous?.startedAt ?? null,
     finishedAt: previous?.finishedAt ?? null,
@@ -585,22 +606,30 @@ function upsertToolResultDraft(
  */
 export function buildTurnsFromMessages(
   messages: readonly MessageDto[],
-  previousTools?: ReadonlyMap<string, ToolStepView>,
+  previousTools?: ReadonlyMap<string, PreviousTool>,
   foregroundShells?: readonly [string, string][],
 ): TurnView[] {
   const results = new Map<string, ToolResultInfo>();
   const owners = new Map<string, string>();
+  const seenCalls = new Set<string>();
   const reused = new Set<string>();
   for (const message of messages) {
+    // Orphan results in a later request cannot overwrite the result ID
+    // from the previous request. Reuse remains ambiguous across requests.
+    if (message.role === 'user' && message.parts.some((part) =>
+      (part.type === 'text' && part.text.length > 0) || part.type === 'document' ||
+      part.type === 'image' || part.type === 'recording')) owners.clear();
     for (const part of message.parts) {
       if (part.type === 'tool_call') {
         const owner = owners.get(part.call_id);
-        if (owner !== undefined && owner !== message.id) reused.add(part.call_id);
+        if (seenCalls.has(part.call_id) && owner !== message.id) reused.add(part.call_id);
+        seenCalls.add(part.call_id);
         owners.set(part.call_id, message.id);
       }
       if (part.type === 'tool_result') {
         const hidden = isTimelineHiddenTool(part.name);
         results.set(toolKey(owners.get(part.call_id) ?? null, part.call_id), {
+          id: message.id,
           name: part.name,
           output: hidden ? '' : part.output,
           isError: part.is_error,
@@ -616,12 +645,15 @@ export function buildTurnsFromMessages(
       return undefined;
     }
     const exact = messageId === null ? undefined : previousTools.get(toolKey(messageId, callId));
-    if (exact && exact.callId === callId && exact.messageId === messageId) return exact;
+    if (exact && exact.callId === callId && exact.messageId === messageId) {
+      return !exact.previousRequestId || exact.previousRequestId === current?.request?.id ? exact : undefined;
+    }
     // Retain live-only details when a single call was rekeyed on persistence.
     // A bare ID is ambiguous as soon as another step has used it.
     if (reused.has(callId)) return undefined;
     const fallback = previousTools.get(toolKey(null, callId)) ?? previousTools.get(callId);
-    return fallback?.callId === callId ? fallback : undefined;
+    return fallback?.callId === callId && (!fallback.previousRequestId ||
+      fallback.previousRequestId === current?.request?.id) ? fallback : undefined;
   };
 
   const foreground = foregroundShells?.length
@@ -723,7 +755,7 @@ export function buildTurnsFromMessages(
             break;
           }
           case 'tool_result':
-            upsertToolResultDraft(turn, tools, part, lookupPrevious);
+            upsertToolResultDraft(turn, tools, message.id, part, lookupPrevious);
             break;
           case 'compaction':
             appendBlockDraft(turn, { kind: 'compaction', summary: part.summary });
@@ -751,7 +783,7 @@ export function buildTurnsFromMessages(
       for (const part of message.parts) {
         switch (part.type) {
           case 'tool_result':
-            upsertToolResultDraft(turn, tools, part, lookupPrevious);
+            upsertToolResultDraft(turn, tools, message.id, part, lookupPrevious);
             break;
           case 'compaction':
             appendBlockDraft(turn, { kind: 'compaction', summary: part.summary });

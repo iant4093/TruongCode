@@ -1372,3 +1372,107 @@ async fn review_chat_in_mini_omits_hidden_fragments_media_background_and_input()
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn saved_change_requires_visible_call_and_current_permission_on_every_review() {
+    let provider = MockAnthropic::start_scripted(vec![
+        tool_use_sse(
+            "again",
+            "write",
+            &json!({"path":"notes.txt","content":"new note\n"}),
+        ),
+        text_sse("All done"),
+    ])
+    .await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config(
+        "[permissions]\nread = \"allow\"\nedit = \"allow\"\nglob = \"allow\"\n",
+    );
+    fixture.write_workspace_file("notes.txt", "unique prior text\n");
+    let mut host = test_host(&fixture).await;
+    let id = host.session_id;
+    submit_draft(&mut host, "Change notes").await;
+    next_turn(&mut host).await;
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("notes.txt")).unwrap(),
+        "new note\n"
+    );
+    assert!(!provider
+        .turn_requests()
+        .iter()
+        .any(|s| s.contains("-unique prior text")));
+    drop(host);
+
+    // A normal restart, an explicitly limited Mini and a Mini that never
+    // replayed the owning call must have separate review boundaries.
+    for (mini, visible) in [
+        (None, true),
+        (Some(2), true),
+        (Some(1), false),
+        (Some(0), false),
+    ] {
+        let mut options = fixture.options();
+        options.mini_replay = mini;
+        let runtime = Runtime::build(options.runtime_options()).await.unwrap();
+        let owner = runtime.repository.get_session(id).unwrap().unwrap();
+        let mut host = Host::open(runtime, options, Some(owner), None).unwrap();
+        assert!(!screen(&mut host).contains("unique prior text"));
+        assert!(host
+            .state
+            .transcript
+            .iter()
+            .all(|e| !matches!(e,crate::tui::state::TranscriptEntry::Tool(c) if c.diff.is_some())));
+        submit_draft(&mut host, "/diff").await;
+        let review = screen(&mut host);
+        assert_eq!(
+            panel(&host).files.len(),
+            usize::from(visible),
+            "mini={mini:?} {review}"
+        );
+        assert_eq!(
+            review.contains("unique prior text"),
+            visible,
+            "mini={mini:?} {review}"
+        );
+        assert_eq!(review.contains("Chat file changes"), visible);
+        if visible {
+            assert_eq!(panel(&host).files[0].source, "saved write");
+        }
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert!(!screen(&mut host).contains("unique prior text"));
+    }
+    let mut host = test_host(&fixture).await;
+    host.load_session(id).await;
+    assert_eq!(host.session_id, id);
+    submit_draft(&mut host, "/diff").await;
+    assert_eq!(panel(&host).files.len(), 1);
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    host.runtime
+        .repository
+        .set_session_archived(id, true)
+        .unwrap();
+    submit_draft(&mut host, "/diff").await;
+    assert!(panel(&host).files.is_empty());
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    host.runtime
+        .repository
+        .set_session_archived(id, false)
+        .unwrap();
+    submit_draft(&mut host, "/diff").await;
+    assert_eq!(panel(&host).files.len(), 1);
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    host.runtime
+        .repository
+        .upsert_approval(
+            &host.runtime.workspace_key,
+            PermissionAction::Read,
+            "notes.txt",
+            opencode_core::PermissionEffect::Deny,
+        )
+        .unwrap();
+    submit_draft(&mut host, "/diff").await;
+    assert!(panel(&host).files.is_empty());
+    assert!(!screen(&mut host).contains("unique prior text"));
+    assert_eq!(provider.turn_requests().len(), 2);
+    provider.shutdown();
+}

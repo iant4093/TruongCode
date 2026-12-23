@@ -686,6 +686,8 @@ export interface MessageDto {
   role: Role;
   parts: MessagePart[];
   created_at: number;
+  /** Desktop transcript only. An explicit empty list withholds saved diffs. */
+  tool_changes?: Array<{ message_id: string; result_id: string; call_id: string; name: string; diff: string }>;
 }
 
 /** Optional limits for this exact route. Missing fields leave legacy catalogs

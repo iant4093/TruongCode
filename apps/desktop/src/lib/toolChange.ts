@@ -3,6 +3,7 @@ import { parseUnifiedDiff, type DiffFile, type DiffHunkLine } from './diff';
 import { fileTarget, toolFileTarget, type FileTarget } from './fileNavigation';
 import type { ToolStepView } from './ledger';
 import { reviewAnchorKey } from './reviewComments';
+import { visibleWorkspacePath } from './visiblePath';
 
 export interface ToolChangeTarget {
   kind: 'change';
@@ -22,7 +23,7 @@ export interface ToolChangeRequest {
 }
 
 type ChangeTool = Pick<ToolStepView,
-  'name' | 'status' | 'isError' | 'truncated' | 'diff' | 'arguments' | 'output'>;
+  'name' | 'status' | 'isError' | 'truncated' | 'diff' | 'arguments' | 'output' | 'changeChecked'>;
 
 // The normal inspector tolerates incomplete patches. Navigation needs
 // canonical workspace paths and trustworthy, non-overlapping coordinates.
@@ -63,6 +64,52 @@ function verifiedFiles(diff: string, workspace: string): DiffFile[] | null {
   return files;
 }
 
+export function completeSavedChange(diff: string, workspace: string, name: string): boolean {
+  if (!diff.startsWith('--- ') || !diff.endsWith('\n')) return false;
+  // Compare the complete parsed layout with the approved input. Hunk
+  // contents can themselves resemble ---/+++ headers. Keep navigation's
+  // more conservative checks separate from this display-only validation.
+  const files = parseUnifiedDiff(diff);
+  if (!files.length || files.length > (name === 'apply_patch' ? 128 : 1)) return false;
+  const lines = diff.replace(/\r\n/g, '\n').split('\n');
+  let index = 0;
+  const seen = new Set<string>();
+  for (const file of files) {
+    const path = file.newPath ?? file.oldPath;
+    if (!path || seen.has(path) || !visibleWorkspacePath(workspace, path) ||
+        (file.newPath && file.oldPath && file.newPath !== file.oldPath) ||
+        lines[index++] !== '--- ' + (file.oldPath ? 'a/' + path : '/dev/null') ||
+        lines[index++] !== '+++ ' + (file.newPath ? 'b/' + path : '/dev/null')) return false;
+    seen.add(path);
+    // The native writer emits only the headers for an empty add/delete.
+    if (file.newPath && file.oldPath && !file.additions && !file.deletions) return false;
+    let oldEnd = 0;
+    let newEnd = 0;
+    for (const hunk of file.hunks) {
+      const { oldCount, newCount } = hunk;
+      const oldAt = hunk.oldStart - Number(oldCount > 0);
+      const newAt = hunk.newStart - Number(newCount > 0);
+      if (lines[index++] !== hunk.header || !hunk.header.endsWith(' @@') || hunk.section ||
+          oldAt < oldEnd || oldAt - oldEnd !== newAt - newEnd || (!oldCount && !newCount) ||
+          (!file.oldPath && oldCount) || (!file.newPath && newCount)) return false;
+      oldEnd = oldAt + oldCount;
+      newEnd = newAt + newCount;
+      if (!Number.isSafeInteger(oldEnd) || !Number.isSafeInteger(newEnd)) return false;
+      let before = 0;
+      let after = 0;
+      for (const line of hunk.lines) {
+        if (line.kind !== 'add') before++;
+        if (line.kind !== 'remove') after++;
+        const prefix = line.kind === 'add' ? '+' : line.kind === 'remove' ? '-' : ' ';
+        if (lines[index++] !== prefix + line.text ||
+            (line.noNewline && lines[index++] !== '\\ No newline at end of file')) return false;
+      }
+      if (before !== oldCount || after !== newCount) return false;
+    }
+  }
+  return index === lines.length - 1;
+}
+
 function verifiedFile(diff: string, workspace: string): DiffFile | null {
   const files = verifiedFiles(diff, workspace);
   return files?.length === 1 ? files[0] : null;
@@ -83,6 +130,7 @@ function* changes(file: DiffFile) {
 }
 
 function restoredEdit(tool: ChangeTool, workspace: string): ToolChangeTarget | null {
+  if (tool.changeChecked) return null;
   if (tool.name !== 'edit' || !tool.arguments || typeof tool.arguments !== 'object') return null;
   const args = tool.arguments as Record<string, unknown>;
   const path = fileTarget(args.path, workspace)?.path;
@@ -224,6 +272,7 @@ export function toolPatchChanges(tool: ChangeTool, workspace: string): PatchChan
   if (!['apply_patch', 'patch'].includes(tool.name)) return null;
   if (tool.status !== 'completed' || tool.isError || tool.truncated) return [];
   if (tool.diff !== null) return unifiedChanges(tool.diff, workspace, false);
+  if (tool.changeChecked) return [];
   if (tool.name !== 'apply_patch' || !tool.arguments || typeof tool.arguments !== 'object') return [];
   const args = tool.arguments as Record<string, unknown>;
   const patch = args.patch ?? args.patchText;
@@ -297,6 +346,7 @@ function patchTargets(entries: PatchChange[]): TimelineTargets {
 export function timelineTargets(tool: ChangeTool, workspace: string): TimelineTargets {
   if (tool.status !== 'completed' || tool.isError) return {};
   if (tool.diff === null) {
+    if (tool.changeChecked) return {};
     const patch = toolPatchChanges(tool, workspace);
     if (patch) return patchTargets(patch);
     if (tool.name === 'read') {

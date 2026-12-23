@@ -2,6 +2,7 @@
 // Unchanged text nodes reuse their original offsets as replies stream in.
 // Only the active query owns this cache. Closing Find releases all of it.
 import { findSnippet } from './find';
+import { findAnchor, findHitPosition, type FindAnchor } from './findAnchor';
 import { compileLiteralSearch } from './textSearch';
 
 export interface FindOverlayRect {
@@ -21,7 +22,13 @@ export interface FindPreview {
   after: string;
 }
 
+/** Local to the current transcript, so a replacement node cannot
+ * inherit the prior selection just because it has the same ordinal. */
+export interface FindPoint { node: Text; offset: number }
+
 export interface TranscriptFindScan {
+  anchor?: FindAnchor;
+  point?: FindPoint;
   total: number;
   /** Only set when a requested message has a visible matching text run. */
   targetIndex?: number;
@@ -121,6 +128,35 @@ function selectMatch(range: Range, { offsets, pieces, first }: Matches, index: n
   return { start, end, node: left.node };
 }
 
+function ordinalAt(blocks: Matches[], point: FindPoint): number | undefined {
+  for (const block of blocks) {
+    const piece = block.pieces.find((item) => item.node === point.node);
+    if (!piece) continue;
+    const start = piece.from + point.offset;
+    let low = 0;
+    let high = block.offsets.length / 2;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      const offset = block.offsets[mid * 2]!;
+      if (offset === start) return block.first + mid;
+      if (offset < start) low = mid + 1;
+      else high = mid;
+    }
+    return;
+  }
+}
+
+function blockAt(blocks: Matches[], index: number) {
+  let low = 0;
+  let high = blocks.length;
+  while (low + 1 < high) {
+    const mid = (low + high) >>> 1;
+    if (blocks[mid]!.first <= index) low = mid;
+    else high = mid;
+  }
+  return blocks[low]!;
+}
+
 function revealMatch(port: HTMLElement, box: DOMRect, range: Range, zoom: number) {
   // Inline emphasis can put the same match in several pieces.
   const pieces = range.getClientRects?.();
@@ -137,6 +173,16 @@ function revealMatch(port: HTMLElement, box: DOMRect, range: Range, zoom: number
     const margin = Math.max(0, (box.width - (right - left)) / 2);
     port.scrollLeft += (left - box.left - margin) / zoom;
   }
+}
+
+/** The width ratio uses rounded CSS pixels. A small error there can move
+ * a distant match by an entire line and re-center it on every scroll. */
+export function findScale(scroller: HTMLElement, bounds: DOMRect) {
+  const width = scroller.offsetWidth || scroller.clientWidth;
+  const scale = scroller.currentCSSZoom ||
+    Number(scroller.ownerDocument.documentElement.style.getPropertyValue('--ui-zoom')) ||
+    (width && bounds.width / width);
+  return Number.isFinite(scale) && scale > 0.1 ? scale : 1;
 }
 
 export function createTranscriptScanner(query: string) {
@@ -172,6 +218,7 @@ export function createTranscriptScanner(query: string) {
     content: HTMLElement, scroller: HTMLElement, current: number, preview: boolean,
     mode: 'refresh' | 'navigate' = 'refresh',
     targetMessage?: string,
+    position?: { anchor: boolean; previous?: FindPoint },
   ): TranscriptFindScan => {
     const results: TranscriptFindScan = { total: 0, rects: [], previews: [] };
     if (!needle) return results;
@@ -191,14 +238,8 @@ export function createTranscriptScanner(query: string) {
       if (!target) return results;
       results.targetIndex = target.first;
     }
-    const active = results.targetIndex ?? Math.max(0, Math.min(current, results.total - 1));
-    const first = (limit: number) => Math.max(0,
-      Math.min(results.total - limit, active - Math.floor(limit / 2)));
-    const markFrom = first(FIND_HIGHLIGHT_LIMIT);
-    const previewFrom = first(FIND_PREVIEW_LIMIT);
     const bounds = scroller.getBoundingClientRect();
-    const scale = scroller.clientWidth > 0 ? bounds.width / scroller.clientWidth : 1;
-    const zoom = scale > 0.1 ? scale : 1;
+    const zoom = findScale(scroller, bounds);
     const range = document.createRange();
     const clips = new Map<HTMLElement, DOMRect | null>();
     function clip(block: Matches) {
@@ -211,12 +252,29 @@ export function createTranscriptScanner(query: string) {
       const box = clips.get(port);
       if (box?.width) return { port, box };
     }
+    if (position?.anchor && !targetMessage && mode === 'refresh' &&
+        bounds.height > 0 && bounds.width > 0 && typeof range.getClientRects === 'function') {
+      const sibling = scroller.previousElementSibling;
+      const bar = sibling?.matches('.find-bar') ? sibling.getBoundingClientRect() : undefined;
+      const preferred = position.previous && ordinalAt(blocks, position.previous);
+      results.anchor = findAnchor(total, (ordinal) => {
+        const block = blockAt(blocks, ordinal);
+        selectMatch(range, block, ordinal);
+        return findHitPosition(range.getClientRects(), bounds, clip(block)?.box, bar);
+      }, preferred);
+    }
+    const active = results.targetIndex ?? results.anchor?.index ?? Math.max(0, Math.min(current, total - 1));
+    const first = (limit: number) => Math.max(0,
+      Math.min(total - limit, active - Math.floor(limit / 2)));
+    const markFrom = first(FIND_HIGHLIGHT_LIMIT);
+    const previewFrom = first(FIND_PREVIEW_LIMIT);
     // Pan before measuring any highlights, so earlier hits in the same
     // table use the final coordinates. Passive rescans (including a reader
     // panning away) only clip to the current scrollport.
-    const target = blocks.find((block) => block.first + block.offsets.length / 2 > active);
-    const nested = target && clip(target);
-    if (nested && (targetMessage || nested.port !== revealed?.port || active !== revealed.ordinal)) {
+    const target = blockAt(blocks, active);
+    const nested = clip(target);
+    if (nested && !results.anchor?.visible &&
+        (targetMessage || nested.port !== revealed?.port || active !== revealed.ordinal)) {
       selectMatch(range, target, active);
       revealMatch(nested.port, nested.box, range, zoom);
     }
@@ -229,6 +287,7 @@ export function createTranscriptScanner(query: string) {
       const box = clip(block)?.box;
       for (let index = Math.max(markFrom, base); index < through; index++) {
         const { node, start, end } = selectMatch(range, block, index);
+        if (position && index === active) results.point = { node, offset: range.startOffset };
         if (preview && index >= previewFrom && index < previewFrom + FIND_PREVIEW_LIMIT) {
           results.previews.push({ index, source: sourceFor(node), ...findSnippet(text, start, end) });
         }

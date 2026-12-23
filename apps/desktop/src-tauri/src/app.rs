@@ -819,7 +819,7 @@ struct Inner {
     /// Only rows returned by the desktop Worktrees commands.
     displayed_worktrees: HashMap<String, crate::worktrees::WorktreeInfo>,
     /// An explicit user command has its own runner, never the chat runner.
-    user_shell: Option<(Uuid, AgentRunner)>,
+    user_shell: Option<(LocalShell, AgentRunner)>,
     /// T64: a display-runtime build/install for view-while-running is in
     /// progress (serializes display switches without cancelling the turn).
     display_switching: bool,
@@ -1241,6 +1241,11 @@ fn runtime_fits_session(runtime: &Runtime, session: &SessionRecord, agent: &str)
 }
 
 const DISPLAY_CHANGED: &str = "The chat changed. Open it again.";
+
+struct LocalShell {
+    request_id: Uuid,
+    access: Arc<opencode_tui::runtime::user_shell::ShellAccess>,
+}
 
 /// An id alone survives a workspace move. Keep just the immutable fields
 /// that identify the selected chat, allowing normal appends and renames.
@@ -4108,7 +4113,10 @@ impl AppRuntime {
                     .collect::<Vec<_>>(),
                 state.runtime.clone(),
                 state.unavailable_error(),
-                state.user_shell.is_some(),
+                state
+                    .user_shell
+                    .as_ref()
+                    .map(|(shell, _)| shell.access.clone()),
                 state
                     .session
                     .as_ref()
@@ -4136,14 +4144,15 @@ impl AppRuntime {
         };
         // Local commands never create a durable permission containing the
         // command text. Concurrent model turns above use their own engines.
-        if local_shell && automatic {
+        if local_shell.is_some() && automatic {
             return Ok(false);
         }
-        if local_shell && decision == PermissionDecision::AllowAlways {
+        if local_shell.is_some() && decision == PermissionDecision::AllowAlways {
             return Err("Local shell commands require a one-time decision.".to_owned());
         }
         if decision != PermissionDecision::Deny
-            && local_owner.is_some_and(|owner| owner.read(&runtime).is_err())
+            && (local_owner.is_some_and(|owner| owner.read(&runtime).is_err())
+                || local_shell.is_some_and(|access| !access.current()))
         {
             if runtime
                 .permission_engine
@@ -5067,9 +5076,16 @@ impl AppRuntime {
                     return Err("Reload the active agent before running a command.".to_owned());
                 }
                 let runner = runtime.runner_for_agent(session, Some(&state.agent));
-                let execute = runtime.prepare_user_shell(&runner, id, command)?;
-                state.user_shell = Some((request_id, runner));
-                execute
+                let agent = (state.agent != DEFAULT_AGENT_ID).then_some(state.agent.as_str());
+                let prepared = runtime.prepare_user_shell(&runner, session, agent, command)?;
+                state.user_shell = Some((
+                    LocalShell {
+                        request_id,
+                        access: prepared.access,
+                    },
+                    runner,
+                ));
+                prepared.execute
             };
             tokio::time::timeout(Duration::from_secs(240), execute)
                 .await
@@ -5087,7 +5103,7 @@ impl AppRuntime {
     pub async fn cancel_session_shell(&self, request_id: Uuid) -> bool {
         let state = self.inner.lock().await;
         if let Some((active, runner)) = &state.user_shell {
-            if *active == request_id {
+            if active.request_id == request_id {
                 runner.cancel();
                 return true;
             }

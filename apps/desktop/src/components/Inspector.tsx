@@ -228,8 +228,9 @@ function InspectorImpl({
       trackedHadDiff.current = false;
       return;
     }
-    if (tool.callId !== trackedCallId.current) {
-      trackedCallId.current = tool.callId;
+    const identity = JSON.stringify([tool.messageId, tool.resultId, tool.callId]);
+    if (identity !== trackedCallId.current) {
+      trackedCallId.current = identity;
       trackedHadDiff.current = hasDiff;
       setTab(hasDiff ? 'diff' : 'output');
     } else if (hasDiff && !trackedHadDiff.current) {

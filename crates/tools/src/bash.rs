@@ -68,6 +68,7 @@ use crate::path_guard::guard_workspace_path;
 
 tokio::task_local! {
     static FOREGROUND_LAUNCH: Box<dyn Fn() + Send + Sync>;
+    static FOREGROUND_ACCESS: Box<dyn Fn() -> bool + Send + Sync>;
 }
 
 /// Observe a foreground shell spawn through the normal tool registry and
@@ -79,6 +80,35 @@ pub async fn with_foreground_launch<F: std::future::Future>(
     started: impl Fn() + Send + Sync + 'static,
 ) -> F::Output {
     FOREGROUND_LAUNCH.scope(Box::new(started), execute).await
+}
+
+/// Bind an interactive foreground command to its reviewed chat and policy.
+/// A prompt can outlive the caller's tab, and terminal allocation can yield
+/// after approval. Both boundaries need a check on the original owner.
+pub async fn with_checked_foreground_launch<F: std::future::Future>(
+    execute: F,
+    current: impl Fn() -> bool + Send + Sync + 'static,
+    started: impl Fn() + Send + Sync + 'static,
+) -> F::Output {
+    FOREGROUND_ACCESS
+        .scope(Box::new(current), with_foreground_launch(execute, started))
+        .await
+}
+
+fn check_foreground_launch(cancel: &CancellationToken) -> Result<(), ToolError> {
+    let Ok(current) = FOREGROUND_ACCESS.try_with(|current| current()) else {
+        return Ok(());
+    };
+    if cancel.is_cancelled() {
+        return Err(ToolError::Cancelled);
+    }
+    if !current {
+        return Err(ToolError::PermissionDenied {
+            action: PermissionAction::Shell,
+            target: "Local shell context changed before launch".into(),
+        });
+    }
+    Ok(())
 }
 
 fn foreground_started() {
@@ -345,6 +375,7 @@ impl Tool for BashTool {
         };
         ctx.check_permission(PermissionAction::Shell, permission_target)
             .await?;
+        check_foreground_launch(&ctx.cancel)?;
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
@@ -487,6 +518,7 @@ async fn run_raw_command(
     let (reader, writer) = std::io::pipe().map_err(io_error)?;
     builder.stdout(Stdio::from(writer.try_clone().map_err(io_error)?));
     builder.stderr(Stdio::from(writer));
+    check_foreground_launch(&foreground.ctx.cancel)?;
     let mut child = builder.spawn().map_err(io_error)?;
     drop(builder); // Release our copies of the writers so the reader observes EOF.
     let job = child.raw_handle().and_then(ProcessTree::from_handle);
@@ -567,6 +599,7 @@ async fn run_command(
     let workdir = &windows_shell_directory(workdir)
         .map_err(|error| ToolError::InvalidInput(error.to_string()))?;
     command.shell.check(&foreground.ctx.workspace_root)?;
+    check_foreground_launch(cancel)?;
     let mut child = slave
         .spawn_command(shell_command(command, workdir, env))
         .map_err(|error| ToolError::Io(format!("failed to spawn shell: {error}")))?;

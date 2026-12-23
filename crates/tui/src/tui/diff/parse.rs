@@ -6,6 +6,7 @@ use crate::tui::{
     palette::unsafe_character,
     state::{ToolStatus, TranscriptEntry},
 };
+use opencode_storage::repository::{SavedChangeKey, SavedToolChange};
 use std::{collections::HashMap, iter::Peekable, str::Lines};
 
 #[path = "git.rs"]
@@ -18,10 +19,23 @@ const SECTIONS: usize = 128;
 const LINE_BYTES: usize = 4096;
 
 impl Menu {
+    pub(in crate::tui) fn saved_keys(
+        transcript: &[TranscriptEntry],
+    ) -> impl Iterator<Item = &SavedChangeKey> {
+        transcript
+            .iter()
+            .rev()
+            .take(SCAN)
+            .filter_map(|entry| match entry {
+                TranscriptEntry::Tool(card) => card.saved_change.as_deref(),
+                _ => None,
+            })
+    }
     pub(in crate::tui) fn collect(
         &mut self,
         transcript: &[TranscriptEntry],
         protected: &ProtectedValues,
+        saved: &[SavedToolChange],
     ) {
         let entries = &transcript[transcript.len().saturating_sub(SCAN)..];
         self.limited = transcript.len() > entries.len();
@@ -44,8 +58,7 @@ impl Menu {
             let Some(source) = builtin(&card.name) else {
                 continue;
             };
-            if card.diff_origin.as_ref() != Some(&self.origin)
-                || card.status != ToolStatus::Completed
+            if card.status != ToolStatus::Completed
                 || card.is_error
                 || card.truncated
                 || card.message_id.is_none_or(|id| id.is_nil())
@@ -55,7 +68,22 @@ impl Menu {
                 self.omitted += 1;
                 continue;
             }
-            let Some(text) = &card.diff else {
+            let restored = card.saved_change.as_deref().and_then(|key| {
+                let (message, _, id, name) = key.call();
+                if Some(message) != card.message_id || id != card.call_id || name != card.name {
+                    return None;
+                }
+                saved
+                    .iter()
+                    .find(|c| key.matches(c))
+                    .map(|c| c.diff.as_str())
+            });
+            let text = if card.diff_origin.as_ref() == Some(&self.origin) {
+                card.diff.as_deref()
+            } else {
+                restored
+            };
+            let Some(text) = text else {
                 self.omitted += 1;
                 continue;
             };
@@ -73,6 +101,12 @@ impl Menu {
                 continue;
             }
             lines -= used;
+            let source = match (source, restored.is_some()) {
+                ("write", true) => "saved write",
+                ("edit", true) => "saved edit",
+                ("apply_patch", true) => "saved apply_patch",
+                _ => source,
+            };
             let Some(files) = parse(text, source, protected) else {
                 self.omitted += 1;
                 continue;
@@ -81,6 +115,7 @@ impl Menu {
                 self.limited = true;
                 continue;
             }
+            self.saved |= restored.is_some();
             self.files.extend(files);
         }
     }

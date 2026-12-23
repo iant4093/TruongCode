@@ -33,7 +33,16 @@ impl From<&SessionRecord> for Owner {
     }
 }
 
+/// A private, short-lived review of a complete native patch and all its
+/// workspace-relative subjects. Never called while holding a database lock.
+pub type ChangeGuard = Box<dyn Fn(&[&str], &str) -> bool + Send + Sync>;
+type LoadGuard = (
+    (u64, u64),
+    Box<dyn Fn() -> Option<ChangeGuard> + Send + Sync>,
+);
+
 struct RunnerStore {
+    change_guard: Option<LoadGuard>,
     repository: SqliteRepository,
     workspace: String,
     anchor: Uuid,
@@ -54,8 +63,30 @@ impl SqliteRepository {
     /// The runtime supplies its own normalized workspace independently of the
     /// stored record. A mismatched or unavailable owner fails closed on use.
     pub fn runner_store(&self, expected: &SessionRecord, workspace: &str) -> Arc<dyn MessageStore> {
+        self.bound_runner(expected, workspace, None)
+    }
+
+    /// Opt into local display previews only with a fresh, fail-closed
+    /// permission and credential check. Other stores save messages only.
+    pub fn runner_store_with_changes(
+        &self,
+        expected: &SessionRecord,
+        workspace: &str,
+        identity: (u64, u64),
+        load: impl Fn() -> Option<ChangeGuard> + Send + Sync + 'static,
+    ) -> Arc<dyn MessageStore> {
+        self.bound_runner(expected, workspace, Some((identity, Box::new(load))))
+    }
+
+    fn bound_runner(
+        &self,
+        expected: &SessionRecord,
+        workspace: &str,
+        change_guard: Option<LoadGuard>,
+    ) -> Arc<dyn MessageStore> {
         let owners = self.runner_owners(expected, workspace).unwrap_or_default();
         Arc::new(RunnerStore {
+            change_guard,
             repository: self.clone(),
             workspace: workspace.to_owned(),
             anchor: expected.id,
@@ -184,6 +215,28 @@ impl MessageStore for RunnerStore {
     fn save_message(&self, message: &Message) -> Result<(), AgentError> {
         self.with_session(message.session_id, Access::Write, |tx, _| {
             save_message_on(tx, message).map(|_| ()).map_err(storage)
+        })
+    }
+
+    fn save_tool_message(
+        &self,
+        assistant: &Message,
+        result: &Message,
+        diffs: &[(usize, &str)],
+    ) -> Result<(), AgentError> {
+        let Some((identity, check)) = self
+            .change_guard
+            .as_ref()
+            .filter(|_| result.session_id == self.anchor && assistant.session_id == self.anchor)
+            .and_then(|(identity, load)| Some((*identity, load()?)))
+        else {
+            return self.save_message(result);
+        };
+        let allowed = super::tool_changes::filter(&check, diffs);
+        self.with_session(result.session_id, Access::Write, |tx, row| {
+            save_message_on(tx, result).map_err(storage)?;
+            super::tool_changes::capture(tx, &row, assistant, result, &allowed, identity)
+                .map_err(storage)
         })
     }
 

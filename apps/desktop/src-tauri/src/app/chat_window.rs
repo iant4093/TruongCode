@@ -62,7 +62,7 @@ fn active(state: &Inner, id: Uuid) -> bool {
         || state
             .user_shell
             .as_ref()
-            .is_some_and(|(owner, _)| *owner == id)
+            .is_some_and(|(_, runner)| runner.config().session_id == id)
 }
 
 impl Review {

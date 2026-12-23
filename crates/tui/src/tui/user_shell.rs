@@ -3,7 +3,54 @@
 
 use super::{AgentMode, Background, Host, NoticeKind, UserShell, Uuid};
 
+use opencode_core::permission::{PermissionAction, PermissionDecision};
+use opencode_storage::repository::SessionRecord;
+
 impl Host {
+    fn shell_owner(&self) -> Option<SessionRecord> {
+        let session = self.session_id;
+        let config = self.runner.config();
+        if self.quitting
+            || self.terminal_action.is_some()
+            || self.turn_runner.is_some()
+            || self.subtask.is_some()
+            || self.state.cancelling
+            || self.runner.is_cancelled()
+            || self.state.session_id != Some(session)
+            || self.state.worker_parent.is_some()
+            || self.state.mode != AgentMode::Build
+            || self.runner.mode() != AgentMode::Build
+            || self.state.active_agent != self.active_agent
+            || self.state.displayed_model() != config.model.id
+            || config.session_id != session
+            || config.workspace_root != self.runtime.workspace_root
+            || !self.workspace_identity_matches()
+        {
+            return None;
+        }
+        let row = self.runtime.repository.get_session(session).ok()??;
+        (row.model_id == self.state.model_id && self.state.tabs.find(session)?.owns(&row))
+            .then_some(row)
+    }
+
+    pub(super) fn can_grant_user_shell(&self, request: Uuid, decision: PermissionDecision) -> bool {
+        decision == PermissionDecision::Allow
+            && self.state.user_shell == UserShell::Running
+            && self.state.busy
+            && self.active_job.is_some()
+            && self.state.pending_permission.as_ref().is_some_and(|modal| {
+                modal.request.id == request
+                    && modal.request.session_id == self.session_id
+                    && modal.request.action == PermissionAction::Shell
+                    && modal.answered == Some(decision)
+            })
+            && self.shell_owner().is_some()
+            && self
+                .shell_access
+                .as_ref()
+                .is_some_and(|access| access.current())
+    }
+
     pub(super) fn start_user_shell(&mut self, session: Uuid) {
         if self.state.user_shell != UserShell::Editing
             || self.active_job.is_some()
@@ -26,11 +73,22 @@ impl Host {
         }
         let command = self.state.composer.text();
         let execute = self
-            .runtime
-            .prepare_user_shell(&self.runner, session, command);
+            .shell_owner()
+            .ok_or("The active chat changed. Reopen it before running a command.")
+            .and_then(|owner| {
+                self.runtime.prepare_user_shell(
+                    &self.runner,
+                    &owner,
+                    self.active_agent.as_deref(),
+                    command,
+                )
+            });
         self.state.composer.clear();
         let execute = match execute {
-            Ok(execute) => execute,
+            Ok(prepared) => {
+                self.shell_access = Some(prepared.access);
+                prepared.execute
+            }
             Err(error) => {
                 self.state.push_notice(NoticeKind::Warning, error);
                 return;
@@ -75,6 +133,7 @@ impl Host {
         }
         self.drain_events();
         self.active_job = None;
+        self.shell_access = None;
         self.state.busy = false;
         self.state.cancelling = false;
         self.state.user_shell = UserShell::Off;

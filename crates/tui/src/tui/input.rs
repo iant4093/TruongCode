@@ -192,7 +192,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("F3 or /view", "Display and input settings · /settings [filter]"),
     ("Settings · / or Ctrl+F", "Find by name or keyword · Ctrl+R resets one after review"),
     ("F6", "Hide or show thinking"),
-    ("F7", "Hide or restore tool details · /diff reviews live edits"),
+    ("F7", "Toggle tool details · /diff for live and saved edits"),
     ("F12 in mini --scrollback", "Switch views in the starting chat · terminal retains replies"),
     ("F9 / Shift+F9 / F10", "Stash / restore / browse drafts · S saves a copy · Tab lists saved"),
     ("Ctrl+F / Super+F", "Find visible messages in this chat"),

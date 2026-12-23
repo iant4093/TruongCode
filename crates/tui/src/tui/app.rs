@@ -370,6 +370,7 @@ pub(crate) struct Host {
     turn_redo: Option<rewind_host::turns::Receipt>,
     lagged_turn: Option<(Uuid, u64, u64)>,
     active_job: Option<u64>,
+    shell_access: Option<Arc<crate::runtime::user_shell::ShellAccess>>,
     /// T98: session's persisted primary agent (`None` = Build).
     active_agent: Option<String>,
     /// T98: runner executing the current turn/subtask. Differs from
@@ -720,6 +721,7 @@ impl Host {
             turn_redo: None,
             lagged_turn: None,
             active_job: None,
+            shell_access: None,
             active_agent: agent,
             turn_runner: None,
             pending_turn: None,
@@ -2424,6 +2426,13 @@ impl Host {
                                 .pending_permission
                                 .as_ref()
                                 .is_none_or(|modal| modal.request.id != request_id)) =>
+                    {
+                        PermissionDecision::Deny
+                    }
+                    _ if decision != PermissionDecision::Deny
+                        && (self.state.user_shell == UserShell::Running
+                            || self.shell_access.is_some())
+                        && !self.can_grant_user_shell(request_id, decision) =>
                     {
                         PermissionDecision::Deny
                     }
@@ -5099,6 +5108,7 @@ mod tests {
     mod timeline_rewind;
     mod todos;
     mod usage;
+    mod user_shell;
     mod workers;
     mod workspace_projects;
 

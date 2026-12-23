@@ -1,9 +1,12 @@
 //! One-shot user commands shared by both interfaces. No messages or model calls.
+use crate::worktrees::WorkspaceDirectory;
 use opencode_core::agent::AgentRunner;
 use opencode_core::{AgentMode, ToolContext, ToolError, ToolOutput};
-use opencode_integrations::env_secrets::EnvSecretStore;
+use opencode_integrations::{config::LoadedConfig, env_secrets::EnvSecretStore};
+use opencode_storage::repository::{SessionRecord, SqliteRepository};
 use serde::Serialize;
 use serde_json::json;
+use std::{future::Future, pin::Pin, sync::Arc};
 use uuid::Uuid;
 
 use crate::tui::markdown::sanitize;
@@ -16,18 +19,64 @@ pub struct ShellResult {
     pub output: String,
 }
 
+const STALE: &str =
+    "The chat, folder, agent or permissions changed. Reload before running a command.";
+
+/// Held by the caller while the shell is waiting for permission. Keep both
+/// directory handles alive so matching path spellings cannot replace them.
+pub struct ShellAccess {
+    repo: SqliteRepository,
+    owner: SessionRecord,
+    agent: Option<String>,
+    loaded: LoadedConfig,
+    root: WorkspaceDirectory,
+    folder: WorkspaceDirectory,
+    saved_directory: Option<String>,
+}
+
+impl ShellAccess {
+    /// Re-evaluate authority without asking for permission or running tools.
+    pub fn current(&self) -> bool {
+        let owner = &self.owner;
+        let id = owner.id;
+        self.root.is_current()
+            && self.folder.is_current()
+            && super::aside::settings_current(&self.loaded)
+            && self.repo.get_session(id).is_ok_and(|row| row.is_some_and(|row|
+                row.parent_id.is_none()
+                    && row.created_at == owner.created_at
+                    && row.workspace_path == owner.workspace_path
+                    && row.mode == AgentMode::Build
+                    && row.model_id == owner.model_id))
+            && self.repo.get_session_agent(id).is_ok_and(|value| value == self.agent)
+            && self.repo.session_directory(id, &owner.workspace_path)
+                .is_ok_and(|value| value == self.saved_directory)
+            && self.repo.unarchived_session_owners(&[id], false).is_ok_and(|rows|
+                rows == [(id, owner.workspace_path.clone(), owner.created_at)])
+            // Reading configuration or waiting on SQLite may have let a
+            // same-name replacement slip in after the first check.
+            && self.root.is_current()
+            && self.folder.is_current()
+    }
+}
+
+/// A single command and the proof checked again by the permission UI.
+pub struct PreparedShell {
+    pub access: Arc<ShellAccess>,
+    pub execute: Pin<Box<dyn Future<Output = Result<ShellResult, &'static str>> + Send>>,
+}
+
 impl super::Runtime {
     /// The caller must reserve the idle session until this future completes.
     /// Use the active primary agent's filtered tool registry and requester.
     pub fn prepare_user_shell(
         &self,
         runner: &AgentRunner,
-        session: Uuid,
+        owner: &SessionRecord,
+        agent: Option<&str>,
         command: String,
-    ) -> Result<
-        impl std::future::Future<Output = Result<ShellResult, &'static str>> + Send + 'static,
-        &'static str,
-    > {
+    ) -> Result<PreparedShell, &'static str> {
+        let session = owner.id;
         if command.trim().is_empty()
             || command.chars().any(char::is_control)
             || command.contains(['\u{2028}', '\u{2029}'])
@@ -40,9 +89,10 @@ impl super::Runtime {
             || config.workspace_root != self.workspace_root
             || runner.is_cancelled()
             || runner.mode() != AgentMode::Build
-            || !matches!(self.repository.get_session(session), Ok(Some(row))
-                if row.parent_id.is_none() && row.workspace_path == self.workspace_key
-                    && row.mode == AgentMode::Build)
+            || owner.parent_id.is_some()
+            || owner.mode != AgentMode::Build
+            || owner.workspace_path != self.workspace_key
+            || agent.is_some_and(|name| self.custom_primary_agent(name).is_none())
         {
             return Err("Reopen a Build session in this workspace to run a shell command.");
         }
@@ -52,6 +102,11 @@ impl super::Runtime {
             .find(|tool| tool.name() == "bash")
             .cloned()
             .ok_or("The active agent does not expose the shell tool.")?;
+        let root = WorkspaceDirectory::open(&config.workspace_root).map_err(|_| STALE)?;
+        let saved_directory = self
+            .repository
+            .session_directory(session, &self.workspace_key)
+            .map_err(|_| STALE)?;
         let working_dir = super::cd::current(
             &self.repository,
             session,
@@ -59,6 +114,28 @@ impl super::Runtime {
             &config.working_dir,
         )
         .map_err(|_| "The session directory is unavailable. Reset it before running a command.")?;
+        // cd::current re-reads the persisted selection. Bind its resolved
+        // folder to the earlier value even if two rapid changes race us.
+        let selected = match saved_directory.as_deref() {
+            None => config.working_dir.clone(),
+            Some(".") => config.workspace_root.clone(),
+            Some(relative) => config.workspace_root.join(relative),
+        };
+        if selected != working_dir {
+            return Err(STALE);
+        }
+        let access = Arc::new(ShellAccess {
+            repo: self.repository.clone(),
+            owner: owner.clone(),
+            agent: agent.map(str::to_owned),
+            loaded: self.loaded.clone(),
+            root,
+            folder: WorkspaceDirectory::open(&working_dir).map_err(|_| STALE)?,
+            saved_directory,
+        });
+        if !access.current() {
+            return Err(STALE);
+        }
         // The command becomes the permission target. Require variable names
         // instead of exposing a saved literal in a permission request.
         let mut secrets = EnvSecretStore::from_paths(&self.loaded.paths)
@@ -92,10 +169,12 @@ impl super::Runtime {
         };
         let history = self.snapshot_history.clone();
         let snapshots = self.snapshot_manager.clone();
-        Ok(async move {
+        let check = access.clone();
+        let execute = Box::pin(async move {
             let tracker = ctx.file_tracker.clone();
-            let execute = opencode_tools::bash::with_foreground_launch(
+            let execute = opencode_tools::bash::with_checked_foreground_launch(
                 tool.execute(json!({"command": command}), &ctx),
+                move || check.current(),
                 move || {
                     // A command can change files even if it later fails or is
                     // cancelled. Approval and PTY allocation alone cannot.
@@ -109,7 +188,8 @@ impl super::Runtime {
                 result = execute => result,
             };
             format_result(result, &secrets)
-        })
+        });
+        Ok(PreparedShell { access, execute })
     }
 }
 

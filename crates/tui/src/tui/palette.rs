@@ -106,7 +106,7 @@ impl Row {
             Media => ("Browse attachments", "Prompt", "Ctrl+X I"),
             Jobs => ("Inspect background shell jobs", "Session", ""),
             Workers => ("Browse worker activity", "Session", ""),
-            Diff => ("Review live file changes", "Session", ""),
+            Diff => ("Review live file changes and saved edits", "Session", ""),
             Todos => ("Review session tasks", "Session", ""),
             Handoffs => ("Manage terminal chat handoffs", "System", ""),
             Approvals => ("Review saved project approvals", "System", ""),
@@ -377,7 +377,7 @@ impl Row {
                 "Review price and eligibility. A separate confirmation is required."
             }
             Action::Native(Builtin::Queue) => "Opening the queue pauses waiting prompts.",
-            Action::Native(Builtin::Diff) => "Read-only review of this chat’s live edits. The draft stays in place.",
+            Action::Native(Builtin::Diff) => "Review live and saved edits from this chat without changing the draft.",
             Action::GitDiff(ReviewSource::Branch) => "Compare the branch and local edits with the merge base. Your draft stays in place.",
             Action::GitDiff(_) => "Review staged, unstaged and untracked files. Your draft stays in place.",
             Action::Native(Builtin::Workers) => {

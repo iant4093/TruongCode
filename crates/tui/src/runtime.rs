@@ -128,6 +128,7 @@ mod model_directory;
 pub use model_choice::NewChatModel;
 pub(crate) use model_directory::provider_name;
 mod outputs;
+mod saved_changes;
 pub mod user_shell;
 mod workspace_read;
 use opencode_tools::todowrite::TodoWriteTool;
@@ -525,6 +526,7 @@ impl ResolvedCustomAgent {
 /// and create runners with [`Runtime::runner_for`]. Call [`Runtime::shutdown`]
 /// before the process exits so MCP and LSP children are cleaned up.
 pub struct Runtime {
+    change_root: Option<(u64, u64)>,
     /// Canonical workspace root the runtime operates in.
     pub workspace_root: PathBuf,
     /// Normalized (`/`-separated) workspace root used as the approval key and
@@ -724,6 +726,7 @@ impl Runtime {
             self.permission_engine.mode(),
         )?;
         Ok(Self {
+            change_root: self.change_root,
             workspace_root: self.workspace_root.clone(),
             workspace_key: self.workspace_key.clone(),
             loaded: self.loaded.clone(),
@@ -796,6 +799,9 @@ impl Runtime {
         loaded: LoadedConfig,
     ) -> Result<Self, RuntimeError> {
         let workspace_root = options.workspace_root;
+        let change_root = crate::worktrees::WorkspaceDirectory::open(&workspace_root)
+            .ok()
+            .map(|dir| dir.identity());
         let workspace_key = opencode_core::normalize_path(&workspace_root);
         let ChatModels {
             provider,
@@ -1023,6 +1029,7 @@ impl Runtime {
 
         let tool_output_dir = loaded.paths.data_dir.join(TOOL_OUTPUT_DIRNAME);
         Ok(Self {
+            change_root,
             workspace_root,
             workspace_key,
             loaded,
@@ -1606,8 +1613,7 @@ impl Runtime {
                     && row.mode == session.mode
             })
             .unwrap_or(session);
-        let store: Arc<dyn MessageStore> =
-            self.repository.runner_store(session, &self.workspace_key);
+        let store = self.change_store(session, primary, Arc::clone(&permission_requester));
         // T57: the same MCP instructions section is available to every runner
         // that can reach MCP tools: the main turn, General, Explore (read-only
         // resource tools only) and custom subagents whose tool policy includes

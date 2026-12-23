@@ -139,6 +139,20 @@ pub trait MessageStore: Send + Sync {
     /// Rewriting an existing message preserves its position in the history.
     fn save_message(&self, message: &Message) -> Result<(), AgentError>;
 
+    /// Save one result message and, when supported, its local file previews.
+    /// The first item in each pair indexes a part of `result`. Previews are
+    /// private display data, never provider input, message parts or exports.
+    /// A durable adapter must verify both message owners before caching any
+    /// preview. Message-only stores persist exactly the same result as before.
+    fn save_tool_message(
+        &self,
+        _assistant: &Message,
+        result: &Message,
+        _diffs: &[(usize, &str)],
+    ) -> Result<(), AgentError> {
+        self.save_message(result)
+    }
+
     /// Whether the store can save private checkpoints outside the transcript.
     /// Check before starting a billable request.
     fn supports_native_compaction(&self) -> bool {

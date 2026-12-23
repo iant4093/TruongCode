@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createTranscriptScanner, FIND_HIGHLIGHT_LIMIT, FIND_PREVIEW_LIMIT } from '../lib/findDom';
+import { FIND_ANCHOR_LIMIT } from '../lib/findAnchor';
 
 const original = Object.getOwnPropertyDescriptor(Range.prototype, 'getClientRects');
 const measured = vi.fn();
@@ -50,6 +51,17 @@ it('aligns ranges at zoom without touching the current selection, including afte
     { index: 0, source: 'Prompt', before: 'İ', match: 'X', after: '' },
     { index: 1, source: 'Message', before: '', match: 'X', after: '' },
   ]);
+});
+
+it('uses the exact CSS zoom for distant highlights instead of a rounded scrollbar width', () => {
+  Object.defineProperty(scroller, 'currentCSSZoom', { value: 0.9 });
+  scroller.getBoundingClientRect = () => new DOMRect(20, 40, 270.44, 500);
+  Object.defineProperty(Range.prototype, 'getClientRects', {
+    configurable: true, value: () => [new DOMRect(38, 18040, 18, 9)],
+  });
+  content.textContent = 'Needle';
+  const scan = createTranscriptScanner('needle')(content, scroller, 0, true);
+  expect(scan.rects).toEqual([{ index: 0, left: 23, top: 20010, width: 20, height: 10 }]);
 });
 
 it('counts new, changed and deleted nodes and never shows an earlier reply after replacement', () => {
@@ -245,4 +257,96 @@ it('pans to a specific message once and releases a removed scrollport on the sam
   expect(scan(content, scroller, 0, false).rects).toHaveLength(1);
   expect(next.scrollLeft).toBe(210);
   expect(first.scrollLeft).toBe(1);
+});
+
+it('measures near a late visible occurrence without walking the rectangles of an entire reply', () => {
+  const total = 100_000;
+  const first = total - 700;
+  content.textContent = 'hi '.repeat(total);
+  Object.defineProperty(Range.prototype, 'getClientRects', {
+    configurable: true,
+    value(this: Range) {
+      measured(this.startOffset);
+      return [new DOMRect(60, 41 + (this.startOffset / 3 - first) * 30, 15, 20)];
+    },
+  });
+  const scan = createTranscriptScanner('hi');
+  const hit = scan(content, scroller, 0, true, 'refresh', undefined, { anchor: true });
+  expect(hit.total).toBe(total);
+  expect(hit.anchor).toEqual({ index: first, visible: true });
+  expect(hit.rects).toHaveLength(FIND_HIGHLIGHT_LIMIT);
+  expect(hit.previews[3]?.index).toBe(first);
+  expect(hit.point?.node).toBe(content.firstChild);
+  expect(hit.point?.offset).toBe(first * 3);
+  expect(measured.mock.calls.length).toBeLessThanOrEqual(FIND_HIGHLIGHT_LIMIT + FIND_ANCHOR_LIMIT);
+  measured.mockClear();
+  const moved = scan(content, scroller, 7, false, 'navigate', undefined, { anchor: true, previous: hit.point });
+  expect(moved.anchor).toBeUndefined();
+  expect(moved.point?.offset).toBe(21);
+  expect(measured.mock.calls.length).toBe(FIND_HIGHLIGHT_LIMIT);
+});
+
+it('tracks the same split text after a refinement renumbers it and releases replaced nodes', () => {
+  const text = '<p>go home. go <b>now</b>. go <i>now</i>.</p>';
+  content.innerHTML = text;
+  const selected = document.getSelection()!;
+  selected.selectAllChildren(content);
+  const before = selected.toString();
+  const hit = createTranscriptScanner('go')(content, scroller, 2, false, 'refresh', undefined, { anchor: false });
+  const narrow = createTranscriptScanner('go now');
+  const options = { anchor: true, previous: hit.point };
+  const refined = narrow(content, scroller, 0, true, 'refresh', undefined, options);
+  expect(refined.anchor).toEqual({ index: 1, visible: true });
+  expect(refined.point?.node).toBe(hit.point?.node);
+  expect(selected.toString()).toBe(before);
+  content.innerHTML = text;
+  expect(narrow(content, scroller, 0, true, 'refresh', undefined, options).anchor)
+    .toEqual({ index: 0, visible: true });
+});
+
+it('chooses a painted hit outside the floating bar and visible nested columns without panning', () => {
+  content.innerHTML = '<div class="md-body"><pre>foo foo foo foo</pre></div>';
+  const port = content.querySelector('pre')!;
+  Object.defineProperties(port, { clientWidth: { value: 100 }, scrollWidth: { value: 500 } });
+  port.getBoundingClientRect = () => new DOMRect(60, 64, 200, 180);
+  const bar = document.createElement('div');
+  bar.className = 'find-bar';
+  bar.getBoundingClientRect = () => new DOMRect(120, 50, 420, 60);
+  scroller.before(bar);
+  port.scrollLeft = 120;
+  Object.defineProperty(Range.prototype, 'getClientRects', {
+    configurable: true, value(this: Range) {
+      if (this.startOffset === 0) return [new DOMRect(30, 70, 20, 18)];
+      if (this.startOffset === 4) return [new DOMRect(140, 70, 20, 18)];
+      if (this.startOffset === 8) return [new DOMRect(160, 70, 20, 18), new DOMRect(61, 110, 10, 18)];
+      return [new DOMRect(101, 140, 30, 18)];
+    },
+  });
+  try {
+    const scan = createTranscriptScanner('foo');
+    const hit = scan(content, scroller, 0, true, 'refresh', undefined, { anchor: true });
+    expect(hit.anchor).toEqual({ index: 2, visible: true });
+    expect(port.scrollLeft).toBe(120);
+    expect(hit.rects.map((rect) => rect.index)).toEqual([1, 2, 2, 3]);
+    expect(scroller.scrollTop).toBe(10);
+  } finally { bar.remove(); }
+});
+
+it('retains explicit target ownership and degrades to ordinary navigation without geometry', () => {
+  content.innerHTML = '<p>hit</p><p data-find-message-id="preferred">hit</p>';
+  const scan = createTranscriptScanner('hit');
+  const options = { anchor: true };
+  const target = scan(content, scroller, 0, true, 'refresh', 'preferred', options);
+  expect(target.anchor).toBeUndefined();
+  expect(target.targetIndex).toBe(1);
+  const missing = scan(content, scroller, 0, true, 'refresh', 'absent', options);
+  expect(missing.targetIndex).toBeUndefined();
+  expect(missing.anchor).toBeUndefined();
+  expect(missing.point).toBeUndefined();
+  expect(missing.rects).toEqual([]);
+  Reflect.deleteProperty(Range.prototype, 'getClientRects');
+  const noLayout = scan(content, scroller, 1, true, 'refresh', undefined, options);
+  expect(noLayout.total).toBe(2);
+  expect(noLayout.anchor).toBeUndefined();
+  expect(noLayout.point?.node).toBe(content.lastChild!.firstChild);
 });

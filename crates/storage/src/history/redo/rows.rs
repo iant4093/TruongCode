@@ -40,6 +40,12 @@ const SPECS: &[Spec] = &[
         filter: "message_id IN gone",
     },
     Spec {
+        table: "tool_changes",
+        columns: "call_part,result_part,owner,call_id,created_at,bytes,body,proof",
+        filter: "call_part IN (SELECT id FROM message_parts WHERE message_id IN gone)
+              OR result_part IN (SELECT id FROM message_parts WHERE message_id IN gone)",
+    },
+    Spec {
         table: "snapshots",
         columns: "rowid,id,session_id,message_id,git_tree_oid,files_json,created_at",
         filter: "id IN lost",

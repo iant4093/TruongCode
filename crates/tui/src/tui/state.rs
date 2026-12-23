@@ -254,7 +254,7 @@ pub enum Effect {
     Jobs(Uuid),
     /// Act on a single pending worker picker request.
     Workers(Uuid),
-    /// Open only the live diff snapshot requested by this terminal.
+    /// Open only the change review requested by this terminal.
     Diff(Uuid),
     /// Convert a confirmed, displayed snapshot into an editable draft.
     DraftGitReview(Uuid),
@@ -502,6 +502,9 @@ pub struct ToolCard {
     pub diff: Option<String>,
     // Only exact paired live events can authorize an in-memory review.
     diff_origin: Option<diff::Origin>,
+    // Replay retains only a compact binding. Never populate diff from
+    // saved rows or let a replay authorize a matching late live event.
+    saved_change: Option<Box<opencode_storage::repository::SavedChangeKey>>,
     /// Whether the tool reported an error.
     pub is_error: bool,
     /// Whether the tool output was truncated by the runtime.
@@ -540,6 +543,7 @@ impl ToolCard {
             output: String::new(),
             diff: None,
             diff_origin: None,
+            saved_change: None,
             is_error: false,
             truncated: false,
             images: Vec::new(),
@@ -2722,6 +2726,19 @@ impl AppState {
         // Keep references to IDs and transcript positions, not copies of
         // large outputs or images. A missing batch cannot consume a later one.
         let mut pending: HashMap<_, VecDeque<_>> = HashMap::new();
+        let keys = if self.worker_parent.is_none()
+            && messages
+                .iter()
+                .all(|m| Some(m.session_id) == self.session_id)
+        {
+            opencode_storage::repository::SavedChangeKey::visible(messages)
+        } else {
+            Vec::new()
+        };
+        let mut saved = keys
+            .iter()
+            .map(|key| (key.call(), key))
+            .collect::<HashMap<_, _>>();
         for message in messages {
             let owned = self.session_id == Some(message.session_id);
             let first_seen = owned && self.restored_rows.insert(message.id);
@@ -2884,6 +2901,13 @@ impl AppState {
                         };
                         if let Some(TranscriptEntry::Tool(card)) = self.transcript.get_mut(index) {
                             card.finish(output, *is_error, *truncated, images, None, elapsed);
+                            if first_seen {
+                                if let Some(id) = card.message_id {
+                                    let pair = (id, message.id, call_id.as_str(), name.as_str());
+                                    card.saved_change =
+                                        saved.remove(&pair).map(|key| Box::new(key.clone()));
+                                }
+                            }
                         }
                     }
                     (Role::Assistant | Role::User, MessagePart::Compaction { summary, .. }) => {
@@ -3098,6 +3122,7 @@ impl AppState {
                             .is_some_and(|origin| origin.session != *session_id)
                     {
                         card.diff_origin = None;
+                        card.saved_change = None;
                     }
                     if card.status == ToolStatus::Running {
                         let duration = card.elapsed_ms(Instant::now());

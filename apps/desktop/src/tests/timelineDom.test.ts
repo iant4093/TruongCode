@@ -218,6 +218,123 @@ it('clips a longer prompt visually, preserves quote text and expands while findi
   expect(body.classList.contains('is-folded')).toBe(true);
 });
 
+it('starts Find on screen and refines the chosen offset without undoing manual navigation', async () => {
+  await mount({ reduceMotion: 'on' }, { text: 'alpha alphabet alphabet alphabet', reply: 'other words' });
+  const scroller = get('.workbench-scroll');
+  const scroll = vi.fn(({ top }: { top: number }) => { scroller.scrollTop = top; });
+  Object.defineProperties(scroller, {
+    clientHeight: { value: 400 }, scrollHeight: { value: 2400 }, scrollTo: { value: scroll },
+  });
+  scroller.getBoundingClientRect = () => new DOMRect(0, 0, 600, 400);
+  const original = Object.getOwnPropertyDescriptor(Range.prototype, 'getClientRects');
+  const lines = new Map([[0, 100], [6, 800], [15, 900], [24, 1500]]);
+  Object.defineProperty(Range.prototype, 'getClientRects', {
+    configurable: true, value(this: Range) {
+      return [new DOMRect(25, lines.get(this.startOffset)! - scroller.scrollTop, 50, 14)];
+    },
+  });
+  try {
+    await key('f', { code: 'KeyF', ctrlKey: true });
+    scroller.scrollTop = 700;
+    await type('.find-input', 'alpha');
+    expect(get('[data-find-status]').textContent).toBe('2 of 4');
+    expect(scroll).not.toHaveBeenCalled();
+    expect(scroller.scrollTop).toBe(700);
+    await key('Enter', {}, get('.find-input'));
+    expect(get('[data-find-status]').textContent).toBe('3 of 4');
+    expect(scroller.scrollTop).toBe(707);
+    await type('.find-input', 'alphabet');
+    expect(get('[data-find-status]').textContent).toBe('2 of 3');
+    expect(scroll).toHaveBeenCalledTimes(1);
+    scroller.scrollTop = 0;
+    await type('.find-input', 'alpha');
+    expect(get('[data-find-status]').textContent).toBe('1 of 4');
+    expect(scroller.scrollTop).toBe(0);
+    scroller.scrollTop = 280;
+    await type('.find-input', 'alph');
+    expect(get('[data-find-status]').textContent).toBe('2 of 4');
+    expect(scroller.scrollTop).toBe(607);
+    scroller.scrollTop = 1700;
+    await type('.find-input', 'alpha');
+    expect(get('[data-find-status]').textContent).toBe('4 of 4');
+    expect(scroller.scrollTop).toBe(1307);
+    expect(document.activeElement).toBe(get('.find-input'));
+    expect(scroll).toHaveBeenCalledTimes(3);
+  } finally {
+    if (original) Object.defineProperty(Range.prototype, 'getClientRects', original);
+    else Reflect.deleteProperty(Range.prototype, 'getClientRects');
+  }
+});
+
+it('respects a manual scroll past a lone hit until Enter or a preview explicitly selects it again', async () => {
+  await mount({ findPreviews: true, reduceMotion: 'on' }, { text: 'one needle', reply: 'other words' });
+  const scroller = get('.workbench-scroll');
+  Object.defineProperties(scroller, {
+    clientHeight: { value: 400 }, scrollHeight: { value: 2400 },
+  });
+  const scroll = vi.fn(({ top }: { top: number }) => { scroller.scrollTop = top; });
+  Object.defineProperty(scroller, 'scrollTo', { value: scroll });
+  const original = Object.getOwnPropertyDescriptor(Range.prototype, 'getClientRects');
+  let measurement = 800;
+  Object.defineProperty(Range.prototype, 'getClientRects', {
+    configurable: true, value: () => [new DOMRect(25, measurement - scroller.scrollTop, 20, 14)],
+  });
+  try {
+    await key('f', { code: 'KeyF', ctrlKey: true });
+    await type('.find-input', 'needle');
+    expect(get('[data-find-status]').textContent).toBe('1 of 1');
+    expect(scroll).toHaveBeenCalledTimes(1);
+    expect(scroller.scrollTop).toBe(607);
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => frames.push(callback));
+    scroller.scrollTop = 1250;
+    measurement = 800.65;
+    await act(async () => {
+      window.dispatchEvent(new Event('resize'));
+      for (const frame of frames.splice(0)) frame(performance.now());
+    });
+    expect(scroll).toHaveBeenCalledTimes(1);
+    expect(scroller.scrollTop).toBe(1250);
+    await key('Enter', {}, get('.find-input'));
+    expect(scroll).toHaveBeenCalledTimes(2);
+    expect(scroller.scrollTop).toBeCloseTo(607.65);
+    scroller.scrollTop = 1400;
+    await click('.find-preview-trigger');
+    await click('.find-previews [role="option"]');
+    expect(scroll).toHaveBeenCalledTimes(3);
+    expect(scroller.scrollTop).toBeCloseTo(607.65);
+  } finally {
+    if (original) Object.defineProperty(Range.prototype, 'getClientRects', original);
+    else Reflect.deleteProperty(Range.prototype, 'getClientRects');
+  }
+});
+
+it('keeps the same visible reply while opening Find and respects manual scroll on exit', async () => {
+  await mount({ foldUserMessages: true });
+  const scroller = get('.workbench-scroll');
+  const prompt = get('.turn-bubble-text');
+  const height = () => prompt.classList.contains('is-folded') ? 250 : 730;
+  Object.defineProperties(scroller, {
+    clientHeight: { value: 360 }, scrollHeight: { get: () => height() + 800 },
+  });
+  scroller.getBoundingClientRect = () => new DOMRect(20, 30, 640, 360);
+  const row = (y: number, size: number) => new DOMRect(20, 30 + y - scroller.scrollTop, 640, size);
+  get('[data-turn-id]').getBoundingClientRect = () => row(0, height() + 800);
+  get('.turn-request-row').getBoundingClientRect = () => row(0, height());
+  get('.turn-response').getBoundingClientRect = () => row(height(), 800);
+  scroller.scrollTop = 280;
+  await act(async () => { scroller.dispatchEvent(new Event('scroll')); });
+  await key('f', { code: 'KeyF', ctrlKey: true });
+  expect(document.activeElement).toBe(get('.find-input'));
+  expect(prompt.classList.contains('is-folded')).toBe(false);
+  expect(scroller.scrollTop).toBe(760);
+  scroller.scrollTop += 90;
+  await act(async () => { scroller.dispatchEvent(new Event('scroll')); });
+  await key('Escape', {}, get('.find-input'));
+  expect(prompt.classList.contains('is-folded')).toBe(true);
+  expect(scroller.scrollTop).toBe(370);
+});
+
 it('remeasures a naturally wrapped paragraph as the workbench narrows and widens', async () => {
   const observers = new Map<Element, () => void>();
   vi.stubGlobal('ResizeObserver', class {

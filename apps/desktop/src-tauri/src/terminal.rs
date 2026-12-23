@@ -47,9 +47,9 @@
 //! * The host resolves `cwd` from the displayed session's saved directory.
 //!   A draft opens at the workspace root. Never accept a browser path.
 //! * Provider `*_API_KEY` environment variables are scrubbed from the shell
-//!   environment (matching the `bash` tool and MCP children); `TERM`,
-//!   `COLORTERM` and the rest of the user's environment are inherited, and
-//!   the user can `export` a key in their own terminal if they need it.
+//!   environment. We advertise the embedded terminal's capabilities and
+//!   remove the launching emulator's shell hooks and session identity.
+//!   Git askpass, SSH and the user's other settings remain available.
 //! * At most [`DEFAULT_MAX_SESSIONS`] (8) live sessions; sizes are clamped to
 //!   the PTY's supported range. Every fallible step returns a clean error
 //!   string — panicking unwraps/expects appear only in tests.
@@ -1185,11 +1185,160 @@ fn build_shell_command(launch: &ShellLaunch, cwd: &Path) -> CommandBuilder {
         builder.arg(arg);
     }
     builder.cwd(cwd);
+    configure_terminal_env(&mut builder);
+    builder
+}
+
+// A shell started in the workbench is not attached to the emulator that
+// launched TruongCode. Shell hooks can issue private escape sequences or
+// control a different session if they still see that session's identity.
+fn parent_terminal_marker(key: &OsStr) -> bool {
+    let key = key.to_string_lossy();
+    #[cfg(windows)]
+    let key = key.to_ascii_uppercase();
+    matches!(
+        &*key,
+        "TERM_PROGRAM"
+            | "TERM_PROGRAM_VERSION"
+            | "TERM_SESSION_ID"
+            | "LC_TERMINAL"
+            | "LC_TERMINAL_VERSION"
+            | "TERMINAL_EMULATOR"
+            | "WT_SESSION"
+            | "WT_PROFILE_ID"
+            | "VSCODE_INJECTION"
+            | "VSCODE_SHELL_INTEGRATION"
+            | "VSCODE_NONCE"
+    ) || [
+        "WARP_",
+        "ITERM_",
+        "ITERM2_",
+        "KITTY_",
+        "KONSOLE_",
+        "WEZTERM_",
+        "GHOSTTY_",
+        "ALACRITTY_",
+    ]
+    .iter()
+    .any(|prefix| key.starts_with(prefix))
+}
+
+fn configure_terminal_env(builder: &mut CommandBuilder) {
+    // portable-pty can also import registry values on Windows. Keep
+    // VSCODE_GIT_* as an inherited GIT_ASKPASS may still require them.
+    let foreign: Vec<_> = builder
+        .iter_full_env_as_str()
+        .filter(|(name, _)| parent_terminal_marker(OsStr::new(name)))
+        .map(|(name, _)| name.to_owned())
+        .collect();
+    for name in foreign {
+        builder.env_remove(name);
+    }
+    // The string iterator skips entries with non-UTF-8 values.
+    for (name, value) in std::env::vars_os() {
+        if (name.to_str().is_none() || value.to_str().is_none()) && parent_terminal_marker(&name) {
+            builder.env_remove(name);
+        }
+    }
     builder.env("TERM", "xterm-256color");
     builder.env("COLORTERM", "truecolor");
     builder.env("TERM_PROGRAM", "TruongCode");
-    opencode_tools::bash::scrub_provider_env(&mut builder);
-    builder
+    opencode_tools::bash::scrub_provider_env(builder);
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    const PARENT: &[&str] = &[
+        "TERM_PROGRAM_VERSION",
+        "TERM_SESSION_ID",
+        "LC_TERMINAL",
+        "LC_TERMINAL_VERSION",
+        "TERMINAL_EMULATOR",
+        "WT_SESSION",
+        "WT_PROFILE_ID",
+        "WARP_IS_LOCAL_SHELL_SESSION",
+        "ITERM_PROFILE",
+        "ITERM2_SQUELCH_MARK",
+        "KITTY_WINDOW_ID",
+        "KONSOLE_DBUS_SERVICE",
+        "WEZTERM_PANE",
+        "GHOSTTY_RESOURCES_DIR",
+        "ALACRITTY_SOCKET",
+        "VSCODE_INJECTION",
+        "VSCODE_SHELL_INTEGRATION",
+        "VSCODE_NONCE",
+    ];
+    const USER: &[&str] = &[
+        "VSCODE_GIT_IPC_HANDLE",
+        "VSCODE_GIT_ASKPASS_NODE",
+        "GIT_ASKPASS",
+        "SSH_AUTH_SOCK",
+        "SHELL",
+        "LC_CTYPE",
+        "WT_SESSION_COUNT",
+        "TERM_PROGRAMMING",
+    ];
+
+    #[test]
+    fn embedded_shell_discards_outer_identity_but_preserves_askpass() {
+        let mut builder = CommandBuilder::new("shell");
+        builder.env_clear();
+        for name in PARENT
+            .iter()
+            .chain(USER)
+            .chain(&["TERM_PROGRAM", "TERM", "COLORTERM"])
+        {
+            builder.env(name, "parent");
+        }
+        #[cfg(windows)]
+        builder.env("kItTy_wInDoW_Id", "alias");
+        configure_terminal_env(&mut builder);
+        for name in PARENT {
+            assert_eq!(builder.get_env(name), None, "{name}");
+        }
+        for name in USER {
+            assert_eq!(builder.get_env(name), Some(OsStr::new("parent")), "{name}");
+        }
+        assert_eq!(builder.get_env("TERM"), Some(OsStr::new("xterm-256color")));
+        assert_eq!(builder.get_env("COLORTERM"), Some(OsStr::new("truecolor")));
+        assert_eq!(
+            builder.get_env("TERM_PROGRAM"),
+            Some(OsStr::new("TruongCode"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pty_child_announces_only_the_embedded_terminal() {
+        let mut builder = CommandBuilder::new("/bin/sh");
+        builder.args([
+            "-c",
+            r#"
+            test "$TERM_PROGRAM" = TruongCode &&
+            test "$TERM" = xterm-256color &&
+            test "$COLORTERM" = truecolor &&
+            test -z "$TERM_PROGRAM_VERSION$LC_TERMINAL$KITTY_PID$VSCODE_INJECTION" &&
+            test "$VSCODE_GIT_IPC_HANDLE" = keep-me
+        "#,
+        ]);
+        for name in [
+            "TERM_PROGRAM",
+            "TERM_PROGRAM_VERSION",
+            "LC_TERMINAL",
+            "KITTY_PID",
+            "VSCODE_INJECTION",
+        ] {
+            builder.env(name, "outer");
+        }
+        builder.env("VSCODE_GIT_IPC_HANDLE", "keep-me");
+        configure_terminal_env(&mut builder);
+        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+        let mut child = pair.slave.spawn_command(builder).unwrap();
+        drop(pair.slave);
+        assert!(child.wait().unwrap().success());
+    }
 }
 
 // ---------------------------------------------------------------------------

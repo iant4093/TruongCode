@@ -26,6 +26,12 @@ pub(super) fn visible(
     };
     // The repository lock is released before consulting the task guard.
     let messages = projection.messages();
+    // Only primary display responses receive these previews. Session
+    // transfer and drafts always use the original, metadata-free rows.
+    let mut changes = std::collections::HashMap::<_, Vec<_>>::new();
+    for change in runtime.saved_tool_changes(&projection.session, messages) {
+        changes.entry(change.result_id).or_default().push(change);
+    }
     let last = latest_todo_arguments(messages, expected.id);
     // Avoid credential-store reads entirely on chats without a matched plan.
     let mut safe = last.and_then(|args| {
@@ -52,6 +58,9 @@ pub(super) fn visible(
                 Some(previews) => MessageDto::with_previews(source, previews),
                 None => MessageDto::history(source),
             };
+            if projection.session.parent_id.is_none() && source.role == opencode_core::Role::Tool {
+                message.display_changes(changes.remove(&source.id).unwrap_or_default());
+            }
             // Compare identity to the original part, not its content or an ID
             // which a user can import more than once. public_parts skips private
             // provider replay items, just as MessageDto::history does.

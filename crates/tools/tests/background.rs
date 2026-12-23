@@ -3084,6 +3084,40 @@ mod handoff {
     }
 
     #[tokio::test]
+    async fn interactive_prelaunch_rechecks_after_permission_and_before_spawning() {
+        use opencode_tools::bash::with_checked_foreground_launch;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // A quoted command also exercises the Windows piped cmd.exe path.
+        for command in ["echo plain > marker", r#"echo "quoted" > marker"#] {
+            for valid_checks in 0..=2 {
+                let h = ShellHarness::new();
+                let ctx = h.ctx();
+                let checks = Arc::new(AtomicUsize::new(0));
+                let observed = checks.clone();
+                let launched = CancellationToken::new();
+                let signal = launched.clone();
+                let tool = BashTool::new();
+                let result = with_checked_foreground_launch(
+                    tool.execute(json!({"command":command}), &ctx),
+                    move || observed.fetch_add(1, Ordering::SeqCst) < valid_checks,
+                    move || signal.cancel(),
+                )
+                .await;
+                assert_eq!(checks.load(Ordering::SeqCst), (valid_checks + 1).min(2));
+                assert_eq!(h.temp.path().join("marker").exists(), valid_checks == 2);
+                assert_eq!(launched.is_cancelled(), valid_checks == 2);
+                if valid_checks == 2 {
+                    assert_eq!(result.unwrap().metadata["exit_code"], 0);
+                } else {
+                    assert!(matches!(result, Err(ToolError::PermissionDenied { .. })));
+                }
+                h.cleanup().await;
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn manual_shell_and_background_launch_never_offer_handoff() {
         let h = ShellHarness::new();
         let ctx = h.ctx();

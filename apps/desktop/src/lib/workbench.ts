@@ -11,8 +11,8 @@
 //    subagent child session never leak into the visible transcript.
 //  * `turn_finished` clears optimistic streaming state; the host then calls
 //    `bootstrap()` and applies the snapshot. Per-turn stop notices and live-only
-//    tool diffs/durations are carried across that resync (the frozen
-//    `tool_result` message part does not persist a diff).
+//    timings and legacy live diffs survive that resync. Saved native
+//    changes have a separate, display-only authorization on each result.
 //  * No business logic lives here: no permission decisions, no accounting, no
 //    session persistence. The reducer only mirrors what Rust reported.
 
@@ -35,6 +35,8 @@ import { appendLiveText } from './liveText';
 import { displaySummary, projectTodos, reconcileTodos, restoreTodos, type TodoView } from './todos';
 import { updateDiagnostics } from './lspDiagnostic';
 import { rootSessionIdFor } from './accessMode';
+import { restoreToolChanges } from './toolChangesSaved';
+import { resolveTool, type ToolOwner } from './toolSelection';
 import { recentReceipts, validExternalPrompt, type ExternalPrompt, type PromptReceipts } from './sessionHandoff';
 import { afterCompaction, emptyContext, measureStep, restoreContext, type ContextHistory } from './contextUsage';
 import {
@@ -44,7 +46,7 @@ import {
   collectToolExtras,
   createTurn,
   isTimelineHiddenTool,
-  turnHasTool,
+  toolKey,
   turnStopNotice,
   type LedgerBlock,
   type NoticeKind,
@@ -114,6 +116,8 @@ export interface WorkbenchState extends TodoView {
   /** Inline ledger notices not attached to a turn (command rejections, …). */
   ledgerNotices: NoticeView[];
   selectedToolCallId: string | null;
+  selectedToolOwner?: ToolOwner | null;
+  settledChanges?: ReadonlySet<string>;
   /** Screen-reader status announcement for the last meaningful transition. */
   announcement: string;
   /** Turn currently receiving deltas (optimistic send or live events). */
@@ -392,6 +396,7 @@ function startToolCall(
     tool.callId === event.call_id && (tool.messageId === event.message_id || tool.messageId === null));
   if (existingIndex >= 0) {
     const existing = turn.tools[existingIndex];
+    if (existing.changeChecked) return turn;
     const tools = turn.tools.slice();
     tools[existingIndex] = {
       ...existing,
@@ -441,6 +446,7 @@ function completeToolCall(
   const index = turn.tools.findIndex((tool) =>
     tool.callId === event.call_id && (tool.messageId === event.message_id || tool.messageId === null));
   const previous = index >= 0 ? turn.tools[index] : null;
+  if (previous?.changeChecked) return turn;
   const hidden = isTimelineHiddenTool(event.name || previous?.name || '');
   const seq = previous ? previous.seq : turn.sequence;
   const completed: ToolStepView = {
@@ -558,11 +564,23 @@ export function setCancelling(state: WorkbenchState, cancelling: boolean): Workb
   return state.cancelling === cancelling ? state : { ...state, cancelling };
 }
 
-export function selectTool(state: WorkbenchState, callId: string | null): WorkbenchState {
-  if (state.selectedToolCallId === callId) {
-    return state;
-  }
-  return { ...state, selectedToolCallId: callId };
+export function selectTool(state: WorkbenchState, callId: string | null, clicked?: ToolStepView): WorkbenchState {
+  const selection = resolveTool(state.turns, callId, undefined, clicked);
+  if (clicked && !selection) return state;
+  if (state.selectedToolCallId === callId && selectedTool(state) === (selection?.tool ?? null)) return state;
+  return { ...state, selectedToolCallId: callId, selectedToolOwner: selection?.owner ?? null };
+}
+
+/** Follow a completion only if the visible streaming step received it.
+ * A late callback or a worker can carry the same provider call id. */
+export function followToolDiff(
+  state: WorkbenchState, event: Extract<AgentEvent, { type: 'tool_call_completed' }>,
+): WorkbenchState {
+  if (!event.diff?.trim() || event.session_id !== state.activeSessionId || !state.streamingTurnId) return state;
+  const turn = state.turns.find((entry) => entry.id === state.streamingTurnId);
+  const step = turn?.tools.find((tool) => !tool.changeChecked && tool.messageId === event.message_id &&
+    tool.callId === event.call_id && tool.name === event.name && tool.diff === event.diff);
+  return step ? selectTool(state, step.callId, step) : state;
 }
 
 /** Apply the effective mode returned by `switch_mode` to the visible state. */
@@ -832,8 +850,13 @@ export function stateFromSnapshot(
   options: SnapshotOptions = {},
 ): WorkbenchState {
   const fresh = options.fresh === true || previous === undefined;
-  const previousTools = previous && !fresh ? collectToolExtras(previous.turns, snapshot.messages) : undefined;
+  const sameSession = previous && !fresh && !!snapshot.session && previous.activeSessionId === snapshot.session.id &&
+    previous.activeSession?.created_at === snapshot.session.created_at &&
+    previous.workspacePath === snapshot.workspace_path &&
+    snapshot.messages.every((message) => message.session_id === previous.activeSessionId);
+  const previousTools = sameSession ? collectToolExtras(previous.turns, snapshot.messages) : undefined;
   let turns = buildTurnsFromMessages(snapshot.messages, previousTools, snapshot.foreground_shells);
+  const settledChanges = restoreToolChanges(snapshot, turns);
   // T70: `busy` is the displayed session's own busy state; `running_session_ids`
   // lists every running session. Only the displayed session's transcript
   // streams. (When a legacy/partial payload omits the list, fall back to T56's
@@ -852,9 +875,6 @@ export function stateFromSnapshot(
       : snapshot.busy;
 
   if (previous && !fresh) {
-    const sameSession = !!snapshot.session?.id && previous.activeSessionId === snapshot.session.id &&
-      previous.workspacePath === snapshot.workspace_path &&
-      snapshot.messages.every((message) => message.session_id === previous.activeSessionId);
     turns = turns.map((turn, index) => {
       const old = previous.turns[index];
       // A rewind or a concurrent edit can replace the prompt at this index.
@@ -873,8 +893,10 @@ export function stateFromSnapshot(
       ) {
         // Persistence can beat the injection event. A saved user message
         // must never be requeued when the turn subsequently finishes.
-        return old.steerPending && turn.request?.id && old.request?.id === turn.request.id
-          ? { ...old, steerPending: false } : old;
+        const live = old.tools.some((tool) => tool.changeChecked)
+          ? { ...old, tools: old.tools.filter((tool) => !tool.changeChecked) } : old;
+        return live.steerPending && turn.request?.id && live.request?.id === turn.request.id
+          ? { ...live, steerPending: false } : live;
       }
       if (sameRenderedReply(old, turn)) {
         turn = { ...turn, renderKey: old.renderKey ?? old.id };
@@ -891,8 +913,7 @@ export function stateFromSnapshot(
 
   // Another chat can finish and cause a refresh after the receiver starts
   // streaming but before its first user message is visible in storage.
-  if (previous && !fresh && viewingRunning && previous.workspacePath === snapshot.workspace_path &&
-      previous.activeSessionId === snapshot.session?.id && previous.streamingTurnId?.startsWith('handoff-') &&
+  if (sameSession && viewingRunning && previous.streamingTurnId?.startsWith('handoff-') &&
       turns.length + 1 === previous.turns.length &&
       turns.every((turn, index) => turn.id === previous.turns[index].id)) {
     const received = previous.turns[turns.length];
@@ -932,6 +953,7 @@ export function stateFromSnapshot(
     ? (sessions.find((session) => session.id === snapshot.session?.id) ?? snapshot.session)
     : null;
   const base = previous ?? initialState();
+  const selected = sameSession ? resolveTool(turns, previous.selectedToolCallId, previous.selectedToolOwner) : null;
 
   return hydrateSteer({
     workspacePath: snapshot.workspace_path,
@@ -974,10 +996,9 @@ export function stateFromSnapshot(
     permissions: fresh ? [] : (previous?.permissions ?? []),
     alerts: fresh ? [] : base.alerts,
     ledgerNotices: fresh ? [] : base.ledgerNotices,
-    selectedToolCallId:
-      !fresh && previous && turnHasTool(turns, previous.selectedToolCallId)
-        ? previous.selectedToolCallId
-        : null,
+    selectedToolCallId: selected?.tool.callId ?? null,
+    selectedToolOwner: selected?.owner,
+    settledChanges,
     announcement: fresh ? '' : base.announcement,
     streamingTurnId,
     counter: base.counter,
@@ -1024,6 +1045,9 @@ export function stateFromSessionDetail(
       livePermissionRoots.has(rootSessionIdFor(knownForPermissions, request.session_id)),
   );
   let turns = buildTurnsFromMessages(detail.messages, undefined, detail.foreground_shells);
+  const settledChanges = restoreToolChanges({
+    workspace_path: state.workspacePath, session, sessions: state.sessions, messages: detail.messages,
+  }, turns);
   let streamingTurnId: string | null = null;
   if (viewingRunning && turns.length > 0) {
     const lastIndex = turns.length - 1;
@@ -1060,6 +1084,8 @@ export function stateFromSessionDetail(
     alerts: [],
     ledgerNotices: [],
     selectedToolCallId: null,
+    selectedToolOwner: undefined,
+    settledChanges,
     streamingTurnId,
     announcement: `Loaded ${sessionTitle(session)}.`,
   }, detail, state);
@@ -1508,7 +1534,7 @@ export function applyAgentEvent(
       );
     }
     case 'tool_call_started': {
-      if (!acceptsStreamingEvents(scoped)) {
+      if (!acceptsStreamingEvents(scoped) || scoped.settledChanges?.has(toolKey(event.message_id, event.call_id))) {
         return scoped;
       }
       const ensured = ensureStreamingTurn(scoped, now);
@@ -1522,7 +1548,7 @@ export function applyAgentEvent(
           ? { ...tool, progress: tool.progress + event.delta } : tool,
       );
     case 'tool_call_completed': {
-      if (!acceptsStreamingEvents(scoped)) {
+      if (!acceptsStreamingEvents(scoped) || scoped.settledChanges?.has(toolKey(event.message_id, event.call_id))) {
         return scoped;
       }
       const ensured = ensureStreamingTurn(scoped, now);
@@ -1624,14 +1650,5 @@ export function streamingLabel(state: WorkbenchState): string {
 
 /** Whether a selected tool still exists in the transcript. */
 export function selectedTool(state: WorkbenchState): ToolStepView | null {
-  if (!state.selectedToolCallId) {
-    return null;
-  }
-  for (const turn of state.turns) {
-    const tool = turn.tools.find((entry) => entry.callId === state.selectedToolCallId);
-    if (tool && !isTimelineHiddenTool(tool.name)) {
-      return tool;
-    }
-  }
-  return null;
+  return resolveTool(state.turns, state.selectedToolCallId, state.selectedToolOwner)?.tool ?? null;
 }

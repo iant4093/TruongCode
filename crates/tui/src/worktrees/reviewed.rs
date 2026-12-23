@@ -222,6 +222,12 @@ impl PartialEq for Pin {
     }
 }
 impl Pin {
+    /// Stable volume and directory identity for verifying local previews
+    /// after the original handle has been released.
+    pub(crate) fn identity(&self) -> (u64, u64) {
+        self.id
+    }
+
     /// Detect replacement at the same path, including redirection through a symlink.
     pub fn is_current(&self) -> bool {
         Self::open(&self.path).is_ok_and(|current| current == *self)

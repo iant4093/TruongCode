@@ -415,7 +415,7 @@ fn help(frame: &mut Frame, inner: Rect, theme: &Theme, git: bool) {
         if git {
             "Git changes · keyboard shortcuts"
         } else {
-            "Live changes · keyboard shortcuts"
+            "Chat changes · keyboard shortcuts"
         },
         "↑ ↓ or k j        Move one row",
         "PgUp PgDn         Page up or down · Ctrl+B / Ctrl+F",
@@ -441,12 +441,12 @@ fn help(frame: &mut Frame, inner: Rect, theme: &Theme, git: bool) {
         if git {
             "Read-only Git snapshot. Reopen the same comparison to refresh."
         } else {
-            "Only verified, completed edits from this chat in this terminal."
+            "Only verified, completed edits from this chat appear here."
         },
         if git {
             "Secret paths, denied files and unsupported formats are hidden."
         } else {
-            "Each occurrence is separate. Saved chats do not retain diffs."
+            "Saved previews expire after 30 days and may be pruned earlier."
         },
         "Errors, partial patches and unverified results are omitted.",
         if git {
@@ -702,10 +702,15 @@ pub(super) fn draw(
     frame.render_widget(Clear, area);
     frame.render_widget(Block::new().style(theme.base()), area);
     let (title, summary, refresh) = match menu.source {
+        ReviewSource::Session if menu.saved => (
+            "Chat file changes",
+            "This chat · includes saved edits · newest first",
+            "Saved previews expire · reopen /diff to refresh",
+        ),
         ReviewSource::Session => (
             "Live file changes",
             "This chat · live snapshot · newest first · repeated edits shown separately",
-            "Live edits only · saved chats have no diffs · reopen /diff to refresh",
+            "Live edits · reopen /diff to refresh",
         ),
         ReviewSource::Uncommitted => (
             "Git worktree changes",
@@ -870,7 +875,7 @@ pub(super) fn draw(
         } else {
             content.push(Line::styled("No live changes", active));
             content.push(Line::raw(
-                "New edit, write and apply_patch diffs will appear on the next review.",
+                "No saved edits are available in this view. Reopen /diff after an edit.",
             ));
         }
         content.resize_with(page + 3, Line::default);

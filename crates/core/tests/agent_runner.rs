@@ -5807,3 +5807,97 @@ async fn cancellation_settles_file_commit_without_starting_waiters_or_losing_sib
         assert_eq!(results[3].output, "Cancelled by user");
     }
 }
+
+#[tokio::test]
+async fn display_only_changes_preserve_tool_ordinals_and_never_enter_provider_history() {
+    #[derive(Default)]
+    struct Captured {
+        messages: InMemoryMessageStore,
+        changes: Mutex<Vec<(Uuid, Uuid, usize, String)>>,
+    }
+
+    impl MessageStore for Captured {
+        fn load_messages(&self, id: Uuid) -> Result<Vec<Message>, AgentError> {
+            self.messages.load_messages(id)
+        }
+        fn save_message(&self, m: &Message) -> Result<(), AgentError> {
+            self.messages.save_message(m)
+        }
+        fn save_tool_message(
+            &self,
+            assistant: &Message,
+            result: &Message,
+            diffs: &[(usize, &str)],
+        ) -> Result<(), AgentError> {
+            assert_eq!(assistant.role, Role::Assistant);
+            assert_eq!(result.role, Role::Tool);
+            assert_eq!(
+                self.load_messages(result.session_id)?.last(),
+                Some(assistant)
+            );
+            self.save_message(result)?;
+            for (index, body) in diffs {
+                self.changes.lock().unwrap().push((
+                    assistant.id,
+                    result.id,
+                    *index,
+                    body.to_string(),
+                ));
+            }
+            Ok(())
+        }
+    }
+    let tools = [
+        ("other", "unrelated", false),
+        ("write", "verified draft", false),
+        ("edit", "incomplete", true),
+    ]
+    .into_iter()
+    .map(|(name, diff, truncated)| {
+        let mut output = ToolOutput::text("ok");
+        output.diff = Some(diff.into());
+        output.truncated = truncated;
+        mock_tool_with_output(name, true, Vec::new(), output).0
+    })
+    .collect();
+    let store = Arc::new(Captured::default());
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("a", "other"),
+                call_args("a", "{}"),
+                call_start("b", "write"),
+                call_args("b", "{}"),
+                call_start("c", "edit"),
+                call_args("c", "{}"),
+                usage(8, 3),
+                done(),
+            ]),
+            Script::ok(vec![text("done"), usage(12, 2), done()]),
+        ])
+        .with_model(model_with(true, false))
+        .with_tools(tools)
+        .with_store(store.clone()),
+    );
+    let outcome = h.run("make changes").await.unwrap();
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    let rows = h.messages();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(
+        *store.changes.lock().unwrap(),
+        vec![(rows[1].id, rows[2].id, 1, "verified draft".into())]
+    );
+    assert_eq!(
+        rows[2].parts,
+        vec![
+            MessagePart::tool_result("a", "other", "ok", false, false),
+            MessagePart::tool_result("b", "write", "ok", false, false),
+            MessagePart::tool_result("c", "edit", "ok", false, true),
+        ]
+    );
+    assert_eq!(h.requests()[1].messages, rows[..3]);
+    assert_eq!(
+        tool_completed(h.events())[1].diff.as_deref(),
+        Some("verified draft")
+    );
+}
