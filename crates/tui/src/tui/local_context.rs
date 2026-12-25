@@ -1,7 +1,9 @@
 //! One direct local command. A slash completion only prepares the verb.
 //! The named path, including spaces, is never expanded or run as shell text.
+use super::file::Stamp;
 use super::{valid_relative, Action, AppState, Effect, NoticeKind, Overlay, Phase, Source};
-use std::fmt;
+use crate::tui::{file_search::Target, tabs::Identity};
+use std::{fmt, path::PathBuf};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -48,6 +50,32 @@ pub(in crate::tui) struct Typed {
     intent: Intent,
     text: Zeroizing<String>,
     picked_directory: bool,
+    picked: Option<Box<Picked>>,
+}
+
+/// The path is already part of the exact draft. Keep the additional
+/// identity in memory only, outside the edit journal and command history.
+#[derive(Clone)]
+struct Picked {
+    stamp: Stamp,
+    tab: Identity,
+    workspace: PathBuf,
+    mode: opencode_core::AgentMode,
+    model: String,
+    agent: Option<String>,
+    painted: bool,
+}
+impl Picked {
+    fn current(&self, state: &AppState) -> bool {
+        state
+            .tabs
+            .find(self.tab.id)
+            .is_some_and(|tab| tab.identity() == self.tab)
+            && self.workspace == state.workspace_root
+            && self.mode == state.mode
+            && self.model == state.displayed_model()
+            && self.agent == state.active_agent
+    }
 }
 impl fmt::Debug for Typed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -56,7 +84,8 @@ impl fmt::Debug for Typed {
 }
 impl Typed {
     fn continues(&self, state: &AppState) -> bool {
-        if state.session_id != Some(self.intent.session)
+        if self.picked.is_some()
+            || state.session_id != Some(self.intent.session)
             || state.transcript_epoch != self.intent.epoch
         {
             return false;
@@ -92,6 +121,10 @@ impl Intent {
     fn matches_text(self, state: &AppState) -> bool {
         state.composer.typed_context.as_ref().is_some_and(|typed| {
             typed.intent == self
+                && typed
+                    .picked
+                    .as_deref()
+                    .is_none_or(|pick| pick.current(state))
                 && typed
                     .text
                     .chars()
@@ -151,6 +184,7 @@ impl AppState {
             self.composer.typed_context = Some(Box::new(Typed {
                 text: Zeroizing::new(text),
                 picked_directory: false,
+                picked: None,
                 intent: Intent {
                     id: Uuid::new_v4(),
                     session,
@@ -274,6 +308,7 @@ impl AppState {
         // Prompt commands share the edit chain, never the consent
         // to read an excerpt or a reference.
         let prefix = [
+            "/context",
             VERB,
             "/cd",
             "/init",
@@ -290,15 +325,12 @@ impl AppState {
             verb.get(..text.len())
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&text))
         });
-        if prefix
-            || reference(&text)
+        if !(prefix
+            || command(&text)
             || self.native_prompt_command(&text).is_some()
-            || text.split_whitespace().next() == Some("/attach")
+            || text.split_whitespace().next() == Some("/attach"))
+            || text != "/" && !prior.is_some_and(|prev| prev.continues(self))
         {
-            if text != "/" && !prior.is_some_and(|prev| prev.continues(self)) {
-                return;
-            }
-        } else if !command(&text) || prior.is_none() && chars.len() > "/context ".len() + 1 {
             return;
         }
         self.mark_local_command(text);
@@ -378,6 +410,7 @@ impl AppState {
             intent,
             text: Zeroizing::new(draft.clone()),
             picked_directory: false,
+            picked: None,
         }));
         self.show_excerpt(
             session,
@@ -418,6 +451,154 @@ impl AppState {
         }
     }
 
+    pub(in crate::tui) fn prepare_context_command(&mut self) {
+        let typed = self.direct_command_id().is_some() && self.composer.plain_queue_input();
+        self.composer.set_text("/context ");
+        if typed {
+            self.mark_local_command(self.composer.text());
+        }
+        self.suppress_repeat = true;
+    }
+
+    pub(in crate::tui) fn context_file_menu(&self) -> bool {
+        if !matches!(self.overlay, Overlay::Files { .. })
+            || self.composer.chars().first() != Some(&'/')
+        {
+            return false;
+        }
+        let chars = self.composer.chars();
+        chars.get(..8).is_some_and(|verb| {
+            verb.iter()
+                .zip("/context".chars())
+                .all(|(left, right)| left.eq_ignore_ascii_case(&right))
+        }) && chars.get(8).is_some_and(|ch| ch.is_whitespace())
+    }
+
+    /// Selection can only fill the complete, final operand of one typed
+    /// workspace command. A partial argument, quote, range or named reference
+    /// never becomes permission to read a different target.
+    pub(in crate::tui) fn context_candidate(
+        &self,
+        target: &Target,
+        path: &str,
+        expand: bool,
+    ) -> bool {
+        let Some(receipt) = target.context else {
+            return false;
+        };
+        if self.direct_command_id() != Some(receipt)
+            || !self.context_file_menu()
+            || !self.composer.plain_queue_input()
+            || !self.workspace_idle(target.session)
+            || self.file_menu.row_owner.as_deref() != Some(target)
+            || !matches!(
+                self.file_menu.status,
+                crate::tui::file_search::Status::Ready | crate::tui::file_search::Status::Partial
+            )
+            || target.query != path && crate::tui::file_search::mention_query(&target.query).1
+            || self.composer.chars().len() > 2080
+        {
+            return false;
+        }
+        let Some(chars) = self.composer.chars().get(..target.start) else {
+            return false;
+        };
+        let prefix: String = chars.iter().collect();
+        let Some((_, tail)) = prefix.split_once(' ') else {
+            return false;
+        };
+        let kind = tail.trim_matches(' ');
+        let actual = path.strip_suffix('/').unwrap_or(path);
+        if !valid_relative(actual)
+            || actual.contains('"')
+            || target.start + path.chars().count() + 2 > 2080
+        {
+            return false;
+        }
+        match kind {
+            "dir" => path.ends_with('/'),
+            "file" => path.ends_with('/') == expand,
+            _ => false,
+        }
+    }
+
+    pub(in crate::tui) fn fill_context_path(
+        &mut self,
+        target: &Target,
+        path: &str,
+        expand: bool,
+        stamp: Stamp,
+    ) {
+        if !self.context_candidate(target, path, expand) || stamp.directory != path.ends_with('/') {
+            return;
+        }
+        let Some(tab) = self.tabs.find(target.session).map(|tab| tab.identity()) else {
+            return;
+        };
+        let name = path.strip_suffix('/').unwrap_or(path);
+        let replacement = if expand {
+            format!("@{path}")
+        } else if name.contains([' ', '@']) {
+            format!("\"{name}\"")
+        } else {
+            name.to_owned()
+        };
+        let end = self.composer.cursor();
+        self.composer.replace_token(target.start, end, &replacement);
+        self.file_menu.reset();
+        self.overlay = Overlay::None;
+        self.mark_local_command(self.composer.text());
+        self.suppress_repeat = true;
+        if expand {
+            self.file_menu.folder = Some((target.start, path.to_owned()));
+            self.refresh_completion_overlay();
+            self.file_menu.needs_frame = true;
+            return;
+        }
+        let picked = Picked {
+            stamp,
+            workspace: self.workspace_root.clone(),
+            tab,
+            mode: self.mode,
+            model: self.displayed_model().to_owned(),
+            agent: self.active_agent.clone(),
+            painted: false,
+        };
+        if let Some(typed) = self.composer.typed_context.as_mut() {
+            typed.picked = Some(Box::new(picked));
+        }
+    }
+
+    pub(in crate::tui) fn context_paint_pending(&self) -> bool {
+        self.overlay.is_none()
+            && self
+                .composer
+                .typed_context
+                .as_ref()
+                .and_then(|typed| typed.picked.as_ref())
+                .is_some_and(|pick| !pick.painted)
+    }
+
+    pub(in crate::tui) fn context_painted(&mut self) {
+        if let Some(pick) = self
+            .composer
+            .typed_context
+            .as_mut()
+            .and_then(|typed| typed.picked.as_mut())
+        {
+            pick.painted = true;
+        }
+    }
+
+    pub(in crate::tui) fn picked_context_stamp(&self) -> Option<Stamp> {
+        self.composer
+            .typed_context
+            .as_ref()?
+            .picked
+            .as_ref()
+            .map(|p| p.stamp)
+    }
+
     pub(in crate::tui) fn request_context(&mut self) -> Vec<Effect> {
         self.suppress_repeat = true;
         let Some(intent) = self
@@ -450,7 +631,7 @@ impl AppState {
         }
         let Some((directory, path)) = arguments(&draft) else {
             if draft.eq_ignore_ascii_case("/context") {
-                self.composer.set_text("/context ");
+                self.prepare_context_command();
             }
             self.push_notice(NoticeKind::Info, USAGE);
             return Vec::new();

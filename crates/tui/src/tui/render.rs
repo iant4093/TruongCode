@@ -132,11 +132,20 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
 /// PageUp/PageDown can use ordinary scroll offsets regardless of wrapping.
 pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     let start = Instant::now();
+    if state.picker_barrier
+        && !state.overlay.is_modal()
+        && state.prompt_available()
+        && frame.area().width >= 24
+        && frame.area().height >= 8
+    {
+        state.picker_barrier = false;
+    }
     // Early returns for other screens revoke the old question viewport.
     if state.overlay.is_none() && state.prompt_available() {
         state.history_barrier = false;
         if frame.area().width >= 24 && frame.area().height >= 8 {
             state.clipboard_barrier = false;
+            state.context_painted();
         }
     }
     state.enable_question_tabs();
@@ -676,7 +685,7 @@ fn draw_chat(
     };
     state.lookup_screen = armed.then(|| area.as_size());
     if let Some(menu) = &mut state.skill_menu {
-        menu.painted = modals.painted_skill;
+        menu.pointer.bind(modals.painted_skill);
     }
     if let (Some(menu), Some(page)) = (&mut state.agent_menu, modals.agent_page) {
         menu.page = page;
@@ -781,7 +790,7 @@ struct ModalLayout {
     secret_visible: bool,
     delete_visible: bool,
     agent_page: Option<usize>,
-    painted_skill: Option<usize>,
+    painted_skill: Option<Box<super::app::skill_pointer::Frame>>,
     local_session: Option<uuid::Uuid>,
     saved_ready: bool,
     file_path: Option<FilePaint>,
@@ -3447,6 +3456,9 @@ fn footer_with_hint(
             add_key_hint(&mut spans, "↑↓", "choose", theme);
             add_key_hint(&mut spans, "type", "filter", theme);
             add_key_hint(&mut spans, "Esc", "close", theme);
+            if matches!(state.overlay, Overlay::Skills { .. }) && state.view.mouse_capture {
+                add_key_hint(&mut spans, "Click / wheel", "highlight", theme);
+            }
         }
         Overlay::Transcript { .. } => {
             add_key_hint(&mut spans, "/", "search", theme);
@@ -6006,7 +6018,7 @@ fn render_navigation(
     state: &AppState,
     theme: &Theme,
     transcript_width: usize,
-    painted_skill: &mut Option<usize>,
+    painted_skill: &mut Option<Box<super::app::skill_pointer::Frame>>,
 ) -> Option<super::find::Selection> {
     let mut hits = Vec::new();
     let mut projection = None;
@@ -6083,6 +6095,12 @@ fn render_navigation(
     }
     let rows = usize::from(inner.height.saturating_sub(1));
     let start = visible_window(*selected, matches.len(), rows);
+    if skills.is_some() && state.prompt_available() {
+        *painted_skill = Some(Box::new(super::app::skill_pointer::Frame::new(
+            frame.area().as_size(),
+            *selected,
+        )));
+    }
     for (pos, &index) in matches.iter().enumerate().skip(start).take(rows) {
         let marker = if pos == *selected { "›" } else { " " };
         let style = if pos == *selected {
@@ -6101,11 +6119,24 @@ fn render_navigation(
                     ));
                     continue;
                 }
-                if pos == *selected && state.prompt_available() {
-                    *painted_skill = Some(index);
+                // An ellipsis costs one column. Keep the entire ID, even
+                // when it consumes the very last cell in the row.
+                let text = if id.len() + 5 >= width {
+                    format!("{marker} @{id}")
+                } else {
+                    truncate_display(&format!("{marker} @{id}  {label}"), width)
+                };
+                let line = Line::styled(text, style);
+                if let (Some(layout), Some(menu)) = (painted_skill.as_mut(), &state.skill_menu) {
+                    let bounds = Rect::new(
+                        inner.x,
+                        inner.y + 1 + (pos - start) as u16,
+                        line.width().min(width) as u16,
+                        1,
+                    );
+                    layout.add(bounds, pos, index, menu.label_key(id, label));
                 }
-                let row = format!("{marker} @{id}  {label}");
-                lines.push(Line::styled(truncate_display(&row, width), style));
+                lines.push(line);
             }
         } else if let Some(hit) = hits.get(pos) {
             let time = state.timeline_time(index, width);

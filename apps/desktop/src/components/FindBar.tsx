@@ -16,6 +16,7 @@ interface PreviewCursor {
 }
 
 export function FindBar({
+  regionKeys,
   query,
   current,
   total,
@@ -29,6 +30,7 @@ export function FindBar({
   onClose,
   onBack,
 }: {
+  regionKeys?: string;
   query: string;
   current: number;
   total: number;
@@ -50,6 +52,7 @@ export function FindBar({
   const rail = useRef<HTMLInputElement>(null);
   const pressed = useRef<FindPreview | null>(null);
   const composing = useRef<FindPreview[] | null>(null);
+  const composingQuery = useRef(false);
   const wheel = useRef(0);
   const hoverTimer = useRef<number | undefined>(undefined);
   const previewEnter = useRef(false);
@@ -182,7 +185,7 @@ export function FindBar({
   const nextLabel = fixedShortcutLabel('findNext', isMac);
   const previousLabel = fixedShortcutLabel('findPrevious', isMac);
   return (
-    <div className="find-bar session-find-bar" role="search" aria-label="Find in session"
+    <div className="find-bar session-find-bar" role="search" aria-label="Find in session" aria-keyshortcuts={regionKeys}
       onMouseEnter={() => window.clearTimeout(hoverTimer.current)}
       onMouseLeave={() => { if (open && !pinned) leave(); }}
       onBlur={(event) => {
@@ -232,12 +235,18 @@ export function FindBar({
         value={query}
         spellCheck={false}
         autoComplete="off"
+        onCompositionStart={() => { composingQuery.current = true; }}
+        onCompositionEnd={() => { composingQuery.current = false; }}
+        onBlur={() => { composingQuery.current = false; }}
         onChange={(event) => {
           setCursor(null);
           onQueryChange(event.target.value);
         }}
         onKeyDown={(event) => {
-          if (event.nativeEvent.isComposing || event.keyCode === 229 || event.getModifierState('AltGraph')) return;
+          if (composingQuery.current || event.nativeEvent.isComposing || event.keyCode === 229 || event.getModifierState('AltGraph')) {
+            event.stopPropagation();
+            return;
+          }
           if (open && (matchesFixedFindNext(event, isMac) || matchesFixedFindPrevious(event, isMac))) {
             setCursor(null);
             return; // App handles the existing next/previous shortcuts.

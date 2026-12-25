@@ -394,7 +394,7 @@ import { FindBar } from './components/FindBar';
 import { McpPicker } from './components/McpPicker';
 import { MessageNav } from './components/MessageNav';
 import { adjacentPrompt, promptRows, samePrompts, scrollToPrompt, type PromptCursor, type PromptRow } from './lib/messageNav';
-import { leavePromptFocus, loadedLabel, loadedPromptLabel, moveTranscriptFocus, promptFocus, transcriptShortcuts } from './lib/transcript';
+import { leavePromptFocus, loadedLabel, loadedPromptLabel, moveFindFocus, moveTranscriptFocus, prepareLatestJump, promptFocus, transcriptShortcuts } from './lib/transcript';
 import { HomeView, type HomeProject } from './components/HomeView';
 import type { PickerSearch } from './lib/modelSetup';
 import { ModelPickerDialog } from './components/ModelPickerDialog';
@@ -929,6 +929,9 @@ import type { FilesReviewRequest } from './lib/reviewFile';
 import type { ReviewFileMemory } from './lib/reviewFileMemory';
 import type { ReviewDraftMemory } from './lib/reviewDrafts';
 import { reviewQuoteTarget, type ReviewCommentRequest } from './lib/reviewCommentReveal';
+import type { ReviewFileWatch, ReviewObservation } from './lib/reviewCommentQuotes';
+import { readReviewQuoteRows } from './lib/reviewCommentStorage';
+import { REVIEW_COMMENTS_STORAGE_KEY, REVIEW_COMMENTS_LEGACY_STORAGE_KEY, type ReviewComment } from './lib/reviewComments';
 import type { FilesReviewTarget } from './contract';
 import { normalizeBrowserUrl } from './lib/browser';
 import { isTerminalFocusTarget, terminalChat } from './lib/terminal';
@@ -1518,6 +1521,7 @@ const nativeMacTitlebar =
   typeof navigator !== 'undefined' && /Mac/.test(navigator.platform);
 const windowsCaption = isTauri() && !nativeMacTitlebar && isWindowsPlatform();
 
+const savedQuoteRecords = { saved: readSourceRecord, savedReview: readReviewQuoteRows };
 const NO_SESSION_IDS: string[] = [];
 
 const TOAST_ICONS: Record<ToastKind, typeof Info> = {
@@ -2945,7 +2949,8 @@ export function App() {
       };
     }
     if (next.quotes !== previous.quotes || next.sourceComments !== previous.sourceComments || promptOwnerChanged) {
-      next = checkSourceQuotes(next);
+      const added = next.quotes.length > previous.quotes.length;
+      next = checkSourceQuotes(next, added ? { savedReview: readReviewQuoteRows } : undefined);
     }
     const reveal = next.fileViewerComment;
     if (reveal && (!next.fileViewerOpen || next.fileViewerFile !== reveal.file ||
@@ -3320,6 +3325,9 @@ export function App() {
     // Even an unreadable external revision (which the editor rightly refuses
     // to install) should invalidate a pending approval.
     const onStorage = (event: StorageEvent) => {
+      if (event.key === REVIEW_COMMENTS_STORAGE_KEY || event.key === REVIEW_COMMENTS_LEGACY_STORAGE_KEY || event.key === null) {
+        update(s => checkSourceQuotes(s, { savedReview: readReviewQuoteRows, externalReviewChange: true }));
+      }
       if (event.key === SOURCE_COMMENTS_KEY || event.key === LEGACY_SOURCE_COMMENTS_KEY || event.key === null) {
         update(s => checkSourceQuotes(s, { saved: readSourceRecord }));
       }
@@ -3769,6 +3777,8 @@ export function App() {
   // T105: debounce scheduler for `workspace-files-changed` matches. Created once;
   // the callbacks read the latest state through `ref` and re-check both the
   // workspace and that the surface is still open before bumping a signal.
+  const reviewWatch = useRef<ReviewFileWatch | null>(null);
+  const [reviewWatchUnavailable, setReviewWatchUnavailable] = useState(false);
   const watchSchedulerRef = useRef<WorkspaceWatchScheduler | null>(null);
   if (watchSchedulerRef.current === null) {
     watchSchedulerRef.current = createWorkspaceWatchScheduler({
@@ -4609,12 +4619,12 @@ export function App() {
     const cur = ref.current;
     if (cur.sourceChecks !== start.sourceChecks) return false;
     if (!cur.sourceChecks.size) return true;
-    const checked = checkSourceQuotes(cur, { saved: readSourceRecord });
+    const checked = checkSourceQuotes(cur, savedQuoteRecords);
     if (checked === cur && !needsSourceReview(checked)) return true;
     update(() => ({ ...checked, sourceReviewSignal: cur.sourceReviewSignal + 1 }));
     pushToast('warning', needsSourceReview(checked)
-      ? 'Review the file quote before sending. Keep the quoted text or remove it.'
-      : 'The file comment changed. Check the quote and try again.');
+      ? 'Review the quote before sending. Keep the quoted text or remove it.'
+      : 'The comment changed. Check the quote and try again.');
     return false;
   }
 
@@ -7606,6 +7616,8 @@ export function App() {
     const event = parseWorkspaceFilesChangedEvent(rawEvent);
     if (event === null) return;
     const cur = ref.current;
+    if (reviewWatch.current?.workspace === cur.board.workspacePath &&
+        workspacePathMatches(event.workspace, cur.board.workspacePath)) reviewWatch.current.record(event);
     if (cur.sourceChecks.size && workspacePathMatches(event.workspace, cur.board.workspacePath)) {
       update(s => checkSourceQuotes(s, { fileChanged: path => !!matchWorkspaceChange(event, path) }));
     }
@@ -9043,7 +9055,7 @@ export function App() {
       ...s, draft: failed.draft, pendingAttachments: failed.pendingAttachments, quotes: failed.quotes,
       fast: null, historyCursor: null, historyDraft: '', focusSignal: s.focusSignal + 1,
       rejected: s.rejected.filter(row => row !== failed),
-    }, { retry: true, saved: readSourceRecord });
+    }, { retry: true, ...savedQuoteRecords });
   }
 
   function resolveRejectedDraft(failed: UnsentMessage, restore: boolean) {
@@ -9101,7 +9113,7 @@ export function App() {
     const restore = original && cur.composerRevision === clearedRevision && canRestoreDraft(next, failed);
     let saved: UnsentMessage | undefined;
     if (retained) {
-      next = checkSourceQuotes({ ...next, retainedSubmission: undefined }, { retry: true, saved: readSourceRecord });
+      next = checkSourceQuotes({ ...next, retainedSubmission: undefined }, { retry: true, ...savedQuoteRecords });
     } else if (restore) {
       persistDraftForSession(id, failed.draft);
       next = restoreDraft(next, failed);
@@ -16869,6 +16881,14 @@ export function App() {
   }, [update]);
 
   /** T72: Review's changed-file count drives the quiet badge on the Review tab. */
+  const handleReviewRead = useCallback((reviewRead: ReviewObservation) => {
+    update(s => checkSourceQuotes(s, { reviewRead }));
+  }, [update]);
+
+  const handleReviewCommentsChange = useCallback((reviewRows: ReviewComment[]) => {
+    update(s => checkSourceQuotes(s, { reviewRows, savedReview: readReviewQuoteRows }));
+  }, [update]);
+
   const handleReviewCountChange = useCallback((count: number | null) => {
     update((s) => (s.reviewChangedFiles === count ? s : { ...s, reviewChangedFiles: count }));
   }, [update]);
@@ -17187,9 +17207,9 @@ export function App() {
     if (cur.composerOwner !== state.composerOwner || cur.sourceChecks !== state.sourceChecks ||
         cur.preferences.activeTabId !== state.preferences.activeTabId || quoteCommentLocked(cur) ||
         !primaryComposerAvailable(cur) || editingQuoteComment(cur.quotes) || !cur.quotes.includes(quote)) return;
-    const checked = checkSourceQuotes(cur, { saved: readSourceRecord });
+    const checked = checkSourceQuotes(cur, savedQuoteRecords);
     update(() => checked === cur ? keepSourceQuote(cur, quote) : checked);
-    if (checked !== cur) pushToast('warning', 'The file comment changed again. Review the quote.');
+    if (checked !== cur) pushToast('warning', 'The comment changed again. Review the quote.');
   }, [state.composerOwner, state.sourceChecks, state.preferences.activeTabId, update]);
 
   const handleQuoteComment = useCallback((target: MessageQuote, action: QuoteCommentAction) => {
@@ -17236,7 +17256,7 @@ export function App() {
     const verify = () => {
       if (!current()) return false;
       const cur = ref.current;
-      const checked = checkSourceQuotes(cur, { saved: readSourceRecord });
+      const checked = checkSourceQuotes(cur, savedQuoteRecords);
       if (checked === cur) return true;
       update(() => checked);
       pushToast('warning', 'The file comment changed. Review the quote.');
@@ -18378,6 +18398,13 @@ export function App() {
         // word/line movement, selection and deletion in the query field.
         if (event.target === findInputRef.current &&
             /^(Arrow(Up|Down|Left|Right)|Home|End|PageUp|PageDown|Backspace|Delete)$/.test(event.key)) return;
+        // Only the effective Focus composer action may leave the query.
+        // Keep the position editor and all other shortcuts local to Find.
+        if (action === 'focusComposer' && event.target === findInputRef.current) {
+          moveWorkbenchFocus(event, true);
+          event.preventDefault();
+          return;
+        }
         if (action !== null) {
           event.preventDefault();
           return;
@@ -18848,6 +18875,9 @@ export function App() {
         // view, exactly like the palette's Focus composer command.
         if (busyGuard) return;
         event.preventDefault();
+        // The first key may already have left Find. A repeat must not
+        // send a new focus signal that collapses the restored selection.
+        if (event.repeat && cur.findOpen) return;
         focusComposer();
         return;
       }
@@ -20598,15 +20628,28 @@ export function App() {
   const canGoForward = historyTarget(state, 'forward') !== null;
   const leaderEnabled = !!currentKeymap.bindings.terminalLeader.length && terminalLeaderAvailable(state);
   const terminalOwner = useMemo(() => terminalChat(board.activeSession), [board.activeSession]);
-  const moveWorkbenchFocus = useCallback((event: KeyboardEvent) => {
+  const moveWorkbenchFocus = useCallback((event: KeyboardEvent, fromQuery = false) => {
     const cur = ref.current;
-    if (cur.findOpen || !canUseWorkbenchOverlay()) return false;
-    const terminal = terminalLeaderAvailable(cur) && !cur.workspaceBusy &&
-      cur.board.workspacePath === board.workspacePath && cur.board.activeSessionId === board.activeSessionId &&
-      cur.preferences.keymapOverrides === state.preferences.keymapOverrides
+    if (!canUseWorkbenchOverlay()) return false;
+    const same = cur.board.workspacePath === board.workspacePath && cur.board.activeSessionId === board.activeSessionId &&
+      cur.preferences.keymapOverrides === state.preferences.keymapOverrides;
+    if (cur.findOpen) {
+      if (!same || cur.composerOwner !== state.composerOwner || cur.preferences.activeTabId !== state.preferences.activeTabId ||
+          cur.shellMode || dockCoversWorkbench(cur.workspaceDock) || getContextMenuRequest() ||
+          isTerminalFocusTarget(event.target)) return false;
+      // Find itself is the one overlay allowed in this focus cycle. Do
+      // not extend terminal navigation or type-to-compose while it is up.
+      const local = { ...cur, findOpen: false };
+      if (!workbenchInputAvailable(local)) return false;
+      return moveFindFocus(event, findInputRef.current, scrollerRef.current, fromQuery,
+        primaryComposerAvailable(local) && !sendInFlightRef.current && !mcpPromptBusyRef.current);
+    }
+    if (fromQuery) return false;
+    const terminal = terminalLeaderAvailable(cur) && !cur.workspaceBusy && same
       ? terminalInputRef.current?.(cur.board.workspacePath) : null;
     return moveTranscriptFocus(event, scrollerRef.current, keymapFor(cur), terminal);
-  }, [currentKeymap, state.preferences.keymapOverrides, board.workspacePath, board.activeSessionId]);
+  }, [currentKeymap, state.preferences.keymapOverrides, board.workspacePath, board.activeSessionId,
+    state.composerOwner, state.preferences.activeTabId]);
   const terminalLeader = useMemo<TerminalLeaderConfig | undefined>(() => {
     if (!leaderEnabled) return undefined;
     const origin = { workspacePath: board.workspacePath, activeSessionId: board.activeSessionId };
@@ -21616,7 +21659,11 @@ export function App() {
           unlistenWorkspaceFiles = stop;
         }
       })
-      .catch(() => undefined);
+      .catch(() => {
+        if (disposed) return;
+        setReviewWatchUnavailable(true);
+        update(s => checkSourceQuotes(s, { fileChanged: () => true }));
+      });
 
     void (async () => {
       try {
@@ -22833,6 +22880,7 @@ export function App() {
               <div className="workbench-scroll-wrap">
                 {state.findOpen && (
                   <FindBar
+                    regionKeys={transcriptShortcuts(currentKeymap)}
                     onBack={state.quickMatch ? returnToQuickMessages : undefined}
                     query={state.findQuery}
                     current={state.findIndex}
@@ -22916,7 +22964,17 @@ export function App() {
                   <button
                     type="button"
                     className="button jump-latest"
-                    onClick={jumpToLatest}
+                    onMouseDown={event => {
+                      if (event.button === 0 && document.activeElement?.matches('textarea.composer-input') &&
+                          event.currentTarget.closest('.workbench-shell')?.contains(document.activeElement)) event.preventDefault();
+                    }}
+                    onClick={event => {
+                      const cur = ref.current;
+                      if (!cur.showJump || displayTransitionLocked(cur) || cur.transcriptFrame !== state.transcriptFrame ||
+                          workspacePanelOwner(cur) !== workspacePanelOwner(state) || dockCoversWorkbench(cur.workspaceDock) ||
+                          !prepareLatestJump(event.currentTarget, scrollerRef.current)) return;
+                      jumpToLatest();
+                    }}
                     aria-label="Jump to the latest message"
                     title={state.findOpen ? 'Jump to the latest message' : undefined}
                   >
@@ -22936,6 +22994,7 @@ export function App() {
           >
             {emptyThread && state.findOpen && (
               <FindBar
+                regionKeys={transcriptShortcuts(currentKeymap)}
                 onBack={state.quickMatch ? returnToQuickMessages : undefined}
                 query={state.findQuery}
                 current={state.findIndex}
@@ -23015,6 +23074,10 @@ export function App() {
           expanded={state.workspaceDock.expanded && reviewDockActive}
           onExpandedChange={setReviewExpanded}
           onCountChange={handleReviewCountChange}
+          onCommentsChange={handleReviewCommentsChange}
+          onReviewRead={handleReviewRead}
+          reviewWatch={reviewWatch}
+          reviewWatchUnavailable={reviewWatchUnavailable}
           onQuote={handleAddQuote}
           onClose={() => state.reviewFile ? returnToFiles(state.reviewFile) : closeReview()}
         />

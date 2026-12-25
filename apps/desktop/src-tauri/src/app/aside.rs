@@ -379,6 +379,7 @@ impl AppRuntime {
         let previous = self.review_window.fetch_add(1, Ordering::AcqRel);
         let clear = move |state: &mut Inner| {
             state.outlines.disconnect(previous);
+            state.copies.disconnect(previous);
             if state
                 .fork_review
                 .as_ref()

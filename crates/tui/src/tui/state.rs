@@ -2293,6 +2293,8 @@ pub struct AppState {
     // A public view can request a review but cannot hold the private receipt.
     pub(super) turn_redo: Option<Uuid>,
     pub(super) history_barrier: bool,
+    // Drain submissions buffered while a picker was serving the previous key.
+    pub(super) picker_barrier: bool,
     // A queued submit must not race an asynchronous paste or its rejection.
     pub(super) clipboard_barrier: bool,
     rewind_through: usize,
@@ -2583,6 +2585,7 @@ impl AppState {
             rewind_window: Default::default(),
             turn_redo: None,
             history_barrier: false,
+            picker_barrier: false,
             clipboard_barrier: false,
             rewind_through: 0,
             follow_latest: true,
@@ -2988,6 +2991,7 @@ impl AppState {
         self.rewind_window = Default::default();
         self.turn_redo = None;
         self.history_barrier = false;
+        self.picker_barrier = false;
         self.clipboard_barrier = false;
         self.mini_turn = None;
         self.media_history = Default::default();
@@ -5464,7 +5468,7 @@ impl AppState {
                 selected, matches, ..
             } => {
                 if let Some(menu) = &mut self.skill_menu {
-                    menu.painted = None;
+                    menu.pointer.invalidate();
                 }
                 *selected = wrap_index(*selected, matches.len(), delta);
             }
@@ -5816,6 +5820,7 @@ impl AppState {
                 if !matches!(
                     builtin,
                     BuiltinCommand::Fork
+                        | BuiltinCommand::Context
                         | BuiltinCommand::Init
                         | BuiltinCommand::Review
                         | BuiltinCommand::Export
@@ -5978,7 +5983,11 @@ impl AppState {
                         self.prepare_attachment();
                         Vec::new()
                     }
-                    BuiltinCommand::Rename | BuiltinCommand::Context | BuiltinCommand::Detach => {
+                    BuiltinCommand::Context => {
+                        self.prepare_context_command();
+                        Vec::new()
+                    }
+                    BuiltinCommand::Rename | BuiltinCommand::Detach => {
                         self.composer.set_text(&format!("/{} ", builtin.name()));
                         Vec::new()
                     }

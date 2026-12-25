@@ -33,7 +33,11 @@ const DEBOUNCE: Duration = Duration::from_millis(110);
 /// then enforce the same execution limit from the worker's actual start.
 const METADATA_QUEUE_BUDGET: Duration = Duration::from_millis(500);
 
-async fn run_metadata(check: impl FnOnce() -> bool + Send + 'static) -> bool {
+// The result type is either a predicate or an optional metadata receipt.
+// In both cases the default is refusal, including late worker completion.
+pub(super) async fn run_metadata<T: Default + Send + 'static>(
+    check: impl FnOnce() -> T + Send + 'static,
+) -> T {
     use tokio::time::{timeout_at, Instant};
 
     let admitted_by = Instant::now() + METADATA_QUEUE_BUDGET;
@@ -42,12 +46,16 @@ async fn run_metadata(check: impl FnOnce() -> bool + Send + 'static) -> bool {
         let now = Instant::now();
         // Abort and admission can race. Never begin work after expiry
         // or after the host has abandoned this request.
-        now < admitted_by && admit.send(now).is_ok() && check()
+        if now < admitted_by && admit.send(now).is_ok() {
+            check()
+        } else {
+            T::default()
+        }
     });
     let Ok(Ok(start)) = timeout_at(admitted_by, started).await else {
         worker.abort();
         tracing::debug!("Metadata worker was unavailable before its admission deadline");
-        return false;
+        return T::default();
     };
     let deadline = start + METADATA_CHECK_BUDGET;
     match timeout_at(deadline, &mut worker).await {
@@ -57,7 +65,7 @@ async fn run_metadata(check: impl FnOnce() -> bool + Send + 'static) -> bool {
         _ => {
             worker.abort();
             tracing::debug!("Metadata worker failed or exceeded its execution deadline");
-            false
+            T::default()
         }
     }
 }
@@ -808,6 +816,62 @@ impl Host {
         self.sync_file_search();
     }
 
+    /// Run this only on a metadata or excerpt worker. Recheck the picker
+    /// scope, including changed ignores and saved policy, across approval.
+    pub(super) fn context_picker_check(
+        &self,
+        path: String,
+    ) -> impl FnOnce() -> bool + Send + 'static {
+        let access = Access::new(&self.runner);
+        let current_policy = self.directory_policy();
+        move || access.is_some_and(|scope| current_policy() && included_now(&scope, &path))
+    }
+
+    async fn choose_context_path(&mut self, target: &Target, path: &str, expand: bool) {
+        if !self.state.context_candidate(target, path, expand) {
+            return;
+        }
+        let eligible = |host: &Self| {
+            host.file_owner(target)
+                && host.workspace_identity_matches()
+                && host.check_excerpt_text(&[path]).is_ok()
+                && host.active_job.is_none()
+                && host.live_tabs.is_empty()
+        };
+        let receipt = if eligible(self) {
+            let ctx = crate::tui::file_search::workspace_context(
+                &self.runner,
+                "context-completion".into(),
+            );
+            let allowed = self.context_picker_check(path.to_owned());
+            let directory = path.ends_with('/');
+            let name = path.strip_suffix('/').unwrap_or(path).to_owned();
+            run_metadata(move || {
+                if !allowed() {
+                    return None;
+                }
+                crate::tui::excerpt::file::inspect(&ctx, &name, directory)
+                    .ok()
+                    .map(|(_, stamp)| stamp)
+            })
+            .await
+        } else {
+            None
+        };
+        let Some(stamp) = receipt.filter(|_| eligible(self)) else {
+            self.clear_file_results(Status::Unavailable);
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "Path unavailable. Refresh the suggestions to choose again.",
+            );
+            return;
+        };
+        self.state.fill_context_path(target, path, expand, stamp);
+        if !expand && !stamp.directory && self.state.overlay.is_none() {
+            self.file_index.recent.insert(path);
+        }
+    }
+
     pub(super) async fn choose_workspace_file(&mut self, id: Uuid) {
         let Some((target, index, path, pick)) = self.state.file_menu.consume(id) else {
             return;
@@ -841,6 +905,9 @@ impl Host {
             }
             self.file_index.cancel();
             return;
+        }
+        if self.state.context_file_menu() {
+            return self.choose_context_path(&target, &path, expand).await;
         }
         if self.state.file_menu.status == Status::Unavailable {
             self.clear_file_results(Status::Unavailable);

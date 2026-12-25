@@ -1181,6 +1181,79 @@ describe('ReviewPanel — review sources (T68)', () => {
     expect(container.querySelector('.review-state-error')).toBeNull();
   });
 
+
+  it.each([
+    '/Users/sample/private project/<script>marker()</script>.ts',
+    'C:\\Users\\sample\\private project\\note.md',
+  ])('keeps the diagnostic path out of alerts and preserves the disclosure across ordinary renders (%s)', async path => {
+    const message = 'Could not read ' + path + '\n  more details\n' + 'x'.repeat(500);
+    await renderPanel();
+    const panel = slot();
+    vi.mocked(reviewChanges).mockRejectedValueOnce(message);
+    act(() => action('Refresh changes').click());
+    await settle();
+    const block = panel.querySelector<HTMLElement>('.review-state-error')!;
+    const alerts = block.querySelectorAll('[role="alert"]');
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0].textContent).toBe('Couldn’t load changes.');
+    const details = block.querySelector('details')!;
+    const summary = details.querySelector('summary')!;
+    const content = details.querySelector('pre')!;
+    expect(summary.textContent).toBe('Technical details');
+    expect(details.open).toBe(false);
+    expect(content.textContent).toBe(message);
+    expect(content.closest('[role="alert"], [role="status"], [aria-live]')).toBeNull();
+    expect(content.querySelector('script')).toBeNull();
+    const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+    act(() => { summary.focus(); summary.dispatchEvent(enter); });
+    expect(enter.defaultPrevented).toBe(false);
+    act(() => summary.click());
+    expect(details.open).toBe(true);
+    act(() => content.focus());
+    await rerender({ expanded: true });
+    expect(panel.querySelector('details.review-state-detail')).toBe(details);
+    expect(document.activeElement).toBe(content);
+    expect(details.open).toBe(true);
+    expect(vi.mocked(reviewChanges)).toHaveBeenCalledTimes(2);
+    pressEscape(content);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(details.open).toBe(false);
+    expect(document.activeElement).toBe(summary);
+    act(() => summary.click());
+    const retry = block.querySelector('button')!;
+    act(() => retry.focus());
+    clickRetry();
+    await settle();
+    expect(slot()).toBe(panel);
+    expect(document.activeElement).toBe(panel);
+    expect(panel.querySelector('.review-state-error')).toBeNull();
+    expect(panel.textContent).not.toContain(path);
+    expect(vi.mocked(reviewChanges)).toHaveBeenCalledTimes(3);
+  });
+
+  it('starts each new diagnostic closed and leaves later focus alone while retrying', async () => {
+    vi.mocked(reviewChanges).mockRejectedValueOnce('First private detail');
+    await renderPanel();
+    const panel = slot();
+    act(() => panel.querySelector<HTMLElement>('.review-state-error summary')!.click());
+    expect(panel.querySelector('details[open]')).not.toBeNull();
+    let finish!: (problem: Error) => void;
+    vi.mocked(reviewChanges).mockReturnValueOnce(new Promise((_resolve, reject) => { finish = reject; }));
+    act(() => panel.querySelector<HTMLButtonElement>('.review-state-error button')!.focus());
+    clickRetry();
+    await settle();
+    const later = sourceTab('session');
+    act(() => later.focus());
+    await act(async () => finish(new Error('Other detail')));
+    expect(slot()).toBe(panel);
+    expect(document.activeElement).toBe(later);
+    expect(panel.querySelector('.review-state-error [role="alert"]')?.textContent).toBe('Couldn’t load changes.');
+    const details = panel.querySelector<HTMLDetailsElement>('details.review-state-detail')!;
+    expect(details.open).toBe(false);
+    expect(details.querySelector('pre')?.textContent).toBe('Other detail');
+    expect(panel.textContent).not.toContain('First private detail');
+  });
+
   it('drops stale responses from earlier source switches', async () => {
     let resolveUncommitted: (value: SessionReview) => void = () => undefined;
     const pendingUncommitted = new Promise<SessionReview>((resolve) => {

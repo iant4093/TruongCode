@@ -572,6 +572,7 @@ impl AppRuntime {
         if state.session.as_ref().is_some_and(|s| s.id == row.id) {
             state.session = Some(row);
             state.outlines = Default::default();
+            state.copies = Default::default();
             state.tree_owner = None;
             state.review_export = Default::default();
         }

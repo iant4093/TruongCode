@@ -11,6 +11,7 @@ use uuid::Uuid;
 use super::{
     completions::{fuzzy_match, BuiltinCommand as Builtin, SlashCommandKind},
     display::Setting,
+    input::TranscriptMotion,
     queue::QueueAction,
     state::{AppState, Effect, Overlay, RelativeSession, TabAction},
     workspace::WorkspaceList,
@@ -37,7 +38,7 @@ enum Action {
     StashPrompt,
     RestorePrompt,
     Output,
-    Latest,
+    Motion(TranscriptMotion),
     Previous,
     Next,
     Unread,
@@ -250,7 +251,7 @@ impl Row {
             && !(tab_switch && state.tab_switch_ready())
             && !matches!(
                 self.action,
-                Action::Latest
+                Action::Motion(_)
                     | Action::Next
                     | Action::Previous
                     | Action::Setting(_)
@@ -279,7 +280,7 @@ impl Row {
         if state.worker_parent.is_some()
             && !matches!(
                 self.action,
-                Action::Latest
+                Action::Motion(_)
                     | Action::Next
                     | Action::Previous
                     | Action::Setting(_)
@@ -652,7 +653,42 @@ impl AppState {
             ));
         }
         for (action, title, key) in [
-            (Action::Latest, "Follow latest message", "Ctrl+End"),
+            (
+                Action::Motion(TranscriptMotion::Latest),
+                "Follow latest message",
+                "Ctrl+End",
+            ),
+            (
+                Action::Motion(TranscriptMotion::First),
+                "First message",
+                "Ctrl+Home",
+            ),
+            (Action::Motion(TranscriptMotion::PageUp), "Page up", "PgUp"),
+            (
+                Action::Motion(TranscriptMotion::PageDown),
+                "Page down",
+                "PgDn",
+            ),
+            (
+                Action::Motion(TranscriptMotion::HalfPageUp),
+                "Half page up",
+                "Ctrl+Alt+U",
+            ),
+            (
+                Action::Motion(TranscriptMotion::HalfPageDown),
+                "Half page down",
+                "Ctrl+Alt+D",
+            ),
+            (
+                Action::Motion(TranscriptMotion::LineUp),
+                "Line up",
+                "Ctrl+Alt+Y",
+            ),
+            (
+                Action::Motion(TranscriptMotion::LineDown),
+                "Line down",
+                "Ctrl+Alt+E",
+            ),
             (
                 Action::Previous,
                 "Previous prompt",
@@ -962,10 +998,7 @@ impl AppState {
             Action::RestorePrompt => self.restore_stash(0),
             Action::Stash => self.open_stash(),
             Action::Output => return self.request_tool_output(),
-            Action::Latest => {
-                self.selected_tool = None;
-                self.follow_latest();
-            }
+            Action::Motion(motion) => motion.apply(self),
             Action::Previous | Action::Next => self.adjacent_prompt(row.action == Action::Next),
             Action::Unread => {
                 return self.tab_request(

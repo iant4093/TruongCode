@@ -47,10 +47,11 @@ afterEach(() => {
   expect(invoke.mock.calls.filter(([cmd]) => ['send_prompt', 'cancel_turn', 'new_session'].includes(cmd))).toEqual([]);
 });
 
-async function mount(screenReader: ScreenReaderPref, system: boolean | Promise<boolean>, top = false) {
+async function mount(screenReader: ScreenReaderPref, system: boolean | Promise<boolean>, top = false,
+  keymapOverrides?: Record<string, string[]>) {
   const openTabs = [primary, second].map((row) => ({ id: row.title, sessionId: row.id }));
   localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
-    openTabs, activeTabId: primary.title, screenReader, interfaceLayout: top ? 'top' : 'side',
+    openTabs, activeTabId: primary.title, screenReader, interfaceLayout: top ? 'top' : 'side', keymapOverrides,
   }));
   invoke.mockReset().mockImplementation(async (cmd: string) => {
     switch (cmd) {
@@ -71,6 +72,84 @@ async function switchTab() {
   await press('2', { code: 'Digit2', ctrlKey: true });
   expect(invoke).toHaveBeenCalledWith('load_session', expect.objectContaining({ sessionId: second.id }));
 }
+
+async function showQuery() {
+  await press('f', { code: 'KeyF', ctrlKey: true });
+  const query = one('.session-find-bar .find-input') as HTMLInputElement;
+  expect(document.activeElement).toBe(query);
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(query, 'missing');
+    query.dispatchEvent(new Event('input', { bubbles: true }));
+    query.setSelectionRange(1, 5, 'backward');
+  });
+  return query;
+}
+
+it('moves from Find to the current draft once and retains both selections and transcript position', async () => {
+  await mount('on', false);
+  const draft = input();
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(draft, 'Retained prompt');
+    draft.dispatchEvent(new Event('input', { bubbles: true }));
+    draft.setSelectionRange(2, 6, 'backward');
+  });
+  const query = await showQuery();
+  const log = one('.workbench-scroll');
+  log.scrollTop = 137;
+  await press('l', { ctrlKey: true, code: 'KeyL', repeat: true });
+  expect(document.activeElement).toBe(query);
+  await act(async () => { query.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
+  await press('l', { ctrlKey: true, code: 'KeyL' });
+  await press('F6');
+  expect(document.activeElement).toBe(query);
+  await act(async () => { query.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+  await press('д', { ctrlKey: true, code: 'KeyL' });
+  expect(document.activeElement).toBe(draft);
+  await press('l', { ctrlKey: true, code: 'KeyL', repeat: true });
+  expect([draft.value, draft.selectionStart, draft.selectionEnd, draft.selectionDirection])
+    .toEqual(['Retained prompt', 2, 6, 'backward']);
+  expect([query.value, query.selectionStart, query.selectionEnd, query.selectionDirection])
+    .toEqual(['missing', 1, 5, 'backward']);
+  expect(log.scrollTop).toBe(137);
+});
+
+it('visits Find as a region, preserving the query and avoiding prompts during a pending switch', async () => {
+  await mount('on', false, true);
+  const query = await showQuery();
+  const log = one('.workbench-scroll');
+  expect(one('.session-find-bar').getAttribute('aria-keyshortcuts')).toBe('F6 Shift+F6');
+  await press('F6', { shiftKey: true });
+  expect(document.activeElement).toBe(heading());
+  for (const target of [query, log, input(), heading(), query]) {
+    await press('F6');
+    expect(document.activeElement).toBe(target);
+  }
+  expect(query.value).toBe('missing');
+  await act(async () => input().focus());
+  await switchTab();
+  expect(query.isConnected).toBe(true);
+  await act(async () => query.focus());
+  await press('l', { ctrlKey: true, code: 'KeyL' });
+  await press('F6');
+  expect(document.activeElement).toBe(query);
+  await act(async () => finish());
+  expect(query.isConnected).toBe(false);
+  expect(input().value).toBe('');
+});
+
+it.each(['F8', 'F6', ''])('respects a user-assigned or disabled prompt key in Find (%s)', async binding => {
+  await mount('off', false, false, { focusComposer: binding ? [binding] : [] });
+  const query = await showQuery();
+  await press('l', { ctrlKey: true, code: 'KeyL' });
+  expect(document.activeElement).toBe(query);
+  if (binding) {
+    await press(binding, { code: binding });
+    expect(document.activeElement).toBe(input());
+  }
+  expect(one('.session-find-bar').getAttribute('aria-keyshortcuts'))
+    .toBe(binding === 'F6' ? 'Shift+F6' : 'F6 Shift+F6');
+  expect(query.value).toBe('missing');
+});
 
 it.each([['auto', true, true], ['on', false, false]] as const)(
   'enters the new chat at the heading with %s speech and keeps explicit focus available', async (mode, system, top) => {

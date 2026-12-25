@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it } from 'vitest';
-import { leavePromptFocus, loadedPromptLabel, moveTranscriptFocus, promptFocus, transcriptShortcuts } from '../lib/transcript';
+import { leavePromptFocus, loadedPromptLabel, moveFindFocus, moveTranscriptFocus, prepareLatestJump, promptFocus, transcriptShortcuts } from '../lib/transcript';
 
 afterEach(() => {
   document.getSelection()?.removeAllRanges();
@@ -28,6 +28,98 @@ function fixture() {
   }
   return { region, input, get, press };
 }
+
+it('confines Jump to latest to the connected visible region that owns its button', () => {
+  document.body.innerHTML = '<main class="chat-window"><div class="chat-window-tools"><button>Latest</button></div>' +
+    '<div tabindex="0" class="log"></div></main><div class="workbench-scroll-wrap"><div tabindex="0" class="other"></div></div>';
+  const log = document.querySelector<HTMLElement>('.log')!;
+  const other = document.querySelector<HTMLElement>('.other')!;
+  const latest = document.querySelector('button')!;
+  latest.focus();
+  expect(prepareLatestJump(latest, other)).toBe(false);
+  log.setAttribute('inert', '');
+  expect(prepareLatestJump(latest, log)).toBe(false);
+  log.removeAttribute('inert');
+  const covered = document.createElement('dialog');
+  covered.setAttribute('open', '');
+  document.body.append(covered);
+  expect(prepareLatestJump(latest, log)).toBe(false);
+  covered.remove();
+  expect(document.activeElement).toBe(latest);
+  expect(prepareLatestJump(latest, log)).toBe(true);
+  expect(document.activeElement).toBe(log);
+  latest.remove();
+  expect(prepareLatestJump(latest, log)).toBe(false);
+});
+
+describe('Find focus boundaries', () => {
+  function search() {
+    document.body.innerHTML =
+      '<main class="workspace"><div class="workbench-shell"><div class="workbench-scroll-wrap">' +
+      '<div class="session-find-bar"><input class="find-input"><input id="number" value="14"></div>' +
+      '<div class="workbench-scroll" tabindex="0"><button>Selection</button></div></div>' +
+      '<section><div><div class="composer-dock"><form class="composer-card">' +
+      '<textarea class="composer-input">Prompt</textarea></form></div></div></section></div>' +
+      '<aside class="terminal-panel"><textarea id="pty">Shell</textarea></aside></main>';
+    const query = document.querySelector<HTMLInputElement>('.find-input')!;
+    const number = document.querySelector<HTMLInputElement>('#number')!;
+    const editor = document.querySelector<HTMLTextAreaElement>('.composer-input')!;
+    const log = document.querySelector<HTMLElement>('.workbench-scroll')!;
+    const terminal = document.querySelector<HTMLTextAreaElement>('#pty')!;
+    const press = (target: HTMLElement, direct = false, editable = true) => {
+      const e = new KeyboardEvent('keydown', { key: direct ? 'F8' : 'F6', bubbles: true, cancelable: true });
+      let moved = false;
+      target.addEventListener('keydown', () => { moved = moveFindFocus(e, query, log, direct, editable); }, { once: true });
+      target.dispatchEvent(e);
+      return moved;
+    };
+    return { query, number, editor, log, terminal, press };
+  }
+
+  it('does not displace a staged match number, terminal or stale focused element', () => {
+    const { query, number, editor, log, terminal, press } = search();
+    for (const target of [number, terminal]) {
+      target.focus();
+      expect(press(target)).toBe(false);
+      expect(press(target, true)).toBe(false);
+      expect(press(query, true)).toBe(false);
+      expect(document.activeElement).toBe(target);
+    }
+    expect(number.value).toBe('14');
+    query.focus();
+    expect(press(query, true, false)).toBe(false);
+    editor.readOnly = true;
+    expect(press(query, true)).toBe(false);
+    editor.readOnly = false;
+    expect(press(query)).toBe(true);
+    expect(document.activeElement).toBe(log);
+    expect(press(log, true)).toBe(false);
+    log.remove();
+    query.focus();
+    expect(press(query, true)).toBe(false);
+    expect(document.activeElement).toBe(query);
+  });
+
+  it('requires an unambiguous editable field in the same uncovered workbench', () => {
+    const { query, editor, press } = search();
+    query.focus();
+    const dialog = document.body.appendChild(document.createElement('div'));
+    dialog.setAttribute('role', 'alertdialog');
+    expect(press(query, true)).toBe(false);
+    dialog.remove();
+    const duplicate = editor.parentElement!.appendChild(editor.cloneNode(true)) as HTMLTextAreaElement;
+    expect(press(query, true)).toBe(false);
+    duplicate.remove();
+    editor.setAttribute('inert', '');
+    expect(press(query, true)).toBe(false);
+    editor.removeAttribute('inert');
+    editor.dataset.composing = 'true';
+    expect(press(query, true)).toBe(false);
+    delete editor.dataset.composing;
+    expect(press(query, true)).toBe(true);
+    expect(document.activeElement).toBe(editor);
+  });
+});
 
 describe('prompt navigation focus', () => {
   function destination() {

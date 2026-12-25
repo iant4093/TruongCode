@@ -20,19 +20,43 @@ export interface ReviewCommentTarget {
   root: ReviewComment | null;
 }
 
-const origins = new WeakMap<QuoteDraft, ReviewCommentTarget>();
+/** A note belongs to its workspace, but a quote belongs to the chat in
+ * which it was staged. Outdated rows have no safe jump destination. */
+export interface ReviewQuoteOrigin {
+  owner: { workspace: string; sessionId: string | null; createdAt?: number | null };
+  comment: ReviewComment;
+  root: ReviewComment | null;
+  target?: ReviewCommentTarget;
+  watched?: boolean;
+}
+
+const origins = new WeakMap<QuoteDraft, { target?: ReviewCommentTarget; row?: ReviewQuoteOrigin }>();
 
 export function locateReviewQuote(draft: QuoteDraft, origin: ReviewCommentTarget) {
-  if (draft.role === 'review-comment') origins.set(draft, origin);
+  if (draft.role === 'review-comment') origins.set(draft, { target: origin });
+}
+
+export function bindReviewQuote(
+  draft: QuoteDraft, owner: ReviewQuoteOrigin['owner'], comment: ReviewComment, root: ReviewComment | null,
+  watched = false,
+) {
+  if (draft.role !== 'review-comment') return;
+  const target = origins.get(draft)?.target;
+  const row = { owner, target, watched, comment: target?.comment ?? { ...comment }, root: target ? target.root : root && { ...root } };
+  origins.set(draft, { target, row });
 }
 
 export function reviewQuoteTarget(draft: QuoteDraft) {
-  return draft.role === 'review-comment' ? origins.get(draft) : undefined;
+  return draft.role === 'review-comment' ? origins.get(draft)?.target : undefined;
+}
+
+export function reviewQuoteOrigin(draft: QuoteDraft) {
+  return draft.role === 'review-comment' ? origins.get(draft)?.row : undefined;
 }
 
 export function inheritReviewTarget(from: QuoteDraft, to: QuoteDraft) {
-  const link = reviewQuoteTarget(from);
-  if (link) locateReviewQuote(to, link);
+  const link = origins.get(from);
+  if (link && from.role === 'review-comment' && to.role === from.role) origins.set(to, link);
 }
 
 export function reviewTargetFile(target: ReviewCommentTarget, review: SessionReview, session: string | null) {

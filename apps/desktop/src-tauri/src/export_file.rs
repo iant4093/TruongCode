@@ -177,8 +177,7 @@ pub fn write_session_export_file(raw_path: &str, json: &str) -> Result<PathBuf, 
 /// The destination comes directly from the Save As dialog. Never use the
 /// webview-controlled legacy replacement writer for recording bytes.
 pub(crate) fn write_recorded_session(path: &Path, body: &[u8]) -> Result<String, String> {
-    use crate::attachments::recording::{check_spelling, checked_parent};
-    use crate::worktrees::WorkspaceDirectory;
+    use crate::attachments::recording::check_spelling;
     const INVALID: &str = "Choose a new local .json file.";
     const FAILED: &str = "Could not save the recorded session.";
     if body.is_empty() || body.len() > MAX_SESSION_EXPORT_BYTES {
@@ -201,48 +200,64 @@ pub(crate) fn write_recorded_session(path: &Path, body: &[u8]) -> Result<String,
         Some(ext) if ext.eq_ignore_ascii_case("json") => path.to_path_buf(),
         _ => return Err(INVALID.into()),
     };
-    let parent = path.parent().ok_or(INVALID)?;
+    write_new_local(&path, body, INVALID, FAILED, || Ok(()))?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// Write only to a new local path selected by the native save dialog.
+/// Callers validate the extension and size for their own export type.
+pub(crate) fn write_new_local(
+    path: &Path,
+    body: &[u8],
+    invalid: &'static str,
+    failed: &'static str,
+    validate: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    use crate::attachments::recording::checked_parent;
+    use crate::worktrees::WorkspaceDirectory;
+    let parent = path.parent().ok_or(invalid)?;
     #[cfg(not(windows))]
     let directory = {
-        checked_parent(&path).map_err(|_| INVALID)?;
-        WorkspaceDirectory::open(parent).map_err(|_| INVALID)?
+        checked_parent(path).map_err(|_| invalid)?;
+        WorkspaceDirectory::open(parent).map_err(|_| invalid)?
     };
     #[cfg(windows)]
     let (_pins, directory) = {
-        let (root, relative) = checked_parent(&path).map_err(|_| INVALID)?;
+        let (root, relative) = checked_parent(path).map_err(|_| invalid)?;
         // Hold the exact selected chain first. WorkspaceDirectory compares
         // ordinary drive paths, while a native picker can also return the
         // verbatim form. Preserve the selection for all file operations.
         let pins =
-            opencode_storage::guarded_file::pin_local_parent(&root, relative).ok_or(INVALID)?;
+            opencode_storage::guarded_file::pin_local_parent(&root, relative).ok_or(invalid)?;
         let verified =
-            opencode_tui::runtime::canonicalize_workspace(parent).map_err(|_| INVALID)?;
+            opencode_tui::runtime::canonicalize_workspace(parent).map_err(|_| invalid)?;
         (
             pins,
-            WorkspaceDirectory::open(&verified).map_err(|_| INVALID)?,
+            WorkspaceDirectory::open(&verified).map_err(|_| invalid)?,
         )
     };
-    if !matches!(fs::symlink_metadata(&path),Err(error) if error.kind()==std::io::ErrorKind::NotFound)
+    if !matches!(fs::symlink_metadata(path),Err(error) if error.kind()==std::io::ErrorKind::NotFound)
     {
-        return Err(INVALID.into());
+        return Err(invalid.into());
     }
-    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|_| FAILED)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|_| failed)?;
     if !directory.is_current() {
-        return Err(INVALID.into());
+        return Err(invalid.into());
     }
     file.write_all(body)
         .and_then(|()| file.as_file().sync_all())
-        .map_err(|_| FAILED)?;
-    checked_parent(&path).map_err(|_| INVALID)?;
+        .map_err(|_| failed)?;
+    validate()?;
+    checked_parent(path).map_err(|_| invalid)?;
     if !directory.is_current() {
-        return Err(INVALID.into());
+        return Err(invalid.into());
     }
-    file.persist_noclobber(&path)
+    file.persist_noclobber(path)
         .map_err(|error| match error.error.kind() {
-            std::io::ErrorKind::AlreadyExists => INVALID,
-            _ => FAILED,
+            std::io::ErrorKind::AlreadyExists => invalid,
+            _ => failed,
         })?;
-    Ok(path.to_string_lossy().into_owned())
+    Ok(())
 }
 
 #[cfg(test)]

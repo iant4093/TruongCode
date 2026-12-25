@@ -45,9 +45,44 @@ impl Drop for Active {
 }
 
 impl Host {
+    // A path can become ignored or denied after its preview. The normal
+    // insertion then verifies the exact stamp again before changing text.
+    pub(super) async fn may_insert_excerpt(&mut self, id: Uuid) -> bool {
+        let Overlay::Excerpt(review) = &self.state.overlay else {
+            return false;
+        };
+        if review.ticket.id != id || review.armed != Some(Action::Insert) {
+            return false;
+        }
+        let Some((_, check)) = self.picked_check(&review.ticket) else {
+            return true;
+        };
+        if !super::search_host::run_metadata(check).await {
+            self.fail_excerpt(id, STALE);
+            return false;
+        }
+        true
+    }
+
+    fn picked_check(
+        &self,
+        ticket: &Ticket,
+    ) -> Option<(file::Stamp, impl FnOnce() -> bool + Send + 'static)> {
+        let stamp = ticket.picked?;
+        let mut entry = ticket.path.clone();
+        if stamp.directory {
+            entry.push('/');
+        }
+        Some((stamp, self.context_picker_check(entry)))
+    }
+
     fn excerpt_context(&self, ticket: &Ticket) -> Result<ToolContext, &'static str> {
         let session = ticket.session;
-        if !ticket.current(&self.state) || self.active_job.is_some() || self.runner.is_cancelled() {
+        if !ticket.current(&self.state)
+            || self.active_job.is_some()
+            || self.runner.is_cancelled()
+            || ticket.picked.is_some() && !self.workspace_identity_matches()
+        {
             return Err(STALE);
         }
         let row = self.prompt_owner(session).ok_or(STALE)?;
@@ -223,8 +258,9 @@ impl Host {
         }
         let sender = self.bg_tx.clone();
         let context = ctx.clone();
+        let picked = self.picked_check(&ticket);
         let task = tokio::spawn(async move {
-            let update = file::authorize(&context, ticket.path, ticket.source)
+            let update = file::authorize(&context, ticket.path, ticket.source, picked)
                 .await
                 .map(Update::Allowed);
             let _ = sender.send(Background::Excerpt { id, update });
@@ -268,14 +304,20 @@ impl Host {
             Ok(Update::Reference(_)) => self.fail_excerpt(id, STALE),
             Ok(_) if ticket.named() => self.fail_excerpt(id, STALE),
             Ok(Update::Allowed(stamp)) => {
+                let picked = self.picked_check(&ticket);
                 let Some(active) = &mut self.active_excerpt else {
                     return;
                 };
                 let ctx = active.ctx.clone();
                 let sender = self.bg_tx.clone();
                 let task = tokio::task::spawn_blocking(move || {
-                    let update =
-                        file::read(&ctx, &ticket.path, ticket.source, stamp).map(Update::Loaded);
+                    let update = if picked
+                        .is_some_and(|(expected, current)| expected != stamp || !current())
+                    {
+                        Err(STALE)
+                    } else {
+                        file::read(&ctx, &ticket.path, ticket.source, stamp).map(Update::Loaded)
+                    };
                     let _ = sender.send(Background::Excerpt { id, update });
                 });
                 active.task = task.abort_handle();

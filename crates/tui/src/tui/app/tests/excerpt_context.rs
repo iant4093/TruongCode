@@ -332,3 +332,316 @@ async fn long_context_preview_remains_navigable_and_allows_deliberate_insert_wit
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+use super::super::{
+    file_search::{finish as finish_names, paths, type_query},
+    slash_pointer::key as press,
+};
+
+async fn context_options(host: &mut Host, command: &str) {
+    type_query(host, command).await;
+    host.prepare_file_search(true);
+    finish_names(host).await;
+    display(host, 110, 30);
+}
+
+fn context_idle(host: &Host) {
+    assert!(
+        host.active_job.is_none()
+            && host.active_excerpt.is_none()
+            && host.state.pending_permission.is_none()
+    );
+    assert!(!host.state.has_files() && host.state.composer.history().is_empty());
+    assert!(host
+        .runtime
+        .repository
+        .load_messages(host.session_id)
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn typed_context_completion_fills_one_operand_and_keeps_both_approvals() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    f.write_global_config("[permissions]\nread='ask'\n");
+    let body = "private α body\n";
+    f.write_workspace_file("guide notes.txt", body);
+    for (mini, code) in [(false, KeyCode::Enter), (true, KeyCode::Tab)] {
+        let mut host = test_host(&f).await;
+        host.state.mini_replay = mini.then_some(8);
+        host.state.mini_quiet = mini;
+        context_options(&mut host, "/context file @guide").await;
+        assert_eq!(paths(&host), ["guide notes.txt"]);
+        assert!(host.state.direct_command_id().is_some());
+        press(&mut host, code).await;
+        let filled = "/context file \"guide notes.txt\"";
+        assert_eq!(host.state.composer.text(), filled);
+        assert!(host.state.overlay.is_none() && host.state.context_paint_pending());
+        context_idle(&host);
+        press(&mut host, KeyCode::Enter).await;
+        display(&mut host, 18, 5);
+        press(&mut host, KeyCode::Enter).await;
+        assert!(host.state.overlay.is_none());
+        let prompt = display(&mut host, 110, 26);
+        assert!(!host.state.context_paint_pending() && !prompt.contains(body.trim()));
+        assert!(prompt.contains(filled));
+        press(&mut host, KeyCode::Enter).await;
+        assert_eq!(
+            review(&host).ticket.label(),
+            "Workspace file · guide notes.txt"
+        );
+        assert!(matches!(review(&host).phase, Phase::Confirm));
+        press(&mut host, KeyCode::Enter).await;
+        context_idle(&host);
+        read(&mut host).await;
+        approval(&mut host).await;
+        let request = &host.state.pending_permission.as_ref().unwrap().request;
+        assert_eq!(request.action, PermissionAction::Read);
+        assert!(request.target.ends_with("/guide notes.txt"));
+        let shown = display(&mut host, 110, 25);
+        assert!(shown.contains("permission required") && !shown.contains(body.trim()));
+        host_key_plain(&mut host, KeyCode::Char('y')).await;
+        finish(&mut host).await;
+        assert!(matches!(review(&host).phase, Phase::Preview(_)));
+        insert(&mut host).await;
+        assert_eq!(host.state.composer.text(), filled);
+        assert!(display(&mut host, 110, 26).contains(body.trim()));
+        insert(&mut host).await;
+        let expected = LocalContext::file("guide notes.txt", body.into())
+            .unwrap()
+            .formatted();
+        assert_eq!(host.state.composer.text(), format!("{expected}\n\n"));
+        context_idle(&host);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn typed_context_completion_handles_tab_drill_and_a_directory_without_reading_children() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    f.write_global_config("[permissions]\nread='allow'\n");
+    f.write_workspace_file("folder/demo.rs", "private child");
+    for kind in ["dir", "file"] {
+        let mut host = test_host(&f).await;
+        type_query(&mut host, "/conte").await;
+        press(&mut host, KeyCode::Tab).await;
+        assert_eq!(host.state.composer.text(), "/context ");
+        context_options(&mut host, &format!("{kind} @fol")).await;
+        assert_eq!(paths(&host)[0], "folder/");
+        if kind == "file" {
+            press(&mut host, KeyCode::Tab).await;
+            assert_eq!(host.state.composer.text(), "/context file @folder/");
+            finish_names(&mut host).await;
+            display(&mut host, 106, 26);
+            assert_eq!(paths(&host), ["folder/demo.rs"]);
+        }
+        press(&mut host, KeyCode::Enter).await;
+        let command = if kind == "dir" {
+            "/context dir folder"
+        } else {
+            "/context file folder/demo.rs"
+        };
+        assert_eq!(host.state.composer.text(), command);
+        assert!(host.state.overlay.is_none());
+        context_idle(&host);
+        display(&mut host, 110, 26);
+        press(&mut host, KeyCode::Enter).await;
+        assert_eq!(review(&host).ticket.source.directory(), kind == "dir");
+        read(&mut host).await;
+        finish(&mut host).await;
+        let screen = display(&mut host, 110, 26);
+        assert!(screen.contains("Preview local context"), "{screen}");
+        assert_eq!(screen.contains("private child"), kind == "file");
+        if kind == "dir" {
+            assert!(screen.contains("demo.rs"));
+        }
+        press(&mut host, KeyCode::Esc).await;
+        assert_eq!(host.state.composer.text(), command);
+        context_idle(&host);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn typed_context_completion_cannot_be_minted_by_paste_replay_or_a_mismatched_path() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    f.write_workspace_file("guide.txt", "secret body");
+    std::fs::create_dir(f.workspace.join("folder")).unwrap();
+    for (case, draft) in [
+        ("paste", "/context file @guide"),
+        ("paste-suffix", "/context file @guide"),
+        ("pasted-prefix", "/context file @guide"),
+        ("prepared", "/context file @guide"),
+        ("kind", "/context dir @guide"),
+        ("directory", "/context file @folder"),
+        ("range", "/context file @guide#1"),
+        ("embedded", "/context file unrelated @guide"),
+        ("named", "/reference @guide"),
+    ] {
+        let mut host = test_host(&f).await;
+        match case {
+            "paste" => host.state.handle_paste(draft),
+            "prepared" => host.state.composer.set_text(draft),
+            "pasted-prefix" => {
+                host.state.handle_paste("/contex");
+                type_query(&mut host, "t file @guide").await;
+            }
+            "paste-suffix" => {
+                type_query(&mut host, "/context file ").await;
+                host.state.handle_paste("@guide");
+            }
+            _ => type_query(&mut host, draft).await,
+        }
+        host.state.refresh_completion_overlay();
+        host.prepare_file_search(true);
+        finish_names(&mut host).await;
+        display(&mut host, 112, 28);
+        assert!(!paths(&host).is_empty(), "{case}");
+        press(
+            &mut host,
+            if case == "named" {
+                KeyCode::Tab
+            } else {
+                KeyCode::Enter
+            },
+        )
+        .await;
+        assert!(host.state.picked_context_stamp().is_none(), "{case}");
+        if case == "named" {
+            assert_eq!(host.state.composer.text(), "/reference guide.txt ");
+            assert!(host.state.direct_command_id().is_none());
+        } else {
+            assert_eq!(host.state.composer.text(), draft, "{case}");
+        }
+        assert!(!matches!(host.state.overlay, Overlay::Excerpt(_)));
+        context_idle(&host);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn typed_context_completion_rejects_edit_replay_stale_identity_and_superseded_effect() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    f.write_workspace_file("guide.txt", "private body");
+    let draft = "/context file @guide";
+    for case in [
+        "effect", "epoch", "session", "root", "agent", "editing", "set", "undo",
+    ] {
+        let mut host = test_host(&f).await;
+        context_options(&mut host, draft).await;
+        if case == "effect" {
+            let effect = press_key(&mut host.state, KeyCode::Enter).pop().unwrap();
+            host.state.composer.set_text(draft);
+            host.execute_effect(effect).await;
+            assert_eq!(host.state.composer.text(), draft);
+            assert!(host.state.picked_context_stamp().is_none());
+            context_idle(&host);
+            continue;
+        }
+        press(&mut host, KeyCode::Enter).await;
+        let filled = "/context file guide.txt";
+        assert_eq!(host.state.composer.text(), filled);
+        display(&mut host, 104, 28);
+        match case {
+            "epoch" => host.state.transcript_epoch += 1,
+            "session" => host.state.session_id = Some(Uuid::new_v4()),
+            "root" => host.state.workspace_root = f.workspace.join("other"),
+            "agent" => host.state.active_agent = Some("changed".into()),
+            "editing" => {
+                press(&mut host, KeyCode::Char('x')).await;
+                press(&mut host, KeyCode::Backspace).await;
+            }
+            "set" => host.state.composer.set_text(filled),
+            "undo" => {
+                host_key(&mut host, KeyCode::Char('_'), KeyModifiers::CONTROL).await;
+                assert_eq!(host.state.composer.text(), draft);
+                host_key(&mut host, KeyCode::Char('.'), KeyModifiers::CONTROL).await;
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(host.state.composer.text(), filled, "{case}");
+        assert!(host.state.direct_command_id().is_none(), "{case}");
+        press(&mut host, KeyCode::Enter).await;
+        assert!(!matches!(host.state.overlay, Overlay::Excerpt(_)), "{case}");
+        context_idle(&host);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn typed_context_completion_pins_path_identity_and_access_before_and_after_permission() {
+    let provider = MockAnthropic::start().await;
+    for case in [
+        "deleted",
+        "new-file",
+        "new-directory",
+        "ignored",
+        "config",
+        "after-grant",
+        "after-preview",
+    ] {
+        let f = TuiFixture::new(&provider.base_url);
+        f.write_global_config("[permissions]\nread='ask'\n");
+        let folder = case == "new-directory";
+        let entry = if folder { "pick-dir" } else { "pick.txt" };
+        if folder {
+            f.write_workspace_file("pick-dir/book.txt", "never read");
+        } else {
+            f.write_workspace_file("pick.txt", "checked text");
+        }
+        let mut host = test_host(&f).await;
+        let kind = if folder { "dir" } else { "file" };
+        context_options(&mut host, &format!("/context {kind} @pick")).await;
+        press(&mut host, KeyCode::Enter).await;
+        let filled = format!("/context {kind} {entry}");
+        assert_eq!(host.state.composer.text(), filled);
+        display(&mut host, 103, 25);
+        press(&mut host, KeyCode::Enter).await;
+        let path = f.workspace.join(entry);
+        match case {
+            "deleted" => std::fs::remove_file(&path).unwrap(),
+            "new-file" => {
+                std::fs::rename(&path, f.workspace.join("moved")).unwrap();
+                std::fs::write(&path, "changed text").unwrap();
+            }
+            "new-directory" => {
+                std::fs::rename(&path, f.workspace.join("moved")).unwrap();
+                std::fs::create_dir(&path).unwrap();
+            }
+            "ignored" => f.write_workspace_file(".gitignore", "pick.txt\n"),
+            "config" => f.write_global_config("[permissions]\nread='deny'\n"),
+            "after-grant" | "after-preview" => (),
+            _ => unreachable!(),
+        }
+        read(&mut host).await;
+        if matches!(case, "after-grant" | "after-preview") {
+            approval(&mut host).await;
+            assert!(display(&mut host, 106, 26).contains("permission required"));
+            if case == "after-grant" {
+                f.write_workspace_file(".gitignore", "pick.txt\n");
+            }
+            host_key_plain(&mut host, KeyCode::Char('y')).await;
+        }
+        finish(&mut host).await;
+        if case == "after-preview" {
+            assert!(display(&mut host, 110, 29).contains("checked text"));
+            f.write_workspace_file(".gitignore", "pick.txt\n");
+            insert(&mut host).await;
+        }
+        assert!(matches!(review(&host).phase, Phase::Failed(_)), "{case}");
+        let message = display(&mut host, 110, 29);
+        assert!(!message.contains("checked text") && !message.contains("changed text"));
+        assert_eq!(host.state.composer.text(), filled);
+        context_idle(&host);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

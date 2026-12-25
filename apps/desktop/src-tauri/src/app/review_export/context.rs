@@ -153,49 +153,58 @@ pub(in crate::app) fn visible_file(root: &Path, path: &str) -> Option<String> {
     stamp(&root.join(path), false, true)
 }
 
-impl Plan {
-    // Combine current rules, the running agent's denials and freshly loaded
-    // workspace restrictions. Check both logical and physical parent paths.
-    fn permitted(&self, runtime: &Runtime, root: &Path, path: &str) -> Option<()> {
-        let logical = &runtime.workspace_root;
-        let paths = &runtime.loaded.paths;
-        if paths
-            .project_config
-            .symlink_metadata()
-            .is_ok_and(|meta| !meta.is_file())
-        {
-            return None;
-        }
-        let fresh = opencode_integrations::config::load_config(paths).ok()?;
-        let configured = PermissionEngine::new(
-            runtime.events.clone(),
-            fresh.permission_rules().to_vec(),
-            PermissionMode::NonInteractive,
-        )
-        .ok()?;
-        let mut policies: Vec<Arc<dyn PermissionRequester>> =
-            vec![runtime.permission_engine.clone(), Arc::new(configured)];
-        if let Some(runner) = &self.runner {
-            policies.push(runner.upgrade()?.config().permission_requester.clone());
-        }
-        for policy in policies {
-            let filter =
-                DenyFilter::for_workspace(policy.clone(), PermissionAction::Glob, logical).ok()?;
-            for part in Path::new(path).ancestors() {
-                let target = if part.as_os_str().is_empty() {
-                    "."
-                } else {
-                    part.to_str()?
-                };
-                if policy.is_explicitly_denied(PermissionAction::Read, target)
-                    || policy.is_explicitly_denied(PermissionAction::Glob, target)
-                    || filter.selection_blocked(&logical.join(part), &root.join(part))
-                {
-                    return None;
-                }
+/// Combine current rules, the running agent's denials and freshly loaded
+/// workspace restrictions. Check both logical and physical parent paths.
+pub(in crate::app) fn permitted(
+    runtime: &Runtime,
+    runner: Option<&std::sync::Weak<super::AgentRunner>>,
+    root: &Path,
+    path: &str,
+) -> Option<()> {
+    let logical = &runtime.workspace_root;
+    let paths = &runtime.loaded.paths;
+    if paths
+        .project_config
+        .symlink_metadata()
+        .is_ok_and(|meta| !meta.is_file())
+    {
+        return None;
+    }
+    let fresh = opencode_integrations::config::load_config(paths).ok()?;
+    let configured = PermissionEngine::new(
+        runtime.events.clone(),
+        fresh.permission_rules().to_vec(),
+        PermissionMode::NonInteractive,
+    )
+    .ok()?;
+    let mut policies: Vec<Arc<dyn PermissionRequester>> =
+        vec![runtime.permission_engine.clone(), Arc::new(configured)];
+    if let Some(runner) = runner {
+        policies.push(runner.upgrade()?.config().permission_requester.clone());
+    }
+    for policy in policies {
+        let filter =
+            DenyFilter::for_workspace(policy.clone(), PermissionAction::Glob, logical).ok()?;
+        for part in Path::new(path).ancestors() {
+            let target = if part.as_os_str().is_empty() {
+                "."
+            } else {
+                part.to_str()?
+            };
+            if policy.is_explicitly_denied(PermissionAction::Read, target)
+                || policy.is_explicitly_denied(PermissionAction::Glob, target)
+                || filter.selection_blocked(&logical.join(part), &root.join(part))
+            {
+                return None;
             }
         }
-        Some(())
+    }
+    Some(())
+}
+
+impl Plan {
+    fn permitted(&self, runtime: &Runtime, root: &Path, path: &str) -> Option<()> {
+        permitted(runtime, self.runner.as_ref(), root, path)
     }
 
     async fn image(&self, app: &AppRuntime, path: &str) -> Result<Image, String> {

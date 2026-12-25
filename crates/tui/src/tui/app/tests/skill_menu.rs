@@ -19,6 +19,56 @@ fn unsubmitted(host: &Host) {
 }
 
 #[tokio::test]
+async fn picker_barrier_preserves_escape_typing_and_multiline_while_unpainted() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_workspace_file(".opencode/skills/demo/SKILL.md", MANUAL);
+    let mut host = test_host(&fixture).await;
+    host.state.composer.set_text("inspect");
+    let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let escape = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!host.choosing_from_picker(&enter));
+    press(&mut host, KeyCode::F(5)).await;
+    let screen = fork_picker::draw(&mut host, 100, 26);
+    assert!(screen.contains("@demo"));
+    assert!(host.choosing_from_picker(&enter));
+    assert!(!host.choosing_from_picker(&escape));
+    host.handle_terminal_event(enter).await;
+    assert_eq!(host.state.composer.text(), "inspect @demo ");
+    host.state.picker_barrier = true;
+    assert!(host.awaiting_confirmation_frame());
+    let mode = host.state.mode;
+    for (code, mods) in [
+        (KeyCode::Enter, KeyModifiers::NONE),
+        (KeyCode::F(8), KeyModifiers::NONE),
+        (KeyCode::Char('q'), KeyModifiers::CONTROL),
+        (KeyCode::Char('s'), KeyModifiers::CONTROL),
+        (KeyCode::Tab, KeyModifiers::NONE),
+    ] {
+        host_key(&mut host, code, mods).await;
+        assert_eq!(host.state.composer.text(), "inspect @demo ");
+        assert_eq!(host.state.mode, mode);
+        assert!(host.state.overlay.is_none() && host.active_job.is_none());
+    }
+    host_key(&mut host, KeyCode::Enter, KeyModifiers::CONTROL).await;
+    press(&mut host, KeyCode::Char('α')).await;
+    assert_eq!(host.state.composer.text(), "inspect @demo \nα");
+    press(&mut host, KeyCode::F(5)).await;
+    assert!(matches!(host.state.overlay, Overlay::Skills { .. }));
+    host.handle_terminal_event(escape).await;
+    assert!(host.state.overlay.is_none() && host.state.picker_barrier);
+    fork_picker::draw(&mut host, 18, 7);
+    press(&mut host, KeyCode::Enter).await;
+    assert!(host.state.picker_barrier && host.active_job.is_none());
+    fork_picker::draw(&mut host, 99, 26);
+    assert!(!host.state.picker_barrier);
+    assert_eq!(host.state.composer.text(), "inspect @demo \nα");
+    unsubmitted(&host);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn terminal_skill_menu_honors_first_live_manual_skill_and_requires_its_complete_id() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);
@@ -453,5 +503,217 @@ async fn skill_filter_does_not_replace_a_path_or_an_edited_draft() {
     press(&mut host, KeyCode::Enter).await;
     assert_eq!(host.state.composer.text(), "newer draft");
     unsubmitted(&host);
+    provider.shutdown();
+}
+
+fn skill_row(frame: &ratatui::buffer::Buffer, id: &str) -> (u16, u16) {
+    let token = format!("@{id}");
+    for y in 0..frame.area.height {
+        for x in 0..frame.area.width.saturating_sub(token.len() as u16) {
+            if token
+                .chars()
+                .enumerate()
+                .all(|(i, c)| frame[(x + i as u16, y)].symbol() == c.to_string())
+            {
+                return (x, y);
+            }
+        }
+    }
+    panic!("missing complete skill {id}");
+}
+
+fn highlighted(host: &Host) -> &str {
+    let Overlay::Skills {
+        rows,
+        matches,
+        selected,
+        ..
+    } = &host.state.overlay
+    else {
+        panic!("lost skill menu");
+    };
+    &rows[matches[*selected]].0
+}
+
+#[tokio::test]
+async fn skill_pointer_highlights_before_an_explicit_press_in_either_layout() {
+    use super::slash_pointer::{event, paint, DOWN, UP};
+    use crossterm::event::KeyEventKind;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    for id in ["pair-alpha", "pair-beta", "pair-gamma"] {
+        fixture.write_workspace_file(&format!(".opencode/skills/{id}/SKILL.md"), MANUAL);
+    }
+    for mini in [true, false] {
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(5);
+        let draft = "日本語 👋 @pair,";
+        host_type(&mut host, draft).await;
+        press(&mut host, KeyCode::F(5)).await;
+        let point = skill_row(&paint(&mut host, 116, 24), "pair-beta");
+        host.handle_terminal_event(event(DOWN, point)).await;
+        assert_eq!(highlighted(&host), "pair-alpha");
+        paint(&mut host, 116, 24);
+        host.handle_terminal_event(event(UP, point)).await;
+        assert_eq!(highlighted(&host), "pair-beta");
+        assert!(host.awaiting_confirmation_frame());
+        press(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.composer.text(), draft);
+        let screen = paint(&mut host, 116, 24);
+        assert_eq!(screen[(point.0 - 2, point.1)].symbol(), "›");
+        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+            let mut key = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+            key.kind = kind;
+            host.handle_terminal_event(Event::Key(key)).await;
+            assert_eq!(highlighted(&host), "pair-beta");
+        }
+        press(&mut host, KeyCode::Enter).await;
+        assert!(host.state.overlay.is_none());
+        assert_eq!(host.state.composer.text(), "日本語 👋 @pair-beta, ");
+        host.state.composer.undo_edit(false);
+        assert_eq!(host.state.composer.text(), draft);
+        unsubmitted(&host);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn skill_pointer_scroll_owns_only_painted_rows_and_keeps_the_transcript_still() {
+    use super::slash_pointer::{click, event, paint, DOWN, UP};
+    use crossterm::event::{
+        MouseButton,
+        MouseEventKind::{Drag, ScrollDown, ScrollUp},
+    };
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    for id in ["a", "b", "c"] {
+        fixture.write_workspace_file(&format!(".opencode/skills/{id}/SKILL.md"), MANUAL);
+    }
+    let mut host = test_host(&fixture).await;
+    host.state.transcript = (0..65)
+        .map(|i| TranscriptEntry::User {
+            text: format!("notice {i}"),
+        })
+        .collect();
+    host.state.scroll_up(11);
+    host_type(&mut host, "/skills").await;
+    press(&mut host, KeyCode::Enter).await;
+    let frame = paint(&mut host, 120, 30);
+    let row = skill_row(&frame, "b");
+    let offset = host.state.scroll_back;
+    assert!(offset > 0);
+    for (kind, p, expected) in [
+        (ScrollDown, (0, 0), "a"),
+        (ScrollDown, (row.0, row.1 - 2), "a"),
+        (ScrollDown, row, "b"),
+        (ScrollDown, row, "c"),
+        (ScrollUp, row, "b"),
+    ] {
+        host.handle_terminal_event(event(kind, p)).await;
+        press(&mut host, KeyCode::Enter).await;
+        assert_eq!(highlighted(&host), expected);
+        paint(&mut host, 120, 30);
+        assert_eq!(host.state.scroll_back, offset);
+    }
+    let other = skill_row(&frame, "c");
+    host.handle_terminal_event(event(DOWN, other)).await;
+    host.handle_terminal_event(event(Drag(MouseButton::Left), row))
+        .await;
+    host.handle_terminal_event(event(UP, other)).await;
+    assert_eq!(highlighted(&host), "b");
+    paint(&mut host, 120, 30);
+    click(&mut host, (other.0 + 65, other.1)).await;
+    assert_eq!(highlighted(&host), "b");
+    host.state.view.mouse_capture = false;
+    paint(&mut host, 120, 30);
+    click(&mut host, other).await;
+    host.handle_terminal_event(event(ScrollUp, row)).await;
+    assert_eq!(highlighted(&host), "b");
+    assert_eq!(host.state.scroll_back, offset);
+    host.state.view.mouse_capture = true;
+    host.handle_terminal_event(Event::Paste("東京".to_owned()))
+        .await;
+    press(&mut host, KeyCode::Enter).await;
+    assert_eq!(highlighted(&host), "a");
+    paint(&mut host, 120, 30);
+    press(&mut host, KeyCode::Down).await;
+    press(&mut host, KeyCode::Enter).await;
+    assert_eq!(highlighted(&host), "b");
+    paint(&mut host, 120, 30);
+    press(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.composer.text(), "@b ");
+    assert_eq!(host.state.scroll_back, offset);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn skill_pointer_rejects_incomplete_rows_and_stale_screen_route_and_manifest() {
+    use super::slash_pointer::{click, event, paint, DOWN, UP};
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let id = "tooling-previous-version";
+    let path = format!(".opencode/skills/{id}/SKILL.md");
+    fixture.write_workspace_file(".opencode/skills/current/SKILL.md", MANUAL);
+    fixture.write_workspace_file(&path, MANUAL);
+    let mut host = test_host(&fixture).await;
+    host.state.composer.set_text("draft");
+    press(&mut host, KeyCode::F(5)).await;
+    let width = (id.len() + 7) as u16;
+    let p = skill_row(&paint(&mut host, width, 18), id);
+    let cropped = paint(&mut host, width - 1, 18);
+    assert!(cropped
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect::<String>()
+        .contains("Widen to view ID"));
+    click(&mut host, p).await;
+    assert_eq!(highlighted(&host), "current");
+    let p = skill_row(&paint(&mut host, 115, 22), id);
+    host.handle_terminal_event(event(DOWN, p)).await;
+    host.handle_terminal_event(Event::Resize(115, 23)).await;
+    paint(&mut host, 115, 23);
+    host.handle_terminal_event(event(UP, p)).await;
+    assert_eq!(highlighted(&host), "current");
+    paint(&mut host, 115, 22);
+    host.state
+        .skill_menu
+        .as_mut()
+        .unwrap()
+        .pointer
+        .check_screen(ratatui::layout::Size::new(116, 22));
+    click(&mut host, p).await;
+    press(&mut host, KeyCode::Enter).await;
+    assert_eq!(highlighted(&host), "current");
+    paint(&mut host, 115, 22);
+    host.state.transcript_epoch += 1;
+    click(&mut host, p).await;
+    host.state.transcript_epoch -= 1;
+    assert_eq!(highlighted(&host), "current");
+    paint(&mut host, 115, 22);
+    if let Overlay::Skills { rows, .. } = &mut host.state.overlay {
+        rows.swap(0, 1);
+    }
+    click(&mut host, p).await;
+    if let Overlay::Skills { rows, .. } = &mut host.state.overlay {
+        rows.swap(0, 1);
+    }
+    assert_eq!(highlighted(&host), "current");
+    paint(&mut host, 115, 22);
+    click(&mut host, p).await;
+    assert_eq!(highlighted(&host), id);
+    paint(&mut host, width - 1, 18);
+    press(&mut host, KeyCode::Enter).await;
+    assert_eq!(highlighted(&host), id);
+    skill_row(&paint(&mut host, width, 18), id);
+    fixture.write_workspace_file(&path, &MANUAL.replace("PRIVATE_BODY", "REPLACED_BODY"));
+    press(&mut host, KeyCode::Enter).await;
+    assert!(host.state.overlay.is_none());
+    assert!(rendered_screen(&host.state).contains("Skill or access changed"));
+    assert_eq!(host.state.composer.text(), "draft");
+    unsubmitted(&host);
+    assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }

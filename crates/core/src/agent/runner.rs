@@ -792,6 +792,37 @@ impl TurnOutcome {
 type SavedMessage = dyn Fn(&Message) + Send + Sync;
 type SkillMentions = dyn Fn(&str) -> Vec<String> + Send + Sync;
 
+fn excluding_skill_mentions(
+    resolve: Arc<SkillMentions>,
+    prompt: &str,
+    mut occupied: Vec<std::ops::Range<usize>>,
+) -> Arc<SkillMentions> {
+    // Work in byte offsets from the original prompt. Ignore ranges crossing
+    // a UTF-8 boundary and visit overlapping intervals only once.
+    occupied.retain(|range| prompt.get(range.clone()).is_some());
+    occupied.sort_unstable_by_key(|range| range.start);
+    let mut until = 0;
+    let mut masked = None;
+    for range in occupied {
+        let start = range.start.max(until);
+        if start >= range.end {
+            continue;
+        }
+        let part = &prompt[start..range.end];
+        if part.contains('@') {
+            // A non-space sentinel cannot turn the rest of a token into
+            // a new mention. The provider and storage keep the original.
+            masked
+                .get_or_insert_with(|| prompt.to_owned())
+                .replace_range(start..range.end, &part.replace('@', "#"));
+        }
+        until = range.end;
+    }
+    let Some(masked) = masked else { return resolve };
+    let expected = prompt.to_owned();
+    Arc::new(move |text| resolve(if text == expected { &masked } else { text }))
+}
+
 /// Drives the provider ↔ tool loop for one session.
 ///
 /// The runner owns the [`AgentRunnerConfig`] and a set of per-path mutation
@@ -1000,6 +1031,21 @@ impl AgentRunner {
         resolve: impl Fn(&str) -> Vec<String> + Send + Sync + 'static,
     ) -> Self {
         self.skill_mentions = Some(Arc::new(resolve));
+        self
+    }
+
+    /// Suppress skill hints from text inserted by a file picker. Apply to
+    /// the per-turn clone after installing the resolver, using UTF-8 byte
+    /// ranges in the submitted prompt. A later, different prompt cannot
+    /// inherit these ranges. This does not change tool access or user text.
+    pub fn with_skill_mention_exclusions(
+        mut self,
+        prompt: &str,
+        occupied: Vec<std::ops::Range<usize>>,
+    ) -> Self {
+        if let Some(resolve) = self.skill_mentions.take() {
+            self.skill_mentions = Some(excluding_skill_mentions(resolve, prompt, occupied));
+        }
         self
     }
 
@@ -3149,3 +3195,44 @@ fn attachment_title_hint(message: &Message) -> Option<String> {
 
 /// Maximum characters of an attachment filename used in the title fallback hint.
 const TITLE_NAME_HINT_CHARS: usize = 40;
+
+#[cfg(test)]
+mod skill_mention_tests {
+    use super::*;
+
+    #[test]
+    fn only_occupied_mentions_are_excluded_and_only_for_the_original_prompt() {
+        let resolve: Arc<SkillMentions> = Arc::new(|text| {
+            text.split_whitespace()
+                .filter_map(|s| s.strip_prefix('@').map(str::to_owned))
+                .collect()
+        });
+        let original = "📝 @on file with @inside @on @end";
+        let start = original.find('@').unwrap();
+        let end = original.rfind("@on").unwrap();
+        let local = excluding_skill_mentions(
+            resolve.clone(),
+            original,
+            vec![
+                end - 7..end,
+                start..end - 1,
+                start..end,
+                1..original.len(),
+                0..usize::MAX,
+            ],
+        );
+        assert_eq!(local(original), ["on", "end"]);
+        assert_eq!(
+            local("📝 @on file with @inside @on @new"),
+            ["on", "inside", "on", "new"]
+        );
+        assert_eq!(resolve(original), ["on", "inside", "on", "end"]);
+    }
+
+    #[test]
+    fn ordinary_ranges_and_invalid_unicode_boundaries_reuse_the_resolver() {
+        let resolve: Arc<SkillMentions> = Arc::new(|_| Vec::new());
+        let local = excluding_skill_mentions(resolve.clone(), "🌿 @manual", vec![0..4, 1..8, 4..5]);
+        assert!(Arc::ptr_eq(&resolve, &local));
+    }
+}

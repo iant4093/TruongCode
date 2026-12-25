@@ -118,6 +118,9 @@ pub struct WorkspaceFileContent {
     /// Issued only to the main viewer for an eligible source revision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outline_ticket: Option<uuid::Uuid>,
+    /// Only a main-window preview can request a byte-preserving local copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_ticket: Option<uuid::Uuid>,
     pub path: String,
     pub name: String,
     pub dir: String,
@@ -672,6 +675,16 @@ fn resolve_workspace_file(root: &Path, raw: &str) -> Result<WorkspaceTarget, Str
 /// capped at [`MAX_READ_BYTES`] with `truncated: true`; binary data returns
 /// `binary: true` with empty content.
 pub fn read_file(root: &Path, raw: &str) -> Result<WorkspaceFileContent, String> {
+    read_preview(root, raw, |_| ()).map(|(file, ())| file)
+}
+
+/// Fingerprint raw bytes before decoding or truncating. Never enlarge a
+/// preview read for an action that might not be used.
+pub(super) fn read_preview<T>(
+    root: &Path,
+    raw: &str,
+    fingerprint: impl FnOnce(&[u8]) -> T,
+) -> Result<(WorkspaceFileContent, T), String> {
     let raw = raw.trim();
     let target = resolve_workspace_file(root, raw)?;
     let path = opencode_core::normalize_path(&target.relative);
@@ -692,6 +705,7 @@ pub fn read_file(root: &Path, raw: &str) -> Result<WorkspaceFileContent, String>
         MAX_READ_BYTES
     };
     let mut bytes = target.read_prefix(cap + 1, raw)?;
+    let fingerprint = fingerprint(&bytes);
     let office = candidate.and_then(|kind| office::preview(kind, &bytes));
     let truncated = bytes.len() > MAX_READ_BYTES;
     bytes.truncate(MAX_READ_BYTES);
@@ -701,20 +715,24 @@ pub fn read_file(root: &Path, raw: &str) -> Result<WorkspaceFileContent, String>
         .as_deref()
         .and_then(language_for_extension)
         .map(str::to_owned);
-    Ok(WorkspaceFileContent {
-        outline_ticket: None,
-        path,
-        name,
-        dir,
-        extension,
-        language,
-        size,
-        mtime_ms: modified_ms(metadata),
-        truncated: truncated && !binary,
-        binary,
-        content: decoded.unwrap_or_default(),
-        office,
-    })
+    Ok((
+        WorkspaceFileContent {
+            outline_ticket: None,
+            copy_ticket: None,
+            path,
+            name,
+            dir,
+            extension,
+            language,
+            size,
+            mtime_ms: modified_ms(metadata),
+            truncated: truncated && !binary,
+            binary,
+            content: decoded.unwrap_or_default(),
+            office,
+        },
+        fingerprint,
+    ))
 }
 
 /// Preview media category; each category has its own byte cap and error copy.

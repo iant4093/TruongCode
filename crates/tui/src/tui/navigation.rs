@@ -14,7 +14,7 @@ use uuid::Uuid;
 /// change or newly shadowed skill cannot silently replace a selection.
 pub(super) struct SkillMenu {
     pub(super) ticket: Uuid,
-    pub(super) painted: Option<usize>,
+    pub(super) pointer: super::app::skill_pointer::Pointer,
     keys: RandomState,
     owner: u64,
     rows: Vec<u64>,
@@ -84,7 +84,7 @@ impl SkillMenu {
         let keys = RandomState::new();
         Self {
             ticket: Uuid::new_v4(),
-            painted: None,
+            pointer: Default::default(),
             owner: Self::owner(&keys, state),
             completion: SkillCompletion::current(state),
             keys,
@@ -112,6 +112,10 @@ impl SkillMenu {
 
     pub(super) fn current(&self, state: &AppState) -> bool {
         Self::owner(&self.keys, state) == self.owner
+    }
+
+    pub(super) fn label_key(&self, id: &str, label: &str) -> u64 {
+        self.keys.hash_one((id, label))
     }
 
     fn fingerprint(&self, skill: &SkillDefinition) -> u64 {
@@ -552,7 +556,7 @@ impl AppState {
         }
         let skill = matches!(self.overlay, Overlay::Skills { .. });
         if let Some(menu) = &mut self.skill_menu {
-            menu.painted = None;
+            menu.pointer.invalidate();
         }
         let query = match &mut self.overlay {
             Overlay::Navigation { query, .. } | Overlay::Skills { query, .. } => query,

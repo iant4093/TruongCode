@@ -222,6 +222,45 @@ it('lets readers scroll back without jumping until the latest button is used', a
   expect(one('.chat-window-latest')).toBeNull();
 });
 
+it('preserves a selected draft on pointer Jump to latest and leaves keyboard focus on the detached log', async () => {
+  const snapshot = { ...data, send_token: SESSION_ID_2 };
+  host.subscribe.mockResolvedValueOnce(snapshot);
+  await mount();
+  const log = one('.chat-window-log');
+  const draft = one('textarea') as HTMLTextAreaElement;
+  Object.defineProperties(log, {
+    clientHeight: { value: 360 }, scrollHeight: { value: 1000 }, scrollTop: { writable: true, value: 100 },
+  });
+  await act(async () => {
+    draft.focus();
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(draft, 'Local unsent text');
+    draft.dispatchEvent(new Event('input', { bubbles: true }));
+    draft.setSelectionRange(1, 6, 'backward');
+    log.dispatchEvent(new Event('scroll'));
+  });
+  const latest = one('.chat-window-latest');
+  expect(latest.dispatchEvent(new MouseEvent('mousedown', { button: 0, bubbles: true, cancelable: true }))).toBe(false);
+  await click('.chat-window-latest');
+  expect(document.activeElement).toBe(draft);
+  expect(log.scrollTop).toBe(1000);
+  await key('f', { metaKey: true });
+  await setFindQuery('review');
+  await act(async () => { log.scrollTop = 100; log.dispatchEvent(new Event('scroll')); });
+  await act(async () => { one('.chat-window-latest').focus(); });
+  await click('.chat-window-latest');
+  expect(one('.chat-window-find')).toBeNull();
+  expect(document.activeElement).toBe(log);
+  expect(log.scrollTop).toBe(1000);
+  await key('F6');
+  expect(document.activeElement).toBe(draft);
+  host.read.mockResolvedValueOnce({ ...snapshot, title: 'After the jump' });
+  await focus();
+  expect(document.activeElement).toBe(draft);
+  expect([draft.value, draft.selectionStart, draft.selectionEnd, draft.selectionDirection])
+    .toEqual(['Local unsent text', 1, 6, 'backward']);
+  expect(host.invoke.mock.calls.some(([cmd]) => cmd === 'chat_window_prompt')).toBe(false);
+});
+
 it('uses scoped Windows controls, shows the workbench explicitly and accepts only deliberate close shortcuts', async () => {
   vi.stubGlobal('navigator', { platform: 'Win32' });
   await mount();
@@ -274,6 +313,129 @@ async function setFindQuery(query: string) {
     field.dispatchEvent(new Event('input', { bubbles: true }));
   });
 }
+
+it('brings the exact detached draft back with physical Control+L without losing the query or caret', async () => {
+  host.subscribe.mockResolvedValueOnce({ ...data, send_token: SESSION_ID_2 });
+  await mount();
+  const draft = one('textarea') as HTMLTextAreaElement;
+  const log = one('.chat-window-log');
+  expect(draft.getAttribute('aria-keyshortcuts')).toContain('Control+L');
+  await act(async () => {
+    draft.focus();
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(draft, 'Local unsent text');
+    draft.dispatchEvent(new Event('input', { bubbles: true }));
+    draft.setSelectionRange(1, 6, 'backward');
+  });
+  await key('f', { metaKey: true });
+  await setFindQuery('review');
+  const query = one('.find-input') as HTMLInputElement;
+  query.setSelectionRange(2, 2);
+  log.scrollTop = 146;
+  for (const options of [{ altKey: true }, { metaKey: true }, { shiftKey: true }, { code: 'KeyJ' },
+    { isComposing: true }, { keyCode: 229 }, { repeat: true }]) {
+    await key('l', { ctrlKey: true, ...options });
+    expect(document.activeElement).toBe(query);
+  }
+  await key('l', { metaKey: true });
+  expect(document.activeElement).toBe(query);
+  await key('д', { ctrlKey: true, code: 'KeyL' });
+  expect(document.activeElement).toBe(draft);
+  expect([draft.value, draft.selectionStart, draft.selectionEnd, draft.selectionDirection])
+    .toEqual(['Local unsent text', 1, 6, 'backward']);
+  expect(query.value).toBe('review');
+  expect(query.selectionStart).toBe(2);
+  expect(log.scrollTop).toBe(146);
+  await key('F6');
+  expect(document.activeElement).toBe(draft);
+  log.focus();
+  await key('L', { ctrlKey: true });
+  expect(document.activeElement).toBe(draft);
+  expect(host.control).not.toHaveBeenCalled();
+});
+
+it('cycles the detached Find group both ways without committing a number or disturbing a composition', async () => {
+  host.subscribe.mockResolvedValueOnce({ ...data, send_token: SESSION_ID_2 });
+  await mount();
+  const tools = one('.chat-window-tools');
+  const draft = one('textarea');
+  const log = one('.chat-window-log');
+  await key('f', { ctrlKey: true });
+  await setFindQuery('review');
+  const query = one('.find-input') as HTMLInputElement;
+  query.setSelectionRange(3, 3);
+  expect(one('.chat-window-find').getAttribute('aria-keyshortcuts')).toBe('F6 Shift+F6');
+  await key('F6', { shiftKey: true });
+  expect(tools.contains(document.activeElement)).toBe(true);
+  for (const next of [query, log, draft]) {
+    await key('F6');
+    expect(document.activeElement).toBe(next);
+  }
+  await act(async () => { draft.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
+  await key('F6');
+  expect(document.activeElement).toBe(draft);
+  await act(async () => { draft.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+  for (const next of [log, query]) {
+    await key('F6', { shiftKey: true });
+    expect(document.activeElement).toBe(next);
+  }
+  expect([query.value, query.selectionStart]).toEqual(['review', 3]);
+  const number = one('.find-preview-number') as HTMLInputElement;
+  await act(async () => {
+    number.focus();
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(number, '3');
+    number.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await key('F6');
+  await key('l', { ctrlKey: true });
+  expect(document.activeElement).toBe(number);
+  expect(number.value).toBe('3');
+  expect(one('.find-status').textContent).toBe('1 of 3');
+  expect(host.control).not.toHaveBeenCalled();
+});
+
+it('keeps focus off a paused, stale or covered prompt and protects a transcript selection', async () => {
+  const available = { ...data, send_token: SESSION_ID_2 };
+  host.subscribe.mockResolvedValueOnce(available);
+  await mount();
+  const log = one('.chat-window-log');
+  const draft = one('textarea') as HTMLTextAreaElement;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(draft, 'Retained');
+    draft.dispatchEvent(new Event('input', { bubbles: true }));
+    log.focus();
+  });
+  const selection = document.getSelection()!;
+  selection.selectAllChildren(one('article'));
+  await key('l', { ctrlKey: true });
+  expect(document.activeElement).toBe(log);
+  expect(selection.isCollapsed).toBe(false);
+  selection.removeAllRanges();
+  const overlay = document.createElement('div');
+  overlay.setAttribute('role', 'alertdialog');
+  container.append(overlay);
+  await key('l', { ctrlKey: true });
+  await key('F6');
+  expect(document.activeElement).toBe(log);
+  overlay.remove();
+  host.read.mockResolvedValueOnce({ ...data, send_token: null, busy: true });
+  await notice();
+  await key('l', { ctrlKey: true });
+  expect(document.activeElement).toBe(log);
+  await tick(300);
+  expect(draft.readOnly).toBe(true);
+  expect(draft.hasAttribute('aria-keyshortcuts')).toBe(false);
+  await key('l', { ctrlKey: true });
+  expect(document.activeElement).toBe(log);
+  await key('F6');
+  expect(one('.chat-window-tools').contains(document.activeElement)).toBe(true);
+  host.read.mockResolvedValueOnce(available);
+  await focus();
+  expect(one('.chat-window-tools').contains(document.activeElement)).toBe(true);
+  await key('l', { ctrlKey: true });
+  expect(document.activeElement).toBe(draft);
+  expect(draft.value).toBe('Retained');
+  expect(host.control).not.toHaveBeenCalled();
+});
 
 it('reaches the last message past 500, preserves plain text and retires vanished selections on refresh', async () => {
   const messages = [

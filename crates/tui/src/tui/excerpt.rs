@@ -92,6 +92,7 @@ pub(super) struct Ticket {
     pub(super) session: Uuid,
     pub(super) path: String,
     pub(super) source: Source,
+    pub(super) picked: Option<file::Stamp>,
     pub(super) reference: Option<ReferenceRequest>,
     pub(super) alias: Option<Box<LocalReference>>,
     pub(super) model: String,
@@ -372,6 +373,11 @@ impl AppState {
             session,
             path: path.to_owned(),
             source,
+            picked: if source.context() {
+                self.picked_context_stamp()
+            } else {
+                None
+            },
             reference: None,
             alias: None,
             model: self.displayed_model().to_owned(),

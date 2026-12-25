@@ -2,6 +2,7 @@
 //! language server. Only a subsequent explicit action, for this exact source
 //! revision, may request permission and start the configured server.
 use super::{
+    file_copy,
     review_export::context::{visible_file, visible_path},
     AgentRunner, AppRuntime, Inner, Runtime, SessionOwner, Uuid,
 };
@@ -27,11 +28,11 @@ const CHANGED: &str = "The source or chat changed. Refresh the file to see its s
 const REFUSED: &str = "Reading this file for a symbol lookup was not approved.";
 
 #[derive(Clone)]
-struct Owner {
-    runtime: Weak<Runtime>,
-    session: SessionOwner,
-    runner: Weak<AgentRunner>,
-    document: u64,
+pub(super) struct Owner {
+    pub(super) runtime: Weak<Runtime>,
+    pub(super) session: SessionOwner,
+    pub(super) runner: Weak<AgentRunner>,
+    pub(super) document: u64,
 }
 
 impl Owner {
@@ -39,15 +40,12 @@ impl Owner {
         let runtime = state.runtime.as_ref()?;
         let runner = state.runner.as_ref()?;
         let row = state.session.as_ref()?;
-        if !runtime.loaded.config.lsp.navigation_enabled
-            || runtime.workspace_key != workspace
+        if runtime.workspace_key != workspace
             || row.workspace_path != workspace
             || row.parent_id.is_some()
             || runner.config().session_id != row.id
             || runner.config().workspace_root != runtime.workspace_root
-            || !runner.config().tools.iter().any(|t| t.name() == "lsp")
-            || !viewer_path(workspace, path)
-            || runtime.loaded.config.lsp.route(Path::new(path)).is_none()
+            || !displayable_path(workspace, path)
         {
             return None;
         }
@@ -60,7 +58,19 @@ impl Owner {
         owner.matches(state).then_some(owner)
     }
 
-    fn matches(&self, state: &Inner) -> bool {
+    fn outlines(&self, path: &str) -> bool {
+        visible_path(path)
+            && self.runtime.upgrade().is_some_and(|runtime| {
+                runtime.loaded.config.lsp.navigation_enabled
+                    && runtime.loaded.config.lsp.route(Path::new(path)).is_some()
+            })
+            && self
+                .runner
+                .upgrade()
+                .is_some_and(|runner| runner.config().tools.iter().any(|t| t.name() == "lsp"))
+    }
+
+    pub(super) fn matches(&self, state: &Inner) -> bool {
         !state.retired
             && !state.transitioning
             && !state.display_switching
@@ -322,43 +332,58 @@ impl AppRuntime {
         workspace: &str,
     ) -> Result<WorkspaceFileContent, String> {
         let owner = Owner::capture(self, &*self.inner.lock().await, path, workspace);
-        let (mut file, proof) = self
+        let (mut file, proof, copy) = self
             .read_preview(path, Some(workspace), move |root, raw| {
                 let before = owner.as_ref().and_then(|owner| {
                     let runtime = owner.runtime.upgrade()?;
                     let tree = TreeOwner::capture(&runtime)?;
                     let physical = root.canonicalize().ok()?;
                     let stamp = visible_file(&physical, raw)?;
-                    Some((tree, physical, stamp))
+                    let modified = file_copy::modified(&physical, raw);
+                    Some((tree, physical, stamp, modified))
                 });
-                let file = read_file(root, raw)?;
-                let proof = owner
-                    .zip(before)
-                    .and_then(|(owner, (tree, physical, stamp))| {
-                        if !eligible(&file, raw)
-                            || !tree.current(&owner.runtime.upgrade()?)
-                            || visible_file(&physical, raw)? != stamp
-                        {
-                            return None;
-                        }
-                        Some(Proof {
-                            ticket: Uuid::new_v4(),
-                            owner,
-                            path: raw.to_owned(),
-                            root: tree,
-                            stamp,
-                            digest: blake3::hash(file.content.as_bytes()),
-                        })
+                let (file, digest) = crate::workspace_files::read_preview(root, raw, |bytes| {
+                    before.as_ref().map(|_| file_copy::Fingerprint::of(bytes))
+                })?;
+                let valid =
+                    owner
+                        .zip(before)
+                        .and_then(|(owner, (tree, physical, stamp, modified))| {
+                            if file.path != raw
+                                || !tree.current(&owner.runtime.upgrade()?)
+                                || visible_file(&physical, raw)? != stamp
+                            {
+                                return None;
+                            }
+                            Some((owner, tree, physical, stamp, modified))
+                        });
+                let Some((owner, tree, physical, stamp, modified)) = valid else {
+                    return Ok((file, None, None));
+                };
+                let copy = modified
+                    .zip(digest)
+                    .filter(|(time, _)| file_copy::modified(&physical, raw) == Some(*time))
+                    .and_then(|(time, digest)| {
+                        file_copy::Proof::new(&owner, &tree, &physical, &stamp, &file, time, digest)
                     });
-                Ok((file, proof))
+                let outline = (eligible(&file, raw) && owner.outlines(raw)).then(|| Proof {
+                    ticket: Uuid::new_v4(),
+                    owner,
+                    path: raw.to_owned(),
+                    root: tree,
+                    stamp,
+                    digest: blake3::hash(file.content.as_bytes()),
+                });
+                Ok((file, outline, copy))
             })
             .await?;
-        if let Some(proof) = proof {
-            let mut state = self.inner.lock().await;
-            if proof.owner.check(self, &state).is_ok() {
-                file.outline_ticket = Some(proof.ticket);
-                state.outlines.issue(proof);
-            }
+        let mut state = self.inner.lock().await;
+        if let Some(proof) = proof.filter(|p| p.owner.check(self, &state).is_ok()) {
+            file.outline_ticket = Some(proof.ticket);
+            state.outlines.issue(proof);
+        }
+        if let Some(copy) = copy.filter(|p| p.current(self, &state)) {
+            file.copy_ticket = Some(state.copies.issue(copy));
         }
         Ok(file)
     }

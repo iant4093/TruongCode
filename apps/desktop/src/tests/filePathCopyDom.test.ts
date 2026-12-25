@@ -6,12 +6,12 @@ import { ContextMenuHost, getContextMenuRequest, hideContextMenu } from '../comp
 import { FilesPanel } from '../components/FilesPanel';
 import { QuickOpen } from '../components/QuickOpen';
 import { FileViewer } from '../components/FileViewer';
-import { listWorkspaceTree, searchWorkspaceFiles, type WorkspaceFileContent } from '../contract';
+import { listWorkspaceTree, saveWorkspaceCopy, searchWorkspaceFiles, type WorkspaceFileContent } from '../contract';
 import { subscribeToasts } from '../lib/toastBus';
 
 vi.mock('../contract', async original => ({
   ...await original<typeof import('../contract')>(),
-  listWorkspaceTree: vi.fn(), searchWorkspaceFiles: vi.fn(),
+  listWorkspaceTree: vi.fn(), searchWorkspaceFiles: vi.fn(), saveWorkspaceCopy: vi.fn(),
 }));
 const workspace = 'C:/Local/Work';
 const row = { path: 'src/β file.txt', name: 'β file.txt', dir: 'src' };
@@ -66,6 +66,7 @@ beforeEach(() => {
   current = true;
   notify.mockReset();
   unexpected.mockReset();
+  vi.mocked(saveWorkspaceCopy).mockReset().mockResolvedValue(true);
   unsubscribe = subscribeToasts(notify);
   writeText.mockReset().mockResolvedValue(undefined);
   execCommand.mockReset().mockReturnValue(true);
@@ -127,6 +128,75 @@ const contentMenu = async () => {
   await click(more());
 };
 const withText = (content: string) => ({ ...source, content, size: new TextEncoder().encode(content).length });
+
+const ticket = '8b99ae5b-05ff-4afa-b8d2-4c65461d1dc2';
+const downloadable = { ...source, copy_ticket: ticket };
+const saveItem = () => document.querySelector<HTMLElement>('#file-viewer-open-in-menu [data-menu-item=save-file-copy]');
+
+it.each([
+  { ...downloadable, binary: true, content: '' },
+  { ...downloadable, truncated: true, size: 600000 },
+  { ...downloadable, content: '', size: 0 },
+  downloadable,
+])('saves a local copy via the native ticket only for size $size and binary=$binary', async (file) => {
+  await viewer(file);
+  await contentMenu();
+  const save = saveItem()!;
+  expect(save.textContent).toContain('Save a copy');
+  expect(await menuKey(document.activeElement as HTMLElement, { key: 'End' })).toBe(true);
+  expect(document.activeElement).toBe(save);
+  const entry = actions().find(item => item.id === 'save-file-copy')!;
+  await click(save);
+  await entry.onSelect();
+  expect(saveWorkspaceCopy).toHaveBeenCalledExactlyOnceWith(ticket);
+  expect(document.activeElement).toBe(more());
+  expect(writeText).not.toHaveBeenCalled();
+  expect(notify).toHaveBeenCalledExactlyOnceWith('success', 'File copy saved.');
+});
+
+it.each([source, { ...downloadable, copy_ticket: 'file-name-as-ticket' }, { ...downloadable, size: NaN }])(
+  'does not offer to save a copy with an incomplete snapshot', async (file) => {
+    await viewer(file);
+    await contentMenu();
+    expect(saveItem()).toBeNull();
+    expect(saveWorkspaceCopy).not.toHaveBeenCalled();
+  },
+);
+
+it('rejects an old menu for the same file and suppresses late replies across tab changes', async () => {
+  await viewer(downloadable);
+  await contentMenu();
+  const old = actions().find(item => item.id === 'save-file-copy')!;
+  await viewer({ ...downloadable });
+  await invoke(old);
+  expect(saveWorkspaceCopy).not.toHaveBeenCalled();
+
+  let finish!: (ok: boolean) => void;
+  vi.mocked(saveWorkspaceCopy).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  await contentMenu();
+  await click(saveItem()!);
+  expect(saveWorkspaceCopy).toHaveBeenCalledExactlyOnceWith(ticket);
+  await contentMenu();
+  expect(actions().find(item => item.id === 'save-file-copy')?.enabled).toBe(false);
+  act(() => hideContextMenu());
+  current = false;
+  await act(async () => finish(true));
+  expect(notify).not.toHaveBeenCalled();
+  expect(writeText).not.toHaveBeenCalled();
+});
+
+it('keeps cancellation quiet and never exposes paths from native errors', async () => {
+  await viewer(downloadable);
+  vi.mocked(saveWorkspaceCopy).mockResolvedValueOnce(false).mockRejectedValueOnce(new Error('file /private/path.txt'));
+  await contentMenu();
+  await click(saveItem()!);
+  expect(notify).not.toHaveBeenCalled();
+  expect(document.activeElement).toBe(more());
+  await contentMenu();
+  await click(saveItem()!);
+  expect(notify).toHaveBeenCalledExactlyOnceWith('error', 'Could not save a copy. Refresh the file and try again.');
+  expect(document.activeElement).toBe(more());
+});
 
 it('copies the full loaded text exactly once, preserving a backwards selection and the path actions', async () => {
   const text = 'sample 🌒\r\nsecond line  \r\n';

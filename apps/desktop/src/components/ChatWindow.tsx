@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { ArrowDown, ArrowUp, ArrowUpRight, MessagesSquare, Search, X } from 'lucide-react';
 import { chatWindowControl, chatWindowPrompt, type ChatWindowMessage, type ChatWindowSnapshot } from '../contract';
 import {
@@ -6,7 +6,7 @@ import {
   type ChatIdentity, type ChatMatch,
 } from '../lib/chatWindow';
 import { setupCommand } from '../lib/secretCommands';
-import { loadedLabel, moveTranscriptFocus, transcriptShortcuts } from '../lib/transcript';
+import { loadedLabel, moveChatWindowFocus, prepareLatestJump, transcriptShortcuts } from '../lib/transcript';
 import { CaptionButtons, isWindowsPlatform } from './WindowControls';
 import { FindPositionInput } from './FindPositionInput';
 import { useChatMessageNav } from './ChatMessageNav';
@@ -98,7 +98,9 @@ function MessageText({ message, marks, selected }: {
   );
 }
 
-function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWorkbench: () => void }) {
+function Transcript({ data, showWorkbench, livePrompt }: {
+  data: ChatWindowSnapshot; showWorkbench: () => void; livePrompt: () => HTMLTextAreaElement | null;
+}) {
   const log = useRef<HTMLDivElement>(null);
   const field = useRef<HTMLInputElement>(null);
   const origin = useRef<HTMLTextAreaElement | null>(null);
@@ -196,7 +198,7 @@ function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWor
     setQuery('');
     setSelected(undefined);
     const active = document.activeElement;
-    if (restore && active && active !== document.body && !active.closest('.chat-window-find')) return;
+    if (active && active !== document.body && !active.closest('.chat-window-find')) return;
     if (restore && draft?.isConnected && log.current?.closest('.chat-window')?.contains(draft)) {
       const { selectionStart, selectionEnd, selectionDirection } = draft;
       draft.focus({ preventScroll: true });
@@ -254,7 +256,7 @@ function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWor
       if (navigation.handleKey(event)) return;
       if (event.defaultPrevented || event.isComposing || composing.current || event.keyCode === 229 ||
           event.altKey || event.getModifierState('AltGraph') || (event.metaKey && event.ctrlKey)) return;
-      if (!find && moveTranscriptFocus(event, log.current)) return;
+      if (moveChatWindowFocus(event, log.current, field.current, livePrompt())) return;
       const mod = event.metaKey || event.ctrlKey;
       const letter = event.key.toLowerCase();
       if (mod && !event.shiftKey && letter === 'f') {
@@ -285,12 +287,15 @@ function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWor
         </span>
         {earlier && (
           <button type="button" className="button chat-window-latest"
-            aria-label="Jump to latest" title="Jump to latest" onClick={() => {
-            navigation.clear();
-            closeSearch(false);
-            follow.current = true;
-            scrollToLatest();
-          }}>
+            aria-label="Jump to latest" title="Jump to latest"
+            onMouseDown={event => { if (event.button === 0 && activeDraft()) event.preventDefault(); }}
+            onClick={event => {
+              if (!prepareLatestJump(event.currentTarget, log.current)) return;
+              navigation.clear();
+              closeSearch(false);
+              follow.current = true;
+              scrollToLatest();
+            }}>
             <ArrowDown size={14} aria-hidden /><span>Jump to latest</span>
           </button>
         )}
@@ -305,7 +310,7 @@ function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWor
         </button>
       </div>
       {find && (
-        <div role="search" className="chat-window-find">
+        <div role="search" className="chat-window-find" aria-keyshortcuts={transcriptShortcuts()}>
           <Search className="find-bar-icon" size={15} aria-hidden />
           <input ref={field} className="find-input" aria-label="Find in chat" placeholder="Find in chat"
             onCompositionStart={() => { composing.current = true; }}
@@ -368,14 +373,14 @@ function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWor
 
 /** Keep a single textarea mounted through streaming, failed reads and
  * reconnection. No workbench draft, history, attachment or command services. */
-function ChatPrompt({ data, refreshing, send, closeRequests, onError }: {
+function ChatPrompt({ data, refreshing, send, closeRequests, onError, field }: {
   data: ChatWindowSnapshot | null | undefined;
   refreshing: boolean;
   send: (token: string, text: string) => Promise<boolean>;
   closeRequests: CloseRequests;
   onError: () => void;
+  field: RefObject<HTMLTextAreaElement | null>;
 }) {
-  const field = useRef<HTMLTextAreaElement>(null);
   const composing = useRef(false);
   const submitting = useRef(false);
   const pressed = useRef<string | null>(null);
@@ -430,6 +435,7 @@ function ChatPrompt({ data, refreshing, send, closeRequests, onError }: {
       <div className="composer-card">
         <textarea className="composer-input" ref={field} value={draft} rows={2}
           aria-label="Message this chat" aria-describedby="chat-prompt-note chat-prompt-help"
+          aria-keyshortcuts={token && !refreshing && !sending && !close.closing ? 'Control+L' : undefined}
           placeholder="Message this chat" readOnly={sending || !token || close.closing}
           autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false}
           onChange={(event) => {
@@ -444,8 +450,11 @@ function ChatPrompt({ data, refreshing, send, closeRequests, onError }: {
           onCompositionStart={() => { if (close.edit()) composing.current = true; }}
           onCompositionEnd={() => { composing.current = false; }}
           onKeyDown={(event) => {
-            if (event.defaultPrevented || event.key !== 'Enter' || event.shiftKey ||
-                event.nativeEvent.isComposing || composing.current || event.keyCode === 229) return;
+            if (composing.current || event.nativeEvent.isComposing || event.keyCode === 229) {
+              event.stopPropagation();
+              return;
+            }
+            if (event.defaultPrevented || event.key !== 'Enter' || event.shiftKey) return;
             event.preventDefault();
             if (!event.repeat && !event.metaKey && !event.ctrlKey && !event.altKey) void submit();
           }} />
@@ -471,6 +480,7 @@ function ChatPrompt({ data, refreshing, send, closeRequests, onError }: {
 
 export function ChatWindow() {
   const identity = useRef<ChatIdentity | null>(null);
+  const prompt = useRef<HTMLTextAreaElement>(null);
   const closeRequests = useRef<((request: string) => void) | null>(null);
   const [attempt, retry] = useState(0);
   const [data, setData] = useState<ChatWindowSnapshot | null>();
@@ -541,7 +551,8 @@ export function ChatWindow() {
           <button type="button" className="button" onClick={() => setControlError(false)}>Dismiss</button>
         </div>
       )}
-      {data ? <Transcript data={data} showWorkbench={showWorkbench} /> : data === undefined ? (
+      {data ? <Transcript data={data} showWorkbench={showWorkbench}
+        livePrompt={() => data.send_token && data.send_token === ready.current ? prompt.current : null} /> : data === undefined ? (
         <div className="chat-window-empty" role="status">Opening chat…</div>
       ) : (
         <div className="chat-window-empty" role="alert">
@@ -557,7 +568,8 @@ export function ChatWindow() {
           </div>
         </div>
       )}
-      <ChatPrompt data={data} refreshing={refreshing} send={send} closeRequests={closeRequests} onError={failedClose} />
+      <ChatPrompt data={data} refreshing={refreshing} send={send} field={prompt}
+        closeRequests={closeRequests} onError={failedClose} />
     </main>
   );
 }

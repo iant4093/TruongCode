@@ -1162,7 +1162,10 @@ describe('T102 Ignore whitespace — comments, export, loading/error/stale guard
     toggleWhitespace();
     await flush();
     const errorState = q('.review-state-error');
-    expect(errorState.getAttribute('role')).toBe('alert');
+    const alert = q('.review-state-error .review-state-title');
+    expect(alert.getAttribute('role')).toBe('alert');
+    expect(alert.textContent).toBe('Couldn’t load changes.');
+    expect(alert.querySelector('details, button')).toBeNull();
     expect(errorState.textContent).toContain('Couldn’t load changes.');
     expect(errorState.textContent).toContain('git diff failed: boom');
     expect(whitespaceToggle().checked).toBe(true);

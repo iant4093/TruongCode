@@ -100,6 +100,7 @@ import {
 import type { OpenedDefinition, OpenInEditor, PermissionRequest, WorkspaceFileContent, WorkspaceMedia } from '../contract';
 import { readWorkspaceMedia, workspaceFileStat } from '../contract';
 import { copyFilePath, filePathMenu, filePaths, matchesFileLabel } from '../lib/filePathCopy';
+import { saveCopyAction } from '../lib/fileCopy';
 import { describeError } from '../lib/format';
 import {
   AUDIO_PLAYBACK_ERROR,
@@ -1043,12 +1044,17 @@ export function FileViewer({
     const available = () => revision === menuRevision.current && anchor.isConnected &&
       !anchor.closest('[hidden], [inert]') && !refreshInFlightRef.current &&
       activePathRef.current === path && (currentFile?.() ?? true);
+    const dispatch = () => !getContextMenuRequest() &&
+      document.activeElement?.closest('[data-context-menu]')?.id === 'file-viewer-open-in-menu';
     const copy = filePathMenu(paths, current, anchor, file && currentFile ? {
       file, kind: previewKind, preview: mode === 'preview',
-      dispatch: () => !getContextMenuRequest() &&
-        document.activeElement?.closest('[data-context-menu]')?.id === 'file-viewer-open-in-menu',
+      dispatch,
       restoreSelection: () => restore?.(),
     } : undefined);
+    if (copy[0] && file && currentFile) {
+      const save = saveCopyAction(file, anchor, dispatch, () => current() && available());
+      if (save) copy[0].items.push(save);
+    }
     const icons: Record<string, ContextMenuIcon> = {
       reveal: FolderOpen,
     };

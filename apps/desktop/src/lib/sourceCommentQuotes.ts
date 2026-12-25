@@ -1,22 +1,33 @@
 import type { MessageQuote, QuoteDraft } from './messageQuotes';
 import type { StoredSourceComment as Row } from './sourceComments';
+import type { ReviewComment } from './reviewComments';
+import { reviewQuoteOrigin, type ReviewQuoteOrigin } from './reviewCommentReveal';
+import {
+  checkReviewDiff, inspectReviewQuote, reviewQuoteWarning, type ReviewEvidence, type ReviewObservation, type ReviewRows,
+} from './reviewCommentQuotes';
 
 type Session = { workspacePath: string; activeSessionId: string | null; activeSession?: { created_at: number } | null };
 type RecordView = { notes: readonly Row[]; blocked: boolean };
 type Check = {
   saved?: () => RecordView;
+  reviewRows?: ReviewComment[];
+  savedReview?: () => ReviewRows;
+  externalReviewChange?: boolean;
+  reviewRead?: ReviewObservation;
   fileChanged?: (path: string) => boolean;
   preview?: { path: string; digest: Promise<string>; result?: string };
   retry?: boolean;
   verified?: Row;
 };
 
-interface Origin {
+interface FileOrigin {
   original: Row;
   createdAt?: number;
 }
 
+type Origin = FileOrigin | ReviewQuoteOrigin;
 interface Checkpoint {
+  review?: ReviewEvidence;
   current?: Row;
   saved?: Row | false;
   wrongChat: boolean;
@@ -36,7 +47,7 @@ type Staged = {
 
 // Only a real Add to chat gesture carries a source. Never infer a link from
 // the abbreviated label or a copy of the body. This data is never serialized.
-const origins = new WeakMap<QuoteDraft, Origin>();
+const origins = new WeakMap<QuoteDraft, FileOrigin>();
 
 export function sameSourceComment(a?: Row | false, b?: Row | false) {
   return a === b || (!!a && !!b && a.id === b.id && a.workspace === b.workspace &&
@@ -53,8 +64,13 @@ export function inheritSourceQuote(from: QuoteDraft, to: MessageQuote) {
   if (origin) origins.set(to, origin);
 }
 
-function warning({ original }: Origin, check: Checkpoint) {
+function warning(origin: Origin, check: Checkpoint) {
   if (check.wrongChat) return 'This quote belongs to an earlier chat. Remove it before sending.';
+  if ('owner' in origin) {
+    const stale = check.review && reviewQuoteWarning(origin, check.review);
+    return stale ?? (check.retry ? 'Review the comment before retrying.' : null);
+  }
+  const { original } = origin;
   if (check.pending) return 'Checking this quote against the opened file…';
   if (check.saved === false || !sameSourceComment(check.saved, check.current)) {
     return 'The saved file comment could not be verified.';
@@ -67,12 +83,13 @@ function warning({ original }: Origin, check: Checkpoint) {
 }
 
 export function sourceQuoteReview(checks: SourceQuoteChecks | undefined, quote: MessageQuote) {
-  const origin = origins.get(quote);
+  const origin = origins.get(quote) ?? reviewQuoteOrigin(quote);
   const check = origin && checks?.get(origin);
   if (!check) return null;
   const message = warning(origin, check);
   if (!message) return null;
-  return { message, approved: check.approved === quote, canKeep: !check.wrongChat && !check.pending };
+  const pending = !!check.pending || typeof check.review?.diff === 'object';
+  return { message, approved: check.approved === quote, canKeep: !check.wrongChat && !pending };
 }
 
 /** File identity is usable only while the exact saved comment still
@@ -91,7 +108,7 @@ export function needsSourceReview({ sourceChecks, quotes }: Staged) {
 }
 
 export function keepSourceQuote<S extends Staged>(state: S, quote: MessageQuote): S {
-  const origin = origins.get(quote);
+  const origin = origins.get(quote) ?? reviewQuoteOrigin(quote);
   const check = origin && state.sourceChecks.get(origin);
   if (!check || check.approved === quote || !state.quotes.includes(quote) ||
       quote.commentDraft !== undefined || !sourceQuoteReview(state.sourceChecks, quote)?.canKeep) return state;
@@ -111,12 +128,26 @@ export function checkSourceQuotes<S extends Staged>(state: S, check: Check = {})
   if (!sourceChecks.size && !quotes.length) return state;
   let updated: Map<Origin, Checkpoint> | undefined;
   let record: RecordView | undefined;
+  let reviewRecord: ReviewRows | undefined;
   let count = 0;
   for (const quote of quotes) {
-    const origin = origins.get(quote);
+    const origin = origins.get(quote) ?? reviewQuoteOrigin(quote);
     if (!origin) continue;
     count++;
     const before = sourceChecks.get(origin);
+    if ('owner' in origin) {
+      const { owner } = origin;
+      const wrongChat = board.workspacePath !== owner.workspace || board.activeSessionId !== owner.sessionId ||
+        (board.activeSession?.created_at ?? null) !== (owner.createdAt ?? null);
+      if (reviewRecord === undefined && check.savedReview && !wrongChat) reviewRecord = check.savedReview();
+      const notes = inspectReviewQuote(origin, before?.review, check.reviewRows, wrongChat ? undefined : reviewRecord);
+      const review = checkReviewDiff(origin, notes, check.reviewRead, check.fileChanged);
+      if (before && !check.retry && before.review === review && before.wrongChat === wrongChat &&
+          !(check.externalReviewChange && !review.saved) && (!before.approved || before.approved === quote)) continue;
+      updated ??= new Map(sourceChecks);
+      updated.set(origin, { review, wrongChat, retry: check.retry || before?.retry });
+      continue;
+    }
     const { original } = origin;
     const wrongChat = board.workspacePath !== original.workspace || board.activeSessionId !== original.session ||
       board.activeSession?.created_at !== origin.createdAt;
@@ -158,7 +189,7 @@ export function checkSourceQuotes<S extends Staged>(state: S, check: Check = {})
   if (!updated && count === sourceChecks.size) return state;
   updated ??= new Map(sourceChecks);
   for (const origin of updated.keys()) {
-    if (!quotes.some(quote => origins.get(quote) === origin)) updated.delete(origin);
+    if (!quotes.some(quote => (origins.get(quote) ?? reviewQuoteOrigin(quote)) === origin)) updated.delete(origin);
   }
   return { ...state, sourceChecks: updated };
 }

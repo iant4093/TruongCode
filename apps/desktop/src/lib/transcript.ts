@@ -32,6 +32,28 @@ const overlays = '[aria-modal="true"], [role="dialog"], [role="alertdialog"], di
 const inactive = '[hidden], [inert], [aria-hidden="true"], [aria-disabled="true"], :disabled';
 const controls = 'button, a[href], [tabindex="0"]';
 
+/** Hand focus to the log before removing its Jump to latest button.
+ * Do this synchronously so neither a late reply nor a completed scroll
+ * can take focus away from a subsequent edit. */
+export function prepareLatestJump(button: HTMLButtonElement, log: HTMLElement | null): boolean {
+  if (!log?.isConnected || !button.isConnected || button.closest(inactive) || log.closest(inactive)) return false;
+  const owner = log.parentElement;
+  const doc = log.ownerDocument;
+  if (!owner || doc.hidden || doc.querySelector(overlays + ', [data-context-menu], .plus-menu, .composer-access-menu')) return false;
+  const container = button.parentElement;
+  const attached = owner.matches('main.chat-window')
+    ? container?.parentElement === owner && container.matches('.chat-window-tools')
+    : container === owner && owner.matches('.workbench-scroll-wrap');
+  if (!attached) return false;
+
+  if (doc.activeElement === button) {
+    if (!doc.hasFocus()) return false;
+    log.focus({ preventScroll: true });
+    return doc.activeElement === log;
+  }
+  return true;
+}
+
 /** Keep Tab close to an explicit destination without changing any native
  * tab stops. An editor that opened the palette retains its insertion point. */
 export function promptFocus(
@@ -76,7 +98,7 @@ export function leavePromptFocus(transcript: HTMLElement | null) {
 }
 
 function focusIn(group: HTMLElement, transcript: HTMLElement | null): boolean {
-  const candidates = group === transcript || group instanceof HTMLTextAreaElement ? [group] : [
+  const candidates = group === transcript || group instanceof HTMLTextAreaElement || group instanceof HTMLInputElement ? [group] : [
     ...group.querySelectorAll<HTMLElement>('[data-session-heading]'),
     ...group.querySelectorAll<HTMLElement>('textarea.composer-input, .chat-window-prompt textarea'),
     ...group.querySelectorAll<HTMLElement>(controls),
@@ -88,6 +110,88 @@ function focusIn(group: HTMLElement, transcript: HTMLElement | null): boolean {
     if (candidate.ownerDocument.activeElement === candidate) return true;
   }
   return false;
+}
+
+function cycle(event: KeyboardEvent, target: HTMLElement, transcript: HTMLElement | null, groups: (HTMLElement | null)[]) {
+  const from = groups.findIndex(group => group?.contains(target));
+  if (from < 0) return false;
+  for (let i = 1; i < groups.length; i++) {
+    const next = groups[(from + groups.length + (event.shiftKey ? -i : i)) % groups.length];
+    if (next && focusIn(next, transcript)) {
+      event.preventDefault();
+      return true;
+    }
+  }
+  return false;
+}
+
+/** The isolated chat has no access to workbench preferences. Follow the
+ * default physical Control+L on both platforms, never Command+L. Only the
+ * current chat's own refs can receive focus, including while Find is open. */
+export function moveChatWindowFocus(
+  event: KeyboardEvent, log: HTMLElement | null, query: HTMLInputElement | null, input: HTMLTextAreaElement | null,
+): boolean {
+  if (!log?.isConnected || event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229 ||
+      event.altKey || event.metaKey || event.getModifierState('AltGraph')) return false;
+  const direct = event.ctrlKey && !event.shiftKey && (
+    event.code && event.code !== 'Unidentified' ? event.code === 'KeyL' : event.key.toLowerCase() === 'l');
+  if (!direct && (event.ctrlKey || event.key !== 'F6')) return false;
+  const root = log.parentElement;
+  const doc = log.ownerDocument;
+  const target = event.target;
+  if (!root?.matches('main.chat-window') || doc.hidden || log.closest(inactive) || doc.querySelector(overlays) ||
+      !(target instanceof HTMLElement) || doc.activeElement !== target || target.closest(inactive) ||
+      (!root.contains(target) && !(direct && target === doc.body))) return false;
+
+  const search = query?.parentElement?.parentElement === root && query.parentElement.matches('.chat-window-find') ? query : null;
+  const prompt = input?.closest('.chat-window-prompt');
+  const editor = input && !input.readOnly && prompt?.parentElement === root ? input : null;
+  // Never blur a partially edited match number, a selected transcript
+  // excerpt, or another input on behalf of this shortcut.
+  if (target !== search && target !== editor && target.closest('textarea,input,select,[contenteditable]')) return false;
+  const selected = doc.getSelection();
+  if (selected?.isCollapsed === false && (target !== search || log.contains(selected.anchorNode))) return false;
+  if (direct) {
+    if (!editor || !focusIn(editor, log)) return false;
+    event.preventDefault();
+    return true;
+  }
+  if (editor && target === editor && editor.selectionStart !== editor.selectionEnd) return false;
+  const source = search?.parentElement?.contains(target) ? search : editor && prompt?.contains(target) ? editor : target;
+  return cycle(event, source, log, [root.querySelector(':scope > .chat-window-tools'), search, log, editor]);
+}
+
+/** Main Find keeps the query mounted. Focus the existing prompt directly
+ * so a fresh focus signal cannot move its saved caret to the end. */
+export function moveFindFocus(
+  event: KeyboardEvent, query: HTMLInputElement | null, log: HTMLElement | null, direct: boolean, editable: boolean,
+) {
+  if (!query?.isConnected || event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229 ||
+      event.getModifierState('AltGraph') || (!direct && (event.key !== 'F6' || event.ctrlKey || event.altKey || event.metaKey))) {
+    return false;
+  }
+  const doc = query.ownerDocument;
+  const bar = query.parentElement;
+  const stage = bar?.parentElement;
+  const root = stage?.parentElement;
+  const target = event.target;
+  if (!bar?.matches('.session-find-bar') || !root?.matches('.workbench-shell') || !stage ||
+      (log ? log.parentElement !== stage : !stage.matches('.new-thread-stage')) ||
+      !(target instanceof HTMLElement) || target !== doc.activeElement || !root.contains(target) ||
+      target.closest(inactive) || query.closest(inactive) || doc.hidden ||
+      doc.querySelector(overlays + ', [data-context-menu], .plus-menu, .composer-access-menu')) return false;
+
+  const dock = root.querySelector<HTMLElement>(':scope > section > div > .composer-dock');
+  const fields = editable && dock?.querySelectorAll<HTMLTextAreaElement>('form.composer-card > textarea.composer-input');
+  const field = fields && fields.length === 1 ? fields[0] : null;
+  const editor = field && !field.readOnly && !field.dataset.composing && !field.closest(inactive) ? field : null;
+  if (target !== query && target !== editor && target.closest('textarea,input,select,[contenteditable]')) return false;
+  const selection = doc.getSelection();
+  if (selection?.isCollapsed === false && (target !== query || log?.contains(selection.anchorNode))) return false;
+  if (direct) return target === query && !!editor && focusIn(editor, log);
+  if (editor && target === editor && editor.selectionStart !== editor.selectionEnd) return false;
+  const source = bar.contains(target) ? query : editor && dock?.contains(target) ? editor : target;
+  return cycle(event, source, log, [root.querySelector(':scope > .session-panel-header'), query, log, editor]);
 }
 
 /** F6 crosses the current chat's regions without changing native Tab order
@@ -129,14 +233,5 @@ export function moveTranscriptFocus(
     root.querySelector<HTMLElement>('.composer-dock, .chat-window-prompt'),
     terminal,
   ];
-  const from = groups.findIndex((group) => group?.contains(target));
-  if (from < 0) return false;
-  for (let i = 1; i < groups.length; i++) {
-    const next = groups[(from + groups.length + (event.shiftKey ? -i : i)) % groups.length];
-    if (next && focusIn(next, transcript)) {
-      event.preventDefault();
-      return true;
-    }
-  }
-  return false;
+  return cycle(event, target, transcript, groups);
 }

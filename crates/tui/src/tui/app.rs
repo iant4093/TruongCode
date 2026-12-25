@@ -332,6 +332,7 @@ impl QuestionScreen {
 }
 
 mod background_pointer;
+pub(in crate::tui) mod skill_pointer;
 pub(in crate::tui) mod slash_pointer;
 mod tool_pointer;
 use background_pointer::BackgroundPointer;
@@ -1072,12 +1073,27 @@ impl Host {
         result
     }
 
+    fn choosing_from_picker(&self, event: &Event) -> bool {
+        use crossterm::event::{KeyCode, KeyEventKind};
+        !self.state.overlay.is_none()
+            && self.state.prompt_available()
+            && matches!(event, Event::Key(key) if key.kind != KeyEventKind::Release
+                && matches!(key.code, KeyCode::Enter | KeyCode::Tab))
+    }
+
     /// Delay the first *armed* frame while terminal input predates it.
     /// The normal key handlers still own that input, including immediate
     /// cancellation. The next stage (or page) must earn its own fresh key.
     fn awaiting_confirmation_frame(&self) -> bool {
         if self.completion_pointer.waiting
+            || self.state.context_paint_pending()
+            || self
+                .state
+                .skill_menu
+                .as_ref()
+                .is_some_and(|m| m.pointer.waiting())
             || self.state.history_barrier
+            || self.state.picker_barrier
             || self.state.clipboard_barrier
             || self.state.current_saved_search().is_some_and(|menu| {
                 !menu.painted && !menu.detail && menu.pending.is_none() && !menu.query.is_empty()
@@ -1123,6 +1139,17 @@ impl Host {
                     || super::sessions::literal_id(query) == Some(*id)
             }),
             Overlay::ToolOutput(menu) => menu.awaiting_copy_frame(),
+            Overlay::Excerpt(review)
+                if matches!(
+                    review.phase,
+                    super::excerpt::Phase::Confirm
+                        | super::excerpt::Phase::Preview(_)
+                        | super::excerpt::Phase::Reference(_)
+                        | super::excerpt::Phase::Choosing(_)
+                ) =>
+            {
+                !review.visible
+            }
             Overlay::Fast(review) => !review.visible,
             Overlay::PendingSteers(menu) => menu.screen.is_none(),
             Overlay::Media(menu) if menu.removing() => !menu.confirmation_visible,
@@ -1248,6 +1275,7 @@ impl Host {
                     self.state.tab_mention = None;
                     self.state.close_activity();
                     self.state.history_barrier = false;
+                    self.state.picker_barrier = false;
                     self.state.clipboard_barrier = false;
                     self.state.selection.clear();
                     self.state.prompt_images = None;
@@ -1362,6 +1390,9 @@ impl Host {
                                 dirty=true;
                                 continue;
                             }
+                            if let Some(menu) = &mut self.state.skill_menu {
+                                menu.pointer.check_screen(terminal.size()?);
+                            }
                             if let Overlay::Update(menu) = &mut self.state.overlay {
                                 menu.check_screen(terminal.size()?);
                             }
@@ -1465,8 +1496,18 @@ impl Host {
                                 dirty = true;
                                 continue;
                             }
+                            // A picker and the prompt can both own Enter. A second
+                            // queued key must not pay for a draft (possibly under
+                            // a new model or agent) before the prompt is shown.
+                            let choosing = self.choosing_from_picker(&event);
                             if !self.handle_terminal_event(event).await {
                                 continue;
+                            }
+                            if choosing && !self.state.overlay.is_modal()
+                                && self.state.prompt_available()
+                                && (!self.state.composer.is_empty() || self.state.has_files())
+                            {
+                                self.state.picker_barrier = true;
                             }
                             if let Some(action) = self.terminal_action.take() {
                                 // Keep Crossterm's poller away from the editor and
@@ -1875,6 +1916,11 @@ impl Host {
         let background = self.background_pointer.take();
         let queue = self.queue_pointer.take();
         let completion_press = self.completion_pointer.take_press();
+        let skill_press = self
+            .state
+            .skill_menu
+            .as_mut()
+            .and_then(|menu| menu.pointer.pressed());
         if matches!(
             event,
             Event::Resize(_, _) | Event::Paste(_) | Event::FocusLost | Event::FocusGained
@@ -1988,7 +2034,7 @@ impl Host {
                 menu.disarm_help();
             }
             if let Some(menu) = &mut self.state.skill_menu {
-                menu.painted = None;
+                menu.pointer.invalidate();
             }
             if let Some(menu) = &mut self.state.agent_menu {
                 menu.painted = false;
@@ -2158,19 +2204,18 @@ impl Host {
                     self.state.close_overlay();
                     return true;
                 }
-                if let Overlay::Skills {
-                    matches, selected, ..
-                } = &self.state.overlay
+                if matches!(self.state.overlay, Overlay::Skills { .. })
+                    && self.state.prompt_available()
+                    && key.code == crossterm::event::KeyCode::Enter
+                    && (skill_press.is_some()
+                        || !self
+                            .state
+                            .skill_menu
+                            .as_ref()
+                            .is_some_and(|menu| menu.pointer.complete(&self.state)))
                 {
-                    if self.state.prompt_available()
-                        && key.code == crossterm::event::KeyCode::Enter
-                        && !matches.get(*selected).is_some_and(|index| {
-                            self.state.skill_menu.as_ref().and_then(|m| m.painted) == Some(*index)
-                        })
-                    {
-                        self.state.suppress_repeat = true;
-                        return true;
-                    }
+                    self.state.suppress_repeat = true;
+                    return true;
                 }
                 // The host requires a painted, complete identity. The state
                 // reducer separately checks that the selected profile still
@@ -2287,6 +2332,13 @@ impl Host {
                     || self.terminal_action.is_some()
                     || self.state.session_id != Some(self.session_id)
                     || self.state.workspace_root != self.runtime.workspace_root;
+                if matches!(self.state.overlay, Overlay::Skills { .. })
+                    && self.state.prompt_available()
+                {
+                    self.state.tab_pointer.clear();
+                    self.state.scrollbar_input = None;
+                    return !blocked && !selected && self.skill_mouse(mouse, skill_press);
+                }
                 if !blocked && !selected && self.completion_mouse(mouse, completion_press) {
                     self.state.tab_pointer.clear();
                     self.state.scrollbar_input = None;
@@ -2743,7 +2795,13 @@ impl Host {
         }
         match effect {
             Effect::ChooseWorkspaceFile(id) => Box::pin(self.choose_workspace_file(id)).await,
-            Effect::Excerpt { request, action } => self.excerpt_action(request, action),
+            Effect::Excerpt { request, action } => {
+                if action != super::excerpt::Action::Insert
+                    || Box::pin(self.may_insert_excerpt(request)).await
+                {
+                    self.excerpt_action(request, action);
+                }
+            }
             Effect::Export { session, action } => self.export_action(session, action),
             Effect::ForkPicker { session, action } => {
                 self.fork_picker_action(session, action).await

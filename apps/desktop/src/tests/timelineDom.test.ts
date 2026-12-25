@@ -1073,6 +1073,64 @@ it.each([
   expect(move).toHaveBeenCalledWith({ top: 1000, behavior });
 });
 
+it('moves keyboard focus to the transcript before Jump to latest unmounts without closing Find', async () => {
+  await mount({ reduceMotion: 'on' });
+  const log = get('.workbench-scroll');
+  const draft = get('.composer-input') as HTMLTextAreaElement;
+  await type('.composer-input', 'Local draft');
+  draft.setSelectionRange(1, 6, 'backward');
+  await key('f', { code: 'KeyF', ctrlKey: true });
+  await type('.session-find-bar .find-input', 'no such match');
+  const query = get('.session-find-bar .find-input') as HTMLInputElement;
+  query.setSelectionRange(4, 6, 'forward');
+  Object.defineProperties(log, { scrollHeight: { value: 1000 }, clientHeight: { value: 300 } });
+  const move = log.scrollTo = vi.fn();
+  await act(async () => { log.scrollTop = 180; log.dispatchEvent(new Event('scroll')); });
+  const latest = get('.jump-latest');
+  await act(async () => { latest.focus(); });
+  expect(document.activeElement).toBe(latest);
+  await click('.jump-latest');
+  expect(latest.isConnected).toBe(false);
+  expect(document.activeElement).toBe(log);
+  expect(move).toHaveBeenCalledWith({ top: 1000, behavior: 'auto' });
+  expect(query.isConnected).toBe(true);
+  expect([query.value, query.selectionStart, query.selectionEnd]).toEqual(['no such match', 4, 6]);
+  expect([draft.value, draft.selectionStart, draft.selectionEnd, draft.selectionDirection])
+    .toEqual(['Local draft', 1, 6, 'backward']);
+  await key('F6', {}, log);
+  expect(document.activeElement).toBe(draft);
+});
+
+it('keeps the prompt caret on pointer Jump to latest and refuses a covered button', async () => {
+  await mount({}, { busy: true });
+  const log = get('.workbench-scroll');
+  Object.defineProperties(log, { scrollHeight: { value: 1000 }, clientHeight: { value: 300 } });
+  const move = log.scrollTo = vi.fn();
+  await type('.composer-input', 'Local draft');
+  const draft = get('.composer-input') as HTMLTextAreaElement;
+  await act(async () => {
+    log.scrollTop = 180;
+    log.dispatchEvent(new Event('scroll'));
+    draft.focus();
+    draft.setSelectionRange(1, 6, 'backward');
+  });
+  const latest = get('.jump-latest');
+  const modal = document.createElement('div');
+  modal.setAttribute('role', 'alertdialog');
+  container.append(modal);
+  await click('.jump-latest');
+  expect(move).not.toHaveBeenCalled();
+  expect(latest.isConnected).toBe(true);
+  modal.remove();
+  expect(latest.dispatchEvent(new MouseEvent('mousedown', { button: 0, bubbles: true, cancelable: true }))).toBe(false);
+  await click('.jump-latest');
+  expect(move).toHaveBeenCalledOnce();
+  expect(document.activeElement).toBe(draft);
+  expect([draft.value, draft.selectionStart, draft.selectionEnd, draft.selectionDirection])
+    .toEqual(['Local draft', 1, 6, 'backward']);
+  expect(bridge.invoke.mock.calls.some(([cmd]) => ['send_prompt', 'steer_prompt', 'cancel_turn'].includes(cmd))).toBe(false);
+});
+
 it('isolates a final native animation frame if the user switches tabs during Jump to latest', async () => {
   await readerTabs();
   const source = get('.workbench-scroll');

@@ -18,6 +18,72 @@ async fn search(host: &mut Host, query: &str) {
     assert_eq!(menu(host).query, query);
 }
 
+#[test]
+fn palette_transcript_motion_matches_shortcuts_and_respects_the_painted_height() {
+    use crate::tui::state::TranscriptEntry;
+
+    for height in [1, 2, 9, 20, 43] {
+        for (busy, worker) in [(false, false), (true, false), (false, true)] {
+            let mut state = AppState::new(".");
+            state.session_id = Some(Uuid::new_v4());
+            state.composer.set_text("do not submit");
+            state.transcript.push(TranscriptEntry::User {
+                text: "first".into(),
+            });
+            state.viewport_rows = height;
+            state.busy = busy;
+            state.worker_parent = worker.then(Uuid::new_v4);
+            let half = (height / 2).max(1);
+            for (title, expected) in [
+                ("Line up", 1),
+                ("Half page up", half + 1),
+                ("Page up", half + 1 + height),
+                ("Line down", half + height),
+                ("Half page down", height),
+                ("Page down", 0),
+                ("First message", 0),
+                ("Follow latest message", 0),
+            ] {
+                state.open_palette();
+                state.handle_paste(title);
+                let Overlay::Palette(menu) = &state.overlay else {
+                    panic!("missing {title}")
+                };
+                assert_eq!(menu.rows[0].title, title);
+                assert!(state.accept_overlay_selection().is_empty());
+                assert!(state.overlay.is_none());
+                assert_eq!(state.scroll_back, expected, "{title}, {height}");
+                assert_eq!(
+                    state.follow_latest,
+                    matches!(title, "Page down" | "Follow latest message")
+                );
+                assert_eq!(state.pending_jump, (title == "First message").then_some(0));
+                assert_eq!(state.composer.text(), "do not submit");
+            }
+        }
+    }
+}
+
+#[test]
+fn palette_motion_is_local_to_one_open_session_and_modal_page_keys_stay_inside() {
+    let mut state = AppState::new(".");
+    state.session_id = Some(Uuid::new_v4());
+    state.viewport_rows = 11;
+    state.scroll_up(9);
+    state.open_palette();
+    for code in [KeyCode::PageUp, KeyCode::PageDown] {
+        assert!(state
+            .handle_key(KeyEvent::new(code, KeyModifiers::NONE), Instant::now())
+            .is_empty());
+        assert_eq!(state.scroll_back, 9);
+        assert!(matches!(&state.overlay, Overlay::Palette(_)));
+    }
+    state.handle_paste("Half page up");
+    state.session_id = Some(Uuid::new_v4());
+    assert!(state.accept_overlay_selection().is_empty());
+    assert_eq!(state.scroll_back, 9);
+}
+
 #[tokio::test]
 async fn palette_shortcuts_restore_a_completion_and_search_settings_without_mutating_the_draft() {
     let provider = MockAnthropic::start().await;

@@ -273,6 +273,39 @@ pub(super) fn altgr_candidate(key: KeyEvent, windows: bool) -> Option<char> {
         .then_some(ch)
 }
 
+/// Transcript commands use the last painted viewport, independent of
+/// terminal size, composer wraps and any open activity in the chat.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TranscriptMotion {
+    First,
+    Latest,
+    PageUp,
+    PageDown,
+    HalfPageUp,
+    HalfPageDown,
+    LineUp,
+    LineDown,
+}
+
+impl TranscriptMotion {
+    pub(super) fn apply(self, state: &mut AppState) {
+        let half = (state.viewport_rows / 2).max(1);
+        match self {
+            Self::First => state.jump_to_entry(0),
+            Self::Latest => {
+                state.selected_tool = None;
+                state.follow_latest();
+            }
+            Self::PageUp => state.scroll_page_up(),
+            Self::PageDown => state.scroll_page_down(),
+            Self::HalfPageUp => state.scroll_up(half),
+            Self::HalfPageDown => state.scroll_down(half),
+            Self::LineUp => state.scroll_up(1),
+            Self::LineDown => state.scroll_down(1),
+        }
+    }
+}
+
 fn pin_shortcut(key: KeyEvent) -> Option<usize> {
     match key.code {
         KeyCode::Char(n @ '1'..='9') if key.modifiers == KeyModifiers::ALT => {
@@ -317,6 +350,16 @@ impl AppState {
         // disclosure when keys are routed directly through this reducer.
         self.tool_pointer = None;
         self.status_typed = false;
+        // Redo, history and editor commands may reconstruct the identical
+        // text. Never recover a previous file selection along with it.
+        if self.overlay.is_none()
+            && self.prompt_available()
+            && key.kind == KeyEventKind::Press
+            && !matches!(key.code, KeyCode::Enter | KeyCode::Modifier(_))
+            && self.picked_context_stamp().is_some()
+        {
+            self.composer.typed_context = None;
+        }
         if self.status_folder.is_some() {
             let closing = self.status_location().is_some()
                 && key.modifiers.is_empty()
@@ -358,7 +401,7 @@ impl AppState {
             && !self.overlay.is_modal()
             && self.prompt_available()
         {
-            if self.clipboard_barrier {
+            if self.picker_barrier || self.clipboard_barrier || self.context_paint_pending() {
                 return Vec::new();
             }
             if self.composer.clipboard_command() {
@@ -638,20 +681,17 @@ impl AppState {
 
         // Check modified navigation before Ctrl+U (undo) and Ctrl+E (end).
         if ctrl && alt {
-            let half = (self.viewport_rows / 2).max(1);
-            match key.code {
-                KeyCode::Char('y' | 'Y') => self.scroll_up(1),
-                KeyCode::Char('e' | 'E') => self.scroll_down(1),
-                KeyCode::Char('u' | 'U') => self.scroll_up(half),
-                KeyCode::Char('d' | 'D') => self.scroll_down(half),
-                KeyCode::Char('b' | 'B') => self.scroll_page_up(),
-                KeyCode::Char('f' | 'F') => self.scroll_page_down(),
-                KeyCode::Char('g' | 'G') => {
-                    self.selected_tool = None;
-                    self.follow_latest();
-                }
-                _ => {}
-            }
+            let motion = match key.code {
+                KeyCode::Char('y' | 'Y') => TranscriptMotion::LineUp,
+                KeyCode::Char('e' | 'E') => TranscriptMotion::LineDown,
+                KeyCode::Char('u' | 'U') => TranscriptMotion::HalfPageUp,
+                KeyCode::Char('d' | 'D') => TranscriptMotion::HalfPageDown,
+                KeyCode::Char('b' | 'B') => TranscriptMotion::PageUp,
+                KeyCode::Char('f' | 'F') => TranscriptMotion::PageDown,
+                KeyCode::Char('g' | 'G') => TranscriptMotion::Latest,
+                _ => return Vec::new(),
+            };
+            motion.apply(self);
             return Vec::new();
         }
         if key.modifiers == (KeyModifiers::SUPER | KeyModifiers::ALT)
@@ -768,12 +808,11 @@ impl AppState {
                     return Vec::new();
                 }
                 KeyCode::Home | KeyCode::Char('g' | 'G') => {
-                    self.jump_to_entry(0);
+                    TranscriptMotion::First.apply(self);
                     return Vec::new();
                 }
                 KeyCode::End => {
-                    self.selected_tool = None;
-                    self.follow_latest();
+                    TranscriptMotion::Latest.apply(self);
                     return Vec::new();
                 }
                 KeyCode::Char('k' | 'K') if !alt => {
@@ -814,7 +853,8 @@ impl AppState {
         // An explicitly highlighted path owns acceptance even when
         // surrounded by /context, /copy or another typed verb. Let the
         // guarded file picker below fill it; never submit both actions.
-        let path_choice = self.file_menu.navigated && matches!(self.overlay, Overlay::Files { .. });
+        let path_choice = self.context_file_menu()
+            || self.file_menu.navigated && matches!(self.overlay, Overlay::Files { .. });
         if key.code == KeyCode::Enter && !alt && !shift && !path_choice {
             if (key.kind != KeyEventKind::Press || !key.modifiers.is_empty())
                 && self
@@ -967,7 +1007,7 @@ impl AppState {
         if key.code == KeyCode::Tab && !alt {
             // Repeated physical Tab presses can arrive as separate Press events.
             // Never change mode until a newly inserted draft has painted.
-            if self.clipboard_barrier && key.modifiers.is_empty() {
+            if (self.picker_barrier || self.clipboard_barrier) && key.modifiers.is_empty() {
                 return Vec::new();
             }
             return self.toggle_mode();
@@ -1394,6 +1434,8 @@ impl AppState {
                     | Overlay::Handoffs(_)
                     | Overlay::Approvals(_)
                     | Overlay::Update(_)
+                    // Only the host knows the painted row and pointer position.
+                    | Overlay::Skills { .. }
             )
         {
             return;

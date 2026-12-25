@@ -311,6 +311,7 @@ impl Menu {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Target {
+    pub(super) context: Option<Uuid>,
     pub(super) session: Uuid,
     pub(super) directory: bool,
     pub(super) query: String,
@@ -493,6 +494,11 @@ impl AppState {
             }
         }
         Some(Target {
+            context: if self.context_file_menu() {
+                self.direct_command_id()
+            } else {
+                None
+            },
             session: self.session_id?,
             directory,
             query: query.clone(),
@@ -635,6 +641,11 @@ impl AppState {
                     .get(target.cursor)
                     .is_some_and(|ch| !ch.is_whitespace())
         {
+            return Vec::new();
+        }
+        if self.context_file_menu() && !self.context_candidate(&target, path, expand) {
+            self.push_notice(super::state::NoticeKind::Warning,
+                "Choose a matching file or folder after typing /context file or /context dir. Tab browses folders.");
             return Vec::new();
         }
         let id = Uuid::new_v4();

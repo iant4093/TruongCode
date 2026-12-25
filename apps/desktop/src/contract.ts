@@ -4280,7 +4280,7 @@ export function reviewChanges(
     if (review?.session_id !== expectedId || review.source !== source) {
       throw new Error('This result belongs to a different review. Refresh Review and try again.');
     }
-    if (review.ignore_whitespace !== ignoreWhitespace || !validReviewTicket(review.review_ticket) ||
+    if (review.ignore_whitespace !== ignoreWhitespace || !validNativeTicket(review.review_ticket) ||
         (source === 'branch' && base !== null && review.base !== base)) {
       throw new Error(reviewChanged);
     }
@@ -4290,14 +4290,14 @@ export function reviewChanges(
 
 const reviewChanged = 'The review changed. Refresh Review and try again.';
 
-function validReviewTicket(ticket: unknown): ticket is string {
+export function validNativeTicket(ticket: unknown): ticket is string {
   return typeof ticket === 'string' &&
     /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(ticket);
 }
 
 /** One display-only context response. It cannot be submitted for export. */
 export async function readReviewContext(reviewTicket: string, path: string): Promise<string | null> {
-  if (!validReviewTicket(reviewTicket) || !path || path.length > 4096) throw new Error(reviewChanged);
+  if (!validNativeTicket(reviewTicket) || !path || path.length > 4096) throw new Error(reviewChanged);
   const result = await invoke<{ review_ticket: string; path: string; diff: string | null }>(
     'read_review_context', { reviewTicket, path },
   );
@@ -4322,15 +4322,15 @@ export async function prepareReviewExport(
   reviewTicket: string | undefined,
   scope: { kind: 'all' } | { kind: 'file'; path: string },
 ): Promise<string> {
-  if (!validReviewTicket(reviewTicket)) throw new Error(reviewChanged);
+  if (!validNativeTicket(reviewTicket)) throw new Error(reviewChanged);
   const saveTicket = await invoke<string>('prepare_review_export', { reviewTicket, scope });
-  if (!validReviewTicket(saveTicket)) throw new Error(reviewChanged);
+  if (!validNativeTicket(saveTicket)) throw new Error(reviewChanged);
   return saveTicket;
 }
 
 /** The destination is the only choice remaining. A null path discards the approval. */
 export async function exportReviewedPatch(saveTicket: string, path: string | null): Promise<ReviewPatchExport | null> {
-  if (!validReviewTicket(saveTicket)) throw new Error(reviewChanged);
+  if (!validNativeTicket(saveTicket)) throw new Error(reviewChanged);
   const result = await invoke<ReviewPatchExport | null>('export_reviewed_patch', { saveTicket, path });
   if (path !== null && !result) throw new Error(reviewChanged);
   return result;
@@ -4636,6 +4636,8 @@ export interface WorkspaceFileContent {
   office?: OfficePreview;
   /** Present only for an eligible normal viewer read. Never persist or reuse on another snapshot. */
   outline_ticket?: string;
+  /** Native, main-viewer only. Expires on reload or change of chat or file. */
+  copy_ticket?: string;
 }
 
 export interface FileSymbol {
@@ -4721,6 +4723,14 @@ export function readWorkspaceFile(path: string, terminal?: TerminalFileLink): Pr
 export function readViewerSnapshot(path: string, viewerWorkspace: string): Promise<WorkspaceFileContent> {
   if (!viewerWorkspace) return Promise.reject(new Error('The project is unavailable.'));
   return invoke<WorkspaceFileContent>('read_workspace_file', { path, viewerWorkspace });
+}
+
+/** Native Save As. The UI never supplies a destination or any file bytes. */
+export async function saveWorkspaceCopy(ticket: string): Promise<boolean> {
+  if (!validNativeTicket(ticket)) throw new Error('Reopen the file to save a copy.');
+  const saved = await invoke<unknown>('save_workspace_copy', { ticket });
+  if (typeof saved !== 'boolean') throw new Error('Could not confirm the file copy.');
+  return saved;
 }
 
 /** A source location must still belong to the project that reported it. */

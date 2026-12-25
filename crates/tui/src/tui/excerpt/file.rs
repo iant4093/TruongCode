@@ -24,7 +24,7 @@ fn report(error: IdentityError) -> &'static str {
     }
 }
 
-fn inspect(
+pub(in crate::tui) fn inspect(
     ctx: &ToolContext,
     path: &str,
     directory: bool,
@@ -72,12 +72,18 @@ pub(in crate::tui) async fn authorize(
     ctx: &ToolContext,
     path: String,
     source: Source,
+    picked: Option<(Stamp, impl FnOnce() -> bool + Send + 'static)>,
 ) -> Result<Stamp, &'static str> {
     let context = ctx.clone();
-    let (guarded, stamp) =
-        tokio::task::spawn_blocking(move || inspect(&context, &path, source.directory()))
-            .await
-            .map_err(|_| STALE)??;
+    let (guarded, stamp) = tokio::task::spawn_blocking(move || {
+        let (guarded, stamp) = inspect(&context, &path, source.directory())?;
+        if picked.is_some_and(|(expected, current)| expected != stamp || !current()) {
+            return Err(STALE);
+        }
+        Ok((guarded, stamp))
+    })
+    .await
+    .map_err(|_| STALE)??;
     if source.context() && !stamp.directory && stamp.length > DRAFT_LIMIT as u64 {
         return Err(TOO_MUCH);
     }

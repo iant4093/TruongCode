@@ -97,6 +97,7 @@ pub(crate) mod aside;
 pub(crate) mod chat_window;
 mod compaction;
 mod draft_picks;
+mod file_copy;
 pub(crate) mod file_outline;
 mod file_reference;
 mod file_search;
@@ -754,6 +755,7 @@ struct Inner {
     review_export: review_export::Slot,
     tree_owner: Option<FilesScope>,
     outlines: file_outline::Tickets,
+    copies: file_copy::Tickets,
     rewind: Option<rewind::Slot>,
     fork_review: Option<fork::Slot>,
     turn_redo: Option<rewind::TurnSlot>,
@@ -891,6 +893,7 @@ impl Inner {
             review_export: Default::default(),
             tree_owner: None,
             outlines: Default::default(),
+            copies: Default::default(),
             rewind: None,
             fork_review: None,
             turn_redo: None,
@@ -995,6 +998,9 @@ impl Inner {
         }
         if self.rewind.as_ref().is_some_and(|slot| !slot.current(self)) {
             self.rewind = None;
+        }
+        if !self.copies.current(self) {
+            self.copies = Default::default();
         }
         if !self.outlines.current(self) {
             self.outlines = Default::default();
@@ -1489,6 +1495,7 @@ fn apply_display(
 pub struct AppRuntime {
     activity: crate::activity::Activity,
     review_window: std::sync::atomic::AtomicU64,
+    copy_dialog: Arc<tokio::sync::Semaphore>,
     rewind_previews: tokio::sync::Semaphore,
     recording_save: Mutex<()>,
     pub(crate) searches: crate::session_search::SearchGate,
@@ -2484,6 +2491,7 @@ impl AppRuntime {
         let app = Arc::new_cyclic(|handle| Self {
             activity,
             review_window: std::sync::atomic::AtomicU64::new(0),
+            copy_dialog: Arc::new(tokio::sync::Semaphore::new(1)),
             rewind_previews: tokio::sync::Semaphore::new(2),
             recording_save: Mutex::new(()),
             searches: crate::session_search::SearchGate::default(),

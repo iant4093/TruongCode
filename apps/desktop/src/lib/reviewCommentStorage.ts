@@ -1,4 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { exactReviewRows, sameCommentRow, sameCommentRows, type QuotedThread } from './reviewCommentQuotes';
+export { sameCommentRows } from './reviewCommentQuotes';
 import {
   decodeReviewComments, loadReviewComments, MAX_REVIEW_COMMENTS, MAX_REVIEW_RECORD_CHARS,
   REVIEW_COMMENT_ERRORS, REVIEW_COMMENTS_LEGACY_STORAGE_KEY as LEGACY, REVIEW_COMMENTS_STORAGE_KEY as KEY,
@@ -27,15 +29,6 @@ type WriteResult =
   | { ok: true; comments: ReviewComment[]; durable: ReviewComment[] };
 type Commit = (comments: ReviewComment[]) => boolean;
 
-function sameRow(a: ReviewComment, b: ReviewComment | undefined) {
-  return a === b || !!b && a.endLine === b.endLine &&
-    (Object.keys(a) as (keyof ReviewComment)[]).every(key => a[key] === b[key]);
-}
-
-export function sameCommentRows(a: ReviewComment[], b: ReviewComment[]) {
-  return a.length === b.length && a.every((row, i) => sameRow(row, b[i]));
-}
-
 function index(rows: ReviewComment[]) {
   return new Map(rows.map(row => [row.id, row]));
 }
@@ -46,8 +39,8 @@ function merge(base: ReviewComment[], desired: ReviewComment[], latest: ReviewCo
   const before = index(base);
   const after = index(desired);
   const changed = new Set<string>();
-  for (const row of base) if (!sameRow(row, after.get(row.id))) changed.add(reviewThreadRootId(row));
-  for (const row of desired) if (!sameRow(row, before.get(row.id))) changed.add(reviewThreadRootId(row));
+  for (const row of base) if (!sameCommentRow(row, after.get(row.id))) changed.add(reviewThreadRootId(row));
+  for (const row of desired) if (!sameCommentRow(row, before.get(row.id))) changed.add(reviewThreadRootId(row));
   const edit = protectedId ? before.get(protectedId) : null;
   const guard = edit && reviewThreadRootId(edit);
   const affected = (row: ReviewComment) => changed.has(reviewThreadRootId(row));
@@ -62,6 +55,21 @@ function readLocal(storage: ReviewCommentStorage) {
   const legacy = current.comments || current.blocked ? undefined : storage.getItem(LEGACY);
   const latest = legacy === undefined ? current : decodeReviewComments(legacy);
   return { raw, legacy, ...latest };
+}
+
+/** A failed read must not look like an empty, verified comment list. */
+export function readReviewQuoteRows(): ReviewComment[] | null {
+  try {
+    const record = readLocal(window.localStorage);
+    return record.blocked ? null : record.comments ?? [];
+  } catch {
+    return null;
+  }
+}
+
+/** A storage event may still be queued behind an explicit reveal. */
+export function savedReviewTarget(target: QuotedThread, displayed: ReviewComment[]) {
+  return exactReviewRows(target, displayed) && exactReviewRows(target, readReviewQuoteRows());
 }
 
 /** Called synchronously inside one origin-wide transaction. Keep only the

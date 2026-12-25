@@ -483,17 +483,10 @@ enum Delivery {
 
 impl Inbox {
     fn receive(&self, root: &Path, item: notify::Result<Event>, wake: &SyncSender<()>) {
-        let event = match item {
-            Ok(event) => event,
-            Err(error) => {
-                tracing::debug!(%error,"workspace watcher reported a filesystem error");
-                return;
-            }
-        };
         // No filesystem probes. Ignored events do not touch the mutex.
         let mut pending = None;
         let mut start = false;
-        visit_changes(root, &event, |change| {
+        let mut accept = |change| {
             let batch = pending.get_or_insert_with(|| {
                 let batch = self
                     .pending
@@ -503,7 +496,14 @@ impl Inbox {
                 batch
             });
             batch.push(change, Instant::now());
-        });
+        };
+        match item {
+            Ok(event) => visit_changes(root, &event, accept),
+            // A backend error can mean events were lost. Recheck all open
+            // views using the normal bounded, debounced rescan signal.
+            // Never forward or log raw errors, which can include full paths.
+            Err(_) => accept(wildcard_change()),
+        }
         drop(pending);
         if start {
             let _ = wake.try_send(());
@@ -1104,6 +1104,38 @@ mod tests {
         assert_eq!(payload.count, MAX_PENDING_PATHS);
         assert_eq!(payload.paths.len(), MAX_CHANGED_PATHS);
         assert!(payload.truncated);
+    }
+
+    #[test]
+    fn watcher_errors_rescan_once_per_batch_without_forwarding_paths() {
+        let root = Path::new("/work");
+        let inbox = Inbox::default();
+        let (tx, rx) = mpsc::sync_channel(1);
+        for _ in 0..1000 {
+            let error = notify::Error::generic("private error").add_path(root.join("secrets.txt"));
+            inbox.receive(root, Err(error), &tx);
+        }
+        rx.try_recv().unwrap();
+        assert!(rx.try_recv().is_err());
+        let deadline = inbox.pending.lock().unwrap().flush_deadline().unwrap();
+        let Delivery::Ready(mut batch) = inbox.next(deadline) else {
+            panic!("a failed backend must wake the existing rescan path");
+        };
+        let report = batch.take("work", 7).unwrap();
+        assert_eq!(report.paths, vec![wildcard_change()]);
+        assert_eq!(report.count, 1);
+        assert!(!report.truncated);
+        assert!(matches!(inbox.next(deadline), Delivery::Empty));
+
+        let ordinary = event(EventKind::Any, &[Path::new("/work/file.rs")]);
+        inbox.receive(root, Ok(ordinary), &tx);
+        rx.try_recv().unwrap();
+        inbox.receive(root, Err(notify::Error::generic("unreadable")), &tx);
+        assert!(rx.try_recv().is_err());
+        let report = inbox.pending.lock().unwrap().take("work", 8).unwrap();
+        assert_eq!(report.paths.len(), 2);
+        assert!(report.paths.contains(&wildcard_change()));
+        assert!(report.paths.iter().any(|change| change.path == "file.rs"));
     }
 
     #[test]

@@ -9,6 +9,7 @@ import { MAX_UNSENT_MESSAGES } from '../lib/sendRecovery';
 import { loadAccessModes, saveAccessModes, type AccessMode } from '../lib/accessMode';
 import { draftAt, loadWorkspaceDrafts, projectPending, saveWorkspaceDrafts, withoutPending } from '../lib/workspaceDrafts';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
+import { REVIEW_COMMENTS_STORAGE_KEY } from '../lib/reviewComments';
 import { FILE_TABS_KEY } from '../lib/fileTabs';
 import { loadSourceComments, saveSourceComments, SOURCE_COMMENTS_KEY } from '../lib/sourceComments';
 import { model } from './fixtures';
@@ -2573,6 +2574,192 @@ describe('Session file tabs', () => {
   });
 
   const review = () => container.querySelector<HTMLElement>('.composer-quote-review');
+
+  const reviewAction = (name: string) => click('[data-review-comment-action="' + name + '"]');
+  const reviewTrigger = '[data-dock-trigger="review"]';
+  async function saveReviewBody(body: string) {
+    const field = container.querySelector<HTMLTextAreaElement>('[data-review-comment-input]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, body);
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await reviewAction('save-comment');
+  }
+
+  async function stageReview(busy = false, reply = false) {
+    await mountReader(false, false, busy);
+    const host = bridge.invoke.getMockImplementation()!;
+    const response = {
+      session_id: owner.id, source: 'session', baseline: { snapshot_id: 'snap', created_at: 2, snapshots: 1 },
+      is_git: true, ignore_whitespace: false, review_ticket: '00000000-0000-4000-8000-000000000005',
+      files: [{ path: 'src/a.ts', status: 'added', additions: 1, deletions: 0, binary: false, truncated: false,
+        diff: '--- /dev/null\n+++ b/src/a.ts\n@@ -0,0 +1 @@\n+const result = 1;\n' }],
+      totals: { files: 1, additions: 1, deletions: 0, truncated: false },
+    };
+    bridge.invoke.mockImplementation(async (command, options) => command === 'review_changes'
+      ? structuredClone(response) : host(command, options));
+    const input = await typeDraft('Independent prompt');
+    await click(reviewTrigger);
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await click('[data-review-comment-button="new:1"]');
+    await saveReviewBody('Original review');
+    if (reply) {
+      await reviewAction('reply');
+      await saveReviewBody('Original reply');
+    }
+    const actions = container.querySelectorAll<HTMLButtonElement>('[data-review-comment-action="quote"]');
+    expect(actions).toHaveLength(reply ? 2 : 1);
+    await act(async () => actions[actions.length - 1].click());
+    expect(review()).toBeNull();
+    return { input, response };
+  }
+
+  it.each(['edit', 'delete', 'edit-parent'])('requires a decision after Review %s without losing independent text', async action => {
+    const { input } = await stageReview(false, action === 'edit-parent');
+    if (action === 'delete') {
+      await reviewAction('delete');
+      await reviewAction('confirm-delete');
+    } else {
+      await reviewAction('edit');
+      await saveReviewBody('Updated private note');
+    }
+    await click(reviewTrigger);
+    expect(review()?.textContent).toContain(action === 'delete' ? 'deleted' : 'changed');
+    const old = container.querySelector('.composer-quote-text')!.textContent;
+    expect(old).toContain('Original review');
+    if (action === 'edit-parent') expect(old).toContain('Original reply');
+    expect(old).not.toContain('Updated private note');
+    await enterDraft();
+    expectNoSubmissions();
+    expect(input.value).toBe('Independent prompt');
+    expect(review()?.querySelector('[role="status"]')?.textContent).not.toMatch(/private|Original review/);
+    await commentAction('Keep quoted text');
+    await enterDraft();
+    const sends = () => bridge.invoke.mock.calls.filter(([command]) => command === 'send_prompt');
+    expect(sends()).toHaveLength(1);
+    expect(sends()[0][1].prompt).toContain('Original review');
+    expect(sends()[0][1].prompt).not.toContain('Updated private note');
+    expect(review()?.textContent).toContain('Keep quoted text');
+    await enterDraft();
+    expect(sends()).toHaveLength(1);
+    await click('.composer-quote-remove');
+    expect(input.value).toBe('Independent prompt');
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it.each(['send', 'queue', 'steer'])('rechecks kept Review quotes after deferred %s expansion', async method => {
+    const prompt = {
+      connection: 'first-client', name: 'review', server: 'peer.one', command: 'peer_one:review',
+      title: null, hint: null, description: 'Review',
+      arguments: [{ name: 'topic', required: true, description: null }],
+    };
+    bridge.prompts = [prompt];
+    const { input } = await stageReview(method !== 'send');
+    await reviewAction('edit');
+    await saveReviewBody('Updated comment');
+    await click(reviewTrigger);
+    await typeDraft('/peer_one:review topic');
+    const host = bridge.invoke.getMockImplementation()!;
+    let finish!: () => void;
+    bridge.invoke.mockImplementation(async (name, args) => {
+      if (name !== 'invoke_mcp_prompt') return host(name, args);
+      await new Promise<void>(resolve => { finish = resolve; });
+      return { server: prompt.server, name: prompt.name, text: 'Expansion', truncated: false };
+    });
+    await enterDraft(method === 'queue');
+    expect(finish).toBeUndefined();
+    await commentAction('Keep quoted text');
+    await enterDraft(method === 'queue');
+    expect(finish).toBeTypeOf('function');
+    // Storage changed before its event reached this window.
+    localStorage.removeItem(REVIEW_COMMENTS_STORAGE_KEY);
+    await act(async () => finish());
+    expect(review()?.textContent).toContain('could not be verified');
+    expect(review()?.textContent).toContain('Keep quoted text');
+    expect(input.value).toBe('/peer_one:review topic');
+    expect(bridge.invoke.mock.calls.filter(([name]) => name === 'review_changes')).toHaveLength(1);
+    expect(read).not.toHaveBeenCalled();
+    expect(queueForSession(loadQueueStore(), owner.id)).toEqual([]);
+    expectNoSubmissions();
+  });
+
+  const refreshReview = () => click('[aria-label="Refresh changes"]');
+  it.each(['baseline', 'diff', 'renamed', 'missing', 'truncated', 'whitespace', 'ambiguous'])(
+    'protects a staged reply after a Review refresh changes the %s', async change => {
+      const { input, response } = await stageReview(false, true);
+      const file = response.files[0];
+      if (change === 'baseline') response.baseline.snapshot_id = 'later';
+      if (change === 'diff') file.diff = file.diff.replace('result = 1', 'result = 99');
+      if (change === 'renamed') file.path = 'src/new.ts';
+      if (change === 'missing') response.files = [];
+      if (change === 'truncated') file.truncated = true;
+      if (change === 'whitespace') response.ignore_whitespace = true;
+      if (change === 'ambiguous') response.files.push({ ...file, path: file.path.toUpperCase() });
+      await refreshReview();
+      expect(review()).toBeTruthy();
+      await click(reviewTrigger);
+      await enterDraft();
+      expectNoSubmissions();
+      expect(input.value).toBe('Independent prompt');
+      const staged = container.querySelector('.composer-quote-text')!;
+      expect(staged.textContent).toContain('const result = 1');
+      expect(staged.textContent).toContain('Original reply');
+      expect(staged.textContent).not.toContain('result = 99');
+      expect(review()?.textContent).toContain('Keep quoted text');
+      await commentAction('Keep quoted text');
+      expect(review()?.textContent).toContain('Quoted text kept');
+      await watcher('src/a.ts');
+      expect(review()?.textContent).toContain('Keep quoted text');
+      expect(read).not.toHaveBeenCalled();
+      expect(bridge.invoke.mock.calls.filter(([name]) => name === 'review_changes')).toHaveLength(2);
+    },
+  );
+
+  it('checks a watch event before staging a Review note and clears only with a fresh matching read', async () => {
+    const { input } = await stageReview();
+    await click('.composer-quote-remove');
+    await watcher('src/a.ts');
+    await reviewAction('quote');
+    expect(review()?.textContent).toContain('file may have changed');
+    await refreshReview();
+    expect(review()).toBeNull();
+    await watcher('src/b.ts');
+    await watcher('src/a.ts', '/wrong');
+    expect(review()).toBeNull();
+    await click(reviewTrigger);
+    await watcher('src/a.ts');
+    expect(review()?.textContent).toContain('file may have changed');
+    expect(input.value).toBe('Independent prompt');
+    expect(bridge.invoke.mock.calls.filter(([name]) => name === 'review_changes')).toHaveLength(2);
+    expectNoSubmissions();
+  });
+
+  it.each(['watch', 'error'])('keeps a late Review jump closed on %s, protecting the staged quote', async cause => {
+    const { input, response } = await stageReview();
+    await click(reviewTrigger);
+    const host = bridge.invoke.getMockImplementation()!;
+    let finish!: () => void;
+    bridge.invoke.mockImplementation(async (name, args) => {
+      if (name !== 'review_changes') return host(name, args);
+      await new Promise<void>(resolve => { finish = resolve; });
+      if (cause === 'error') throw new Error('private command output');
+      return response;
+    });
+    const button = container.querySelector<HTMLButtonElement>('.composer-quote-reveal')!;
+    act(() => button.focus());
+    await click('.composer-quote-reveal');
+    expect(review()?.textContent).toContain('Checking');
+    expect(review()?.querySelector('button')).toBeNull();
+    if (cause === 'watch') await watcher('src/a.ts');
+    await act(async () => finish());
+    expect(container.querySelector(reviewTrigger)?.getAttribute('aria-pressed')).toBe('false');
+    expect(document.activeElement).toBe(button);
+    expect(input.value).toBe('Independent prompt');
+    expect(review()?.textContent).toContain('Keep quoted text');
+    expect(container.textContent).not.toContain('private command output');
+    expectNoSubmissions();
+  });
+
   const sourcePath = 'src/quoted.ts';
   async function stageSource(busy = false) {
     await mountReader(false, false, busy);

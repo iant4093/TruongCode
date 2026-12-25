@@ -689,6 +689,190 @@ fn mini_preferences(root: &Path, limit: usize, quiet: bool) -> std::path::PathBu
 }
 
 #[test]
+fn terminal_local_reviews_reject_a_buffered_enter_before_a_deliberate_permission_request() {
+    for mini in [false, true] {
+        for (command, title, target) in [
+            (
+                "/context file greeting.txt",
+                "Read this file?",
+                "greeting.txt",
+            ),
+            (
+                "/context dir private_notes",
+                "List this folder?",
+                "private_notes",
+            ),
+            (
+                "Inspect @ALPHA#1",
+                "Read file lines?",
+                "private_notes/ALPHA.md#1",
+            ),
+            (
+                "/reference PICKER/ALPHA.md",
+                "Read this file?",
+                "PICKER/ALPHA.md",
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path();
+            let args: &[&str] = if mini {
+                &["mini", "--scrollback", "--quiet", "--replay-limit", "8"]
+            } else {
+                &["tui"]
+            };
+            let cmd =
+                Pty::fixture_command(path, "http://127.0.0.1:1", args, None, None, None, None);
+            let paths = ConfigPaths::from_roots(
+                path.join("config"),
+                path.join("data"),
+                path.join("project"),
+            );
+            let db = SqliteRepository::open(database_path(&paths)).unwrap();
+            let owner = db.list_sessions().unwrap().pop().unwrap();
+            let before = db.load_messages(owner.id).unwrap();
+            fs::create_dir(paths.workspace_root.join("private_notes")).unwrap();
+            fs::write(
+                paths.workspace_root.join("private_notes/ALPHA.md"),
+                "DENIED_PICK_BODY",
+            )
+            .unwrap();
+            let original = fs::read_to_string(&paths.project_config).unwrap();
+            fs::write(
+                &paths.project_config,
+                format!("{original}\n[references]\nPICKER='./private_notes'\n"),
+            )
+            .unwrap();
+            let mut term = Pty::attach(cmd, false);
+            term.wait(if mini { "Type to edit" } else { "\x1b[?25h" });
+            let from = term.mark;
+            term.send(command.as_bytes());
+            if command.starts_with("Inspect") {
+                term.wait("ALPHA");
+                term.wait("\x1b[?25l");
+            }
+            term.send(b"\r\r");
+            if command.starts_with("/reference") {
+                // Resolving an alias redraws over the lookup. The unchanged
+                // 'l' inside "Project file" may stay on screen without bytes.
+                term.wait("Read");
+                term.wait("PICKER");
+            } else {
+                term.wait(title);
+            }
+            term.wait("\x1b[?25l");
+            // A complete repaint after the two submitted keys must still be
+            // the path confirmation, with no permission request underneath.
+            term.resize(32, 114);
+            term.wait(title);
+            if command.starts_with("/reference") {
+                term.wait("Project file");
+            }
+            term.wait(target);
+            term.wait("\x1b[?25l");
+            assert!(!String::from_utf8_lossy(&term.bytes[from..term.mark])
+                .contains("permission required"));
+            term.send(b"\r");
+            term.wait("permission required");
+            term.wait("\x1b[?25l");
+            term.send(b"n");
+            term.wait("denied");
+            term.wait("\x1b[?25l");
+            term.send(b"\x1b");
+            if command.starts_with("Inspect") {
+                term.wait("\x1b[?25l");
+                term.send(b"\x1b");
+            }
+            term.wait("\x1b[?25h");
+            term.shutdown();
+            assert_eq!(db.load_messages(owner.id).unwrap(), before);
+            let all = String::from_utf8_lossy(&term.bytes);
+            assert!(!all.contains("DENIED_PICK_BODY") && !all.contains("private tool payload"));
+            let public = Pty::primary(&term.bytes);
+            for private in [command, target, title, "permission required"] {
+                assert!(!public.contains(private), "{private}");
+            }
+        }
+    }
+}
+
+#[test]
+fn terminal_context_completion_requires_distinct_choice_review_and_permission() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let args: &[&str] = if mini {
+            &["mini", "--scrollback", "--quiet", "--replay-limit", "8"]
+        } else {
+            &["tui"]
+        };
+        let cmd = Pty::fixture_command(path, "http://127.0.0.1:1", args, None, None, None, None);
+        std::fs::write(path.join("project/path-a.txt"), "UNSELECTED_PICK_PAYLOAD").unwrap();
+        std::fs::write(path.join("project/path-b.txt"), "CONTEXT_PICK_PAYLOAD").unwrap();
+        let paths =
+            ConfigPaths::from_roots(path.join("config"), path.join("data"), path.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let owner = db.list_sessions().unwrap().pop().unwrap();
+        let before = db.load_messages(owner.id).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        term.wait(if mini { "Type to edit" } else { "\x1b[?25h" });
+        term.send(b"/context file @");
+        term.wait("path-b.txt");
+        term.wait("\x1b[?25l");
+        let from = term.mark;
+        term.resize(32, 114);
+        term.wait("path-b.txt");
+        term.wait("Click / wheel");
+        term.wait("\x1b[?25l");
+        let frame = String::from_utf8_lossy(&term.bytes[from..term.mark]);
+        let (x, y) = control_position(&frame, 32, 114, "path-b.txt");
+        term.send(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m\r").as_bytes());
+        term.wait("path-b.txt");
+        term.wait("\x1b[?25l");
+        term.send(if mini { b"\t\r" } else { b"\r\r" });
+        term.wait_for_draft_frame("path-b.txt");
+        term.resize(34, 120);
+        term.wait_for_draft_frame("/context file path-b.txt");
+        assert!(!String::from_utf8_lossy(&term.bytes[from..term.mark]).contains("Read this file?"));
+        term.send(b"\r\r");
+        term.wait("Read this file?");
+        term.wait("Workspace file");
+        term.wait("\x1b[?25l");
+        term.resize(33, 116);
+        term.wait("Read this file?");
+        term.wait("Workspace file");
+        term.wait("path-b.txt");
+        term.wait("\x1b[?25l");
+        assert!(
+            !String::from_utf8_lossy(&term.bytes[from..term.mark]).contains("permission required")
+        );
+        term.send(b"\r");
+        term.wait("permission required");
+        term.wait("\x1b[?25l");
+        assert!(
+            !String::from_utf8_lossy(&term.bytes[from..term.mark]).contains("CONTEXT_PICK_PAYLOAD")
+        );
+        term.send(b"y");
+        term.wait("CONTEXT_PICK_PAYLOAD");
+        term.wait("\x1b[?25l");
+        term.send(b"\x19");
+        term.wait_for_draft_frame("CONTEXT_PICK_PAYLOAD");
+        assert_eq!(db.load_messages(owner.id).unwrap(), before);
+        term.shutdown();
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("UNSELECTED_PICK_PAYLOAD"));
+        let public = Pty::primary(&term.bytes);
+        for secret in [
+            "/context",
+            "path-b.txt",
+            "CONTEXT_PICK_PAYLOAD",
+            "permission required",
+            "Read this file?",
+        ] {
+            assert!(!public.contains(secret), "{secret}");
+        }
+    }
+}
+
+#[test]
 fn terminal_local_context_inserts_only_into_the_private_draft_after_review_and_permission() {
     for mini in [true, false] {
         let root = tempfile::tempdir().unwrap();
@@ -2696,6 +2880,43 @@ async fn markdown_tables_stream_and_reflow_only_on_the_private_screen_in_both_la
         }
         assert_eq!(server.request_count(), 1);
         server.shutdown().await;
+    }
+}
+
+#[test]
+fn palette_transcript_pages_keep_the_prompt_private_in_both_layouts() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--quiet", "--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        term.send(b"\x1b[200~DRAFT_TRANSCRIPT_MOTION\x1b[201~");
+        term.wait_for_draft_frame("DRAFT_TRANSCRIPT_MOTION");
+        for (width, title, binding) in [
+            (100, "half page up", "Ctrl+Alt+U"),
+            (106, "half page down", "Ctrl+Alt+D"),
+        ] {
+            term.send(b"\x10");
+            term.wait("Commands");
+            term.send(format!("\x1b[200~{title}\x1b[201~").as_bytes());
+            term.resize(26, width);
+            term.wait(binding);
+            term.send(b"\r");
+            term.resize(30, width + 8);
+            term.wait_for_draft_frame("DRAFT_TRANSCRIPT_MOTION");
+        }
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for private in ["DRAFT_TRANSCRIPT_MOTION", "Ctrl+Alt+U", "Ctrl+Alt+D"] {
+            assert!(!public.contains(private), "{private}");
+        }
     }
 }
 
@@ -8778,6 +8999,200 @@ fn painted_row(frame: &str, y: u16) -> String {
         text.push_str(&part[end + 1..]);
     }
     text.trim_end().to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_picker_barrier_rejects_queued_submits_and_preserves_edits() {
+    for mini in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let cassette = root.join("reply.jsonl");
+        let answer = include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+            .lines()
+            .nth(3)
+            .unwrap();
+        fs::write(&cassette, format!("{answer}\n")).unwrap();
+        let server = MockCassetteServer::start(cassette).await;
+        let args: &[&str] = if mini {
+            &["mini", "--scrollback", "--quiet", "--replay-limit", "1"]
+        } else {
+            &["tui"]
+        };
+        let cmd = Pty::fixture_command(root, server.base_url(), args, None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        fs::write(
+            paths.workspace_root.join("a-local.txt"),
+            "PRIVATE_FILE_BODY",
+        )
+        .unwrap();
+        let skill = paths.workspace_root.join(".opencode/skills/pair-alpha");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(
+            skill.join("SKILL.md"),
+            "---\ndescription: pair skill\ndisable-model-invocation: true\n---\nPRIVATE_SKILL_BODY",
+        )
+        .unwrap();
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let id = db.list_sessions().unwrap().pop().unwrap().id;
+        let before = db.load_messages(id).unwrap();
+        let unsubmitted = || {
+            assert_eq!(server.request_count(), 0);
+            assert_eq!(db.load_messages(id).unwrap(), before);
+        };
+        let mut term = Pty::attach(cmd, false);
+        term.wait(if mini { "Type to edit" } else { "\x1b[?25h" });
+        term.send(b"\x1b[200~PICKER_PRIVATE\x1b[201~");
+        term.wait_for_draft_frame("PICKER_PRIVATE");
+
+        // Each write confirms the active choice, queues a second Enter,
+        // and keeps typing. Only the second Enter should be discarded.
+        term.send(b"\x18m");
+        term.wait("switch model");
+        term.wait("\x1b[?25l");
+        term.send(b"\r\r\x1b[200~_MODEL\x1b[201~");
+        term.wait_for_draft_frame("_MODEL");
+        unsubmitted();
+
+        term.send(b"\x10");
+        term.wait("Commands");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[200~Choose an agent\x1b[201~");
+        term.wait("/agent");
+        term.wait("\x1b[?25l");
+        // The incremental update can skip unchanged spaces inside the query.
+        term.resize(30, 118);
+        term.wait("Choose an agent▌");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        term.wait("agent · current build");
+        term.wait("\x1b[?25l");
+        term.send(b"\r\r\x1b[200~_AGENT\x1b[201~");
+        term.wait_for_draft_frame("_AGENT");
+        unsubmitted();
+
+        term.send(b"\x1b[15~");
+        term.wait("@pair-alpha");
+        term.wait("\x1b[?25l");
+        term.send(b"\r\r\x1b[200~SKILL\x1b[201~");
+        term.wait_for_draft_frame("SKILL");
+        unsubmitted();
+
+        term.send(b" @");
+        term.wait("a-local.txt");
+        term.wait("\x1b[?25l");
+        term.send(&[if mini { b'\t' } else { b'\r' }, b'\r', b'X']);
+        term.wait_for_draft_frame("X");
+        term.resize(28, 122);
+        let expected = "PICKER_PRIVATE_MODEL_AGENT @pair-alpha SKILL a-local.txt X";
+        term.wait_for_draft_frame(expected);
+        unsubmitted();
+
+        // The assistant's canned reply names greeting.txt. Neither visible
+        // alternative may appear in native output before this explicit send.
+        let submitted = term.mark;
+        term.send(b"\r");
+        if mini {
+            term.wait("All done");
+            term.wait("Scrollback on");
+            term.wait("Type to edit");
+        } else {
+            term.wait_for_draft_frame("Turn complete");
+        }
+        assert_eq!(server.request_count(), 1);
+        let after = db.load_messages(id).unwrap();
+        assert_eq!(after.len(), before.len() + 2);
+        let prompt = &after[before.len()];
+        assert_eq!(prompt.role, Role::User);
+        assert_eq!(prompt.parts, [opencode_core::MessagePart::text(expected)]);
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        // At submission the prompt was still on the alternate screen. Its
+        // leave sequence is part of the complete capture checked above.
+        let entered = term.bytes[..submitted]
+            .windows(ENTER.len())
+            .rposition(|b| b == ENTER.as_bytes())
+            .unwrap();
+        assert!(!term.bytes[entered..submitted]
+            .windows(LEAVE.len())
+            .any(|b| b == LEAVE.as_bytes()));
+        let prior = Pty::primary(&term.bytes[..entered]);
+        assert!(!prior.contains("greeting.txt") && !prior.contains("a-local.txt"));
+        if mini {
+            assert!(public.contains("greeting.txt was read"));
+        }
+        for marker in [
+            "PRIVATE_FILE_BODY",
+            "PICKER_PRIVATE",
+            "@pair-alpha",
+            "PRIVATE_SKILL_BODY",
+            "a-local.txt",
+        ] {
+            assert!(!public.contains(marker), "mini={mini} leaked {marker}");
+        }
+    }
+}
+
+#[test]
+fn terminal_skill_pointer_distinguishes_click_wheel_and_fresh_confirmation() {
+    fn frame(term: &mut Pty, rows: u16, cols: u16, expected: &str) -> (u16, u16) {
+        let start = term.mark;
+        term.resize(rows, cols);
+        term.wait("@pair-gamma");
+        term.wait("\x1b[?25l");
+        let text = String::from_utf8_lossy(&term.bytes[start..term.mark]);
+        let (x, y) = control_position(&text, rows, cols, "@pair-beta");
+        let (_, active) = control_position(&text, rows, cols, expected);
+        assert!(painted_row(&text, active).contains(&format!("› {expected}")));
+        assert!(text.contains("Click / wheel"));
+        (x, y)
+    }
+
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let args: &[&str] = if mini {
+            &["mini", "--scrollback", "--replay-limit", "8"]
+        } else {
+            &["tui"]
+        };
+        let cmd = Pty::fixture_command(path, "http://127.0.0.1:1", args, None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(path.join("config"), path.join("data"), path.join("project"));
+        for skill in ["pair-alpha", "pair-beta", "pair-gamma"] {
+            let folder = paths.workspace_root.join(".opencode/skills").join(skill);
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("SKILL.md"),"---\ndescription: PRIVATE_PICKER\ndisable-model-invocation: true\n---\nPRIVATE_MANIFEST").unwrap();
+        }
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let id = db.list_sessions().unwrap().pop().unwrap().id;
+        let before = db.load_messages(id).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        term.wait(if mini { "Type to edit" } else { "\x1b[?25h" });
+        term.send(b"Audit @pair\x1b[15~");
+        term.wait("@pair-gamma");
+        term.wait("\x1b[?25l");
+        let (x, y) = frame(&mut term, 32, 118, "@pair-alpha");
+        term.send(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m\r").as_bytes());
+        term.wait("@pair-beta");
+        term.wait("\x1b[?25l");
+        let (x, y) = frame(&mut term, 34, 121, "@pair-beta");
+        term.send(format!("\x1b[<65;{x};{y}M\r").as_bytes());
+        term.wait("@pair-gamma");
+        term.wait("\x1b[?25l");
+        frame(&mut term, 33, 119, "@pair-gamma");
+        term.send(b"\r");
+        term.wait("\x1b[?25h");
+        term.resize(32, 120);
+        term.wait_for_draft_frame("Audit @pair-gamma");
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        term.shutdown();
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("PRIVATE_MANIFEST"));
+        let public = Pty::primary(&term.bytes);
+        for marker in ["@pair-", "PRIVATE_PICKER", "Audit", "Click / wheel"] {
+            assert!(!public.contains(marker), "mini={mini} exposed {marker}");
+        }
+    }
 }
 
 #[test]
