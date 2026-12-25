@@ -4,16 +4,16 @@ use crossterm::event::{KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use opencode_core::{PermissionAction, PermissionRequest};
 use ratatui::{backend::TestBackend, buffer::Buffer, Terminal};
 
-const DOWN: MouseEventKind = MouseEventKind::Down(MouseButton::Left);
-const UP: MouseEventKind = MouseEventKind::Up(MouseButton::Left);
-fn paint(host: &mut Host, w: u16, h: u16) -> Buffer {
+pub(super) const DOWN: MouseEventKind = MouseEventKind::Down(MouseButton::Left);
+pub(super) const UP: MouseEventKind = MouseEventKind::Up(MouseButton::Left);
+pub(super) fn paint(host: &mut Host, w: u16, h: u16) -> Buffer {
     let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
     let screen = term
         .draw(|frame| render::draw_interactive(frame, &mut host.state))
         .unwrap()
         .area
         .as_size();
-    host.paint_slash(screen);
+    host.paint_completions(screen);
     term.backend().buffer().clone()
 }
 fn label(frame: &Buffer, name: &str) -> (u16, u16) {
@@ -38,7 +38,7 @@ fn selected(host: &Host) -> &str {
     };
     &host.state.commands[matches[*selected]].name
 }
-fn event(kind: MouseEventKind, (column, row): (u16, u16)) -> Event {
+pub(super) fn event(kind: MouseEventKind, (column, row): (u16, u16)) -> Event {
     Event::Mouse(MouseEvent {
         column,
         row,
@@ -46,12 +46,12 @@ fn event(kind: MouseEventKind, (column, row): (u16, u16)) -> Event {
         modifiers: KeyModifiers::NONE,
     })
 }
-async fn click(host: &mut Host, p: (u16, u16)) {
+pub(super) async fn click(host: &mut Host, p: (u16, u16)) {
     for kind in [DOWN, UP] {
         host.handle_terminal_event(event(kind, p)).await;
     }
 }
-async fn key(host: &mut Host, code: KeyCode) {
+pub(super) async fn key(host: &mut Host, code: KeyCode) {
     host.handle_terminal_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
         .await;
 }

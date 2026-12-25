@@ -90,7 +90,8 @@ export function chatWindowPrompt(token: string, text: string): Promise<void> {
 }
 
 export function chatWindowControl(
-  control: 'drag' | 'minimize' | 'toggleMaximize' | 'isMaximized' | 'close' | 'workbench',
+  control: 'drag' | 'minimize' | 'toggleMaximize' | 'isMaximized' | 'close' | 'workbench' |
+    { request: string; choice: 'review' | 'keep' | 'discard' },
 ): Promise<boolean> {
   return invoke('chat_window_control', { control });
 }

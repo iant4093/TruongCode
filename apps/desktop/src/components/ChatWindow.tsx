@@ -10,6 +10,7 @@ import { loadedLabel, moveTranscriptFocus, transcriptShortcuts } from '../lib/tr
 import { CaptionButtons, isWindowsPlatform } from './WindowControls';
 import { FindPositionInput } from './FindPositionInput';
 import { useChatMessageNav } from './ChatMessageNav';
+import { useChatWindowClose, type CloseRequests } from './ChatWindowClose';
 
 type Control = Parameters<typeof chatWindowControl>[0];
 
@@ -40,7 +41,7 @@ function TitleBar({ title, onError }: { title: string; onError: () => void }) {
   useEffect(() => {
     const resize = () => void control('isMaximized');
     const close = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || event.altKey || event.shiftKey ||
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.altKey || event.shiftKey ||
           event.metaKey === event.ctrlKey || event.key.toLowerCase() !== 'w') return;
       event.preventDefault();
       if (!event.repeat) void control('close');
@@ -59,7 +60,11 @@ function TitleBar({ title, onError }: { title: string; onError: () => void }) {
   }, [windows, control]);
 
   return (
-    <header className={'display-titlebar' + (windows ? ' windows-captions-layer' : '')}>
+    <header className={'display-titlebar' + (windows ? ' windows-captions-layer' : '')}
+      onMouseDown={event => {
+        if (event.target instanceof Element && event.target.closest('.caption-close') &&
+            document.activeElement instanceof HTMLTextAreaElement) event.preventDefault();
+      }}>
       <h1 onPointerDown={(event) => {
         if (event.isPrimary && event.button === 0) {
           event.preventDefault();
@@ -363,10 +368,12 @@ function Transcript({ data, showWorkbench }: { data: ChatWindowSnapshot; showWor
 
 /** Keep a single textarea mounted through streaming, failed reads and
  * reconnection. No workbench draft, history, attachment or command services. */
-function ChatPrompt({ data, refreshing, send }: {
+function ChatPrompt({ data, refreshing, send, closeRequests, onError }: {
   data: ChatWindowSnapshot | null | undefined;
   refreshing: boolean;
   send: (token: string, text: string) => Promise<boolean>;
+  closeRequests: CloseRequests;
+  onError: () => void;
 }) {
   const field = useRef<HTMLTextAreaElement>(null);
   const composing = useRef(false);
@@ -378,6 +385,7 @@ function ChatPrompt({ data, refreshing, send }: {
   const [failed, setFailed] = useState(false);
   const token = data?.send_token;
   const issue = useMemo(() => chatPromptError(draft), [draft]);
+  const close = useChatWindowClose(closeRequests, field, draft, composing, submitting, onError);
   useLayoutEffect(() => {
     const input = field.current;
     if (!input) return;
@@ -390,11 +398,11 @@ function ChatPrompt({ data, refreshing, send }: {
     return () => window.removeEventListener('resize', grow);
   }, [draft, !!token]);
 
-  if (!token && !draft && !sending) return null;
-  const disabled = !token || refreshing || sending || !!issue || !draft.trim();
+  if (!token && !draft && !sending) return close.dialog;
+  const disabled = !token || refreshing || sending || !!issue || !draft.trim() || close.closing;
 
   async function submit() {
-    if (disabled || !token || composing.current || submitting.current || field.current?.value !== draft) return;
+    if (disabled || !token || close.blocked() || composing.current || submitting.current || field.current?.value !== draft) return;
     submitting.current = true;
     setSending(true);
     setFailed(false);
@@ -422,10 +430,10 @@ function ChatPrompt({ data, refreshing, send }: {
       <div className="composer-card">
         <textarea className="composer-input" ref={field} value={draft} rows={2}
           aria-label="Message this chat" aria-describedby="chat-prompt-note chat-prompt-help"
-          placeholder="Message this chat" readOnly={sending || !token}
+          placeholder="Message this chat" readOnly={sending || !token || close.closing}
           autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false}
           onChange={(event) => {
-            if (submitting.current || !token) return;
+            if (submitting.current || !close.edit() || !token) return;
             const text = event.currentTarget.value;
             const local = setupCommand(text);
             // No inline credentials or setup arguments in a window draft.
@@ -433,7 +441,7 @@ function ChatPrompt({ data, refreshing, send }: {
             setDraftToken(token);
             setFailed(false);
           }}
-          onCompositionStart={() => { composing.current = true; }}
+          onCompositionStart={() => { if (close.edit()) composing.current = true; }}
           onCompositionEnd={() => { composing.current = false; }}
           onKeyDown={(event) => {
             if (event.defaultPrevented || event.key !== 'Enter' || event.shiftKey ||
@@ -456,12 +464,14 @@ function ChatPrompt({ data, refreshing, send }: {
           </button>
         </div>
       </div>
+      {close.dialog}
     </section>
   );
 }
 
 export function ChatWindow() {
   const identity = useRef<ChatIdentity | null>(null);
+  const closeRequests = useRef<((request: string) => void) | null>(null);
   const [attempt, retry] = useState(0);
   const [data, setData] = useState<ChatWindowSnapshot | null>();
   const [controlError, setControlError] = useState(false);
@@ -471,6 +481,15 @@ export function ChatWindow() {
   const ready = useRef<string | null>(null);
   const accepted = useRef<string | null>(null);
   const [refreshing, setRefreshing] = useState(true);
+
+  // A failed response may have left a pending native challenge. Replace
+  // that subscription without unmounting or replaying the local draft.
+  function failedClose() {
+    ready.current = null;
+    setRefreshing(true);
+    setControlError(true);
+    retry(previous => previous + 1);
+  }
 
   useEffect(() => {
     const live = watchChatWindow(identity, (result, fresh) => {
@@ -483,7 +502,7 @@ export function ChatWindow() {
     }, () => {
       ready.current = null;
       setRefreshing(true);
-    });
+    }, request => closeRequests.current?.(request));
     watcher.current = live;
     return () => {
       ready.current = null;
@@ -538,7 +557,7 @@ export function ChatWindow() {
           </div>
         </div>
       )}
-      <ChatPrompt data={data} refreshing={refreshing} send={send} />
+      <ChatPrompt data={data} refreshing={refreshing} send={send} closeRequests={closeRequests} onError={failedClose} />
     </main>
   );
 }

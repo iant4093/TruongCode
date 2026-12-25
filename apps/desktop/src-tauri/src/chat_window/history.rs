@@ -26,10 +26,10 @@ pub(super) fn on_event<R: Runtime>(window: &WebviewWindow<R>, event: &WindowEven
     let app = window.app_handle();
     let label = window.label();
     match event {
-        // Revoke pending sends immediately and retain the last observed
-        // valid placement. Never wait on a closing OS window for its size.
-        WindowEvent::CloseRequested { .. } => {
-            app.state::<Bridge>().observe_frame(label, None, true)
+        // Guard OS controls and programmatic close alike. Shutdown and
+        // security teardown clear the registry and destroy directly.
+        WindowEvent::CloseRequested { api, .. } => {
+            super::close::request(window, || api.prevent_close())
         }
         event if window_placement::changes_frame(event) => capture(window),
         WindowEvent::Destroyed => {

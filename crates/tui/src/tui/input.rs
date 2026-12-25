@@ -811,7 +811,11 @@ impl AppState {
             }
         }
 
-        if key.code == KeyCode::Enter && !alt && !shift {
+        // An explicitly highlighted path owns acceptance even when
+        // surrounded by /context, /copy or another typed verb. Let the
+        // guarded file picker below fill it; never submit both actions.
+        let path_choice = self.file_menu.navigated && matches!(self.overlay, Overlay::Files { .. });
+        if key.code == KeyCode::Enter && !alt && !shift && !path_choice {
             if (key.kind != KeyEventKind::Press || !key.modifiers.is_empty())
                 && self
                     .composer
@@ -1494,6 +1498,7 @@ impl AppState {
                 | Overlay::Model { .. }
                 | Overlay::Palette(_)
                 | Overlay::ToolOutput(_)
+                | Overlay::Highlights(_)
                 | Overlay::UsageHistory(_)
                 | Overlay::Stats(_)
                 | Overlay::Todos(_)
@@ -2088,6 +2093,10 @@ impl AppState {
         }
         if matches!(self.overlay, Overlay::ToolOutput(_)) {
             self.tool_output_key(key);
+            return Vec::new();
+        }
+        if matches!(self.overlay, Overlay::Highlights(_)) {
+            self.highlights_key(key);
             return Vec::new();
         }
         if matches!(self.overlay, Overlay::UsageHistory(_)) {

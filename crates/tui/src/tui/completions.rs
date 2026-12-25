@@ -270,11 +270,13 @@ pub enum BuiltinCommand {
     Approvals,
     /// Check and confirm a signed standalone CLI update.
     Update,
+    /// Read the changes bundled with this version.
+    Highlights,
 }
 
 impl BuiltinCommand {
     /// Every built-in command in palette order.
-    pub const ALL: [BuiltinCommand; 56] = [
+    pub const ALL: [BuiltinCommand; 57] = [
         BuiltinCommand::Plan,
         BuiltinCommand::Build,
         BuiltinCommand::Compact,
@@ -331,6 +333,7 @@ impl BuiltinCommand {
         BuiltinCommand::Review,
         BuiltinCommand::Approvals,
         BuiltinCommand::Update,
+        BuiltinCommand::Highlights,
     ];
 
     pub(super) fn yields_to_custom(self) -> bool {
@@ -366,6 +369,7 @@ impl BuiltinCommand {
                 | Self::Diagnostics
                 | Self::Export
                 | Self::Stats
+                | Self::Highlights
                 | Self::Lineage
                 | Self::Debug
                 | Self::Init
@@ -421,6 +425,7 @@ impl BuiltinCommand {
             BuiltinCommand::Handoffs => "handoffs",
             BuiltinCommand::Approvals => "approvals",
             BuiltinCommand::Update => "update",
+            BuiltinCommand::Highlights => "highlights",
             BuiltinCommand::Aside => "btw",
             BuiltinCommand::Goal => "goal",
             BuiltinCommand::Context => "context",
@@ -481,6 +486,7 @@ impl BuiltinCommand {
             BuiltinCommand::Todos => "Review tasks and progress in this chat",
             BuiltinCommand::Handoffs => "Review terminal chat actions across all projects",
             BuiltinCommand::Update => "Check for a signed CLI update",
+            BuiltinCommand::Highlights => "What's new in this version",
             BuiltinCommand::Approvals => "Review project approvals for tools and paid requests",
             BuiltinCommand::Aside => "Ask a side question · review context and cost first",
             BuiltinCommand::Context => {
@@ -1814,7 +1820,8 @@ mod tests {
                 "reference",
                 "init",
                 "approvals",
-                "update"
+                "update",
+                "highlights"
             ]
         );
         assert!(palette.iter().all(SlashCommand::is_builtin));
@@ -1838,7 +1845,18 @@ mod tests {
         assert!(redo.contains(&4));
         let agent = filter_slash_commands(&palette, "agent");
         assert_eq!(agent, vec![8]);
-        assert_eq!(filter_slash_commands(&palette, "").len(), 55);
+        assert_eq!(filter_slash_commands(&palette, "").len(), 56);
+        assert_eq!(
+            filter_slash_commands(&palette, "highlights").first(),
+            Some(&55)
+        );
+        assert_eq!(
+            palette[55].kind,
+            SlashCommandKind::Builtin(BuiltinCommand::Highlights)
+        );
+        assert!(builtin_commands()
+            .iter()
+            .all(|cmd| cmd.name != "highlights"));
         assert_eq!(filter_slash_commands(&palette, "update").first(), Some(&54));
         assert_eq!(
             palette[54].kind,

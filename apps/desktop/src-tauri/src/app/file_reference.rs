@@ -89,6 +89,22 @@ mod tests {
         assert!(project_root(&root.join("dev/projects"), &home));
     }
 
+    #[test]
+    fn missing_reference_never_descends_through_a_regular_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        let dir = root.join("src");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("main.rs"), b"").unwrap();
+        for prefix in ["src/main.rs/file", "src/main.rs/nested/missing.rs"] {
+            assert!(visible_target(&root, prefix, true).is_none(), "{prefix}");
+            assert!(missing(&root, prefix).is_err());
+        }
+        assert!(visible_target(&root, "src/main.rs", true).is_some());
+        assert!(visible_target(&root, "src/dir/missing.rs", true).is_some());
+        assert!(missing(&root, "src/dir/missing.rs").is_ok());
+    }
+
     #[cfg(unix)]
     #[test]
     fn missing_reference_refuses_alias_and_broken_chain() {

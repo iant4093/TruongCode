@@ -1795,6 +1795,8 @@ pub enum Overlay {
     Stats(Box<super::stats::View>),
     /// Usage for the assistant steps shown in this transcript.
     UsageHistory(Box<super::usage::history::History>),
+    /// Installed release highlights. Never a provider or install action.
+    Highlights(Box<super::highlights::View>),
     /// Read-only inspection of the current card's already loaded text.
     ToolOutput(Box<super::tool_output::Menu>),
     /// In-memory system diagnostics for the current chat.
@@ -1952,6 +1954,7 @@ impl Overlay {
                 | Overlay::DirectoryCopy(_)
                 | Overlay::Diagnostics(_)
                 | Overlay::ToolOutput(_)
+                | Overlay::Highlights(_)
                 | Overlay::UsageHistory(_)
                 | Overlay::Stats(_)
                 | Overlay::Todos(_)
@@ -2216,7 +2219,7 @@ pub struct AppState {
     /// Coordinate mapping for the last unobscured interactive frame.
     pub(super) scrollbar_input: Option<scrollbar::Pointer>,
     pub(super) latest_pointer: Option<Box<super::display::Latest>>,
-    pub(super) slash_labels: Option<super::app::slash_pointer::Labels>,
+    pub(super) completion_labels: Option<super::app::slash_pointer::Labels>,
     pub(super) tab_pointer: super::render::tab_strip::Pointer,
     pub(super) tab_mention: Option<Box<super::tabs::Mention>>,
     // Only the currently painted literal lookup can authorize a tab effect.
@@ -2537,7 +2540,7 @@ impl AppState {
             wheel: Default::default(),
             scrollbar_input: None,
             latest_pointer: None,
-            slash_labels: None,
+            completion_labels: None,
             tab_pointer: Default::default(),
             tab_mention: None,
             tab_lookup_ticket: None,
@@ -5122,6 +5125,7 @@ impl AppState {
                 | Overlay::Export(_)
                 | Overlay::Fork(_)
                 | Overlay::ToolOutput(_)
+                | Overlay::Highlights(_)
                 | Overlay::UsageHistory(_)
                 | Overlay::Stats(_)
                 | Overlay::Todos(_)
@@ -5427,6 +5431,7 @@ impl AppState {
             }
             Overlay::Todos(menu) => menu.scroll(delta),
             Overlay::ToolOutput(menu) => menu.scroll(delta),
+            Overlay::Highlights(menu) => menu.scroll(delta),
             Overlay::UsageHistory(menu) => menu.scroll(delta),
             Overlay::Stats(menu) => menu.scroll(delta),
             Overlay::Debug(menu) => menu.scroll(delta),
@@ -5651,6 +5656,7 @@ impl AppState {
             | Overlay::Diagnostics(_)
             | Overlay::Todos(_)
             | Overlay::ToolOutput(_)
+            | Overlay::Highlights(_)
             | Overlay::UsageHistory(_)
             | Overlay::Stats(_)
             | Overlay::Lineage(_)
@@ -5787,6 +5793,7 @@ impl AppState {
                         | BuiltinCommand::Media
                         | BuiltinCommand::Diagnostics
                         | BuiltinCommand::Todos
+                        | BuiltinCommand::Highlights
                         | BuiltinCommand::Stats
                         | BuiltinCommand::Debug
                         | BuiltinCommand::Timeline
@@ -5836,6 +5843,7 @@ impl AppState {
                         | BuiltinCommand::Media
                         | BuiltinCommand::Diagnostics
                         | BuiltinCommand::Todos
+                        | BuiltinCommand::Highlights
                         | BuiltinCommand::Stats
                         | BuiltinCommand::Debug
                         | BuiltinCommand::Lineage
@@ -5924,6 +5932,10 @@ impl AppState {
                         Vec::new()
                     }
                     BuiltinCommand::Status => vec![Effect::ShowStatus],
+                    BuiltinCommand::Highlights => {
+                        self.open_highlights(true);
+                        Vec::new()
+                    }
                     BuiltinCommand::Stats => self.open_stats("", true),
                     BuiltinCommand::Debug => self.open_debug("", true),
                     BuiltinCommand::Lineage => self.request_lineage(true),

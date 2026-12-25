@@ -8765,24 +8765,97 @@ fn terminal_tabs_return_to_the_selected_prompt_after_other_writes_and_resize() {
     }
 }
 
+fn painted_row(frame: &str, y: u16) -> String {
+    let start = format!("\x1b[{y};1H");
+    let (_, line) = frame.rsplit_once(&start).unwrap();
+    let mut parts = line.split("\x1b[");
+    let mut text = parts.next().unwrap().to_owned();
+    for part in parts {
+        let end = part.find(|ch: char| ('@'..='~').contains(&ch)).unwrap();
+        if part.as_bytes()[end] != b'm' {
+            break;
+        }
+        text.push_str(&part[end + 1..]);
+    }
+    text.trim_end().to_owned()
+}
+
+#[test]
+fn terminal_file_pointer_waits_for_a_fresh_key_before_filling_a_private_path() {
+    fn path_position(term: &mut Pty, rows: u16, cols: u16) -> (u16, u16) {
+        let start = term.mark;
+        term.resize(rows, cols);
+        term.wait("path-b.txt");
+        term.wait("Click / wheel");
+        term.wait("\x1b[?25l");
+        let frame = String::from_utf8_lossy(&term.bytes[start..term.mark]);
+        control_position(&frame, rows, cols, "path-b.txt")
+    }
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let args: &[&str] = if mini {
+            &["mini", "--scrollback", "--replay-limit", "8"]
+        } else {
+            &["tui"]
+        };
+        let cmd = Pty::fixture_command(path, "http://127.0.0.1:1", args, None, None, None, None);
+        for file in ["path-a.txt", "path-b.txt", "path-c.txt"] {
+            std::fs::write(path.join("project").join(file), "private_file_body").unwrap();
+        }
+        let paths =
+            ConfigPaths::from_roots(path.join("config"), path.join("data"), path.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let owner = db.list_sessions().unwrap().pop().unwrap();
+        let before = db.load_messages(owner.id).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        term.wait(if mini { "Type to edit" } else { "\x1b[?25h" });
+        term.send(b"@");
+        term.wait("path-b.txt");
+        term.wait("\x1b[?25l");
+        let (x, y) = path_position(&mut term, 32, 114);
+        let mark = term.mark;
+        term.send(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m\r").as_bytes());
+        term.wait("path-b.txt");
+        term.wait("\x1b[?25l");
+        let (new_x, new_y) = path_position(&mut term, 34, 122);
+        assert_eq!((new_x, new_y), (x, y + 2));
+        let frame = String::from_utf8_lossy(&term.bytes[mark..term.mark]);
+        assert!(painted_row(&frame, new_y).contains("▸ path-b.txt"));
+        if mini {
+            assert_eq!(painted_row(&frame, 33), "› @");
+        } else {
+            assert!(painted_row(&frame, 32).starts_with("│@ "));
+        }
+        term.send(if mini { b"\t" } else { b"\r" });
+        term.wait_for_draft_frame("path-b.txt");
+        let mark = term.mark;
+        term.resize(36, 120);
+        term.wait_for_draft_frame("path-b.txt");
+        let frame = String::from_utf8_lossy(&term.bytes[mark..term.mark]);
+        assert!(!frame.contains("Click / wheel"));
+        assert!(!frame.contains("path-a.txt"));
+        term.shutdown();
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("private_file_body"));
+        let public = Pty::primary(&term.bytes);
+        for text in [
+            "private_question",
+            "path-a.txt",
+            "path-b.txt",
+            "path-c.txt",
+            "Click / wheel",
+            "completion open",
+        ] {
+            assert!(!public.contains(text), "{text}");
+        }
+        assert_eq!(db.load_messages(owner.id).unwrap(), before);
+    }
+}
+
 #[test]
 fn terminal_slash_click_selects_only_and_buffered_enter_never_opens_the_highlight() {
     // A completion popup deliberately hides the caret. Wait for its
     // complete footer and cursor command, even if a PTY read splits them.
-    fn painted_row(frame: &str, y: u16) -> String {
-        let start = format!("\x1b[{y};1H");
-        let (_, line) = frame.rsplit_once(&start).unwrap();
-        let mut parts = line.split("\x1b[");
-        let mut text = parts.next().unwrap().to_owned();
-        for part in parts {
-            let end = part.find(|ch: char| ('@'..='~').contains(&ch)).unwrap();
-            if part.as_bytes()[end] != b'm' {
-                break;
-            }
-            text.push_str(&part[end + 1..]);
-        }
-        text.trim_end().to_owned()
-    }
     fn help_position(term: &mut Pty, rows: u16, cols: u16) -> (u16, u16) {
         let start = term.mark;
         term.resize(rows, cols);
@@ -9318,6 +9391,43 @@ fn terminal_native_paste_refuses_ssh_and_keeps_pasted_image_commands_private() {
             "unavailable over SSH",
         ] {
             assert!(!public.contains(private), "mini={mini} leaked {private}");
+        }
+    }
+}
+
+#[test]
+fn terminal_release_highlights_are_offline_and_transient_in_both_layouts() {
+    for mini in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let args: &[&str] = if mini {
+            &["mini", "--scrollback", "--replay-limit", "1"]
+        } else {
+            &["tui"]
+        };
+        let command =
+            Pty::fixture_command(root, "http://127.0.0.1:1", args, None, None, None, None);
+        let mut term = Pty::attach(command, false);
+        term.wait("RECENT_REPLY");
+        term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let id = db.list_sessions().unwrap().pop().unwrap().id;
+        let before = db.load_messages(id).unwrap();
+        term.send(b"/highlights\r");
+        if mini {
+            term.wait(ENTER);
+        }
+        term.wait("What's new");
+        term.wait("Esc close");
+        term.send(b"\r");
+        term.wait(if mini { LEAVE } else { "\x1b[?25h" });
+        term.shutdown();
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        let history = Pty::primary(&term.bytes);
+        for text in ["What's new", "/highlights", KEY] {
+            assert!(!history.contains(text), "mini={mini} exposed {text}");
         }
     }
 }

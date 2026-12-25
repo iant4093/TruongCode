@@ -130,7 +130,7 @@ impl Preview<'_> {
 }
 
 impl Composer {
-    pub(in crate::tui) fn plain_queue_input(&self) -> bool {
+    fn plain_origin(&self) -> bool {
         self.reference_origin()
             && !self.edit.private
             && !self.edit.external_input
@@ -138,8 +138,25 @@ impl Composer {
             && !self.marks.memory_only
             && !self.marks.native_command
             && !self.marks.no_queue_merge
-            && self.marks.entries.is_empty()
             && self.selection().is_none()
+    }
+    pub(in crate::tui) fn plain_queue_input(&self) -> bool {
+        self.plain_origin() && self.marks.entries.is_empty()
+    }
+
+    /// Earlier plain filename tokens may remain in the draft when choosing
+    /// another. A click cannot replace an existing mark or any protected text.
+    pub(in crate::tui) fn path_pointer_origin(&self, start: usize) -> bool {
+        self.plain_origin()
+            && self.marks.entries.iter().all(|mark| {
+                matches!(
+                    mark.kind,
+                    Kind::File {
+                        included: false,
+                        ..
+                    }
+                ) && (mark.span.end <= start || mark.span.start >= self.cursor)
+            })
     }
 
     pub(in crate::tui) fn insert_paste(&mut self, text: &str) {

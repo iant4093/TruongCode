@@ -328,6 +328,10 @@ impl AppState {
                 self.open_usage_history();
                 return Some(Vec::new());
             }
+            "highlights" => {
+                self.open_highlights(true);
+                return Some(Vec::new());
+            }
             "stats" => return Some(self.open_stats(args.trim(), true)),
             "mcps" => return Some(self.request_mcp(args.trim(), true)),
             "debug" => return Some(self.open_debug(args.trim(), true)),

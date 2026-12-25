@@ -519,7 +519,7 @@ pub(crate) struct Host {
     question_screen: QuestionScreen,
     background_pointer: Option<Box<BackgroundPointer>>,
     queue_pointer: Option<Box<QueuePointer>>,
-    slash_pointer: slash_pointer::Pointer,
+    completion_pointer: slash_pointer::Pointer,
     /// T101: broker lifecycle events consumed by the event loop (asked /
     /// resolved) so the ask-user overlay follows the waiting tool exactly.
     question_rx: mpsc::UnboundedReceiver<QuestionEvent>,
@@ -871,7 +871,7 @@ impl Host {
             question_screen: QuestionScreen::default(),
             background_pointer: None,
             queue_pointer: None,
-            slash_pointer: Default::default(),
+            completion_pointer: Default::default(),
             question_rx,
             secrets,
             secret_store,
@@ -1076,7 +1076,7 @@ impl Host {
     /// The normal key handlers still own that input, including immediate
     /// cancellation. The next stage (or page) must earn its own fresh key.
     fn awaiting_confirmation_frame(&self) -> bool {
-        if self.slash_pointer.waiting
+        if self.completion_pointer.waiting
             || self.state.history_barrier
             || self.state.clipboard_barrier
             || self.state.current_saved_search().is_some_and(|menu| {
@@ -1241,8 +1241,8 @@ impl Host {
                     self.background_pointer = None;
                     self.queue_pointer = None;
                     self.state.queue_labels = Default::default();
-                    self.state.slash_labels = None;
-                    self.slash_pointer = Default::default();
+                    self.state.completion_labels = None;
+                    self.completion_pointer = Default::default();
                     self.state.latest_pointer = None;
                     self.state.tool_pointer = None;
                     self.state.tab_mention = None;
@@ -1287,7 +1287,7 @@ impl Host {
                         .map_err(TuiError::Io)?;
                     self.paint_background_hint(completed.area.as_size());
                     self.paint_queue_labels(completed.area.as_size());
-                    self.paint_slash(completed.area.as_size());
+                    self.paint_completions(completed.area.as_size());
                     self.question_screen
                         .painted(completed.area.as_size(), &self.state);
                     self.request_session_image();
@@ -1354,11 +1354,11 @@ impl Host {
                     match maybe_input {
                         Some(Ok(event)) => {
                             bell.input(&event);
-                            if matches!(self.state.overlay,Overlay::Slash{..})
+                            if self.state.overlay.is_completion()
                                 && matches!(event, Event::Mouse(_) | Event::Key(crossterm::event::KeyEvent{code:crossterm::event::KeyCode::Enter|crossterm::event::KeyCode::Tab,..}))
-                                && self.slash_pointer.screen_changed(terminal.size()?)
+                                && self.completion_pointer.screen_changed(terminal.size()?)
                             {
-                                self.slash_pointer.invalidate();
+                                self.completion_pointer.invalidate();
                                 dirty=true;
                                 continue;
                             }
@@ -1433,7 +1433,7 @@ impl Host {
                                         self.background_pointer=None;
                                         self.queue_pointer=None;
                                         self.state.latest_pointer=None;
-                                self.slash_pointer.invalidate();
+                                self.completion_pointer.invalidate();
                                         self.state.tool_pointer=None;
                                         self.state.tab_pointer.clear();
                                         self.state.scrollbar_input = None;
@@ -1446,7 +1446,7 @@ impl Host {
                                 self.background_pointer=None;
                                 self.queue_pointer=None;
                                 self.state.latest_pointer=None;
-                                self.slash_pointer.invalidate();
+                                self.completion_pointer.invalidate();
                                 self.state.tool_pointer=None;
                                 self.state.tab_pointer.clear();
                                 self.state.scrollbar_input = None;
@@ -1459,7 +1459,7 @@ impl Host {
                                 self.background_pointer=None;
                                 self.queue_pointer=None;
                                 self.state.latest_pointer=None;
-                                self.slash_pointer.invalidate();
+                                self.completion_pointer.invalidate();
                                 self.state.tool_pointer=None;
                                 self.state.scrollbar_input = None;
                                 dirty = true;
@@ -1874,12 +1874,12 @@ impl Host {
         // selection) breaks a background gesture, even between frames.
         let background = self.background_pointer.take();
         let queue = self.queue_pointer.take();
-        let slash_press = self.slash_pointer.take_press();
+        let completion_press = self.completion_pointer.take_press();
         if matches!(
             event,
             Event::Resize(_, _) | Event::Paste(_) | Event::FocusLost | Event::FocusGained
         ) {
-            self.slash_pointer.invalidate();
+            self.completion_pointer.invalidate();
         }
         let latest_press = self
             .state
@@ -2063,7 +2063,7 @@ impl Host {
         }
         match event {
             Event::Key(mut key) => {
-                if self.slash_key(&mut key) {
+                if self.completion_key(&mut key) {
                     return true;
                 }
                 // The user can navigate before the first draw, but only a
@@ -2287,7 +2287,7 @@ impl Host {
                     || self.terminal_action.is_some()
                     || self.state.session_id != Some(self.session_id)
                     || self.state.workspace_root != self.runtime.workspace_root;
-                if !blocked && !selected && self.slash_mouse(mouse, slash_press) {
+                if !blocked && !selected && self.completion_mouse(mouse, completion_press) {
                     self.state.tab_pointer.clear();
                     self.state.scrollbar_input = None;
                     return true;
@@ -2505,6 +2505,11 @@ impl Host {
         }
         if matches!(effect, Effect::Lineage { .. })
             && !matches!(self.state.overlay, Overlay::None | Overlay::Lineage(_))
+        {
+            return;
+        }
+        if matches!(self.state.overlay, Overlay::Highlights(_))
+            && !matches!(effect, Effect::Quit | Effect::CancelTurn)
         {
             return;
         }
@@ -3928,6 +3933,7 @@ impl Host {
                     | Overlay::ToolOutput(_)
                     | Overlay::Diagnostics(_)
                     | Overlay::Todos(_)
+                    | Overlay::Highlights(_)
                     | Overlay::Stats(_)
                     | Overlay::Debug(_)
                     | Overlay::Lineage(_)
@@ -5858,6 +5864,7 @@ mod tests {
     mod export;
     mod fast_mode;
     mod favorites;
+    mod file_pointer;
     mod file_search;
     mod folded_prompts;
     mod fork_picker;

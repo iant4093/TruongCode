@@ -1,5 +1,6 @@
 //! Independent, session-bound chat windows. No plugin grants, transcript selectors,
 //! global event subscriptions or arbitrary window label parameters are exposed.
+mod close;
 mod history;
 mod registry;
 pub(crate) use registry::Bridge;
@@ -217,7 +218,7 @@ async fn show<R: Runtime>(
 async fn read<R: Runtime>(
     window: WebviewWindow<R>,
     state: State<'_, Arc<AppRuntime>>,
-    updates: Option<Channel<()>>,
+    updates: Option<Channel<Option<Uuid>>>,
 ) -> Result<Snapshot, String> {
     let bridge = window.state::<Bridge>();
     let reading = bridge.read(window.label(), updates)?;
@@ -232,7 +233,7 @@ async fn read<R: Runtime>(
 pub(crate) async fn subscribe_chat_window<R: Runtime>(
     window: WebviewWindow<R>,
     state: State<'_, Arc<AppRuntime>>,
-    updates: Channel<()>,
+    updates: Channel<Option<Uuid>>,
 ) -> Result<Snapshot, String> {
     read(window, state, Some(updates)).await
 }
@@ -285,6 +286,7 @@ pub(crate) async fn chat_window_prompt<R: Runtime>(
 pub(crate) enum Control {
     Local(settings_window::Control),
     Workbench(Workbench),
+    Close(close::Reply),
 }
 
 #[derive(Deserialize)]
@@ -302,6 +304,7 @@ pub(crate) async fn chat_window_control<R: Runtime>(
         return Err(UNAVAILABLE.into());
     }
     match control {
+        Control::Close(reply) => close::answer(&window, reply),
         Control::Local(action) => {
             settings_window::control_window(window, action).map_err(|_| UNAVAILABLE.into())
         }
@@ -316,6 +319,15 @@ pub(crate) fn observe<R: Runtime>(app: &AppHandle<R>, event: &AgentEvent) {
     if let Some(bridge) = app.try_state::<Bridge>() {
         bridge.observe(event);
     }
+}
+
+// The non-running mock runtime otherwise destroys both close and destroy
+// directly, without the operating system's CloseRequested callback.
+#[cfg(test)]
+pub(crate) fn request_close<R: Runtime>(window: &WebviewWindow<R>) {
+    let mut prevented = false;
+    close::request(window, || prevented = true);
+    assert!(prevented);
 }
 
 pub(crate) fn refresh<R: Runtime>(app: &AppHandle<R>, id: Uuid) {

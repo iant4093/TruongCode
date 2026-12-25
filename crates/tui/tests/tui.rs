@@ -918,6 +918,8 @@ fn slash_palette_lists_builtins_filters_and_runs_each_command() {
             "/fork",
             "/review",
             "Review the pending diff",
+            "/highlights",
+            "What's new in this version",
         ],
         "slash popup",
     );

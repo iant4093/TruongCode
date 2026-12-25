@@ -125,6 +125,7 @@ async fn missing_reference_stat_requires_exact_project_and_genuine_absence() {
         "present.rs",
         "src",
         "present.rs/x.rs",
+        "present.rs/subfolder/missing.rs",
         "../secret.rs",
         ".git/config",
         "a/.env",

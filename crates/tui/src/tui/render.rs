@@ -30,7 +30,7 @@ use opencode_core::permission::engine::requires_one_time_consent;
 use opencode_core::permission::{PermissionAction, PermissionDecision, PermissionRequest};
 use opencode_core::todo::TodoStatus;
 
-use super::app::slash_pointer::Labels as SlashLabels;
+use super::app::slash_pointer::Labels as CompletionLabels;
 use crate::tui::clipboard::selection::Projection as TextProjection;
 use crate::tui::completions::{BuiltinCommand, FileMatch, MAX_COMPLETION_ITEMS};
 use crate::tui::display::Setting;
@@ -62,6 +62,7 @@ mod export;
 mod file_paths;
 mod fork;
 mod goal;
+mod highlights;
 pub(super) mod jobs;
 mod mcp;
 mod mcp_prompt;
@@ -141,7 +142,7 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     state.enable_question_tabs();
     state.queue_labels = Default::default();
     state.background_hint = None;
-    state.slash_labels = None;
+    state.completion_labels = None;
     let prior_latest = state.latest_pointer.take();
     let prior_question = state.question_page.take();
     let prior_pointer = std::mem::take(&mut state.question_pointer);
@@ -430,6 +431,9 @@ fn draw_chat(
             form.visible = owner && credentials::fits(frame.area(), form);
         }
     }
+    if let Overlay::Highlights(menu) = &mut state.overlay {
+        highlights::layout(menu, area);
+    }
     if let Overlay::Stats(menu) = &mut state.overlay {
         if state.pending_permission.is_none()
             && state.pending_question.is_none()
@@ -688,7 +692,7 @@ fn draw_chat(
     state.bind_scrollbar(viewport.as_ref().and_then(|view| view.track));
     state.tab_pointer.bind(modals.tabs);
     state.queue_labels = modals.queue_labels;
-    state.slash_labels = modals.slash_labels;
+    state.completion_labels = modals.completion_labels;
     state.background_hint = modals.background_hint;
     state.permission_view = modals.permission;
     state.mark_tool_frame(modals.secret_visible);
@@ -781,7 +785,7 @@ struct ModalLayout {
     local_session: Option<uuid::Uuid>,
     saved_ready: bool,
     file_path: Option<FilePaint>,
-    slash_labels: Option<SlashLabels>,
+    completion_labels: Option<CompletionLabels>,
     navigation: Option<super::find::Selection>,
     tabs: Option<tab_strip::Projection>,
     queue_labels: super::queue::Labels,
@@ -822,7 +826,7 @@ fn draw_frame(
                 local_session: None,
                 saved_ready: false,
                 file_path: None,
-                slash_labels: None,
+                completion_labels: None,
                 tabs: None,
                 queue_labels: Default::default(),
                 latest: None,
@@ -932,7 +936,7 @@ fn draw_frame(
         );
     }
     let background_hint = render_footer(frame, footer_area, state, &theme);
-    let (file_path, slash_labels) =
+    let (file_path, completion_labels) =
         render_completion_popups(frame, area, composer_area, state, &theme);
     let mut modals = render_modal_overlays(frame, area, state, &theme, width);
     modals.steer_visible = state.restored_review().is_some()
@@ -941,7 +945,7 @@ fn draw_frame(
         && footer_area.height > 0
         && footer_area.width >= 16;
     modals.file_path = file_path;
-    modals.slash_labels = slash_labels;
+    modals.completion_labels = completion_labels;
     if let Some(find) = preview {
         modals.navigation = Some(find.selection);
     }
@@ -2895,7 +2899,10 @@ fn footer_with_hint(
             add_key_hint(&mut spans, "Esc", "close", theme);
         }
         Overlay::Files {
-            query, selected, ..
+            query,
+            selected,
+            matches,
+            token_start,
         } if state.file_menu.directory => {
             add_key_hint(&mut spans, "↑ ↓", "select", theme);
             if query.is_empty() && state.file_menu.is_recent(*selected) {
@@ -2909,12 +2916,18 @@ fn footer_with_hint(
             };
             add_key_hint(&mut spans, "Enter", action, theme);
             add_key_hint(&mut spans, "Esc", "close", theme);
+            if state.view.mouse_capture
+                && !matches.is_empty()
+                && state.path_pointer_origin(*token_start)
+            {
+                add_key_hint(&mut spans, "Click / wheel", "select", theme);
+            }
         }
         Overlay::Files {
             query,
             selected,
             matches,
-            ..
+            token_start,
         } => {
             add_key_hint(&mut spans, "↑ ↓", "select", theme);
             let row = matches.get(*selected);
@@ -2941,6 +2954,12 @@ fn footer_with_hint(
             add_key_hint(&mut spans, "Esc", "close", theme);
             if !ranged && folder.is_none() {
                 add_key_hint(&mut spans, "#2-8", "choose lines", theme);
+            }
+            if state.view.mouse_capture
+                && !matches.is_empty()
+                && state.path_pointer_origin(*token_start)
+            {
+                add_key_hint(&mut spans, "Click / wheel", "select", theme);
             }
         }
         Overlay::Fork(menu) => {
@@ -3152,6 +3171,10 @@ fn footer_with_hint(
             add_key_hint(&mut spans, "↑↓", "select", theme);
             add_key_hint(&mut spans, "Enter", "open chat", theme);
             add_key_hint(&mut spans, "Esc", "back", theme);
+        }
+        Overlay::Highlights(_) => {
+            add_key_hint(&mut spans, "↑↓", "scroll", theme);
+            add_key_hint(&mut spans, "Esc", "close", theme);
         }
         Overlay::ToolOutput(_) | Overlay::UsageHistory(_) => {
             add_key_hint(&mut spans, "↑↓", "step", theme);
@@ -3573,7 +3596,7 @@ fn render_completion_popups(
     composer_area: Rect,
     state: &AppState,
     theme: &Theme,
-) -> (Option<FilePaint>, Option<SlashLabels>) {
+) -> (Option<FilePaint>, Option<CompletionLabels>) {
     let chrome = PopupChrome {
         area,
         composer_area,
@@ -3595,10 +3618,8 @@ fn render_completion_popups(
             matches,
             ..
         } if state.prompt_available() => {
-            return (
-                render_file_popup(frame, chrome, state, query, *selected, matches, theme),
-                None,
-            );
+            return render_file_popup(frame, chrome, state, query, *selected, matches, theme)
+                .map_or((None, None), |(paint, labels)| (Some(paint), labels));
         }
         _ => {}
     }
@@ -3658,7 +3679,7 @@ fn render_slash_popup(
     selected: usize,
     matches: &[usize],
     theme: &Theme,
-) -> Option<SlashLabels> {
+) -> Option<CompletionLabels> {
     let PopupChrome {
         area,
         composer_area,
@@ -3681,14 +3702,20 @@ fn render_slash_popup(
         format!(" /{query} ")
     };
     frame.render_widget(Clear, rect);
-    let block = popup_block(title, theme);
+    let mut block = popup_block(title, theme);
+    // At the one-row boundary the composer already supplies a divider.
+    // Share it so the last command stays visible and clickable, including
+    // when a project command replaces a built-in at the end of the list.
+    if rect.bottom() == composer_area.y && desired_height == rect.height.saturating_add(1) {
+        block = block.borders(Borders::TOP | Borders::LEFT | Borders::RIGHT);
+    }
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     if inner.width == 0 || inner.height == 0 {
         return None;
     }
     let mut labels =
-        (state.view.mouse_capture && state.prompt_available()).then(|| SlashLabels::new(rect));
+        (state.view.mouse_capture && state.prompt_available()).then(|| CompletionLabels::new(rect));
     let total_width = usize::from(inner.width);
     let inner_height = usize::from(inner.height);
     if matches.is_empty() {
@@ -3798,7 +3825,7 @@ fn render_file_popup(
     selected: usize,
     matches: &[FileMatch],
     theme: &Theme,
-) -> Option<FilePaint> {
+) -> Option<(FilePaint, Option<CompletionLabels>)> {
     let PopupChrome {
         area,
         composer_area,
@@ -3968,10 +3995,49 @@ fn render_file_popup(
             .map(|line| line.style(Style::new().fg(theme.accent))),
     );
     frame.render_widget(Paragraph::new(Text::from(lines)), inner);
-    Some(FilePaint {
-        preview: paths.page,
-        recent: (recent && inner_height > 0).then_some(confirm),
-    })
+    let labels = state.view.mouse_capture.then(|| {
+        let mut labels = CompletionLabels::new(rect);
+        let window = visible_window(selected, matches.len(), inner_height);
+        for (position, file) in matches.iter().enumerate().skip(window).take(inner_height) {
+            let row = Rect::new(
+                inner.x,
+                inner.y + (position - window) as u16,
+                inner.width,
+                1,
+            );
+            let shown = &paths.labels[position];
+            if !shown.is_empty() && painted_path(frame, row, shown) {
+                labels.add_path(row, position, &file.path, *shown == file.path);
+            }
+        }
+        labels
+    });
+    Some((
+        FilePaint {
+            preview: paths.page,
+            recent: (recent && inner_height > 0).then_some(confirm),
+        },
+        labels,
+    ))
+}
+
+/// Check the actual cells after layout and grapheme rendering. Preview
+/// lines and names clipped by the terminal itself are never targets.
+fn painted_path(frame: &mut Frame, row: Rect, mut path: &str) -> bool {
+    let buf = frame.buffer_mut();
+    let mut x = row.x.saturating_add(2);
+    while !path.is_empty() && x < row.right() {
+        let cell = buf[(x, row.y)].symbol();
+        if cell.is_empty() {
+            return false;
+        }
+        let Some(rest) = path.strip_prefix(cell) else {
+            return false;
+        };
+        path = rest;
+        x = x.saturating_add(Span::raw(cell).width().max(1) as u16);
+    }
+    path.is_empty() && x <= row.right()
 }
 
 fn highlighted_path(
@@ -4185,6 +4251,7 @@ fn render_modal_overlays(
         Overlay::Workers(menu) => workers::draw(frame, area, menu, theme),
         Overlay::ToolOutput(_) => {}
         Overlay::UsageHistory(menu) => usage::draw(frame, area, menu, state, theme),
+        Overlay::Highlights(menu) => highlights::draw(frame, area, menu, theme),
         Overlay::Stats(menu) => {
             stats::draw(frame, menu, theme);
         }
@@ -4283,7 +4350,7 @@ fn render_modal_overlays(
         local_session,
         saved_ready,
         file_path: None,
-        slash_labels: None,
+        completion_labels: None,
         navigation,
         tabs: None,
         queue_labels: Default::default(),
@@ -6087,17 +6154,25 @@ fn append_help_rows(
 ) {
     let mut second_column = false;
     for line in rows {
-        if second_column && line.width() <= inner_width / 2 {
+        let right = line.width();
+        if second_column {
             if let Some(previous) = content.last_mut() {
-                previous
-                    .spans
-                    .push(Span::raw(" ".repeat(inner_width / 2 - previous.width())));
-                previous.spans.extend(line.spans);
-                second_column = false;
-                continue;
+                let left = previous.width();
+                // Keep the normal center alignment, but allow the gutter
+                // to move a little when two unequal labels fit on one line.
+                let middle = inner_width / 2;
+                let start = (left + 2).max(middle.saturating_sub(6));
+                let end = inner_width.saturating_sub(right).min(middle + 6);
+                if start <= end {
+                    let gap = middle.clamp(start, end) - left;
+                    previous.spans.push(Span::raw(" ".repeat(gap)));
+                    previous.spans.extend(line.spans);
+                    second_column = false;
+                    continue;
+                }
             }
         }
-        second_column = line.width() + 2 <= inner_width / 2;
+        second_column = right + 2 <= inner_width / 2 + 6;
         content.push(line);
     }
 }

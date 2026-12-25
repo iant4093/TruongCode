@@ -101,7 +101,8 @@ struct Image {
 // ancestor that still exists must pass the regular viewer's visibility rules.
 pub(in crate::app) fn visible_target(root: &Path, path: &str, allow_missing: bool) -> Option<()> {
     let mut current = root.to_owned();
-    for part in path.split('/') {
+    let mut parts = path.split('/').peekable();
+    while let Some(part) = parts.next() {
         current.push(part);
         let meta = match current.symlink_metadata() {
             Ok(meta) => meta,
@@ -110,7 +111,14 @@ pub(in crate::app) fn visible_target(root: &Path, path: &str, allow_missing: boo
             }
             Err(_) => return None,
         };
-        if !meta.is_dir() && !meta.is_file() {
+        // Windows may report NotFound for a path beneath a regular file.
+        // Check each existing parent before interpreting a missing suffix.
+        let expected_type = if parts.peek().is_some() {
+            meta.is_dir()
+        } else {
+            meta.is_file()
+        };
+        if !expected_type {
             return None;
         }
         #[cfg(target_os = "macos")]

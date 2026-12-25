@@ -22,14 +22,14 @@ fn draw(host: &mut Host, width: u16, height: u16) -> String {
         .collect()
 }
 
-fn paths(host: &Host) -> Vec<&str> {
+pub(super) fn paths(host: &Host) -> Vec<&str> {
     let Overlay::Files { matches, .. } = &host.state.overlay else {
         panic!("expected file popup")
     };
     matches.iter().map(|row| row.path.as_str()).collect()
 }
 
-fn selected_path(host: &Host) -> &str {
+pub(super) fn selected_path(host: &Host) -> &str {
     let Overlay::Files {
         selected, matches, ..
     } = &host.state.overlay
@@ -44,7 +44,7 @@ async fn key(host: &mut Host, code: KeyCode) {
         .await;
 }
 
-async fn type_query(host: &mut Host, text: &str) {
+pub(super) async fn type_query(host: &mut Host, text: &str) {
     for ch in text.chars() {
         key(host, KeyCode::Char(ch)).await;
     }
@@ -57,7 +57,7 @@ fn query(host: &mut Host, text: &str) -> Uuid {
     host.file_index.active().unwrap().0
 }
 
-async fn finish(host: &mut Host) {
+pub(super) async fn finish(host: &mut Host) {
     tokio::time::timeout(Duration::from_secs(10), async {
         while host.file_index.active().is_some() {
             let message = host.bg_rx.recv().await.unwrap();

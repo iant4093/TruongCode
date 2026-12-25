@@ -283,6 +283,27 @@ async fn detached_chat_notices_are_content_free_coalesced_and_limited_to_the_own
     )
     .is_err());
     assert_eq!(read()["send_token"], new["send_token"]);
+    chat_window::request_close(&child);
+    let (label, channel, raw) = receive();
+    assert_eq!((label.as_str(), channel), (child.label(), 24));
+    let ticket = serde_json::from_str::<Uuid>(&raw).unwrap();
+    assert!(invoke_ipc(
+        &child,
+        "chat_window_prompt",
+        json!({
+            "token":new["send_token"], "text":"raced the close request"
+        })
+    )
+    .is_err());
+    invoke_ipc(
+        &child,
+        "chat_window_control",
+        json!({
+            "control":{"request":ticket,"choice":"keep"}
+        }),
+    )
+    .unwrap();
+    assert_eq!(read()["send_token"], new["send_token"]);
     assert_eq!(provider.request_count(), 0);
     let msg = Uuid::new_v4();
     let delta = |owner, text: &str| {

@@ -253,6 +253,17 @@ impl Host {
         }
     }
 
+    /// Mouse navigation has no read authority. The existing file picker
+    /// still checks the live session, policy and filesystem on acceptance.
+    pub(super) fn file_pointer_current(&self) -> bool {
+        self.file_index.active.is_none()
+            && Arc::ptr_eq(
+                &self.file_index.policy,
+                &self.runner.config().permission_requester,
+            )
+            && self.runner.mode() == self.state.mode
+    }
+
     fn file_owner(&self, target: &Target) -> bool {
         if self.state.file_target().as_ref() != Some(target)
             || !Arc::ptr_eq(

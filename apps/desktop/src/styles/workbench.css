@@ -34608,6 +34608,16 @@ button.turn-document:focus-visible { outline: 2px solid var(--text-secondary); }
   color: var(--text-primary);
 }
 
+.chat-window-close {
+  margin: auto;
+  color: var(--text-primary);
+  width: min(400px, calc(100% - 24px));
+  max-height: calc(100% - 24px);
+  overflow: auto;
+}
+.chat-window-close::backdrop { background: rgb(0 0 0 / 65%); }
+.chat-window-close .confirm-actions { flex-wrap: wrap; }
+
 .chat-window .display-titlebar h1,
 .chat-window-model {
   min-width: 0;

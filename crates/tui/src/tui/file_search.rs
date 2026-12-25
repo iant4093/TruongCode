@@ -396,6 +396,67 @@ impl AppState {
         Some((start, query))
     }
 
+    pub(super) fn path_pointer_origin(&self, start: usize) -> bool {
+        if !self.composer.path_pointer_origin(start) {
+            return false;
+        }
+        let chars = self.composer.chars();
+        if chars.first() != Some(&'/') {
+            return true;
+        }
+        let verb: String = chars
+            .iter()
+            .copied()
+            .take_while(|ch| !ch.is_whitespace())
+            .take("/reference".len() + 1)
+            .collect();
+        !(verb.eq_ignore_ascii_case("/cd") || super::excerpt::command(&verb))
+            || self.path_command_id().is_some()
+    }
+
+    /// Bind a row gesture to the exact published scan, never to a cached
+    /// seed, hidden result or pending authorization. Retain no path text.
+    pub(super) fn pointer_file_stamp(&self) -> Option<u64> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
+        let menu = &self.file_menu;
+        if !menu.guarded
+            || menu.needs_frame
+            || menu.pick.is_some()
+            || !matches!(menu.status, Status::Ready | Status::Partial)
+            || self.composer.chars().len() > super::excerpt::DRAFT_LIMIT
+        {
+            return None;
+        }
+        let target = self.file_target()?;
+        let current = if target.directory {
+            menu.location.as_ref().map(|(owner, _)| owner)
+        } else {
+            menu.row_owner.as_deref()
+        };
+        if current != Some(&target)
+            || !self.path_pointer_origin(target.start)
+            || (!target.directory
+                && self
+                    .composer
+                    .chars()
+                    .get(target.cursor)
+                    .is_some_and(|c| !c.is_whitespace()))
+        {
+            return None;
+        }
+        let mut stamp = DefaultHasher::new();
+        menu.generation.hash(&mut stamp);
+        std::mem::discriminant(&menu.status).hash(&mut stamp);
+        self.path_command_id().hash(&mut stamp);
+        target.directory.hash(&mut stamp);
+        target.start.hash(&mut stamp);
+        target.cursor.hash(&mut stamp);
+        target.folder.hash(&mut stamp);
+        self.composer.chars().hash(&mut stamp);
+        Some(stamp.finish())
+    }
+
     pub(super) fn file_target(&self) -> Option<Target> {
         let Overlay::Files {
             token_start, query, ..

@@ -141,15 +141,17 @@ export function watchChatWindow(
   identity: { current: ChatIdentity | null },
   deliver: (snapshot: ChatWindowSnapshot | null, fresh: boolean) => void,
   suspend: () => void,
+  close?: (request: string) => void,
 ) {
   let active = true;
+  let disposed = false;
   let reading = false;
   let dirty = false;
   let delayed: number | undefined;
   let busy: number | undefined;
   let timeout: number | undefined;
 
-  function stop() {
+  function stopReading() {
     active = false;
     window.clearTimeout(delayed);
     window.clearTimeout(busy);
@@ -159,8 +161,19 @@ export function watchChatWindow(
 
   function unavailable() {
     if (!active) return;
-    stop();
+    stopReading();
     deliver(null, false);
+  }
+
+  // Read errors must not orphan a draft. The native subscription can
+  // still review a close until a retry or unmount actually replaces it.
+  function receive(notice: unknown) {
+    if (disposed) return;
+    if (notice === null) return schedule();
+    if (close && uuid(notice) && notice[14] === '4' && /[89ab]/.test(notice[19]!)) {
+      return close(notice);
+    }
+    unavailable();
   }
 
   function schedule() {
@@ -187,7 +200,7 @@ export function watchChatWindow(
     timeout = window.setTimeout(unavailable, READ_TIMEOUT);
     try {
       const result = initial
-        ? await subscribeChatWindow((notice) => notice === null ? schedule() : unavailable())
+        ? await subscribeChatWindow(receive)
         : await readChatWindow();
       if (!active) return;
       window.clearTimeout(timeout);
@@ -209,7 +222,7 @@ export function watchChatWindow(
     window.addEventListener('focus', refresh);
     void read(true);
   });
-  return { stop, refresh };
+  return { stop: () => { disposed = true; stopReading(); }, refresh };
 }
 
 export const FIND_LIMIT = 500;

@@ -121,6 +121,7 @@ impl Row {
             Status => ("Show usage and status", "Session", ""),
             Lineage => ("Fork source and direct copies", "Session", ""),
             Stats => ("Workspace usage statistics", "Workspace", ""),
+            Highlights => ("What's new in this version", "System", ""),
             Debug => ("View debug info", "System", ""),
             View => ("Display and input settings", "System", "F3"),
             Help => ("Keyboard shortcuts, help and docs", "System", "F1"),
@@ -268,6 +269,7 @@ impl Row {
                             | Jobs
                             | Status
                             | Stats
+                            | Highlights
                             | Debug
                     )
             )
@@ -302,6 +304,7 @@ impl Row {
                             | Child
                             | Status
                             | Stats
+                            | Highlights
                             | Debug
                     )
             )
@@ -336,7 +339,7 @@ impl Row {
             {
                 return Some("Commands changed. Reopen the palette.");
             }
-            Action::Native(Todos) if self.command.is_empty() => {}
+            Action::Native(Todos | Highlights) if self.command.is_empty() => {}
             Action::Native(expected)
                 if !state
                     .commands
@@ -553,6 +556,16 @@ impl AppState {
             "Workspace",
             "",
         ));
+        // An existing project command can keep the slash name.
+        if !self
+            .commands
+            .iter()
+            .any(|entry| entry.is_builtin() && entry.name == "highlights")
+        {
+            let mut notes = Row::native(Builtin::Highlights);
+            notes.command.clear();
+            add(notes);
+        }
         // Project commands may own /todos. Keep the native task view reachable.
         if !self.native_todos() {
             let mut tasks = Row::native(Builtin::Todos);
@@ -868,6 +881,7 @@ impl AppState {
                 Model => self.open_models(),
                 Agent => self.open_agents(),
                 Help => self.open_help(),
+                Highlights => self.open_highlights(false),
                 View => self.open_view(),
                 Find | Timeline => self.open_navigation(native == Timeline, ""),
                 Diagnostics => self.open_diagnostics("", false),

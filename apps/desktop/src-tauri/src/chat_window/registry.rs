@@ -1,8 +1,9 @@
-//! Per-window ownership. Channels only signal a dirty snapshot, so even a late
-//! notification cannot deliver content to a closed or replaced webview.
+//! Per-window ownership. Only dirty signals and single-use close challenges
+//! leave on a channel, never the draft or any session content.
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, MutexGuard, Weak},
+    time::Instant,
 };
 
 use opencode_core::AgentEvent;
@@ -10,7 +11,10 @@ use opencode_storage::repository::ChatWindowMessage;
 use tauri::ipc::Channel;
 use uuid::Uuid;
 
-use super::{Owner, UNAVAILABLE};
+use super::{
+    close::{Choice, Pending, Request},
+    Owner, UNAVAILABLE,
+};
 use crate::{app::chat_window::Review, window_placement::Frame};
 
 const LIMIT: usize = 10;
@@ -23,7 +27,8 @@ pub(super) struct Reading {
 
 struct Entry {
     owner: Owner,
-    updates: Option<Channel<()>>,
+    updates: Option<Channel<Option<Uuid>>>,
+    pending: Option<Pending>,
     notified: bool,
     live: Option<ChatWindowMessage>,
     frame: Option<Frame>,
@@ -31,6 +36,15 @@ struct Entry {
     offer: Option<(Uuid, Review)>,
     lifetime: Arc<()>,
     sending: Weak<()>,
+}
+
+impl Entry {
+    fn retire(&mut self) {
+        self.pending = None;
+        self.closing = true;
+        self.lifetime = Arc::new(());
+        self.offer = None;
+    }
 }
 
 #[derive(Default)]
@@ -62,6 +76,7 @@ impl Bridge {
             Entry {
                 owner,
                 updates: None,
+                pending: None,
                 notified: false,
                 live: None,
                 frame: None,
@@ -88,10 +103,79 @@ impl Bridge {
             if let Some(entry) = all.get_mut(label) {
                 entry.frame = frame.or(entry.frame);
                 if closing {
-                    entry.closing = true;
-                    entry.lifetime = Arc::new(());
-                    entry.offer = None;
+                    entry.retire();
                 }
+            }
+        }
+    }
+
+    pub(super) fn request_close(&self, label: &str, now: Instant) -> Request {
+        let Ok(mut all) = self.entries() else {
+            return Request::Wait;
+        };
+        let Some(entry) = all.get_mut(label) else {
+            return Request::Allow;
+        };
+        if entry.closing {
+            return Request::Wait;
+        }
+        // The page cannot edit until the first subscription. Never hold
+        // the registry lock while notifying it or displaying a dialog.
+        let Some(channel) = &entry.updates else {
+            if entry.sending.upgrade().is_some() {
+                return Request::Wait;
+            }
+            entry.retire();
+            return Request::Allow;
+        };
+        Pending::request(&mut entry.pending, channel, now)
+    }
+
+    pub(super) fn fallback(&self, label: &str, request: Uuid) -> bool {
+        self.entries()
+            .ok()
+            .and_then(|mut all| {
+                all.get_mut(label)?
+                    .pending
+                    .as_mut()
+                    .map(|p| p.fallback(request))
+            })
+            .unwrap_or(false)
+    }
+
+    pub(super) fn answer_close(
+        &self,
+        label: &str,
+        request: Uuid,
+        choice: Choice,
+        native: bool,
+    ) -> Result<bool, String> {
+        let mut all = self.entries()?;
+        let entry = all.get_mut(label).ok_or(UNAVAILABLE)?;
+        let pending = entry
+            .pending
+            .as_mut()
+            .filter(|p| p.accepts(request, native))
+            .ok_or(UNAVAILABLE)?;
+        match choice {
+            Choice::Review => pending.review(),
+            Choice::Keep => entry.pending = None,
+            Choice::Discard => {
+                if entry.sending.upgrade().is_some() {
+                    entry.pending = None;
+                    return Err(UNAVAILABLE.into());
+                }
+                entry.retire();
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(super) fn failed_close(&self, label: &str) {
+        if let Ok(mut all) = self.entries() {
+            if let Some(entry) = all.get_mut(label) {
+                entry.closing = false;
             }
         }
     }
@@ -119,7 +203,7 @@ impl Bridge {
     pub(super) fn read(
         &self,
         label: &str,
-        updates: Option<Channel<()>>,
+        updates: Option<Channel<Option<Uuid>>>,
     ) -> Result<Reading, String> {
         let mut entries = self.entries()?;
         let entry = entries
@@ -128,6 +212,7 @@ impl Bridge {
             .ok_or(UNAVAILABLE)?;
         let old = updates.and_then(|channel| {
             // A reloaded webview must not inherit a prior page's challenge.
+            entry.pending = None;
             entry.offer = None;
             entry.lifetime = Arc::new(());
             entry.updates.replace(channel)
@@ -180,7 +265,7 @@ impl Bridge {
         let mut entries = self.entries()?;
         let entry = entries
             .get_mut(label)
-            .filter(|e| !e.closing && e.sending.upgrade().is_none())
+            .filter(|e| !e.closing && e.pending.is_none() && e.sending.upgrade().is_none())
             .ok_or(UNAVAILABLE)?;
         let (_, review) = entry
             .offer
@@ -248,7 +333,7 @@ impl Bridge {
         drop(entries);
         for channel in wake {
             // A dead channel is replaced on reload. Never send user data here.
-            let _ = channel.send(());
+            let _ = channel.send(None);
         }
     }
 }
@@ -256,6 +341,55 @@ impl Bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pending_send_blocks_discard_and_shutdown_revokes_the_entire_review() {
+        let bridge = Bridge::default();
+        let label = bridge
+            .insert(Owner {
+                id: Uuid::new_v4(),
+                workspace: "/sample".into(),
+                created_at: 9,
+            })
+            .unwrap();
+        let read = bridge.read(&label, Some(Channel::new(|_| Ok(())))).unwrap();
+        let lease = Arc::new(());
+        bridge.entries().unwrap().get_mut(&label).unwrap().sending = Arc::downgrade(&lease);
+        let ticket = || {
+            let Request::Ask(_, id) = bridge.request_close(&label, Instant::now()) else {
+                panic!()
+            };
+            id
+        };
+        let sending = ticket();
+        assert!(bridge
+            .answer_close(&label, sending, Choice::Discard, false)
+            .is_err());
+        assert!(read.lifetime.upgrade().is_some());
+        drop(lease);
+        assert!(bridge
+            .answer_close(&label, sending, Choice::Discard, false)
+            .is_err());
+        assert!(bridge
+            .answer_close(&label, ticket(), Choice::Discard, false)
+            .unwrap());
+        bridge.failed_close(&label);
+        assert!(bridge.read(&label, None).is_ok());
+        let fallback = ticket();
+        assert!(bridge.fallback(&label, fallback));
+        assert!(bridge
+            .answer_close(&label, fallback, Choice::Discard, false)
+            .is_err());
+        assert_eq!(bridge.clear(), vec![label.clone()]);
+        assert!(bridge
+            .answer_close(&label, fallback, Choice::Discard, true)
+            .is_err());
+        assert!(bridge.dismissed(&label).is_none());
+        assert!(matches!(
+            bridge.request_close(&label, Instant::now()),
+            Request::Allow
+        ));
+    }
 
     #[test]
     fn only_user_closed_windows_can_be_restored_and_reloaded_labels_cannot_read_old_state() {

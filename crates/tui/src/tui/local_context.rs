@@ -89,7 +89,7 @@ impl Intent {
         self.inline.is_none_or(|draft| draft.popup)
     }
 
-    pub(super) fn matches(self, state: &AppState) -> bool {
+    fn matches_text(self, state: &AppState) -> bool {
         state.composer.typed_context.as_ref().is_some_and(|typed| {
             typed.intent == self
                 && typed
@@ -98,6 +98,10 @@ impl Intent {
                     .eq(state.composer.chars().iter().copied())
         }) && state.session_id == Some(self.session)
             && state.transcript_epoch == self.epoch
+    }
+
+    pub(super) fn matches(self, state: &AppState) -> bool {
+        self.matches_text(state)
             && match self.inline {
                 None => state.composer.copy_origin(),
                 Some(draft) => {
@@ -298,6 +302,29 @@ impl AppState {
             return;
         }
         self.mark_local_command(text);
+    }
+
+    /// A quoted /cd drill leaves the insertion point just inside the closing
+    /// quote. Keep only that exact, previously picked instruction eligible for
+    /// another pointer gesture. This never authorizes command execution.
+    pub(in crate::tui) fn path_command_id(&self) -> Option<Uuid> {
+        if let Some(id) = self.direct_command_id() {
+            return Some(id);
+        }
+        let picked = self.composer.typed_context.as_ref()?;
+        let chars = self.composer.chars();
+        (self.file_menu.directory
+            && picked.picked_directory
+            && !picked.intent.inline()
+            && picked.intent.matches_text(self)
+            && self.composer.cursor() + 1 == chars.len()
+            && matches!(chars.last(), Some('\'' | '"'))
+            && picked
+                .text
+                .split_whitespace()
+                .next()
+                .is_some_and(|verb| verb.eq_ignore_ascii_case("/cd")))
+        .then_some(picked.intent.id)
     }
 
     pub(in crate::tui) fn direct_command_id(&self) -> Option<Uuid> {
