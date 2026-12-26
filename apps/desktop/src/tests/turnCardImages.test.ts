@@ -29,6 +29,7 @@ const navigation: FileNavigation = {
 let host: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;
 beforeEach(() => {
+  copy.mockClear();
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('navigator', { platform: 'Win32', clipboard: { writeText: copy } });
   host = document.createElement('div');
@@ -100,6 +101,51 @@ it('keeps attachments separate from the visible tool galleries in one reply and 
   render('completed', navigation, view);
   expect(dialog()).toBeNull();
   expect(document.body.innerHTML).not.toContain('SECRET');
+});
+
+it('groups code images outside selectable text and keeps explicit image priority and raw copy', async () => {
+  const text = [
+    'Compare `views/left.png` with `views/right.webp`. See `./views/left.png`.',
+    '', '## `headers/hero.jpg`',
+    '', '- Parent `p.jpg`', '  - Child `./c.jpeg`',
+    '', '| Chart |', '| --- |', '| `res/图.png` |',
+    '', 'Mentioned elsewhere `other.png`.', '', '![Authored](./other.png)',
+    '', '~~`retired.png`~~ [`linked.png`](nested.md) `../../private.png`',
+    '', '~~~md', '`code.png`', '~~~',
+  ].join('\n');
+  const [view] = buildTurnsFromMessages([
+    userMessage(MESSAGE_ID, '`input.png`'),
+    assistantMessage(MESSAGE_ID_2, [reasoningPart('`thoughts.png`'), textPart(text)]),
+  ]);
+  render('completed', navigation, view);
+  const inline = [...host.querySelectorAll<HTMLButtonElement>('.reply-images .md-picture-action')];
+  expect(inline.map(node => node.title)).toEqual([
+    'views/left.png', 'views/right.webp', 'headers/hero.jpg', 'p.jpg', 'c.jpeg', 'res/图.png',
+  ]);
+  expect(host.querySelectorAll('p + .reply-images .md-picture-action')).toHaveLength(2);
+  expect(host.querySelectorAll('h2 + .reply-images,table + .reply-images')).toHaveLength(2);
+  expect(host.querySelectorAll('li > .reply-images')).toHaveLength(2);
+  expect(host.querySelectorAll('li > .reply-images + ul')).toHaveLength(1);
+  expect(host.querySelectorAll('.md-picture-action')).toHaveLength(7);
+  expect(host.querySelector('[data-md-picture] .md-picture-action')?.getAttribute('aria-description')).toBe('Authored');
+  expect(host.querySelector('.turn-bubble .reply-images, code .md-picture, button button, a button, img[src]')).toBeNull();
+  const code = host.querySelector<HTMLElement>('p code[data-inline-file][role=link]')!;
+  expect(code.textContent).toBe('views/left.png');
+  expect(code.tabIndex).toBe(0);
+  expect(code.title).toContain('views/left.png');
+  expect(inline.every(node => node.closest('[data-quote-ignore]'))).toBe(true);
+  inline.forEach(node => node.click());
+  await act(async () => host.querySelector<HTMLButtonElement>('.turn-copy-button')!.click());
+  expect(copy).toHaveBeenCalledExactlyOnceWith(text);
+  for (const status of ['streaming', 'error', 'cancelled', 'max_steps'] as const) {
+    render(status, navigation, view);
+    expect(host.querySelector('.reply-images')).toBeNull();
+  }
+  expect(inline.every(node => !node.isConnected)).toBe(true);
+  render('completed', { ...navigation, pictures: undefined }, view);
+  expect(host.querySelector('[data-md-image-mention],.reply-images')).toBeNull();
+  render('completed', { ...navigation, sessionId: null }, view);
+  expect(host.querySelector('[data-md-image-mention],.reply-images')).toBeNull();
 });
 
 it('offers one explicit named local file only for the completed answer and keeps Copy response byte-for-byte', async () => {

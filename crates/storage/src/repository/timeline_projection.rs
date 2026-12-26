@@ -38,6 +38,24 @@ impl<P> TimelineProjection<P> {
     pub fn previews(&self, message: usize) -> Option<&BTreeMap<usize, P>> {
         self.previews.get(&message)
     }
+
+    /// Consume the display snapshot after inspecting its history. Each row
+    /// keeps the proofs for its public part indices. No message payload is
+    /// copied into a second transcript.
+    pub fn into_rows(
+        self,
+    ) -> (
+        SessionRecord,
+        impl ExactSizeIterator<Item = (Message, BTreeMap<usize, P>)>,
+    ) {
+        let mut previews = self.previews;
+        let rows = self
+            .messages
+            .into_iter()
+            .enumerate()
+            .map(move |(index, message)| (message, previews.remove(&index).unwrap_or_default()));
+        (self.session, rows)
+    }
 }
 
 impl SqliteRepository {
@@ -226,6 +244,25 @@ mod tests {
             }
         }
         assert_eq!(seen, 5);
+        let before = timeline.messages()[1].parts.as_ptr();
+        let (owner, mut rows) = timeline.into_rows();
+        assert_eq!(owner, current);
+        assert_eq!(rows.len(), 4);
+        let (empty, blank) = rows.next().unwrap();
+        assert!(empty.parts.is_empty() && blank.is_empty());
+        let mut found = Vec::new();
+        for (index, (message, proofs)) in rows.enumerate() {
+            if index == 0 {
+                assert_eq!(message.parts.as_ptr(), before);
+            }
+            for (part_index, proof) in proofs {
+                assert!(
+                    matches!(&message.parts[part_index], MessagePart::Recording { data, .. } if data.capacity() == 0)
+                );
+                found.push(proof);
+            }
+        }
+        assert_eq!(found, expected);
         let connection = db.lock().unwrap();
         let query = connection.prepare_cached(TIMELINE_SQL).unwrap();
         assert_eq!(query.get_status(StatementStatus::Run), 1);

@@ -4,6 +4,7 @@ import { leaveNativeVideo } from './fileVideo';
 import type { ImageDocument } from './markdownImage';
 import { recordingDetails, type RecordingMime } from './recordings';
 import { visibleWorkspacePath } from './visiblePath';
+import { windowVisible } from './visibility';
 
 const formats = new Map<string, RecordingMime>([
   ['wav', 'audio/wav'], ['mp3', 'audio/mpeg'], ['m4a', 'audio/mp4'], ['ogg', 'audio/ogg'],
@@ -25,13 +26,19 @@ export interface ReplyClip extends Mention {
 
 /** This is a file hint, never a URL, shell expression or source location.
  * Keep exactly the displayed relative spelling except for a leading "./". */
-export function clipMention(workspace: string, text: string): Mention | undefined {
+export function relativeMediaPath(text: string) {
   if (text.length > 512) return;
   const path = text.startsWith('./') ? text.slice(2) : text;
-  const extension = /\.([a-z0-9]{3,4})$/i.exec(path)?.[1];
+  if (path.startsWith('/') || path.includes('//') || /(^|\/)[.-]|\.(?:secret|secrets)(?:[./]|$)/i.test(path)) return;
+  if (/^[\p{L}\p{M}\p{N}\p{Extended_Pictographic}_.\/-]+$/u.test(path)) return path;
+}
+
+export function clipMention(workspace: string, text: string): Mention | undefined {
+  if (text.length > 512) return;
+  const extension = /\.([a-z0-9]{3,4})$/i.exec(text)?.[1];
   const mime = extension && formats.get(extension.toLowerCase());
-  if (!mime || /(^|\/)[.-]/.test(path) || !/^[\p{L}\p{M}\p{N}\p{Extended_Pictographic}_.\/-]+$/u.test(path) ||
-      !visibleWorkspacePath(workspace, path)) return;
+  const path = mime && relativeMediaPath(text);
+  if (!mime || !path || !visibleWorkspacePath(workspace, path)) return;
   return { path, mime, text };
 }
 
@@ -150,7 +157,7 @@ export function clipSession(slot: ReplyMediaSlot, item: ReplyClip, refresh: () =
   let url: string | undefined;
   let anchor: HTMLElement | undefined;
   let player: HTMLMediaElement | null = null;
-  const valid = (element?: HTMLElement) => !!element && visible(item) && item.owner.current(element);
+  const valid = (element?: HTMLElement) => !!element && windowVisible() && visible(item) && item.owner.current(element);
   function releaseMedia() {
     if (player) {
       if (!player.paused) player.pause();

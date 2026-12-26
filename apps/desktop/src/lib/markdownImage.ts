@@ -4,6 +4,7 @@ import { previewDestination } from './previewLink';
 import { nativeBase64Decoder, staticImageSize } from './imageContainer';
 import { visibleWorkspacePath } from './visiblePath';
 import type { replyClipIndex } from './replyMedia';
+import type { replyImageIndex } from './replyImage';
 
 export interface ImageDocument {
   workspace: string;
@@ -11,11 +12,12 @@ export interface ImageDocument {
   path: string | null;
   budget?: ReturnType<typeof imageBudget>;
   clips?: { index: ReturnType<typeof replyClipIndex>; order: number };
+  imageMentions?: { index: ReturnType<typeof replyImageIndex>; order: number };
   current: (anchor?: HTMLElement) => boolean;
   open: (path: string, anchor: HTMLElement) => void;
 }
 
-interface Picture {
+export interface Picture {
   path: string;
   mime: string;
   alt: string;

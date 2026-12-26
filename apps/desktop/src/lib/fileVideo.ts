@@ -1,3 +1,6 @@
+import { useLayoutEffect, useRef, useState, type KeyboardEvent as PlayerKey, type SyntheticEvent } from 'react';
+import { watchVisibility, windowVisible } from './visibility';
+
 /** Match the file panel's keyboard controls without taking editor or IME
  * chords. Only seek is repeatable. */
 export function videoKey(event: Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey' |
@@ -19,6 +22,124 @@ export const videoRates = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 export function videoSeek(current: number, duration: number, direction: 'back' | 'forward') {
   if (!Number.isFinite(current) || !Number.isFinite(duration) || duration <= 0) return null;
   return Math.max(0, Math.min(duration, current + (direction === 'back' ? -5 : 5)));
+}
+
+/** Chromium handles arrows at the target and Space on release. Consume
+ * both phases so the focused audio or video element acts exactly once. */
+export function playerKey(event: PlayerKey<HTMLMediaElement>, actions: {
+  failed: () => void;
+  expand?: () => void;
+  allowed?: () => boolean;
+}) {
+  const media = event.currentTarget;
+  const key = videoKey(event.nativeEvent);
+  if (document.activeElement !== media || !key || event.defaultPrevented || (key === 'expand' && !actions.expand)) return;
+  event.preventDefault();
+  event.stopPropagation();
+  if (event.type === 'keyup' || (event.repeat && key !== 'back' && key !== 'forward') ||
+      (actions.allowed && !actions.allowed())) return;
+  if (key === 'expand') return actions.expand?.();
+  if (key === 'mute') media.muted = !media.muted;
+  else if (key === 'play') {
+    if (!media.paused) media.pause();
+    else if (event.isTrusted) void media.play().catch(error => {
+      if (error?.name !== 'AbortError') actions.failed();
+    });
+  } else {
+    const target = videoSeek(media.currentTime, media.duration, key);
+    if (target !== null) media.currentTime = target;
+  }
+}
+
+export function playbackBlocked(surface: HTMLElement) {
+  const dialog = document.activeElement?.closest('[aria-modal="true"],dialog[open]');
+  return !surface.isConnected || !windowVisible() ||
+    !!surface.closest('[inert], [hidden], [aria-hidden="true"]') || (!!dialog && !dialog.contains(surface));
+}
+
+/** A file retains its player, position and speed through interruptions.
+ * Only an explicit new play action may resume after the owner returns. */
+export function useFilePlayback<T extends HTMLMediaElement>(src: string, suspended: boolean, interrupt?: () => void) {
+  const player = useRef<T>(null);
+  const [speed, setSpeed] = useState(1);
+  const [warning, setWarning] = useState('');
+  useLayoutEffect(() => {
+    const media = player.current;
+    if (!media) return;
+    let blurred = false;
+    const pause = () => {
+      if (!media.paused) media.pause();
+      if (media instanceof HTMLVideoElement) leaveNativeVideo(media);
+    };
+    const verify = () => {
+      if (blurred || suspended || playbackBlocked(media)) {
+        interrupt?.();
+        pause();
+      }
+    };
+    const away = () => { blurred = true; verify(); };
+    const back = () => { blurred = false; verify(); };
+    const events = new AbortController();
+    const options = { signal: events.signal };
+    const unwatch = watchVisibility(verify);
+    document.addEventListener('focusin', verify, options);
+    window.addEventListener('pagehide', away, options);
+    window.addEventListener('pageshow', back, options);
+    window.addEventListener('blur', away, options);
+    window.addEventListener('focus', back, options);
+    if (media instanceof HTMLVideoElement) watchNativeVideo(media, events.signal);
+    media.addEventListener('play', verify, options);
+    verify();
+    return () => {
+      unwatch();
+      events.abort();
+      pause();
+    };
+  }, [src, suspended, interrupt]);
+
+  function handleKey(event: PlayerKey<T>, expand?: () => void) {
+    const media = event.currentTarget;
+    if (suspended || player.current !== media || playbackBlocked(media)) return;
+    playerKey(event, {
+      expand,
+      failed: () => {
+        if (player.current === media) setWarning('Use the player controls to start playback.');
+      },
+    });
+  }
+
+  function changeSpeed(rate: number) {
+    const media = player.current;
+    if (!media || suspended || playbackBlocked(media) || !videoRates.includes(rate)) return;
+    try {
+      media.playbackRate = rate;
+      setSpeed(media.playbackRate);
+      setWarning('');
+    } catch {
+      setWarning('This playback speed is unavailable.');
+    }
+  }
+
+  // Reverse Tab would otherwise land on Chromium's shadow-DOM overflow
+  // menu. Focus the named player so Space matches its advertised shortcut.
+  // Forward Tab still visits the native seek, volume and playback controls.
+  function speedKey(event: PlayerKey<HTMLSelectElement>) {
+    const media = player.current;
+    if (event.key !== 'Tab' || !event.shiftKey || event.defaultPrevented || event.metaKey || event.ctrlKey ||
+        event.altKey || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 ||
+        document.activeElement !== event.currentTarget || !media || suspended || playbackBlocked(media)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    media.focus();
+  }
+
+  const controls = {
+    ref: player, src, controls: true, tabIndex: 0, preload: 'metadata',
+    disableRemotePlayback: true, controlsList: 'nofullscreen noremoteplayback nodownload',
+    onRateChange: (event: SyntheticEvent<T>) => setSpeed(event.currentTarget.playbackRate),
+    onPlay: () => setWarning(''),
+  };
+  return { player, controls, handleKey, speed, changeSpeed, speedKey, warning };
 }
 
 type WebKitVideo = HTMLVideoElement & {

@@ -909,6 +909,11 @@ impl AppState {
                     return self.queue_request(QueueAction::First);
                 }
                 KeyCode::Char('n') | KeyCode::Char('N') => {
+                    // A second queued picker shortcut cannot open a Build
+                    // chat before the newly selected agent has painted.
+                    if self.picker_barrier {
+                        return Vec::new();
+                    }
                     self.overlay = Overlay::None;
                     return vec![Effect::NewSession];
                 }

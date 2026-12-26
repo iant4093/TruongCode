@@ -15,6 +15,7 @@ import {
   VIDEO_PLAYBACK_ERROR,
 } from '../lib/filePreview';
 import { FILE_STAT_POLL_MS, UPDATED_LABEL } from '../lib/fileLiveRefresh';
+import { observeTrayVisibility } from '../lib/visibility';
 
 vi.mock('../contract', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../contract')>();
@@ -325,6 +326,147 @@ describe('T83 video preview', () => {
   });
 });
 
+function key(target: HTMLElement, key: string, extra: KeyboardEventInit = {}, type = 'keydown') {
+  const event = new KeyboardEvent(type, { key, bubbles: true, cancelable: true, ...extra });
+  act(() => { target.dispatchEvent(event); });
+  return event.defaultPrevented;
+}
+
+describe('Audio controls and interruption', () => {
+  const file = fileOf('song.mp3');
+  async function preview() {
+    vi.mocked(readWorkspaceMedia).mockResolvedValue(mediaOf('audio/mpeg', 'SUQz', { path: file.path, name: file.name }));
+    await render(file);
+    const audio = q<HTMLAudioElement>('audio[data-audio-preview]');
+    const speed = q<HTMLSelectElement>('[data-audio-speed]');
+    let playing = false;
+    Object.defineProperties(audio, { duration: { value: 14 }, paused: { get: () => !playing } });
+    const pause = vi.spyOn(audio, 'pause').mockImplementation(() => { playing = false; });
+    const play = vi.spyOn(audio, 'play').mockResolvedValue(undefined);
+    const start = () => act(() => {
+      playing = true;
+      audio.dispatchEvent(new Event('play'));
+    });
+    return { audio, speed, start, play, pause };
+  }
+
+  it('makes playback and speed reachable, consuming each shortcut once on the focused player', async () => {
+    const { audio, speed, start, play, pause } = await preview();
+    expect(audio.autoplay).toBe(false);
+    expect(audio.getAttribute('tabindex')).toBe('0');
+    expect(audio.getAttribute('aria-label')).toContain(file.name);
+    expect(audio.getAttribute('aria-keyshortcuts')).toContain('ArrowRight');
+    expect(audio.getAttribute('controlslist')).toContain('noremoteplayback');
+    expect(speed.getAttribute('tabindex')).toBe('0');
+    // jsdom has no layout. Present both measured stops to the viewer trap.
+    for (const control of [audio, speed]) Object.defineProperty(control, 'offsetParent', { value: container });
+    speed.focus();
+    expect(key(audio, 'ArrowRight')).toBe(false);
+    expect(key(speed, 'Tab', { shiftKey: true, ctrlKey: true })).toBe(false);
+    expect(key(speed, 'Tab', { shiftKey: true })).toBe(true);
+    expect(document.activeElement).toBe(audio);
+    expect(key(audio, 'f')).toBe(false);
+    expect(key(audio, 'ArrowRight', { altKey: true })).toBe(false);
+    expect(key(audio, 'ArrowRight', { isComposing: true })).toBe(false);
+    const native = vi.fn();
+    audio.addEventListener('keydown', native);
+    expect(key(audio, 'ArrowRight')).toBe(true);
+    expect(key(audio, 'ArrowRight', {}, 'keyup')).toBe(true);
+    expect(audio.currentTime).toBe(5);
+    expect(native).not.toHaveBeenCalled();
+    key(audio, 'ArrowRight', { repeat: true });
+    key(audio, 'ArrowRight', { repeat: true });
+    expect(audio.currentTime).toBe(14);
+    key(audio, 'ArrowLeft');
+    expect(audio.currentTime).toBe(9);
+    key(audio, 'm');
+    key(audio, 'm', { repeat: true });
+    expect(audio.muted).toBe(true);
+    start();
+    key(audio, ' ');
+    key(audio, ' ', {}, 'keyup');
+    key(audio, ' '); // synthetic keys never start playback
+    expect(pause).toHaveBeenCalledTimes(1);
+    expect(play).not.toHaveBeenCalled();
+  });
+
+  it('preserves the exact player and native rate across permission takeover without restarting', async () => {
+    const { audio, speed, start, play } = await preview();
+    act(() => {
+      speed.value = '1.75';
+      speed.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(audio.playbackRate).toBe(1.75);
+    act(() => {
+      audio.currentTime = 7;
+      audio.playbackRate = 1.125;
+      audio.dispatchEvent(new Event('ratechange'));
+    });
+    expect(speed.value).toBe('1.125');
+    start();
+    const prompt = document.body.appendChild(document.createElement('button'));
+    prompt.setAttribute('aria-modal', 'true');
+    try {
+      act(() => prompt.focus());
+      expect(audio.paused).toBe(true);
+      start();
+      expect(audio.paused).toBe(true);
+      await render(file, { suspended: true });
+      expect(speed.disabled).toBe(true);
+      expect(document.activeElement).toBe(prompt);
+      await render(file);
+      expect(document.activeElement).toBe(prompt);
+      expect(q('audio')).toBe(audio);
+      expect(audio.currentTime).toBe(7);
+      expect(audio.playbackRate).toBe(1.125);
+      expect(play).not.toHaveBeenCalled();
+      expect(readWorkspaceMedia).toHaveBeenCalledTimes(1);
+    } finally {
+      prompt.remove();
+    }
+  });
+
+  it('pauses audio behind the tray, on blur and on retirement, including late playback', async () => {
+    const { audio, start, play } = await preview();
+    const listeners = new Map<boolean, () => void>();
+    let visible = true;
+    const stop = observeTrayVisibility(async (hidden, callback) => {
+      listeners.set(hidden, callback);
+      return () => { listeners.delete(hidden); };
+    }, async () => visible);
+    try {
+      await settle();
+      start();
+      expect(audio.paused).toBe(false);
+      visible = false;
+      act(() => listeners.get(true)!());
+      expect(document.hidden).toBe(false);
+      expect(audio.paused).toBe(true);
+      start();
+      expect(audio.paused).toBe(true);
+      visible = true;
+      act(() => listeners.get(false)!());
+      await settle();
+      expect(audio.paused).toBe(true);
+      start();
+      expect(audio.paused).toBe(false);
+      act(() => { window.dispatchEvent(new Event('blur')); });
+      start();
+      expect(audio.paused).toBe(true);
+      act(() => { window.dispatchEvent(new Event('focus')); });
+      expect(audio.paused).toBe(true);
+      start();
+      await click(q('[data-file-view-mode="source"]'));
+      expect(audio.paused).toBe(true);
+      expect(audio.isConnected).toBe(false);
+      expect(play).not.toHaveBeenCalled();
+      expect(readWorkspaceMedia).toHaveBeenCalledTimes(1);
+    } finally {
+      stop();
+    }
+  });
+});
+
 describe('Video controls and interruption', () => {
   const file = fileOf('movie.mp4');
   async function preview() {
@@ -346,12 +488,6 @@ describe('Video controls and interruption', () => {
     });
     return { video, play, pause, start };
   }
-  function key(target: HTMLElement, key: string, extra: KeyboardEventInit = {}, type = 'keydown') {
-    const event = new KeyboardEvent(type, { key, bubbles: true, cancelable: true, ...extra });
-    act(() => { target.dispatchEvent(event); });
-    return event.defaultPrevented;
-  }
-
   it('captures native arrow and Space actions once, only on the focused player', async () => {
     const { video, play, pause, start } = await preview();
     expect(video.autoplay).toBe(false);

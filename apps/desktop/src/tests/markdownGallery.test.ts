@@ -4,6 +4,9 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ImageGallery } from '../components/ImageLightbox';
 import { MarkdownImages } from '../components/MarkdownImage';
+import { ReplyImages } from '../components/ReplyImages';
+import { renderMarkdown } from '../lib/markdown';
+import { replyImageIndex, replyImagePlan } from '../lib/replyImage';
 import { ToolResultImageGrid } from '../components/ToolResultImages';
 import { liveReplyPicture, type ImageDocument, type imageSession } from '../lib/markdownImage';
 
@@ -86,6 +89,43 @@ afterEach(() => {
   document.body.replaceChildren();
   vi.unstubAllGlobals();
   expect(reply.open).not.toHaveBeenCalled();
+});
+
+it('rechecks a code mention before reading and before revealing stale media, then revokes on removal', async () => {
+  const section = document.body.appendChild(document.createElement('div'));
+  const index = replyImageIndex();
+  const mentions = replyImagePlan(reply);
+  section.innerHTML = renderMarkdown('`a.png`', { workspace: '/project', replyImageMention: mentions.add });
+  const remove = index.bind(0, reply, section, mentions.entries, []);
+  act(() => root.render(createElement(ReplyImages, { index })));
+  const { view, refresh } = host.views.at(-1)!;
+  const source = section.querySelector('code')!;
+  const anchor = button('.reply-images .md-picture-action');
+  source.dataset.mdImageMention = '1';
+  await view.load(0, mentions.entries[0], anchor);
+  expect(host.invoke).not.toHaveBeenCalled();
+  source.dataset.mdImageMention = '0';
+  const pending = view.load(0, mentions.entries[0], anchor);
+  source.textContent = 'b.png';
+  await pending;
+  expect(view.get(0)).toBe('error');
+  expect(host.invoke).toHaveBeenCalledExactlyOnceWith('read_workspace_media', {
+    path: 'a.png', expectedWorkspace: '/project',
+  });
+  expect(section.querySelector('img')).toBeNull();
+  source.textContent = 'a.png';
+  await act(async () => {
+    await view.load(0, mentions.entries[0], anchor);
+    refresh();
+  });
+  const loaded = view.get(0);
+  if (typeof loaded !== 'object') throw new Error('Missing preview');
+  expect(liveReplyPicture(loaded, loaded.url)).toBe(true);
+  expect(section.querySelector('img')?.src).toBe(loaded.url);
+  act(() => remove?.());
+  expect(liveReplyPicture(loaded, loaded.url)).toBe(false);
+  expect(section.querySelector('.reply-images,img')).toBeNull();
+  expect(host.revoke).toHaveBeenCalledExactlyOnceWith(loaded.url);
 });
 
 it('joins only decoded pictures to the correct tool gallery in document order with no secondary read', async () => {

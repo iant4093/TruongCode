@@ -44,10 +44,11 @@ function GalleryButton({ gallery, picture, path, onClick }: {
 
 /** Portals keep the sanitized Markdown immutable. No image source or target
  * path is read back from its markup, even after a syntax/theme repaint. */
-export function MarkdownImages({ region, owner, pictures }: {
-  region: RefObject<HTMLDivElement | null>;
+export function MarkdownImages({ region, owner, pictures, inline = false }: {
+  region: RefObject<HTMLElement | null>;
   owner: ImageDocument;
   pictures: Pictures;
+  inline?: boolean;
 }) {
   const [, refresh] = useReducer(count => count + 1, 0);
   const gallery = useContext(ImageGalleryContext);
@@ -58,11 +59,13 @@ export function MarkdownImages({ region, owner, pictures }: {
   useLayoutEffect(() => () => session.close(), [session]);
   const [bound, bind] = useState<{ pictures: Pictures; nodes: HTMLElement[] }>();
   useLayoutEffect(() => {
-    const nodes = Array.from(region.current?.querySelectorAll<HTMLElement>('span[data-md-picture]') ?? []);
+    const selector = inline ? ':scope > span[data-reply-picture]' : 'span[data-md-picture]';
+    const nodes = Array.from(region.current?.querySelectorAll<HTMLElement>(selector) ?? []);
     if (nodes.length !== pictures.length || nodes.some((node, index) =>
-      node.dataset.mdPicture !== String(index) || node.closest('a,button,pre,code,[data-md-mermaid]'))) return;
+      (inline ? node.dataset.replyPicture : node.dataset.mdPicture) !== String(index) ||
+      node.closest('a,button,pre,code,[data-md-mermaid]'))) return;
     bind({ pictures, nodes });
-  }, [pictures, region]);
+  }, [pictures, region, inline]);
 
   if (bound?.pictures !== pictures) return null;
   return bound.nodes.map((node, index) => {
@@ -79,6 +82,7 @@ export function MarkdownImages({ region, owner, pictures }: {
           event.altKey || event.shiftKey || !node.isConnected || !region.current?.contains(node) ||
           node.closest('a,[hidden],[inert],[aria-hidden="true"]') || session.get(index) !== cell) return;
       const anchor = event.currentTarget;
+      if (!node.contains(anchor)) return;
       if (action !== 'hide' && !owner.current(anchor)) return;
       if (loaded) {
         if (action === 'gallery') return gallery?.open(anchor);

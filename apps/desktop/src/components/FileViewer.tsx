@@ -180,6 +180,7 @@ import {
   type ImageZoomState,
 } from '../lib/imageViewer';
 import { ImageZoomViewer } from './ImageZoomViewer';
+import { AudioPlayer } from './AudioPlayer';
 import { VideoPlayer } from './VideoPlayer';
 import { MarkdownFilePreview } from './MarkdownFilePreview';
 import { HtmlReader } from './HtmlReader';
@@ -1611,33 +1612,9 @@ export function FileViewer({
     return (
       <div className="file-preview file-preview-audio-wrap" data-preview-kind="audio">
         <div className="file-preview-scroll file-preview-audio-scroll">
-          <figure className="file-preview-audio-figure">
-            <div className="file-preview-audio-stage" data-audio-stage>
-              <div className="file-preview-media-head">
-                <span className="file-preview-media-icon" aria-hidden="true">
-                  <Music2 size={22} strokeWidth={1.6} />
-                </span>
-                <div className="file-preview-media-heading">
-                  <div className="file-preview-media-name" title={loaded.name}>
-                    {loaded.name}
-                  </div>
-                  <div className="file-preview-media-kind">Audio preview · built-in player</div>
-                </div>
-              </div>
-              <audio
-                className="file-preview-audio"
-                controls
-                preload="metadata"
-                src={dataUrl}
-                onLoadedMetadata={handleLoadedMetadata}
-                onError={handleMediaError}
-                data-audio-preview
-              />
-            </div>
-            <figcaption className="file-preview-media-meta mono" data-audio-meta>
-              {mediaPreviewMeta(readyMedia, duration)}
-            </figcaption>
-          </figure>
+          <AudioPlayer key={path} src={dataUrl} name={loaded.name} meta={mediaPreviewMeta(readyMedia, duration)}
+            suspended={viewerInert || refreshing || readyMedia.path !== path || (!!tabs && tabs.tabs.active !== path)}
+            onLoadedMetadata={handleLoadedMetadata} onError={handleMediaError} />
         </div>
       </div>
     );

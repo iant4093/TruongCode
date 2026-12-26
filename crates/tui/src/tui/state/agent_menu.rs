@@ -14,6 +14,7 @@ pub(in crate::tui) struct AgentMenu {
     selected: Option<[String; 4]>,
     pub(in crate::tui) invalid: bool,
     pub(in crate::tui) painted: bool,
+    pub(in crate::tui) new_chat_visible: bool,
     pub(in crate::tui) page: usize,
 }
 
@@ -140,6 +141,7 @@ impl AgentMenu {
             rows,
             invalid: false,
             painted: false,
+            new_chat_visible: false,
             page: 1,
         };
         Some((Box::new(menu), selected))
@@ -244,24 +246,31 @@ impl AppState {
         self.overlay = menu.position(&self.agents, position);
     }
 
+    fn selected_primary(&self) -> Option<&str> {
+        let menu = self.current_agent_menu()?;
+        let [id, ..] = menu.selected.as_ref()?;
+        (!menu.invalid
+            && self
+                .agents
+                .iter()
+                .filter(|row| row.id.eq_ignore_ascii_case(id))
+                .count()
+                == 1)
+            .then_some(id)
+    }
+
+    pub(in crate::tui) fn new_chat_agent(&self) -> Option<&str> {
+        let menu = self.agent_menu.as_ref()?;
+        if !menu.painted || !menu.new_chat_visible {
+            return None;
+        }
+        self.selected_primary()
+    }
+
     pub(super) fn accept_agent(&mut self) -> Vec<Effect> {
-        let Some([id, ..]) = self
-            .current_agent_menu()
-            .filter(|menu| !menu.invalid)
-            .and_then(|menu| menu.selected.as_ref())
-        else {
+        let Some(id) = self.selected_primary().map(str::to_owned) else {
             return vec![];
         };
-        if self
-            .agents
-            .iter()
-            .filter(|row| row.id.eq_ignore_ascii_case(id))
-            .count()
-            != 1
-        {
-            return vec![];
-        }
-        let id = id.clone();
         self.close_overlay();
         self.switch_agent(&id)
     }

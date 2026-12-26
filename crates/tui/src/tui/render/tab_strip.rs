@@ -103,6 +103,12 @@ impl ButtonPress {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Direction {
+    Earlier,
+    Later,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Projection {
     area: Rect,
@@ -115,6 +121,8 @@ pub(super) struct Projection {
     hits: Vec<Hit>,
     button_owner: Option<LabelStamp>,
     add: Option<Rect>,
+    previous: Option<Rect>,
+    next: Option<Rect>,
 }
 
 impl Projection {
@@ -144,6 +152,8 @@ impl Projection {
             hits: Vec::new(),
             button_owner: state.tab_button_owner(),
             add: None,
+            previous: None,
+            next: None,
         })
     }
 
@@ -201,6 +211,38 @@ impl Projection {
         Some(text)
     }
 
+    // Register only a complete painted arrow and count. Its padding and
+    // any spare cells remain inert, as do the vertical column's labels.
+    pub(super) fn overflow(&mut self, column: usize, width: usize, previous: bool) {
+        if self.width_limit > 0
+            || self.area.height == 0
+            || width == 0
+            || column.saturating_add(width) > usize::from(self.area.width)
+        {
+            return;
+        }
+        let rect = Rect::new(self.area.x + column as u16, self.area.y, width as u16, 1);
+        if previous {
+            self.previous = Some(rect);
+        } else {
+            self.next = Some(rect);
+        }
+    }
+
+    fn scrollable(&self) -> bool {
+        self.width_limit > 0 || self.previous.is_some() || self.next.is_some()
+    }
+
+    fn indicator(&self, point: Position) -> Option<Direction> {
+        if self.previous.is_some_and(|cells| cells.contains(point)) {
+            Some(Direction::Earlier)
+        } else if self.next.is_some_and(|cells| cells.contains(point)) {
+            Some(Direction::Later)
+        } else {
+            None
+        }
+    }
+
     fn current(&self, state: &AppState) -> bool {
         state.session_id == Some(self.owner)
             && self.epoch == state.transcript_epoch
@@ -233,6 +275,28 @@ impl Projection {
             .find(|hit| hit.cells.contains(cell))
             .map(|hit| hit.owner.id)
     }
+
+    fn accepts_drag(&self, state: &AppState, event: MouseEvent) -> bool {
+        if !event.modifiers.is_empty() {
+            return false;
+        }
+        match event.kind {
+            MouseEventKind::Drag(MouseButton::Left) => true,
+            // Check for title changes since the last paint on release only.
+            MouseEventKind::Up(MouseButton::Left) => self.hits.iter().all(|hit| {
+                hit.label.as_ref().is_none_or(|stamp| {
+                    state
+                        .tabs
+                        .open
+                        .get(hit.index)
+                        .and_then(LabelStamp::capture)
+                        .as_ref()
+                        == Some(stamp)
+                })
+            }),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -258,10 +322,11 @@ struct Hover {
     visible: bool,
 }
 
-// A wheel can advance several rows before the next frame is painted.
+// A wheel can advance several tabs before the next frame is painted.
 // Keep its desired top separate from the still-visible pointer targets.
 #[derive(Debug, Clone, Copy)]
-struct Column {
+struct Window {
+    vertical: bool,
     area: Rect,
     viewport: Rect,
     owner: Uuid,
@@ -271,9 +336,9 @@ struct Column {
     first: Identity,
 }
 
-impl Column {
+impl Window {
     fn matches(self, map: &Projection) -> bool {
-        map.width_limit > 0
+        self.vertical == (map.width_limit > 0)
             && self.area == map.area
             && self.viewport == map.viewport
             && self.owner == map.owner
@@ -291,7 +356,9 @@ impl Column {
 
 #[derive(Debug, Default)]
 pub(in crate::tui) struct Pointer {
-    column: Option<Column>,
+    window: Option<Window>,
+    scroll_pending: bool,
+    indicator_press: Option<(Position, Direction)>,
     map: Option<Projection>,
     press: Option<Press>,
     pub(in crate::tui) button_press: Option<ButtonPress>,
@@ -305,42 +372,43 @@ impl Pointer {
         *self = Self::default();
     }
     // An edit invalidates every mouse target. Keep the independent tab
-    // position only while the same column, chat and rows still fit.
+    // position only while the same strip, chat and labels still fit.
     pub(in crate::tui) fn invalidate_hits(&mut self) {
         self.map = None;
+        self.indicator_press = None;
         self.press = None;
         self.button_press = None;
         self.close = None;
         self.resize = None;
         self.hover = None;
     }
-    pub(in crate::tui) fn has_column(&self) -> bool {
-        self.map.as_ref().is_some_and(|map| map.width_limit > 0)
+    pub(in crate::tui) fn captures_tab_scroll(&self) -> bool {
+        self.map.as_ref().is_some_and(Projection::scrollable)
     }
     pub(in crate::tui) fn moved_screen(&self, size: ratatui::layout::Size) -> bool {
         self.map
             .as_ref()
             .is_some_and(|map| map.viewport.as_size() != size)
     }
-    pub(in crate::tui) fn awaiting_column(&self) -> bool {
-        self.column
-            .zip(self.map.as_ref())
-            .is_some_and(|(column, map)| !column.painted(map))
+    pub(in crate::tui) fn awaiting_scroll(&self) -> bool {
+        self.scroll_pending
     }
 
     pub(super) fn start(&self, map: &Projection, state: &AppState, rows: usize) -> Option<usize> {
-        let column = self.column?;
-        (column.matches(map)
-            && column.index <= map.count.saturating_sub(rows)
-            && state.tabs.open.get(column.index)?.identity() == column.first)
-            .then_some(column.index)
+        let window = self.window?;
+        (window.matches(map)
+            && window.index <= map.count.saturating_sub(rows)
+            && state.tabs.open.get(window.index)?.identity() == window.first)
+            .then_some(window.index)
     }
 
     pub(super) fn bind(&mut self, map: Option<Projection>) {
-        self.column = self
-            .column
-            .filter(|column| map.as_ref().is_some_and(|map| column.painted(map)));
+        self.scroll_pending = false;
+        self.window = self
+            .window
+            .filter(|window| map.as_ref().is_some_and(|map| window.painted(map)));
         if self.map != map {
+            self.indicator_press = None;
             self.press = None;
             self.button_press = None;
             self.close = None;
@@ -362,9 +430,42 @@ impl Pointer {
     }
 
     pub(super) fn highlighted(&self, id: Uuid) -> bool {
+        self.press.as_ref().is_some_and(|press| press.source == id)
+    }
+
+    fn dragging(&self) -> bool {
         self.press
             .as_ref()
-            .is_some_and(|press| press.drag.unwrap_or(press.source) == id)
+            .is_some_and(|press| press.drag.is_some())
+    }
+
+    // Rotate only this frame's finished labels, including their original
+    // shortcut numbers and attention marks. The hit map keeps the committed
+    // order so the same pointer position always means the same destination.
+    pub(super) fn preview_order<T>(&self, map: &Projection, labels: &mut [T]) {
+        let Some(press) = &self.press else {
+            return;
+        };
+        let Some(target) = press.drag.filter(|&id| id != press.source) else {
+            return;
+        };
+        if self.map.as_ref() != Some(map)
+            || labels.len() != map.hits.len()
+            || !map.hits.windows(2).all(|pair| {
+                pair[0].cells.width == pair[1].cells.width && pair[0].index + 1 == pair[1].index
+            })
+        {
+            return;
+        }
+        let slot = |id| map.hits.iter().position(|hit| hit.owner.id == id);
+        let (Some(from), Some(to)) = (slot(press.source), slot(target)) else {
+            return;
+        };
+        if from < to {
+            labels[from..=to].rotate_left(1);
+        } else {
+            labels[to..=from].rotate_right(1);
+        }
     }
 
     pub(in crate::tui) fn leave(&mut self) -> bool {
@@ -435,7 +536,7 @@ impl AppState {
         (self.tab_pointer_ready()
             && !self.selection.active()
             && !self.debug.panel
-            && !pointer.awaiting_column()
+            && !pointer.awaiting_scroll()
             && map.current(self)
             && hit.clipped
             && hit.label.is_some()
@@ -447,7 +548,11 @@ impl AppState {
     /// without touching the repository or requesting a full redraw.
     pub(in crate::tui) fn move_over_tabs(&mut self, event: MouseEvent) -> Option<bool> {
         let pointer = &mut self.tab_pointer;
-        if pointer.press.is_some() || pointer.resize.is_some() || pointer.awaiting_column() {
+        if pointer.press.is_some()
+            || pointer.resize.is_some()
+            || pointer.indicator_press.is_some()
+            || pointer.awaiting_scroll()
+        {
             return None;
         }
         let map = pointer.map.as_ref()?;
@@ -517,7 +622,11 @@ impl AppState {
 
     pub(in crate::tui) fn tab_button_target(&self, event: MouseEvent) -> bool {
         let pointer = &self.tab_pointer;
-        if pointer.resize.is_some() || pointer.press.is_some() || pointer.awaiting_column() {
+        if pointer.resize.is_some()
+            || pointer.press.is_some()
+            || pointer.indicator_press.is_some()
+            || pointer.awaiting_scroll()
+        {
             return false;
         }
         let Some(map) = &pointer.map else {
@@ -589,49 +698,69 @@ impl AppState {
         }
     }
 
-    /// Own wheel events throughout the painted vertical column, even at a
-    /// boundary. Do not fall through to chat scrolling or start a tab action.
-    pub(in crate::tui) fn scroll_tab_column(&mut self, event: MouseEvent) -> Option<bool> {
+    /// Keep wheel input on a vertical column or overflowing strip, including
+    /// at either boundary. Scrolling never activates a different chat.
+    pub(in crate::tui) fn scroll_tabs(&mut self, event: MouseEvent) -> Option<bool> {
         if !self.tab_pointer_ready() {
             return None;
         }
         let map = self.tab_pointer.map.as_ref()?;
         let point = Position::new(event.column, event.row);
-        if map.width_limit == 0
+        if !map.scrollable()
             || !(map.area.contains(point)
                 || (point.x == map.area.right() && map.width_at(point).is_some()))
         {
             return None;
         }
-        let up = match event.kind {
-            MouseEventKind::ScrollUp => true,
-            MouseEventKind::ScrollDown => false,
+        let direction = match event.kind {
+            MouseEventKind::ScrollUp => Direction::Earlier,
+            MouseEventKind::ScrollDown => Direction::Later,
+            MouseEventKind::ScrollLeft if map.width_limit == 0 => Direction::Earlier,
+            MouseEventKind::ScrollRight if map.width_limit == 0 => Direction::Later,
             _ => return None,
         };
         if !map.current(self) {
             self.tab_pointer.clear();
             return Some(true);
         }
+        Some(self.shift_tab_window(direction, !event.modifiers.is_empty()))
+    }
+
+    fn shift_tab_window(&mut self, direction: Direction, modified: bool) -> bool {
+        let Some(map) = self.tab_pointer.map.as_ref() else {
+            return false;
+        };
+        let dragging = self.tab_pointer.dragging();
         let cancel = self.tab_pointer.press.is_some() || self.tab_pointer.resize.is_some();
+        self.tab_pointer.indicator_press = None;
         self.tab_pointer.press = None;
         self.tab_pointer.resize = None;
         let visible = map.hits.len();
-        if !event.modifiers.is_empty() || visible == 0 || visible >= map.count {
-            return Some(cancel);
+        if modified || visible == 0 || visible >= map.count {
+            if dragging {
+                self.tab_pointer.invalidate_hits();
+            }
+            return cancel;
         }
         let start = self
             .tab_pointer
             .start(map, self, visible)
             .unwrap_or(map.hits[0].index);
-        let index = if up {
-            start.saturating_sub(1)
-        } else {
-            (start + 1).min(map.count - visible)
+        let index = match direction {
+            Direction::Earlier => start.saturating_sub(1),
+            Direction::Later => (start + 1).min(map.count - visible),
         };
         if index == start {
-            return Some(cancel);
+            if dragging {
+                self.tab_pointer.invalidate_hits();
+            }
+            return cancel;
         }
-        self.tab_pointer.column = Some(Column {
+        // Even if a burst returns to its starting position, wait for a
+        // fresh frame before accepting title clicks or close gestures.
+        self.tab_pointer.scroll_pending = true;
+        self.tab_pointer.window = Some(Window {
+            vertical: map.width_limit > 0,
             area: map.area,
             viewport: map.viewport,
             owner: map.owner,
@@ -640,7 +769,7 @@ impl AppState {
             index,
             first: self.tabs.open[index].identity(),
         });
-        Some(true)
+        true
     }
 
     // None passes through to the scrollbar. Some consumes the gesture.
@@ -655,10 +784,36 @@ impl AppState {
             self.tab_pointer.clear();
             return None;
         }
-        if self.tab_pointer.awaiting_column() {
+        if self.tab_pointer.awaiting_scroll() {
+            return Some(Vec::new());
+        }
+        let id = map.hit(event);
+        // While labels are reordered only this left-button drag can use
+        // the original hit map. A competing click needs a fresh frame.
+        if self.tab_pointer.dragging() && (id.is_none() || !map.accepts_drag(self, event)) {
+            self.tab_pointer.invalidate_hits();
             return Some(Vec::new());
         }
         let point = Position::new(event.column, event.row);
+        if let Some((pressed, direction)) = self.tab_pointer.indicator_press.take() {
+            if event.kind == MouseEventKind::Up(MouseButton::Left)
+                && event.modifiers.is_empty()
+                && point == pressed
+                && map.indicator(point) == Some(direction)
+            {
+                self.shift_tab_window(direction, false);
+            }
+            return Some(Vec::new());
+        }
+        if event.kind == MouseEventKind::Down(MouseButton::Left)
+            && event.modifiers.is_empty()
+            && self.tab_pointer.press.is_none()
+        {
+            if let Some(direction) = map.indicator(point) {
+                self.tab_pointer.indicator_press = Some((point, direction));
+                return Some(Vec::new());
+            }
+        }
         if let Some(mut resize) = self.tab_pointer.resize.take() {
             // Keep the geometry frozen while previewing the new width.
             // Reflow and persist only a matching release after a drag.
@@ -696,7 +851,6 @@ impl AppState {
             });
             return Some(Vec::new());
         }
-        let id = map.hit(event);
         let pointer = &mut self.tab_pointer;
         if !event.modifiers.is_empty() {
             return pointer.press.take().map(|_| Vec::new());
@@ -722,6 +876,9 @@ impl AppState {
             }
             MouseEventKind::Up(button) => {
                 let press = pointer.press.take()?;
+                if press.drag.is_some() {
+                    pointer.invalidate_hits();
+                }
                 if press.button != button
                     || id != Some(press.drag.unwrap_or(press.source))
                     || profile() != Some(press.profile)

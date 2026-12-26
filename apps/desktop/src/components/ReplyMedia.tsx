@@ -1,7 +1,8 @@
 import { useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type KeyboardEvent, type MouseEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { FileAudio, FileVideo, Loader2 } from 'lucide-react';
-import { videoKey, videoRates, videoSeek, watchNativeVideo } from '../lib/fileVideo';
+import { playerKey, videoRates, watchNativeVideo } from '../lib/fileVideo';
+import { watchVisibility } from '../lib/visibility';
 import { clipSession, type ReplyClip, type ReplyMediaSlot, type replyClipIndex } from '../lib/replyMedia';
 
 interface Playback {
@@ -65,7 +66,7 @@ function Clip({ item, slot, onResize }: Playback & { item: ReplyClip }) {
     // Blur, occlusion and scroll must retire even a still-pending read.
     window.addEventListener('blur', session.close, options);
     window.addEventListener('pagehide', session.close, options);
-    document.addEventListener('visibilitychange', session.verify, options);
+    const unwatch = watchVisibility(session.verify);
     document.addEventListener('focusin', session.verify, options);
     const observer = typeof IntersectionObserver !== 'undefined'
       ? new IntersectionObserver(session.verify) : undefined;
@@ -73,6 +74,7 @@ function Clip({ item, slot, onResize }: Playback & { item: ReplyClip }) {
     if (!observer) document.addEventListener('scroll', session.verify, { ...options, capture: true });
     session.verify();
     return () => {
+      unwatch();
       events.abort();
       if (frame) cancelAnimationFrame(frame);
       resize?.disconnect();
@@ -98,25 +100,11 @@ function Clip({ item, slot, onResize }: Playback & { item: ReplyClip }) {
 
   function playKey(event: KeyboardEvent<HTMLMediaElement>) {
     const media = event.currentTarget;
-    const key = videoKey(event.nativeEvent);
-    if (document.activeElement !== media || !key || key === 'expand') return;
-    // Native controls differ between WebViews. Consume both phases so a
-    // focused Space or seek runs exactly once, including on WebKit audio.
-    event.preventDefault();
-    event.stopPropagation();
-    if (!event.isTrusted || event.type === 'keyup' || !blob ||
-        (event.repeat && key !== 'back' && key !== 'forward') ||
-        session.blob !== blob || !session.bound(media) || !session.valid(media)) return;
-    if (key === 'mute') media.muted = !media.muted;
-    else if (key === 'play') {
-      if (!media.paused) media.pause();
-      else void media.play().catch(error => {
-        if (error?.name !== 'AbortError') session.fail(blob);
-      });
-    } else {
-      const target = videoSeek(media.currentTime, media.duration, key);
-      if (target !== null) media.currentTime = target;
-    }
+    if (!blob) return;
+    playerKey(event, {
+      allowed: () => event.isTrusted && session.blob === blob && session.bound(media) && session.valid(media),
+      failed: () => session.fail(blob),
+    });
   }
 
   function changeSpeed(select: HTMLSelectElement) {

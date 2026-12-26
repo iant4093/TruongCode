@@ -1130,6 +1130,10 @@ impl Host {
             || self.state.context_paint_pending()
             || self
                 .state
+                .current_agent_menu()
+                .is_some_and(|menu| !menu.painted)
+            || self
+                .state
                 .skill_menu
                 .as_ref()
                 .is_some_and(|m| m.pointer.waiting())
@@ -1142,7 +1146,7 @@ impl Host {
             })
             || self.state.awaiting_question_frame()
             || self.state.awaiting_tool_frame()
-            || self.state.tab_pointer.awaiting_column()
+            || self.state.tab_pointer.awaiting_scroll()
             || self.state.tab_pointer.awaiting_close()
             || (matches!(self.state.overlay, Overlay::Tabs { closed: false, .. })
                 && self.state.tabs.action_frame.is_none())
@@ -1514,9 +1518,10 @@ impl Host {
                             if let Event::Mouse(mouse) = &event {
                                 // The backend may have changed size before the
                                 // corresponding resize event reached this stream.
-                                use crossterm::event::MouseEventKind::{Down, Drag, Up, ScrollUp, ScrollDown};
+                                use crossterm::event::MouseEventKind::{Down, Drag, Up, ScrollUp, ScrollDown, ScrollLeft, ScrollRight};
                                 if mouse_capture && (matches!(mouse.kind, Down(_) | Drag(_) | Up(_))
-                                    || (self.state.tab_pointer.has_column() && matches!(mouse.kind, ScrollUp | ScrollDown))) {
+                                    || (self.state.tab_pointer.captures_tab_scroll()
+                                        && matches!(mouse.kind, ScrollUp | ScrollDown | ScrollLeft | ScrollRight))) {
                                     let size=terminal.size()?;
                                     if self.state.selection.moved_screen(size)
                                         || self.state.tab_pointer.moved_screen(size)
@@ -2212,6 +2217,9 @@ impl Host {
                     // Cancelling a read or dismissing a selection cannot
                     // authorize a second action with the same key.
                     self.state.tabs.action_frame = None;
+                    if let Some(menu) = &mut self.state.agent_menu {
+                        menu.painted = false;
+                    }
                 }
                 if self
                     .tab_picker_key(key, windows, super::clipboard::send_reviewed)
@@ -2306,6 +2314,18 @@ impl Host {
                             .as_ref()
                             .is_some_and(|menu| menu.pointer.complete(&self.state)))
                 {
+                    self.state.suppress_repeat = true;
+                    return true;
+                }
+                if matches!(self.state.overlay, Overlay::Agent { .. })
+                    && self.state.prompt_available()
+                    && key.modifiers == crossterm::event::KeyModifiers::CONTROL
+                    && matches!(key.code, crossterm::event::KeyCode::Char('n' | 'N'))
+                {
+                    if key.kind == crossterm::event::KeyEventKind::Press && !selected && !clipboard
+                    {
+                        self.new_chat_from_picker();
+                    }
                     self.state.suppress_repeat = true;
                     return true;
                 }
@@ -2520,8 +2540,14 @@ impl Host {
                         return changed;
                     }
                 }
-                if !blocked && wheel {
-                    if let Some(changed) = self.state.scroll_tab_column(mouse) {
+                if !blocked
+                    && (wheel
+                        || matches!(
+                            mouse.kind,
+                            MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight
+                        ))
+                {
+                    if let Some(changed) = self.state.scroll_tabs(mouse) {
                         self.state.scrollbar_input = None;
                         return changed || dismissed;
                     }
@@ -4211,6 +4237,66 @@ impl Host {
             let result = runner.run_background_resume_turn().await;
             reply.send(result);
         });
+    }
+
+    /// The profile is local to this picker and workspace. Never forward it
+    /// through the ordinary New chat command or switch the source agent.
+    fn new_chat_from_picker(&mut self) {
+        let Some(id) = self.state.new_chat_agent().map(str::to_owned) else {
+            return;
+        };
+        self.state.close_overlay();
+        match self.save_agent_chat(&id) {
+            Err(reason) => self.state.push_notice(NoticeKind::Warning, reason),
+            Ok(session) => {
+                self.remember_tab_update();
+                self.cancel_active_work();
+                self.restore_variant();
+                self.runtime.announce_session(&session);
+                self.adopt_primary_chat(&session, &[], (id != "build").then_some(id));
+                self.sync_file_policy();
+            }
+        }
+        self.state.picker_barrier = true;
+    }
+
+    fn save_agent_chat(&self, agent: &str) -> Result<SessionRecord, &'static str> {
+        use opencode_core::permission::engine::PermissionMode;
+        const STALE: &str = "Chat or agent changed. Reload the project and choose an agent again.";
+        self.check_tab_origin(self.session_id)?;
+        let source = self.prompt_owner(self.session_id).ok_or(STALE)?;
+        if !self.live_tabs.is_empty()
+            || !self.state.tabs.running.is_empty()
+            || self.state.auto_approve
+            || self.options.auto_approve
+            || self.runtime.permission_engine.mode() != PermissionMode::Interactive
+            || self.state.agents != agent_choices(&self.runtime)
+        {
+            return Err("Choose an agent from an idle chat with interactive approvals.");
+        }
+        // Recheck the loaded profile, permissions and catalog, stripping
+        // any temporary reasoning override from the source chat first.
+        let target = self.replacement_tab_runtime(source.mode)?;
+        let model = target
+            .handoff_model(agent, &source.model_id)
+            .map_err(|_| STALE)?;
+        if !target.handoff_settings_current()
+            || target.exact_primary_model(agent) != Some(&model.effective)
+            || model.stored != source.model_id
+            || agent != "build"
+                && !target.custom_primary_agent(agent).is_some_and(|entry| {
+                    target.loaded.custom_agents.get(agent) == Some(&entry.definition)
+                })
+            || !self.foreground_owner_matches(&source)
+            || !self.visible_copy_owner(&source)
+        {
+            return Err(STALE);
+        }
+        let new = NewSession::new(source.workspace_path, source.model_id).with_mode(source.mode);
+        self.runtime
+            .repository
+            .create_session_with_settings(&new, (agent != "build").then_some(agent), None)
+            .map_err(|_| "Could not create the new chat. Your original chat is still open.")
     }
 
     fn new_session(&mut self) {

@@ -43,6 +43,8 @@ import { formatImageSize } from '../lib/attachments';
 import { recordingKind, recordingLabel } from '../lib/recordings';
 import { ImageGallery } from './ImageLightbox';
 import { ReplyMedia } from './ReplyMedia';
+import { ReplyImages } from './ReplyImages';
+import { replyImageIndex } from '../lib/replyImage';
 import { replyClipIndex } from '../lib/replyMedia';
 import { StoredPrompt } from './AttachmentContext';
 import { historyContext } from '../lib/localContextHistory';
@@ -488,21 +490,24 @@ function TurnCardImpl({
     const scope = navigation?.pictures;
     if (!scope || !navigation?.sessionId || !navigation.workspace || !turn.request || turn.status !== 'completed') return;
     const documents = new Map<TextBlock, ImageDocument>();
+    const images = turn.blocks.some(block => block.kind === 'text' && block.messageId &&
+      /\.(?:png|jpe?g|webp) *`/i.test(block.text)) ? replyImageIndex() : undefined;
     let clips: ReturnType<typeof replyClipIndex> | undefined;
     for (const block of turn.blocks) {
       if (block.kind !== 'text' || !block.messageId) continue;
-      const mentions = scope.clips && /[`\[]/.test(block.text);
-      if (!mentions && !block.text.includes('![')) continue;
+      const media = scope.clips && /[`\[]/.test(block.text);
+      if (!media && !block.text.includes('![') && !(images && block.text.includes('`'))) continue;
       documents.set(block, {
         workspace: navigation.workspace, path: null, budget: scope.budget,
-        clips: mentions ? { index: clips ??= replyClipIndex(), order: documents.size } : undefined,
+        clips: media ? { index: clips ??= replyClipIndex(), order: documents.size } : undefined,
+        imageMentions: images ? { index: images, order: documents.size } : undefined,
         current: anchor => !!anchor && scope.current(turn, block, anchor),
         open(path, anchor) {
           if (scope.current(turn, block, anchor)) navigation.open({ kind: 'file', path }, anchor);
         },
       });
     }
-    return { documents, clips };
+    return { documents, clips, images };
   }, [turn, navigation]);
   // Response-level copy: assistant prose only (reasoning, compaction summaries
   // and tool output stay out). No text → the action is not rendered.
@@ -909,6 +914,7 @@ function TurnCardImpl({
               )}
               {pictures?.clips && navigation?.pictures?.clips &&
                 <ReplyMedia index={pictures.clips} slot={navigation.pictures.clips} onResize={onPromptResize} />}
+              {pictures?.images && <ReplyImages index={pictures.images} />}
             </div>
           </ImageGallery>
         )}

@@ -8,6 +8,7 @@ import type { FileNavigation } from '../lib/fileNavigation';
 import { buildTurnsFromMessages, type TurnStatus } from '../lib/ledger';
 import { imageBudget } from '../lib/markdownImage';
 import { MAX_RECORDING_BYTES } from '../lib/recordings';
+import { observeTrayVisibility, watchVisibility } from '../lib/visibility';
 import {
   clipBlob, clipMention, clipPlan, clipSession, replyClipIndex, replyMediaSlot, type ReplyClip,
 } from '../lib/replyMedia';
@@ -327,6 +328,55 @@ it('drops a stale reply or pending read and rejects unbound and hidden code befo
   next.bind(urlPlayer());
   next.close();
   expect(revoke).toHaveBeenCalledExactlyOnceWith('blob:verified');
+});
+
+it('retires reply media on native tray hide and rejects stale reads without a document blur', async () => {
+  const slot = replyMediaSlot();
+  const { item, button, row } = clip();
+  const session = clipSession(slot, item, noop);
+  const events = new Map<boolean, () => void>();
+  let visible = true;
+  const dispose = observeTrayVisibility(async (hidden, callback) => {
+    events.set(hidden, callback);
+    return () => { events.delete(hidden); };
+  }, async () => visible);
+  const unwatch = watchVisibility(session.verify);
+  const tray = async (hidden: boolean) => {
+    visible = !hidden;
+    events.get(hidden)!();
+    await Promise.resolve();
+  };
+  try {
+    await session.load(button, row);
+    const node = urlPlayer();
+    session.bind(node);
+    expect(session.bound(node)).toBe(true);
+    await tray(true);
+    expect(document.hidden).toBe(false);
+    expect(session.state).toBe('idle');
+    expect(session.bound(node)).toBe(false);
+    expect(revoke).toHaveBeenCalledExactlyOnceWith('blob:verified');
+    await session.load(button, row);
+    expect(invoke).toHaveBeenCalledTimes(1);
+    await tray(false);
+    expect(session.state).toBe('idle');
+    let complete!: (value: WorkspaceMedia) => void;
+    invoke.mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
+    const pending = session.load(button, row);
+    expect(session.state).toBe('loading');
+    await tray(true);
+    await tray(false);
+    complete(audio);
+    await pending;
+    expect(session.state).toBe('idle');
+    expect(session.blob).toBeUndefined();
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(create).toHaveBeenCalledTimes(1);
+  } finally {
+    unwatch();
+    dispose();
+    session.dispose();
+  }
 });
 
 it('never discloses denial details or late blobs after a prompt intervenes', async () => {

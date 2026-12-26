@@ -371,45 +371,45 @@ impl MessageDto {
         );
     }
 
-    /// Ordinary history carries a proof for explicit Restore Draft, never
-    /// a copy of the recording. Only transfer and restore call From directly.
+    /// Build a reference projection for tests that also check the raw transfer.
+    #[cfg(test)]
     pub(crate) fn history(message: &Message) -> Self {
-        Self::with_previews(message, &Default::default())
+        Self::with_previews(message.clone(), Default::default())
     }
 
-    /// Pair recordings with their proofs by public ordinal, even when two
-    /// recordings in the same prompt share a filename.
+    /// Take ownership of one display row. Preserve public part order and
+    /// pair each recording with its proof, even for duplicate filenames.
+    /// Only transfer and explicit draft restore call From directly.
     pub(crate) fn with_previews(
-        message: &Message,
-        indexed: &std::collections::BTreeMap<usize, RecordingPreview>,
+        mut message: Message,
+        mut indexed: std::collections::BTreeMap<usize, RecordingPreview>,
     ) -> Self {
+        // The timeline query already excludes provider replay. Use the
+        // public projection for any other source with private parts.
+        if message.public_parts().count() != message.parts.len() {
+            message.parts = message.public_parts().cloned().collect();
+        }
         let mut previews = std::collections::BTreeMap::new();
-        let parts = message
-            .public_parts()
-            .enumerate()
-            .map(|(index, part)| {
-                let MessagePart::Recording {
-                    media_type,
-                    name,
-                    data,
-                } = part
-                else {
-                    return part.clone();
-                };
-                let preview = indexed.get(&index).cloned().unwrap_or_else(|| {
-                    RecordingPreview::new(message.role, media_type, name.as_deref(), data)
-                });
-                let placeholder =
-                    MessagePart::recording(&preview.media_type, "", Some(preview.name.clone()));
-                previews.insert(index, preview);
-                placeholder
-            })
-            .collect();
+        for (index, part) in message.parts.iter_mut().enumerate() {
+            let MessagePart::Recording {
+                media_type,
+                name,
+                data,
+            } = part
+            else {
+                continue;
+            };
+            let preview = indexed.remove(&index).unwrap_or_else(|| {
+                RecordingPreview::new(message.role, media_type, name.as_deref(), data)
+            });
+            *part = MessagePart::recording(&preview.media_type, "", Some(preview.name.clone()));
+            previews.insert(index, preview);
+        }
         Self {
             id: message.id,
             session_id: message.session_id,
             role: message.role,
-            parts,
+            parts: message.parts,
             created_at: message.created_at,
             tool_changes: None,
             previews: (!previews.is_empty()).then_some(previews),
@@ -1774,6 +1774,43 @@ mod tests {
             })
         );
         assert!(value.get("workspace_path").is_none());
+    }
+
+    #[test]
+    fn history_moves_large_public_text_and_files_and_retains_the_same_wire_shape() {
+        let message = Message::new(
+            Uuid::new_v4(),
+            Role::User,
+            vec![
+                MessagePart::text("x".repeat(256 * 1024)),
+                MessagePart::image("image/png", "b".repeat(1024 * 1024), None),
+                MessagePart::document(
+                    "application/pdf",
+                    "c".repeat(2 * 1024 * 1024),
+                    Some("file.pdf".to_owned()),
+                ),
+            ],
+            8,
+        );
+        let pointers = |parts: &[MessagePart]| {
+            parts
+                .iter()
+                .map(|part| match part {
+                    MessagePart::Text { text } => text.as_ptr(),
+                    MessagePart::Image { data, .. } | MessagePart::Document { data, .. } => {
+                        data.as_ptr()
+                    }
+                    _ => panic!("unexpected part"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let previous = pointers(&message.parts);
+        let parts = message.parts.as_ptr();
+        let expected = serde_json::to_vec(&MessageDto::from(&message)).unwrap();
+        let display = MessageDto::with_previews(message, Default::default());
+        assert_eq!(display.parts.as_ptr(), parts);
+        assert_eq!(pointers(&display.parts), previous);
+        assert!(serde_json::to_vec(&display).unwrap() == expected);
     }
 
     #[test]

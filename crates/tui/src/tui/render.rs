@@ -707,9 +707,10 @@ fn draw_chat(
     if let Some(menu) = &mut state.skill_menu {
         menu.pointer.bind(modals.painted_skill);
     }
-    if let (Some(menu), Some(page)) = (&mut state.agent_menu, modals.agent_page) {
+    if let (Some(menu), Some((page, new_chat))) = (&mut state.agent_menu, modals.agent_page) {
         menu.page = page;
         menu.painted = true;
+        menu.new_chat_visible = new_chat;
     }
     state.bind_recent(modals.file_path.as_ref().and_then(|shown| shown.recent));
     if matches!(state.overlay, Overlay::Files { .. }) {
@@ -810,7 +811,7 @@ struct ModalLayout {
     steer_visible: bool,
     secret_visible: bool,
     delete_visible: bool,
-    agent_page: Option<usize>,
+    agent_page: Option<(usize, bool)>,
     painted_skill: Option<Box<super::app::skill_pointer::Frame>>,
     local_session: Option<uuid::Uuid>,
     saved_ready: bool,
@@ -5031,7 +5032,7 @@ fn render_agent_picker(
     state: &AppState,
     selected: usize,
     theme: &Theme,
-) -> Option<usize> {
+) -> Option<(usize, bool)> {
     let mut notice = |text: &str| {
         let rect = centered_rect(area, 60, 1);
         frame.render_widget(Clear, rect);
@@ -5076,7 +5077,6 @@ fn render_agent_picker(
         theme,
     );
     let inner = block.inner(rect);
-    frame.render_widget(block, rect);
     let inner_width = usize::from(inner.width);
     let inner_height = usize::from(inner.height);
     let visible_rows = (inner_height.saturating_sub(1 + extra_hint) / 2).max(1);
@@ -5122,8 +5122,10 @@ fn render_agent_picker(
     }
     let window = visible_window(selected, count, visible_rows);
     let current_id = state.active_agent.as_deref().unwrap_or("build");
+    let mut new_chat = false;
     for (position, &agent_index) in rows.iter().enumerate().skip(window).take(visible_rows) {
-        let [id, description, model, tools] = state.agents.get(agent_index)?.picker_fields()?;
+        let agent = state.agents.get(agent_index)?;
+        let [id, description, model, tools] = agent.picker_fields()?;
         let is_selected = position == selected;
         let is_current = id == current_id;
         let marker = if is_selected {
@@ -5156,6 +5158,17 @@ fn render_agent_picker(
                 Style::new().fg(theme.secondary),
             ),
         ];
+        if is_selected {
+            // Do not advertise or authorize a fresh chat with a clipped
+            // agent/model pair, hidden policy, or unattended approval.
+            new_chat = complete
+                && !menu.invalid
+                && !state.auto_approve
+                && state.tabs.running.is_empty()
+                && model == agent.model
+                && tools == agent.tools
+                && first.iter().map(Span::width).sum::<usize>() <= inner_width;
+        }
         if is_current {
             first.push(Span::styled("  ● current", Style::new().fg(theme.success)));
         }
@@ -5201,8 +5214,14 @@ fn render_agent_picker(
             Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
         )));
     }
+    let block = if new_chat {
+        block.title_bottom(Line::styled(" Ctrl+N new chat here ", theme.keycap()))
+    } else {
+        block
+    };
+    frame.render_widget(block, rect);
     frame.render_widget(Paragraph::new(Text::from(lines)), inner);
-    (complete && !menu.invalid).then_some(visible_rows)
+    (complete && !menu.invalid).then_some((visible_rows, new_chat))
 }
 
 fn render_stash(
@@ -5443,7 +5462,10 @@ fn tab_label(
     let pad = slot.saturating_sub(Span::raw(&clipped).width());
     let label = format!("{clipped}{}", " ".repeat(pad));
     if interactive && state.tab_pointer.highlighted(tab.id) {
-        style = style.fg(theme.accent).add_modifier(Modifier::UNDERLINED);
+        if status.marker.is_empty() {
+            style = style.fg(theme.accent);
+        }
+        style = style.add_modifier(Modifier::UNDERLINED);
     }
     (Span::styled(label, style), overflow)
 }
@@ -5564,6 +5586,11 @@ fn render_tab_column(
         lines[0] = Line::styled(text, style);
         block = block.border_style(style);
     }
+    if let Some(map) = &map {
+        state
+            .tab_pointer
+            .preview_order(map, &mut lines[1..1 + count]);
+    }
     frame.render_widget(Paragraph::new(lines).block(block), area);
     map
 }
@@ -5592,12 +5619,26 @@ fn render_tab_strip(
         0
     };
     let count = tabs.len().min((width.saturating_sub(edge * 2) / 20).max(1));
-    let start = visible_window(active, tabs.len(), count);
+    let start = map
+        .as_ref()
+        .and_then(|map| state.tab_pointer.start(map, state, count))
+        .unwrap_or_else(|| visible_window(active, tabs.len(), count));
     let slot = (width.saturating_sub(edge * 2) / count).min(32);
     let mut line = Vec::new();
+    let edge_style = if map.is_some() {
+        theme.keycap()
+    } else {
+        theme.muted_style()
+    };
     if start > 0 {
-        line.push(Span::styled(format!("‹{start} "), theme.muted_style()));
+        let arrow = Span::styled(format!("‹{start}"), edge_style);
+        if let Some(map) = &mut map {
+            map.overflow(0, arrow.width(), true);
+        }
+        line.push(arrow);
+        line.push(Span::raw(" "));
     }
+    let first = line.len();
     let mut column = line.iter().map(Span::width).sum::<usize>();
     for (offset, tab) in tabs.iter().skip(start).take(count).enumerate() {
         let index = start + offset;
@@ -5610,9 +5651,19 @@ fn render_tab_strip(
     }
     let remaining = tabs.len().saturating_sub(start + count);
     if remaining > 0 {
-        line.push(Span::styled(format!(" {remaining}›"), theme.muted_style()));
+        let arrow = Span::styled(format!("{remaining}›"), edge_style);
+        if let Some(map) = &mut map {
+            map.overflow(column + 1, arrow.width(), false);
+        }
+        line.push(Span::raw(" "));
+        line.push(arrow);
     } else if let Some(text) = map.as_mut().and_then(|map| map.add_button(column, 0)) {
         line.push(Span::styled(text, theme.keycap()));
+    }
+    if let Some(map) = &map {
+        state
+            .tab_pointer
+            .preview_order(map, &mut line[first..first + count]);
     }
     frame.render_widget(Paragraph::new(Line::from(line)), area);
     map

@@ -49,29 +49,32 @@ pub(super) fn visible(
         Some(json!({"todos":rows}))
     });
 
+    // A repeated call id or identical arguments must never select another
+    // invocation. Capture the exact public position while the projection
+    // is borrowed, before transferring its allocations into the response.
+    let selected =
+        last.and_then(|leader| {
+            messages.iter().enumerate().rev().find_map(|(index, row)| {
+                row.public_parts().position(|part| matches!(part,
+                MessagePart::ToolCall { arguments, .. } if std::ptr::eq(leader, arguments)
+            )).map(|part| (index, part))
+            })
+        });
     let marker = format!("\n\n{TODO_SECTION_HEADING}\n- [");
-    let rendered = messages
-        .iter()
+    let (session, rows) = projection.into_rows();
+    let rendered = rows
         .enumerate()
-        .map(|(index, source)| {
-            let mut message = match projection.previews(index) {
-                Some(previews) => MessageDto::with_previews(source, previews),
-                None => MessageDto::history(source),
-            };
-            if projection.session.parent_id.is_none() && source.role == opencode_core::Role::Tool {
-                message.display_changes(changes.remove(&source.id).unwrap_or_default());
+        .map(|(index, (source, previews))| {
+            let mut message = MessageDto::with_previews(source, previews);
+            if session.parent_id.is_none() && message.role == opencode_core::Role::Tool {
+                message.display_changes(changes.remove(&message.id).unwrap_or_default());
             }
-            // Compare identity to the original part, not its content or an ID
-            // which a user can import more than once. public_parts skips private
-            // provider replay items, just as MessageDto::history does.
-            for (original, part) in source.public_parts().zip(&mut message.parts) {
+            for (part_index, part) in message.parts.iter_mut().enumerate() {
                 match part {
                     MessagePart::ToolCall {
                         name, arguments, ..
                     } if name == "todowrite" => {
-                        let selected = matches!(original, MessagePart::ToolCall{arguments:row,..}
-                        if last.is_some_and(|leader|std::ptr::eq(leader,row)));
-                        *arguments = if selected {
+                        *arguments = if selected == Some((index, part_index)) {
                             safe.take().unwrap_or(Value::Null)
                         } else {
                             Value::Null
@@ -83,8 +86,8 @@ pub(super) fn visible(
                         images,
                         ..
                     } if name == "todowrite" => {
-                        output.clear();
-                        images.clear();
+                        *output = String::new();
+                        *images = Vec::new();
                     }
                     MessagePart::Compaction { summary, .. } => {
                         // Generated summaries repeat task labels and server IDs.
@@ -99,7 +102,7 @@ pub(super) fn visible(
         })
         .collect();
     Ok(Some(PreparedDisplay {
-        session: projection.session,
+        session,
         messages: rendered,
     }))
 }

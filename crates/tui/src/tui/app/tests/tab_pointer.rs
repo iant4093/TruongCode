@@ -594,6 +594,181 @@ async fn tab_buttons_use_the_painted_cells_keep_drafts_and_open_the_correct_pick
 }
 
 #[tokio::test]
+async fn drag_preview_moves_only_painted_labels_and_commits_against_the_original_slots() {
+    let provider = MockAnthropic::start().await;
+    for vertical in [false, true] {
+        let f = TuiFixture::new(&provider.base_url);
+        let (mut host, ids @ [a, b, c]) = three(&f).await;
+        host.restore_open_tabs();
+        host.state.view.vertical_tabs = vertical;
+        host.state.view.tab_width = 24;
+        let position = |slot: u16| {
+            if vertical {
+                (5, slot + 2)
+            } else {
+                (slot * 32 + 5, 1)
+            }
+        };
+        let painted = |host: &mut Host| {
+            let rows = lines(host, W, H);
+            let labels = if vertical {
+                rows[2..5].concat()
+            } else {
+                rows[1].clone()
+            };
+            let mut order = ["Wide", "Beta", "Gamma"];
+            order.sort_by_key(|title| labels.find(title).unwrap_or_else(|| panic!("{labels}")));
+            order
+        };
+        assert_eq!(painted(&mut host), ["Wide", "Beta", "Gamma"]);
+        let before = host.runtime.repository.list_sessions().unwrap();
+        let (x, y) = position(0);
+        assert!(send(&mut host, Down(Left), x, y, KeyModifiers::NONE).await);
+        for (slot, expected) in [
+            (2, ["Beta", "Gamma", "Wide"]),
+            (1, ["Beta", "Wide", "Gamma"]),
+            (0, ["Wide", "Beta", "Gamma"]),
+            (2, ["Beta", "Gamma", "Wide"]),
+        ] {
+            let (x, y) = position(slot);
+            assert!(send(&mut host, Drag(Left), x, y, KeyModifiers::NONE).await);
+            assert_eq!(painted(&mut host), expected);
+            assert_eq!(order(&host), ids);
+            assert_eq!(host.session_id, c);
+            assert_eq!(host.state.composer.text(), "private gamma");
+            assert_eq!(host.runtime.repository.list_sessions().unwrap(), before);
+            assert!(host.state.tab_pointer.hover_deadline().is_none());
+        }
+        let (x, y) = position(2);
+        assert!(send(&mut host, Up(Left), x, y, KeyModifiers::NONE).await);
+        assert_eq!(order(&host), [b, c, a]);
+        assert_eq!(painted(&mut host), ["Beta", "Gamma", "Wide"]);
+        assert_eq!(host.session_id, c);
+        workspace_shortcut(&mut host, '3').await;
+        assert_eq!(host.state.composer.text(), "private alpha");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn drag_preview_never_reuses_a_displaced_cell_after_interrupted_input() {
+    let provider = MockAnthropic::start().await;
+    for case in [
+        "middle",
+        "right",
+        "modifier",
+        "away",
+        "motion",
+        "wheel",
+        "focus",
+        "resize",
+        "modal",
+        "renamed",
+        "epoch",
+        "wrong slot",
+    ] {
+        let f = TuiFixture::new(&provider.base_url);
+        let (mut host, ids) = clipped(&f).await;
+        let vertical = case == "wheel";
+        host.state.view.vertical_tabs = vertical;
+        host.state.view.tab_width = 24;
+        let (origin, dest) = if vertical {
+            ((4, 2), (22, 4))
+        } else {
+            ((4, 1), (95, 1))
+        };
+        let plain = KeyModifiers::NONE;
+        lines(&mut host, W, H);
+        assert!(send(&mut host, Down(Left), origin.0, origin.1, plain).await);
+        assert!(send(&mut host, Drag(Left), dest.0, dest.1, plain).await);
+        let view = lines(&mut host, W, H);
+        assert!(!view.concat().contains('✕') && !view[0].contains(LONG));
+        assert!(host.state.tab_pointer.hover_deadline().is_none());
+        let (x, y) = dest;
+        match case {
+            "middle" | "right" => {
+                let button = if case == "middle" { Middle } else { Right };
+                send(&mut host, Down(button), x, y, plain).await;
+                send(&mut host, Up(button), x, y, plain).await;
+            }
+            "modifier" => {
+                send(&mut host, Up(Left), x, y, KeyModifiers::SHIFT).await;
+            }
+            "away" => {
+                send(&mut host, Drag(Left), x, H - 1, plain).await;
+            }
+            "motion" => {
+                send(&mut host, Moved, x, y, plain).await;
+            }
+            "wheel" => {
+                send(&mut host, MouseEventKind::ScrollDown, x, y, plain).await;
+            }
+            "focus" => {
+                host.handle_terminal_event(Event::FocusLost).await;
+            }
+            "resize" => {
+                host.handle_terminal_event(Event::Resize(W + 2, H)).await;
+            }
+            "modal" => host.state.open_help(),
+            "renamed" => changed_title(&mut host, ids[1], "Changed"),
+            "epoch" => host.state.transcript_epoch += 1,
+            "wrong slot" => {
+                send(&mut host, Up(Left), 45, 1, plain).await;
+            }
+            _ => unreachable!(),
+        }
+        // A late release and an entire click before repaint cannot act on
+        // the chat previously underneath the provisional title.
+        for kind in [Up(Left), Down(Middle), Up(Middle)] {
+            send(&mut host, kind, x, y, plain).await;
+        }
+        assert_eq!(order(&host), ids, "{case}");
+        assert_eq!(host.session_id, ids[2], "{case}");
+        assert_eq!(host.state.composer.text(), "private gamma", "{case}");
+        assert!(host.state.tabs.recently_closed().is_none(), "{case}");
+        assert!(
+            !matches!(host.state.overlay, Overlay::Tabs { .. }),
+            "{case}"
+        );
+        assert!(host.state.tab_pointer.hover_deadline().is_none());
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn drag_preview_in_a_compact_rail_keeps_titles_private_and_status_with_its_tab() {
+    use crate::tui::tabs::Unread;
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let (mut host, [a, b, c]) = vertical(&f).await;
+    host.state.view.tab_width = 5;
+    host.state.tabs.open[0].unread_kind = Some(Unread::Failed);
+    let cells = |host: &mut Host| {
+        let screen = lines(host, W, H);
+        let rows = [2, 3, 4].map(|row: usize| screen[row].chars().take(4).collect::<String>());
+        for title in ["Wide", "Beta", "Gamma"] {
+            assert!(!rows.concat().contains(title));
+        }
+        rows
+    };
+    let [one, two, three] = cells(&mut host);
+    assert!(one.contains('×') && three.contains('>'));
+    let plain = KeyModifiers::NONE;
+    assert!(send(&mut host, Down(Left), 1, 4, plain).await);
+    assert!(send(&mut host, Drag(Left), 1, 2, plain).await);
+    assert_eq!(cells(&mut host), [three, one, two]);
+    assert_eq!(order(&host), [a, b, c]);
+    assert!(send(&mut host, Up(Left), 1, 2, plain).await);
+    assert_eq!(order(&host), [c, a, b]);
+    assert_eq!(host.state.session_id, Some(c));
+    assert_eq!(host.state.composer.text(), "private gamma");
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn tab_drag_reorders_only_on_release_without_rewriting_focus_or_visit_history() {
     let provider = MockAnthropic::start().await;
     let f = TuiFixture::new(&provider.base_url);
@@ -1303,6 +1478,182 @@ fn top(host: &mut Host) -> usize {
 }
 
 #[tokio::test]
+async fn horizontal_overflow_wheel_keeps_the_transcript_draft_and_active_session_in_place() {
+    use MouseEventKind::{ScrollDown, ScrollLeft, ScrollRight, ScrollUp};
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = many_tabs(&f, false).await;
+    host.state.view.vertical_tabs = false;
+    let ids = order(&host);
+    host.state
+        .transcript
+        .extend((0..40).map(|n| TranscriptEntry::User {
+            text: format!("line {n}"),
+        }));
+    host.state.follow_latest();
+    host.state.scroll_up(8);
+    let initial = row(&mut host, W, H);
+    assert!(initial.concat().contains("‹6") && initial.concat().contains("Choice 10"));
+    let old = x(&initial, "Choice 7");
+    assert!(at(&mut host, ScrollUp, old).await);
+    assert_eq!(host.state.scroll_back, 8);
+    assert!(at(&mut host, ScrollLeft, old).await);
+    assert!(host.awaiting_confirmation_frame());
+    // Buffered input still belongs to the last frame, never to the new slot.
+    at(&mut host, Down(Middle), old).await;
+    at(&mut host, Up(Middle), old).await;
+    let previous = row(&mut host, W, H).concat();
+    assert!(
+        previous.contains("‹4") && previous.contains("2›") && previous.contains("Choice 5"),
+        "{previous}"
+    );
+    assert!(!previous.contains("Choice 10"));
+    assert!(at(&mut host, ScrollRight, old).await);
+    assert!(at(&mut host, ScrollDown, old).await);
+    assert_eq!(row(&mut host, W, H), initial);
+    assert!(!at(&mut host, ScrollDown, old).await);
+    assert!(!send(&mut host, ScrollUp, old, 1, KeyModifiers::SHIFT).await);
+    assert_eq!(host.state.scroll_back, 8);
+    assert_eq!(host.session_id, ids[9]);
+    assert_eq!(order(&host), ids);
+    assert_eq!(host.state.composer.text(), "leave this draft alone");
+    assert!(host.state.tabs.recently_closed().is_none());
+    assert!(send(&mut host, ScrollUp, old, 4, KeyModifiers::NONE).await);
+    assert!(host.state.scroll_back > 8);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn horizontal_overflow_arrows_reveal_one_slot_even_on_a_single_title_strip() {
+    let provider = MockAnthropic::start().await;
+    for width in [30, 52] {
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = many_tabs(&f, true).await;
+        // At this width even a compact vertical rail falls back to a strip.
+        let ids = order(&host);
+        let original = row(&mut host, width, H);
+        let first = if width == 30 { "‹9" } else { "‹8" };
+        let latest = x(&original, first);
+        assert_eq!(latest, 0);
+        for offset in [0, 1] {
+            assert!(at(&mut host, Down(Left), latest + offset).await);
+            assert_eq!(row(&mut host, width, H), original);
+            assert!(at(&mut host, Up(Left), latest + offset).await);
+            assert!(host.awaiting_confirmation_frame());
+            let previous = row(&mut host, width, H);
+            assert!(
+                previous.concat().contains("Choice 9") && !previous.concat().contains("Choice 10")
+            );
+            let next = x(&previous, "1›");
+            assert!(at(&mut host, Down(Left), next + offset).await);
+            assert!(at(&mut host, Up(Left), next + offset).await);
+            assert_eq!(row(&mut host, width, H), original);
+            assert_eq!(host.session_id, ids[9]);
+            assert_eq!(host.state.composer.text(), "leave this draft alone");
+            assert_eq!(host.state.scroll_back, 0);
+        }
+        assert!(at(&mut host, MouseEventKind::ScrollUp, latest).await);
+        let previous = row(&mut host, width, H);
+        let nine = x(&previous, "Choice 9");
+        assert!(at(&mut host, Down(Left), nine).await);
+        assert!(at(&mut host, Up(Left), nine).await);
+        assert_eq!(host.session_id, ids[8]);
+        assert!(row(&mut host, width, H).concat().contains("Choice 9"));
+        host_key(&mut host, KeyCode::Char('0'), KeyModifiers::CONTROL).await;
+        assert_eq!(host.session_id, ids[9]);
+        assert_eq!(row(&mut host, width, H), original);
+        assert_eq!(host.state.composer.text(), "leave this draft alone");
+        assert_eq!(order(&host), ids);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn horizontal_overflow_rejects_interrupted_clicks_and_requires_a_fresh_layout() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = many_tabs(&f, false).await;
+    host.state.view.vertical_tabs = false;
+    let ids = order(&host);
+    let original = row(&mut host, W, H);
+    assert_eq!(x(&original, "‹6"), 0);
+    for case in [
+        "up only",
+        "other",
+        "repeat",
+        "wrong cell",
+        "modified",
+        "move",
+        "drag",
+        "focus",
+        "resize",
+        "epoch",
+        "layout",
+    ] {
+        if case != "up only" {
+            assert!(at(&mut host, Down(Left), 0).await, "{case}");
+        }
+        match case {
+            "other" => {
+                at(&mut host, Up(Right), 0).await;
+            }
+            "repeat" => {
+                at(&mut host, Down(Left), 0).await;
+            }
+            "wrong cell" => {
+                at(&mut host, Up(Left), 1).await;
+            }
+            "modified" => {
+                send(&mut host, Up(Left), 0, 1, KeyModifiers::CONTROL).await;
+            }
+            "move" => {
+                at(&mut host, Moved, 5).await;
+            }
+            "drag" => {
+                at(&mut host, Drag(Left), 0).await;
+            }
+            "focus" => {
+                host.handle_terminal_event(Event::FocusLost).await;
+            }
+            "resize" => {
+                row(&mut host, 52, H);
+            }
+            "epoch" => host.state.transcript_epoch += 1,
+            "layout" => {
+                host.state.view.vertical_tabs = true;
+                lines(&mut host, W, H);
+                host.state.view.vertical_tabs = false;
+            }
+            "up only" => {}
+            _ => unreachable!(),
+        }
+        at(&mut host, Up(Left), 0).await;
+        assert_eq!(row(&mut host, W, H), original, "{case}");
+        assert_eq!(host.session_id, ids[9], "{case}");
+    }
+    // A round-trip scroll burst must not turn a buffered click into a close.
+    assert!(at(&mut host, MouseEventKind::ScrollUp, 4).await);
+    assert!(at(&mut host, MouseEventKind::ScrollDown, 4).await);
+    assert!(host.awaiting_confirmation_frame());
+    at(&mut host, Down(Middle), 4).await;
+    at(&mut host, Up(Middle), 4).await;
+    assert_eq!(row(&mut host, W, H), original);
+    assert!(at(&mut host, MouseEventKind::ScrollLeft, 5).await);
+    assert!(row(&mut host, W, H).concat().contains("‹5"));
+    host.state.view.vertical_tabs = true;
+    assert_eq!(top(&mut host), 6);
+    host.state.view.vertical_tabs = false;
+    assert_eq!(row(&mut host, W, H), original);
+    assert!(host.state.tabs.recently_closed().is_none());
+    assert_eq!(order(&host), ids);
+    assert_eq!(host.state.composer.text(), "leave this draft alone");
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn vertical_wheel_scrolls_only_the_column_even_in_bursts_and_at_either_edge() {
     use MouseEventKind::{ScrollDown, ScrollUp};
     let provider = MockAnthropic::start().await;
@@ -1320,7 +1671,7 @@ async fn vertical_wheel_scrolls_only_the_column_even_in_bursts_and_at_either_edg
         for row in [1, 3, 7] {
             assert!(send(&mut host, ScrollUp, 2, row, plain).await);
         }
-        assert!(host.state.tab_pointer.awaiting_column());
+        assert!(host.state.tab_pointer.awaiting_scroll());
         assert!(host.awaiting_confirmation_frame());
         // A press from before the scroll was painted cannot select either
         // the old first row (6) or the still-invisible new first row (3).
@@ -1328,7 +1679,7 @@ async fn vertical_wheel_scrolls_only_the_column_even_in_bursts_and_at_either_edg
         send(&mut host, Up(Left), 2, 2, plain).await;
         assert_eq!(host.session_id, ids[9]);
         assert_eq!(top(&mut host), 3);
-        assert!(!host.state.tab_pointer.awaiting_column());
+        assert!(!host.state.tab_pointer.awaiting_scroll());
         assert_eq!(host.state.composer.text(), "leave this draft alone");
         assert_eq!(host.state.scroll_back, 0);
         assert_eq!(ids, order(&host));
@@ -1438,7 +1789,7 @@ async fn vertical_wheel_preserves_pointer_authority_and_ignores_stale_rows_after
     lines(&mut host, W, 12);
     assert!(host
         .state
-        .scroll_tab_column(MouseEvent {
+        .scroll_tabs(MouseEvent {
             kind: ScrollUp,
             column: 3,
             row: 3,

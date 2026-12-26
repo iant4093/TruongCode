@@ -4458,6 +4458,66 @@ fn terminal_skill_menu_rechecks_live_manifest_and_clipped_id_in_both_layouts() {
 }
 
 #[test]
+fn terminal_primary_agent_opens_a_separate_empty_chat_from_the_visible_picker() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let args: &[&str] = if mini {
+            &["mini", "--scrollback", "--replay-limit", "1"]
+        } else {
+            &["tui"]
+        };
+        let cmd = Pty::fixture_command(dir, "http://127.0.0.1:1", args, None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let agents = paths.workspace_root.join(".opencode/agents");
+        fs::create_dir_all(&agents).unwrap();
+        fs::write(agents.join("coach.md"),"---\ndescription: Release guide\nmode: primary\ntools: read, glob\n---\nPRIVATE_COACH_BODY").unwrap();
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let original = db.list_sessions().unwrap().pop().unwrap();
+        let mut term = Pty::attach(cmd, false);
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        term.send(b"/agent\r");
+        term.wait("agent · current build");
+        term.wait("Release guide");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[200~RLS GDE glob\x1b[201~");
+        term.wait("RLS GDE glob");
+        term.wait("\x1b[?25l");
+        term.resize(27, 109);
+        term.wait("Release guide");
+        term.wait("Ctrl+N new chat here");
+        term.wait("\x1b[?25l");
+        assert_eq!(db.list_sessions().unwrap().len(), 1);
+        term.send(b"\x0e");
+        // A different session always uses a fresh private draft frame,
+        // including when Mini started on the original replay surface.
+        term.wait("agent: coach");
+        term.wait_for_draft_frame("new session");
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for private in ["Release guide", "RLS GDE glob", "Ctrl+N new chat here"] {
+            assert!(!public.contains(private), "exposed {private}");
+        }
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("PRIVATE_COACH_BODY"));
+        let sessions = db.list_sessions().unwrap();
+        assert_eq!(sessions.len(), 2);
+        let new = sessions.iter().find(|s| s.id != original.id).unwrap();
+        assert_eq!(new.workspace_path, original.workspace_path);
+        assert_eq!(
+            db.get_session_agent(new.id).unwrap().as_deref(),
+            Some("coach")
+        );
+        assert!(db.load_messages(new.id).unwrap().is_empty());
+        assert_eq!(db.get_session_agent(original.id).unwrap(), None);
+        assert_eq!(db.load_messages(original.id).unwrap().len(), 4);
+    }
+}
+
+#[test]
 fn terminal_primary_agent_filter_keeps_private_choices_off_scrollback_until_selected() {
     for mini in [true, false] {
         let root = tempfile::tempdir().unwrap();
@@ -4822,6 +4882,172 @@ fn terminal_vertical_wheel_moves_the_real_tab_column_and_never_creates_one_in_mi
             "Open tabs ·",
         ] {
             assert!(!public.contains(forbidden), "{forbidden}");
+        }
+    }
+}
+
+#[test]
+fn terminal_tab_horizontal_overflow_scrolls_and_clicks_without_activating_hidden_chats() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = ConfigPaths::from_roots(
+        root.path().join("config"),
+        root.path().join("data"),
+        root.path().join("project"),
+    );
+    let command = Pty::fixture_command(
+        root.path(),
+        "http://127.0.0.1:1",
+        &["tui"],
+        None,
+        None,
+        None,
+        None,
+    );
+    let db = SqliteRepository::open(database_path(&paths)).unwrap();
+    let source = db.list_sessions().unwrap().pop().unwrap();
+    let saved = db.load_messages(source.id).unwrap();
+    fs::write(
+        paths.data_dir.join("tui-view.json"),
+        serde_json::json!({
+            "tab_strip":"always", "vertical_tabs":true, "tab_width":5, "animations":false
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut term = Pty::attach(command, false);
+    term.wait_for_draft_frame("RECENT_REPLY");
+    for draft in ["BBBBBBBB", "CCCCCCCC", "DDDDDDDD", "EEEEEEEE"] {
+        term.send(format!("\x0e\x1b[200~{draft}\x1b[201~").as_bytes());
+        term.wait_for_draft_frame(draft);
+    }
+    // Two horizontal slots now fit. The active fifth draft should remain
+    // editable even while the strip shows only earlier titles.
+    term.resize(18, 52);
+    term.wait("‹3");
+    term.wait_for_draft_frame("EEEEEEEE");
+    let first = term.mark;
+    term.send(b"\x1b[<64;5;2M\x1b[200~+WHEEL\x1b[201~");
+    term.wait("1›");
+    term.wait_for_draft_frame("+WHEEL");
+    term.send(b"\x1b[<0;1;2M\x1b[<0;1;2m\x1b[200~+LEFT\x1b[201~");
+    term.wait_for_draft_frame("+LEFT");
+    // Reaching the first title removes the left indicator, moving the
+    // right indicator three cells to the left.
+    term.send(b"\x1b[<0;1;2M\x1b[<0;1;2m");
+    term.wait("3›");
+    term.send(b"\x1b[<0;49;2M\x1b[<0;49;2m\x1b[200~+RIGHT\x1b[201~");
+    term.wait_for_draft_frame("+RIGHT");
+    let scroll = String::from_utf8_lossy(&term.bytes[first..term.mark]);
+    for marker in ["scrolled", "BBBBBBBB", "CCCCCCCC", "DDDDDDDD"] {
+        assert!(!scroll.contains(marker), "{scroll:?}");
+    }
+    // Only a fresh click on the revealed second title changes chat.
+    term.send(b"\x1b[<0;6;2M\x1b[<0;6;2m");
+    term.wait_for_draft_frame("BBBBBBBB");
+    term.send(b"\x185");
+    term.wait_for_draft_frame("EEEEEEEE+WHEEL+LEFT+RIGHT");
+    term.shutdown();
+    let sessions = db.list_sessions().unwrap();
+    assert_eq!(sessions.len(), 5);
+    assert_eq!(db.load_messages(source.id).unwrap(), saved);
+    for chat in sessions.iter().filter(|row| row.id != source.id) {
+        assert!(db.load_messages(chat.id).unwrap().is_empty());
+    }
+    let public = Pty::primary(&term.bytes);
+    for hidden in [
+        "private_title",
+        "BBBBBBBB",
+        "CCCCCCCC",
+        "EEEEEEEE",
+        "+WHEEL",
+        "+LEFT",
+        "+RIGHT",
+        "‹3",
+        "1›",
+        "3›",
+    ] {
+        assert!(!public.contains(hidden), "{hidden}");
+    }
+}
+
+#[test]
+fn terminal_tab_drag_previews_order_but_only_release_moves_the_saved_tabs() {
+    for vertical in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let command =
+            Pty::fixture_command(root, "http://127.0.0.1:1", &["tui"], None, None, None, None);
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let source = db.list_sessions().unwrap().pop().unwrap();
+        let before = db.load_messages(source.id).unwrap();
+        fs::write(
+            paths.data_dir.join("tui-view.json"),
+            serde_json::json!({
+                "tab_strip":"always", "vertical_tabs":vertical, "tab_width":24, "animations":false
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let layout = paths.data_dir.join(format!(
+            "tui-tabs-{}.json",
+            opencode_storage::snapshots::workspace_hash(
+                &canonicalize_workspace(&paths.workspace_root).unwrap()
+            )
+        ));
+        let mut term = Pty::attach(command, false);
+        term.wait_for_draft_frame("RECENT_REPLY");
+        term.send(b"/settings remember open tabs\r");
+        term.wait("Remember open tabs");
+        term.wait("Reopen tabs for this project");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[C\x1bOR");
+        term.wait("\x1b[?25h");
+        term.send(b"\x1b[200~AAAAAAXXX\x1b[201~");
+        term.wait_for_draft_frame("AAAAAAXXX");
+        term.send(b"\x0e\x1b[200~BBBBBBYYY\x1b[201~");
+        term.wait_for_draft_frame("BBBBBBYYY");
+        let saved = fs::read(&layout).unwrap();
+        let (from, to) = if vertical {
+            ("6;3", "6;4")
+        } else {
+            ("6;2", "38;2")
+        };
+        term.send(format!("\x1b[<0;{from}M").as_bytes());
+        // A second cursor update can follow a paste. Wait for the actual
+        // underlined source before capturing the reordered frame.
+        term.wait_for_draft_frame("1* private_title");
+        let first = term.mark;
+        term.send(format!("\x1b[<32;{to}M").as_bytes());
+        term.wait_for_draft_frame("1* private_title");
+        let preview = String::from_utf8_lossy(&term.bytes[first..term.mark]);
+        assert!(
+            matches!((preview.find("New chat"), preview.find("private_title")),
+            (Some(new), Some(old)) if new < old),
+            "vertical={vertical}: {preview:?}"
+        );
+        assert!(!preview.contains('✕') && !preview.contains("AAAAAAXXX"));
+        assert_eq!(fs::read(&layout).unwrap(), saved);
+        term.send(format!("\x1b[<0;{to}m").as_bytes());
+        term.wait_for_draft_frame("2* private_title");
+        term.send(b"\x182");
+        term.wait_for_draft_frame("AAAAAAXXX");
+        term.send(b"\x181");
+        term.wait_for_draft_frame("BBBBBBYYY");
+        term.shutdown();
+        let sessions = db.list_sessions().unwrap();
+        assert_eq!(sessions.len(), 2);
+        let other = sessions.iter().find(|row| row.id != source.id).unwrap();
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&fs::read(&layout).unwrap()).unwrap();
+        assert_eq!(persisted["tabs"][0]["id"], other.id.to_string());
+        assert_eq!(persisted["tabs"][1]["id"], source.id.to_string());
+        assert_eq!(db.load_messages(source.id).unwrap(), before);
+        assert!(db.load_messages(other.id).unwrap().is_empty());
+        for private in ["private_title", "AAAAAAXXX", "BBBBBBYYY"] {
+            assert!(!Pty::primary(&term.bytes).contains(private));
+            assert!(!persisted.to_string().contains(private));
         }
     }
 }
