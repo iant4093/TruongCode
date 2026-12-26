@@ -365,6 +365,8 @@ export function sessionMeta(session: SessionDto, nowMs: number = Date.now()): st
 /** Title-cased tool status for inspector and tool-row badges. */
 export function toolStatusLabel(status: ToolStatus): string {
   switch (status) {
+    case 'cancelled':
+      return 'Cancelled';
     case 'unknown':
       return 'Outcome unknown';
     case 'running':
@@ -379,6 +381,7 @@ export function toolStatusLabel(status: ToolStatus): string {
 /** Badge tone matching a tool status (template quiet semantic palette). */
 export function toolStatusTone(status: ToolStatus): 'info' | 'danger' | 'ok' | 'warn' {
   switch (status) {
+    case 'cancelled':
     case 'unknown':
       return 'warn';
     case 'running':

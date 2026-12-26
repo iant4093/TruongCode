@@ -23,6 +23,7 @@ import { rememberRequest } from './requestDraft';
 import { MAX_RECORDING_BYTES, recordingBytes, recordingMime, recordingName, type RecordingMime } from './recordings';
 import { displaySummary } from './todos';
 import { prettyJson } from './format';
+import { toolOutcome } from './toolOutcome';
 
 export type NoticeKind = 'info' | 'success' | 'warning' | 'error';
 
@@ -34,7 +35,8 @@ export interface NoticeView {
 }
 
 export type TurnStatus = 'streaming' | TurnStopReason;
-export type ToolStatus = 'running' | 'completed' | 'error' | 'unknown';
+export type ToolStatus = 'running' | 'completed' | 'error' | 'cancelled' | 'unknown';
+export const CANCELLED_TOOL_OUTCOME = 'Tool call cancelled. Check for partial changes before retrying.';
 export const UNKNOWN_TOOL_OUTCOME = 'No result was recorded. Check the current state before trying again.';
 
 /** Accumulated token/cost telemetry (summed from `StepMeta` / `step_finished`). */
@@ -440,10 +442,29 @@ export function turnStopNotice(
 interface ToolResultInfo {
   id: string;
   name: string;
+  status: ReturnType<typeof toolOutcome>;
   output: string;
   isError: boolean;
   truncated: boolean;
   images: ToolResultImage[];
+}
+
+/** Use the same terminal state for a live event, a paired saved call and
+ * a standalone result. A cancelled step cannot inherit previous images. */
+export function projectToolResult(
+  result: Omit<Extract<MessageDto['parts'][number], { type: 'tool_result' }>, 'type'>,
+  previousImages?: ToolResultImage[],
+): Omit<ToolResultInfo, 'id' | 'name'> {
+  const status = toolOutcome(result);
+  const hidden = isTimelineHiddenTool(result.name);
+  const dropImages = hidden || (result.cancelled !== undefined && result.cancelled !== false);
+  return {
+    status,
+    output: hidden ? '' : result.output,
+    isError: status !== 'completed',
+    truncated: result.truncated,
+    images: dropImages ? [] : result.images === undefined ? previousImages ?? [] : normalizeToolResultImages(result.images),
+  };
 }
 
 function appendBlockDraft(
@@ -527,7 +548,8 @@ function upsertToolCallDraft(
   const candidate = lookupPrevious(messageId, part.call_id);
   // A live event may be rekeyed once as it becomes durable. An already
   // stored result cannot lend its data to a different assistant or result.
-  const previous = candidate?.name === part.name && (!candidate.resultId ||
+  const previous = candidate?.name === part.name &&
+    (candidate.status !== 'cancelled' || candidate.messageId === messageId) && (!candidate.resultId ||
     (candidate.resultId === result?.id && candidate.messageId === messageId)) ? candidate : undefined;
   const seq = turn.sequence;
   turn.sequence += 1;
@@ -538,14 +560,14 @@ function upsertToolCallDraft(
     name: part.name,
     arguments: part.arguments ?? null,
     argumentsText: prettyJson(part.arguments ?? null),
-    status: result ? (result.isError ? 'error' : 'completed') :
+    status: result ? result.status :
       previous?.status === 'unknown' && previous.messageId !== messageId ? 'running' : (previous?.status ?? 'running'),
     progress: '',
     output: result ? result.output : (previous?.output ?? ''),
     isError: result ? result.isError : (previous?.isError ?? false),
     truncated: result ? result.truncated : (previous?.truncated ?? false),
     images: result ? result.images : (previous?.images ?? []),
-    diff: previous?.changeChecked ? null : previous?.diff ?? null,
+    diff: previous?.changeChecked || result?.isError ? null : previous?.diff ?? null,
     ...(previous?.changeChecked && { changeChecked: true }),
     durationMs: previous?.durationMs ?? null,
     startedAt: previous?.startedAt ?? null,
@@ -561,24 +583,21 @@ function upsertToolResultDraft(
   part: Extract<MessageDto['parts'][number], { type: 'tool_result' }>,
   lookupPrevious: (messageId: string | null, callId: string) => ToolStepView | undefined,
 ): void {
-  if (isTimelineHiddenTool(part.name)) part = { ...part, output: '', images: [] };
   const existing = index.latest.get(part.call_id);
   if (existing) {
     // A real call already has its matching result, if any. A mismatched
     // result must not rename that row or add unverified output or images.
-    if (existing.messageId !== null || existing.name !== part.name) return;
+    if (existing.messageId !== null || existing.name !== part.name || existing.status === 'cancelled') return;
     existing.resultId = resultId;
-    existing.status = part.is_error ? 'error' : 'completed';
-    existing.output = part.output;
-    existing.isError = part.is_error;
-    existing.truncated = part.truncated;
-    existing.images = normalizeToolResultImages(part.images);
+    Object.assign(existing, projectToolResult(part));
+    if (existing.isError) existing.diff = null;
     existing.progress = '';
     return;
   }
   const candidate = lookupPrevious(null, part.call_id);
   const previous = candidate?.messageId === null && candidate.name === part.name &&
     (!candidate.resultId || candidate.resultId === resultId) ? candidate : undefined;
+  const result = projectToolResult(part, previous?.images);
   const seq = turn.sequence;
   turn.sequence += 1;
   appendToolDraft(turn, index, {
@@ -588,13 +607,9 @@ function upsertToolResultDraft(
     name: part.name,
     arguments: previous?.arguments ?? null,
     argumentsText: previous?.argumentsText ?? 'null',
-    status: part.is_error ? 'error' : 'completed',
+    ...result,
     progress: '',
-    output: part.output,
-    isError: part.is_error,
-    truncated: part.truncated,
-    images: part.images !== undefined ? normalizeToolResultImages(part.images) : (previous?.images ?? []),
-    diff: previous?.changeChecked ? null : previous?.diff ?? null,
+    diff: previous?.changeChecked || result.isError ? null : previous?.diff ?? null,
     ...(previous?.changeChecked && { changeChecked: true }),
     durationMs: previous?.durationMs ?? null,
     startedAt: previous?.startedAt ?? null,
@@ -649,14 +664,10 @@ export function buildTurnsFromMessages(
         if (!owner || owner.name !== part.name || owner.session !== message.session_id) continue;
         // The first exact result closes the call, just as on provider replay.
         owners.delete(part.call_id);
-        const hidden = isTimelineHiddenTool(part.name);
         results.set(toolKey(owner.id, part.call_id), {
           id: message.id,
           name: part.name,
-          output: hidden ? '' : part.output,
-          isError: part.is_error,
-          truncated: part.truncated,
-          images: hidden ? [] : normalizeToolResultImages(part.images),
+          ...projectToolResult(part),
         });
       }
     }

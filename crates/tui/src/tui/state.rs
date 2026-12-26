@@ -116,6 +116,8 @@ pub enum CustomCommandSubmit {
 pub enum CopyTarget {
     Reply,
     Id,
+    /// A fresh CLI invocation bound to the open top-level chat.
+    Resume,
     Chat,
     /// Open a separate local review. This alone cannot copy a path.
     Directory,
@@ -531,8 +533,26 @@ pub enum ToolStatus {
     Unknown,
     /// Tool call completed without an error.
     Completed,
-    /// Tool call completed with `is_error = true`.
+    /// Tool call returned an error.
     Error,
+    /// The runner explicitly interrupted this call. Its result is still an error.
+    Cancelled,
+}
+
+impl ToolStatus {
+    fn result(is_error: bool, cancelled: bool) -> Self {
+        if cancelled {
+            Self::Cancelled
+        } else if is_error {
+            Self::Error
+        } else {
+            Self::Completed
+        }
+    }
+
+    pub(super) fn has_result(self) -> bool {
+        matches!(self, Self::Completed | Self::Error | Self::Cancelled)
+    }
 }
 
 /// One collapsible tool-call card.
@@ -751,33 +771,31 @@ impl ToolCard {
     fn finish(
         &mut self,
         output: &str,
-        is_error: bool,
+        status: ToolStatus,
         truncated: bool,
         images: &[ToolResultImage],
         diff: Option<&str>,
         duration_ms: Option<u64>,
     ) {
-        self.status = if is_error {
-            ToolStatus::Error
-        } else {
-            ToolStatus::Completed
-        };
+        self.status = status;
         let (output, images, diff) = if self.name == "todowrite" {
-            let message = if is_error {
-                "Task update failed."
-            } else {
-                "Task list updated."
+            let message = match status {
+                ToolStatus::Completed => "Task list updated.",
+                ToolStatus::Cancelled => "Task update cancelled.",
+                _ => "Task update failed.",
             };
             (message, &[][..], None)
         } else {
             (output, images, diff)
         };
         self.output = output.to_owned();
-        self.is_error = is_error;
+        self.is_error = status != ToolStatus::Completed;
         self.truncated = truncated;
         self.images = images.to_vec();
         self.diff = diff.map(str::to_owned);
-        self.expanded = is_error || diff.is_some() || !images.is_empty();
+        // The header already reports cancellation. Retain the receipt for
+        // explicit inspection without echoing the same status on another line.
+        self.expanded = status == ToolStatus::Error || diff.is_some() || !images.is_empty();
         self.progress.clear();
         self.duration_ms = duration_ms;
         self.started_at = None;
@@ -1205,6 +1223,19 @@ impl HelpScroll {
 
     pub(super) fn back(&mut self, rows: usize) {
         self.offset = self.offset.saturating_sub(rows);
+    }
+}
+
+/// The filter belongs only to the open help page. Keep typed text out of
+/// the draft, saved settings, session state and debug output.
+pub(super) struct HelpFilter {
+    pub query: String,
+    pub previous: HelpScroll,
+}
+
+impl std::fmt::Debug for HelpFilter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HelpFilter").finish_non_exhaustive()
     }
 }
 
@@ -2362,6 +2393,7 @@ pub struct AppState {
     /// belongs to one painted viewport, never a saved tab or transcript.
     pub(super) viewport_padding: usize,
     pub(super) help_scroll: HelpScroll,
+    pub(super) help_filter: Option<Box<HelpFilter>>,
     /// Lines scrolled above the latest line when `follow_latest` is false.
     pub scroll_back: usize,
     /// Height of the last interactive transcript after composer layout.
@@ -2646,6 +2678,7 @@ impl AppState {
             viewport_line: 0,
             viewport_padding: 0,
             help_scroll: HelpScroll::default(),
+            help_filter: None,
             scroll_back: 0,
             viewport_rows: PAGE_LINES,
             composer_width: usize::MAX,
@@ -3062,6 +3095,7 @@ impl AppState {
         self.follow_latest();
         self.selected_tool = None;
         self.overlay = Overlay::None;
+        self.help_filter = None;
         self.pending_permission = None;
         self.bind_permission();
         self.permission_backlog.clear();
@@ -3276,17 +3310,19 @@ impl AppState {
                             name,
                             output,
                             is_error,
+                            cancelled,
                             truncated,
                             images,
                             ..
                         },
                     ) => {
                         has_result = true;
+                        let status = ToolStatus::result(*is_error, *cancelled);
                         let key = (message.session_id, call_id, name);
                         let slot = pending.get_mut(&key).and_then(VecDeque::pop_front);
                         let (index, elapsed) = if let Some((index, at, arguments)) = slot {
                             if name == "todowrite"
-                                && !is_error
+                                && status == ToolStatus::Completed
                                 && self.session_id == Some(message.session_id)
                                 // Parallel results can arrive out of assistant call order.
                                 && latest_tasks.is_none_or(|(last, _, _)| index > last)
@@ -3313,7 +3349,7 @@ impl AppState {
                             continue;
                         };
                         if let Some(TranscriptEntry::Tool(card)) = self.transcript.get_mut(index) {
-                            card.finish(output, *is_error, *truncated, images, None, elapsed);
+                            card.finish(output, status, *truncated, images, None, elapsed);
                             if first_seen {
                                 if let Some(id) = card.message_id {
                                     if slot.is_some() {
@@ -3601,6 +3637,7 @@ impl AppState {
                 name,
                 output,
                 is_error,
+                cancelled,
                 truncated,
                 diff,
                 images,
@@ -3638,7 +3675,7 @@ impl AppState {
                         let duration = card.elapsed_ms(Instant::now());
                         card.finish(
                             output,
-                            *is_error,
+                            ToolStatus::result(*is_error, *cancelled),
                             *truncated,
                             images,
                             diff.as_deref(),
@@ -4721,6 +4758,7 @@ impl AppState {
     /// Open the help overlay.
     pub fn open_help(&mut self) {
         self.reset_interrupt();
+        self.help_filter = None;
         self.help_scroll = HelpScroll::default();
         self.overlay = Overlay::Help;
     }
@@ -5144,20 +5182,9 @@ impl AppState {
         let now = Instant::now();
         if let Some(card) = self.tool_card_mut(call_id) {
             card.name = "subtask".to_owned();
-            card.status = if is_error {
-                ToolStatus::Error
-            } else {
-                ToolStatus::Completed
-            };
-            card.output = output.to_owned();
-            card.is_error = is_error;
-            card.truncated = truncated;
-            card.expanded = true;
-            card.progress.clear();
-            card.duration_ms = card.started_at.map(|started| {
-                u64::try_from(now.saturating_duration_since(started).as_millis())
-                    .unwrap_or(u64::MAX)
-            });
+            let status = ToolStatus::result(is_error, stop == TurnStopReason::Cancelled);
+            card.finish(output, status, truncated, &[], None, card.elapsed_ms(now));
+            card.expanded = status != ToolStatus::Cancelled;
         }
         self.tool_input = None;
         self.retrying = None;
@@ -5189,6 +5216,10 @@ impl AppState {
     fn interrupt_review(&mut self) {
         self.status_typed = false;
         self.status_folder = None;
+        if matches!(self.overlay, Overlay::Help) && self.help_filter.is_some() {
+            self.close_overlay();
+            self.suppress_repeat = true;
+        }
         self.interrupt_leader();
         if self.file_menu.directory {
             self.file_menu.invalidate_view();
@@ -5266,17 +5297,19 @@ impl AppState {
     /// session filter; `PermissionResolved` clears it through the normal
     /// reducer because that event carries no session id.
     pub fn present_permission(&mut self, request: PermissionRequest) {
-        let interrupted_review = matches!(
-            &self.overlay,
-            Overlay::Mcp(menu) if menu.diagnosis.is_some() || menu.pending.is_some()
-        ) || matches!(
-            self.overlay,
-            Overlay::Aside(_)
-                | Overlay::Goal(_)
-                | Overlay::DirectoryCopy(_)
-                | Overlay::Skills { .. }
-                | Overlay::Agent { .. }
-        );
+        let interrupted_review = self.help_filter.is_some()
+            || matches!(
+                &self.overlay,
+                Overlay::Mcp(menu) if menu.diagnosis.is_some() || menu.pending.is_some()
+            )
+            || matches!(
+                self.overlay,
+                Overlay::Aside(_)
+                    | Overlay::Goal(_)
+                    | Overlay::DirectoryCopy(_)
+                    | Overlay::Skills { .. }
+                    | Overlay::Agent { .. }
+            );
         if !matches!(&self.overlay, Overlay::Jobs(menu) if menu.owns(&request)) {
             self.interrupt_review();
         }
@@ -5453,6 +5486,7 @@ impl AppState {
 
     /// Close any popup/overlay and reset the idle double-tap state.
     pub fn close_overlay(&mut self) {
+        self.help_filter = None;
         self.tab_link = None;
         self.tabs.action_frame = None;
         self.tabs.rename = None;

@@ -236,6 +236,233 @@ async fn replayed_compaction_cannot_duplicate_a_cutoff_or_stop_a_new_stream() {
     endpoint.shutdown();
 }
 
+#[test]
+fn typed_tool_cancellation_never_follows_output_text_or_the_turn_stop_reason() {
+    let session = Uuid::new_v4();
+    let mut state = AppState::new(".");
+    state.session_id = Some(session);
+    let call =
+        |id| MessagePart::tool_call(id, "bash", serde_json::json!({"command":"PRIVATE_COMMAND"}));
+    state.load_messages(&[
+        Message::new(
+            session,
+            Role::Assistant,
+            vec![call("a"), call("b"), call("c")],
+            200,
+        ),
+        Message::new(
+            session,
+            Role::Tool,
+            vec![
+                MessagePart::cancelled_tool_result("a", "bash", "PRIVATE_CANCELLED_OUTPUT"),
+                MessagePart::tool_result("b", "bash", "Cancelled by user", true, false),
+            ],
+            3300,
+        ),
+    ]);
+    state.last_stop = Some(TurnStopReason::Cancelled);
+    let screen = rendered_screen(&state);
+    assert_eq!(
+        screen.matches("bash · cancelled 3.1s").count(),
+        1,
+        "{screen}"
+    );
+    assert!(
+        screen.contains("bash · failed 3.1s") && screen.contains("bash · Outcome unknown"),
+        "{screen}"
+    );
+    assert!(!screen.contains("PRIVATE_COMMAND") && !screen.contains("PRIVATE_CANCELLED_OUTPUT"));
+    assert_eq!(state.tool_card(1).unwrap().status, ToolStatus::Error);
+    assert_eq!(state.tool_card(2).unwrap().status, ToolStatus::Unknown);
+    let stopped = state.tool_card(0).unwrap();
+    assert_eq!(stopped.status, ToolStatus::Cancelled);
+    assert!(stopped.is_error && !stopped.expanded);
+    assert_eq!(stopped.output, "PRIVATE_CANCELLED_OUTPUT");
+    for width in [22, 24, 27, 40] {
+        let (lines, ranges) = crate::tui::render::transcript_lines(
+            &state,
+            width,
+            &crate::tui::theme::Theme::default(),
+        );
+        let heading = &lines[ranges[0].0];
+        assert!(
+            heading.width() <= width && heading.to_string().contains("bash · cancelled"),
+            "{heading:?}"
+        );
+    }
+    state.mini_replay = Some(5);
+    state.mini_quiet = true;
+    let compact = rendered_screen(&state);
+    assert!(
+        compact.contains("bash · cancelled") && compact.contains("bash · failed"),
+        "{compact}"
+    );
+    assert!(!compact.contains("Outcome unknown"));
+}
+
+#[test]
+fn typed_tool_cancellation_keeps_imported_task_receipts_out_of_the_success_path() {
+    let mut state = AppState::new(".");
+    let session = Uuid::new_v4();
+    state.session_id = Some(session);
+    let mut stopped = MessagePart::cancelled_tool_result("b", "todowrite", "PRIVATE_OUTPUT");
+    // Imported data can contain contradictory flags. A cancellation can
+    // never grant permission to promote the attempted edit to task state.
+    if let MessagePart::ToolResult { is_error, .. } = &mut stopped {
+        *is_error = false;
+    }
+    let call = |id, status: &str| {
+        MessagePart::tool_call(
+            id,
+            "todowrite",
+            serde_json::json!({
+                "todos":[{"status":status, "content":"PRIVATE_TASK"}]
+            }),
+        )
+    };
+    state.load_messages(&[
+        Message::new(
+            session,
+            Role::Assistant,
+            vec![call("a", "pending"), call("b", "completed")],
+            1,
+        ),
+        Message::new(
+            session,
+            Role::Tool,
+            vec![
+                MessagePart::tool_result("a", "todowrite", "Task list updated.", false, false),
+                stopped,
+            ],
+            2,
+        ),
+    ]);
+    assert_eq!(state.todos.len(), 1);
+    assert_eq!(state.todos[0].status, opencode_core::TodoStatus::Pending);
+    let card = state.tool_card(1).unwrap();
+    assert!(card.is_error);
+    assert_eq!(card.status, ToolStatus::Cancelled);
+    assert_eq!(card.output, "Task update cancelled.");
+    assert!(!rendered_screen(&state).contains("PRIVATE_"));
+}
+
+#[test]
+fn typed_tool_cancellation_stops_the_owned_clock_without_marking_workers_active() {
+    let session = Uuid::new_v4();
+    let mut state = AppState::new(".");
+    state.session_id = Some(session);
+    state.busy = true;
+    let owner = Uuid::new_v4();
+    state.apply_event(&AgentEvent::ToolCallStarted {
+        session_id: session,
+        message_id: owner,
+        call_id: "launch".into(),
+        name: "subagent".into(),
+        arguments: serde_json::json!({"prompt":"PRIVATE_PROMPT", "background":true}),
+    });
+    state.apply_event(&AgentEvent::ToolCallProgress {
+        session_id: session,
+        call_id: "launch".into(),
+        delta: "PRIVATE_PROGRESS".into(),
+    });
+    let done = |session_id, cancelled| AgentEvent::ToolCallCompleted {
+        session_id,
+        message_id: owner,
+        call_id: "launch".into(),
+        name: "subagent".into(),
+        output: "Worker active".into(),
+        is_error: cancelled,
+        cancelled,
+        truncated: false,
+        diff: None,
+        images: vec![],
+    };
+    state.apply_event(&done(Uuid::new_v4(), true));
+    assert_eq!(state.tool_card(0).unwrap().status, ToolStatus::Running);
+    state.apply_event(&done(session, true));
+    let card = state.tool_card(0).unwrap().clone();
+    assert_eq!(card.status, ToolStatus::Cancelled);
+    assert!(card.is_error && card.duration_ms.is_some());
+    assert!(card.started_at.is_none() && card.progress.is_empty());
+    state.bind_worker_activity(&[(owner, "launch".into())]);
+    assert!(!state.worker_active());
+    let screen = rendered_screen(&state);
+    assert!(screen.contains("subagent · cancelled"), "{screen}");
+    for hidden in ["Worker active", " · failed", "PRIVATE_"] {
+        assert!(!screen.contains(hidden), "{screen}");
+    }
+    state.apply_event(&done(session, false));
+    assert_eq!(state.tool_card(0), Some(&card));
+}
+
+#[tokio::test]
+async fn typed_tool_cancellation_persists_a_stopped_subtask_even_after_switching_jobs() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    let parent_id = host.session_id;
+    for (job, current) in [(1, true), (2, false)] {
+        let child_id = host
+            .runtime
+            .repository
+            .create_session(
+                &NewSession::new(&host.runtime.workspace_key, "test-model")
+                    .with_parent_id(parent_id)
+                    .with_mode(AgentMode::Explore),
+            )
+            .unwrap()
+            .id;
+        let call_id = format!("subtask-{child_id}");
+        if current {
+            host.state.begin_subtask(&call_id, serde_json::Value::Null);
+        }
+        activate(&mut host, if current { job } else { job + 1 });
+        let before = host.state.transcript.clone();
+        host.handle_background(Background::Subtask(Box::new(SubtaskOutcome {
+            job_id: job,
+            parent_id,
+            child_id,
+            call_id: call_id.clone(),
+            agent: "explore".into(),
+            model_id: "test-model".into(),
+            prompt: "PRIVATE_CHILD".into(),
+            result: Ok(TurnOutcome {
+                session_id: child_id,
+                steps: 1,
+                reason: TurnStopReason::Cancelled,
+                final_message_id: None,
+                final_text: None,
+            }),
+        })))
+        .await;
+        let saved = host.runtime.repository.load_messages(parent_id).unwrap();
+        assert_eq!(saved.len(), job as usize * 2);
+        assert_eq!(saved[saved.len() - 2].id, child_id);
+        assert!(matches!(saved.last().unwrap().parts.as_slice(),
+            [MessagePart::ToolResult { call_id: id, output, is_error: true, cancelled: true, .. }]
+            if *id == call_id && output == "The subtask was cancelled."));
+        if current {
+            assert_eq!(host.state.last_stop, Some(TurnStopReason::Cancelled));
+            let card = host.state.tool_card(0).unwrap();
+            assert_eq!(card.status, ToolStatus::Cancelled);
+            assert!(card.is_error && card.duration_ms.is_some() && !card.expanded);
+        } else {
+            assert_eq!(host.state.transcript, before);
+            assert_eq!(host.active_job, Some(job + 1));
+        }
+        let mut replay = AppState::new(".");
+        replay.session_id = Some(parent_id);
+        replay.load_messages(&saved);
+        assert_eq!(
+            replay.tool_card(job as usize - 1).unwrap().status,
+            ToolStatus::Cancelled
+        );
+        assert!(!rendered_screen(&replay).contains("PRIVATE_CHILD"));
+    }
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
 #[tokio::test]
 async fn hidden_live_calls_keep_their_clock_until_the_owning_turn_ends() {
     let endpoint = MockAnthropic::start().await;

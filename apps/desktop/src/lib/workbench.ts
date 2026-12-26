@@ -55,7 +55,7 @@ import {
   type NoticeView,
   type ToolStepView,
   type TurnView,
-  normalizeToolResultImages,
+  projectToolResult,
 } from './ledger';
 import { trackPendingContext } from './localContextHistory';
 import { activeAgentLabel } from './toolSummary';
@@ -404,7 +404,7 @@ function startToolCall(
     tool.callId === event.call_id && (tool.messageId === event.message_id || tool.messageId === null));
   if (existingIndex >= 0) {
     const existing = turn.tools[existingIndex];
-    if (existing.changeChecked) return turn;
+    if (existing.changeChecked || existing.status === 'cancelled') return turn;
     const tools = turn.tools.slice();
     tools[existingIndex] = {
       ...existing,
@@ -454,22 +454,20 @@ function completeToolCall(
   const index = turn.tools.findIndex((tool) =>
     tool.callId === event.call_id && (tool.messageId === event.message_id || tool.messageId === null));
   const previous = index >= 0 ? turn.tools[index] : null;
-  if (previous?.changeChecked) return turn;
-  const hidden = isTimelineHiddenTool(event.name || previous?.name || '');
+  if (previous?.changeChecked || previous?.status === 'cancelled') return turn;
+  if (previous && event.cancelled === true && event.name !== previous.name) return turn;
+  const name = event.name || previous?.name || 'tool';
+  const result = projectToolResult({ ...event, name }, previous?.images);
   const seq = previous ? previous.seq : turn.sequence;
   const completed: ToolStepView = {
     callId: event.call_id,
     messageId: event.message_id ?? previous?.messageId ?? null,
-    name: event.name || previous?.name || 'tool',
+    name,
     arguments: previous?.arguments ?? null,
     argumentsText: previous?.argumentsText ?? 'null',
-    status: event.is_error ? 'error' : 'completed',
+    ...result,
     progress: '',
-    output: hidden ? '' : event.output,
-    isError: event.is_error,
-    truncated: event.truncated,
-    images: hidden ? [] : event.images !== undefined ? normalizeToolResultImages(event.images) : (previous?.images ?? []),
-    diff: hidden ? null : event.diff ?? previous?.diff ?? null,
+    diff: result.isError || isTimelineHiddenTool(name) ? null : event.diff ?? previous?.diff ?? null,
     durationMs:
       previous?.startedAt !== null && previous?.startedAt !== undefined
         ? Math.max(0, now - previous.startedAt)
@@ -584,7 +582,7 @@ export function selectTool(state: WorkbenchState, callId: string | null, clicked
 export function followToolDiff(
   state: WorkbenchState, event: Extract<AgentEvent, { type: 'tool_call_completed' }>,
 ): WorkbenchState {
-  if (!event.diff?.trim() || event.session_id !== state.activeSessionId || !state.streamingTurnId) return state;
+  if (event.cancelled || !event.diff?.trim() || event.session_id !== state.activeSessionId || !state.streamingTurnId) return state;
   const turn = state.turns.find((entry) => entry.id === state.streamingTurnId);
   const step = turn?.tools.find((tool) => !tool.changeChecked && tool.messageId === event.message_id &&
     tool.callId === event.call_id && tool.name === event.name && tool.diff === event.diff);

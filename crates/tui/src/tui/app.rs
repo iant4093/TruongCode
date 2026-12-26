@@ -654,6 +654,7 @@ struct SubtaskRecord<'a> {
     prompt: &'a str,
     output: &'a str,
     is_error: bool,
+    cancelled: bool,
     truncated: bool,
 }
 
@@ -677,24 +678,25 @@ fn persist_subtask_result(repository: &SqliteRepository, record: SubtaskRecord<'
     );
     // Match the parent delegation ID used by WorkerSnapshots.
     call.id = record.child_id;
-    let result = Message::new(
-        record.parent_id,
-        Role::Tool,
-        vec![MessagePart::tool_result(
+    let receipt = if record.cancelled {
+        MessagePart::cancelled_tool_result(record.call_id, "subtask", record.output)
+    } else {
+        MessagePart::tool_result(
             record.call_id,
             "subtask",
             record.output,
             record.is_error,
             record.truncated,
-        )],
+        )
+    };
+    let result = Message::new(
+        record.parent_id,
+        Role::Tool,
+        vec![receipt],
         now.saturating_add(1),
     );
-    if let Err(error) = repository.append_message(&call) {
-        tracing::warn!(%error, "failed to append subtask tool call to the parent transcript");
-        return;
-    }
-    if let Err(error) = repository.append_message(&result) {
-        tracing::warn!(%error, "failed to append subtask result to the parent transcript");
+    if let Err(error) = repository.append_subtask_exchange(&call, &result) {
+        tracing::warn!(%error, "failed to append subtask exchange to the parent transcript");
     }
 }
 
@@ -6026,6 +6028,7 @@ impl Host {
                         prompt: &prompt,
                         output: &output,
                         is_error,
+                        cancelled: stop == TurnStopReason::Cancelled,
                         truncated,
                     },
                 );

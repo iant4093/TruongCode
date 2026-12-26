@@ -30,6 +30,12 @@ struct Counts {
     retry_rate_limit: u32,
     retry_server: u32,
     retry_other: u32,
+    #[serde(skip_serializing_if = "is_zero")]
+    tool_cancellations: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 fn increment(value: &mut u32) {
@@ -47,11 +53,14 @@ impl Counts {
             }),
             AgentEvent::ToolCallCompleted {
                 is_error,
+                cancelled,
                 truncated,
                 ..
             } => {
                 increment(&mut self.tool_results);
-                if *is_error {
+                if *cancelled && *is_error {
+                    increment(&mut self.tool_cancellations);
+                } else if *is_error {
                     increment(&mut self.tool_errors);
                 }
                 if *truncated {

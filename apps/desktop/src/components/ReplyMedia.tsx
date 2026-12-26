@@ -1,6 +1,7 @@
-import { useLayoutEffect, useMemo, useReducer, useRef, useSyncExternalStore, type KeyboardEvent, type MouseEvent } from 'react';
+import { useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type KeyboardEvent, type MouseEvent } from 'react';
+import { createPortal } from 'react-dom';
 import { FileAudio, FileVideo, Loader2 } from 'lucide-react';
-import { videoKey, watchNativeVideo } from '../lib/fileVideo';
+import { videoKey, videoRates, videoSeek, watchNativeVideo } from '../lib/fileVideo';
 import { clipSession, type ReplyClip, type ReplyMediaSlot, type replyClipIndex } from '../lib/replyMedia';
 
 interface Playback {
@@ -9,7 +10,9 @@ interface Playback {
 }
 
 function Clip({ item, slot, onResize }: Playback & { item: ReplyClip }) {
-  const row = useRef<HTMLDivElement>(null);
+  const row = useRef<HTMLSpanElement>(null);
+  const [speed, setSpeed] = useState(1);
+  const [warning, setWarning] = useState('');
   const [, refresh] = useReducer(count => count + 1, 0);
   const session = useMemo(() => clipSession(slot, item, refresh), [slot, item]);
   const { state, blob } = session;
@@ -86,34 +89,64 @@ function Clip({ item, slot, onResize }: Playback & { item: ReplyClip }) {
     if (!open && blob) return session.close();
     if (state === 'loading' || !session.valid(button)) return;
     if (open) item.owner.open(item.path, button);
-    else void session.load(button, row.current);
+    else {
+      setSpeed(1);
+      setWarning('');
+      void session.load(button, row.current);
+    }
   }
 
   function playKey(event: KeyboardEvent<HTMLMediaElement>) {
     const media = event.currentTarget;
-    if (document.activeElement !== media || videoKey(event.nativeEvent) !== 'play') return;
+    const key = videoKey(event.nativeEvent);
+    if (document.activeElement !== media || !key || key === 'expand') return;
     // Native controls differ between WebViews. Consume both phases so a
-    // focused Space presses Play exactly once, including on WebKit audio.
+    // focused Space or seek runs exactly once, including on WebKit audio.
     event.preventDefault();
     event.stopPropagation();
-    if (!event.isTrusted || event.type === 'keyup' || event.repeat || !blob ||
+    if (!event.isTrusted || event.type === 'keyup' || !blob ||
+        (event.repeat && key !== 'back' && key !== 'forward') ||
         session.blob !== blob || !session.bound(media) || !session.valid(media)) return;
-    if (!media.paused) media.pause();
-    else void media.play().catch(error => {
-      if (error?.name !== 'AbortError') session.fail(blob);
-    });
+    if (key === 'mute') media.muted = !media.muted;
+    else if (key === 'play') {
+      if (!media.paused) media.pause();
+      else void media.play().catch(error => {
+        if (error?.name !== 'AbortError') session.fail(blob);
+      });
+    } else {
+      const target = videoSeek(media.currentTime, media.duration, key);
+      if (target !== null) media.currentTime = target;
+    }
+  }
+
+  function changeSpeed(select: HTMLSelectElement) {
+    const media = row.current?.querySelector<HTMLMediaElement>('video, audio');
+    const rate = Number(select.value);
+    if (!media || !blob || blob !== session.blob || !session.bound(media) ||
+        !session.valid(select) || !videoRates.includes(rate)) return;
+    try {
+      media.playbackRate = rate;
+      setSpeed(media.playbackRate);
+      setWarning('');
+    } catch {
+      setWarning('This playback speed is unavailable.');
+    }
   }
 
   const controls = blob && {
     controls: true, preload: 'metadata', tabIndex: 0, disableRemotePlayback: true,
     controlsList: 'nofullscreen noremoteplayback nodownload',
     'aria-label': kind + ' preview of ' + item.path,
-    'aria-keyshortcuts': 'Space', onKeyDownCapture: playKey, onKeyUpCapture: playKey,
+    title: 'Space to play or pause · M to mute · ← → to seek 5s',
+    'aria-keyshortcuts': 'Space M ArrowLeft ArrowRight', onKeyDownCapture: playKey, onKeyUpCapture: playKey,
+    onRateChange: (event: { currentTarget: HTMLMediaElement }) => {
+      if (session.bound(event.currentTarget)) setSpeed(event.currentTarget.playbackRate);
+    },
     onPlay: session.verify, onError: () => session.fail(blob), ref: session.bind,
   };
   return (
-    <div className="reply-clip" ref={row} data-reply-clip={kind}>
-      <div className="reply-clip-header">
+    <span className="reply-clip" ref={row} data-reply-clip={kind}>
+      <span className="reply-clip-header">
         <button className="button" type="button" data-clip-load data-label={label}
           aria-label={label + ' · ' + item.path} aria-disabled={state === 'loading' || undefined}
           onClick={event => act(event, false)}>
@@ -122,21 +155,33 @@ function Clip({ item, slot, onResize }: Playback & { item: ReplyClip }) {
         <button className="reply-clip-path mono" type="button" dir="ltr" data-label={item.path}
           title={'Open ' + item.path} aria-label={'Open ' + item.path}
           onClick={event => act(event, true)} aria-disabled={state === 'loading' || undefined} />
-      </div>
+        {blob && <select className="settings-select file-video-speed" value={speed}
+          aria-label="Playback speed" title="Playback speed" onChange={event => changeSpeed(event.currentTarget)}>
+          {!videoRates.includes(speed) && <option value={speed}>{speed}×</option>}
+          {videoRates.map(rate => <option key={rate} value={rate}>{rate}×</option>)}
+        </select>}
+      </span>
+      {blob && warning && <span role="status">{warning}</span>}
       {state === 'error' && <span role="status">Preview unavailable. Retry or open the file.</span>}
       {controls && (video ?
         <video {...controls} playsInline disablePictureInPicture onDoubleClick={event => event.preventDefault()} /> :
         <audio {...controls} />)}
-    </div>
+    </span>
   );
 }
 
 export function ReplyMedia({ index, slot, onResize }: Playback & { index: ReturnType<typeof replyClipIndex> }) {
   const items = useSyncExternalStore(index.subscribe, index.snapshot, index.snapshot);
   if (!items.length) return null;
-  return (
-    <div className="reply-clips" data-quote-ignore="true" role="group" aria-label="Local media in this reply">
-      {items.map(item => <Clip key={item.path} item={item} slot={slot} onResize={onResize} />)}
-    </div>
-  );
+  const trailing = items.filter(item => !item.linked);
+  const clip = (item: ReplyClip) => <Clip key={item.path} item={item} slot={slot} onResize={onResize} />;
+  return <>
+    {items.filter(item => item.linked).map(item => createPortal(
+      <span className="reply-clips" role="group" aria-label={'Local media · ' + item.path}>{clip(item)}</span>,
+      item.source, item.path,
+    ))}
+    {!!trailing.length && <div className="reply-clips" data-quote-ignore="true" role="group" aria-label="Local media in this reply">
+      {trailing.map(clip)}
+    </div>}
+  </>;
 }

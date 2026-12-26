@@ -6,7 +6,7 @@ const fields = [
   'retry_network', 'retry_rate_limit', 'retry_server', 'retry_other',
 ] as const;
 
-type Counts = Readonly<Record<typeof fields[number], number>>;
+type Counts = Readonly<Record<typeof fields[number], number> & { tool_cancellations?: number }>;
 export type SupportLogPreview = Readonly<{ ticket: string; contents: string; events: Counts }>;
 
 function invalid() {
@@ -48,7 +48,14 @@ export function checkedSupportLog(value: unknown, source: DiagnosticCapture): Su
   }
   const capture = checkedCapture(parsed.capture);
   if (capture.runtime !== 'desktop' || captureJson(capture) !== captureJson(source)) throw invalid();
-  const events = Object.freeze(Object.fromEntries(fields.map((key) => [key, counter(parsed.events[key])]))) as Counts;
+  const cancellations = Object.hasOwn(parsed.events, 'tool_cancellations')
+    ? counter(parsed.events.tool_cancellations) : 0;
+  const events = Object.freeze({
+    ...Object.fromEntries(fields.map((key) => [key, counter(parsed.events[key])])),
+    ...(cancellations ? { tool_cancellations: cancellations } : {}),
+  }) as Counts;
+  if (Math.min(0xffffffff, events.tool_errors + cancellations) > events.tool_results ||
+      events.tool_previews > events.tool_results) throw invalid();
   const report = {
     format,
     architecture: parsed.architecture,

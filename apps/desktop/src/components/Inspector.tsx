@@ -22,6 +22,7 @@ import type {
   TodoStatus,
 } from '../contract';
 import {
+  CANCELLED_TOOL_OUTCOME,
   countDiagnostics,
   UNKNOWN_TOOL_OUTCOME,
   todoProgress,
@@ -42,6 +43,8 @@ import { Badge, EmptyState, Spinner } from './ui';
 
 function statusIcon(status: ToolStepView['status']) {
   switch (status) {
+    case 'cancelled':
+      return <CircleSlash size={15} aria-hidden="true" />;
     case 'unknown':
       return <AlertTriangle size={15} aria-hidden="true" />;
     case 'running':
@@ -212,8 +215,9 @@ function InspectorImpl({
   const trackedCallId = useRef<string | null>(null);
   const trackedHadDiff = useRef(false);
 
-  const hasDiff = tool !== null && tool.diff !== null && tool.diff.trim().length > 0;
-  const imageCount = tool ? tool.images.length : 0;
+  const cancelled = tool?.status === 'cancelled';
+  const hasDiff = !cancelled && tool !== null && tool.diff !== null && tool.diff.trim().length > 0;
+  const imageCount = tool && !cancelled ? tool.images.length : 0;
   const summary = tool ? summarizeToolCall(tool.name, tool.arguments) : '';
   const durationLabel = tool
     ? tool.durationMs !== null
@@ -329,6 +333,8 @@ function InspectorImpl({
                   <pre className="inspector-code mono">{tool.argumentsText}</pre>
                 ) : tool.status === 'unknown' ? (
                   <div className="inspector-state">{UNKNOWN_TOOL_OUTCOME}</div>
+                ) : cancelled ? (
+                  <div className="inspector-state">{CANCELLED_TOOL_OUTCOME}</div>
                 ) : tool.status === 'running' ? (
                   <>
                     <div className="inspector-state">

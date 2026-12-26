@@ -4173,6 +4173,62 @@ fn terminal_help_keeps_local_slash_actions_discoverable_with_safety_controls_fir
 }
 
 #[test]
+fn terminal_help_filter_matches_one_visible_binding_or_command_even_after_resize() {
+    let now = Instant::now();
+    let mut state = dashboard_state();
+    state.commands.push(SlashCommand::custom(
+        "snapshot-check",
+        "Réviser les migrations",
+        "PRIVATE_TEMPLATE $ARGUMENTS",
+    ));
+    state.composer.set_text("Unsent draft stays put");
+    state.open_help();
+    let initial = question_text(&state, 145, 31);
+    assert!(initial.contains("/ Find"));
+    assert!(state.handle_key(ctrl('f'), now).is_empty());
+    type_text(&mut state, "CTRL+X  O", now);
+    let page = question_text(&state, 145, 31);
+    assert_contains(
+        &page,
+        &["Find help", "Ctrl+X O", "Inspect visible tool output"],
+        "one matching shortcut",
+    );
+    assert!(!page.contains("Permission modal") && !page.contains("/snapshot-check"));
+    state.handle_key(ctrl('u'), now);
+    type_text(&mut state, "rÉviser", now);
+    let page = question_text(&state, 145, 31);
+    assert_contains(
+        &page,
+        &["/snapshot-check", "Réviser les migrations", "Esc back"],
+        "matching description",
+    );
+    assert!(!page.contains("PRIVATE_TEMPLATE") && !page.contains("Ctrl+X O"));
+    state.handle_key(ctrl('u'), now);
+    type_text(&mut state, "private_template", now);
+    assert!(state.handle_key(press(KeyCode::Enter), now).is_empty());
+    for (width, height) in [(30, 8), (100, 28)] {
+        let page = question_text(&state, width, height);
+        assert_contains(
+            &page,
+            &["Find help", "No matches"],
+            "no match in command bodies",
+        );
+        assert!(!page.contains("/snapshot-check"));
+    }
+    state.handle_key(ctrl('u'), now);
+    type_text(&mut state, "/snapshot-checx", now);
+    assert!(question_text(&state, 60, 12).contains("No matches"));
+    state.handle_key(press(KeyCode::Backspace), now);
+    assert!(question_text(&state, 60, 12).contains("/snapshot-check"));
+    state.handle_key(press(KeyCode::Esc), now);
+    assert_eq!(question_text(&state, 145, 31), initial);
+    state.handle_key(press(KeyCode::Esc), now);
+    assert!(state.overlay.is_none());
+    assert_eq!(state.composer.text(), "Unsent draft stays put");
+    assert!(state.composer.history().is_empty());
+}
+
+#[test]
 fn terminal_help_can_scroll_and_close_on_narrow_screens() {
     let now = Instant::now();
     let mut state = dashboard_state();

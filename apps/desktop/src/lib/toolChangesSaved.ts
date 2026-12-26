@@ -1,6 +1,7 @@
 import type { MessageDto, WorkspaceSnapshot } from '../contract';
 import { toolKey, type TurnView } from './ledger';
 import { completeSavedChange } from './toolChange';
+import { toolOutcome } from './toolOutcome';
 import { validAccessWorkspace } from './workspaceAccess';
 
 type Change = NonNullable<MessageDto['tool_changes']>[number];
@@ -20,7 +21,7 @@ function matchesPair(assistant: MessageDto, result: MessageDto, change: Change):
   const output = results[0];
   return calls.length === 1 && calls[0].type === 'tool_call' && calls[0].name === change.name &&
     results.length === 1 && output.type === 'tool_result' && output.name === change.name &&
-    output.is_error === false && output.truncated === false;
+    toolOutcome(output) === 'completed' && output.truncated === false;
 }
 
 function boundedChanges(snapshot: Projection): Map<string, Map<string, Change>> | null {

@@ -82,6 +82,8 @@ export function SupportLog({ captureNow }: { captureNow: () => DiagnosticCapture
     {counts && <dl className="diagnostics-summary">
       <dt>Completed turns</dt><dd>{counts.turns_completed}</dd>
       <dt>Tool errors</dt><dd>{counts.tool_errors} of {counts.tool_results}</dd>
+      {counts.tool_cancellations !== undefined &&
+        <><dt>Cancelled tools</dt><dd>{counts.tool_cancellations}</dd></>}
       <dt>Provider retries</dt>
       <dd>{counts.retry_network + counts.retry_server + counts.retry_rate_limit + counts.retry_other}</dd>
     </dl>}

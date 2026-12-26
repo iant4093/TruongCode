@@ -7,11 +7,11 @@
 // the working plan lives in the inspector. Errors show a `N failed` marker and
 // auto-expand so they are never silent.
 import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, ChevronRight, CircleCheck, CircleX, FileText, GitCompare, Loader2 } from 'lucide-react';
+import { AlertTriangle, ChevronRight, CircleCheck, CircleSlash, CircleX, FileText, GitCompare, Loader2 } from 'lucide-react';
 import { timelineTargets, type PatchChange, type TimelineTargets } from '../lib/toolChange';
 import { fileTargetLabel, type FileNavigation } from '../lib/fileNavigation';
 import { useTimelineDisclosure, type DisclosureControls } from '../lib/timelineDisclosure';
-import { UNKNOWN_TOOL_OUTCOME, visibleToolRows, type TurnView, type ToolStepView } from '../lib/ledger';
+import { CANCELLED_TOOL_OUTCOME, UNKNOWN_TOOL_OUTCOME, visibleToolRows, type TurnView, type ToolStepView } from '../lib/ledger';
 import type { Placement } from '../lib/timelineDetail';
 import { newestDiffTool, summarizeTools } from '../lib/toolSummary';
 import { formatDuration, summarizeToolCall } from '../lib/format';
@@ -86,13 +86,14 @@ export function ToolTimeline({
   // Errors, images and app views always reveal themselves as they arrive.
   // User choices apply only to the exact, verified group of completed calls.
   const hasUnknown = rows.some(tool => tool.status === 'unknown');
-  const automatic = summary.errorCount > 0 || hasImages || hasView || hasUnknown;
+  const automatic = summary.errorCount > 0 || summary.cancelledCount > 0 || hasImages || hasView || hasUnknown;
   const stable = !automatic && !summary.running && turn?.status === 'completed' ? turn : null;
   // Live calls retain their own manual state while tokens arrive. A
   // rebuilt durable group must prove its membership and contents again.
   const durable = disclosures && tools.every(tool => tool.resultId) ? allTools : undefined;
   const scope = useMemo(() => Symbol(), [
-    disclosures, turn?.id, turn?.startedAt, placement, summary.errorCount, hasImages, hasView, hasUnknown, durable,
+    disclosures, turn?.id, turn?.startedAt, placement, summary.errorCount, summary.cancelledCount,
+    hasImages, hasView, hasUnknown, durable,
   ]);
   const item = useMemo(() => disclosures && stable
     ? { kind: 'tools' as const, turn: stable, rows: tools, placement } : null, [disclosures, stable, tools, placement]);
@@ -161,6 +162,12 @@ export function ToolTimeline({
               {summary.errorCount} failed
             </span>
           )}
+          {summary.cancelledCount > 0 && (
+            <span className="tool-summary-cancelled">
+              <CircleSlash size={12} aria-hidden="true" />
+              {summary.cancelledCount} cancelled
+            </span>
+          )}
         </button>
         {latest && (
           <button
@@ -196,7 +203,8 @@ export function ToolTimeline({
             const { file, change, choices } = targets.get(tool) ?? {};
             const callSummary = summarizeToolCall(tool.name, tool.arguments);
             const selected = selectedTool ? selectedTool === tool : selectedCallId === tool.callId;
-            const workerRunning = activeLaunches?.has(tool);
+            const cancelled = tool.status === 'cancelled';
+            const workerRunning = tool.status === 'completed' && activeLaunches?.has(tool);
             const status = workerRunning ? 'running' : tool.status;
             const row = JSON.stringify([tool.messageId, tool.callId]);
             // A hidden activity can be inserted between calls in this very
@@ -232,6 +240,8 @@ export function ToolTimeline({
                         <Loader2 size={14} className="spin" />
                       ) : tool.status === 'unknown' ? (
                         <AlertTriangle size={14} />
+                      ) : cancelled ? (
+                        <CircleSlash size={14} />
                       ) : tool.status === 'error' ? (
                         <CircleX size={14} />
                       ) : (
@@ -249,7 +259,7 @@ export function ToolTimeline({
                       </span>
                     )}
                     {tool.truncated && <span className="badge badge-warn tool-tag">Truncated</span>}
-                    {tool.images.length > 0 && (
+                    {!cancelled && tool.images.length > 0 && (
                       <span
                         className="badge tool-tag tool-image-badge"
                         title={`${tool.images.length} image${
@@ -261,6 +271,8 @@ export function ToolTimeline({
                     )}
                     {tool.status === 'unknown' ? (
                       <span className="tool-duration tool-status-unknown" title={UNKNOWN_TOOL_OUTCOME}>Outcome unknown</span>
+                    ) : cancelled ? (
+                      <span className="tool-duration tool-status-cancelled" title={CANCELLED_TOOL_OUTCOME}>Cancelled</span>
                     ) : tool.status === 'running' ? <ToolElapsed start={tool.startedAt} /> : !workerRunning && (
                       <span className="tool-duration tabular">{formatDuration(tool.durationMs)}</span>
                     )}
@@ -320,7 +332,7 @@ export function ToolTimeline({
                   />
                 )}
 
-                {tool.images.length > 0 && (
+                {!cancelled && tool.images.length > 0 && (
                   <div className="tool-step-images">
                     <ToolResultImageGrid
                       images={tool.images}
@@ -334,6 +346,8 @@ export function ToolTimeline({
                   <div className="tool-preview">
                     {tool.status === 'unknown' ? (
                       <div className="tool-preview-empty">{UNKNOWN_TOOL_OUTCOME}</div>
+                    ) : cancelled ? (
+                      <div className="tool-preview-empty">{CANCELLED_TOOL_OUTCOME}</div>
                     ) : tool.status === 'running' && tool.output.length === 0 ? (
                       tool.progress.length > 0 ? (
                         <pre className="tool-preview-pre">{tool.progress}</pre>

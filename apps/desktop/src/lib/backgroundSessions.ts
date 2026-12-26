@@ -378,7 +378,26 @@ function mergeTurn(
       if (!current || current.name !== tool.name ||
           (current.resultId && (current.resultId !== tool.resultId || current.messageId !== tool.messageId)) ||
           (live.request?.id && persisted.request?.id && live.request.id !== persisted.request.id)) continue;
-      const diff = tool.changeChecked || current.changeChecked ? tool.diff : current.diff ?? tool.diff;
+      // Never lend an old diff or cancellation to a rekeyed call. The
+      // stored result wins. Only an unresolved, exactly matching call can
+      // receive a live stop while waiting for the result to be persisted.
+      if (current.status === 'cancelled' || tool.status === 'cancelled') {
+        if (current.status !== 'cancelled' || !current.isError || !tool.messageId ||
+            tool.messageId !== current.messageId || !persisted.request?.id ||
+            persisted.request.id !== live.request?.id) continue;
+        if (tool.status !== 'cancelled') {
+          if (tool.resultId || (tool.status !== 'running' && tool.status !== 'unknown')) continue;
+          if (tools === persisted.tools) tools = tools.slice();
+          tools[i] = {
+            ...tool, status: 'cancelled', isError: true, progress: '', output: current.output,
+            truncated: current.truncated, images: [], diff: null, foregroundAt: undefined,
+            durationMs: current.durationMs, startedAt: current.startedAt, finishedAt: current.finishedAt,
+          };
+          continue;
+        }
+      }
+      const diff = tool.status === 'cancelled' ? null :
+        tool.changeChecked || current.changeChecked ? tool.diff : current.diff ?? tool.diff;
       const durationMs = current.durationMs ?? tool.durationMs;
       const startedAt = current.startedAt ?? tool.startedAt;
       const finishedAt = current.finishedAt ?? tool.finishedAt;

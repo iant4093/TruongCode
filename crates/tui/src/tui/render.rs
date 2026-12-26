@@ -1966,7 +1966,7 @@ fn transcript_layout(
                 // still inspect any hidden card, including failed calls.
                 if !quiet
                     || selected
-                    || card.status == ToolStatus::Error
+                    || matches!(card.status, ToolStatus::Error | ToolStatus::Cancelled)
                     || card.message_id.is_none()
                 {
                     let inspect = render_tool_card(
@@ -1978,9 +1978,7 @@ fn transcript_layout(
                         width,
                         theme,
                     );
-                    if matches!(card.status, ToolStatus::Completed | ToolStatus::Error)
-                        && !card.output.is_empty()
-                    {
+                    if card.status.has_result() && !card.output.is_empty() {
                         outputs.cards.push(OutputRow {
                             entry: entry_index,
                             ordinal,
@@ -2158,6 +2156,10 @@ fn render_tool_card(
             Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
         ),
         ToolStatus::Unknown => ("?".to_owned(), theme.muted_style()),
+        ToolStatus::Cancelled => (
+            "⊘".to_owned(),
+            Style::new().fg(theme.warning).add_modifier(Modifier::BOLD),
+        ),
         ToolStatus::Completed if worker => (
             activity_glyph(state).to_owned(),
             Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
@@ -2187,12 +2189,24 @@ fn render_tool_card(
         ),
         Span::styled(format!("{glyph} "), glyph_style),
     ];
+    let prefix = spans.iter().map(Span::width).sum::<usize>();
     let status_text = match card.status {
         ToolStatus::Running => match card.elapsed_ms(now) {
             Some(ms) => format!(" · running {:.1}s", ms as f64 / 1000.0),
             None => " · running".to_owned(),
         },
         ToolStatus::Unknown => " · Outcome unknown".to_owned(),
+        ToolStatus::Cancelled => {
+            let mut label = " · cancelled".to_owned();
+            if let Some(ms) = card.elapsed_ms(now) {
+                let time = format!(" {:.1}s", ms as f64 / 1000.0);
+                // Leave space for the clipped tool heading on narrow screens.
+                if prefix + 4 + Span::raw(label.as_str()).width() + time.len() <= width {
+                    label.push_str(&time);
+                }
+            }
+            label
+        }
         ToolStatus::Completed if worker => " · Worker active".to_owned(),
         ToolStatus::Completed => match card.elapsed_ms(now) {
             Some(ms) => format!(" · {:.1}s", ms as f64 / 1000.0),
@@ -2203,8 +2217,7 @@ fn render_tool_card(
             None => " · failed".to_owned(),
         },
     };
-    let fixed =
-        spans.iter().map(Span::width).sum::<usize>() + Span::raw(status_text.as_str()).width();
+    let fixed = prefix + Span::raw(status_text.as_str()).width();
     let heading = tool_heading(&card.name);
     spans.push(Span::styled(
         truncate_display(heading, width.saturating_sub(fixed).max(4)),
@@ -2236,10 +2249,10 @@ fn render_tool_card(
     }
     spans.push(Span::styled(
         status_text,
-        Style::new().fg(if card.status == ToolStatus::Error {
-            theme.error
-        } else {
-            theme.muted
+        Style::new().fg(match card.status {
+            ToolStatus::Cancelled => theme.warning,
+            ToolStatus::Error => theme.error,
+            _ => theme.muted,
         }),
     ));
     if state.view.hide_tool_details {
@@ -2327,7 +2340,9 @@ fn render_tool_card(
     }
     let mut inspect = None;
     if !card.output.is_empty() {
-        let output_style = if card.is_error {
+        let output_style = if card.status == ToolStatus::Cancelled {
+            Style::new().fg(theme.warning)
+        } else if card.is_error {
             Style::new().fg(theme.error)
         } else {
             Style::new().fg(theme.text)
@@ -3562,10 +3577,16 @@ fn footer_with_hint(
         }
         Overlay::Help => {
             add_key_hint(&mut spans, "PgUp / PgDn", "scroll", theme);
-            if !state.help_scroll.leader {
-                add_key_hint(&mut spans, "O", "open README online", theme);
+            if state.help_filter.is_some() {
+                add_key_hint(&mut spans, "Ctrl+U", "clear search", theme);
+                add_key_hint(&mut spans, "Esc", "back", theme);
+            } else {
+                add_key_hint(&mut spans, "/ or Ctrl+F", "find", theme);
+                if !state.help_scroll.leader {
+                    add_key_hint(&mut spans, "O", "open README online", theme);
+                }
+                add_key_hint(&mut spans, "Esc", "close help", theme);
             }
-            add_key_hint(&mut spans, "Esc", "close help", theme);
         }
         Overlay::None => {
             if state.user_shell == UserShell::Editing {
@@ -3870,7 +3891,7 @@ fn render_slash_popup(
             // Two cells precede the verb (the cursor and a space).
             // Exclude clipped names and leave the outside border inert.
             if let Some(labels) = labels.as_mut().filter(|_| {
-                Span::raw(&label).width() + 2 <= inner_width
+                Span::raw(label.as_str()).width() + 2 <= inner_width
                     && !command
                         .name
                         .chars()
@@ -6367,9 +6388,38 @@ fn render_help(
     let width = area.width.saturating_sub(6).clamp(44, 136).min(area.width);
     let inner_width = usize::from(width.saturating_sub(2)).max(1);
     let mut content: Vec<Line<'static>> = Vec::new();
+    // Match one visible label and description at a time, before packing
+    // columns or wrapping. Never read command bodies or the composer.
+    let filter = state.help_filter.as_deref();
+    let normalize = |text: &str| {
+        text.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    let query = filter
+        .map(|filter| normalize(&filter.query))
+        .unwrap_or_default();
+    let include =
+        |line: &Line<'_>| query.is_empty() || normalize(&line.to_string()).contains(&query);
     let binding = |(key, action): &(&str, &'static str)| {
+        let label = match key.strip_prefix("Ctrl+X ") {
+            Some(rest) if filter.is_some() => {
+                // "Ctrl+X D / U" should also be found by typing "Ctrl+X U".
+                // Keep any trailing "or /command" alias on the same row.
+                let (chords, alias) = rest.split_at(rest.find(" or ").unwrap_or(rest.len()));
+                let primary = chords.replace(" / ", " / Ctrl+X ");
+                if state.view.f11_leader {
+                    let alternate = chords.replace(" / ", " / F11 ");
+                    format!(" Ctrl+X {primary} / F11 {alternate}{alias} ")
+                } else {
+                    format!(" Ctrl+X {primary}{alias} ")
+                }
+            }
+            _ => format!(" {key} "),
+        };
         Line::from(vec![
-            Span::styled(format!(" {key} "), theme.keycap()),
+            Span::styled(label, theme.keycap()),
             Span::raw("  "),
             Span::styled(
                 state.view.binding_action(key, action),
@@ -6387,28 +6437,36 @@ fn render_help(
             .map(binding)
     };
     if !leader {
-        content.push(Line::from(Span::styled(
-            "Keymap · O opens the TruongCode README online",
-            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
-        )));
-        append_help_rows(&mut content, inner_width, keys(false));
+        if filter.is_none() {
+            content.push(Line::from(Span::styled(
+                "Keymap · O opens the TruongCode README online",
+                Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+            )));
+        }
+        append_help_rows(&mut content, inner_width, keys(false).filter(include));
         // Show the safety controls before the extensible list of commands.
-        content.push(Line::from(Span::styled(
+        let safety = [
             "Permission modal: y allow once · a allow always · n / Esc deny",
-            Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
-        )));
-        content.push(Line::from(Span::styled(
-        "Question form: ↑↓ highlight · Space select/toggle · Enter submit · Esc skip · Ctrl+C cancel turn · Tab/Shift+Tab fields",
-        Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
-    )));
-        content.push(Line::from(Span::styled(
-        "Secret prompt: type the value (shown as • per character) · Tab/←→ project/global scope · Enter save · Esc skip · Ctrl+C cancel turn",
-        Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
-    )));
-        content.push(Line::from(Span::styled(
-            "Slash commands",
-            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
-        )));
+            "Question form: ↑↓ highlight · Space select/toggle · Enter submit · Esc skip · Ctrl+C cancel turn · Tab/Shift+Tab fields",
+            "Secret prompt: type the value (shown as • per character) · Tab/←→ project/global scope · Enter save · Esc skip · Ctrl+C cancel turn",
+        ];
+        content.extend(
+            safety
+                .into_iter()
+                .map(|line| {
+                    Line::styled(
+                        line,
+                        Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC),
+                    )
+                })
+                .filter(include),
+        );
+        if filter.is_none() {
+            content.push(Line::from(Span::styled(
+                "Slash commands",
+                Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+            )));
+        }
         let commands = state.commands.iter().map(|command| {
             let description = match command.overrides_summary() {
                 Some(summary) => format!("{} · {summary}", command.description),
@@ -6422,31 +6480,43 @@ fn render_help(
                 Span::styled(description, Style::new().fg(theme.muted)),
             ])
         });
-        append_help_rows(&mut content, inner_width, commands);
+        append_help_rows(&mut content, inner_width, commands.filter(include));
         append_help_rows(
             &mut content,
             inner_width,
             KEY_BINDINGS
                 .iter()
                 .filter(|(key, _)| named_command(key))
-                .map(binding),
+                .map(binding)
+                .filter(include),
         );
     }
-    content.push(Line::from(Span::styled(
-        if leader {
-            format!("Press {}, then the key", state.view.leader_label())
-        } else {
-            format!("{} shortcuts", state.view.leader_label())
-        },
-        Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
-    )));
-    append_help_rows(&mut content, inner_width, keys(true));
-    if !leader {
+    if filter.is_none() {
         content.push(Line::from(Span::styled(
-            "Editing a draft",
+            if leader {
+                format!("Press {}, then the key", state.view.leader_label())
+            } else {
+                format!("{} shortcuts", state.view.leader_label())
+            },
             Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
         )));
-        append_help_rows(&mut content, inner_width, EDIT_BINDINGS.iter().map(binding));
+    }
+    append_help_rows(&mut content, inner_width, keys(true).filter(include));
+    if !leader {
+        if filter.is_none() {
+            content.push(Line::from(Span::styled(
+                "Editing a draft",
+                Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+            )));
+        }
+        append_help_rows(
+            &mut content,
+            inner_width,
+            EDIT_BINDINGS.iter().map(binding).filter(include),
+        );
+    }
+    if content.is_empty() {
+        content.push(Line::styled("No matches", theme.muted_style()));
     }
     let wrapped: Vec<Line<'static>> = content
         .into_iter()
@@ -6460,7 +6530,10 @@ fn render_help(
     let rect = centered_rect(area, width, height);
     frame.render_widget(Clear, rect);
     let block = modal_block(
-        if leader {
+        if let Some(filter) = filter {
+            let tail = file_paths::tail(&filter.query, inner_width.saturating_sub(16));
+            format!("Find help · {tail}▏")
+        } else if leader {
             format!("{} shortcuts · Esc close", state.view.leader_label())
         } else {
             "help · keymap & commands · Press Esc to close".to_owned()
@@ -6475,20 +6548,25 @@ fn render_help(
     let rows = usize::from(inner.height);
     let max = wrapped.len().saturating_sub(rows);
     let offset = state.help_scroll.offset.min(max);
-    let block = if max > 0 {
+    let action = if filter.is_some() {
+        "Esc back"
+    } else {
+        "/ Find"
+    };
+    let hint = if max > 0 {
         let range = format!("{}–{} / {}", offset + 1, offset + rows, wrapped.len());
         let hint = if inner.width >= 54 {
             " · ↑↓ PgUp PgDn Home End"
         } else {
             " · ↑↓"
         };
-        block.title_bottom(Line::styled(
-            format!(" {range}{hint} "),
-            Style::new().fg(theme.muted),
-        ))
+        format!(" {action} · {range}{hint} ")
+    } else if filter.is_some() {
+        " Esc back · Ctrl+U clear ".to_owned()
     } else {
-        block
+        " / Find ".to_owned()
     };
+    let block = block.title_bottom(Line::styled(hint, theme.muted_style()));
     frame.render_widget(block, rect);
     let visible: Vec<_> = wrapped.into_iter().skip(offset).take(rows).collect();
     frame.render_widget(Paragraph::new(Text::from(visible)), inner);

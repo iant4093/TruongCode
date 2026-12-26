@@ -183,6 +183,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("/undo turn", "Tab previews · U reviews turn undo · R permanently rewinds"),
     ("/redo turn", "Review inverse changes · Ctrl+P keeps your draft · /redo alone is file-only"),
     ("/copy", "Copy the last reply · /copy id or /copy chat"),
+    ("/copy resume", "Copy a command to reopen this chat from this project directory"),
     ("/copy dir","Review working directory · Ctrl+Y copies the full path"),
     ("/goal", "Review an objective · /goal pause, resume or clear"),
     ("/context", "File text or folder names · . lists the project"),
@@ -518,6 +519,16 @@ impl AppState {
         // the leader path (notably Ctrl+X @) in charge of its next key.
         if !leader {
             if let Some(ch) = altgr_candidate(key, windows) {
+                if matches!(self.overlay, Overlay::Help)
+                    && self.help_filter.is_some()
+                    && self.prompt_available()
+                {
+                    self.filter_help_key(KeyEvent {
+                        modifiers: KeyModifiers::NONE,
+                        ..key
+                    });
+                    return Vec::new();
+                }
                 return self.edit_altgr(key, ch);
             }
         }
@@ -2180,8 +2191,72 @@ impl AppState {
         Vec::new()
     }
 
+    // Return false only for normal help keys and scrolling. In particular,
+    // neither a typed O nor a held Enter can leave a search or run an action.
+    fn filter_help_key(&mut self, key: KeyEvent) -> bool {
+        let plain = key.modifiers.is_empty();
+        let control = key.modifiers == KeyModifiers::CONTROL;
+        let pressed = key.kind == KeyEventKind::Press;
+        let Some(filter) = &mut self.help_filter else {
+            if pressed
+                && self.prompt_available()
+                && (plain && key.code == KeyCode::Char('/')
+                    || control && matches!(key.code, KeyCode::Char('f' | 'F')))
+            {
+                self.help_filter = Some(Box::new(super::state::HelpFilter {
+                    query: String::new(),
+                    previous: self.help_scroll,
+                }));
+                self.help_scroll.offset = 0;
+                self.suppress_repeat = true;
+                return true;
+            }
+            return false;
+        };
+        if control && matches!(key.code, KeyCode::Char('c' | 'C')) {
+            self.close_overlay();
+            self.suppress_repeat = true;
+            return true;
+        }
+        if plain && key.code == KeyCode::Esc && pressed {
+            self.help_scroll = filter.previous;
+            self.help_filter = None;
+            self.suppress_repeat = true;
+            return true;
+        }
+        if control && matches!(key.code, KeyCode::Char('u' | 'U')) {
+            filter.query.clear();
+        } else if plain && key.code == KeyCode::Backspace {
+            filter.query.pop();
+        } else if (key.modifiers - KeyModifiers::SHIFT).is_empty() {
+            match key.code {
+                KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::PageUp
+                | KeyCode::PageDown
+                | KeyCode::Home
+                | KeyCode::End => return false,
+                KeyCode::Char(ch)
+                    if !ch.is_control()
+                        && !super::fork_picker::unsafe_character(ch)
+                        && filter.query.chars().count() < 80 =>
+                {
+                    filter.query.push(ch)
+                }
+                _ => return true,
+            }
+        } else {
+            return true;
+        }
+        self.help_scroll.offset = 0;
+        true
+    }
+
     fn handle_overlay_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         self.reset_interrupt();
+        if matches!(self.overlay, Overlay::Help) && self.filter_help_key(key) {
+            return Vec::new();
+        }
         if let Overlay::TurnRedo(menu) = &mut self.overlay {
             if key.kind == KeyEventKind::Press
                 && (key.modifiers.is_empty() && matches!(key.code, KeyCode::Esc | KeyCode::Tab)
@@ -3359,6 +3434,136 @@ mod tests {
         state.open_help();
         assert!(state.handle_key(suspend, now).is_empty());
         assert_eq!(state.composer.text(), "keep");
+    }
+
+    #[test]
+    fn help_filter_consumes_docs_and_submit_keys_without_editing_the_draft() {
+        let mut app = state();
+        let session = Uuid::new_v4();
+        app.session_id = Some(session);
+        let now = Instant::now();
+        app.composer.set_text("unsent message");
+        let cursor = app.composer.cursor();
+        for trigger in [
+            press(KeyCode::Char('/')),
+            press_mod(KeyCode::Char('f'), KeyModifiers::CONTROL),
+        ] {
+            app.open_help();
+            app.handle_key(press(KeyCode::PageDown), now);
+            let initial = app.help_scroll.offset;
+            assert!(app.handle_key(trigger, now).is_empty());
+            for key in [
+                KeyCode::Char('o'),
+                KeyCode::Char('?'),
+                KeyCode::Enter,
+                KeyCode::Enter,
+            ] {
+                assert!(app.handle_key(press(key), now).is_empty(), "{key:?}");
+                assert!(matches!(app.overlay, Overlay::Help));
+            }
+            app.handle_paste("/new\n!echo private");
+            assert!(app.handle_key(press(KeyCode::Esc), now).is_empty());
+            assert!(matches!(app.overlay, Overlay::Help));
+            assert_eq!(app.help_scroll.offset, initial);
+            assert_eq!(
+                app.handle_key(press(KeyCode::Char('o')), now),
+                vec![Effect::OpenDocs(session)]
+            );
+            app.handle_key(press(KeyCode::Esc), now);
+            assert!(app.overlay.is_none());
+            assert_eq!(app.composer.text(), "unsent message");
+            assert_eq!(app.composer.cursor(), cursor);
+            assert!(app.composer.history().is_empty());
+        }
+    }
+
+    #[test]
+    fn help_filter_uses_active_bindings_and_yields_to_painted_permissions() {
+        let mut app = state();
+        let now = Instant::now();
+        let session_id = Uuid::new_v4();
+        app.session_id = Some(session_id);
+        app.view.f11_leader = true;
+        app.view.alt_arrow_tabs = true;
+        let page = |app: &mut AppState, query: &str| {
+            app.handle_key(press_mod(KeyCode::Char('u'), KeyModifiers::CONTROL), now);
+            for ch in query.chars() {
+                assert!(app.handle_key(press(KeyCode::Char(ch)), now).is_empty());
+            }
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(132, 30)).unwrap();
+            terminal
+                .draw(|frame| crate::tui::render::draw_interactive(frame, app))
+                .unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>()
+        };
+        app.handle_key(press(KeyCode::F(11)), now);
+        app.handle_key(press(KeyCode::Char('?')), now);
+        app.handle_key(press(KeyCode::Char('/')), now);
+        assert!(app.help_scroll.leader);
+        let filtered = page(&mut app, "f11 o");
+        assert!(
+            filtered.contains("Ctrl+X O / F11 O")
+                && filtered.contains("Inspect visible tool output")
+        );
+        assert!(page(&mut app, "F11 W").contains("Git worktrees"));
+        assert!(page(&mut app, "ctrl+x U").contains("reopen tab"));
+        assert!(page(&mut app, "permission modal").contains("No matches"));
+        app.handle_key(press_mod(KeyCode::Char('c'), KeyModifiers::CONTROL), now);
+        assert!(app.overlay.is_none() && app.help_filter.is_none());
+        app.open_help();
+        app.handle_key(press(KeyCode::Char('/')), now);
+        let filtered = page(&mut app, "previous or next tab");
+        assert!(filtered.contains("Alt+↑ / ↓") && filtered.contains("Previous or next tab"));
+        assert!(page(&mut app, "permission modal").contains("y allow once"));
+
+        app.present_permission(PermissionRequest {
+            id: Uuid::new_v4(),
+            session_id,
+            action: PermissionAction::Read,
+            target: "example".to_owned(),
+            description: None,
+        });
+        assert!(app.overlay.is_none() && app.help_filter.is_none());
+        for ch in ['y', 'a'] {
+            assert!(app.handle_key(press(KeyCode::Char(ch)), now).is_empty());
+        }
+        assert!(app.pending_permission.as_ref().unwrap().answered.is_none());
+    }
+
+    #[test]
+    fn help_filter_handles_windows_altgr_and_ignores_controls_and_releases() {
+        let mut app = state();
+        app.session_id = Some(Uuid::new_v4());
+        let now = Instant::now();
+        app.open_help();
+        app.handle_key(press(KeyCode::Char('/')), now);
+        let mut altgr = press_mod(
+            KeyCode::Char('@'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+        for kind in [KeyEventKind::Press, KeyEventKind::Release] {
+            altgr.kind = kind;
+            assert!(app
+                .handle_platform_key(altgr, now, true, || panic!("reading secrets in help"))
+                .is_empty());
+        }
+        for ch in "abcd\u{202e}\n\t\x1b".chars() {
+            app.handle_key(press(KeyCode::Char(ch)), now);
+        }
+        assert_eq!(app.help_filter.as_ref().unwrap().query, "@abcd");
+        assert!(!format!("{:?}", app.help_filter).contains("@abcd"));
+        for _ in 0..100 {
+            app.handle_key(press(KeyCode::Char('語')), now);
+        }
+        assert_eq!(app.help_filter.as_ref().unwrap().query.chars().count(), 80);
+        assert!(app.composer.text().is_empty());
     }
 
     #[test]

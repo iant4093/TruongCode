@@ -44,6 +44,52 @@ fn check_redacted(host: &Host, output: &str) {
 }
 
 #[tokio::test]
+async fn diagnostics_separate_cancelled_tools_without_recording_content() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let session_id = host.session_id;
+    for cancelled in [true, false] {
+        let message_id = Uuid::new_v4();
+        host.handle_agent_event(AgentEvent::ToolCallStarted {
+            session_id,
+            message_id,
+            call_id: "PRIVATE id".into(),
+            name: "PRIVATE tool".into(),
+            arguments: json!({}),
+        });
+        host.handle_agent_event(AgentEvent::ToolCallCompleted {
+            session_id,
+            message_id,
+            call_id: "PRIVATE id".into(),
+            name: "PRIVATE tool".into(),
+            output: "Cancelled by user".into(),
+            is_error: true,
+            cancelled,
+            truncated: false,
+            diff: None,
+            images: vec![],
+        });
+    }
+    submit_draft(&mut host, "/debug").await;
+    let screen = draw(&mut host);
+    assert!(
+        screen.contains("2 started · 1 failed · 1 cancelled"),
+        "{screen}"
+    );
+    check_redacted(&host, &screen);
+    host_key_plain(&mut host, KeyCode::Tab).await;
+    let console = draw(&mut host);
+    assert!(
+        console.contains("Tool failed") && console.contains("Tool cancelled"),
+        "{console}"
+    );
+    assert!(!console.contains("Cancelled by user"));
+    check_redacted(&host, &console);
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn overview_and_copy_are_allowlisted_and_the_console_ignores_foreign_events() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);

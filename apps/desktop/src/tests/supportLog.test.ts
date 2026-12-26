@@ -92,6 +92,22 @@ it('does not invoke the native host in preview, with a replay capture or invalid
   expect(host.invoke).not.toHaveBeenCalled();
 });
 
+it('keeps cancellations separate in the preview and accepts only the exact native counters', async () => {
+  const sample = (tool_cancellations: unknown) => ({
+    ticket, contents: JSON.stringify({ ...report, events: { ...events, tool_cancellations } }, null, 2),
+  });
+  const data = sample(3);
+  for (const bad of [0, 11, '3', null, -1, 0.1, 0x100000000]) {
+    expect(() => checkedSupportLog(sample(bad), live)).toThrow('Invalid support log preview.');
+  }
+  expect(checkedSupportLog(data, live).events.tool_cancellations).toBe(3);
+  host.invoke.mockResolvedValueOnce(data);
+  await render();
+  expect(container.textContent).toContain('Tool errors2 of 12');
+  expect(container.textContent).toContain('Cancelled tools3');
+  expect(file()?.textContent).toBe(data.contents);
+});
+
 it('previews once under strict mount and sends only the receipt for a deliberate save', async () => {
   host.invoke.mockResolvedValueOnce(valid).mockResolvedValueOnce(false).mockResolvedValueOnce(true);
   await render();

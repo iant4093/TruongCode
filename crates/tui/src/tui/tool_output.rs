@@ -68,7 +68,7 @@ impl Source {
             || message.is_nil()
             || card.call_id.is_empty()
             || card.name == "request_secret"
-            || !matches!(card.status, ToolStatus::Completed | ToolStatus::Error)
+            || !card.status.has_result()
             || card.output.is_empty()
         {
             return None;
@@ -703,7 +703,7 @@ struct PaintedPage {
 pub struct Menu {
     source: Source,
     pub(super) body: Zeroizing<String>,
-    pub(super) failed: bool,
+    pub(super) status: ToolStatus,
     pub(super) truncated: bool,
     pub(super) rows: Vec<Range<usize>>,
     pub(super) top: usize,
@@ -759,7 +759,7 @@ impl Menu {
         Ok(Self {
             source,
             body,
-            failed: card.is_error,
+            status: card.status,
             truncated: card.truncated,
             rows: Vec::new(),
             top: 0,

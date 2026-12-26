@@ -2,6 +2,7 @@
 // labels from tool output, Markdown summaries, or another session's cache.
 import type { MessageDto, MessagePart, SessionDto, TodoItem } from '../contract';
 import type { TurnView } from './ledger';
+import { toolOutcome } from './toolOutcome';
 
 const MAX_ROWS = 256;
 const MAX_TASKS = 512;
@@ -129,7 +130,7 @@ export function restoreTodos(sessionId: string | null, messages: readonly Messag
           !call.call_id.trim() || duplicate.has(call.call_id)) continue;
       const result = results.get(call.call_id);
       if (result?.name !== 'todowrite' || !visible(result) ||
-          result.is_error !== false || result.truncated !== false) continue;
+          toolOutcome(result) !== 'completed' || result.truncated !== false) continue;
       // Even a malformed successful replacement supersedes earlier rows.
       return object(call.arguments) ? projectTodos(call.arguments.todos, 'history') : emptyPlan();
     }

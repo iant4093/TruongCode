@@ -57,6 +57,66 @@ async fn open(host: &mut Host) {
 }
 
 #[tokio::test]
+async fn typed_tool_cancellation_keeps_reviewed_scope_and_result_without_replaying_private_lines() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let source = host.session_id;
+    let at = opencode_core::now_millis();
+    for (role, part, ms) in [
+        (
+            Role::Assistant,
+            MessagePart::tool_call("read-stopped", "read", json!({"path":"src/main.rs"})),
+            at,
+        ),
+        (
+            Role::Tool,
+            MessagePart::cancelled_tool_result(
+                "read-stopped",
+                "read",
+                "Partial read\nAPI_KEY=PRIVATE_LINES",
+            ),
+            at + 4500,
+        ),
+    ] {
+        host.runtime
+            .repository
+            .append_message(&Message::new(source, role, vec![part], ms))
+            .unwrap();
+    }
+    host.load_session(source).await;
+    let saved = host.runtime.repository.load_messages(source).unwrap();
+    let screen = draw(&mut host);
+    assert!(
+        screen.contains("read src/main.rs · cancelled 4.5s"),
+        "{screen}"
+    );
+    assert!(!screen.contains("Partial read") && !screen.contains("PRIVATE_LINES"));
+    assert!(host.state.can_inspect_output());
+    open(&mut host).await;
+    let details = draw(&mut host);
+    assert!(
+        details.contains("Tool output cancelled") && details.contains("Partial read"),
+        "{details}"
+    );
+    assert!(
+        !details.contains("PRIVATE_LINES") && details.contains("[private line omitted]"),
+        "{details}"
+    );
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    host.state.view.hide_tool_details = true;
+    let hidden = draw(&mut host);
+    assert!(hidden.contains("read · cancelled 4.5s"), "{hidden}");
+    assert!(!hidden.contains("src/main.rs") && !host.state.can_inspect_output());
+    assert_eq!(
+        host.runtime.repository.load_messages(source).unwrap(),
+        saved
+    );
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn a_failed_builds_last_diagnostic_is_reachable_without_changing_the_draft_or_chat() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);

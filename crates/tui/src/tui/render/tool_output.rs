@@ -1,5 +1,5 @@
 use super::{Frame, Line, Paragraph, Rect, Span, Style, Theme};
-use crate::tui::{markdown::truncate_display, tool_output::Menu};
+use crate::tui::{markdown::truncate_display, state::ToolStatus, tool_output::Menu};
 use ratatui::widgets::Clear;
 
 pub(super) fn draw(frame: &mut Frame, menu: &mut Menu) {
@@ -17,11 +17,14 @@ pub(super) fn draw(frame: &mut Frame, menu: &mut Menu) {
     let width = usize::from(area.width - 2);
     menu.reflow(width, usize::from(area.height - 3));
     let end = (menu.top + menu.page).min(menu.rows.len());
-    let status = if menu.failed { "failed" } else { "done" };
-    let color = if menu.failed {
-        theme.error
-    } else {
-        theme.success
+    let (status, color) = match menu.status {
+        ToolStatus::Cancelled => ("cancelled", theme.warning),
+        ToolStatus::Completed => ("done", theme.success),
+        ToolStatus::Error => ("failed", theme.error),
+        ToolStatus::Running | ToolStatus::Unknown => {
+            menu.invalidate_copy();
+            return;
+        }
     };
     let title = Line::from(vec![
         Span::styled(" Tool output ", bar.fg(theme.accent)),

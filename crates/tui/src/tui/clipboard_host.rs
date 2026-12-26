@@ -558,7 +558,20 @@ impl Host {
             }
             return;
         }
-        match intent.and_then(|_| checked(&self.state, target, &self.copy_guard()?)) {
+        let text = intent.and_then(|_| {
+            // Unlike /copy id, --session cannot reopen a delegated worker.
+            // Recheck the live parent, workspace and layout before sending.
+            if target == CopyTarget::Resume
+                && (!self.directory_owner()
+                    || self.options.mini_replay.is_some() != self.state.mini_replay.is_some())
+            {
+                return Err(
+                    "Open an unarchived parent chat in this workspace to copy a resume command.",
+                );
+            }
+            checked(&self.state, target, &self.copy_guard()?)
+        });
+        match text {
             Err(reason) => self.state.push_notice(NoticeKind::Warning, reason),
             Ok(text) => self.send_copy(&text, send).await,
         }

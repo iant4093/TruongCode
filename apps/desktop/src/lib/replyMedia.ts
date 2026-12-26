@@ -15,6 +15,7 @@ interface Mention {
   path: string;
   mime: RecordingMime;
   text: string;
+  linked?: boolean;
 }
 
 export interface ReplyClip extends Mention {
@@ -34,25 +35,36 @@ export function clipMention(workspace: string, text: string): Mention | undefine
   return { path, mime, text };
 }
 
-/** Collect only actual inline code tokens in a rendered prose block.
+/** Collect only actual inline code or stand-alone links in rendered prose.
  * An index in the sanitized markup cannot supply or replace a file path. */
 export function clipPlan(workspace: string) {
   const entries: Mention[] = [];
   let remaining = 128;
   return {
     entries,
-    add(text: string) {
+    add(text: string, linked = false) {
       if (remaining-- <= 0 || entries.length >= 24) return null;
       const item = clipMention(workspace, text);
-      return item ? entries.push(item) - 1 : null;
+      if (!item) return null;
+      if (linked) item.linked = true;
+      return entries.push(item) - 1;
     },
   };
 }
 
+const hidden = '[hidden],[inert],[aria-hidden="true"],details:not([open])';
+
 function visible(item: ReplyClip) {
   const { source } = item;
-  return source.isConnected && source.textContent === item.text &&
-    !source.closest('button,a,pre,del,[data-md-mermaid],[hidden],[inert],[aria-hidden="true"],details:not([open])');
+  if (!source.isConnected || source.closest('button,a,pre,del,[data-md-mermaid],' + hidden)) return false;
+  if (!item.linked) return source.tagName === 'CODE' && source.textContent === item.text;
+  // The original button must remain a visible, independent Open action.
+  // Match it to the lexer entry; never derive an IPC argument from DOM.
+  const link = source.previousElementSibling;
+  return source.matches('.md-body > p > span, .md-segment > p > span') &&
+    link instanceof HTMLButtonElement && link.matches('.md-reply-link:enabled') &&
+    link.dataset.replyLink === item.text && !link.matches(hidden) && !link.querySelector(hidden) &&
+    !!link.textContent?.trim() && !/[\p{Cc}\p{Cf}]/u.test(link.textContent);
 }
 
 /** One ordered list per reply, across text blocks and diagram splits. Only
@@ -65,8 +77,8 @@ export function replyClipIndex() {
     const unique = new Map<string, ReplyClip>();
     for (const [, rows] of [...sections].sort(([a], [b]) => a - b)) {
       for (const row of rows) {
-        if (unique.size >= maxRows) break;
-        if (!unique.has(row.path)) unique.set(row.path, row);
+        const old = unique.get(row.path);
+        if (!old ? unique.size < maxRows : row.linked && !old.linked) unique.set(row.path, row);
       }
     }
     snapshot = [...unique.values()];
@@ -79,7 +91,7 @@ export function replyClipIndex() {
     },
     snapshot: () => snapshot,
     bind(order: number, owner: ImageDocument, root: HTMLElement, entries: Mention[]) {
-      const nodes = Array.from(root.querySelectorAll<HTMLElement>('code[data-md-clip]'));
+      const nodes = Array.from(root.querySelectorAll<HTMLElement>('[data-md-clip]'));
       if (nodes.length !== entries.length || nodes.some((node, i) => node.dataset.mdClip !== String(i))) return;
       const rows = entries.map((item, i) => ({ ...item, owner, source: nodes[i]! })).filter(visible);
       if (!rows.length) return;

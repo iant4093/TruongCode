@@ -33,6 +33,8 @@ export interface ToolSummary {
   runningTool: string | null;
   /** Number of visible calls that ended in an error (shown as `N failed`). */
   errorCount: number;
+  /** Explicitly stopped calls are separate from failures and missing results. */
+  cancelledCount: number;
   /** Newest visible call with a non-empty diff (the `View diff` target). */
   diffCallId: string | null;
 }
@@ -136,7 +138,7 @@ export function newestDiffCallId(tools: readonly ToolStepView[]): string | null 
 export function newestDiffTool(tools: readonly ToolStepView[]): ToolStepView | null {
   for (let i = tools.length - 1; i >= 0; i--) {
     const tool = tools[i];
-    if (tool.diff !== null && tool.diff.trim().length > 0) {
+    if (tool.status !== 'cancelled' && tool.diff !== null && tool.diff.trim().length > 0) {
       return tool;
     }
   }
@@ -164,11 +166,12 @@ export function summarizeTools(
     count,
   }));
   const runningRows = rows.filter((tool) => tool.status === 'running');
-  const workers = activeLaunches ? rows.filter((row) => activeLaunches.has(row)).length : 0;
+  const workers = activeLaunches ? rows.filter((row) => row.status === 'completed' && activeLaunches.has(row)).length : 0;
   const running = runningRows.length > 0 || workers > 0;
   const latestRunning = runningRows.at(-1);
   const runningTool = latestRunning ? actionLabel(latestRunning) : workers ? 'Background agent' : null;
   const errorCount = rows.filter((tool) => tool.status === 'error').length;
+  const cancelledCount = rows.filter((tool) => tool.status === 'cancelled').length;
   const unknown = rows.filter(tool => tool.status === 'unknown').length;
   const diffCallId = newestDiffCallId(rows);
 
@@ -199,6 +202,7 @@ export function summarizeTools(
     workers,
     runningTool,
     errorCount,
+    cancelledCount,
     diffCallId,
   };
 }

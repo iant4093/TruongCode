@@ -43,6 +43,7 @@ pub(super) struct Monitor {
     jobs: u64,
     calls: u64,
     failures: u64,
+    cancellations: u64,
     retries: u64,
     sequence: u64,
     history: VecDeque<Entry>,
@@ -109,6 +110,14 @@ impl Monitor {
             ToolCallStarted { .. } => {
                 self.calls = self.calls.saturating_add(1);
                 "Tool started"
+            }
+            ToolCallCompleted {
+                is_error: true,
+                cancelled: true,
+                ..
+            } => {
+                self.cancellations = self.cancellations.saturating_add(1);
+                "Tool cancelled"
             }
             ToolCallCompleted { is_error: true, .. } => {
                 self.failures = self.failures.saturating_add(1);
@@ -409,7 +418,14 @@ fn overview(state: &AppState, area: Rect) -> Vec<(&'static str, String)> {
         ("Job duration", duration(elapsed)),
         (
             "Tool calls",
-            format!("{} started · {} failed", monitor.calls, monitor.failures),
+            if monitor.cancellations > 0 {
+                format!(
+                    "{} started · {} failed · {} cancelled",
+                    monitor.calls, monitor.failures, monitor.cancellations
+                )
+            } else {
+                format!("{} started · {} failed", monitor.calls, monitor.failures)
+            },
         ),
         ("Retries", monitor.retries.to_string()),
         ("Steps", usage.steps.to_string()),

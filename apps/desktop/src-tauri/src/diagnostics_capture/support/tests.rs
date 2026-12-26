@@ -5,6 +5,31 @@ use crate::tests::mock_context_with_updater_plugin;
 use serde_json::{json, Value};
 use std::{fs, path::Path};
 
+#[test]
+fn cancelled_tool_receipts_count_without_inflating_errors_or_disclosing_content() {
+    let mut counts = Counts::default();
+    assert!(json!(counts).get("tool_cancellations").is_none());
+    for cancelled in [true, false, true] {
+        counts.record(&AgentEvent::ToolCallCompleted {
+            session_id: Uuid::new_v4(),
+            message_id: Uuid::new_v4(),
+            call_id: "private".into(),
+            name: "private".into(),
+            output: "Cancelled by user".into(),
+            is_error: true,
+            cancelled,
+            truncated: false,
+            diff: None,
+            images: vec![],
+        });
+    }
+    let wire = json!(counts);
+    assert_eq!(wire["tool_results"], 3);
+    assert_eq!(wire["tool_errors"], 1);
+    assert_eq!(wire["tool_cancellations"], 2);
+    assert!(wire.as_object().unwrap().values().all(|v| v.is_u64()));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn support_log_counts_outcomes_without_content_or_recordings() {
     let app = crate::with_commands(tauri::test::mock_builder())

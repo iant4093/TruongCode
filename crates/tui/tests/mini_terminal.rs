@@ -466,6 +466,70 @@ fn terminal_reopens_an_unreported_tool_without_claiming_it_is_still_running() {
 }
 
 #[test]
+fn terminal_typed_tool_cancellation_remains_distinct_from_failure_after_reopen() {
+    use opencode_core::MessagePart;
+    for mode in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let command = Pty::fixture_command(
+            dir,
+            "http://127.0.0.1:1",
+            &[mode],
+            Some("1"),
+            None,
+            None,
+            None,
+        );
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let session = db.list_sessions().unwrap().pop().unwrap();
+        let call = |id| {
+            MessagePart::tool_call(
+                id,
+                "bash",
+                serde_json::json!({"command":"echo PRIVATE_COMMAND > never.txt"}),
+            )
+        };
+        for (role, parts, ms) in [
+            (Role::Assistant, vec![call("a"), call("b")], 5),
+            (
+                Role::Tool,
+                vec![
+                    MessagePart::cancelled_tool_result("a", "bash", "PRIVATE_CANCELLED_OUTPUT"),
+                    MessagePart::tool_result("b", "bash", "Cancelled by user", true, false),
+                ],
+                1305,
+            ),
+        ] {
+            db.append_message(&Message::new(
+                session.id,
+                role,
+                parts,
+                session.created_at + ms,
+            ))
+            .unwrap();
+        }
+        let before = db.load_messages(session.id).unwrap();
+        let mut term = Pty::attach(command, false);
+        term.wait(ENTER);
+        term.wait("RECENT_REPLY");
+        term.wait(" · cancelled 1.3s");
+        term.wait(" · failed 1.3s");
+        term.shutdown();
+        let screen = String::from_utf8_lossy(&term.bytes);
+        assert!(
+            !screen.contains("PRIVATE_COMMAND") && !screen.contains("PRIVATE_CANCELLED_OUTPUT")
+        );
+        assert!(!screen.contains(" · running") && !screen.contains("Outcome unknown"));
+        let primary = Pty::primary(&term.bytes);
+        assert!(!primary.contains(" · cancelled") && !primary.contains("Cancelled by user"));
+        assert!(!paths.workspace_root.join("never.txt").exists());
+        assert_eq!(db.load_messages(session.id).unwrap(), before);
+    }
+}
+
+#[test]
 fn terminal_exit_signals_restore_the_private_screen_and_cancel_unanswered_commands() {
     for mode in ["tui", "mini"] {
         for signal in [libc::SIGHUP, libc::SIGTERM] {
@@ -7884,6 +7948,105 @@ fn mini_pty_clear_visible_screen_restores_footer_without_replaying_history() {
 }
 
 #[test]
+fn terminal_copy_resume_command_shape_reopens_the_exact_chat_in_a_private_view() {
+    for mode in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let fixture =
+            Pty::fixture_command(dir, "http://127.0.0.1:1", &[mode], None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let session = db.list_sessions().unwrap().pop().unwrap();
+        let before = db.load_messages(session.id).unwrap();
+        db.create_session(&NewSession::new(&session.workspace_path, "fixture"))
+            .unwrap();
+
+        // Run the exact long-form arguments returned by the guarded copy
+        // handler. Keep the fixture's isolated environment, never a clipboard.
+        let mut command = Command::new(fixture.get_program());
+        command
+            .current_dir(fixture.get_current_dir().unwrap())
+            .env_clear()
+            .envs(fixture.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))))
+            .args([mode, "--session", &session.id.to_string()]);
+        let mut term = Pty::attach(command, false);
+        term.wait(ENTER);
+        term.wait("RECENT_REPLY");
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        assert!(!public.contains("RECENT_REPLY") && !public.contains(&session.id.to_string()));
+        assert_eq!(db.list_sessions().unwrap().len(), 2);
+        assert_eq!(db.load_messages(session.id).unwrap(), before);
+    }
+}
+
+#[test]
+fn terminal_help_filter_never_submits_or_writes_private_queries_to_scrollback() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let args: &[&str] = if mini {
+            &["mini", "--scrollback", "--replay-limit", "1"]
+        } else {
+            &["tui"]
+        };
+        let mut term = Pty::launch_mode(dir, "http://127.0.0.1:1", args, None, None);
+        term.wait("RECENT_REPLY");
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let session = db.list_sessions().unwrap().pop().unwrap();
+        let before = db.load_messages(session.id).unwrap();
+        let title = if mini {
+            term.wait("Scrollback on");
+            term.send(b"\x18?");
+            term.wait(ENTER);
+            "Ctrl+X shortcuts"
+        } else {
+            term.send(b"\x1b[200~UNSENT_HELP_DRAFT\x1b[201~");
+            term.wait_for_draft_frame("UNSENT_HELP_DRAFT");
+            term.send(b"\x1bOP");
+            "keymap & commands"
+        };
+        term.wait(title);
+        term.send(if mini { b"/" } else { b"\x06" });
+        term.wait("Esc back");
+        term.send(b"zzPRIVATE_HELP_QUERY\r\r");
+        term.wait("Find help");
+        term.wait("No matches");
+        term.send(b"\x15ctrl+x O");
+        term.wait("O▏");
+        // The incremental frame can skip spaces shared with the previous
+        // title. Resize once to verify the complete query and result together.
+        term.resize(32, 117);
+        term.wait("Find help · ctrl+x O");
+        term.wait("Inspect visible tool output");
+        term.send(b"\x1b");
+        term.wait(title);
+        term.send(b"\x1b");
+        if mini {
+            term.wait("Scrollback on");
+        } else {
+            term.wait("\x1b[?25h");
+            term.resize(34, 123);
+            term.wait_for_draft_frame("UNSENT_HELP_DRAFT");
+        }
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for private in [
+            "Find help",
+            "PRIVATE_HELP_QUERY",
+            "Inspect visible tool output",
+            "UNSENT_HELP_DRAFT",
+        ] {
+            assert!(!public.contains(private));
+        }
+        assert_eq!(db.load_messages(session.id).unwrap(), before);
+    }
+}
+
+#[test]
 fn mini_pty_leader_expires_without_input_and_expands_only_on_the_private_screen() {
     let root = tempfile::tempdir().unwrap();
     let mut term = Pty::launch(root.path(), "http://127.0.0.1:1", &["--replay-limit", "1"]);
@@ -10236,6 +10399,74 @@ async fn terminal_mcp_form_review_is_private_and_requires_a_fresh_send() {
         assert!(!String::from_utf8_lossy(&term.bytes).contains(STATE));
         assert!(!primary.contains("MCP stdio") && !primary.contains("Enter send"));
         assert!(primary.contains("\x1b[?25h"));
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_typed_tool_cancellation_stops_a_live_shell_without_a_followup() {
+    use opencode_core::MessagePart;
+    for mini in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        fs::create_dir_all(paths.global_config.parent().unwrap()).unwrap();
+        fs::write(&paths.global_config, "[permissions]\nshell=\"allow\"\n").unwrap();
+        let cassette = root.join("cancel.jsonl");
+        fs::write(
+            &cassette,
+            approval_cassette("bash", serde_json::json!({"command":"sleep 45"})),
+        )
+        .unwrap();
+        let server = MockCassetteServer::start(cassette).await;
+        let mut term = if mini {
+            Pty::launch(root, server.base_url(), &["--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root, server.base_url(), &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+            term.send(F12);
+            term.wait(ENTER);
+            term.wait("RECENT_REPLY");
+        }
+        term.wait("\x1b[?25h");
+        term.send(b"run the test\r");
+        // The handoff hint is painted only after the shell has started.
+        term.wait("background");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b");
+        term.wait_for_draft_frame("Turn cancelled");
+        let before = term.mark;
+        term.resize(32, 117);
+        term.wait_for_draft_frame("Turn cancelled");
+        let screen = String::from_utf8_lossy(&term.bytes[before..term.mark]);
+        assert_eq!(screen.matches(" · cancelled").count(), 1, "{screen}");
+        for hidden in [
+            " · failed",
+            " · running",
+            "Outcome unknown",
+            "sleep 45",
+            "Cancelled by user",
+        ] {
+            assert!(!screen.contains(hidden), "{screen}");
+        }
+        assert_eq!(server.request_count(), 1);
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let session = db.list_sessions().unwrap().pop().unwrap();
+        let saved = db.load_messages(session.id).unwrap();
+        assert_eq!(saved.iter().flat_map(|row| &row.parts).filter(|part| matches!(part,
+            MessagePart::ToolResult { name, is_error: true, cancelled: true, .. } if name=="bash"
+        )).count(), 1);
+        // Only an explicit new prompt should start another model request.
+        term.send(b"finish now\r");
+        term.wait_for_draft_frame(if mini { "Done ·" } else { "Turn complete" });
+        term.shutdown();
+        assert_eq!(server.request_count(), 2);
+        let primary = Pty::primary(&term.bytes);
+        assert!(!primary.contains("sleep 45") && !primary.contains("Cancelled by user"));
         server.shutdown().await;
     }
 }

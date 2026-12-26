@@ -2260,12 +2260,8 @@ fn persist_subtask_result(repository: &SqliteRepository, record: SubtaskResultRe
         }],
         now.saturating_add(1),
     );
-    if let Err(error) = repository.append_message(&call) {
-        tracing::warn!(%error, "failed to append subtask tool call to the parent transcript");
-        return;
-    }
-    if let Err(error) = repository.append_message(&result) {
-        tracing::warn!(%error, "failed to append subtask result to the parent transcript");
+    if let Err(error) = repository.append_subtask_exchange(&call, &result) {
+        tracing::warn!(%error, "failed to append subtask exchange to the parent transcript");
     }
 }
 

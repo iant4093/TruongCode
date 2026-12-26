@@ -2022,6 +2022,7 @@ html[data-resolved-scheme='light'] .md-body th {
   white-space: nowrap;
 }
 
+.tool-summary-cancelled,
 .tool-summary-error {
   flex: none;
   display: inline-flex;
@@ -2145,6 +2146,9 @@ html[data-resolved-scheme='light'] .md-body th {
   color: var(--danger-text);
 }
 
+.tool-status-cancelled,
+.tool-duration.tool-status-cancelled,
+.tool-summary-cancelled,
 .tool-status-unknown,
 .tool-duration.tool-status-unknown {
   color: var(--warn-text);
@@ -2195,6 +2199,9 @@ html[data-resolved-scheme='light'] .md-body th {
   overflow-wrap: anywhere;
 }
 
+.tool-summary-toggle:has(.tool-summary-cancelled),
+.tool-summary-row:has(.tool-summary-cancelled),
+.tool-step-main:has(.tool-status-cancelled),
 .tool-step-main:has(.tool-status-unknown),
 .tool-step-main:has(.tool-worker-running) {
   flex-wrap: wrap;
@@ -2204,6 +2211,7 @@ html[data-resolved-scheme='light'] .md-body th {
   flex-basis: 8rem;
 }
 
+.tool-step-main:has(.tool-status-cancelled) .tool-name,
 .tool-step-main:has(.tool-status-unknown) .tool-name,
 .tool-step-main:has(.tool-elapsed) .tool-name {
   flex: 0 1 auto;
@@ -11100,6 +11108,15 @@ html[data-resolved-scheme='light'] .windows-captions-layer .caption-button:not(.
   .workspace-tool-outcomes thead th:nth-child(2) { width: 15%; }
   .workspace-tool-outcomes thead th:nth-child(4) { width: 14%; }
 }
+@media (max-width: 400px) {
+  .workspace-stats-body .workspace-tool-outcomes { table-layout: auto; }
+  .workspace-stats-body .workspace-tool-outcomes thead th { width: auto; white-space: nowrap; }
+  .workspace-stats-body .workspace-tool-outcomes tr th:first-child,
+  .workspace-stats-body .workspace-tool-outcomes[data-cancelled] tr th:first-child { width: auto; }
+  .workspace-stats-body .workspace-tool-outcomes[data-cancelled] thead { font-size: 10px; }
+  .workspace-stats-body .workspace-tool-outcomes td:nth-child(2) { min-width: 5ch; }
+  .workspace-stats-body .workspace-tool-outcomes tbody th { letter-spacing: -.02em; }
+}
 @media (max-width: 520px), (max-height: 430px) {
   .workspace-stats > header { padding: 6px 10px; }
   .workspace-stats-range { gap: 6px; padding: 0 10px 8px; }
@@ -17525,7 +17542,7 @@ button.file-viewer-ln[aria-pressed="true"] {
 }
 .reply-clip-header button[data-label]::after { content: attr(data-label); }
 .reply-clip-header button[aria-disabled] { opacity: 0.7; cursor: wait; }
-.reply-clip-header button:focus-visible {
+.reply-clip-header :is(button, select):focus-visible {
   outline: 2px solid var(--text-primary);
   outline-offset: 2px;
 }

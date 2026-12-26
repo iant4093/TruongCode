@@ -46,8 +46,8 @@ export interface MarkdownOptions {
   previewImage?: (href: string, alt: string) => number | null;
   /** The active workbench can offer named workspace files in complete replies. */
   replyImage?: (href: string, alt: string) => number | null;
-  /** Only complete visible replies register inline media, outside links. */
-  replyClip?: (text: string) => number | null;
+  /** Complete visible replies can register inline code and stand-alone links. */
+  replyClip?: (text: string, linked?: boolean) => number | null;
   /** A split document shares one link budget across all diagram segments. */
   inlineFiles?: ReturnType<typeof inlineFileBudget>;
   /** Opt-in collection for complete prose or files. The sanitized HTML
@@ -321,6 +321,37 @@ export function renderCodeBlock(
   );
 }
 
+/** Use Marked's resolved links (including reference definitions), never a
+ * second interpretation of the raw destination. Only a direct child of a
+ * top-level paragraph can occupy a line of its own. */
+function standaloneLinks(blocks: TokensList) {
+  const links = new WeakSet<Token>();
+  function caption(tokens: Token[], depth = 0): boolean {
+    return depth < 8 && tokens.every(token => token.type === 'text' || token.type === 'escape' ||
+      ((token.type === 'em' || token.type === 'strong') && !!token.tokens && caption(token.tokens, depth + 1)));
+  }
+  for (const block of blocks) {
+    if (block.type !== 'paragraph') continue;
+    const { text, tokens } = block as Tokens.Paragraph;
+    if (!text.includes('[')) continue;
+    let end = 0;
+    for (const token of tokens) {
+      const start = end;
+      if (!text.startsWith(token.raw, start)) break;
+      end += token.raw.length;
+      if (token.type !== 'link' || !token.raw.startsWith('[') || token.raw.includes('\n')) continue;
+      const link = token as Tokens.Link;
+      if (!link.text.trim() || link.text.length > 512 || !caption(link.tokens)) continue;
+      let left = start;
+      let right = end;
+      while (left && /[ \t]/.test(text[left - 1])) left--;
+      while (right < text.length && /[ \t]/.test(text[right])) right++;
+      if ((!left || text[left - 1] === '\n') && (right === text.length || text[right] === '\n')) links.add(link);
+    }
+  }
+  return links;
+}
+
 /**
  * Render assistant Markdown to sanitized HTML.
  *
@@ -333,6 +364,8 @@ export function renderMarkdown(source: string, options: MarkdownOptions = {}): s
   }
   const highlight = options.highlight;
   const sessionMention = options.sessionMention;
+  const withClips = options.replyClip && options.workspace && !options.previewLinks && source.includes('[');
+  let mediaLinks: WeakSet<Token> | undefined;
   let linkDepth = 0;
   const inlineFiles = options.inlineFiles ?? inlineFileBudget();
   const extensions: TokenizerAndRendererExtension[] = [];
@@ -388,7 +421,8 @@ export function renderMarkdown(source: string, options: MarkdownOptions = {}): s
         inlineFiles.remaining--;
         return '<code data-inline-file>' + escapeHtml(text) + '</code>';
       },
-      link({ href, title, tokens }) {
+      link(token) {
+        const { href, title, tokens } = token;
         linkDepth++;
         const inner = this.parser.parseInline(tokens);
         linkDepth--;
@@ -401,8 +435,11 @@ export function renderMarkdown(source: string, options: MarkdownOptions = {}): s
           // No native navigation on middle-click, drag or context menus.
           // Revalidate the destination on activation, including external URLs.
           const label = target.kind === 'file' ? fileTargetLabel(target) : target.url;
+          const index = target.kind === 'file' && mediaLinks?.has(token)
+            ? options.replyClip?.(href, true) : null;
+          const slot = index == null ? '' : '<span data-md-clip="' + index + '" data-quote-ignore></span>';
           return '<button type="button" class="md-reply-link" data-reply-link="' + escapeHtml(href) +
-            '" title="' + escapeHtml(label) + '">' + inner + '</button>';
+            '" title="' + escapeHtml(label) + '">' + inner + '</button>' + slot;
         }
         const titleAttr = title && !options.previewLinks ? ` title="${escapeHtml(title)}"` : '';
         return `<a href="${escapeHtml(href)}"${titleAttr}>${inner}</a>`;
@@ -427,10 +464,11 @@ export function renderMarkdown(source: string, options: MarkdownOptions = {}): s
 
   let raw: string;
   try {
-    if (sessionMention) {
+    if (sessionMention || withClips) {
       const tokens = marked.lexer(source);
+      if (withClips) mediaLinks = standaloneLinks(tokens);
       // Links keep their own destination; mentions inside link text stay raw.
-      marked.walkTokens(tokens, (token) => {
+      if (sessionMention) marked.walkTokens(tokens, (token) => {
         if (token.type !== 'link') return;
         const link = token as Tokens.Link;
         if (Array.isArray(link.tokens)) {

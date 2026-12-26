@@ -63,9 +63,9 @@ afterEach(() => {
 });
 
 const noop = () => {};
-function render(status: TurnStatus, options?: FileNavigation) {
+function render(status: TurnStatus, options?: FileNavigation, reply = turn) {
   act(() => root.render(createElement(TurnCard, {
-    turn: { ...turn, status }, selectedCallId: null, onSelectTool: noop, onForkHere: noop,
+    turn: { ...reply, status }, selectedCallId: null, onSelectTool: noop, onForkHere: noop,
     onRewindHere: noop, onQuote: noop, sessionLinks: new Map(), onOpenSessionLink: noop,
     navigation: options,
   })));
@@ -105,6 +105,42 @@ it('retains source and copy, excludes non-prose, deduplicates and never trusts s
   expect(invoke).not.toHaveBeenCalled();
   await act(async () => host.querySelector<HTMLButtonElement>('.turn-copy-button')!.click());
   expect(copy).toHaveBeenCalledExactlyOnceWith(source);
+});
+
+it('offers independent local controls beside complete linked captions and preserves original copy', async () => {
+  const markdown = [
+    'Before', '[**Watch demo**](./demo.mp4)', 'After', '', '[Listen][audio]',
+    '', '[Again](demo.mp4)', '', '[audio]: clips/音.wav',
+  ].join('\n');
+  const [reply] = buildTurnsFromMessages([
+    userMessage(MESSAGE_ID, '[Prompt](prompt.wav)'),
+    assistantMessage(MESSAGE_ID_2, [reasoningPart('[Hidden](reasoning.mov)'), textPart(markdown)]),
+  ]);
+  for (const status of ['streaming', 'error', 'cancelled', 'max_steps'] as const) {
+    render(status, navigation, reply);
+    expect(host.querySelector('[data-reply-clip]')).toBeNull();
+  }
+  render('completed', navigation, reply);
+  const buttons = [...host.querySelectorAll<HTMLButtonElement>('[data-clip-load]')];
+  expect(buttons.map(button => button.getAttribute('aria-label'))).toEqual([
+    'Load video · demo.mp4', 'Load audio · clips/音.wav',
+  ]);
+  const captions = [...host.querySelectorAll('.md-body button.md-reply-link')];
+  expect(captions.map(node => node.textContent)).toEqual(['Watch demo', 'Listen', 'Again']);
+  expect(captions[0]?.querySelector('strong')?.textContent).toBe('Watch demo');
+  expect(captions[0]?.nextElementSibling?.contains(buttons[0])).toBe(true);
+  expect(captions[1]?.nextElementSibling?.contains(buttons[1])).toBe(true);
+  expect(captions[2]?.nextElementSibling?.querySelector('[data-reply-clip]')).toBeFalsy();
+  expect(host.querySelector('.md-body button button, .turn-bubble [data-reply-clip], audio, video')).toBeNull();
+  expect(host.querySelector('.reply-clip-path')?.getAttribute('aria-label')).toBe('Open demo.mp4');
+  buttons.forEach(button => button.click());
+  expect(invoke).not.toHaveBeenCalled();
+  expect(navigation.open).not.toHaveBeenCalled();
+  await act(async () => host.querySelector<HTMLButtonElement>('.turn-copy-button')!.click());
+  expect(copy).toHaveBeenCalledExactlyOnceWith(markdown);
+  render('completed', { ...navigation, pictures: undefined }, reply);
+  expect(host.querySelector('[data-reply-clip]')).toBeNull();
+  expect(buttons.every(button => !button.isConnected)).toBe(true);
 });
 
 it('skips incomplete, cancelled and detached responses', () => {

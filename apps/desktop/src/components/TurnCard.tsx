@@ -488,15 +488,14 @@ function TurnCardImpl({
     const scope = navigation?.pictures;
     if (!scope || !navigation?.sessionId || !navigation.workspace || !turn.request || turn.status !== 'completed') return;
     const documents = new Map<TextBlock, ImageDocument>();
-    const clips = scope.clips && turn.blocks.some(block => block.kind === 'text' && block.text.includes('`'))
-      ? replyClipIndex() : undefined;
+    let clips: ReturnType<typeof replyClipIndex> | undefined;
     for (const block of turn.blocks) {
       if (block.kind !== 'text' || !block.messageId) continue;
-      const mentions = clips && block.text.includes('`');
+      const mentions = scope.clips && /[`\[]/.test(block.text);
       if (!mentions && !block.text.includes('![')) continue;
       documents.set(block, {
         workspace: navigation.workspace, path: null, budget: scope.budget,
-        clips: mentions ? { index: clips, order: documents.size } : undefined,
+        clips: mentions ? { index: clips ??= replyClipIndex(), order: documents.size } : undefined,
         current: anchor => !!anchor && scope.current(turn, block, anchor),
         open(path, anchor) {
           if (scope.current(turn, block, anchor)) navigation.open({ kind: 'file', path }, anchor);

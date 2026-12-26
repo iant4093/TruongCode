@@ -22,7 +22,8 @@ use zeroize::Zeroizing;
 pub(super) const MAX_BYTES: usize = 72 * 1024;
 const TOO_LONG: &str = "Text is too long to copy. Use export for longer conversations.";
 
-pub(super) const DIRECT: &str = "Type /copy, /copy id, /copy chat or /copy dir in this terminal.";
+pub(super) const DIRECT: &str =
+    "Type /copy, /copy id, /copy chat, /copy dir or /copy resume in this terminal.";
 pub(super) const PRIVATE: &str =
     "Copy blocked because the displayed text contains protected values or unsafe characters.";
 
@@ -43,6 +44,7 @@ fn target(line: &str) -> Option<CopyTarget> {
     match args.trim() {
         "" => Some(CopyTarget::Reply),
         "id" => Some(CopyTarget::Id),
+        "resume" => Some(CopyTarget::Resume),
         "chat" => Some(CopyTarget::Chat),
         "dir" => Some(CopyTarget::Directory),
         _ => None,
@@ -249,8 +251,18 @@ impl Text {
 
 fn collect(state: &AppState, target: CopyTarget) -> Result<Text, &'static str> {
     let mut out = Text::default();
-    if target == CopyTarget::Id {
+    if matches!(target, CopyTarget::Id | CopyTarget::Resume) {
         let id = state.session_id.ok_or("No open session.")?;
+        if target == CopyTarget::Resume {
+            // Supply only fixed tokens and the UUID. Run from the project
+            // directory so no path or launch arguments enter the clipboard.
+            out.output.push_str(crate::cli::BIN_NAME);
+            out.output.push_str(if state.mini_replay.is_some() {
+                " mini --session "
+            } else {
+                " tui --session "
+            });
+        }
         out.output.push_str(&id.to_string());
         return Ok(out);
     }
@@ -316,7 +328,7 @@ fn collect(state: &AppState, target: CopyTarget) -> Result<Text, &'static str> {
                 }
             }
         }
-        CopyTarget::Id => {}
+        CopyTarget::Id | CopyTarget::Resume => {}
         CopyTarget::Directory => return Err(DIRECT),
     }
     if out.output.trim().is_empty() {

@@ -113,6 +113,154 @@ async fn copy_requires_a_single_live_physical_gesture_and_filters_generated_rows
 }
 
 #[tokio::test]
+async fn copy_resume_builds_a_scoped_cli_command_for_full_and_mini() {
+    use crate::cli::{Cli, Command, InteractiveArgs};
+    use clap::Parser;
+
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut options = fixture.options();
+        options.auto_approve = true;
+        options.mini_replay = mini.then_some(0);
+        options.mini_scrollback = mini;
+        options.mini_quiet = mini;
+        let runtime = Runtime::build(options.runtime_options()).await.unwrap();
+        let mut host = Host::new(runtime, options).unwrap();
+        let id = host.session_id;
+        host.state.session_title = "Private title --prompt unsafe".into();
+        host.state
+            .transcript
+            .push(reply(Uuid::new_v4(), "Private reply"));
+        let command = copy(&mut host, "/copy resume")
+            .await
+            .expect("typed resume command");
+        let mode = if mini { "mini" } else { "tui" };
+        assert_eq!(command, format!("opencode-rs {mode} --session {id}"));
+        let args = Cli::try_parse_from(command.split_ascii_whitespace()).unwrap();
+        assert!(!args.auto && !args.wizard);
+        let interactive = match args.command.unwrap() {
+            Command::Tui(args) if !mini => args,
+            Command::Mini(args) if mini => {
+                assert!(!args.scrollback && !args.no_replay && !args.quiet);
+                args.interactive
+            }
+            other => panic!("wrong resume mode: {other:?}"),
+        };
+        assert_eq!(
+            interactive,
+            InteractiveArgs {
+                session: Some(id),
+                ..Default::default()
+            }
+        );
+        assert!(host.state.composer.is_empty() && host.state.composer.history().is_empty());
+        assert!(!format!("{:?}", host.state.transcript).contains(&command));
+        assert!(host
+            .runtime
+            .repository
+            .load_messages(id)
+            .unwrap()
+            .is_empty());
+        assert_eq!(copy(&mut host, "/copy id").await, Some(id.to_string()));
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn copy_resume_rejects_stale_unavailable_or_indirect_requests() {
+    const LINE: &str = "/copy resume";
+    let provider = MockAnthropic::start().await;
+    for case in [
+        "child",
+        "archived",
+        "workspace",
+        "owner",
+        "permission",
+        "paste",
+        "history",
+        "repeat",
+        "layout",
+        "changed",
+        "protected",
+    ] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        if case == "child" {
+            let parent = host.session_id;
+            let child = saved_session(&host, "Private worker", Some(parent));
+            host.load_session(child.id).await;
+            assert_eq!(host.state.worker_parent, Some(parent));
+        }
+        match case {
+            "paste" => host.state.handle_paste(LINE),
+            "history" => {
+                host.state.composer.record_prompt(LINE);
+                assert!(host.state.composer.history_prev());
+            }
+            _ => host_type(&mut host, LINE).await,
+        }
+        assert_eq!(
+            effect(&mut host, enter()),
+            Some(CopyTarget::Resume),
+            "{case}"
+        );
+        let mut key = enter();
+        match case {
+            "archived" => host
+                .runtime
+                .repository
+                .set_session_archived(host.session_id, true)
+                .unwrap(),
+            "workspace" => host.state.workspace_root = fixture.workspace.join("moved"),
+            "owner" => host.state.session_id = Some(Uuid::new_v4()),
+            "permission" => host.state.present_permission(PermissionRequest {
+                id: Uuid::new_v4(),
+                session_id: host.session_id,
+                action: PermissionAction::Read,
+                target: "waiting".into(),
+                description: None,
+            }),
+            "repeat" => key.kind = KeyEventKind::Repeat,
+            "layout" => host.state.mini_replay = Some(0),
+            "changed" => host.state.composer.set_text("keep my new draft"),
+            "protected" => fixture
+                .paths
+                .auth_store()
+                .save_api_key("anthropic", &host.session_id.to_string())
+                .unwrap(),
+            _ => {}
+        }
+        assert_eq!(
+            deliver(&mut host, key, CopyTarget::Resume).await,
+            None,
+            "{case}"
+        );
+        assert_eq!(
+            host.state.composer.text(),
+            if case == "changed" {
+                "keep my new draft"
+            } else {
+                LINE
+            },
+            "{case}"
+        );
+        if case == "permission" {
+            assert!(host
+                .state
+                .pending_permission
+                .as_ref()
+                .unwrap()
+                .answered
+                .is_none());
+        }
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn no_clipboard_dispatch_from_synthetic_commands_paste_history_queue_or_repeats() {
     let provider = MockAnthropic::start().await;
     let f = TuiFixture::new(&provider.base_url);

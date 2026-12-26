@@ -263,6 +263,8 @@ export type MessagePart =
       name: string;
       output: string;
       is_error: boolean;
+      /** Native cancellation is also an error for provider compatibility. */
+      cancelled?: boolean;
       truncated: boolean;
       /** T75: additive image attachments; omitted by the host when empty. */
       images?: ToolResultImage[];
@@ -1373,6 +1375,7 @@ export type AgentEvent =
       name: string;
       output: string;
       is_error: boolean;
+      cancelled?: boolean;
       truncated: boolean;
       diff?: string;
       /** T75: additive tool-result images for live rendering; omitted when empty. */
