@@ -302,6 +302,7 @@ import {
 import { PendingSteers } from './components/PendingSteers';
 import { UnsentMessages } from './components/UnsentMessages';
 import { ParkedAttachments } from './components/ParkedAttachments';
+import { SourceCommentList } from './components/SourceCommentList';
 import { SteerDelivery, type DeliveryAction, type QueueSteer } from './lib/queueSteer';
 import { GoalDialog, GoalIndicator, useGoalStatus } from './components/GoalDialog';
 import { goalIntent, goalTarget, sameGoalTarget, type GoalSession } from './lib/goal';
@@ -378,12 +379,13 @@ import {
 import { languageServerStatus } from './lib/languageServers';
 import {
   adoptSourceComments, commentsForSource, loadSourceComments, replaceSourceComments,
-  loadedSourceFingerprint, readSourceRecord, SOURCE_COMMENTS_KEY, LEGACY_SOURCE_COMMENTS_KEY, verifiesSourceQuote,
+  commentsForChat, loadedSourceFingerprint, readSourceRecord, SOURCE_COMMENTS_KEY, LEGACY_SOURCE_COMMENTS_KEY,
+  verifiesSourceComment, verifiesSourceQuote,
   type SourceComment, type StoredSourceComment,
 } from './lib/sourceComments';
 import { useSourceCommentStorage } from './lib/sourceCommentStorage';
 import {
-  bindSourceQuote, checkSourceQuotes, hasSourceQuote, keepSourceQuote, needsSourceReview, sourceQuoteTarget,
+  bindSourceQuote, checkSourceQuotes, hasSourceQuote, keepSourceQuote, needsSourceReview, sameSourceComment, sourceQuoteTarget,
   type SourceQuoteChecks,
 } from './lib/sourceCommentQuotes';
 import {
@@ -438,7 +440,9 @@ import { RenameSessionModal } from './components/RenameSessionModal';
 import { RewindConfirmModal } from './components/RewindConfirmModal';
 import { TurnUndoBar } from './components/TurnUndoBar';
 import { TodoIndicator } from './components/TodoIndicator';
-import { FilesPanel, FileViewer, Inspector, ReviewPanel, SettingsView, SetupView, SourceSnapshot, TerminalPanel } from './components/DeferredPanels';
+import {
+  FilesPanel, FileViewer, Inspector, prepareCommentViewer, ReviewPanel, SettingsView, SetupView, SourceSnapshot, TerminalPanel,
+} from './components/DeferredPanels';
 import type { InspectorFindHandle } from './components/InspectorFind';
 import type { SnapshotFindHandle } from './components/SourceSnapshot';
 import type { InspectRecorded, InspectorDiffJump } from './lib/inspectorDiff';
@@ -17432,18 +17436,30 @@ export function App() {
     window.addEventListener('blur', cancel, { signal: control.signal });
   }
 
-  async function handleRevealSource(quote: MessageQuote, anchor: HTMLButtonElement) {
+  function fileCommentsVisible(s: AppState) {
+    const id = s.board.activeSessionId;
+    return !s.shellMode && !s.permissionPending && !s.board.permissions.length &&
+      (s.board.activeSession?.id ?? null) === id &&
+      (!id || (!s.sessionUi.hidden.includes(id) && !isSessionArchived(s.sessionUi, id)));
+  }
+
+  async function handleRevealSource(item: MessageQuote | StoredSourceComment, anchor: HTMLButtonElement) {
     const start = ref.current;
-    const source = sourceQuoteTarget(start.sourceChecks, quote);
-    if (!source || source.checking || !validTabPath(source.note.path) || pendingReviewComment.current ||
+    const quote = 'role' in item ? item : null;
+    const source = quote ? sourceQuoteTarget(start.sourceChecks, quote) : undefined;
+    const target = 'role' in item ? source?.note : item;
+    if (!target || source?.checking || !validTabPath(target.path) || pendingReviewComment.current ||
         state.sourceChecks !== start.sourceChecks || !sameFileOwner(state, start)) return;
-    const target = source.note;
+    if (!quote && (!chatComments.includes(target) || target.fingerprint.startsWith('live-'))) return;
     const available = () => {
       const cur = ref.current;
       return anchor.isConnected && !anchor.disabled && !anchor.closest('[inert]') && availableBehindDock(anchor) &&
         !getContextMenuRequest() && !document.querySelector('[aria-modal="true"], dialog[open]') &&
         primaryComposerAvailable(cur) && !quoteCommentLocked(cur) && sameFileOwner(start, cur) &&
-        !editingQuoteComment(cur.quotes) && cur.quotes.includes(quote) && cur.sourceChecks === start.sourceChecks &&
+        !editingQuoteComment(cur.quotes) && cur.sourceChecks === start.sourceChecks &&
+        (quote ? cur.quotes.includes(quote) : fileCommentsVisible(cur) && windowVisible() &&
+          cur.sourceComments === state.sourceComments && cur.board.agent === state.board.agent &&
+          cur.board.activeSessionId === target.session && cur.board.workspacePath === target.workspace) &&
         cur.composerRevision === start.composerRevision && cur.workspaceDock === start.workspaceDock;
     };
     if (!available() || reviewCommentBlocksFiles()) return;
@@ -17452,6 +17468,8 @@ export function App() {
     anchor.focus({ preventScroll: true });
     if (document.activeElement !== anchor || !available()) return;
     const token = ++fileViewerRequestRef.current;
+    const pending = { workspace: target.workspace, path: target.path, changed: false };
+    pendingSource.current = pending;
     const control = new AbortController();
     const cancel = () => control.abort();
     const cancelled = new Promise<null>(resolve => control.signal.addEventListener('abort', () => resolve(null)));
@@ -17459,6 +17477,15 @@ export function App() {
       available() && document.activeElement === anchor && document.hasFocus();
     const verify = () => {
       if (!current()) return false;
+      // The list is a display snapshot. Even a missed cross-window storage
+      // event must not turn a deleted or edited note into a read or a jump.
+      if (!quote) {
+        if (target.session === null) return true;
+        const saved = readSourceRecord();
+        if (!saved.blocked && sameSourceComment(saved.notes.find(note => note.id === target.id), target)) return true;
+        pushToast('warning', 'This file comment changed or is no longer available.');
+        return false;
+      }
       const cur = ref.current;
       const checked = checkSourceQuotes(cur, savedQuoteRecords);
       if (checked === cur) return true;
@@ -17482,10 +17509,20 @@ export function App() {
       if (!verify()) return;
       const file = await Promise.race([readViewerSnapshot(target.path, target.workspace), cancelled]);
       if (!verify()) return;
-      if (!file) return stale();
-      const valid = await Promise.race([verifiesSourceQuote(file, target, quote), cancelled]);
+      if (!file || pending.changed) return stale();
+      const valid = await Promise.race([
+        quote ? verifiesSourceQuote(file, target, quote) : verifiesSourceComment(file, target), cancelled,
+      ]);
       if (!verify()) return;
-      if (!valid) return stale();
+      if (!valid || pending.changed) return stale();
+      try {
+        await Promise.race([prepareCommentViewer(), cancelled]);
+      } catch {
+        if (current()) pushToast('warning', 'Could not open the file viewer. Try again.');
+        return;
+      }
+      if (!verify()) return;
+      if (pending.changed) return stale();
       fileViewerReturnFocusRef.current = anchor;
       void loadFileViewer(target.path, target.first, undefined, { preview: file, endLine: target.last, comment: target });
     } catch {
@@ -17493,6 +17530,7 @@ export function App() {
     } finally {
       window.clearTimeout(timer);
       cancel();
+      if (pendingSource.current === pending) pendingSource.current = null;
       if (pendingFileComment.current === control) pendingFileComment.current = null;
     }
   }
@@ -20002,6 +20040,8 @@ export function App() {
   }), [board.workspacePath, board.activeSessionId, state.fileViewerPath]);
   const fileComments = useMemo(() => commentsForSource(state.sourceComments, sourceOwner),
     [state.sourceComments, sourceOwner]);
+  const chatComments = useMemo(() => commentsForChat(state.sourceComments, board.workspacePath, board.activeSessionId),
+    [state.sourceComments, board.workspacePath, board.activeSessionId]);
 
   function currentFileLink() {
     const cur = ref.current;
@@ -23256,6 +23296,13 @@ export function App() {
                   }}
                 />
               )}
+            {!!chatComments.length && (primaryAvailable || state.fileViewerOpen) && fileCommentsVisible(state) &&
+              <SourceCommentList
+                key={JSON.stringify([state.composerOwner, state.preferences.activeTabId, board.workspacePath,
+                  board.activeSessionId, board.activeSession?.created_at, board.agent])}
+                items={chatComments}
+                onShow={handleRevealSource}
+              />}
             {parkedFiles && (
               <ParkedAttachments
                 key={JSON.stringify([state.composerOwner, state.preferences.activeTabId,

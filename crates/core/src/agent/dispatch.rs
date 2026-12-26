@@ -44,7 +44,7 @@ mod batch;
 use super::call::ParsedCall;
 use super::file_commit;
 use super::runner::AgentRunner;
-use super::truncate::{default_tool_output_dir, truncate_tool_output_to, TruncatedOutput};
+use super::truncate::{default_tool_output_dir, truncate_capture_to, Capture, TruncatedOutput};
 use super::CANCELLED_BY_USER_OUTPUT;
 
 /// Per-path and global mutation locks shared by every turn of one runner.
@@ -385,7 +385,12 @@ impl AgentRunner {
                 // LLM-bound text instead of failing the whole tool call.
                 let sanitized_images = sanitize_tool_result_images(output.images);
                 let bounded_content = append_image_notes(&output.content, &sanitized_images.notes);
-                match self.spill(&bounded_content, &call.call_id) {
+                let capture = if output.truncated {
+                    Capture::Partial
+                } else {
+                    Capture::Complete
+                };
+                match self.spill(&bounded_content, &call.call_id, capture) {
                     Ok(truncated) => CallOutcome {
                         call_id: call.call_id.clone(),
                         name: call.name.clone(),
@@ -420,7 +425,7 @@ impl AgentRunner {
     /// Build an `is_error: true` outcome, applying the same LLM-bound spillover
     /// cap as successful output so oversized error text cannot bypass it.
     fn error_outcome(&self, call: &ParsedCall, message: String) -> CallOutcome {
-        match self.spill(&message, &call.call_id) {
+        match self.spill(&message, &call.call_id, Capture::Error) {
             Ok(truncated) => CallOutcome {
                 call_id: call.call_id.clone(),
                 name: call.name.clone(),
@@ -450,13 +455,18 @@ impl AgentRunner {
 
     /// Apply the local spillover implementation using the configured output
     /// directory (or `${TMPDIR}/opencode-rs/outputs`).
-    fn spill(&self, content: &str, call_id: &str) -> std::io::Result<TruncatedOutput> {
+    fn spill(
+        &self,
+        content: &str,
+        call_id: &str,
+        capture: Capture,
+    ) -> std::io::Result<TruncatedOutput> {
         let output_dir = self
             .config
             .tool_output_dir
             .clone()
             .unwrap_or_else(default_tool_output_dir);
-        truncate_tool_output_to(content, call_id, &output_dir)
+        truncate_capture_to(content, call_id, &output_dir, capture)
     }
 
     /// Resolve, normalize, sort and deduplicate the lock keys of a mutating

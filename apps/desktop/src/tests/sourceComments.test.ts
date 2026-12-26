@@ -7,9 +7,9 @@ import {
 } from '../lib/messageQuotes';
 import { MAX_REVIEW_COMMENTS } from '../lib/reviewComments';
 import {
-  SOURCE_COMMENTS_KEY, adoptSourceComments, commentsForSource, currentSourceComment,
+  SOURCE_COMMENTS_KEY, adoptSourceComments, commentsForChat, commentsForSource, currentSourceComment,
   loadSourceComments, replaceSourceComments, saveSourceComments, sourceCommentQuote,
-  sourceFingerprint, verifiesSourceQuote, type SourceComment, type StoredSourceComment,
+  sourceFingerprint, verifiesSourceComment, verifiesSourceQuote, type SourceComment, type StoredSourceComment,
 } from '../lib/sourceComments';
 
 const owner = { workspace: '/projects/demo', session: 'session-a', path: 'src/app.ts' };
@@ -51,6 +51,34 @@ it('keeps drafts transient and adopts only notes for the verified workspace', ()
   expect(loadSourceComments()).toEqual(moved.slice(0, 2));
   expect(saveSourceComments([other])).toBe(true);
   expect(localStorage.getItem(SOURCE_COMMENTS_KEY)).toBeNull();
+});
+
+it('groups only exact chat comments by validated path and line without reordering storage', () => {
+  const other = { ...row, path: 'test/雪 check.ts' };
+  const earlier = { ...row, first: 1, last: 1 };
+  const draft = { ...row, session: null };
+  const windows = { ...row, workspace: 'C:\\work' };
+  const rows = [other, draft, windows, { ...row, session: 'different' }, row, earlier,
+    ...['../outside', '/outside', 'src/\u202epath.ts', 'C:\\file'].map(path => ({ ...row, path }))];
+  expect(commentsForChat(rows, owner.workspace, owner.session)).toEqual([earlier, row, other]);
+  expect(commentsForChat(rows, owner.workspace, null)).toEqual([draft]);
+  expect(commentsForChat(rows, windows.workspace, owner.session)).toEqual([windows]);
+  expect(rows[0]).toBe(other);
+});
+
+it('verifies a complete fresh comment location independently of the attachment limit', async () => {
+  const content = 'a\r\n' + '🙂'.repeat(20_000) + '\nnext';
+  const source = { ...file, content, size: new TextEncoder().encode(content).length };
+  const saved = { ...row, fingerprint: await sourceFingerprint(source) };
+  expect(await verifiesSourceComment(source, saved)).toBe(true);
+  expect(sourceCommentQuote(saved, saved.fingerprint, source, splitFileLines(content))).toMatch(/exceed/);
+  expect(await verifiesSourceComment(source, { ...saved, last: 4 })).toBe(false);
+  expect(await verifiesSourceComment(source, { ...saved, fingerprint: 'live-' + row.id })).toBe(false);
+  expect(await verifiesSourceComment({ ...source, content: content.replace('a', 'b') }, saved)).toBe(false);
+  for (const changed of [{ ...source, name: 'other' }, { ...source, path: 'other/app.ts', dir: 'other' },
+    { ...source, binary: true }, { ...source, truncated: true }, { ...source, size: content.length }]) {
+    expect(await verifiesSourceComment(changed, { ...saved, fingerprint: await sourceFingerprint(changed) })).toBe(false);
+  }
 });
 
 it('writes only validated fields, skips corrupt rows, limits the allocation and handles storage failure', () => {

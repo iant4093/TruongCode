@@ -13,6 +13,7 @@ mod chat_calls;
 mod chat_history;
 mod content;
 mod deepseek;
+mod framing;
 mod google;
 mod interactions;
 mod mistral;
@@ -371,13 +372,7 @@ impl OpenAiCompatProvider {
             .header(reqwest::header::ACCEPT, "text/event-stream")
             .json(body);
         if url == interactions::ENDPOINT && self.provider_id == "google" {
-            let mut value =
-                reqwest::header::HeaderValue::from_str(&self.config.api_key).map_err(|_| {
-                    ProviderError::Auth {
-                        message: "Invalid Google API key.".into(),
-                    }
-                })?;
-            value.set_sensitive(true);
+            let value = crate::timeout::api_key_header(&self.config.api_key)?;
             return Ok(post.header("x-goog-api-key", value));
         }
         Ok(post.bearer_auth(&self.config.api_key))
@@ -392,11 +387,13 @@ impl OpenAiCompatProvider {
         self.build_post(client, url, body)?
             .send()
             .await
-            .map_err(|error| ProviderError::Transport {
-                message: redact_secret(
-                    &format!("provider request failed: {}", error.without_url()),
-                    &self.config.api_key,
-                ),
+            .map_err(|error| {
+                crate::timeout::send_error(error, |error| {
+                    redact_secret(
+                        &format!("provider request failed: {error}"),
+                        &self.config.api_key,
+                    )
+                })
             })
     }
 
@@ -764,6 +761,9 @@ impl OpenAiCompatProvider {
             body["model"] = Value::String(wire.clone());
         }
         let client = self.client.as_ref().map_err(Clone::clone)?;
+        // Reject malformed credentials before a failed upgrade could
+        // disable the socket pool or fall back to another transport.
+        crate::timeout::api_key_header(&self.config.api_key)?;
         if let Some(pool) = &self.socket {
             if let Some(key) = responses_socket::eligible(&self.provider_id, &url, &request, &body)
             {
@@ -802,6 +802,11 @@ impl OpenAiCompatProvider {
                         return Err(crate::timeout::veto_repair(error));
                     }
                     error
+                }
+                // Local construction and authentication errors have no
+                // remote body to mask and cannot represent a billed PDF.
+                Ok(Err(error @ (ProviderError::Auth { .. } | ProviderError::Other(_)))) => {
+                    return Err(error);
                 }
                 Err(_) | Ok(Err(_)) if may_parse_pdf => {
                     return Err(ProviderError::Transport {
@@ -1480,6 +1485,9 @@ struct ResponseState {
     event_name: String,
     data: String,
     has_event_data: bool,
+    boundary: framing::Boundary,
+    #[cfg(test)]
+    probe_bytes: usize,
     first_line: bool,
     responses: Option<responses_stream::Decoder>,
     interactions: Option<interactions::Decoder>,
@@ -1522,6 +1530,9 @@ impl ResponseState {
             event_name: String::new(),
             data: String::new(),
             has_event_data: false,
+            boundary: framing::Boundary::default(),
+            #[cfg(test)]
+            probe_bytes: 0,
             first_line: true,
             responses: None,
             interactions: None,
@@ -1695,7 +1706,14 @@ impl ResponseState {
         Ok(())
     }
 
-    fn data_buffer_is_complete(&self) -> bool {
+    fn data_buffer_is_complete(&mut self) -> bool {
+        if !self.boundary.candidate(&self.data) {
+            return false;
+        }
+        #[cfg(test)]
+        {
+            self.probe_bytes += self.data.len();
+        }
         let trimmed = self.data.trim();
         trimmed == "[DONE]" || serde_json::from_str::<Value>(trimmed).is_ok()
     }
@@ -1708,6 +1726,7 @@ impl ResponseState {
         let data = std::mem::take(&mut self.data);
         let event_name = std::mem::take(&mut self.event_name);
         self.has_event_data = false;
+        self.boundary = framing::Boundary::default();
         let payload = data.trim_end_matches('\n');
         self.handle_event(&event_name, payload);
     }
@@ -3247,6 +3266,111 @@ mod reasoning_wire_tests {
             temperature: None,
             reasoning_effort: Some(effort),
             prompt_cache_breakpoints: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn ineligible_route_errors_precede_credential_validation() {
+        use super::Provider;
+        let provider = OpenAiCompatProvider::new(OpenAiCompatConfig {
+            base_url: super::interactions::ENDPOINT.into(),
+            api_key: "invalid\nkey".into(),
+        })
+        .with_provider_id("relay");
+        assert!(matches!(
+            provider.stream(request(ReasoningEffort::Medium)).await,
+            Err(super::ProviderError::Unsupported { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn malformed_key_preserves_private_google_auth_and_leaves_socket_upgrade_available() {
+        use super::{interactions, responses_socket, Provider, ProviderError};
+        use futures::FutureExt;
+        use opencode_core::{Message, Role};
+        use std::sync::Arc;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use uuid::Uuid;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = format!("http://{}", listener.local_addr().unwrap());
+        // Exercise exact routing with all clients confined to loopback.
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .proxy(reqwest::Proxy::all(&local).unwrap())
+            .build()
+            .unwrap();
+        for (id, endpoint, model, socket) in [
+            ("google", interactions::ENDPOINT, "gemini-4-neon", false),
+            ("openai", responses_socket::ENDPOINT, "gpt-4.1", false),
+            ("openai", responses_socket::ENDPOINT, "gpt-4.1", true),
+        ] {
+            let mut provider = OpenAiCompatProvider::new(OpenAiCompatConfig {
+                base_url: endpoint.into(),
+                api_key: "private-key\nInjected: private".into(),
+            })
+            .with_provider_id(id);
+            provider.client = Ok(client.clone());
+            provider.socket = socket.then(|| responses_socket::Pool::new(client.clone()));
+            let mut req = request(ReasoningEffort::Medium);
+            req.model_id = model.to_owned();
+            req.reasoning_effort = None;
+            req.messages.push(Message::text(
+                Uuid::new_v4(),
+                Role::User,
+                "private prompt",
+                1,
+            ));
+            let (url, protocol, body) = provider.prepare(&req, false).unwrap();
+            if id == "google" {
+                assert!(matches!(protocol, super::Protocol::Interactions(_)));
+                assert!(protocol.private_history(&body).is_some());
+            }
+            let key = responses_socket::eligible(id, &url, &req, &body);
+            let error = provider
+                .stream_observed(
+                    req,
+                    false,
+                    Arc::new(|_, _, _| panic!("malformed key retried")),
+                )
+                .now_or_never()
+                .unwrap()
+                .err()
+                .unwrap();
+            assert!(matches!(error, ProviderError::Auth { .. }));
+            assert!(!format!("{error:?}").contains("private"));
+            assert!(listener.accept().now_or_never().is_none());
+            if let Some(pool) = &provider.socket {
+                // An attempted upgrade with the bad key would have disabled
+                // this pool. A fresh local probe must still reach the server.
+                let probe = pool.acquire(key.unwrap(), &local, "test", provider.timeouts);
+                let server = async {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    stream
+                        .get_mut()
+                        .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                        .await
+                        .unwrap();
+                };
+                let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+                    tokio::join!(probe, server)
+                })
+                .await
+                .unwrap();
+                assert!(matches!(
+                    result,
+                    Err(ProviderError::Http { status: 401, .. })
+                ));
+            }
         }
     }
 

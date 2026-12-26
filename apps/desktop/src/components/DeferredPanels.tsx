@@ -18,6 +18,12 @@ const files = panel(() => import('./FilesPanel'), '__packaged_panel__/FilesPanel
 const inspector = panel(() => import('./Inspector'), '__packaged_panel__/Inspector', 'Inspector');
 const terminal = panel(() => import('./TerminalPanel'), '__packaged_panel__/TerminalPanel', 'TerminalPanel');
 
+/** A verified comment jump is consumed in the viewer's first layout.
+ * Wait for that viewer, not the temporary loading panel, on a cold open. */
+export async function prepareCommentViewer() {
+  await readers.load();
+}
+
 export function SettingsView(props: ComponentProps<typeof import('./SettingsView').SettingsView>) {
   const { Component, ...loading } = useLocalFeature(settings);
   return Component ? <Component {...props} /> : <PanelStatus name="Settings" {...loading} back={props.onBack} />;

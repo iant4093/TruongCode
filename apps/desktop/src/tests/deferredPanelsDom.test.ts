@@ -2,9 +2,20 @@
 import { act, createElement, StrictMode, useLayoutEffect, useRef } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { TerminalPanel } from '../components/DeferredPanels';
+import { prepareCommentViewer, TerminalPanel } from '../components/DeferredPanels';
 import type { TerminalPanelProps } from '../components/TerminalPanel';
 import { localFeature, useLocalFeature } from '../lib/localFeature';
+
+const reader = vi.hoisted(() => {
+  let finish!: () => void;
+  const waiting = new Promise<void>(resolve => { finish = resolve; });
+  return { finish, waiting, imported: vi.fn(), mounted: vi.fn() };
+});
+vi.mock('../components/WorkspaceReaders', async () => {
+  reader.imported();
+  await reader.waiting;
+  return { WorkspaceReaders: { FileViewer: reader.mounted } };
+});
 
 const host = vi.hoisted(() => {
   let finish!: () => void;
@@ -41,6 +52,21 @@ afterEach(() => {
   act(() => root.unmount());
   container.remove();
   vi.unstubAllGlobals();
+});
+
+it('prepares the local reader only on request without mounting a viewer or consuming a jump', async () => {
+  const ready = vi.fn();
+  expect(reader.imported).not.toHaveBeenCalled();
+  const first = prepareCommentViewer().then(ready);
+  const second = prepareCommentViewer().then(ready);
+  await vi.waitFor(() => expect(reader.imported).toHaveBeenCalledOnce());
+  expect(ready).not.toHaveBeenCalled();
+  reader.finish();
+  await Promise.all([first, second]);
+  expect(ready).toHaveBeenCalledTimes(2);
+  await prepareCommentViewer();
+  expect(reader.imported).toHaveBeenCalledOnce();
+  expect(reader.mounted).not.toHaveBeenCalled();
 });
 
 it('only opens the requested workspace, cancels cold starts and retains the first live terminal', async () => {

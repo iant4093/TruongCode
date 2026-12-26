@@ -2714,6 +2714,69 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
 }
 .parked-attachments > div { flex: 1 1 148px; }
 .parked-attachments .button { padding-inline: 6px; }
+.file-comments {
+  display: flex;
+  flex-direction: column;
+  flex: 0 1 auto;
+  min-height: 24px;
+  min-width: 0;
+  margin-bottom: 4px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.file-comments:has(.file-comments-panel) { min-height: 102px; }
+.file-comments .file-comments-toggle {
+  align-self: start;
+  flex: none;
+  min-height: 23px;
+  padding: 2px 5px;
+  font-size: inherit;
+  color: inherit;
+}
+.file-comments-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  max-height: clamp(76px, 25cqh, 196px);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-card);
+}
+.file-comments-filter {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 9px 5px 5px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.file-comments-filter .text-input { min-height: 25px; min-width: 0; padding: 3px 7px; font-size: 12px; }
+.file-comments-rows { overflow-y: auto; overscroll-behavior: contain; }
+.file-comment-row {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr) auto;
+  gap: 1px 7px;
+  width: 100%;
+  padding: 5px 10px;
+  border: none;
+  border-top: 1px solid var(--border);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.file-comment-row[aria-disabled='true'] { color: var(--text-muted); cursor: default; }
+.file-comment-row:hover, .file-comment-row:focus-visible { background: var(--surface-input); }
+.file-comment-row:focus-visible { outline: 1px solid var(--text-secondary); outline-offset: -1px; }
+.file-comment-path, .file-comment-excerpt { overflow: hidden; white-space: pre; text-overflow: ellipsis; }
+.file-comment-path { color: var(--text-primary); font: 12px var(--font-mono); }
+.file-comment-excerpt { grid-column: 2 / -1; white-space: nowrap; }
+.file-comment-line { font-size: 11px; font-variant-numeric: tabular-nums; }
+.file-comment-action { display: none; }
+.file-comment-row:is(:hover, :focus-visible):has(.file-comment-action) .file-comment-excerpt { grid-column-end: 3; }
+.file-comment-row:is(:hover, :focus-visible) .file-comment-action { display: block; font-size: 11px; text-align: end; }
 /* Keep the editor and Stop accessible when repeated failures fill both
    the alert stack and the recovery picker in a small workbench. */
 .workbench-shell:has(.unsent-messages) > .workbench-alerts {
@@ -30524,6 +30587,14 @@ html[data-resolved-scheme='light'] .inbox-row-wrap .inbox-row-draft.is-active {
   }
 
   .new-thread-inner { gap: 12px; }
+}
+
+@container workbench-shell (max-height: 380px) {
+  /* Leave room for the controls beneath a filtered comment, even at 120%. */
+  .workbench-scroll-wrap:has(~ .composer-stage .file-comments-panel):not(:has(~ .composer-stage .question-dock)) {
+    flex-basis: 24px;
+  }
+  .composer-dock:has(.file-comments-panel) { padding-block: 3px; }
 }
 
 @container workbench-shell (max-height: 285px) {

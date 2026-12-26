@@ -305,20 +305,22 @@ impl OpenAiCompatProvider {
 
     async fn send_compact(&self, url: &str, body: &Value) -> Result<Value, ProviderError> {
         let client = self.client.as_ref().map_err(Clone::clone)?;
+        crate::timeout::api_key_header(&self.config.api_key)?;
         let send = client
             .post(url)
             .bearer_auth(&self.config.api_key)
             .header(reqwest::header::ACCEPT, "application/json")
             .json(body)
             .send();
-        let mut response =
-            self.timeouts
-                .wait_for_headers(send)
-                .await?
-                .map_err(|_| ProviderError::Transport {
-                    message: "Could not reach the compaction endpoint. No retry was attempted."
-                        .into(),
-                })?;
+        let mut response = self
+            .timeouts
+            .wait_for_headers(send)
+            .await?
+            .map_err(|error| {
+                crate::timeout::send_error(error, |_| {
+                    "Could not reach the compaction endpoint. No retry was attempted.".into()
+                })
+            })?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
             // Keep the provider's text private, including reflected input.
@@ -433,6 +435,46 @@ impl NativeCompactor for OpenAiCompatProvider {
         scope
             .checkpoint_tag(&("history", tag, canonical))
             .is_some_and(|actual| blake3::Hash::from_hex(source).ok() == Some(actual))
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn malformed_compaction_setup_fails_locally_without_reported_transport_or_charge() {
+    use super::OpenAiCompatConfig;
+    use futures::FutureExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = format!("http://{}/compact", listener.local_addr().unwrap());
+    for (url, key, auth) in [
+        (local.as_str(), "private-key\r\nInjected: hidden", true),
+        (
+            "http://127.0.0.1:bad/private-endpoint",
+            "private-key",
+            false,
+        ),
+    ] {
+        let provider = OpenAiCompatProvider::new(OpenAiCompatConfig {
+            base_url: ROUTE.into(),
+            api_key: key.into(),
+        })
+        .with_provider_id("openai");
+        let error = provider
+            .send_compact(url, &json!({"input":"private-input"}))
+            .now_or_never()
+            .unwrap()
+            .unwrap_err();
+        if auth {
+            assert!(matches!(error, ProviderError::Auth { .. }));
+        } else {
+            assert!(matches!(error, ProviderError::Other(_)));
+        }
+        let diagnostic = format!("{error:?}");
+        for value in ["private", "127.0.0.1", "hidden", "billed"] {
+            assert!(!diagnostic.contains(value));
+        }
+        assert!(!error.is_retryable());
+        assert!(listener.accept().now_or_never().is_none());
     }
 }
 

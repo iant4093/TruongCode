@@ -211,13 +211,14 @@ impl AnthropicProvider {
         on_retry: Option<&RetryObserver>,
     ) -> Result<reqwest::Response, ProviderError> {
         let client = self.client.as_ref().map_err(Clone::clone)?;
+        let key = crate::timeout::api_key_header(&self.config.api_key)?;
         let mut body = prepared.encode()?;
         let mut retries_used: u32 = 0;
         loop {
             let mut repaired = false;
             let mut request = client
                 .post(&prepared.url)
-                .header("x-api-key", self.config.api_key.as_str())
+                .header("x-api-key", key.clone())
                 .header("anthropic-version", ANTHROPIC_VERSION)
                 .header("content-type", "application/json")
                 .header("accept", "text/event-stream")
@@ -271,15 +272,13 @@ impl AnthropicProvider {
                     }
                     error
                 }
-                Err(_) if prepared.private => ProviderError::Transport {
-                    message: "Anthropic request failed before a response was received.".into(),
-                },
-                Err(error) => ProviderError::Transport {
-                    message: redact_secret(
-                        &transport_message(&error.without_url()),
-                        &self.config.api_key,
-                    ),
-                },
+                Err(error) => crate::timeout::send_error(error, |error| {
+                    if prepared.private {
+                        "Anthropic request failed before a response was received.".into()
+                    } else {
+                        redact_secret(&transport_message(&error), &self.config.api_key)
+                    }
+                }),
             };
 
             if (!repaired && !should_retry(&error)) || retries_used >= self.retry.max_retries {

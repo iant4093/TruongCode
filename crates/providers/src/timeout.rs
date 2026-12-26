@@ -75,6 +75,34 @@ impl ProviderTimeouts {
     }
 }
 
+/// Check only HTTP header encoding. Empty keys and local credentials are
+/// allowed on the same routes as before. Never include key bytes in errors.
+pub(crate) fn api_key_header(key: &str) -> Result<reqwest::header::HeaderValue, ProviderError> {
+    let mut value =
+        reqwest::header::HeaderValue::from_str(key).map_err(|_| ProviderError::Auth {
+            message: "Invalid characters in the provider API key.".into(),
+        })?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+/// Builder failures precede delivery. They cannot incur charges and
+/// retrying the same endpoint and configuration cannot repair them.
+pub(crate) fn send_error(
+    error: reqwest::Error,
+    transport: impl FnOnce(reqwest::Error) -> String,
+) -> ProviderError {
+    if error.is_builder() {
+        return ProviderError::Other(
+            "Could not build the provider request. Check the API endpoint and configuration."
+                .into(),
+        );
+    }
+    ProviderError::Transport {
+        message: transport(error.without_url()),
+    }
+}
+
 pub(crate) fn http_client(
     roots: Vec<reqwest::Certificate>,
 ) -> Result<reqwest::Client, ProviderError> {

@@ -3803,6 +3803,7 @@ async fn spillover_truncates_oversized_output_writes_full_file_and_marks_truncat
         "truncated output must include the saved full-output path {expected_path_string}"
     );
     assert!(output.contains("output truncated"));
+    assert!(output.contains("full output saved to"));
     assert!(output.starts_with("line 0000 "), "head is preserved");
     assert!(output.contains("line 0299 "), "tail is preserved");
 
@@ -3828,6 +3829,51 @@ async fn spillover_truncates_oversized_output_writes_full_file_and_marks_truncat
     assert!(completed[0].truncated);
     assert!(!completed[0].is_error);
     assert_eq!(completed[0].diff, None);
+}
+
+#[tokio::test]
+async fn spillover_distinguishes_partial_capture_and_timeout_from_complete_output() {
+    let big = oversized_output();
+    let mut partial = ToolOutput::text(&big);
+    partial.truncated = true;
+    let (tool, _) = mock_tool_with_output("partial", true, Vec::new(), partial);
+    let error = ToolError::Timeout(big.clone());
+    let saved_error = error.to_string();
+    let timed_out = mock_failing_tool("timed_out", error);
+
+    for (tool, label, saved, failed) in [
+        (tool, "partial output saved to", big, false),
+        (timed_out, "error details saved to", saved_error, true),
+    ] {
+        let mut h = harness(
+            Options::new(vec![
+                Script::ok(vec![
+                    call_start("large", tool.name()),
+                    call_args("large", "{}"),
+                    done(),
+                ]),
+                Script::ok(vec![text("done"), done()]),
+            ])
+            .with_tools(vec![tool]),
+        );
+        h.run("capture").await.expect("turn succeeds");
+        let messages = h.messages();
+        let (_, _, preview, is_error, truncated) = tool_result_of(&messages[2]);
+        assert!(truncated);
+        assert_eq!(is_error, failed);
+        let path = h.output_dir.join("large.txt");
+        assert!(preview.contains(&format!("{label} {}", normalize_path(&path))));
+        assert!(!preview.contains("full output saved to"));
+        assert!(preview.contains("line 0000 ") && preview.contains("line 0299 "));
+        assert!(preview.len() <= MAX_TOOL_OUTPUT_BYTES);
+        assert!(preview.lines().count() <= MAX_TOOL_OUTPUT_LINES);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), saved);
+        let completed = tool_completed(h.events());
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].output, preview);
+        assert_eq!(completed[0].is_error, failed);
+        assert!(completed[0].truncated);
+    }
 }
 
 #[tokio::test]

@@ -336,6 +336,12 @@ impl Decoder {
     }
 
     fn decode(&mut self, value: &Value, out: &mut Output) -> Result<(), String> {
+        // Gateways can insert a bare null or an object without a type as
+        // a keepalive. Other JSON primitives cannot identify an event.
+        if value.is_null() {
+            return Ok(());
+        }
+        let fields = value.as_object().ok_or(INVALID)?;
         if let Some(id) = self.checked_response_id(value)? {
             if self.response_id.is_empty() {
                 self.response_id.push_str(id);
@@ -344,7 +350,11 @@ impl Decoder {
         if !value["error"].is_null() || !value["response"]["error"].is_null() {
             return Err("Responses request failed.".into());
         }
-        let kind = value["type"].as_str().unwrap_or_default();
+        let Some(kind) = fields.get("type") else {
+            return Ok(());
+        };
+        let kind = kind.as_str().ok_or(INVALID)?;
+        check_binding("", kind)?;
         let done = kind.ends_with(".done");
         let route = || {
             let index = value
@@ -357,8 +367,14 @@ impl Decoder {
                 .transpose()?;
             Ok::<_, &str>((index, id))
         };
-        let content = value["content_index"].as_u64().unwrap_or_default();
-        let summary = value["summary_index"].as_u64().unwrap_or_default();
+        // Missing or null part indices identify the first part. A damaged
+        // index must never merge an update into that part by default.
+        let part_index = |key: &str| match fields.get(key) {
+            None | Some(Value::Null) => Ok(0),
+            Some(index) => index.as_u64().ok_or(INVALID),
+        };
+        let content = part_index("content_index")?;
+        let summary = part_index("summary_index")?;
         match kind {
             "error" | "response.error" | "response.failed" | "response.cancelled" => {
                 return Err("Responses request failed or was cancelled.".into());
@@ -980,6 +996,75 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn damaged_responses_events_after_a_staged_call_cannot_authorize_or_reopen_it() {
+        let first = call("fc", "call", "{}");
+        for bad in [
+            json!(["PRIVATE"]),
+            json!(42),
+            json!(false),
+            json!("PRIVATE"),
+            json!({"type":null}),
+            json!({"type":true}),
+            json!({"type":7}),
+            json!({"type":{"error":"PRIVATE"}}),
+            json!({"type":["response.completed"]}),
+            json!({"type":""}),
+            json!({"type":" "}),
+            json!({"type":"response.failed\n"}),
+            json!({"error":{"message":"PRIVATE"}}),
+            json!({"response":{"error":"PRIVATE"}}),
+            json!({"type":"response.output_text.delta","output_index":1,"content_index":"0","delta":"PRIVATE"}),
+            json!({"type":"response.refusal.done","output_index":1,"content_index":-1,"refusal":"PRIVATE"}),
+            json!({"type":"response.reasoning_summary_text.done","output_index":1,"summary_index":1.25,"text":"PRIVATE"}),
+            json!({"type":"response.content_part.added","output_index":1,"content_index":{},"part":{"type":"output_text"}}),
+            json!({"type":"response.reasoning_summary_part.done","output_index":1,"summary_index":[],"part":{"type":"summary_text","text":"PRIVATE"}}),
+        ] {
+            let mut decoder = Decoder::default();
+            let staged = json!({"type":"response.output_item.done","output_index":0,"item":first});
+            assert!(decoder.event(&staged).unwrap().is_empty());
+            let error = decoder.event(&bad).unwrap_err();
+            assert!(!error.contains("PRIVATE"));
+            assert!(decoder.event(&completed(json!([first]))).is_err());
+        }
+    }
+
+    #[test]
+    fn responses_keepalives_future_events_and_null_part_positions_stay_compatible() {
+        let mut decoder = Decoder::default();
+        for frame in [
+            Value::Null,
+            json!({}),
+            json!({"keepalive":true,"error":null}),
+            json!({"type":"response.future_event","data":{"type":false}}),
+        ] {
+            assert!(decoder.event(&frame).unwrap().is_empty());
+        }
+        for (kind, index, text, chunk) in [
+            (
+                "response.output_text.delta",
+                0,
+                "text",
+                TextDelta("text".into()),
+            ),
+            (
+                "response.reasoning_summary_text.delta",
+                1,
+                "summary",
+                ReasoningDelta("summary".into()),
+            ),
+        ] {
+            let delta = json!({"type":kind,"output_index":index,"delta":text,
+                "content_index":null,"summary_index":null});
+            assert_eq!(decoder.event(&delta).unwrap(), [chunk]);
+        }
+        let terminal = completed(json!([
+            {"type":"message","content":[{"type":"output_text","text":"text"}]},
+            {"type":"reasoning","summary":[{"type":"summary_text","text":"summary"}]}
+        ]));
+        assert_eq!(decoder.event(&terminal).unwrap(), [done("stop")]);
     }
 
     #[test]

@@ -11,7 +11,7 @@ import { draftAt, loadWorkspaceDrafts, projectPending, saveWorkspaceDrafts, with
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import { REVIEW_COMMENTS_STORAGE_KEY } from '../lib/reviewComments';
 import { FILE_TABS_KEY } from '../lib/fileTabs';
-import { loadSourceComments, saveSourceComments, SOURCE_COMMENTS_KEY } from '../lib/sourceComments';
+import { loadSourceComments, saveSourceComments, sourceFingerprint, SOURCE_COMMENTS_KEY } from '../lib/sourceComments';
 import { model } from './fixtures';
 import { enqueuePrompt, FOLLOWUPS_STORAGE_KEY, loadQueueStore, MAX_QUEUE_ITEMS, queueForSession, saveQueueStore } from '../lib/followups';
 
@@ -2777,6 +2777,120 @@ describe('Session file tabs', () => {
   }
 
   const showFile = '[aria-label="Show in File"]';
+  const fileComments = '.file-comments-toggle';
+  const firstComment = '.file-comment-row';
+  async function mountWithFileComments() {
+    const saved = {
+      workspace: '/work/demo', path: sourcePath, session: owner.id, first: 2, last: 3, body: 'Saved local note',
+      fingerprint: await sourceFingerprint(text(sourcePath)), id: '1'.repeat(32),
+    };
+    const rows = [
+      saved,
+      { ...saved, id: '2'.repeat(32), path: 'src/雪 notes.ts', body: 'Second file' },
+      { ...saved, id: '3'.repeat(32), session: worker.id, body: 'Other session' },
+      { ...saved, id: '4'.repeat(32), workspace: '/other/demo', body: 'Other workspace' },
+    ];
+    localStorage.setItem(SOURCE_COMMENTS_KEY, JSON.stringify({ version: 2, comments: rows }));
+    await mountReader();
+    expect(container.querySelector(fileComments)?.textContent).toBe('File comments (2)');
+    expect(container.querySelector(firstComment)).toBeNull();
+    await click(fileComments);
+    expect(document.activeElement).toBe(container.querySelector('.file-comments-filter input'));
+    const labels = Array.from(container.querySelectorAll('.file-comment-excerpt'), row => row.textContent);
+    expect(labels).toEqual(['Saved local note', 'Second file']);
+    expect(read).not.toHaveBeenCalled();
+    return rows;
+  }
+
+  it('shows a saved cross-file comment only after a verified click, including a cold reader', async () => {
+    const saved = await mountWithFileComments();
+    const row = container.querySelectorAll<HTMLButtonElement>(firstComment)[1]!;
+    const path = saved[1]!.path;
+    read.mockResolvedValueOnce(text(path));
+    await act(async () => row.click());
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await commentsReady();
+    expect(read).toHaveBeenCalledExactlyOnceWith(path);
+    expect(bridge.invoke).toHaveBeenCalledWith('read_workspace_file', { path, viewerWorkspace: '/work/demo' });
+    expect(notes()).toHaveLength(1);
+    expect(document.activeElement).toBe(notes()[0].querySelector('.source-comment-location'));
+    expect(container.querySelectorAll('[data-jump-range]')).toHaveLength(2);
+    const frames: FrameRequestCallback[] = [];
+    const frame = vi.spyOn(window, 'requestAnimationFrame').mockImplementation(callback => frames.push(callback));
+    try {
+      await esc();
+      await act(async () => { for (const callback of frames.splice(0)) callback(performance.now()); });
+      expect(document.activeElement).toBe(row);
+    } finally {
+      frame.mockRestore();
+    }
+    expect(container.querySelector('.composer-quote')).toBeNull();
+    expect(loadSourceComments()).toEqual(saved);
+    expectNoSubmissions();
+  });
+
+  it('navigates an owned draft note without ever storing or staging it', async () => {
+    await mountReader(false, true);
+    await open(sourcePath);
+    await comment('Local to the draft');
+    await esc();
+    expect(container.querySelector(fileComments)?.textContent).toBe('Draft file comments (1)');
+    await click(fileComments);
+    read.mockResolvedValueOnce(text(sourcePath));
+    await click(firstComment);
+    await commentsReady();
+    expect(notes()).toHaveLength(1);
+    expect(notes()[0].textContent).toContain('Local to the draft');
+    expect(JSON.stringify(localStorage)).not.toContain('Local to the draft');
+    expect(container.querySelector('.composer-quote')).toBeNull();
+    expectNoSubmissions();
+  });
+
+  it.each(['removed', 'corrupt', 'changed'])('does not read on a stale %s comment activation', async cause => {
+    const original = await mountWithFileComments();
+    if (cause === 'removed') localStorage.removeItem(SOURCE_COMMENTS_KEY);
+    else localStorage.setItem(SOURCE_COMMENTS_KEY, cause === 'corrupt' ? '{' :
+      JSON.stringify([{ ...original[0], body: 'Different note' }]));
+    await click(firstComment);
+    expect(read).not.toHaveBeenCalled();
+    expect(active()).toBeNull();
+    expectNoSubmissions();
+  });
+
+  it.each(['storage', 'watcher', 'source', 'permission', 'focus', 'timeout', 'rejection'])(
+    'retires a pending comment list jump on %s without affecting the draft', async cause => {
+      await mountWithFileComments();
+      const button = container.querySelector<HTMLButtonElement>(firstComment)!;
+      const input = container.querySelector<HTMLTextAreaElement>('.composer-input')!;
+      const before = input.value;
+      let finish!: () => void;
+      read.mockImplementationOnce(async () => {
+        await new Promise<void>(resolve => { finish = resolve; });
+        if (cause === 'rejection') throw new Error('PRIVATE native error');
+        return cause === 'source' ? text(sourcePath, 'FIRST\nprivate text\nlast') : text(sourcePath);
+      });
+      await click(firstComment);
+      await act(async () => { await vi.dynamicImportSettled(); });
+      expect(finish).toBeTypeOf('function');
+      expect(active()).toBeNull();
+      if (cause === 'storage') localStorage.removeItem(SOURCE_COMMENTS_KEY);
+      if (cause === 'watcher') await watcher();
+      if (cause === 'permission') {
+        const request = { id: 'hold', session_id: owner.id, action: 'read' as const, target: 'file' };
+        await act(async () => bridge.agentEvent?.({ payload: { type: 'permission_requested', request } }));
+        expect(container.querySelector(firstComment)).toBeNull();
+      }
+      if (cause === 'focus') await act(async () => { input.focus(); button.focus(); });
+      if (cause === 'timeout') await act(async () => { await vi.advanceTimersByTimeAsync(5001); });
+      await act(async () => { finish(); });
+      await act(async () => { await Promise.all(fingerprints.mock.results.map(result => result.value)); });
+      expect(read).toHaveBeenCalledOnce();
+      expect(active()).toBeNull();
+      expect(input.value).toBe(before);
+      expect(container.textContent).not.toContain('PRIVATE native error');
+      expect(container.querySelector('.composer-quote')).toBeNull();
+      expectNoSubmissions();
+    });
 
   it('opens the exact File quote and focuses its line control once without arming a second quote', async () => {
     await mountReader();

@@ -684,3 +684,89 @@ async fn mixed_mistral_inputs_drop_the_failed_frame_and_keep_later_usage() {
     ));
     assert!(state.next_item().await.is_none());
 }
+
+#[tokio::test]
+async fn multiline_events_do_not_reparse_growing_prefixes_at_every_line() {
+    let mut state = stream("openrouter", ROUTER, "");
+    let mut wire = String::from("data: {\n");
+    // Even when a nested value ends in a closing brace, no prefix of
+    // this array is a complete event. A ] in a string is not a boundary.
+    wire.push_str("data: \"extra\": [\n");
+    for _ in 0..768 {
+        wire.push_str("data: {\"tag\":\"}\\\"[é]\"},\n");
+    }
+    wire.push_str("data: {}],\n");
+    wire.push_str("data: \"choices\":[{\"index\":0,\"delta\":{\"content\":\"kept\"}}]}\n");
+    wire.push_str("data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n");
+    wire.push_str("data: [DONE]\n\n");
+    for line in wire.lines() {
+        state.process_line(line.as_bytes()).unwrap();
+    }
+    assert!(
+        state.probe_bytes <= wire.len(),
+        "decoded {} bytes of candidate boundaries for {} bytes of input",
+        state.probe_bytes,
+        wire.len()
+    );
+    assert!(
+        matches!(state.next_item().await, Some(Ok(StreamChunk::TextDelta(text))) if text=="kept")
+    );
+    assert!(matches!(
+        state.next_item().await,
+        Some(Ok(StreamChunk::Done { .. }))
+    ));
+    assert!(state.next_item().await.is_none());
+}
+
+#[tokio::test]
+async fn invalid_or_incomplete_data_cannot_resume_at_later_apparent_json_boundaries() {
+    for first in ["}", "{", "{\"delta\":\"open", "no-json", "[,", "1e"] {
+        let mut state = stream("openrouter", ROUTER, "");
+        state
+            .process_line(format!("data: {first}").as_bytes())
+            .unwrap();
+        for _ in 0..512 {
+            state.process_line(b"data: ").unwrap();
+            state
+                .process_line(br#"data: {"ignored":[{"x":"[}]"}]}"#)
+                .unwrap();
+        }
+        state.process_line(b"data: [DONE]").unwrap();
+        state.process_line(b"").unwrap();
+        assert!(state.probe_bytes <= 64, "{first}: {}", state.probe_bytes);
+        assert!(matches!(
+            state.next_item().await,
+            Some(Err(ProviderError::Decode { .. }))
+        ));
+        assert!(state.next_item().await.is_none());
+    }
+}
+
+#[test]
+fn candidate_filter_keeps_the_previous_json_boundary_for_escaped_and_nested_parts() {
+    for parts in [
+        vec!["[", "[", "{\"k\": [1,2,3]}", "]", "]"],
+        vec!["   ", "\u{a0}", "\"complete\""],
+        vec!["null"],
+        vec!["false"],
+        vec!["-1.25e3"],
+        vec!["[DONE]"],
+        vec![r#"{"\":[{}]": "#, r#"{"a":"brace} [\"}é\\"}"#, "}"],
+        vec!["{", "\"body\":", r#"["\\", "\"", "\\\"", ["}"]]"#, "}"],
+    ] {
+        let mut state = stream("openrouter", ROUTER, "");
+        for part in parts {
+            state.data.push_str(part);
+            state.data.push('\n');
+            let trimmed = state.data.trim();
+            let reference = trimmed == "[DONE]" || serde_json::from_str::<Value>(trimmed).is_ok();
+            assert_eq!(
+                state.data_buffer_is_complete(),
+                reference,
+                "{:?}",
+                state.data
+            );
+        }
+        assert_eq!(state.probe_bytes, state.data.len(), "{:?}", state.data);
+    }
+}

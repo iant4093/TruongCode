@@ -7,6 +7,7 @@ import {
   fileQuoteDetail, MAX_FILE_CONTEXT_CHARS, normalizeQuoteDetail, normalizeQuoteTextForSource, type QuoteDraft,
 } from './messageQuotes';
 import { matchesFileLabel } from './filePathCopy';
+import { diagnosticFile } from './lspDiagnostic';
 import { splitFileLines } from './files';
 import { MAX_REVIEW_COMMENTS, validateReviewCommentBody } from './reviewComments';
 
@@ -107,6 +108,13 @@ function belongs(note: StoredSourceComment, owner: SourceOwner) {
 
 export function commentsForSource(notes: readonly StoredSourceComment[], owner: SourceOwner): readonly SourceComment[] {
   return notes.filter((note) => belongs(note, owner));
+}
+
+/** Never use a display label, tab history or the active path to recover a comment. */
+export function commentsForChat(notes: readonly StoredSourceComment[], workspace: string, session: string | null) {
+  return notes.filter(note => note.session === session && note.workspace === workspace &&
+    diagnosticFile(workspace, note.path) === note.path)
+    .sort((a, b) => a.path === b.path ? a.first - b.first || a.last - b.last : a.path < b.path ? -1 : 1);
 }
 
 export function replaceSourceComments(
@@ -230,17 +238,31 @@ export function currentSourceComment(
     !(file.truncated && note.last === lines.length && !file.content.endsWith('\n'));
 }
 
-/** Rebuild the exact capture from this one requested source snapshot. A
- * matching line alone is insufficient when other lines have shifted. */
-export async function verifiesSourceQuote(file: WorkspaceFileContent, note: StoredSourceComment, quote: QuoteDraft) {
-  if (quote.role !== 'file-comment' || !matchesFileLabel(file) || file.path !== note.path ||
+/** A matching line alone is insufficient when other lines have shifted. */
+async function matchingSource(file: WorkspaceFileContent, note: StoredSourceComment) {
+  if (!matchesFileLabel(file) || file.path !== note.path ||
       file.binary !== false || file.office !== undefined || typeof file.truncated !== 'boolean' ||
       !Number.isSafeInteger(file.size) || file.size < 0 || typeof file.content !== 'string' ||
       file.content.length > 512 * 1024 || /[\0\p{Cs}]/u.test(file.content) ||
-      note.fingerprint.startsWith('live-')) return false;
+      note.fingerprint.startsWith('live-')) return null;
   const fingerprint = await loadedSourceFingerprint(file);
-  if (fingerprint !== note.fingerprint) return false;
-  const draft = sourceCommentQuote(note, fingerprint, file, splitFileLines(file.content));
+  return fingerprint === note.fingerprint ? splitFileLines(file.content) : null;
+}
+
+/** The navigator needs a complete revision, never an excerpt or a rebuilt chat attachment. */
+export async function verifiesSourceComment(file: WorkspaceFileContent, note: StoredSourceComment) {
+  if (file.truncated !== false || file.size > 512 * 1024) return false;
+  const lines = await matchingSource(file, note);
+  return lines !== null && new TextEncoder().encode(file.content).length === file.size &&
+    currentSourceComment(note, note.fingerprint, file, lines);
+}
+
+/** Rebuild the exact capture from this one requested source snapshot. */
+export async function verifiesSourceQuote(file: WorkspaceFileContent, note: StoredSourceComment, quote: QuoteDraft) {
+  if (quote.role !== 'file-comment') return false;
+  const lines = await matchingSource(file, note);
+  if (!lines) return false;
+  const draft = sourceCommentQuote(note, note.fingerprint, file, lines);
   return typeof draft !== 'string' && normalizeQuoteDetail(draft.detail) === quote.detail &&
     normalizeQuoteTextForSource(draft.role, draft.text) === quote.text;
 }

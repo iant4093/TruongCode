@@ -615,6 +615,36 @@ async fn sse_frames_split_across_network_chunks_are_buffered() {
 }
 
 #[tokio::test]
+async fn empty_event_fields_clear_a_prior_name_across_fragmented_and_adjacent_events() {
+    let turns = vec![CassetteTurn {
+        status: 200,
+        headers: HashMap::from([("content-type".to_string(),"text/event-stream".to_string())]),
+        sse_frames: vec![
+            "\u{feff}event: error\r".into(),
+            "\nevent:\r\ndata: {\r\n: keep alive\r\ndata: \"choices\": [\r".into(),
+            "\ndata: {\"index\":0,\"delta\":{\"content\":\"A🙂 {]\"}}\r\ndata: ]}\r\n".into(),
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"B\"}}]}\r\n\r\n".into(),
+            "event: error\nevent\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n".into(),
+            "data: [DONE]\n\n".into(),
+        ],
+    }];
+    let server = MockServer::start(turns).await;
+    let provider = provider(&format!("{}/v1", server.base_url));
+    let items = collect_chunks(&provider, base_request()).await;
+    assert_eq!(
+        ok_chunks(&items),
+        vec![
+            &StreamChunk::TextDelta("A🙂 {]".into()),
+            &StreamChunk::TextDelta("B".into()),
+            &StreamChunk::Done {
+                stop_reason: "stop".into()
+            }
+        ]
+    );
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
 async fn back_to_back_data_lines_without_blank_separator_are_processed() {
     let turns = vec![CassetteTurn {
         status: 200,
@@ -3059,5 +3089,102 @@ mod gateway_dispatch {
             Some(json!({"n":7})),
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn data_only_responses_corruption_cannot_dispatch_or_retry_a_staged_call() {
+        let call = json!({"type":"function_call","id":"fc","call_id":"c","name":"record",
+            "arguments":"{\"n\":2}","status":"completed"});
+        let usage = json!({"input_tokens":9,"output_tokens":7});
+        let terminal = json!({"type":"response.completed","response":{
+            "id":"resp_1","status":"completed","output":[call],"usage":usage
+        }});
+        for (frame, valid) in [
+            (json!(["private"]), false),
+            (
+                json!({"type":null,"response":{"id":"resp_1","usage":usage}}),
+                false,
+            ),
+            (
+                json!({"type":"response.output_text.delta","delta":"private",
+                "output_index":1,"content_index":"0"}),
+                false,
+            ),
+            (
+                json!({"type":"response.reasoning_summary_text.delta","delta":"private",
+                "output_index":1,"summary_index":-1}),
+                false,
+            ),
+            (Value::Null, true),
+            (json!({"keepalive":true}), true),
+            (json!({"type":"response.future_event"}), true),
+        ] {
+            let mut turn = responses_turn(vec![json!({
+                "type":"response.output_item.done","output_index":0,"response_id":"resp_1","item":call
+            })]);
+            turn.sse_frames.extend([
+                format!("data: {frame}\r\n\r\n"),
+                format!("data: {terminal}\r\n\r\n"),
+            ]);
+            let server = MockServer::start(vec![
+                turn,
+                responses_turn(vec![json!({"type":"response.completed","response":{
+                    "status":"completed","output":[]
+                }})]),
+            ])
+            .await;
+            let provider = provider(&format!("{}/responses", server.base_url));
+            let session = Uuid::new_v4();
+            let store = Arc::new(InMemoryMessageStore::new());
+            let recorder = Arc::new(Record::default());
+            let model: ModelSpec = serde_json::from_value(json!({
+                "id":"gpt-4.1","provider":"openai","context_window":100000,"max_output":1024
+            }))
+            .unwrap();
+            let runner = AgentRunner::new(
+                AgentRunnerConfig::new(session, Arc::new(provider), model, "test", store.clone())
+                    .with_tools(vec![recorder.clone()])
+                    .with_max_steps_per_turn(2),
+            );
+            let result = runner.run_turn("record once").await;
+            assert_eq!(recorder.0.lock().unwrap().len(), usize::from(valid));
+            assert_eq!(server.requests().len(), 1 + usize::from(valid));
+            if valid {
+                assert!(result.is_ok());
+            } else {
+                assert!(matches!(result,
+                    Err(AgentError::Provider(ProviderError::Stream { message })) if !message.contains("private")
+                ));
+            }
+            let messages = store.load_messages(session).unwrap();
+            assert!(!format!("{messages:?}").contains("private"));
+            assert_eq!(
+                messages.iter().flat_map(|m| &m.parts).any(|part| matches!(
+                    part,
+                    MessagePart::ToolCall { .. }
+                        | MessagePart::ToolResult { .. }
+                        | MessagePart::ProviderReplay(_)
+                )),
+                valid
+            );
+            let receipts = messages
+                .iter()
+                .flat_map(|m| &m.parts)
+                .filter(|part| {
+                    matches!(
+                        part,
+                        MessagePart::StepMeta {
+                            input_tokens: 9,
+                            output_tokens: 7,
+                            ..
+                        }
+                    )
+                })
+                .count();
+            assert_eq!(
+                receipts,
+                usize::from(valid || frame["response"]["usage"] == usage)
+            );
+        }
     }
 }

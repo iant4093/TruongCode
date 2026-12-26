@@ -55,7 +55,23 @@ pub fn truncate_tool_output_to(
     call_id: &str,
     output_dir: impl AsRef<Path>,
 ) -> io::Result<TruncatedOutput> {
-    let output_dir = output_dir.as_ref();
+    truncate_capture_to(output, call_id, output_dir.as_ref(), Capture::Complete)
+}
+
+/// A spill can only preserve the bytes the tool returned. A process may
+/// already have omitted its middle, or stopped early with a timeout error.
+pub(super) enum Capture {
+    Complete,
+    Partial,
+    Error,
+}
+
+pub(super) fn truncate_capture_to(
+    output: &str,
+    call_id: &str,
+    output_dir: &Path,
+    capture: Capture,
+) -> io::Result<TruncatedOutput> {
     let total_lines = output.lines().count();
     let total_bytes = output.len();
 
@@ -71,9 +87,14 @@ pub fn truncate_tool_output_to(
     let full_path = save_output(output_dir, &sanitized, output)?;
 
     let saved_path = normalize_path(&full_path);
+    let saved = match capture {
+        Capture::Complete => "full output",
+        Capture::Partial => "partial output",
+        Capture::Error => "error details",
+    };
     let marker = format!(
         "... [output truncated: showing head and tail of {total_lines} lines ({total_bytes} bytes); \
-         full output saved to {saved_path}] ..."
+         {saved} saved to {saved_path}] ..."
     );
 
     let content = preview(output, &marker);
@@ -140,63 +161,48 @@ pub fn preview(output: &str, marker: &str) -> String {
     let head_bytes = available_bytes / 2;
     let tail_bytes = available_bytes - head_bytes;
 
-    let total_lines = output.lines().count();
-
-    // Head: as many leading whole lines as fit in `head_bytes` (and the line
-    // cap). If even the first line is too large, keep a char-boundary prefix.
+    // Keep complete lines plus the fitting part of the adjacent line.
+    // In particular a short exit status may follow a very long diagnostic.
+    // Sharing the double-ended iterator prevents head/tail overlap.
+    let mut lines = output.lines();
+    let mut remainder = None;
     let mut head = String::new();
-    let mut head_line_count = 0usize;
-    let mut head_whole_lines = 0usize;
-    for line in output.lines().take(head_line_cap) {
-        let separator = usize::from(head_line_count > 0);
-        if head.len() + separator + line.len() > head_bytes {
+    for (index, line) in lines.by_ref().take(head_line_cap).enumerate() {
+        let separator = usize::from(index > 0);
+        let Some(room) = head_bytes.checked_sub(head.len() + separator) else {
+            remainder = Some(line);
             break;
-        }
-        if separator == 1 {
+        };
+        let end = floor_char_boundary(line, room);
+        if index > 0 && (end > 0 || line.is_empty()) {
             head.push('\n');
         }
-        head.push_str(line);
-        head_line_count += 1;
-        head_whole_lines += 1;
-    }
-    if head_line_count == 0 && head_bytes > 0 {
-        if let Some(first) = output.lines().next() {
-            let end = floor_char_boundary(first, head_bytes);
-            if end > 0 {
-                head.push_str(&first[..end]);
-            }
+        head.push_str(&line[..end]);
+        if end < line.len() {
+            remainder = Some(&line[end..]);
+            break;
         }
     }
 
-    // Tail: as many trailing whole lines as fit in `tail_bytes` (and the line
-    // cap), never revisiting lines already taken by the head. If even the last
-    // line is too large, keep a char-boundary suffix.
-    let mut tail_reversed: Vec<&str> = Vec::new();
+    let mut tail_reversed = Vec::new();
     let mut tail_used = 0usize;
-    for line in output
-        .lines()
-        .rev()
-        .take(tail_line_cap.min(total_lines.saturating_sub(head_whole_lines)))
-    {
+    for line in lines.rev().chain(remainder).take(tail_line_cap) {
         let separator = usize::from(!tail_reversed.is_empty());
-        if tail_used + separator + line.len() > tail_bytes {
+        let Some(room) = tail_bytes.checked_sub(tail_used + separator) else {
+            break;
+        };
+        if line.len() > room {
+            let start = ceil_char_boundary(line, line.len() - room);
+            if start < line.len() {
+                tail_reversed.push(&line[start..]);
+            }
             break;
         }
         tail_used += separator + line.len();
         tail_reversed.push(line);
     }
     tail_reversed.reverse();
-    let mut tail = tail_reversed.join("\n");
-    if tail.is_empty() && tail_bytes > 0 {
-        if let Some(last) = output.lines().next_back() {
-            if last.len() <= tail_bytes {
-                tail = last.to_owned();
-            } else {
-                let start = ceil_char_boundary(last, last.len() - tail_bytes);
-                tail = last[start..].to_owned();
-            }
-        }
-    }
+    let tail = tail_reversed.join("\n");
 
     let mut parts: Vec<&str> = Vec::with_capacity(3);
     if !head.is_empty() {
@@ -325,6 +331,26 @@ mod tests {
         );
         assert!(result.content.contains(&normalize_path(&path)));
         assert_eq!(std::fs::read_to_string(&path).expect("read spill"), output);
+    }
+
+    #[test]
+    fn preview_preserves_diagnostic_beside_short_status_lines() {
+        for suffix in ["\r\nexit 1\r\n", "\n\n", "\nexit 1\nelapsed 20ms"] {
+            let log = format!(
+                "starting build\r\nwarning: main.rs:12 {} error: 無効な型{suffix}",
+                "🧪".repeat(MAX_TOOL_OUTPUT_BYTES)
+            );
+            let content = preview(&log, "middle omitted");
+            assert!(content.starts_with("starting build\nwarning: main.rs:12 🧪"));
+            assert!(content.contains("🧪 error: 無効な型"));
+            assert!(content.contains("\nmiddle omitted\n"));
+            if suffix.contains("exit") {
+                assert!(content.contains("\nexit 1"));
+            }
+            assert!(content.len() <= MAX_TOOL_OUTPUT_BYTES);
+            assert!(content.lines().count() <= MAX_TOOL_OUTPUT_LINES);
+            assert!(!content.contains('\r'));
+        }
     }
 
     #[test]

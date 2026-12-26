@@ -2,8 +2,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::StreamExt;
-use opencode_core::{CompletionRequest, Message, Provider, ProviderError, Role, StreamChunk};
+use futures::{FutureExt, StreamExt};
+use opencode_core::{
+    CompletionRequest, Message, MessagePart, Provider, ProviderError, Role, StreamChunk,
+};
 use opencode_providers::{
     anthropic::{AnthropicConfig, AnthropicProvider},
     openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider},
@@ -236,6 +238,78 @@ async fn observed_vetoes_timeouts_and_partial_streams_never_announce_a_retry() {
             Stall::ToolStart,
         ] {
             exercise_mode(adapter, stall, true).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn malformed_configuration_never_reaches_the_listener_or_announces_a_retry() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = format!("http://{}", listener.local_addr().unwrap());
+    for (endpoint, key, auth) in [
+        (
+            local.as_str(),
+            "private-key\r\nInjected: private-value",
+            true,
+        ),
+        (local.as_str(), "private-key\0", true),
+        ("http://127.0.0.1:invalid/private-endpoint", KEY, false),
+        ("file:///private-endpoint", KEY, false),
+    ] {
+        for private in [false, true] {
+            let mut req = request();
+            if private {
+                req.messages[0].parts.push(MessagePart::document(
+                    "application/pdf",
+                    "JVBERi0xLjQK",
+                    Some("private.pdf".into()),
+                ));
+            }
+            let providers: [Box<dyn Provider>; 3] = [
+                Box::new(AnthropicProvider::new(AnthropicConfig::new(endpoint, key))),
+                Box::new(
+                    OpenAiCompatProvider::new(OpenAiCompatConfig {
+                        base_url: endpoint.into(),
+                        api_key: key.into(),
+                    })
+                    .with_provider_id("openrouter"),
+                ),
+                Box::new(OpenAiCompatProvider::new(OpenAiCompatConfig {
+                    base_url: format!("{endpoint}/responses"),
+                    api_key: key.into(),
+                })),
+            ];
+            for provider in providers {
+                let error = provider
+                    .stream_observed(
+                        req.clone(),
+                        false,
+                        Arc::new(|_, _, _| panic!("invalid configuration entered retry")),
+                    )
+                    .now_or_never()
+                    .expect("local validation must not wait for I/O")
+                    .err()
+                    .expect("invalid configuration accepted");
+                if auth {
+                    assert!(matches!(error, ProviderError::Auth { .. }));
+                } else {
+                    assert!(matches!(error, ProviderError::Other(_)));
+                }
+                assert!(!error.is_retryable());
+                assert!(error.retry_after().is_none());
+                let diagnostic = format!("{error:?} {error}");
+                for value in [
+                    "private",
+                    "Injected",
+                    "127.0.0.1",
+                    "file:",
+                    "JVBER",
+                    "billed",
+                ] {
+                    assert!(!diagnostic.contains(value));
+                }
+                assert!(listener.accept().now_or_never().is_none());
+            }
         }
     }
 }
