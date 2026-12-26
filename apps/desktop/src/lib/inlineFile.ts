@@ -13,13 +13,13 @@ const extensions = new Set((
   'txt vue xml yaml yml zig zsh jpg jpeg png svg gif webp pdf'
 ).split(' '));
 
-export function inlineFile(text: string, workspace: string): FileTarget | null {
+export function inlineFile(text: string, workspace: string, context: 'reply' | 'preview' = 'reply'): FileTarget | null {
   if (!workspace || !text || text.length > 2048 || text.trim() !== text ||
       /[%@?$!"'<>;|=+*{},&\x60]/u.test(text) || /(?:^|[\\/])[- ]| [\\/]|::|:\/\//.test(text)) return null;
-  // Avoid decoding ordinary percent escapes or following link fragments in
-  // literal code. Only the editor's line, range and column syntax is valid.
+  // A document can also refer to another Markdown heading. Only the
+  // editor's line, range and column syntax is valid in transcript code.
   const parsed = replyTarget(text, workspace);
-  if (parsed?.kind !== 'file' || parsed.heading) return null;
+  if (parsed?.kind !== 'file' || (parsed.heading && context === 'reply')) return null;
   const segments = parsed.path.split('/');
   const name = segments.pop()!;
   if (segments.some((part) => part.startsWith('.') && !['.github', '.devcontainer'].includes(part))) return null;
@@ -31,9 +31,40 @@ export function inlineFile(text: string, workspace: string): FileTarget | null {
   if (filenames.has(name)) return parsed;
   if (name.startsWith('.') || (!segments.length && /[ ()\[\]]/.test(name))) return null;
   const point = name.lastIndexOf('.');
-  if (point < 1 || !extensions.has(name.slice(point + 1).toLowerCase())) return null;
+  const extension = name.slice(point + 1).toLowerCase();
+  if (point < 1 || (!extensions.has(extension) && !(context === 'preview' && extension === 'markdown'))) return null;
   if (!/[\p{L}\p{N}_]/u.test(name.slice(0, point)) || /[()[\]]/.test(name)) return null;
   return parsed;
+}
+
+const guarded = new WeakSet<HTMLAnchorElement>();
+
+/** Reuse the reader's native Tab/Enter, hints and heading behavior, but
+ * never let generated links navigate the WebView, even after detachment.
+ * Bind to the sanitized node once. No handler captures the viewer. */
+export function guardPreviewCode(anchor: HTMLAnchorElement) {
+  if (guarded.has(anchor)) return;
+  guarded.add(anchor);
+  anchor.draggable = false;
+  const href = anchor.getAttribute('href');
+  const text = anchor.textContent;
+  function blocked(event: KeyboardEvent | MouseEvent) {
+    return event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey ||
+      !anchor.isConnected || !anchor.hasAttribute('data-inline-file') || anchor.tabIndex !== 0 ||
+      anchor.getAttribute('href') !== href ||
+      anchor.textContent !== text || anchor.ownerDocument.getSelection()?.isCollapsed === false;
+  }
+  anchor.addEventListener('keydown', event => {
+    if (event.key === 'Enter' && (blocked(event) || event.repeat || event.isComposing || event.keyCode === 229)) {
+      event.preventDefault();
+    }
+  });
+  function intercept(event: MouseEvent) {
+    if (blocked(event) || event.type !== 'click' || event.button !== 0 || event.detail > 1) event.stopPropagation();
+    event.preventDefault();
+  }
+  anchor.addEventListener('click', intercept);
+  anchor.addEventListener('auxclick', intercept);
 }
 
 /** Make verified code reachable with Tab, retaining the literal text for

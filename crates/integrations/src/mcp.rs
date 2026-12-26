@@ -151,6 +151,7 @@ use serde::{Deserialize, Serialize};
 
 mod app_views;
 mod client;
+mod events;
 mod forms;
 mod http;
 mod images;
@@ -158,6 +159,7 @@ mod limits;
 mod manager;
 mod modern;
 pub mod oauth;
+mod poll;
 mod progress;
 mod prompts;
 mod protocol;
@@ -166,6 +168,9 @@ mod resource_tool;
 mod resources;
 mod roots;
 mod stdio;
+mod timeouts;
+
+pub use timeouts::{McpTimeout, McpTimeouts};
 mod tool;
 mod transport;
 
@@ -192,6 +197,7 @@ pub use oauth::{
     OAuthError, OAuthTokenStore, RevocationOutcome, StoredOAuthClient, StoredServerAuth,
     StoredTokens, MCP_OAUTH_FILE_NAME, REVOCATION_TIMEOUT,
 };
+pub use poll::{PollMcpEventsTool, POLL_MCP_EVENTS_TOOL};
 pub use prompts::{
     McpPromptArgument, McpPromptInfo, McpPromptMessage, McpPromptResult, McpPromptRole,
 };
@@ -366,6 +372,10 @@ pub struct McpServerConfig {
     /// Omitted for existing registrations, which try `initialize` first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<McpProtocol>,
+    /// Optional per-phase limits, in milliseconds. Only trusted settings
+    /// can supply these. Missing phases use the manager's own defaults.
+    #[serde(default, skip_serializing_if = "McpTimeouts::is_empty")]
+    pub timeout: McpTimeouts,
     #[serde(default)]
     pub command: Option<String>,
     #[serde(default)]
@@ -416,6 +426,7 @@ impl McpServerConfig {
             name: name.into(),
             transport: McpTransport::Stdio,
             protocol: None,
+            timeout: McpTimeouts::default(),
             command: Some(command.into()),
             args: Vec::new(),
             env: BTreeMap::new(),
@@ -436,6 +447,7 @@ impl McpServerConfig {
             name: name.into(),
             transport: McpTransport::StreamableHttp,
             protocol: None,
+            timeout: McpTimeouts::default(),
             command: None,
             args: Vec::new(),
             env: BTreeMap::new(),

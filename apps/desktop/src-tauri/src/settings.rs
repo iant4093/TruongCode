@@ -38,7 +38,7 @@ use opencode_integrations::config::{
     sanitize_url_for_display, websearch_provider_setting, CommandFileEntry, CustomAgentDefinition,
     CustomAgentFileEntry, CustomAgentToolPolicy, SkillFileEntry,
 };
-use opencode_integrations::mcp::McpProtocol;
+use opencode_integrations::mcp::{McpProtocol, McpTimeouts};
 
 use crate::dto::{
     AgentPermissionRuleDto, CustomAgentRowDto, CustomAgentSettingDto, CustomCommandSettingDto,
@@ -359,6 +359,7 @@ pub fn mcp_server_settings(table: &toml::Table) -> Vec<McpServerSettingDto> {
         servers.push(McpServerSettingDto {
             name: name.clone(),
             transport,
+            timeout: read_mcp_timeout(Some(entry)),
             protocol: entry
                 .get("protocol")
                 .and_then(|value| value.clone().try_into().ok()),
@@ -649,6 +650,13 @@ pub struct McpServerInput {
     /// including older clients' unversioned entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<McpProtocol>,
+    /// Omit to preserve the original registration. An empty object clears it.
+    #[serde(
+        default,
+        deserialize_with = "timeout_input",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub timeout: Option<McpTimeouts>,
     #[serde(default)]
     pub command: String,
     #[serde(default)]
@@ -683,6 +691,56 @@ struct PreparedMcpServer {
     name: String,
     original_name: Option<String>,
     entry: toml::Table,
+}
+
+/// Missing timeouts inherit. Only return parsed integers to the webview,
+/// never unsupported keys or values in a hand-edited file.
+fn read_mcp_timeout(entry: Option<&toml::Table>) -> Option<McpTimeouts> {
+    match entry.and_then(|table| table.get("timeout")) {
+        None => Some(McpTimeouts::default()),
+        Some(value) if value.is_table() || value.is_integer() => value.clone().try_into().ok(),
+        Some(_) => None,
+    }
+}
+
+/// Only omission signals an older form. A malformed explicit value must
+/// never be interpreted as a request to remove the current overrides.
+fn timeout_input<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<McpTimeouts>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    if !value.is_u64()
+        && !value
+            .as_object()
+            .is_some_and(|map| map.values().all(serde_json::Value::is_u64))
+    {
+        return Err(serde::de::Error::custom("Invalid MCP timeout settings."));
+    }
+    serde_json::from_value(value)
+        .map(Some)
+        .map_err(|_| serde::de::Error::custom("Invalid MCP timeout settings."))
+}
+
+fn write_mcp_timeout(
+    entry: &mut toml::Table,
+    timeout: Option<McpTimeouts>,
+    previous: Option<&toml::Table>,
+) -> Result<(), String> {
+    if let Some(timeout) = timeout {
+        if !timeout.is_empty() {
+            let value = toml::Value::try_from(timeout)
+                .map_err(|_| "Could not save MCP timeouts.".to_owned())?;
+            entry.insert("timeout".to_owned(), value);
+        }
+    } else if let Some(value) = previous.and_then(|table| table.get("timeout")) {
+        if read_mcp_timeout(previous).is_none() {
+            return Err("Review the saved MCP timeouts before editing this server.".to_owned());
+        }
+        // Preserve the raw integer or per-phase table, without baking in
+        // global defaults on edits from older clients or unchanged forms.
+        entry.insert("timeout".to_owned(), value.clone());
+    }
+    Ok(())
 }
 
 fn write_mcp_protocol(
@@ -985,6 +1043,7 @@ pub fn apply_imported_mcp_server(
     let transport = validate_mcp_transport(&input.transport)?;
     let mut entry = toml::Table::new();
     write_mcp_protocol(&mut entry, input.protocol, None)?;
+    write_mcp_timeout(&mut entry, input.timeout, None)?;
     entry.insert(
         "transport".to_owned(),
         toml::Value::String(transport.to_owned()),
@@ -1166,6 +1225,7 @@ fn prepare_mcp_server(
     let transport = validate_mcp_transport(&input.transport)?;
     let mut entry = toml::Table::new();
     write_mcp_protocol(&mut entry, input.protocol, existing_entry)?;
+    write_mcp_timeout(&mut entry, input.timeout, existing_entry)?;
     entry.insert(
         "transport".to_owned(),
         toml::Value::String(transport.to_owned()),
@@ -1675,6 +1735,7 @@ pub fn build_settings_overview(config_path: &Path, table: &toml::Table) -> Setti
         custom_agent_notices: Vec::new(),
         custom_agent_rows: Vec::new(),
         permissions: permission_settings(table),
+        mcp_timeout_defaults: read_mcp_timeout(table.get("mcp").and_then(toml::Value::as_table)),
         mcp_servers: mcp_server_settings(table),
         custom_commands: Vec::new(),
         custom_command_notices: Vec::new(),
@@ -2627,6 +2688,7 @@ command = "demo"
         McpServerInput {
             name: name.to_owned(),
             protocol: None,
+            timeout: None,
             original_name: None,
             transport: "stdio".to_owned(),
             command: command.to_owned(),
@@ -2647,6 +2709,7 @@ command = "demo"
         McpServerInput {
             name: name.to_owned(),
             protocol: None,
+            timeout: None,
             original_name: None,
             transport: "http".to_owned(),
             command: String::new(),
@@ -3261,6 +3324,150 @@ enabled = true
     }
 
     #[test]
+    fn mcp_timeout_legacy_and_per_phase_values_survive_unrelated_edits_and_reload() {
+        use serde_json::json;
+
+        let mut config = table(
+            r#"[mcp.timeout]
+startup = 8000
+catalog = 15000
+[mcp.servers.local]
+transport = "stdio"
+command = "demo"
+timeout = 4200
+env = { SAMPLE = "private-env" }
+[mcp.servers.remote]
+transport = "http"
+url = "https://mcp.example.test"
+headers = { Authorization = "private-header" }
+timeout = { execution = 91000 }"#,
+        );
+        let defaults = config["mcp"]["timeout"].clone();
+        let server_rows = mcp_server_settings(&config);
+        let wire = serde_json::to_value(&server_rows).unwrap();
+        assert_eq!(
+            wire[0]["timeout"],
+            json!({"startup":4200,"catalog":4200,"execution":4200})
+        );
+        assert_eq!(wire[1]["timeout"], json!({"execution":91000}));
+        assert!(!wire.to_string().contains("private-"));
+        for mut form in [
+            edit(&stdio_input("local", "updated", &[])),
+            edit(&http_input("remote", "https://mcp.example.test")),
+        ] {
+            let name = form.name.clone();
+            let saved = mcp_entry(&config, &name)["timeout"].clone();
+            let (key, secret, expected) = if name == "local" {
+                ("env", "SAMPLE", "private-env")
+            } else {
+                ("headers", "Authorization", "private-header")
+            };
+            let old_client = serde_json::to_value(&form).unwrap();
+            assert!(old_client.get("timeout").is_none());
+            let legacy_form = serde_json::from_value(old_client).unwrap();
+            apply_mcp_server(&mut config, &legacy_form).unwrap();
+            assert_eq!(mcp_entry(&config, &name)["timeout"], saved);
+
+            let limits = json!({"startup":1,"execution":43_200_000});
+            form.timeout = Some(serde_json::from_value(limits.clone()).unwrap());
+            apply_mcp_server(&mut config, &form).unwrap();
+            config = table(&toml::to_string(&config).unwrap());
+            let entry = mcp_entry(&config, &name);
+            assert_eq!(entry[key][secret].as_str(), Some(expected));
+            assert!(entry["timeout"].get("catalog").is_none());
+            let row = mcp_server_settings(&config)
+                .into_iter()
+                .find(|row| row.name == name)
+                .unwrap();
+            assert_eq!(serde_json::to_value(row.timeout).unwrap(), limits);
+
+            form.timeout = Some(McpTimeouts::default());
+            apply_mcp_server(&mut config, &form).unwrap();
+            assert!(!mcp_entry(&config, &name).contains_key("timeout"));
+            assert_eq!(
+                mcp_entry(&config, &name)[key][secret].as_str(),
+                Some(expected)
+            );
+            assert_eq!(config["mcp"]["timeout"], defaults);
+        }
+    }
+
+    #[test]
+    fn mcp_timeout_overrides_stay_distinct_from_global_defaults_after_import() {
+        use serde_json::json;
+
+        let mut config = table(
+            r#"[mcp.timeout]
+startup = 4000
+catalog = 6000
+[mcp.servers.remote]
+transport = "http"
+url = "https://mcp.example.test"
+timeout = 41000"#,
+        );
+        let preview = |config: &toml::Table| {
+            serde_json::to_value(build_settings_overview(Path::new("test.toml"), config)).unwrap()
+        };
+        let mut imported = http_input("remote", "https://mcp.example.test");
+        imported.timeout = Some(serde_json::from_value(json!({"execution": 89000})).unwrap());
+        assert!(apply_imported_mcp_server(&mut config, &imported).unwrap());
+        let overview = preview(&config);
+        assert_eq!(
+            overview["mcp_timeout_defaults"],
+            json!({"startup":4000,"catalog":6000})
+        );
+        assert_eq!(
+            overview["mcp_servers"][0]["timeout"],
+            json!({"execution":89000})
+        );
+        imported.timeout = Some(McpTimeouts::default());
+        assert!(apply_imported_mcp_server(&mut config, &imported).unwrap());
+        assert_eq!(preview(&config)["mcp_servers"][0]["timeout"], json!({}));
+        assert!(!mcp_entry(&config, "remote").contains_key("timeout"));
+        assert_eq!(preview(&table(""))["mcp_timeout_defaults"], json!({}));
+        let invalid = preview(&table("mcp.timeout = 'private-invalid'"));
+        assert!(invalid["mcp_timeout_defaults"].is_null());
+        assert!(!invalid.to_string().contains("private-invalid"));
+    }
+
+    #[test]
+    fn mcp_timeout_invalid_values_cannot_clear_settings_or_leak_into_overview() {
+        use serde_json::json;
+
+        for timeout in [
+            json!(null),
+            json!(0),
+            json!([]),
+            json!({"catalog": 1.1}),
+            json!({"execution": 43_200_001}),
+            json!({"startup": null}),
+            json!({"startup": [42]}),
+            json!({"startup": 30, "private-unknown": 20}),
+            json!({"startup": "private-invalid"}),
+        ] {
+            let payload = json!({
+                "name":"local", "transport":"stdio", "command":"demo", "timeout":timeout
+            });
+            let error = serde_json::from_value::<McpServerInput>(payload).unwrap_err();
+            assert!(!error.to_string().contains("private-"));
+        }
+        let mut config = table(
+            r#"[mcp.servers.local]
+transport = "stdio"
+command = "demo"
+timeout = { startup = "private-invalid" }"#,
+        );
+        let before = config.clone();
+        let wire = serde_json::to_value(mcp_server_settings(&config)).unwrap();
+        assert!(wire[0]["timeout"].is_null());
+        assert!(!wire.to_string().contains("private-"));
+        let form = edit(&stdio_input("local", "updated", &[]));
+        let error = apply_mcp_server(&mut config, &form).unwrap_err();
+        assert!(!error.contains("private-"));
+        assert_eq!(config, before);
+    }
+
+    #[test]
     fn mcp_protocol_round_trips_on_import_and_edit_without_disclosing_secrets() {
         for (protocol, expected) in [
             (None, None),
@@ -3397,6 +3604,7 @@ headers = { Authorization = "Bearer other-secret" }
         let imported = McpServerInput {
             name: "existing".to_owned(),
             protocol: None,
+            timeout: None,
             original_name: None,
             transport: "stdio".to_owned(),
             command: "npx".to_owned(),
@@ -3503,6 +3711,7 @@ headers = { Authorization = "Bearer other-secret" }
         let remote = McpServerInput {
             name: "remote".to_owned(),
             protocol: None,
+            timeout: None,
             original_name: None,
             transport: "http".to_owned(),
             command: String::new(),
@@ -3551,6 +3760,7 @@ headers = { Authorization = "Bearer other-secret" }
         let base = McpServerInput {
             name: "incoming".to_owned(),
             protocol: None,
+            timeout: None,
             original_name: None,
             transport: "stdio".to_owned(),
             command: "echo".to_owned(),
@@ -3628,6 +3838,7 @@ cwd = "/work/imported"
         let form_edit = McpServerInput {
             name: "imported".to_owned(),
             protocol: None,
+            timeout: None,
             original_name: Some("imported".to_owned()),
             transport: "stdio".to_owned(),
             command: "new".to_owned(),
@@ -3667,6 +3878,7 @@ cwd = "/work/imported"
         let to_http = McpServerInput {
             name: "imported".to_owned(),
             protocol: None,
+            timeout: None,
             original_name: Some("imported".to_owned()),
             transport: "http".to_owned(),
             command: String::new(),

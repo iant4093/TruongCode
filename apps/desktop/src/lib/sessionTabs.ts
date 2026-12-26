@@ -9,6 +9,41 @@ export type PrepareTabRename = (id: string) => TabRenameAction | null;
 
 const OVERLAY = '[role="menu"], [aria-modal="true"], .composer-popup, .dropdown-menu';
 
+export type DismissRow = (row: { workspace: string } & (
+  { id: string; createdAt: number } | { id: null }
+)) => void;
+
+const middlePresses = new WeakMap<HTMLElement, string | null>();
+
+/** Cancel middle-down before autoscroll or a native focus change. Only
+ * release can close a view. Preserve a blocked press across rerenders,
+ * including a menu closing or a different draft taking over the row. */
+export function middleClose(owner: string, close?: () => void) {
+  function eligible(event: MouseEvent<HTMLElement>) {
+    const row = event.currentTarget;
+    return !!close && !event.defaultPrevented && !event.ctrlKey && !event.metaKey && !event.altKey &&
+      !event.shiftKey && event.detail < 2 && row.isConnected && !row.closest('[hidden],[inert]') &&
+      !row.ownerDocument.hidden && !row.ownerDocument.querySelector(OVERLAY);
+  }
+  return {
+    onMouseDown(event: MouseEvent<HTMLElement>) {
+      if (event.button !== 1) return;
+      middlePresses.set(event.currentTarget, eligible(event) ? owner : null);
+      event.preventDefault();
+      event.stopPropagation();
+    },
+    onAuxClick(event: MouseEvent<HTMLElement>) {
+      if (event.button !== 1) return;
+      const prior = middlePresses.get(event.currentTarget);
+      middlePresses.delete(event.currentTarget);
+      const activate = eligible(event) && (prior === owner || (prior === undefined && !event.detail));
+      event.preventDefault();
+      event.stopPropagation();
+      if (activate) close?.();
+    },
+  };
+}
+
 function plain(event: MouseEvent<HTMLElement>) {
   return !event.defaultPrevented && event.button === 0 &&
     !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey &&

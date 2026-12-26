@@ -531,14 +531,28 @@ impl McpManager {
         self
     }
 
-    /// The per-server startup timeout used by [`McpManager::connect`] / [`McpManager::connect_all`].
+    /// The default startup timeout used by [`McpManager::connect`] / [`McpManager::connect_all`].
     pub fn startup_timeout(&self) -> Duration {
         self.inner.startup_timeout
     }
 
-    /// The per-call timeout used for prompts, resources and tools.
+    /// The default per-call timeout used for prompts, resources and tools.
     pub fn request_timeout(&self) -> Duration {
         self.inner.request_timeout
+    }
+
+    fn execution_timeout(&self, client: &McpClient) -> Duration {
+        client
+            .timeouts
+            .execution
+            .map_or(self.inner.request_timeout, |limit| limit.duration())
+    }
+
+    fn catalog_timeout(&self, client: &McpClient) -> Duration {
+        client
+            .timeouts
+            .catalog
+            .map_or(self.inner.request_timeout, |limit| limit.duration())
     }
 
     /// T87: monotonic generation of applied live catalog changes.
@@ -890,7 +904,7 @@ impl McpManager {
                 message,
             });
         }
-        let timeout = self.inner.request_timeout;
+        let timeout = self.execution_timeout(&client);
         let result = call_with_timeout(
             timeout,
             server,
@@ -992,7 +1006,7 @@ impl McpManager {
         uri: &str,
     ) -> Result<serde_json::Value, McpError> {
         let server = target.server.as_str();
-        let timeout = self.inner.request_timeout;
+        let timeout = self.execution_timeout(&target.client);
         call_with_timeout(
             timeout,
             server,
@@ -1027,7 +1041,7 @@ impl McpManager {
     pub async fn subscribe_resource(&self, server: &str, uri: &str) -> Result<(), McpError> {
         let (uri, target) = self.resource_target(Some(server), uri)?;
         let server = target.server.clone();
-        let timeout = self.inner.request_timeout;
+        let timeout = self.catalog_timeout(&target.client);
         call_with_timeout(
             timeout,
             &server,
@@ -1063,7 +1077,7 @@ impl McpManager {
     pub async fn unsubscribe_resource(&self, server: &str, uri: &str) -> Result<(), McpError> {
         let (uri, target) = self.resource_target(Some(server), uri)?;
         let server = target.server.clone();
-        let timeout = self.inner.request_timeout;
+        let timeout = self.catalog_timeout(&target.client);
         call_with_timeout(
             timeout,
             &server,
@@ -1191,32 +1205,64 @@ impl McpManager {
         Ok(target)
     }
 
+    // Approval belongs to one connection. Check both sides of each request,
+    // including the second catalog read after a manual poll is approved.
+    fn check_event_target(&self, target: &CatalogTarget) -> Result<(), McpError> {
+        if self.lock_state().entries.iter().any(|entry| {
+            entry.info.name == target.server
+                && entry.capabilities.events
+                && Arc::ptr_eq(&entry.client, &target.client)
+        }) {
+            Ok(())
+        } else {
+            Err(McpError::Protocol(
+                "MCP event connection changed. Review the current server before listing events."
+                    .into(),
+            ))
+        }
+    }
+
     pub(super) async fn event_catalog(
         &self,
         target: &CatalogTarget,
-    ) -> Result<serde_json::Value, McpError> {
-        // Approval belongs to this connection. A server replacement may
-        // occur while prompting or while fetching a later page.
-        let check = || {
-            if self.lock_state().entries.iter().any(|entry| {
-                entry.info.name == target.server
-                    && entry.capabilities.events
-                    && Arc::ptr_eq(&entry.client, &target.client)
-            }) {
-                Ok(())
-            } else {
-                Err(McpError::Protocol("MCP event connection changed. Review the current server before listing events.".into()))
-            }
-        };
-        check()?;
+        delivery: super::events::Delivery,
+    ) -> Result<super::events::EventCatalog, McpError> {
+        self.check_event_target(target)?;
         let result = call_with_timeout(
-            self.inner.request_timeout,
+            self.catalog_timeout(&target.client),
             &target.server,
             "events/list",
-            target.client.list_events(),
+            target.client.list_events(delivery),
         )
         .await;
-        check()?;
+        self.check_event_target(target)?;
+        result
+    }
+
+    pub(super) fn event_binding(
+        &self,
+        target: &CatalogTarget,
+        review: &[u8],
+    ) -> Result<String, McpError> {
+        self.check_event_target(target)?;
+        Ok(target.client.event_binding(review))
+    }
+
+    pub(super) async fn poll_events(
+        &self,
+        target: &CatalogTarget,
+        params: serde_json::Value,
+        schema: &serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
+        self.check_event_target(target)?;
+        let result = call_with_timeout(
+            self.catalog_timeout(&target.client),
+            &target.server,
+            "events/poll",
+            target.client.poll_events(params, schema),
+        )
+        .await;
+        self.check_event_target(target)?;
         result
     }
 
@@ -1228,7 +1274,7 @@ impl McpManager {
         if !target.capabilities.resources {
             return Ok((Vec::new(), Vec::new()));
         }
-        let timeout = self.inner.request_timeout;
+        let timeout = self.catalog_timeout(&target.client);
         let resources = call_with_timeout(
             timeout,
             server,
@@ -1334,7 +1380,10 @@ impl McpManager {
     ) -> Result<McpServerInfo, McpError> {
         use super::McpProtocol;
         let namespace = registration.namespace.as_str();
-        let timeout = self.inner.startup_timeout;
+        let timeout = config
+            .timeout
+            .startup
+            .map_or(self.inner.startup_timeout, |limit| limit.duration());
         let timeout_error = || McpError::StartupTimeout {
             server: name.to_owned(),
             timeout,
@@ -1373,7 +1422,7 @@ impl McpManager {
                 let client = Arc::new(McpClient::new(
                     name.to_owned(),
                     transport,
-                    config.transport,
+                    config,
                     modern,
                     self.inner.app_views.clone(),
                     progress,
@@ -1398,26 +1447,38 @@ impl McpManager {
                         continue;
                     }
                 };
-                // Protocol fallback ends at discovery. Never retry tools or
-                // permissions under a different protocol after a later error.
-                let descriptors = if initialized.capabilities.tools {
-                    match client.list_tools().await {
-                        Ok(tools) => tools,
-                        Err(error) => {
-                            client.close().await;
-                            return Err(error);
-                        }
-                    }
-                } else {
-                    Vec::new()
-                };
-                break Ok::<_, McpError>((client, initialized, descriptors, (rx, pending)));
+                break Ok::<_, McpError>((client, initialized, (rx, pending)));
             }
         };
-        let (client, initialized, descriptors, notification_rx) =
-            tokio::time::timeout(timeout, startup)
+        let started = tokio::time::Instant::now();
+        let (client, initialized, notification_rx) = tokio::time::timeout(timeout, startup)
+            .await
+            .map_err(|_| timeout_error())??;
+
+        // Do not restart negotiation if a server fails at discovery. By
+        // default tools/list still shares the original startup deadline.
+        // An explicit catalog budget starts after the handshake completes.
+        let descriptors = if initialized.capabilities.tools {
+            let discovery = if let Some(limit) = client.timeouts.catalog {
+                call_with_timeout(limit.duration(), name, "tools/list", client.list_tools()).await
+            } else {
+                tokio::time::timeout(
+                    timeout.saturating_sub(started.elapsed()),
+                    client.list_tools(),
+                )
                 .await
-                .map_err(|_| timeout_error())??;
+                .unwrap_or_else(|_| Err(timeout_error()))
+            };
+            match discovery {
+                Ok(tools) => tools,
+                Err(error) => {
+                    client.close().await;
+                    return Err(error);
+                }
+            }
+        } else {
+            Vec::new()
+        };
         let extras = self
             .fetch_extras(&client, name, initialized.capabilities)
             .await;
@@ -1439,7 +1500,7 @@ impl McpManager {
             name,
             namespace,
             &descriptors,
-            self.inner.request_timeout,
+            self.execution_timeout(&client),
         );
 
         let info = McpServerInfo {
@@ -1497,7 +1558,7 @@ impl McpManager {
         if !capabilities.prompts && !capabilities.resources {
             return Extras::default();
         }
-        let timeout = self.inner.request_timeout;
+        let timeout = self.catalog_timeout(client);
         let future = async {
             let prompts_future = async {
                 if !capabilities.prompts {
@@ -1565,7 +1626,14 @@ impl McpManager {
             };
             tokio::join!(prompts_future, resources_future, templates_future)
         };
-        match tokio::time::timeout(self.inner.startup_timeout, future).await {
+        // These optional catalogs run concurrently. Keep their startup cap
+        // unless the server has a dedicated discovery policy.
+        let budget = client
+            .timeouts
+            .catalog
+            .or(client.timeouts.startup)
+            .map_or(self.inner.startup_timeout, |limit| limit.duration());
+        match tokio::time::timeout(budget, future).await {
             Ok((prompts, resources, templates)) => Extras {
                 prompts,
                 resources,
@@ -1939,7 +2007,13 @@ impl ToolCatalog {
             })
         };
         let target = manager()?.refresh_snapshot(&Arc::downgrade(client))?;
-        let mut descriptors = client.list_tools().await.ok()?;
+        // The caller also enforces the original execution deadline. Relisting
+        // after a header mismatch must respect the server's catalog budget.
+        let budget = manager()?.catalog_timeout(client);
+        let mut descriptors =
+            call_with_timeout(budget, original.server(), "tools/list", client.list_tools())
+                .await
+                .ok()?;
         let name = original.mcp_name();
         if descriptors.iter().filter(|d| d.name == name).count() > 1 {
             descriptors.retain(|d| d.name != name);
@@ -2039,7 +2113,7 @@ impl McpManager {
     }
 
     async fn refresh_tools(&self, server: &str, target: &RefreshTarget) {
-        let timeout = self.inner.request_timeout;
+        let timeout = self.catalog_timeout(&target.client);
         let descriptors = match call_with_timeout(
             timeout,
             server,
@@ -2081,7 +2155,7 @@ impl McpManager {
                 server,
                 &target.namespace,
                 descriptors,
-                self.inner.request_timeout,
+                self.execution_timeout(&target.client),
             );
             state.entries[index].replace_tools(tools);
             state.tool_generation = state.tool_generation.wrapping_add(1);
@@ -2095,7 +2169,7 @@ impl McpManager {
         if !target.capabilities.prompts {
             return;
         }
-        let timeout = self.inner.request_timeout;
+        let timeout = self.catalog_timeout(&target.client);
         let prompts = match call_with_timeout(
             timeout,
             server,

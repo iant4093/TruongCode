@@ -43,6 +43,7 @@
 //! (the units JavaScript `String.prototype.slice` uses) computed on the
 //! sanitized plain text.
 
+use opencode_storage::recall::RecallRange;
 use opencode_storage::repository::{
     RecordingSearch, SearchBudget, SessionRecord, SqliteRepository,
 };
@@ -252,9 +253,41 @@ const INVALID_FILTERS: &str = "Check the session filters and try again.";
 const LOCAL_IDS: usize = 500;
 const EXTENDED_IDS: usize = 8_192;
 
+#[derive(Default, Clone, Copy)]
+struct SearchCriteria {
+    range: RecallRange,
+    updated_first: bool,
+}
+
+impl SearchCriteria {
+    fn read(value: &serde_json::Value) -> Result<Self, &'static str> {
+        let fields = value
+            .as_object()
+            .filter(|obj| obj.len() == 3)
+            .ok_or(INVALID_FILTERS)?;
+        let date = |key: &str| match fields.get(key) {
+            Some(serde_json::Value::Null) => Ok(None),
+            Some(serde_json::Value::String(raw)) if raw.len() == 10 => Ok(Some(raw.as_str())),
+            _ => Err(INVALID_FILTERS),
+        };
+        let range = opencode_tui::runtime::session_date_range(date("since")?, date("until")?)
+            .map_err(|_| INVALID_FILTERS)?;
+        let updated_first = match fields.get("sort").and_then(|v| v.as_str()) {
+            Some("updated") => true,
+            Some("relevance") => false,
+            _ => return Err(INVALID_FILTERS),
+        };
+        Ok(Self {
+            range,
+            updated_first,
+        })
+    }
+}
+
 /// Local preferences can only narrow the primary sessions admitted by the
 /// host. SQLite archive choices and project membership are checked separately.
 pub(crate) struct SearchVisibility {
+    criteria: SearchCriteria,
     archived: BTreeSet<Uuid>,
     hidden: BTreeSet<Uuid>,
     pinned: BTreeSet<Uuid>,
@@ -286,7 +319,7 @@ impl SearchVisibility {
         };
         let filter = raw
             .as_object()
-            .filter(|obj| bound && obj.len() == 6)
+            .filter(|obj| bound && obj.len() == 6 + usize::from(obj.contains_key("criteria")))
             .ok_or(INVALID_FILTERS)?;
         let ids = |name: &str, max: usize| {
             let list = filter
@@ -314,6 +347,11 @@ impl SearchVisibility {
                 .ok_or(INVALID_FILTERS)
         };
         Ok(Some(Self {
+            criteria: filter
+                .get("criteria")
+                .map(SearchCriteria::read)
+                .transpose()?
+                .unwrap_or_default(),
             archived: ids("archived", EXTENDED_IDS)?,
             hidden: ids("hidden", LOCAL_IDS)?,
             pinned: ids("pinned", LOCAL_IDS)?,
@@ -397,8 +435,13 @@ impl SearchScan {
         let repository = &runtime.repository;
         let scope = self.workspace.as_deref();
         let current = &runtime.workspace_key;
+        let criteria = self
+            .visibility
+            .as_ref()
+            .map(|v| v.criteria)
+            .unwrap_or_default();
         let rows = repository
-            .search_session_rows(scope, None, cancelled)
+            .search_session_rows_in_range(scope, None, criteria.range, cancelled)
             .map_err(|_| UNAVAILABLE)?;
         check(cancelled)?;
         let mut candidates = Vec::new();
@@ -423,8 +466,25 @@ impl SearchScan {
                 candidates.push(session);
             }
         }
-        if scope.is_some_and(|path| path != current && projects.get(path) != Some(&true)) {
-            return Err(MISSING.into());
+        // An empty date window does not imply a missing project. Recheck
+        // stored membership before using a path, even for a no-match page.
+        if let Some(path) = scope.filter(|path| *path != current) {
+            if criteria.range != RecallRange::default() && !projects.contains_key(path) {
+                let registered = repository
+                    .search_session_rows(scope, None, cancelled)
+                    .map_err(|_| UNAVAILABLE)?;
+                check(cancelled)?;
+                if let Some((stored, _)) = registered
+                    .into_iter()
+                    .find(|(row, _)| self.reserved != Some(row.id))
+                {
+                    let exists = std::path::Path::new(&stored.workspace_path).is_dir();
+                    projects.insert(stored.workspace_path, exists);
+                }
+            }
+            if projects.get(path) != Some(&true) {
+                return Err(MISSING.into());
+            }
         }
         let limit = clamp_limit(self.limit);
         let scan_limit = if self.visibility.is_some() {
@@ -438,6 +498,7 @@ impl SearchScan {
             &archives,
             &self.query,
             scan_limit,
+            criteria,
             cancelled,
         )?;
         #[cfg(test)]
@@ -626,6 +687,7 @@ pub fn search_sessions(
         &archives,
         &query,
         clamp_limit(limit),
+        SearchCriteria::default(),
         &AtomicBool::new(false),
     )
 }
@@ -636,6 +698,7 @@ fn search_candidates(
     archives: &BTreeMap<Uuid, bool>,
     query: &str,
     limit: usize,
+    criteria: SearchCriteria,
     cancelled: &AtomicBool,
 ) -> Result<Vec<SessionSearchHit>, String> {
     check(cancelled)?;
@@ -671,12 +734,14 @@ fn search_candidates(
         }
         let expected_archive = archives.get(&session.id).copied().unwrap_or(false);
         let mut accumulator = SessionAccumulator::new(session);
-        accumulator.add_matches(SearchSource::Title, &session.title, &needle, None);
+        if criteria.range.contains(session.created_at) {
+            accumulator.add_matches(SearchSource::Title, &session.title, &needle, None);
+        }
         let current = repository
             .visit_search_fields_cancellable(
                 session,
                 expected_archive,
-                RecordingSearch::FileName,
+                RecordingSearch::FileName.in_range(criteria.range),
                 &mut budget,
                 cancelled,
                 |field| {
@@ -699,7 +764,13 @@ fn search_candidates(
     }
 
     check(cancelled)?;
-    rank_and_truncate(&mut hits, limit);
+    if criteria.updated_first {
+        // Candidate order already sorts by activity. Visibility will still
+        // partition pins and filter archives before the final page limit.
+        hits.truncate(limit);
+    } else {
+        rank_and_truncate(&mut hits, limit);
+    }
     Ok(hits)
 }
 

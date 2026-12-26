@@ -37,6 +37,73 @@ async fn complete(host: &mut Host) {
 }
 
 #[tokio::test]
+async fn queued_file_skill_collisions_follow_the_row_through_reorder_dispatch_and_recall() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    fixture.write_workspace_file(
+        ".opencode/skills/pair-alpha/SKILL.md",
+        "---\ndescription: private\ndisable-model-invocation: true\n---\nPRIVATE_SKILL",
+    );
+    let mut host = test_host(&fixture).await;
+    let session = host.session_id;
+    host.rename_session(session, "queue fixture".into());
+    submit_draft(&mut host, "start").await;
+    let text = "  Ω @pair-alpha ";
+    queue_text(&mut host, text).await;
+    host.state.composer.set_text("  Ω @pair");
+    host.state
+        .insert_workspace_file("pair", 0, 4, "@pair-alpha");
+    host_key_plain(&mut host, KeyCode::F(8)).await;
+    assert_eq!(waiting(&host), [text, text]);
+    assert_eq!(host.state.followups.move_prompt(session, 1, true), Some(0));
+    assert!(!host.state.followups.mergeable(session, 0));
+    assert!(host.state.followups.mergeable(session, 1));
+    host.state.composer.set_text("unsent @pair-alpha");
+    for _ in 0..3 {
+        next_turn(&mut host).await;
+        assert_eq!(host.state.composer.text(), "unsent @pair-alpha");
+    }
+    let requests = endpoint.turn_requests();
+    assert_eq!(requests.len(), 3);
+    let hint = "The current user message mentions pair-alpha.";
+    assert!(!requests[1].contains(hint) && requests[1].contains(text));
+    assert!(requests[2].contains(hint) && requests[2].contains(text));
+    assert!(requests.iter().all(|body| !body.contains("PRIVATE_SKILL")));
+
+    // The last of the two identical entries was typed. Recall must not
+    // inherit a stale mark from the previous automatic dispatch.
+    assert!(host.state.composer.history_prev());
+    assert_eq!(host.state.composer.text(), text);
+    assert!(host
+        .state
+        .composer
+        .take_submission()
+        .unwrap()
+        .occupied
+        .is_empty());
+
+    // Restore the marked row, then requeue it. The cue survives both paths.
+    submit_draft(&mut host, "again").await;
+    host.state.composer.set_text("  Ω @pair");
+    host.state
+        .insert_workspace_file("pair", 0, 4, "@pair-alpha");
+    ctrl_key(&mut host, 'q').await;
+    ctrl_key(&mut host, 'k').await;
+    assert_eq!(host.state.composer.text(), text);
+    assert!(host.state.context_hint().unwrap().contains("@pair-alpha"));
+    ctrl_key(&mut host, 'q').await;
+    next_turn(&mut host).await;
+    next_turn(&mut host).await;
+    assert!(host.state.composer.history_prev());
+    let recalled = host.state.composer.take_submission().unwrap();
+    assert_eq!(recalled.text, text.trim());
+    assert_eq!(recalled.occupied.len(), 1);
+    assert_eq!(&recalled.text[recalled.occupied[0].clone()], "@pair-alpha");
+    assert!(!endpoint.turn_requests()[4].contains(hint));
+    endpoint.shutdown();
+}
+
+#[tokio::test]
 async fn review_pauses_drain_reorders_and_restores_without_replacing_edits() {
     let endpoint = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&endpoint.base_url);

@@ -75,7 +75,7 @@ impl McpManager {
     pub async fn read_app_view(&self, link: &McpAppLink) -> Result<McpAppDocument, McpError> {
         let source = self.app_source(link).ok_or_else(unavailable)?;
         let result = tokio::time::timeout(
-            self.inner.request_timeout,
+            self.execution_timeout(&source.client),
             source.client.app_resource(&source.uri),
         )
         .await

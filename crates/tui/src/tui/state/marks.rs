@@ -2,7 +2,9 @@
 //! Only the renderer gets abbreviated text, never the runner or editor.
 use std::{borrow::Cow, fmt, ops::Range};
 
-use super::{AppState, Composer, NoticeKind, UserShell};
+use super::{AppState, Composer, NoticeKind, SteerDraft, UserShell};
+
+const MAX_MARKS: usize = 64;
 
 #[derive(Clone)]
 enum Kind {
@@ -20,6 +22,33 @@ enum Kind {
 struct Mark {
     span: Range<usize>,
     kind: Kind,
+}
+
+/// The queue stores text separately. Keep only the selected files needed
+/// to distinguish a path from a typed skill on dispatch or restoration.
+pub(in crate::tui) struct QueueOrigin {
+    pub(in crate::tui) mergeable: bool,
+    files: Vec<Mark>,
+}
+
+impl QueueOrigin {
+    pub(in crate::tui) fn plain() -> Self {
+        Self {
+            mergeable: true,
+            files: Vec::new(),
+        }
+    }
+
+    pub(super) fn into_marks(self) -> Marks {
+        Marks {
+            memory_only: self
+                .files
+                .iter()
+                .any(|m| matches!(m.kind, Kind::File { included: true, .. })),
+            entries: self.files,
+            ..Marks::default()
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -50,9 +79,60 @@ impl fmt::Debug for Marks {
 }
 
 impl Marks {
+    /// Marks use character offsets. Walk the submitted text once, in order,
+    /// to find byte ranges. Editing *beside* a file can join it to a longer
+    /// token without intersecting the original mark, so recheck both edges.
+    fn occupied_files<'a>(
+        &'a self,
+        prompt: &'a str,
+    ) -> impl Iterator<Item = (&'a Mark, Range<usize>)> {
+        let mut chars = prompt.char_indices();
+        let mut position = 0;
+        let mut byte_offset = move |target: usize| {
+            let skip = target.checked_sub(position)?;
+            if skip != 0 {
+                chars.nth(skip - 1)?;
+                position = target;
+            }
+            Some(chars.offset())
+        };
+        self.entries.iter().filter_map(move |mark| {
+            if !matches!(mark.kind, Kind::File { .. }) {
+                return None;
+            }
+            let span = byte_offset(mark.span.start)?..byte_offset(mark.span.end)?;
+            (prompt[span.clone()].contains('@')
+                && prompt[..span.start]
+                    .chars()
+                    .next_back()
+                    .is_none_or(char::is_whitespace)
+                && prompt[span.end..]
+                    .chars()
+                    .next()
+                    .is_none_or(char::is_whitespace))
+            .then_some((mark, span))
+        })
+    }
+
+    pub(super) fn occupied(&self, prompt: &str) -> Vec<Range<usize>> {
+        self.occupied_files(prompt)
+            .map(|(_, bytes)| bytes)
+            .collect()
+    }
+
+    fn queue_origin(&self, draft: &str, mergeable: bool) -> QueueOrigin {
+        QueueOrigin {
+            mergeable,
+            files: self
+                .occupied_files(draft)
+                .map(|(mark, _)| mark.clone())
+                .collect(),
+        }
+    }
+
     fn add(&mut self, span: Range<usize>, kind: Kind) {
         // A cap controls presentation metadata, never the payload.
-        if self.entries.len() >= 64 || span.is_empty() {
+        if self.entries.len() >= MAX_MARKS || span.is_empty() {
             return;
         }
         let at = self.entries.partition_point(|m| m.span.start < span.start);
@@ -129,7 +209,32 @@ impl Preview<'_> {
     }
 }
 
+impl SteerDraft {
+    pub(in crate::tui) fn queue_origin(&self) -> QueueOrigin {
+        self.marks.queue_origin(&self.text, false)
+    }
+}
+
 impl Composer {
+    pub(in crate::tui) fn queue_origin(&self, draft: &str) -> QueueOrigin {
+        self.marks.queue_origin(draft, self.plain_queue_input())
+    }
+
+    pub(in crate::tui) fn restore_queued(&mut self, draft: &str, origin: QueueOrigin) {
+        self.set_text(draft);
+        self.marks = origin.into_marks();
+    }
+
+    /// Reviewing /fast strips its command prefix. Keep occupied files in
+    /// the body, without retaining the command or its editing history.
+    pub(in crate::tui) fn set_fast_body(&mut self, command: &str, body: &str) {
+        let mut marks = self.marks.queue_origin(command, false).into_marks();
+        let prefix = command.chars().count() - body.chars().count();
+        marks.edit(0..prefix, 0);
+        self.set_text(body);
+        self.marks = marks;
+    }
+
     fn plain_origin(&self) -> bool {
         self.reference_origin()
             && !self.edit.private
@@ -210,11 +315,37 @@ impl Composer {
         true
     }
 
+    /// An @ inside a file must not silently become a skill when the draft
+    /// runs out of mark slots. Replacing another mark frees its slot.
+    pub(in crate::tui) fn check_file_mark(
+        &self,
+        text: &str,
+        replace: Range<usize>,
+    ) -> Result<(), &'static str> {
+        if self.marks.entries.len() >= MAX_MARKS
+            && text.contains('@')
+            && !self
+                .marks
+                .entries
+                .iter()
+                .any(|m| m.span.start < replace.end && replace.start < m.span.end)
+        {
+            return Err("This draft has 64 file or paste markers. Remove one before inserting this reference.");
+        }
+        Ok(())
+    }
+
     pub(in crate::tui) fn note_file(&mut self, start: usize, label: &str, included: bool) {
         self.marks.memory_only |= included;
+        if !self.command_prefix() {
+            self.add_file_mark(start, label, included);
+        }
+    }
+
+    fn add_file_mark(&mut self, start: usize, label: &str, included: bool) {
         // Labels are from the guarded picker. Never infer file context from
         // pasted placeholders or copied reference text in a different chat.
-        if label.len() > 2100 || label.chars().any(char::is_control) || self.command_prefix() {
+        if label.len() > 2100 || label.chars().any(char::is_control) {
             return;
         }
         let end = self.cursor.saturating_sub(if included { 2 } else { 1 });
@@ -307,6 +438,14 @@ impl Composer {
 }
 
 impl AppState {
+    pub(in crate::tui) fn note_workspace_path(&mut self, start: usize, path: &str) {
+        if self.has_fast_prefix() && path.contains('@') {
+            self.composer.add_file_mark(start, path, false);
+        } else {
+            self.composer.note_file(start, path, false);
+        }
+    }
+
     pub(super) fn projected_draft(&self) -> Preview<'_> {
         self.composer
             .preview(self.view.paste_summary && self.user_shell == UserShell::Off)
@@ -404,6 +543,77 @@ mod tests {
         let (chars, cursor) = state.composer_preview();
         assert!(cursor <= chars.len());
         (chars.iter().collect(), cursor)
+    }
+
+    #[test]
+    fn file_skill_collisions_only_occupy_unchanged_selections_after_edit_and_undo() {
+        let mut state = AppState::new(".");
+        state.composer.set_text(" \u{3000}λ @pair");
+        state.insert_workspace_file("pair", 0, 4, "@pair-alpha");
+        let marked = state.composer.clone();
+        for (start, end, replacement) in [
+            (4, 5, "@"),
+            (6, 12, "-other"),
+            (15, 15, "-beta"),
+            (3, 4, "x"),
+        ] {
+            let mut composer = marked.clone();
+            composer.replace_token(start, end, replacement);
+            assert!(composer
+                .clone()
+                .take_submission()
+                .unwrap()
+                .occupied
+                .is_empty());
+            composer.undo_edit(false);
+            let original = composer.take_submission().unwrap();
+            assert_eq!(original.text, "λ @pair-alpha");
+            assert_eq!(original.occupied.len(), 1);
+            assert_eq!(&original.text[original.occupied[0].clone()], "@pair-alpha");
+        }
+        // Pasted text can contain literal mentions. Preserve its whitespace
+        // and don't turn the presentation-only paste mark into a file.
+        state.composer.insert_paste("\n@typed\n\n");
+        let submitted = state.composer.take_submission().unwrap();
+        assert_eq!(submitted.text, " \u{3000}λ @pair-alpha \n@typed\n\n");
+        assert_eq!(submitted.occupied.len(), 1);
+        assert_eq!(
+            &submitted.text[submitted.occupied[0].clone()],
+            "@pair-alpha"
+        );
+    }
+
+    #[test]
+    fn file_skill_collisions_reject_overflow_before_insertion_and_can_recover() {
+        let mut state = AppState::new(".");
+        for _ in 0..MAX_MARKS {
+            let start = state.composer.cursor();
+            state.composer.insert_str("@a");
+            state.insert_workspace_file("a", 0, start, "@alpha");
+        }
+        let start = state.composer.cursor();
+        state.composer.insert_str("@b");
+        let before = state.composer.text();
+        state.insert_workspace_file("b", 0, start, "文 @beta");
+        assert_eq!(state.composer.text(), before);
+        assert!(state
+            .composer
+            .check_file_mark("doc\n@beta", start..start)
+            .is_err());
+        assert!(state
+            .composer
+            .check_file_mark("readme", start..start)
+            .is_ok());
+        assert!(state.composer.check_file_mark("@beta", 0..2).is_ok());
+        state.composer.replace_token(0, 7, "");
+        state.composer.end();
+        state.insert_workspace_file("b", 0, start - 7, "文 @beta");
+        let submitted = state.composer.take_submission().unwrap();
+        assert_eq!(submitted.occupied.len(), MAX_MARKS);
+        assert_eq!(
+            &submitted.text[submitted.occupied.last().unwrap().clone()],
+            "文 @beta"
+        );
     }
 
     #[test]

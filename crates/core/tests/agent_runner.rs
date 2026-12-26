@@ -4859,6 +4859,92 @@ mod provider_limits {
     }
 
     #[tokio::test]
+    async fn empty_stop_and_tool_markers_continue_once_per_step_and_keep_usage() {
+        let mut h = harness(Options::new(vec![
+            Script::ok(vec![reasoning("private"), usage(8, 2), stop("tool_calls")]),
+            Script::ok(vec![text(" \n\t"), usage(11, 1), stop("stop")]),
+            Script::ok(vec![text("result"), usage(15, 3), done()]),
+        ]));
+        let out = h.run("go").await.unwrap();
+        assert_eq!(out.final_text.as_deref(), Some("result"));
+        assert_eq!(h.requests().len(), 3);
+        assert_eq!(
+            step_finished(h.events())
+                .iter()
+                .map(|s| s.usage.output_tokens)
+                .collect::<Vec<_>>(),
+            [2, 1, 3]
+        );
+        for request in &h.requests()[1..] {
+            let note = request.messages.last().unwrap();
+            assert_eq!(note.role, Role::User);
+            let text = text_of(note);
+            assert!(text.contains("No visible answer") && !text.contains("private"));
+        }
+        assert!(tool_completed(h.events()).is_empty());
+        assert_single_turn_finished(h.events(), 3, TurnStopReason::Completed);
+    }
+
+    #[tokio::test]
+    async fn repeated_empty_steps_fail_without_issuing_a_fourth_request() {
+        let mut h = harness(Options::new(vec![
+            Script::ok(vec![done()]),
+            Script::ok(vec![stop("tool-calls")]),
+            Script::ok(vec![stop("tool_calls")]),
+            Script::ok(vec![text("unexpected"), done()]),
+        ]));
+        let error = h.run("go").await.unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("no visible answer after two continuations"));
+        assert_eq!(h.requests().len(), 3);
+        assert_eq!(h.messages().last().unwrap().role, Role::Assistant);
+        assert_single_turn_finished(h.events(), 3, TurnStopReason::Error);
+    }
+
+    #[tokio::test]
+    async fn empty_completion_respects_budget_and_never_retries_a_refusal() {
+        let mut h =
+            harness(Options::new(vec![Script::ok(vec![stop("tool_calls")])]).with_max_steps(1));
+        assert_eq!(h.run("go").await.unwrap().reason, TurnStopReason::MaxSteps);
+        assert_eq!(h.messages().len(), 2);
+        assert_eq!(h.requests().len(), 1);
+        for reason in ["refusal", "content_filter", "safety", "unknown"] {
+            let mut h = harness(Options::new(vec![Script::ok(vec![stop(reason)])]));
+            assert!(h.run("go").await.is_err());
+            assert_eq!(h.requests().len(), 1);
+            assert_eq!(h.messages().len(), 2);
+            assert_single_turn_finished(h.events(), 1, TurnStopReason::Error);
+        }
+    }
+
+    #[tokio::test]
+    async fn visible_tool_progress_resets_empty_streak_and_a_blank_does_not_erase_a_partial_answer()
+    {
+        let mut h = harness(
+            Options::new(vec![
+                Script::ok(vec![done()]),
+                Script::ok(vec![stop("tool_calls")]),
+                Script::ok(vec![
+                    call_start("c", "missing"),
+                    call_args("c", "{}"),
+                    stop("tool_calls"),
+                ]),
+                Script::ok(vec![done()]),
+                Script::ok(vec![text("one "), stop("length")]),
+                Script::ok(vec![stop("stop")]),
+                Script::ok(vec![text("two"), done()]),
+            ])
+            .with_max_steps(9),
+        );
+        let out = h.run("go").await.unwrap();
+        assert_eq!(out.final_text.as_deref(), Some("one two"));
+        assert_eq!(h.requests().len(), 7);
+        assert_tool_calls_paired(&h.messages());
+        assert_single_turn_finished(h.events(), 7, TurnStopReason::Completed);
+    }
+
+    #[tokio::test]
     async fn length_and_max_tokens_continue_twice_and_keep_every_usage_report() {
         let mut h = harness(Options::new(vec![
             Script::ok(vec![text("alpha "), usage(23, 4), stop("length")]),

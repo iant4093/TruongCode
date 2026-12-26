@@ -603,6 +603,9 @@ fn help_and_parse_cover_every_new_subcommand() {
     assert_eq!(
         parsed.command,
         Some(CliCommand::Sessions(SessionsArgs {
+            since: None,
+            until: None,
+            sort: None,
             archived: false,
             json: true,
             full: false,
@@ -2431,6 +2434,127 @@ async fn session_listing_survives_an_early_reader_exit_with_or_without_results()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sessions_dates_apply_to_updates_or_individual_matches_before_sort_and_limit() {
+    let env = CliEnv::new();
+    let older = env.seed_session("alpha title", TEST_MODEL);
+    let add = |id, ms, text: &str| {
+        env.seed_message(
+            id,
+            Role::User,
+            vec![MessagePart::Text { text: text.into() }],
+            ms,
+        );
+    };
+    add(older.id, 86_399_999, "alpha too early");
+    add(older.id, 86_400_000, "alpha begin");
+    add(older.id, 172_799_999, "alpha end");
+    add(older.id, 172_800_000, "alpha too late");
+    let base = [
+        "--since",
+        "1970-01-01T19:00:00-05:00",
+        "--until",
+        "1970-01-02",
+    ];
+    let list = env
+        .run_json(&[&["sessions", "--json"][..], &base].concat(), &[])
+        .await;
+    assert_eq!(list, json!([]), "lists use activity time");
+    let newer = env.seed_session("newer", TEST_MODEL);
+    add(newer.id, 100_000_000, "alpha next");
+    let remote = env.seed_session_in("elsewhere", TEST_MODEL, "elsewhere");
+    add(remote.id, 100_000_000, "alpha outside");
+    let command = [
+        &["session", "list", "--search", "alpha", "--format", "json"][..],
+        &base,
+    ]
+    .concat();
+    let results = env.run_json(&command, &[]).await;
+    assert_eq!(results.as_array().unwrap().len(), 2);
+    assert_eq!(results[0]["id"], json!(older.id));
+    assert_eq!(results[0]["match_count"], json!(2));
+    assert_eq!(results[0]["title_matches"], json!(0));
+    let snippets = results[0]["snippets"].to_string();
+    assert!(
+        snippets.contains("alpha begin")
+            && snippets.contains("alpha end")
+            && !snippets.contains("too")
+    );
+    let sorted = env
+        .run_json(
+            &[command.as_slice(), &["--sort", "updated", "-n", "1"]].concat(),
+            &[],
+        )
+        .await;
+    assert_eq!(sorted, json!([results[1]]));
+    assert_eq!(sorted[0]["id"], json!(newer.id));
+    env.open_repository()
+        .set_session_archived(newer.id, true)
+        .unwrap();
+    let active = env.run_json(&command, &[]).await;
+    assert_eq!(active, json!([results[0]]));
+    let archived = env
+        .run_json(&[command.as_slice(), &["--archived"]].concat(), &[])
+        .await;
+    assert_eq!(archived, sorted);
+    let all = env
+        .run_json(
+            &[
+                &[
+                    "sessions",
+                    "--json",
+                    "--search",
+                    "alpha",
+                    "--sort",
+                    "relevance",
+                ][..],
+                &base,
+            ]
+            .concat(),
+            &[],
+        )
+        .await;
+    assert_eq!(all.as_array().unwrap().len(), 3);
+    assert!(all
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|x| x["id"] == json!(remote.id)));
+    let title = env
+        .run_json(
+            &[
+                "sessions",
+                "--json",
+                "--search",
+                "alpha",
+                "--since",
+                "2000-01-01",
+            ],
+            &[],
+        )
+        .await;
+    assert_eq!(title.as_array().unwrap().len(), 1);
+    assert_eq!(title[0]["title_matches"], json!(1));
+    assert_eq!(title[0]["message_matches"], json!(0));
+    for (flags, why) in [
+        (vec!["sessions", "--until", "2023-02-29"], "ISO 8601"),
+        (
+            vec![
+                "session",
+                "list",
+                "--since",
+                "2025-02-02",
+                "--until",
+                "2025-01-31",
+            ],
+            "no later",
+        ),
+        (vec!["sessions", "--sort", "relevance"], "requires --search"),
+    ] {
+        assert_clean_failure(&env.run(&flags, &[]).await, "invalid session filters", why);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sessions_search_ranks_titles_filters_transcripts_and_limits() {
     let env = CliEnv::new();
 
@@ -2685,6 +2809,60 @@ async fn sessions_search_ranks_titles_filters_transcripts_and_limits() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registered_mcp_stdio_reports_phase_overrides_and_inherited_defaults() {
+    let env = CliEnv::new();
+    env.set_global_config("[mcp.timeout]\nstartup=20500\ncatalog=20600\nexecution=20700\n");
+    let executable = std::env::current_exe().unwrap();
+    let mode = format!("{MCP_MODE_ENV}=extras");
+    let registered = env
+        .run(
+            &[
+                "mcp",
+                "add",
+                "phases",
+                "--global",
+                "--startup-timeout-ms",
+                "31000",
+                "--execution-timeout-ms",
+                "91000",
+                "--env",
+                &mode,
+                "--",
+                executable.to_str().unwrap(),
+                "--exact",
+                "cli_breadth_mcp_stdio_entrypoint",
+                "--nocapture",
+                "--format",
+                "terse",
+                "--test-threads=1",
+            ],
+            &[],
+        )
+        .await;
+    assert_success(&registered, "register local MCP with phase timeouts");
+    let listed = env.run_json(&["mcp", "list", "--json"], &[]).await;
+    assert_eq!(listed["servers"].as_array().unwrap().len(), 1);
+    let row = &listed["servers"][0];
+    assert_eq!(row["name"], "phases");
+    assert_eq!(row["status"], "connected");
+    assert_eq!(
+        row["timeout_ms"],
+        json!({"startup":31000,"catalog":20600,"execution":91000})
+    );
+    assert!(!row.to_string().contains(MCP_MODE_ENV));
+    let output = env.run(&["mcp", "list"], &[]).await;
+    assert_success(&output, "report local server timeouts");
+    let human = stdout_of(&output);
+    assert!(
+        human.lines().any(|line| line
+            .split_whitespace()
+            .eq(["phases", "31000", "20600", "91000"])),
+        "{human}"
+    );
+    assert!(!human.contains("10s startup timeout each"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_list_reports_connected_disabled_and_failed_servers_without_secrets() {
     let env = CliEnv::new();
     let executable = std::env::current_exe().expect("current test executable");
@@ -2731,6 +2909,12 @@ async fn mcp_list_reports_connected_disabled_and_failed_servers_without_secrets(
         "configured servers in name order; project-scoped servers are ignored"
     );
 
+    for row in servers {
+        assert_eq!(
+            row["timeout_ms"],
+            json!({"startup":10000,"catalog":30000,"execution":30000})
+        );
+    }
     let demo = servers
         .iter()
         .find(|server| server["name"] == json!("demo"))
@@ -2792,6 +2976,10 @@ async fn mcp_list_reports_connected_disabled_and_failed_servers_without_secrets(
         "PROMPTS",
         "RESOURCES",
         "TEMPLATES",
+        "Timeouts in milliseconds",
+        "STARTUP",
+        "CATALOG",
+        "EXECUTION",
         "demo",
         "off",
         "broken",

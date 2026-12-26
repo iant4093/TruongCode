@@ -57,7 +57,7 @@ pub(super) const MAX_WIRE_BYTES: usize = 16 * 1024 * 1024;
 /// Discovery responses need far less space than tool output and attachments.
 pub(super) fn response_limit(method: &str) -> usize {
     match method {
-        "server/discover" | "events/list" => 1024 * 1024,
+        "server/discover" | "events/list" | "events/poll" => 1024 * 1024,
         _ => MAX_WIRE_BYTES,
     }
 }

@@ -30,7 +30,7 @@ import type {
   PermissionPatternRule,
   SettingsOverview,
 } from '../contract';
-import { pickOpencodeMcpFile, previewOpencodeMcpImport } from '../contract';
+import { cancelOpencodeMcpImport, pickOpencodeMcpFile, previewOpencodeMcpImport } from '../contract';
 import { copyToClipboard } from '../lib/clipboard';
 import type { ProjectApprovalControls } from '../lib/projectApprovals';
 import { ApprovalReviewCard } from './ApprovalReviewCard';
@@ -77,6 +77,7 @@ import {
   validatePermissionPattern,
 } from '../lib/settings';
 import type { ShellPhase } from './Sidebar';
+import { mcpTimeoutSummary } from '../lib/mcpTimeouts';
 import { McpImportFailureModal, McpImportModal } from './McpImportModal';
 import { McpDeleteModal, McpServerModal } from './McpServerModal';
 import { ToggleSwitch } from './SettingsPages';
@@ -555,6 +556,8 @@ export function PermissionsPanel({
 }
 
 export function McpPanel({
+  workspacePath,
+  sessionId,
   phase,
   busy,
   locked,
@@ -570,6 +573,8 @@ export function McpPanel({
   onSignOutMcp,
   onRetryMcpAuth,
 }: {
+  workspacePath: string;
+  sessionId: string | null;
   phase: ShellPhase;
   /** True while a turn is running; MCP changes are refused then. */
   busy: boolean;
@@ -583,7 +588,7 @@ export function McpPanel({
   onDeleteServer: (name: string) => Promise<string | null>;
   onSetServerEnabled: (name: string, enabled: boolean) => Promise<string | null>;
   /** Apply a reviewed OpenCode import selection; resolves with the host error or null. */
-  onApplyImport: (path: string, names: string[]) => Promise<string | null>;
+  onApplyImport: (reviewId: string, names: string[]) => Promise<string | null>;
   /** T67: start the browser OAuth sign-in; resolves with the host error or null. */
   onStartMcpOAuth: (server: string) => Promise<string | null>;
   /** T67: sign out (delete stored tokens); resolves with the host error or null. */
@@ -611,6 +616,16 @@ export function McpPanel({
   } | null>(null);
   const [importPicking, setImportPicking] = useState(false);
   const importButtonRef = useRef<HTMLButtonElement>(null);
+  const pendingImport = useRef<{ reviewId?: string } | null>(null);
+
+  // A native picker or preview can resolve after leaving Settings. Never
+  // transfer that review into a new chat or cancel a newer review by mistake.
+  function releaseImport() {
+    const id = pendingImport.current?.reviewId;
+    pendingImport.current = null;
+    if (id) void cancelOpencodeMcpImport(id).catch(() => {});
+  }
+  useLayoutEffect(() => releaseImport, []);
 
   const importOpen = importPreview !== null || importFailure !== null;
   const mutationBlocked = busy || locked;
@@ -737,19 +752,24 @@ export function McpPanel({
   }
 
   function closeImport() {
+    releaseImport();
     setImportPreview(null);
     setImportFailure(null);
     queueMicrotask(() => importButtonRef.current?.focus());
   }
 
   async function openImport() {
-    if (rowControlsDisabled) return;
+    if (rowControlsDisabled || pendingImport.current) return;
+    const request: { reviewId?: string } = {};
+    pendingImport.current = request;
     setActionError(null);
     setImportPicking(true);
     let picked: string | null;
     try {
       picked = await pickOpencodeMcpFile();
     } catch (reason) {
+      if (pendingImport.current !== request) return;
+      releaseImport();
       setImportPicking(false);
       setImportFailure({
         fileLabel: 'File picker',
@@ -757,16 +777,25 @@ export function McpPanel({
       });
       return;
     }
+    if (pendingImport.current !== request) return;
     if (picked === null) {
+      releaseImport();
       setImportPicking(false);
       return;
     }
     const fileLabel = picked.split(/[\\/]/).filter(Boolean).pop() ?? picked;
     try {
-      const preview = await previewOpencodeMcpImport(picked);
+      const preview = await previewOpencodeMcpImport(picked, workspacePath, sessionId);
+      if (pendingImport.current !== request) {
+        void cancelOpencodeMcpImport(preview.review_id).catch(() => {});
+        return;
+      }
+      request.reviewId = preview.review_id;
       setImportPicking(false);
       setImportPreview(preview);
     } catch (reason) {
+      if (pendingImport.current !== request) return;
+      releaseImport();
       setImportPicking(false);
       setImportFailure({ fileLabel, message: describeError(reason) });
     }
@@ -774,9 +803,14 @@ export function McpPanel({
 
   async function applyImport(names: string[]): Promise<string | null> {
     const target = importPreview;
-    if (target === null) return 'Choose an OpenCode config file to import.';
-    const message = await onApplyImport(target.path, names);
-    if (message === null) closeImport();
+    if (target === null || pendingImport.current?.reviewId !== target.review_id) {
+      return 'Choose an OpenCode config file to import.';
+    }
+    const message = await onApplyImport(target.review_id, names);
+    if (message === null && pendingImport.current?.reviewId === target.review_id) {
+      pendingImport.current = null;
+      closeImport();
+    }
     return message;
   }
 
@@ -906,6 +940,7 @@ export function McpPanel({
               <div className="settings-mcp-list">
                 {servers.map((server) => {
                   const pending = pendingToggle === server.name;
+                  const timeouts = mcpTimeoutSummary(server.timeout);
                   return (
                     <div
                       key={server.name}
@@ -930,6 +965,7 @@ export function McpPanel({
                         <div className="mcp-row-summary mono" title={server.summary}>
                           {server.summary}
                         </div>
+                        {timeouts && <div className="mcp-hint">{timeouts}</div>}
                         <div className="mcp-row-keys muted">
                           {server.transport === 'stdio' && server.env_keys.length > 0 && (
                             <span>
@@ -1043,6 +1079,7 @@ export function McpPanel({
               key={editing.mode === 'edit' ? `edit:${editing.name}` : 'add'}
               server={editing.mode === 'edit' ? editingRow : null}
               existing={servers}
+              timeoutDefaults={overview?.mcp_timeout_defaults}
               disabled={mutationBlocked}
               onCancel={() => setEditing(null)}
               onSave={handleSave}
@@ -1064,7 +1101,7 @@ export function McpPanel({
           )}
           {importPreview !== null && (
             <McpImportModal
-              key={importPreview.path}
+              key={importPreview.review_id}
               preview={importPreview}
               disabled={mutationBlocked}
               onCancel={closeImport}

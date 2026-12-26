@@ -10,7 +10,7 @@ use opencode_core::message::{Message, MessagePart, Role};
 use opencode_core::mode::AgentMode;
 use opencode_core::model::ModelSpec;
 use opencode_core::provider::ReasoningEffort;
-use opencode_integrations::mcp::{McpAuthState, McpProtocol};
+use opencode_integrations::mcp::{McpAuthState, McpProtocol, McpTimeouts};
 use opencode_storage::repository::SessionRecord;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -555,6 +555,9 @@ pub struct McpServerSettingDto {
     /// Configured preference. Unversioned registrations keep their original handshake.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<McpProtocol>,
+    /// Explicit phase overrides only. Empty inherits, null is malformed.
+    #[serde(default)]
+    pub timeout: Option<McpTimeouts>,
     /// `command args…` for stdio or the URL for HTTP servers (no secrets).
     pub summary: String,
     /// Whether the global config enables this server.
@@ -776,6 +779,9 @@ pub struct SettingsOverview {
     pub custom_agent_rows: Vec<CustomAgentRowDto>,
     /// The nine canonical permission actions in fixed order.
     pub permissions: Vec<PermissionSettingDto>,
+    /// Global defaults before per-server overrides. Empty means built-in.
+    #[serde(default)]
+    pub mcp_timeout_defaults: Option<McpTimeouts>,
     /// Global MCP servers sorted by name (read-only; env/headers never included).
     pub mcp_servers: Vec<McpServerSettingDto>,
     /// Custom slash commands (T79) from the project `.opencode/commands/` and
@@ -1213,6 +1219,9 @@ pub struct McpImportServerPreview {
     /// Validated preference only. Never expose raw, invalid config values.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<McpProtocol>,
+    /// Validated per-server timeout overrides included in the import.
+    #[serde(default, skip_serializing_if = "McpTimeouts::is_empty")]
+    pub timeout: McpTimeouts,
     /// Non-secret display line: `command args…` for local, sanitized URL for remote.
     pub summary: String,
     /// Sorted names of environment variables that would be imported — never values.
@@ -1233,6 +1242,8 @@ pub struct McpImportServerPreview {
 /// Secret-free preview of one OpenCode `opencode.json`/`.jsonc` MCP import.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpImportPreview {
+    /// Opaque, single-use identity for this window and display owner.
+    pub review_id: Uuid,
     /// Canonical absolute path of the regular file that was read.
     pub path: String,
     /// Basename of that file for compact display.

@@ -1,6 +1,7 @@
 import { memo, type ReactNode, type RefObject } from 'react';
 import { BellOff, CornerDownRight, Loader2, MessageSquare, MoreHorizontal, Pin } from 'lucide-react';
 import type { ContextMenuPoint } from '../lib/contextMenu';
+import { middleClose, type DismissRow } from '../lib/sessionTabs';
 import { pointFromElement } from '../lib/fieldEdit';
 import { SESSION_MENU_ID } from './SessionMenu';
 import type { SectionRowProps } from './TabSections';
@@ -9,10 +10,12 @@ export interface SidebarSessionActions {
   handlers: ReadonlyMap<string, SectionRowProps['handle']>;
   openMenu: (id: string, movable: boolean, anchor: HTMLElement, point?: ContextMenuPoint) => void;
   select: (id: string) => void;
+  dismiss?: DismissRow;
 }
 
 type Props = SectionRowProps['attributes'] & {
   identity: string;
+  createdAt: number;
   actions: RefObject<SidebarSessionActions | null>;
   id: string;
   path: string;
@@ -39,7 +42,7 @@ type Props = SectionRowProps['attributes'] & {
 // relative time and drag feedback. Event handlers read the current controls
 // only when invoked, even after a parent-only update.
 export const SidebarSession = memo(function SidebarSession({
-  identity, actions, id, path, title, detail, child, depth, active, loading, disabled,
+  identity, createdAt, actions, id, path, title, detail, child, depth, active, loading, disabled,
   menuOpen, pinned, movable, muted, unread, running, stopping, mark,
   'data-moving-pin': dragging, 'data-pin-drop': drop, ...section
 }: Props) {
@@ -87,6 +90,10 @@ export const SidebarSession = memo(function SidebarSession({
         }${running ? (stopping ? ' · Stopping…' : ' · Running') : ''} — ${detail}`}
         disabled={disabled}
         {...section}
+        {...middleClose(identity, disabled || child || dragging || menuOpen ? undefined : () => {
+          const current = actions.current;
+          if (current?.handlers.has(identity)) current.dismiss?.({ id, workspace: path, createdAt });
+        })}
         onClick={(event) => {
           const current = actions.current;
           const handle = current?.handlers.get(identity);

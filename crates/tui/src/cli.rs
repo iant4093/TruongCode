@@ -131,6 +131,7 @@ pub mod history;
 pub mod inventory;
 pub mod mcp_add;
 pub mod mcp_auth;
+mod mcp_timeout;
 mod model;
 pub mod search;
 pub mod secrets;
@@ -392,7 +393,17 @@ pub struct RunArgs {
     pub json: bool,
 }
 
-/// `opencode-rs sessions [--json] [--full] [--archived] [--search <query>] [--limit <n>]`.
+/// Session results can prioritize the most recently active conversations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SessionSort {
+    /// Most recently updated conversation first.
+    #[value(alias = "recent")]
+    Updated,
+    /// Title matches first, then number of hits. Requires --search.
+    Relevance,
+}
+
+/// List recent sessions, optionally filtered by text or date.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct SessionsArgs {
     /// Emit the session list as a JSON array.
@@ -407,6 +418,15 @@ pub struct SessionsArgs {
     /// Search session titles and transcripts (case-insensitive, at least 2 characters).
     #[arg(long, value_name = "QUERY")]
     pub search: Option<String>,
+    /// Earliest update (ISO date or timestamp, UTC by default). Search uses title creation and message times.
+    #[arg(long, value_name = "DATE")]
+    pub since: Option<String>,
+    /// Latest update or match, inclusive. A date includes the whole UTC day.
+    #[arg(long, value_name = "DATE")]
+    pub until: Option<String>,
+    /// Order by activity or relevance (defaults to relevance for search, updated for lists).
+    #[arg(long, value_enum)]
+    pub sort: Option<SessionSort>,
     /// Maximum number of sessions shown (search: default 50, max 100; plain list: all by default).
     #[arg(long, value_name = "N")]
     pub limit: Option<u32>,
@@ -558,7 +578,7 @@ pub struct McpLogoutArgs {
 pub enum McpCommand {
     /// Register a trusted global MCP server without connecting to it.
     Add(mcp_add::McpAddArgs),
-    /// List configured MCP servers, connecting enabled ones for live counts.
+    /// List trusted global servers and effective timeouts. Connect enabled servers for live counts.
     List(ListArgs),
     /// Sign in to a remote HTTP MCP server with OAuth 2.1 (authorization code + PKCE).
     Auth(McpAuthArgs),
@@ -1776,10 +1796,34 @@ fn print_json_listing(value: &impl Serialize) -> Result<i32, CliError> {
 }
 
 async fn sessions_command(args: SessionsArgs, workspace_only: bool) -> Result<i32, CliError> {
+    use opencode_storage::recall::RecallRange;
+
+    if args.sort == Some(SessionSort::Relevance) && args.search.is_none() {
+        return Err(CliError::Message(
+            "--sort relevance requires --search.".into(),
+        ));
+    }
+    let range = runtime::session_date_range(args.since.as_deref(), args.until.as_deref())
+        .map_err(|err| CliError::Message(err.to_string()))?;
+    let bounded = range != RecallRange::default();
     let workspace_root = runtime::current_workspace_root()?;
     let paths = runtime::config_paths(&workspace_root)?;
     let repository = SqliteRepository::open(runtime::database_path(&paths))?;
-    let sessions = if args.archived || workspace_only {
+    let archive = (args.archived || workspace_only).then_some(args.archived);
+    let mut sessions = if args.search.is_some() && bounded {
+        let workspace = archive.map(|_| normalize_path(&workspace_root));
+        repository
+            .search_session_rows_in_range(
+                workspace.as_deref(),
+                None,
+                range,
+                &std::sync::atomic::AtomicBool::new(false),
+            )?
+            .into_iter()
+            .filter(|(_, state)| archive.is_none_or(|wanted| state.unwrap_or(false) == wanted))
+            .map(|(row, _)| row)
+            .collect()
+    } else if archive.is_some() {
         let archives = repository.session_archives()?;
         let mut local =
             repository.list_sessions_for_workspace(&normalize_path(&workspace_root), None)?;
@@ -1799,7 +1843,11 @@ async fn sessions_command(args: SessionsArgs, workspace_only: bool) -> Result<i3
             &sessions,
             query,
             args.limit,
-            (args.archived || workspace_only).then_some(args.archived),
+            search::Filters {
+                archived: archive,
+                range,
+                sort: args.sort.unwrap_or(SessionSort::Relevance),
+            },
         )
         .map_err(CliError::Message)?;
         if args.json {
@@ -1821,6 +1869,7 @@ async fn sessions_command(args: SessionsArgs, workspace_only: bool) -> Result<i3
         return print_listing(|out| out.write_all(table.as_bytes()));
     }
 
+    sessions.retain(|session| range.contains(session.updated_at));
     let had_sessions = !sessions.is_empty();
     let sessions: Vec<SessionRecord> = match args.limit {
         Some(limit) => sessions
@@ -1840,6 +1889,8 @@ async fn sessions_command(args: SessionsArgs, workspace_only: bool) -> Result<i3
                     "No sessions shown (--limit {}).",
                     args.limit.unwrap_or_default()
                 )
+            } else if bounded {
+                writeln!(out, "No sessions were updated in this date range.")
             } else if args.archived {
                 writeln!(out, "No archived sessions in this workspace.")
             } else {
@@ -2678,9 +2729,8 @@ async fn mcp_command(args: McpArgs) -> Result<i32, CliError> {
 }
 
 async fn mcp_list_command(args: ListArgs) -> Result<i32, CliError> {
-    let workspace_root = runtime::current_workspace_root()?;
-    let paths = runtime::config_paths(&workspace_root)?;
-    let list = inventory::mcp_list(&paths).await?;
+    let paths = mcp_add::global_paths()?;
+    let list = mcp_timeout::report(&paths).await?;
     if args.json {
         println!("{}", serde_json::to_string(&list)?);
         return Ok(EXIT_SUCCESS);
@@ -2688,7 +2738,7 @@ async fn mcp_list_command(args: ListArgs) -> Result<i32, CliError> {
     if list.servers.is_empty() {
         println!(
             "No MCP servers configured in the global config ({}).",
-            paths.global_config.display()
+            display::label(&paths.global_config.to_string_lossy())
         );
         return Ok(EXIT_SUCCESS);
     }
@@ -2707,7 +2757,8 @@ async fn mcp_list_command(args: ListArgs) -> Result<i32, CliError> {
     let rows: Vec<Vec<String>> = list
         .servers
         .iter()
-        .map(|server| {
+        .map(|entry| {
+            let server = &entry.server;
             vec![
                 server.name.clone(),
                 server.transport.clone(),
@@ -2723,34 +2774,62 @@ async fn mcp_list_command(args: ListArgs) -> Result<i32, CliError> {
         })
         .collect();
     print!("{}", render_table(&headers, &rows));
+    let limits: Vec<Vec<String>> = list
+        .servers
+        .iter()
+        .map(|entry| {
+            let time = &entry.timeout_ms;
+            vec![
+                entry.server.name.clone(),
+                time.startup.to_string(),
+                time.catalog.to_string(),
+                time.execution.to_string(),
+            ]
+        })
+        .collect();
+    println!("\nTimeouts in milliseconds");
+    print!(
+        "{}",
+        render_table(&["NAME", "STARTUP", "CATALOG", "EXECUTION"], &limits)
+    );
     let errors: Vec<&inventory::McpServerRow> = list
         .servers
         .iter()
+        .map(|entry| &entry.server)
         .filter(|server| server.error.is_some())
         .collect();
     if !errors.is_empty() {
         println!("\nErrors:");
         for server in errors {
             if let Some(error) = &server.error {
-                println!("  {}: {error}", server.name);
+                println!(
+                    "  {}: {}",
+                    display::label(&server.name),
+                    display::label(error)
+                );
             }
         }
     }
     let auth_notes: Vec<&inventory::McpServerRow> = list
         .servers
         .iter()
+        .map(|entry| &entry.server)
         .filter(|server| server.auth.message.is_some())
         .collect();
     if !auth_notes.is_empty() {
         println!("\nAuth notes:");
         for server in auth_notes {
             if let Some(message) = &server.auth.message {
-                println!("  {}: {message}", server.name);
+                println!(
+                    "  {}: {}",
+                    display::label(&server.name),
+                    display::label(message)
+                );
             }
         }
     }
     println!(
-        "\n`mcp list` connects enabled servers (10s startup timeout each) to report live counts; disabled servers are never spawned. Sign in to a remote HTTP server with `opencode-rs mcp auth <server>` or sign out with `opencode-rs mcp logout <server>`; stored OAuth tokens are refreshed silently."
+        "\n`mcp list` connects enabled servers to report live counts. Disabled servers remain stopped. Sign in to a remote HTTP server with `opencode-rs mcp auth <server>` or sign out with `opencode-rs mcp logout <server>`. Stored OAuth tokens refresh silently."
     );
     io::stdout().flush()?;
     Ok(EXIT_SUCCESS)

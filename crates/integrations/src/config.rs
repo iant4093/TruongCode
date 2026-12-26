@@ -241,9 +241,9 @@ pub use model::{
     model_pricing_known, parse_model_catalog, resolve_model, ResolvedModel, BUNDLED_MODELS_TOML,
 };
 pub use opencode_import::{
-    load_opencode_mcp_import, parse_opencode_mcp_import, sanitize_url_for_display, strip_jsonc,
-    summarize_imported_server, ImportOutcome, ImportedMcpServer, LoadedOpenCodeImport,
-    OpenCodeImportError, OPENCODE_MCP_IMPORT_MAX_BYTES,
+    load_opencode_mcp_import, load_opencode_mcp_import_with_digest, parse_opencode_mcp_import,
+    sanitize_url_for_display, strip_jsonc, summarize_imported_server, ImportOutcome,
+    ImportedMcpServer, LoadedOpenCodeImport, OpenCodeImportError, OPENCODE_MCP_IMPORT_MAX_BYTES,
 };
 pub use paths::{ConfigPaths, APP_DIR};
 pub use prompt::{

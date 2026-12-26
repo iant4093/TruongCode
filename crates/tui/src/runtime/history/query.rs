@@ -1,6 +1,25 @@
 //! Bounded search expressions over already-redacted text. Never pass a
 //! model-supplied expression to SQLite or include it in a diagnostic.
 use opencode_core::ToolError;
+use opencode_storage::recall::RecallRange;
+use serde::Deserialize;
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Matching {
+    #[default]
+    All,
+    Any,
+    Literal,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Sort {
+    #[default]
+    Relevance,
+    Recent,
+}
 
 const MAX_TERMS: usize = 16;
 
@@ -20,6 +39,8 @@ struct Clause {
 pub(super) struct Query {
     terms: Vec<Term>,
     alternatives: Vec<Clause>,
+    pub range: RecallRange,
+    pub sort: Sort,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -33,15 +54,58 @@ fn invalid() -> ToolError {
 }
 
 impl Query {
-    pub fn parse(mut input: &str) -> Result<Self, ToolError> {
+    pub fn search(
+        input: &str,
+        matching: Matching,
+        sort: Sort,
+        range: RecallRange,
+    ) -> Result<Self, ToolError> {
+        let mut query = match matching {
+            Matching::All => Self::terms(input, true)?,
+            Matching::Any => Self::parse(input)?,
+            Matching::Literal => {
+                if input.is_empty() {
+                    return Err(invalid());
+                }
+                Self {
+                    terms: vec![Term {
+                        text: input.to_lowercase(),
+                        prefix: false,
+                    }],
+                    alternatives: vec![Clause {
+                        required: 1,
+                        excluded: 0,
+                    }],
+                    ..Self::default()
+                }
+            }
+        };
+        query.range = range;
+        query.sort = sort;
+        Ok(query)
+    }
+
+    /// Preserve coverage-and-rarity search when the caller selects any term.
+    pub fn parse(input: &str) -> Result<Self, ToolError> {
+        Self::terms(input, false)
+    }
+
+    fn terms(mut input: &str, all: bool) -> Result<Self, ToolError> {
         let mut query = Self::default();
         let mut clause = Clause::default();
         let mut operator = None;
         let mut count = 0;
         while !input.is_empty() {
             let quoted = input.starts_with('"');
+            let mut quoted_prefix = false;
             let word = if let Some(rest) = input.strip_prefix('"') {
                 let (value, tail) = rest.split_once('"').ok_or_else(invalid)?;
+                let tail = if let Some(rest) = tail.strip_prefix('*') {
+                    quoted_prefix = true;
+                    rest
+                } else {
+                    tail
+                };
                 if !tail.is_empty() && !tail.starts_with(char::is_whitespace) {
                     return Err(invalid());
                 }
@@ -75,7 +139,7 @@ impl Query {
             }
             let term = Term {
                 text: word.to_lowercase(),
-                prefix,
+                prefix: prefix || quoted_prefix,
             };
             let index = match query.terms.iter().position(|other| other == &term) {
                 Some(index) => index,
@@ -84,9 +148,9 @@ impl Query {
                     query.terms.len() - 1
                 }
             };
-            // Whitespace and OR start another alternative. AND and NOT
-            // constrain one title or visible message part at a time.
-            if matches!(operator, None | Some("OR")) && clause.required != 0 {
+            // Each alternative must match a single visible part or title.
+            // Never satisfy a conjunction with words from different chats.
+            if (operator == Some("OR") || (!all && operator.is_none())) && clause.required != 0 {
                 query.alternatives.push(std::mem::take(&mut clause));
             }
             if operator.take() == Some("NOT") {

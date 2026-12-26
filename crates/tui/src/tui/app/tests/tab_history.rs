@@ -16,6 +16,115 @@ async fn palette(host: &mut Host, query: &str) {
 }
 
 #[tokio::test]
+async fn prompt_history_at_capacity_preserves_turns_from_another_terminal() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut first = test_host(&fixture).await;
+    let session = first.session_id;
+    first.rename_session(session, "shared fixture".into());
+    let mut second = test_host(&fixture).await;
+    second.load_session(session).await;
+    assert_eq!(second.session_id, session);
+    for i in 0..50 {
+        first.state.composer.record_prompt(&format!("first {i}"));
+        second.state.composer.record_prompt(&format!("second {i}"));
+    }
+    // Both terminals loaded the same chat before either submitted a turn.
+    // Trimming a local recall list may never rewrite another writer's rows.
+    for text in ["first one", "first two"] {
+        submit_draft(&mut first, text).await;
+        next_turn(&mut first).await;
+    }
+    submit_draft(&mut second, "second one").await;
+    next_turn(&mut second).await;
+    for (host, latest) in [(&mut first, "first two"), (&mut second, "second one")] {
+        let rows = host.runtime.repository.load_messages(session).unwrap();
+        let sent: Vec<_> = rows.iter().filter(|m| m.role == Role::User).collect();
+        assert_eq!(sent.len(), 3);
+        for (row, expected) in sent.iter().zip(["first one", "first two", "second one"]) {
+            assert_eq!(row.parts, [MessagePart::text(expected)]);
+        }
+        host.state.composer.record_prompt("hidden tui-test-key");
+        assert_eq!(host.state.composer.history().len(), 50);
+        host.handle_terminal_event(Event::Key(KeyEvent::new(
+            KeyCode::Up,
+            KeyModifiers::CONTROL,
+        )))
+        .await;
+        assert_eq!(host.state.composer.text(), latest);
+    }
+    assert_eq!(endpoint.turn_requests().len(), 3);
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn prompt_history_eviction_across_tab_switches_keeps_drafts_and_guards_unseen_rows() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    let first = host.session_id;
+    host.state.composer.set_text("unfinished α");
+    host.state.composer.move_left();
+    let cursor = host.state.composer.cursor();
+    host_key(&mut host, KeyCode::Up, KeyModifiers::CONTROL).await;
+    assert!(!host.state.picker_barrier);
+    host.state.composer.record_prompt("oldest");
+    host_key(&mut host, KeyCode::Up, KeyModifiers::CONTROL).await;
+    assert_eq!(host.state.composer.text(), "oldest");
+    assert!(host.awaiting_confirmation_frame());
+    draw(&mut host, 18, 6);
+    for (key, modifiers) in [
+        (KeyCode::Enter, KeyModifiers::NONE),
+        (KeyCode::F(8), KeyModifiers::NONE),
+        (KeyCode::Char('q'), KeyModifiers::CONTROL),
+        (KeyCode::Char('s'), KeyModifiers::CONTROL),
+        (KeyCode::Tab, KeyModifiers::NONE),
+    ] {
+        assert!(host
+            .state
+            .handle_key(KeyEvent::new(key, modifiers), Instant::now())
+            .is_empty());
+        assert_eq!(host.state.composer.text(), "oldest");
+    }
+
+    // An automatic follow-up can advance the in-memory cap while a row
+    // is displayed. A fork seed or unsafe command must still be skipped.
+    host.state.composer.inherit_prompt("foreign seed");
+    host.state.composer.record_prompt("/undo");
+    for i in 0..48 {
+        host.state.composer.record_prompt(&format!("queued {i}"));
+    }
+    assert_eq!(host.state.composer.history().len(), 50);
+    host_key(&mut host, KeyCode::Down, KeyModifiers::CONTROL).await;
+    assert_eq!(host.state.composer.text(), "queued 0");
+    assert!(draw(&mut host, 106, 26).contains("queued 0"));
+    assert!(!host.state.picker_barrier);
+    let second = new_tab(&mut host).await;
+    host.state.composer.record_prompt("other tab");
+    host_key(&mut host, KeyCode::Up, KeyModifiers::CONTROL).await;
+    assert_eq!(host.state.composer.text(), "other tab");
+    history(&mut host, false).await;
+    assert_eq!(host.session_id, first);
+    assert_eq!(host.state.composer.text(), "queued 0");
+    for i in 1..48 {
+        host_key(&mut host, KeyCode::Down, KeyModifiers::CONTROL).await;
+        assert_eq!(host.state.composer.text(), format!("queued {i}"));
+    }
+    host_key(&mut host, KeyCode::Down, KeyModifiers::CONTROL).await;
+    assert_eq!(host.state.composer.text(), "unfinished α");
+    assert_eq!(host.state.composer.cursor(), cursor);
+    assert!(host.state.picker_barrier);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(!host.state.busy);
+    assert_eq!(host.state.composer.text(), "unfinished α");
+    history(&mut host, true).await;
+    assert_eq!(host.session_id, second);
+    assert_eq!(host.state.composer.text(), "other tab");
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
 async fn tab_history_uses_focus_order_and_only_a_new_visit_discards_forward() {
     let provider = MockAnthropic::start().await;
     let f = TuiFixture::new(&provider.base_url);

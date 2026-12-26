@@ -64,7 +64,7 @@ use opencode_integrations::config::{
     apply_websearch_provider, catalog_for, delete_custom_agent as delete_custom_agent_file,
     delete_custom_skill as delete_custom_skill_file, load_config, load_custom_agent_manager,
     load_custom_agents, load_custom_commands, load_custom_skill_manager, load_model_catalog,
-    load_opencode_mcp_import, read_websearch_provider, save_custom_agent as save_custom_agent_file,
+    read_websearch_provider, save_custom_agent as save_custom_agent_file,
     save_custom_command as save_custom_command_file, save_custom_skill as save_custom_skill_file,
     validate_command_agent, validate_command_model, ConfigError, ConfigPaths, ConfigScope,
     CustomAgentDefinition, CustomAgentInput, CustomAgentToolPolicy, CustomCommandInput,
@@ -115,6 +115,7 @@ pub(crate) mod steering;
 pub use draft_picks::DraftSelection;
 pub(crate) mod local_context;
 pub(crate) mod mcp_apps;
+pub(crate) mod mcp_import;
 pub(crate) mod mention_context;
 pub(crate) mod model_setup;
 mod move_review;
@@ -142,18 +143,14 @@ use crate::dto::{
     ComposerMcpPromptArgument, ComposerMenu, ComposerSkill, ContextPolicyDto, CustomAgentInputDto,
     CustomAgentSettingDto, CustomCommandInputDto, CustomSkillInputDto, EnvSecretDto,
     EnvSecretInputDto, EnvSecretsOverview, HomeOverview, HomeSessionDto, McpAuthStatusDto,
-    McpImportApplyResult, McpImportPreview, McpPromptMessageDto, McpPromptResultDto, MessageDto,
-    ModelDto, MoveTargetGroup, MoveTargetKind, MoveTargetLocation, MoveTargets, ProjectDto,
-    ReasoningVariantDto, SendPromptResult, SessionDetail, SessionDto, SessionExport,
-    SettingsOverview, SteerPromptResult, UndoResult, WebsearchTestHitDto, WebsearchTestResultDto,
-    WorkspaceSnapshot,
+    McpPromptMessageDto, McpPromptResultDto, MessageDto, ModelDto, MoveTargetGroup, MoveTargetKind,
+    MoveTargetLocation, MoveTargets, ProjectDto, ReasoningVariantDto, SendPromptResult,
+    SessionDetail, SessionDto, SessionExport, SettingsOverview, SteerPromptResult, UndoResult,
+    WebsearchTestHitDto, WebsearchTestResultDto, WorkspaceSnapshot,
 };
 use crate::export_file::write_session_export_file;
 use crate::mcp_auth::{McpAuthChangedEvent, McpAuthEventSink};
 use crate::mcp_auth::{McpCatalogChangedEvent, McpCatalogEventKind};
-use crate::mcp_import::{
-    build_mcp_import_preview, imported_server_to_input, select_import_servers,
-};
 use crate::questions::{
     parse_question_id, PendingQuestion, QuestionAnswerInput, QuestionBroker, QuestionError,
     QuestionResolved,
@@ -163,12 +160,11 @@ use crate::secret_requests::{
     SecretRequestResolved,
 };
 use crate::settings::{
-    apply_auto_resume, apply_general_model, apply_imported_mcp_server, apply_mcp_server,
-    apply_subagent_model, apply_title_model, attach_custom_agents, auto_resume_setting,
-    build_settings_overview, custom_agent_rows, custom_command_settings, custom_skill_rows,
-    general_model_setting, mcp_server_settings, remove_mcp_server, set_mcp_server_enabled,
-    subagent_model_setting, title_model_setting, validate_general_model, validate_subagent_model,
-    LocalFeature, McpServerInput,
+    apply_auto_resume, apply_general_model, apply_mcp_server, apply_subagent_model,
+    apply_title_model, attach_custom_agents, auto_resume_setting, build_settings_overview,
+    custom_agent_rows, custom_command_settings, custom_skill_rows, general_model_setting,
+    remove_mcp_server, set_mcp_server_enabled, subagent_model_setting, title_model_setting,
+    validate_general_model, validate_subagent_model, LocalFeature, McpServerInput,
 };
 use crate::setup::{
     apply_onboarding_config, build_setup_info, persist_default_model, prepare_custom_provider,
@@ -767,6 +763,7 @@ struct Inner {
     request_draft: std::sync::Weak<request_draft::Owner>,
     mcp_preview: Option<mcp_apps::Lease>,
     settings_import: opencode_settings::Slot,
+    mcp_import_review: Option<mcp_import::Review>,
     permission_review: Option<permission_settings::Review>,
     project_approvals: project_approvals::Slot,
     pending_import: Option<session_imports::Review>,
@@ -905,6 +902,7 @@ impl Inner {
             request_draft: std::sync::Weak::new(),
             mcp_preview: None,
             settings_import: Default::default(),
+            mcp_import_review: None,
             permission_review: None,
             project_approvals: Default::default(),
             pending_import: None,
@@ -989,6 +987,13 @@ impl Inner {
     /// change to `running`, `pending_turns`, `pending_new_session` or `session`.
     fn sync_running_summary(&mut self) {
         self.revoke_stale_turn_redo();
+        if self
+            .mcp_import_review
+            .as_ref()
+            .is_some_and(|review| !review.current(self))
+        {
+            self.mcp_import_review = None;
+        }
         if self
             .fork_review
             .as_ref()
@@ -7799,100 +7804,6 @@ impl AppRuntime {
         let name = name.trim().to_owned();
         self.mutate_mcp_config(|table| set_mcp_server_enabled(table, &name, enabled))
             .await
-    }
-
-    /// Preview an explicitly chosen OpenCode `opencode.json` / `.jsonc` MCP
-    /// import (T29) without writing anything.
-    ///
-    /// Read-only and secret-free: the file at `path` (absolute, regular file,
-    /// ≤2 MiB, JSON or JSONC) is read once, current `mcp.servers` and legacy V1
-    /// entries are mapped to TruongCode MCP configs, and the returned
-    /// [`McpImportPreview`] carries only env/header **key names**, non-secret
-    /// command/args or a display-sanitized URL, enabled/importable flags,
-    /// per-server notices and a `replaces_existing` hint. Env/header values are
-    /// never copied into the DTO. No file is auto-discovered: only this
-    /// explicit path is read, so a project-local `opencode.json` is never
-    /// touched unless the user picks it.
-    ///
-    /// Preview is allowed while a turn is running (it changes nothing); a
-    /// runtime that is not ready reports the usual unavailable error.
-    pub async fn preview_opencode_mcp_import(
-        &self,
-        path: &str,
-    ) -> Result<McpImportPreview, String> {
-        let runtime = {
-            let state = self.inner.lock().await;
-            match &state.runtime {
-                Some(runtime) => Arc::clone(runtime),
-                None => return Err(state.unavailable_error()),
-            }
-        };
-        let loaded = load_opencode_mcp_import(path).map_err(|error| error.to_string())?;
-        let raw = read_global_config(&runtime.loaded.paths.global_config)?;
-        let existing: BTreeSet<String> = mcp_server_settings(&raw)
-            .into_iter()
-            .map(|server| server.name)
-            .collect();
-        Ok(build_mcp_import_preview(&loaded, &existing))
-    }
-
-    /// Apply a reviewed OpenCode MCP import (T29) to the **global** config.
-    ///
-    /// The file at `path` is read and parsed again (never trusting a stale
-    /// preview), and every selected name must exist in that file and be
-    /// importable; otherwise the whole call rejects and nothing is written.
-    /// Selected servers are validated with the same rules as the add/edit form
-    /// and written via [`apply_imported_mcp_server`] — an existing server with
-    /// the same name is replaced wholesale (its stale env/header keys are not
-    /// kept), every other server and every unrelated global-config key are
-    /// preserved, and project `opencode.toml` is never touched. The change goes
-    /// through the shared guarded live-config path: a running turn is refused
-    /// cleanly, MCP servers are rebuilt/reconnected for the same
-    /// workspace/model/mode/session, and a failed rebuild restores the previous
-    /// config text and keeps the old runtime. Returns the imported/replaced
-    /// names; the frontend refreshes the overview with `get_settings_overview`.
-    pub async fn apply_opencode_mcp_import(
-        &self,
-        path: &str,
-        names: &[String],
-    ) -> Result<McpImportApplyResult, String> {
-        let loaded = load_opencode_mcp_import(path).map_err(|error| error.to_string())?;
-        let selected = select_import_servers(&loaded.outcome, names)?;
-        let inputs: Vec<McpServerInput> = selected
-            .iter()
-            .map(|server| imported_server_to_input(server))
-            .collect();
-        let imported: Vec<String> = inputs.iter().map(|input| input.name.clone()).collect();
-        let replaced: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-        self.mutate_mcp_config(|table| {
-            let mut replaced_names: Vec<String> = Vec::new();
-            for input in &inputs {
-                if apply_imported_mcp_server(table, input)? {
-                    replaced_names.push(input.name.clone());
-                }
-            }
-            match replaced.lock() {
-                Ok(mut guard) => *guard = replaced_names,
-                Err(poisoned) => *poisoned.into_inner() = replaced_names,
-            }
-            Ok(true)
-        })
-        .await?;
-        let replaced = match replaced.into_inner() {
-            Ok(names) => names,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        // T67: an import that replaces a server with a stdio entry or an
-        // explicit `oauth = false` makes stored OAuth credentials unusable —
-        // delete them like the add/edit form does.
-        for input in &inputs {
-            let forget_tokens = input.oauth.as_ref().is_some_and(|oauth| oauth.disabled)
-                || input.transport.trim().eq_ignore_ascii_case("stdio");
-            if forget_tokens {
-                self.forget_mcp_auth(input.name.trim()).await;
-            }
-        }
-        Ok(McpImportApplyResult { imported, replaced })
     }
 
     /// Change the reasoning-effort variant for the active model (T6.1).

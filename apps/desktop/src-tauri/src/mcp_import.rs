@@ -30,6 +30,7 @@ use crate::settings::{McpKeyValueInput, McpOAuthInput, McpServerInput};
 /// Build the secret-free review DTO from a parsed import plus the existing
 /// global server names (for the `replaces_existing` warning).
 pub fn build_mcp_import_preview(
+    review_id: uuid::Uuid,
     loaded: &LoadedOpenCodeImport,
     existing: &BTreeSet<String>,
 ) -> McpImportPreview {
@@ -58,6 +59,7 @@ pub fn build_mcp_import_preview(
             McpImportServerPreview {
                 name: server.name.clone(),
                 protocol: server.config.protocol,
+                timeout: server.config.timeout,
                 kind: kind.to_owned(),
                 summary: summarize_imported_server(server),
                 env_keys,
@@ -70,6 +72,7 @@ pub fn build_mcp_import_preview(
         })
         .collect();
     McpImportPreview {
+        review_id,
         path: loaded.path.display().to_string(),
         file_name,
         servers,
@@ -94,15 +97,14 @@ pub fn select_import_servers<'a>(
         if name.is_empty() {
             return Err("Select at least one MCP server to import.".to_owned());
         }
+        if name != raw {
+            return Err("Select the exact names from the MCP review.".to_owned());
+        }
         if !seen.insert(name) {
-            return Err(format!(
-                "MCP server `{name}` is selected more than once; preview the file again."
-            ));
+            return Err("An MCP server is selected more than once. Review the file again.".into());
         }
         let Some(server) = outcome.servers.iter().find(|server| server.name == name) else {
-            return Err(format!(
-                "MCP server `{name}` is not in this file any more; preview it again."
-            ));
+            return Err("A selected MCP server is not in this file. Review the file again.".into());
         };
         if !server.importable {
             let reason = server
@@ -167,6 +169,7 @@ pub fn imported_server_to_input(server: &ImportedMcpServer) -> McpServerInput {
     McpServerInput {
         name: server.name.clone(),
         protocol: server.config.protocol,
+        timeout: Some(server.config.timeout),
         original_name: None,
         transport: transport.to_owned(),
         command: server.config.command.clone().unwrap_or_default(),
@@ -193,6 +196,58 @@ mod tests {
     }
 
     #[test]
+    fn reviewed_timeouts_are_private_on_error_and_written_only_to_selected_servers() {
+        let loaded = LoadedOpenCodeImport {
+            path: std::path::PathBuf::from("opencode.json"),
+            outcome: parse_opencode_mcp_import(
+                r#"{"experimental":{"mcp_timeout":30},"mcp":{
+                    "timeout":{"startup":10,"catalog":20,"secret-key":"secret-value"},
+                    "servers":{
+                        "bad":{"type":"local","command":["bad"],"timeout":{"startup":"secret-entry"}},
+                        "keep":{"type":"local","command":["skip"],"timeout":100},
+                        "pick":{"type":"local","command":["selected"],"timeout":{"catalog":21},"disabled":true}
+                    }
+                }}"#,
+            )
+            .unwrap(),
+        };
+        let preview = build_mcp_import_preview(uuid::Uuid::new_v4(), &loaded, &existing(&["keep"]));
+        let wire = serde_json::to_value(&preview).unwrap();
+        assert!(!wire.to_string().contains("secret"));
+        let selected = &wire["servers"][2];
+        assert_eq!(selected["name"], "pick");
+        assert_eq!(
+            selected["timeout"],
+            serde_json::json!({"startup":10,"catalog":21,"execution":30})
+        );
+        assert_eq!(wire["servers"][0]["importable"], false);
+        let error =
+            select_import_servers(&loaded.outcome, &["pick".into(), "bad".into()]).unwrap_err();
+        assert!(error.contains("Invalid `timeout`"));
+        assert!(!error.contains("secret"));
+
+        let mut settings: toml::Table =
+            "[mcp.timeout]\nstartup = 45\n[mcp.servers.keep]\ncommand = 'existing'\n"
+                .parse()
+                .unwrap();
+        let before = settings.clone();
+        let rows = select_import_servers(&loaded.outcome, &["pick".into()]).unwrap();
+        assert_eq!(rows.len(), 1);
+        let input = imported_server_to_input(rows[0]);
+        assert!(!crate::settings::apply_imported_mcp_server(&mut settings, &input).unwrap());
+        let mcp = &settings["mcp"];
+        assert_eq!(mcp["timeout"], before["mcp"]["timeout"]);
+        assert_eq!(mcp["servers"]["keep"], before["mcp"]["servers"]["keep"]);
+        assert_eq!(mcp["servers"].as_table().unwrap().len(), 2);
+        let picked = &mcp["servers"]["pick"];
+        assert_eq!(picked["enabled"].as_bool(), Some(false));
+        assert_eq!(
+            serde_json::to_value(&picked["timeout"]).unwrap(),
+            selected["timeout"]
+        );
+    }
+
+    #[test]
     fn preview_dto_exposes_key_names_counts_sanitized_urls_and_never_values() {
         let outcome = parse_opencode_mcp_import(
             r#"{"mcp":{"servers":{
@@ -207,7 +262,11 @@ mod tests {
             path: std::path::PathBuf::from("/tmp/opencode.json"),
             outcome,
         };
-        let preview = build_mcp_import_preview(&loaded, &existing(&["local", "other"]));
+        let preview = build_mcp_import_preview(
+            uuid::Uuid::new_v4(),
+            &loaded,
+            &existing(&["local", "other"]),
+        );
         assert_eq!(preview.path, "/tmp/opencode.json");
         assert_eq!(preview.file_name, "opencode.json");
         let names: Vec<&str> = preview.servers.iter().map(|s| s.name.as_str()).collect();
@@ -265,6 +324,7 @@ mod tests {
         assert!(none.contains("Select at least one MCP server"), "{none}");
         let blank = select_import_servers(&outcome, &["  ".to_owned()]).expect_err("blank");
         assert!(blank.contains("Select at least one MCP server"), "{blank}");
+        assert!(select_import_servers(&outcome, &[" ok ".to_owned()]).is_err());
         let unknown = select_import_servers(&outcome, &["ghost".to_owned()]).expect_err("unknown");
         assert!(unknown.contains("not in this file"), "{unknown}");
         let duplicate =

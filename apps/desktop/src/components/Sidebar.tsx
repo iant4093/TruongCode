@@ -64,6 +64,7 @@ import { pinActivity } from '../lib/pinActivity';
 import { pinLayout, type PinGesture } from '../lib/pinOrder';
 import { usePinDrag } from './PinDrag';
 import { closedSearchTrigger, type ShowClosedSearch } from '../lib/closedTabs';
+import { middleClose, type DismissRow } from '../lib/sessionTabs';
 import { layoutSessions, sessionTitle } from '../lib/sessions';
 import {
   buildSidebarModel,
@@ -163,6 +164,7 @@ function SidebarImpl({
   allSessions,
   /** T66: the bare new-thread draft row was clicked. */
   onOpenNewThreadDraft,
+  onDismissRow,
   newThreadDraft = null,
   scope = 'current',
   projects = [],
@@ -224,6 +226,7 @@ function SidebarImpl({
   allSessions?: readonly SessionDto[];
   /** T66: click on the bare new-thread draft row. */
   onOpenNewThreadDraft?: () => void;
+  onDismissRow?: DismissRow;
   /**
    * T71: the started ephemeral new-thread draft, or null when the New session
    * composer is untouched. Shown as one draft row in the rail and Inbox.
@@ -722,9 +725,12 @@ function SidebarImpl({
   // A replaced chat (including a reused UUID) gets a different row identity.
   const rowActions = useRef<SidebarSessionActions | null>(null);
   const rowHandlers = new Map<string, SectionRowProps['handle']>();
+  const dismissRow = !ready || pending || locked || projectMenuOpen || sessionMenuId ||
+    tabSections?.selection ? undefined : onDismissRow;
   useLayoutEffect(() => {
     rowActions.current = {
       handlers: rowHandlers,
+      dismiss: dismissRow,
       select: (id) => {
         onClosePreview?.();
         onSelectSession(id);
@@ -761,6 +767,7 @@ function SidebarImpl({
       <SidebarSession
         key={identity}
         identity={identity}
+        createdAt={created_at}
         actions={rowActions}
         id={id}
         path={path}
@@ -820,6 +827,8 @@ function SidebarImpl({
           data-draft-key="new"
           title={`${presentation.title}${detailText}${flagsText} — New thread draft${projectText} · click to open the draft`}
           disabled={!ready || pending || locked}
+          {...middleClose(workspacePath, resolvedNewThreadDraft.active && dismissRow
+            ? () => dismissRow({ id: null, workspace: workspacePath }) : undefined)}
           onClick={() => {
             onClosePreview?.();
             (onOpenNewThreadDraft ?? onNewSession)();
@@ -1003,6 +1012,7 @@ function SidebarImpl({
             overviewTruncated={overviewMayBeTruncated(overview)}
             onSelectSession={onSelectSession}
             onOpenNewThreadDraft={onOpenNewThreadDraft ?? onNewSession}
+            onDismissRow={dismissRow}
             onOpenSessionMenu={onOpenSessionMenu}
             onRetryOverview={onRetryOverview}
             collapsedGroups={effectiveCollapse.inbox}

@@ -144,6 +144,115 @@ async function writeDraft() {
   });
 }
 
+describe('Middle click in the sidebar', () => {
+  const row = (target: typeof first) =>
+    document.querySelector<HTMLElement>('.session-row[data-session-id="' + target.sessionId + '"]');
+  const middle = async (node: HTMLElement) => {
+    for (const type of ['mousedown', 'auxclick']) {
+      const event = new MouseEvent(type, { bubbles: true, cancelable: true, button: 1, detail: 1 });
+      await act(async () => { node.dispatchEvent(event); });
+      expect(event.defaultPrevented).toBe(true);
+    }
+    await settle();
+  };
+  const hidden = () => JSON.parse(localStorage.getItem(SESSION_STATE_STORAGE_KEY) ?? '{}').hidden ?? [];
+
+  it('closes the open view first without losing draft text, hiding the row or switching sessions', async () => {
+    await mount([first, second]);
+    await writeDraft();
+    await middle(row(second)!);
+    expect(names()).toEqual([first.id]);
+    expect(row(second)).not.toBeNull();
+    expect(hidden()).toEqual([]);
+    expect(composer().value).toBe('Keep my draft');
+    expect(switchCalls()).toEqual([]);
+    expect(invoke.mock.calls.some(([name]) => name === 'set_session_archived')).toBe(false);
+  });
+
+  it('honors the active tab editor guard, then selects the same neighbor as the close button', async () => {
+    await mount([first, second]);
+    const editor = document.createElement('textarea');
+    editor.setAttribute('data-source-editor', '');
+    host.append(editor);
+    await middle(row(first)!);
+    expect(names()).toEqual([first.id, second.id]);
+    expect(host.textContent).toContain('Save or cancel the comment first');
+    expect(switchCalls()).toEqual([]);
+    editor.remove();
+    await middle(row(first)!);
+    expect(names()).toEqual([second.id]);
+    expect(switchCalls()).toEqual([['load_session', { sessionId: second.sessionId }]]);
+    expect(hidden()).toEqual([]);
+  });
+
+  it('does not hide a running worker family when it has no open tab', async () => {
+    const previous = invoke.getMockImplementation()!;
+    const child = { ...sessions[2]!, parent_id: second.sessionId };
+    invoke.mockImplementation((name, args) => name === 'bootstrap'
+      ? Promise.resolve(snapshot({ workspace_path: workspace, sessions: [sessions[0]!, sessions[1]!, child],
+          session: sessions[0]!, running_session_ids: [child.id], running_session_id: child.id,
+          busy: true, messages: [userMessage(MESSAGE_ID, 'Draft', NOW, first.sessionId)] }))
+      : previous(name, args));
+    await mount([first]);
+    await middle(row(second)!);
+    expect(row(second)).not.toBeNull();
+    expect(hidden()).toEqual([]);
+    expect(switchCalls()).toEqual([]);
+  });
+
+  it('refuses an ambiguous background duplicate and a failed persistence write without changing the view', async () => {
+    await mount([first, second, duplicate]);
+    await middle(row(second)!);
+    expect(names()).toEqual([first.id, second.id, duplicate.id]);
+    const write = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, name, value) {
+      if (name === SESSION_STATE_STORAGE_KEY) throw new Error('Full disk');
+      write.call(this, name, value);
+    });
+    await middle(row(tabs[2]!)!);
+    expect(row(tabs[2]!)).not.toBeNull();
+    expect(host.textContent).toContain('Could not update hidden sessions.');
+    expect(hidden()).toEqual([]);
+    expect(switchCalls()).toEqual([]);
+  });
+
+  it('hides a closed session locally, provides Undo, and leaves newer storage untouched', async () => {
+    await mount([first]);
+    await middle(row(second)!);
+    expect(row(second)).toBeNull();
+    expect(hidden()).toEqual([second.sessionId]);
+    const undo = host.querySelector<HTMLButtonElement>('[aria-label="Undo hiding session"]')!;
+    expect(undo.parentElement!.textContent).toContain('Show hidden');
+    await click(undo);
+    expect(row(second)).not.toBeNull();
+    expect(hidden()).toEqual([]);
+    localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ hidden: [tabs[2]!.sessionId] }));
+    await middle(row(second)!);
+    expect(row(second)).not.toBeNull();
+    expect(hidden()).toEqual([tabs[2]!.sessionId]);
+    expect(switchCalls()).toEqual([]);
+    expect(invoke.mock.calls.some(([name]) => name === 'set_session_archived')).toBe(false);
+  });
+
+  it('parks the displayed draft on Home and restores the same unsent text without creating a session', async () => {
+    const previous = invoke.getMockImplementation()!;
+    invoke.mockImplementation((name, args) => name === 'bootstrap'
+      ? Promise.resolve(snapshot({ workspace_path: workspace, sessions, session: null, messages: [] }))
+      : previous(name, args));
+    await mount([]);
+    await writeDraft();
+    const draft = () => host.querySelector<HTMLButtonElement>('[data-testid=sidebar-new-thread-draft-row]')!;
+    expect(draft().getAttribute('aria-current')).toBe('true');
+    await middle(draft());
+    expect(draft().hasAttribute('aria-current')).toBe(false);
+    await click(draft());
+    expect(draft().getAttribute('aria-current')).toBe('true');
+    expect(composer().value).toBe('Keep my draft');
+    expect(switchCalls()).toEqual([]);
+    expect(hidden()).toEqual([]);
+  });
+});
+
 function deferredReply() {
   let resolve!: (rows: unknown) => void;
   const promise = new Promise<unknown>((done) => { resolve = done; });

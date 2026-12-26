@@ -871,6 +871,7 @@ pub struct AgentRunner {
     pub(super) checkpoint_workers: Option<Arc<SubagentTool>>,
     nested_explore_steps: u32,
     pub(super) reserve_final_step: bool,
+    pub(super) recover_empty_answer: bool,
     pub(super) explore_budget: Option<Arc<super::delegation::ExploreBudget>>,
 }
 
@@ -1362,6 +1363,7 @@ impl AgentRunner {
             checkpoint_workers,
             nested_explore_steps: 0,
             reserve_final_step: false,
+            recover_empty_answer: true,
             explore_budget: None,
         }
     }
@@ -1956,6 +1958,9 @@ impl AgentRunner {
         // Discard only the rejected batch on the outbound view. A subsequent
         // tool step can still use fresh reasoning from the repaired request.
         let mut rejected_replay = HashSet::new();
+        // A goal or unattended worker has its own completion and billing
+        // policy. Only a direct prompt can ask for a missing answer.
+        let recover_empty = self.recover_empty_answer && prompt.is_some() && goal.is_none();
         let mut continuation = Continuation::default();
 
         loop {
@@ -2450,7 +2455,7 @@ impl AgentRunner {
                         usage,
                         cost_usd,
                     });
-                    last_assistant = Some(assistant.clone());
+                    let finished = last_assistant.insert(assistant.clone());
                     history.push(assistant);
                     if usage.input_tokens != 0
                         || usage.cache_read_tokens != 0
@@ -2484,12 +2489,12 @@ impl AgentRunner {
                             last_assistant.as_ref(),
                         ));
                     }
-                    let fragment = if finish == Finish::Length && calls.is_empty() {
-                        last_assistant.as_ref().and_then(message_text)
-                    } else {
-                        None
-                    };
-                    match continuation.next(finish, !calls.is_empty(), fragment) {
+                    match continuation.next(
+                        finish,
+                        !calls.is_empty(),
+                        &finished.parts,
+                        recover_empty,
+                    ) {
                         Err(error) => return Err(self.abort_turn(steps, error)),
                         Ok(Some(instruction)) => {
                             // At the budget boundary the loop will finish with

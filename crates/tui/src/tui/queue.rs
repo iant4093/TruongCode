@@ -312,12 +312,14 @@ impl AppState {
                     }
                     return;
                 }
-                if let Some(draft) = self.followups.remove(session, row.unwrap_or_default()) {
+                if let Some((draft, origin)) =
+                    self.followups.take_draft(session, row.unwrap_or_default())
+                {
                     if self.queued().is_some() {
                         self.followups.pause();
                     }
                     self.close_overlay();
-                    self.composer.set_text(&draft);
+                    self.composer.restore_queued(&draft, origin);
                 }
             }
             QueueAction::Remove | QueueAction::Move { .. } => {

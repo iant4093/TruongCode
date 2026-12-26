@@ -62,8 +62,8 @@ use crate::tui::sessions::{
     session_display_title, session_subtree_ids, SESSION_DELETE_BUSY_MESSAGE,
 };
 use crate::tui::state::{
-    AgentChoice, AppState, CommandInvocation, Effect, NoticeKind, Overlay, TerminalAction,
-    TranscriptEntry, UserShell,
+    AgentChoice, AppState, CommandInvocation, Effect, NoticeKind, Overlay, Submission,
+    TerminalAction, TranscriptEntry, UserShell,
 };
 use crate::tui::terminal::TuiTerminal;
 use crate::tui::{redo_last_snapshot, undo_last_snapshot, TuiError, TuiOptions, UndoError};
@@ -1496,14 +1496,16 @@ impl Host {
                                 dirty = true;
                                 continue;
                             }
-                            // A picker and the prompt can both own Enter. A second
-                            // queued key must not pay for a draft (possibly under
-                            // a new model or agent) before the prompt is shown.
+                            // Pickers and tab shortcuts can restore another draft
+                            // or switch the model or agent. Don't let buffered
+                            // input submit a draft before the new view is shown.
+                            let previous_session = self.session_id;
                             let choosing = self.choosing_from_picker(&event);
                             if !self.handle_terminal_event(event).await {
                                 continue;
                             }
-                            if choosing && !self.state.overlay.is_modal()
+                            if (choosing || self.session_id != previous_session)
+                                && !self.state.overlay.is_modal()
                                 && self.state.prompt_available()
                                 && (!self.state.composer.is_empty() || self.state.has_files())
                             {
@@ -2739,6 +2741,7 @@ impl Host {
             && matches!(
                 effect,
                 Effect::SendPrompt(_)
+                    | Effect::SendMarkedPrompt(_)
                     | Effect::EditorLines(_)
                     | Effect::OpenMcp { .. }
                     | Effect::ReviewMcpPrompt(_)
@@ -2854,13 +2857,16 @@ impl Host {
             }
             Effect::ReviewFast { session, slash } => self.review_fast(session, slash),
             Effect::ConfirmFast(id) => self.confirm_fast(id),
-            Effect::SendPrompt(_) if self.state.pending_files.has_recordings() => {
+            Effect::SendPrompt(_) | Effect::SendMarkedPrompt(_)
+                if self.state.pending_files.has_recordings() =>
+            {
                 self.state.push_notice(
                     NoticeKind::Warning,
                     "Send the recording from its original draft.",
                 )
             }
             Effect::SendPrompt(prompt) => self.start_turn(prompt, TurnSource::Prompt),
+            Effect::SendMarkedPrompt(prompt) => self.start_submission(prompt, TurnSource::Prompt),
             Effect::SendRecordings(request) => self.send_recordings(&request),
             Effect::RunShell { session } => self.start_user_shell(session),
             Effect::ChangeDirectory { session, path } => self.start_directory_change(session, path),
@@ -3813,7 +3819,7 @@ impl Host {
             return;
         }
         if let Some(prompt) = self.state.take_direct_prompt() {
-            self.start_turn(prompt, TurnSource::Recording);
+            self.start_submission(prompt, TurnSource::Recording);
         }
     }
 
@@ -3830,6 +3836,20 @@ impl Host {
     }
 
     fn start_turn(&mut self, prompt: String, source: TurnSource) {
+        self.start_submission(
+            Submission {
+                text: prompt,
+                ..Default::default()
+            },
+            source,
+        );
+    }
+
+    fn start_submission(&mut self, submission: Submission, source: TurnSource) {
+        let Submission {
+            text: prompt,
+            occupied,
+        } = submission;
         if let Some(warning) = self.state.direct_prompt_warning(&prompt) {
             self.state.push_notice(NoticeKind::Warning, warning);
             return;
@@ -3897,7 +3917,10 @@ impl Host {
             self.state.followups.enable_steering();
         }
         self.denied_at_turn_start = self.runtime.permission_tracker.is_denied();
-        let runner = self.runner.clone();
+        let runner = self
+            .runner
+            .clone()
+            .with_skill_mention_exclusions(&prompt, occupied);
         self.begin_shell_turn(job_id);
         self.state.begin_mini_turn(job_id, &runner);
         self.turn_runner = Some(runner.clone());
@@ -5730,7 +5753,7 @@ impl Host {
                     .state
                     .finish_followups(self.session_id, job_id, eligible)
                 {
-                    self.start_turn(prompt, TurnSource::Queue);
+                    self.start_submission(prompt, TurnSource::Queue);
                 } else if notify
                     && !denied
                     && self.state.last_exit_code == 0

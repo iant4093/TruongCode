@@ -616,6 +616,7 @@ describe('MCP management helpers (T13)', () => {
 
 describe('OpenCode MCP import helpers (T29)', () => {
   const preview: McpImportPreview = {
+    review_id: 'test-review',
     path: '/Users/me/opencode.json',
     file_name: 'opencode.json',
     notices: ['Ignored legacy `mcp.old` because `mcp.servers.old` also defines it.'],
@@ -629,7 +630,8 @@ describe('OpenCode MCP import helpers (T29)', () => {
         enabled: true,
         importable: true,
         replaces_existing: false,
-        notices: ['`timeout` isn\'t supported; the default startup timeout applies.'],
+        timeout: { startup: 10 },
+        notices: ['Server `timeout` settings override file defaults by phase.'],
       },
       {
         name: 'docs',

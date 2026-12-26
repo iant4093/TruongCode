@@ -7,11 +7,30 @@
 use std::collections::BTreeMap;
 
 use opencode_integrations::config::{
-    load_opencode_mcp_import, parse_opencode_mcp_import, sanitize_url_for_display, strip_jsonc,
-    summarize_imported_server, LoadedOpenCodeImport, OpenCodeImportError,
-    OPENCODE_MCP_IMPORT_MAX_BYTES,
+    load_opencode_mcp_import, load_opencode_mcp_import_with_digest, parse_opencode_mcp_import,
+    sanitize_url_for_display, strip_jsonc, summarize_imported_server, LoadedOpenCodeImport,
+    OpenCodeImportError, OPENCODE_MCP_IMPORT_MAX_BYTES,
 };
 use opencode_integrations::mcp::{McpOAuthConfig, McpOAuthSetting, McpServerConfig, McpTransport};
+use serde_json::json;
+
+#[test]
+fn mcp_import_digest_covers_the_exact_bounded_read_before_jsonc_normalization() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("opencode.jsonc");
+    let path = path.to_str().unwrap();
+    let original = r#"{"mcp":{"one":{"type":"local","command":["one"]}}}"#;
+    std::fs::write(path, original).unwrap();
+    let (loaded, first) = load_opencode_mcp_import_with_digest(path).unwrap();
+    assert_eq!(loaded, load_opencode_mcp_import(path).unwrap());
+    assert_eq!(first, load_opencode_mcp_import_with_digest(path).unwrap().1);
+    for prefix in [" ", "\u{feff}", "/*comment*/\n"] {
+        std::fs::write(path, format!("{prefix}{original}")).unwrap();
+        let (same, changed) = load_opencode_mcp_import_with_digest(path).unwrap();
+        assert_eq!(same, loaded);
+        assert_ne!(first, changed);
+    }
+}
 
 fn config_of(
     outcome: &opencode_integrations::config::ImportOutcome,
@@ -96,7 +115,7 @@ fn current_local_and_remote_entries_map_to_truongcode_config() {
     assert!(docs.args.is_empty());
     assert!(docs.enabled, "default enabled");
 
-    // Unsupported fields are imported with a notice rather than dropped silently.
+    // Review notices cover imported limits and unsupported fields.
     let linear_notices = &row_of(&outcome, "linear").notices;
     assert!(
         linear_notices.iter().any(|n| n.contains("`timeout`")),
@@ -268,6 +287,10 @@ fn top_level_mcp_timeout_and_non_entry_keys_are_skipped_with_notices() {
     let outcome = parse_opencode_mcp_import(source).expect("parse");
     let names: Vec<&str> = outcome.servers.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, vec!["ok"]);
+    assert_eq!(
+        serde_json::to_value(config_of(&outcome, "ok").timeout).unwrap(),
+        json!({"startup":5000})
+    );
     assert!(
         outcome
             .notices
@@ -281,6 +304,129 @@ fn top_level_mcp_timeout_and_non_entry_keys_are_skipped_with_notices() {
         "{:?}",
         outcome.notices
     );
+}
+
+#[test]
+fn timeout_defaults_inherit_per_phase_and_only_the_winning_server_overrides_them() {
+    let outcome = parse_opencode_mcp_import(
+        r#"{
+          "experimental":{"mcp_timeout":300},
+          "mcp":{
+            "timeout":{"startup":1,"catalog":200},
+            "old":{"type":"local","command":["old"],"timeout":150},
+            "collision":{"type":"local","command":["discarded"],"timeout":75},
+            "servers":{
+              "timeout":{"type":"local","command":["native"],"timeout":43200000},
+              "collision":{"type":"remote","url":"https://example.org","timeout":{"startup":500}},
+              "defaulted":{"type":"local","command":["defaulted"],"timeout":{}},
+              "partial":{"type":"local","command":["partial"],"timeout":{"catalog":700,"execution":900}}
+            }
+          }
+        }"#,
+    )
+    .unwrap();
+    for (name, startup, catalog, execution) in [
+        ("old", 150, 150, 150),
+        ("timeout", 43200000, 43200000, 43200000),
+        ("collision", 500, 200, 300),
+        ("defaulted", 1, 200, 300),
+        ("partial", 1, 700, 900),
+    ] {
+        let row = row_of(&outcome, name);
+        assert!(row.importable, "{name}: {:?}", row.notices);
+        assert_eq!(
+            serde_json::to_value(row.config.timeout).unwrap(),
+            json!({"startup": startup, "catalog": catalog, "execution": execution}),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn legacy_experimental_timeout_skips_startup_and_reserved_server_names_are_preserved() {
+    let outcome = parse_opencode_mcp_import(
+        r#"{"experimental":{"mcp_timeout":42},"mcp":{
+           "timeout":{"type":"local","command":["legacy"]},
+           "servers":{"type":"remote","url":"https://example.org","timeout":99}
+        }}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(config_of(&outcome, "timeout").timeout).unwrap(),
+        json!({"catalog":42,"execution":42})
+    );
+    assert_eq!(
+        serde_json::to_value(config_of(&outcome, "servers").timeout).unwrap(),
+        json!({"startup":99,"catalog":99,"execution":99})
+    );
+    let outcome = parse_opencode_mcp_import(
+        r#"{"mcp":{"timeout":701,"one":{"type":"local","command":["legacy"],"timeout":{"startup":555}}}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(config_of(&outcome, "one").timeout).unwrap(),
+        json!({"startup":555,"catalog":701,"execution":701})
+    );
+}
+
+#[test]
+fn invalid_file_timeout_fields_are_diagnosed_independently_without_echoing_input() {
+    let outcome = parse_opencode_mcp_import(
+        r#"{"experimental":{"mcp_timeout":9},"mcp":{
+           "timeout":{"startup":17,"catalog":0,"execution":"secret-value","secret-key":11},
+           "one":{"type":"local","command":["one"]}
+        }}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(config_of(&outcome, "one").timeout).unwrap(),
+        json!({"startup":17,"catalog":9,"execution":9})
+    );
+    let notices = outcome.notices.join(" ");
+    assert!(notices.contains("invalid top-level `mcp.timeout`"));
+    assert!(!notices.contains("secret"));
+    let outcome = parse_opencode_mcp_import(
+        r#"{"experimental":{"mcp_timeout":"secret-value"},"mcp":{
+           "timeout":43200001,"two":{"type":"local","command":["two"]}
+        }}"#,
+    )
+    .unwrap();
+    assert!(config_of(&outcome, "two").timeout.is_empty());
+    let notices = outcome.notices.join(" ");
+    assert!(notices.contains("invalid `experimental.mcp_timeout`"));
+    assert!(notices.contains("invalid top-level `mcp.timeout`"));
+    assert!(!notices.contains("secret"));
+}
+
+#[test]
+fn invalid_server_timeouts_block_only_the_affected_row_without_leaking_input() {
+    for invalid in [
+        json!(0),
+        json!(-1),
+        json!(1.5),
+        json!(43200001),
+        json!(true),
+        json!(null),
+        json!([1, 2, 3]),
+        json!("secret-value"),
+        json!({"startup":1,"catalog":0}),
+        json!({"execution":null}),
+        json!({"secret-key":500}),
+        json!({"startup":1,"execution":"secret-value"}),
+    ] {
+        let source = json!({"mcp":{"timeout":25,"servers":{
+            "valid":{"type":"local","command":["valid"]},
+            "broken":{"type":"remote","url":"https://example.org","timeout":invalid}
+        }}});
+        let outcome = parse_opencode_mcp_import(&source.to_string()).unwrap();
+        let row = row_of(&outcome, "broken");
+        assert!(!row.importable, "{invalid}");
+        assert!(row.config.timeout.is_empty());
+        let notices = row.notices.join(" ");
+        assert!(notices.contains("Invalid `timeout`"));
+        assert!(!notices.contains("secret"));
+        assert!(row_of(&outcome, "valid").importable);
+    }
 }
 
 #[test]

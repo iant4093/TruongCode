@@ -42,7 +42,13 @@ pub(crate) struct McpClient {
     server: String,
     transport: Arc<dyn RpcTransport>,
     pub(super) transport_kind: McpTransport,
+    // Keep only the effective timing policy. Credentials and command-line
+    // arguments must not be retained for later requests or catalog refreshes.
+    pub(super) timeouts: super::McpTimeouts,
     modern: bool,
+    // A remembered event grant must not transfer to a replacement connection
+    // with a reused name, nor provide an offline oracle for private arguments.
+    event_review_key: std::sync::OnceLock<ring::hmac::Key>,
 }
 
 impl McpClient {
@@ -53,7 +59,7 @@ impl McpClient {
     pub(super) fn new(
         server: String,
         transport: Arc<dyn RpcTransport>,
-        transport_kind: McpTransport,
+        config: &super::McpServerConfig,
         modern: bool,
         app_views: Option<Arc<super::app_views::Store>>,
         progress: Arc<super::progress::Registry>,
@@ -65,8 +71,10 @@ impl McpClient {
             progress,
             server,
             transport,
-            transport_kind,
+            transport_kind: config.transport,
+            timeouts: config.timeout,
             modern,
+            event_review_key: std::sync::OnceLock::new(),
         }
     }
 
@@ -190,59 +198,39 @@ impl McpClient {
         })
     }
 
-    pub(super) async fn list_events(&self) -> Result<Value, McpError> {
-        use super::limits::{bound_optional, valid_identifier, MAX_METADATA_CHARS, MAX_NAME_CHARS};
-        const MAX_TYPES: usize = 128;
-        const MAX_BYTES: usize = 64 * 1024;
-        let types = self
-            .paginate("events/list", "events", 8, MAX_TYPES + 1)
+    pub(super) async fn list_events(
+        &self,
+        filter: super::events::Delivery,
+    ) -> Result<super::events::EventCatalog, McpError> {
+        let (types, incomplete) = self
+            .paginate_bounded("events/list", "events", 8, super::events::MAX_TYPES + 1)
             .await?;
-        let mut events = Vec::new();
-        let mut bytes = 0;
-        let mut truncated = types.len() > MAX_TYPES;
-        // A duplicated identity is ambiguous even if only one declaration
-        // would otherwise be visible. Never substitute the other declaration.
-        let mut names = BTreeMap::new();
-        for name in types.iter().filter_map(|item| item["name"].as_str()) {
-            *names.entry(name).or_insert(0usize) += 1;
+        super::events::EventCatalog::parse(&self.server, &types, filter, incomplete)
+    }
+
+    pub(super) fn event_binding(&self, review: &[u8]) -> String {
+        let key = self.event_review_key.get_or_init(|| {
+            ring::hmac::Key::new(ring::hmac::HMAC_SHA256, uuid::Uuid::new_v4().as_bytes())
+        });
+        let tag = ring::hmac::sign(key, review);
+        opencode_core::encode_base64(tag.as_ref())
+            .replace('/', "_")
+            .replace('+', "-")
+            .trim_end_matches('=')
+            .to_owned()
+    }
+
+    pub(super) async fn poll_events(
+        &self,
+        params: Value,
+        schema: &Value,
+    ) -> Result<Value, McpError> {
+        if !self.modern {
+            return Err(McpError::Protocol(
+                "MCP events require a modern connection".into(),
+            ));
         }
-        for item in types.iter().take(MAX_TYPES) {
-            let Some(event) = item["name"].as_str() else {
-                continue;
-            };
-            if valid_identifier(event, MAX_NAME_CHARS) != Some(event)
-                || names.get(event) != Some(&1)
-                || !protocol::assistant_content(item)
-                || !item["delivery"].as_array().is_some_and(|modes| {
-                    modes.iter().all(Value::is_string) && modes.iter().any(|v| v == "push")
-                })
-                || item
-                    .get("description")
-                    .is_some_and(|text| !text.is_string())
-                || protocol::tool_schema(Some(&item["inputSchema"])).is_none()
-                || protocol::tool_schema(Some(&item["payloadSchema"])).is_none()
-                || !modern::valid_schema(&item["inputSchema"])
-            {
-                continue;
-            }
-            let mut entry = json!({
-                "server": self.server, "event": event,
-                "args": item["inputSchema"], "data": item["payloadSchema"]
-            });
-            if let Some(description) =
-                bound_optional(item["description"].as_str(), MAX_METADATA_CHARS)
-            {
-                entry["description"] = Value::String(description);
-            }
-            let size = entry.to_string().len() + 1;
-            if bytes + size > MAX_BYTES {
-                truncated = true;
-                continue;
-            }
-            bytes += size;
-            events.push(entry);
-        }
-        Ok(json!({"events":events,"truncated":truncated}))
+        self.request("events/poll", params, Some(schema)).await
     }
 
     /// Fetch every tool from `tools/list`, following `nextCursor` pagination.
@@ -314,6 +302,20 @@ impl McpClient {
         max_pages: usize,
         max_items: usize,
     ) -> Result<Vec<Value>, McpError> {
+        self.paginate_bounded(method, key, max_pages, max_items)
+            .await
+            .map(|(items, _)| items)
+    }
+
+    /// Report incomplete discovery so a caller can distinguish a final page
+    /// from a page cap reached while the server still offers another cursor.
+    async fn paginate_bounded(
+        &self,
+        method: &str,
+        key: &str,
+        max_pages: usize,
+        max_items: usize,
+    ) -> Result<(Vec<Value>, bool), McpError> {
         let mut items: Vec<Value> = Vec::new();
         let mut cursor: Option<String> = None;
         let mut seen_cursors: Vec<String> = Vec::new();
@@ -328,6 +330,17 @@ impl McpClient {
                     "{method} result was not a JSON object"
                 )));
             };
+            // A hidden page or malformed cursor cannot establish a unique,
+            // assistant-visible event identity across the whole catalog.
+            if method == "events/list"
+                && (!protocol::assistant_content(&result)
+                    || object.get("nextCursor").is_some_and(|v| {
+                        v.as_str()
+                            .is_none_or(|c| c.is_empty() || c.chars().any(char::is_control))
+                    }))
+            {
+                return Err(McpError::Protocol("Invalid MCP event catalog page".into()));
+            }
             let Some(page) = object.get(key).and_then(Value::as_array) else {
                 return Err(McpError::Protocol(format!(
                     "{method} result is missing the `{key}` array"
@@ -342,7 +355,7 @@ impl McpClient {
                         limit = max_items,
                         "MCP list truncated at the item cap"
                     );
-                    return Ok(items);
+                    return Ok((items, true));
                 }
                 items.push(item.clone());
             }
@@ -351,7 +364,7 @@ impl McpClient {
                 .and_then(Value::as_str)
                 .filter(|cursor| !cursor.is_empty());
             let Some(next) = next else {
-                return Ok(items);
+                return Ok((items, false));
             };
             if next.chars().count() > MAX_CURSOR_CHARS {
                 return Err(McpError::Protocol(format!(
@@ -377,7 +390,7 @@ impl McpClient {
                 );
             }
         }
-        Ok(items)
+        Ok((items, true))
     }
 
     /// Fetch every prompt from `prompts/list` (bounded pagination) and parse it.

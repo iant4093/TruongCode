@@ -721,6 +721,9 @@ impl SubagentTool {
             }),
         };
         child.locks = runtime.locks.clone();
+        // An empty child answer must stay an error and must never make
+        // its foreground thread eligible for later resumption.
+        child.recover_empty_answer = false;
         child.active_children = self.active_children.descendant();
         child.directory = runtime.directory.clone();
         child.tasks = runtime.tasks.clone();

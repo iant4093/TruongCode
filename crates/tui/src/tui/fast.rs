@@ -125,7 +125,7 @@ impl Host {
             return;
         }
         if slash {
-            self.state.composer.set_text(body);
+            self.state.composer.set_fast_body(&text, body);
         }
         self.state.overlay = Overlay::Fast(Box::new(FastReview {
             id: Uuid::new_v4(),
@@ -156,7 +156,7 @@ impl Host {
         }
         drop(review);
         if let Some(prompt) = self.state.take_direct_prompt() {
-            self.start_turn(prompt, TurnSource::ConfirmedFast);
+            self.start_submission(prompt, TurnSource::ConfirmedFast);
         }
     }
 }

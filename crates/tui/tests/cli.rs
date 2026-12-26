@@ -653,6 +653,9 @@ fn clap_parses_every_subcommand_and_run_flags() {
     assert_eq!(
         sessions.command,
         Some(CliCommand::Sessions(SessionsArgs {
+            since: None,
+            until: None,
+            sort: None,
             archived: false,
             full: false,
             json: false,
@@ -665,6 +668,9 @@ fn clap_parses_every_subcommand_and_run_flags() {
     assert_eq!(
         sessions_json.command,
         Some(CliCommand::Sessions(SessionsArgs {
+            since: None,
+            until: None,
+            sort: None,
             archived: false,
             full: false,
             json: true,

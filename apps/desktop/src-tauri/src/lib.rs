@@ -568,6 +568,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             sign_out_mcp,
             retry_mcp_auth,
             preview_opencode_mcp_import,
+            commands::cancel_opencode_mcp_import,
             apply_opencode_mcp_import,
             undo_snapshot,
             redo_snapshot,

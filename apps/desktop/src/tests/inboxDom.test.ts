@@ -159,6 +159,35 @@ const inboxRow = (id: string) =>
   container.querySelector<HTMLButtonElement>(`[data-testid="inbox-row-${id}"]`);
 
 describe('Sidebar — Inbox layout (T66)', () => {
+  it('only dismisses owned Inbox rows and the displayed new-thread draft, never an archive or a menu', () => {
+    const onDismissRow = vi.fn();
+    const parked = { text: 'parked', projectName: 'Aurora', imageCount: 0, quoteCount: 0, flags: [], active: false };
+    const props = render({ onDismissRow, activeSessionId: 'archived-1', drafts: {
+      new: 'parked', 'session:draft-session': 'saved',
+    }, newThreadDraft: parked });
+    const middle = (element: Element) => {
+      for (const type of ['mousedown', 'auxclick']) {
+        const event = new MouseEvent(type, { button: 1, bubbles: true, cancelable: true });
+        act(() => { element.dispatchEvent(event); });
+        expect(event.defaultPrevented).toBe(true);
+      }
+    };
+    const draft = () => container.querySelector('[data-testid=inbox-draft-row-new]')!;
+    middle(inboxRow('archived-1')!);
+    middle(draft());
+    expect(onDismissRow).not.toHaveBeenCalled();
+    middle(container.querySelector('[data-testid=inbox-draft-row-draft-session]')!);
+    middle(inboxRow('b-recent')!);
+    render({ ...props, activeSessionId: null, newThreadDraft: { ...parked, active: true } });
+    middle(draft());
+    expect(onDismissRow.mock.calls.map(([target]) => [target.id, target.workspace])).toEqual([
+      ['draft-session', AURORA], ['b-recent', BOREALIS], [null, AURORA],
+    ]);
+    expect(props.onOpenNewThreadDraft).not.toHaveBeenCalled();
+    expect(props.onOpenSessionMenu).not.toHaveBeenCalled();
+    expect(props.onSelectSession).not.toHaveBeenCalled();
+  });
+
   it('renders the six groups in OpenCode order with counts, project lines and no tabs/project groups', () => {
     render();
     const aside = container.querySelector('.app-sidebar');

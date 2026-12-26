@@ -67,6 +67,28 @@ afterEach(() => {
 });
 
 describe('sidebar row updates', () => {
+  it('rejects retired owners and nested actions, keeping middle-click separate from selection and menus', () => {
+    const onDismissRow = vi.fn();
+    const props = render({ onDismissRow });
+    const press = (node: HTMLElement, type: string) => {
+      act(() => { node.dispatchEvent(new MouseEvent(type, { button: 1, bubbles: true, cancelable: true, detail: 1 })); });
+    };
+    const old = button(1);
+    press(old, 'mousedown');
+    const changed = few.map((row, n) => n === 1 ? { ...row, created_at: NOW } : row);
+    render({ ...props, sessions: changed });
+    press(old, 'auxclick');
+    press(button(1), 'auxclick');
+    press(menu(1), 'mousedown');
+    press(menu(1), 'auxclick');
+    expect(onDismissRow).not.toHaveBeenCalled();
+    press(button(1), 'mousedown');
+    press(button(1), 'auxclick');
+    expect(onDismissRow).toHaveBeenCalledExactlyOnceWith({ id: id(1), workspace, createdAt: NOW });
+    expect(props.onSelectSession).not.toHaveBeenCalled();
+    expect(props.onOpenSessionMenu).not.toHaveBeenCalled();
+  });
+
   it('updates only affected rows on job, title, unread and menu changes, retaining focus', () => {
     render({ sessions: rows });
     expect(actionIcon).toHaveBeenCalledTimes(120);

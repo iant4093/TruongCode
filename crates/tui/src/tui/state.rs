@@ -182,6 +182,32 @@ pub enum PinSource {
     Picker(Uuid),
 }
 
+/// A single submitted draft. Occupied UTF-8 byte ranges belong only to this
+/// text, never to a later submission with the same spelling.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Submission {
+    pub(super) text: String,
+    pub(super) occupied: Vec<std::ops::Range<usize>>,
+}
+
+impl std::ops::Deref for Submission {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl Submission {
+    pub(super) fn into_effect(self) -> Effect {
+        if self.occupied.is_empty() {
+            Effect::SendPrompt(self.text)
+        } else {
+            Effect::SendMarkedPrompt(self)
+        }
+    }
+}
+
 /// One user-visible action the async host must perform against the runtime.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
@@ -231,6 +257,8 @@ pub enum Effect {
     Terminal(TerminalAction),
     /// Run a turn with the given prompt on the current runner/session.
     SendPrompt(String),
+    /// An explicit file selection occupies one or more potential skill mentions.
+    SendMarkedPrompt(Submission),
     /// Verify the active direct route before accepting a draft with audio or video.
     SendRecordings(Box<super::attachments::RecordingSend>),
     /// Run the current shell draft locally. Keep the text out of debug events.
@@ -886,6 +914,7 @@ mod edit;
 #[path = "jobs.rs"]
 pub(super) mod jobs;
 mod marks;
+pub(super) use marks::QueueOrigin;
 mod permission;
 #[path = "pins.rs"]
 pub(super) mod pins;
@@ -1118,6 +1147,10 @@ impl Composer {
     /// Take the prompt out of the composer, preserving large paste whitespace.
     /// Returns `None` when the composer is blank.
     pub fn take_prompt(&mut self) -> Option<String> {
+        self.take_submission().map(|prompt| prompt.text)
+    }
+
+    pub(super) fn take_submission(&mut self) -> Option<Submission> {
         let raw = self.text();
         if raw.trim().is_empty() {
             return None;
@@ -1127,7 +1160,7 @@ impl Composer {
         } else {
             raw.trim().to_owned()
         };
-        self.record_submission(&prompt);
+        let prompt = self.record_submission(prompt);
         self.clear();
         Some(prompt)
     }
@@ -2293,7 +2326,7 @@ pub struct AppState {
     // A public view can request a review but cannot hold the private receipt.
     pub(super) turn_redo: Option<Uuid>,
     pub(super) history_barrier: bool,
-    // Drain submissions buffered while a picker was serving the previous key.
+    // Drain buffered submits after a picker, history recall or tab switch.
     pub(super) picker_barrier: bool,
     // A queued submit must not race an asynchronous paste or its rejection.
     pub(super) clipboard_barrier: bool,

@@ -119,6 +119,8 @@ describe('McpPanel — OAuth status and actions (T67)', () => {
     act(() => {
       root.render(
         createElement(McpPanel, {
+          workspacePath: '/work',
+          sessionId: null,
           phase: 'ready',
           busy: options.busy ?? false,
           locked: options.locked ?? false,
@@ -161,7 +163,7 @@ describe('McpPanel — OAuth status and actions (T67)', () => {
       enabled: false, env_keys: [], header_keys: [], importable: true, replaces_existing: false, notices: [],
     };
     act(() => root.render(createElement(McpImportModal, {
-      preview: { file_name: 'opencode.json', path: '/work/opencode.json', notices: [], servers: [
+      preview: { review_id: 'test-review', file_name: 'opencode.json', path: '/work/opencode.json', notices: [], servers: [
         { ...common, name: 'local', kind: 'local', summary: 'tools', protocol: 'auto' },
         { ...common, name: 'remote', kind: 'remote', summary: 'https://example.test', protocol: '2026-07-28' },
         { ...common, name: 'old', kind: 'local', summary: 'existing' },

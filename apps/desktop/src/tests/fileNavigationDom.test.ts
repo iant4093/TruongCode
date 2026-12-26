@@ -502,12 +502,97 @@ function markdown(path: string, content: string): WorkspaceFileContent {
   return { ...source(path), extension: 'md', language: 'Markdown', content };
 }
 
+it('keeps the full Unicode filename and path accessible across compact preview, Find and source headers', async () => {
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ zoom: 120, sidebarVisible: true }));
+  const name = '資料-📖-ガイド-'.repeat(8) + 'notes.md';
+  const path = 'docs/案内/' + name;
+  bridge.read.mockResolvedValueOnce({ ...markdown(path, 'Trace\n'), dir: 'docs/案内' });
+  await mount('[Guide](' + path + ')');
+  await activate(link);
+  const panel = container.querySelector<HTMLElement>('.file-viewer-panel')!;
+  const title = document.getElementById(panel.getAttribute('aria-labelledby')!)!;
+  const description = document.getElementById(panel.getAttribute('aria-describedby')!)!;
+  expect(title.title).toBe(name);
+  expect(description.title).toBe(path);
+  expect(panel.querySelector('[role=tab][aria-selected=true]')?.getAttribute('aria-label')).toBe(path);
+  const group = panel.querySelector('.file-viewer-file-actions')!;
+  expect(group.querySelectorAll('button[aria-label]')).toHaveLength(5);
+  expect(group.querySelector('[data-open-in-menu]')?.getAttribute('aria-label')).toBe('More file actions');
+  await activate('.file-find-toggle');
+  expect(document.activeElement).toBe(panel.querySelector('.file-find-bar input'));
+  await activate('.file-find-bar .find-close');
+  await activate('[data-file-view-mode=source]');
+  expect(panel.querySelector('.file-viewer-code')).toBeTruthy();
+  expect(panel.querySelector('.file-viewer-file-actions')).toBe(group);
+  expect(title.textContent).toBe(name);
+  expect(description.textContent).toBe(path);
+  expect(bridge.read).toHaveBeenCalledExactlyOnceWith(path);
+});
+
 async function openGuide(content: string) {
   bridge.read.mockResolvedValueOnce(markdown('docs/guide.md', content));
   await mount('[Guide](docs/guide.md)');
   await activate(link);
   expect(container.querySelector(previewLink)).not.toBeNull();
 }
+
+const codeLink = preview + ' a[data-inline-file]';
+async function openCodeGuide(content: string) {
+  bridge.read.mockResolvedValueOnce({ ...markdown('docs/guide.md', content), dir: 'docs' });
+  await mount('[Guide](docs/guide.md)');
+  await activate(link);
+  const anchor = container.querySelector<HTMLAnchorElement>(codeLink)!;
+  expect(anchor).not.toBeNull();
+  const box = new DOMRect(0, 0, 128, 20);
+  anchor.getClientRects = () => [box] as unknown as DOMRectList;
+  container.querySelector('.file-preview-scroll')!.getBoundingClientRect = () => box;
+  anchor.focus();
+  return anchor;
+}
+
+it('only follows a visible, unmodified inline-code gesture from this exact preview', async () => {
+  const anchor = await openCodeGuide('Source `../src/lib.rs:2:3` and `../.env`');
+  expect(container.querySelectorAll(codeLink)).toHaveLength(1);
+  expect(anchor.tabIndex).toBe(0);
+  expect(anchor.draggable).toBe(false);
+  const code = anchor.querySelector('code')!;
+  for (const init of [{ repeat: true }, { isComposing: true }, { metaKey: true }, { altKey: true }]) {
+    const enter = new KeyboardEvent('keydown', { ...init, key: 'Enter', bubbles: true, cancelable: true });
+    expect(anchor.dispatchEvent(enter)).toBe(false);
+  }
+  document.getSelection()!.selectAllChildren(code);
+  await activate(codeLink + ' code');
+  document.getSelection()!.removeAllRanges();
+  await activate(codeLink, 'auxclick', { button: 1 });
+  await activate(codeLink, 'click', { ctrlKey: true });
+  anchor.hidden = true;
+  await activate(codeLink);
+  anchor.hidden = false;
+  const href = anchor.getAttribute('href')!;
+  anchor.setAttribute('href', 'else.md');
+  await activate(codeLink);
+  anchor.setAttribute('href', href);
+  code.textContent = 'other.rs';
+  await activate(codeLink);
+  code.textContent = '../src/lib.rs:2:3';
+  expect(bridge.read).toHaveBeenCalledTimes(1);
+  await activate(codeLink + ' code');
+  expect(bridge.read).toHaveBeenCalledTimes(2);
+  expect(bridge.read).toHaveBeenLastCalledWith('src/lib.rs');
+  expect(container.querySelector('.file-viewer-code')?.getAttribute('aria-description')).toBe('Line 2, column 3 highlighted');
+  expect(anchor.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))).toBe(false);
+  expect(bridge.read).toHaveBeenCalledTimes(2);
+  expect(bridge.external).not.toHaveBeenCalled();
+  expect(window.open).not.toHaveBeenCalled();
+});
+
+it('seeks a local inline Markdown heading without reading the document again', async () => {
+  await openCodeGuide('`guide.md#usage`\n\n## Usage');
+  await activate(codeLink);
+  expect(document.activeElement).toBe(container.querySelector(preview + ' h2'));
+  expect(bridge.read).toHaveBeenCalledTimes(1);
+  expect(bridge.external).not.toHaveBeenCalled();
+});
 
 it.each([':2:3', '#L2C3'])('highlights the whole grapheme at a reply point %s only in the original source', async suffix => {
   const path = 'src/name.rs';

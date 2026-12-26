@@ -3,7 +3,7 @@
 //! They must never become editable merely because they appear in a transcript.
 use std::fmt;
 
-use super::{marks::Marks, AppState, Composer, NoticeKind};
+use super::{marks::Marks, AppState, Composer, NoticeKind, QueueOrigin, Submission};
 use crate::tui::{credentials, editor::ProtectedValues, fork_picker::unsafe_character};
 
 const MAX_ENTRIES: usize = 50;
@@ -67,26 +67,38 @@ impl Composer {
         self.history.push(prompt, None);
     }
 
+    #[cfg(test)]
     pub(in crate::tui) fn record_prompt(&mut self, prompt: &str) {
         self.history.push(prompt, Some(Marks::default()));
     }
 
-    pub(super) fn record_submission(&mut self, prompt: &str) {
-        let marks = (!self.edit.external_input).then(|| {
-            let mut marks = self.marks.clone();
-            if !marks.has_paste() {
-                let start = self
-                    .chars
-                    .iter()
-                    .take_while(|ch| ch.is_whitespace())
-                    .count();
-                let end = start + prompt.chars().count();
-                marks.edit(end..self.chars.len(), 0);
-                marks.edit(0..start, 0);
-            }
-            marks
-        });
-        self.history.push(prompt, marks);
+    pub(super) fn record_submission(&mut self, prompt: String) -> Submission {
+        let mut marks = std::mem::take(&mut self.marks);
+        if !marks.has_paste() {
+            let start = self
+                .chars
+                .iter()
+                .take_while(|ch| ch.is_whitespace())
+                .count();
+            let end = start + prompt.chars().count();
+            marks.edit(end..self.chars.len(), 0);
+            marks.edit(0..start, 0);
+        }
+        self.record_marked(prompt, marks, !self.edit.external_input)
+    }
+
+    pub(in crate::tui) fn record_queued(
+        &mut self,
+        prompt: String,
+        origin: QueueOrigin,
+    ) -> Submission {
+        self.record_marked(prompt, origin.into_marks(), true)
+    }
+
+    fn record_marked(&mut self, text: String, marks: Marks, local: bool) -> Submission {
+        let occupied = marks.occupied(&text);
+        self.history.push(&text, local.then_some(marks));
+        Submission { text, occupied }
     }
 
     fn move_history(&mut self, next: bool, accept: impl Fn(&str, bool) -> bool) -> bool {
@@ -190,6 +202,10 @@ impl AppState {
             // a hidden review, an automatic file read or a slash command.
             self.file_menu.reset();
             self.close_overlay();
+            // Up may have just replaced a different draft. Down can restore
+            // that draft, including staged files. Drain buffered submission
+            // shortcuts until the new selection has reached the terminal.
+            self.picker_barrier |= !self.composer.is_empty() || self.has_files();
         }
     }
 }

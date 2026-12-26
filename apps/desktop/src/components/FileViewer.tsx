@@ -1120,6 +1120,8 @@ export function FileViewer({
     const root = currentMarkdown();
     if (!root?.contains(anchor)) return;
     const action = previewDestination(anchor.getAttribute('href') ?? '', displayPath);
+    if (anchor.hasAttribute('data-inline-file') &&
+        (action.kind === 'external' || !copyCurrent() || file?.truncated || !previewLinkCurrent(root, anchor)())) return;
     if (action.kind === 'external') {
       if (event.isTrusted && event.detail < 2) void followPreviewLink(root, anchor, action.url, event.detail === 0);
     } else if (action.kind === 'line') {
@@ -1803,6 +1805,7 @@ export function FileViewer({
         role="dialog"
         aria-modal="true"
         aria-labelledby="file-viewer-title"
+        aria-describedby="file-viewer-path"
       >
         {tabs && <FileTabsBar {...tabs} suspended={suspended || !!command} />}
         <header className="file-viewer-head">
@@ -1811,7 +1814,7 @@ export function FileViewer({
           </span>
           <div className="file-viewer-title-wrap">
             <div className="file-viewer-name-row">
-              <h2 id="file-viewer-title" className="file-viewer-name">
+              <h2 id="file-viewer-title" className="file-viewer-name" dir="auto" title={displayName}>
                 {displayName}
               </h2>
               <span className="badge file-viewer-lang">{viewerLanguageLabel(file)}</span>
@@ -1822,7 +1825,7 @@ export function FileViewer({
                 </>
               )}
             </div>
-            <div className="file-viewer-path mono" title={displayPath} data-file-viewer-path>
+            <div id="file-viewer-path" className="file-viewer-path mono" dir="auto" title={displayPath} data-file-viewer-path>
               {displayPath}
             </div>
           </div>
@@ -1899,64 +1902,66 @@ export function FileViewer({
                 </button>
               </div>
             )}
-            <button
-              type="button"
-              className="button button-quiet file-viewer-open-in"
-              onClick={() => onOpenInEditor(displayPath, defaultEditorId)}
-              disabled={!targetReady}
-              title={primaryTitle}
-              aria-label={primaryTitle}
-              data-open-in-editor
-            >
-              <ExternalLink size={13} aria-hidden="true" />
-              <span>{primaryLabel}</span>
-            </button>
-            <button
-              ref={moreRef}
-              type="button"
-              className="icon-button file-viewer-open-more"
-              onMouseDown={(event) => { if (event.button === 0 && bodySelection()) event.preventDefault(); }}
-              onClick={openMoreOptions}
-              disabled={!targetReady}
-              aria-label={paths ? 'More file actions' : 'More open-in options'}
-              aria-haspopup="menu"
-              title={paths ? 'More file actions' : 'More open-in options'}
-              data-open-in-menu
-            >
-              <ChevronDown size={14} aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              className="icon-button file-viewer-reveal"
-              onClick={() => onReveal(displayPath)}
-              disabled={!targetReady}
-              aria-label={revealLabel}
-              title={revealLabel}
-              data-reveal-file
-            >
-              <FolderOpen size={15} strokeWidth={1.7} aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              className="button button-quiet file-viewer-copy"
-              disabled={!paths}
-              title="Copy relative path"
-              onClick={(event) => void copyPath(event.currentTarget)}
-              aria-label="Copy file path"
-            >
-              {copied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
-              <span>{copied ? 'Copied' : 'Copy path'}</span>
-            </button>
-            <button
-              ref={closeRef}
-              type="button"
-              className="icon-button file-viewer-close"
-              onClick={onClose}
-              aria-label="Close file viewer"
-              title="Close (Esc)"
-            >
-              <X size={16} aria-hidden="true" />
-            </button>
+            <div className="file-viewer-file-actions">
+              <button
+                type="button"
+                className="button button-quiet file-viewer-open-in"
+                onClick={() => onOpenInEditor(displayPath, defaultEditorId)}
+                disabled={!targetReady}
+                title={primaryTitle}
+                aria-label={primaryTitle}
+                data-open-in-editor
+              >
+                <ExternalLink size={13} aria-hidden="true" />
+                <span>{primaryLabel}</span>
+              </button>
+              <button
+                ref={moreRef}
+                type="button"
+                className="icon-button file-viewer-open-more"
+                onMouseDown={(event) => { if (event.button === 0 && bodySelection()) event.preventDefault(); }}
+                onClick={openMoreOptions}
+                disabled={!targetReady}
+                aria-label={paths ? 'More file actions' : 'More open-in options'}
+                aria-haspopup="menu"
+                title={paths ? 'More file actions' : 'More open-in options'}
+                data-open-in-menu
+              >
+                <ChevronDown size={14} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className="icon-button file-viewer-reveal"
+                onClick={() => onReveal(displayPath)}
+                disabled={!targetReady}
+                aria-label={revealLabel}
+                title={revealLabel}
+                data-reveal-file
+              >
+                <FolderOpen size={15} strokeWidth={1.7} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className="button button-quiet file-viewer-copy"
+                disabled={!paths}
+                title="Copy relative path"
+                onClick={(event) => void copyPath(event.currentTarget)}
+                aria-label="Copy file path"
+              >
+                {copied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
+                <span>{copied ? 'Copied' : 'Copy path'}</span>
+              </button>
+              <button
+                ref={closeRef}
+                type="button"
+                className="icon-button file-viewer-close"
+                onClick={onClose}
+                aria-label="Close file viewer"
+                title="Close (Esc)"
+              >
+                <X size={16} aria-hidden="true" />
+              </button>
+            </div>
           </div>
         </header>
 

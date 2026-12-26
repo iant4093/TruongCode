@@ -29,6 +29,7 @@ import {
   type InboxSessionRow,
 } from '../lib/inbox';
 import { sessionTitle } from '../lib/sessions';
+import { middleClose, type DismissRow } from '../lib/sessionTabs';
 import type { AppView } from '../lib/view';
 import { pointFromElement } from '../lib/fieldEdit';
 import type { InboxGroupKey } from '../lib/sidebarCollapse';
@@ -52,6 +53,7 @@ export interface InboxListProps {
   overviewTruncated: boolean;
   onSelectSession: (sessionId: string) => void;
   onOpenNewThreadDraft: () => void;
+  onDismissRow?: DismissRow;
   onOpenSessionMenu: (sessionId: string, anchor: HTMLElement, point?: ContextMenuPoint) => void;
   onRetryOverview?: () => void;
   /** T71: persisted Inbox group ids currently collapsed (parent-owned). */
@@ -81,6 +83,7 @@ export function InboxList({
   overviewTruncated,
   onSelectSession,
   onOpenNewThreadDraft,
+  onDismissRow,
   onOpenSessionMenu,
   onRetryOverview,
   collapsedGroups,
@@ -165,6 +168,8 @@ export function InboxList({
           data-archived={row.archived ? 'true' : undefined}
           title={tooltip}
           disabled={disabled}
+          {...middleClose(owner, !onDismissRow || disabled || row.archived || session.parent_id ? undefined :
+            () => onDismissRow({ id: session.id, workspace: row.workspacePath, createdAt: session.created_at }))}
           onClick={() => onSelectSession(session.id)}
           onKeyDown={(event) => {
             if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
@@ -275,6 +280,12 @@ export function InboxList({
         ? view === 'workbench' && sessionId === activeSessionId
         : view === 'workbench' && activeSessionId === null;
     const menuOpen = sessionId !== null && sessionMenuId === sessionId;
+    const chat = draft.session;
+    const closeDraft = !onDismissRow || disabled || draft.archived ? undefined :
+      chat && chat.id === sessionId && chat.parent_id === null
+        ? () => onDismissRow({ id: chat.id, workspace: draft.workspacePath, createdAt: chat.created_at })
+        : active && sessionId === null && !chat
+          ? () => onDismissRow({ id: null, workspace: draft.workspacePath }) : undefined;
     const waiting = waitingLabel(draft.waiting);
     const age = draft.updatedAt !== null ? formatRelativeTime(draft.updatedAt) : '';
     const flagsText =
@@ -359,6 +370,7 @@ export function InboxList({
           data-waiting={draft.waiting ?? undefined}
           title={tooltip}
           disabled={disabled}
+          {...middleClose(owner ?? draft.workspacePath, closeDraft)}
           onClick={() => {
             if (sessionId !== null) onSelectSession(sessionId);
             else onOpenNewThreadDraft();

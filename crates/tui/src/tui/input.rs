@@ -60,7 +60,7 @@ use crate::tui::queue::QueueAction;
 use crate::tui::sessions::SessionAction;
 use crate::tui::state::{
     AppState, CustomCommandSubmit, Effect, NoticeKind, Overlay, QuestionModal, RelativeSession,
-    TabAction, UserShell, INTERRUPT_WINDOW,
+    Submission, TabAction, UserShell, INTERRUPT_WINDOW,
 };
 
 mod edit;
@@ -1090,7 +1090,7 @@ impl AppState {
             }
             return self
                 .take_direct_prompt()
-                .map(Effect::SendPrompt)
+                .map(Submission::into_effect)
                 .into_iter()
                 .collect();
         }
@@ -1366,7 +1366,7 @@ impl AppState {
 
     // Shared by ordinary Enter and a confirmed Fast turn. Capture history
     // and file markers only after the host has accepted the paid request.
-    pub(super) fn take_direct_prompt(&mut self) -> Option<String> {
+    pub(super) fn take_direct_prompt(&mut self) -> Option<Submission> {
         if self.native_prompt_command(&self.composer.text()).is_some()
             || super::clipboard::command(&self.composer.text())
             || super::goal::command(&self.composer.text())
@@ -1380,11 +1380,11 @@ impl AppState {
         if !self.files_compatible() {
             return None;
         }
-        let prompt = match self.composer.take_prompt() {
+        let prompt = match self.composer.take_submission() {
             Some(value) => value,
             None if self.has_files() => {
                 self.composer.clear();
-                String::new()
+                Submission::default()
             }
             None => return None,
         };

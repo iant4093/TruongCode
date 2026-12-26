@@ -26,11 +26,13 @@ import {
   bundledLanguage, ensureHighlighter, highlightCode, isHighlighterReady, onThemeRecovery,
 } from '../lib/highlight';
 import { currentShikiTheme } from '../lib/themes';
-import { escapeHtml, renderMarkdown, type MarkdownOptions } from '../lib/markdown';
+import { escapeHtml, inlineFileBudget, renderMarkdown, type MarkdownOptions } from '../lib/markdown';
 import { observeMarkdownTables } from '../lib/markdownTables';
+import { formulaPlan } from '../lib/mathFormula';
+import { observeFormulas } from '../lib/mathLoader';
 import { markdownSyntaxBudget, whenMarkdownIdle } from '../lib/markdownSyntax';
 import { replyTarget, type FileNavigation } from '../lib/fileNavigation';
-import { bindInlineFiles } from '../lib/inlineFile';
+import { bindInlineFiles, guardPreviewCode } from '../lib/inlineFile';
 import { splitMermaidFences } from '../lib/mermaidFences';
 import { APPEARANCE_CHANGE_EVENT } from '../lib/preferences';
 import { bindSessionChip, sessionChipToken, type ChipToken } from '../lib/sessionChip';
@@ -51,6 +53,8 @@ const MarkdownViewImpl: FC<{
   onOpenSessionLink?: (sessionId: string) => void;
   navigation?: FileNavigation;
   previewTab?: (href: string) => boolean;
+  previewCode?: MarkdownOptions['previewCode'];
+  math?: boolean;
   /**
    * T104: render ```mermaid fences as live diagrams (FileViewer Markdown
    * preview passes `true` for `.md`/`.markdown`; default keeps code blocks).
@@ -61,7 +65,8 @@ const MarkdownViewImpl: FC<{
    */
   mermaid?: boolean | 'closed';
   uiPreviews?: boolean;
-}> = ({ text, findMessageId, sessionLinks, onOpenSessionLink, navigation, previewTab, mermaid = false, uiPreviews = false }) => {
+}> = ({ text, findMessageId, sessionLinks, onOpenSessionLink, navigation, previewTab, previewCode,
+  mermaid = false, uiPreviews = false, math = false }) => {
   const [appearanceTick, setAppearanceTick] = useState(0);
   const [pageTick, setPageTick] = useState(0);
   const timers = useRef<Set<number>>(new Set());
@@ -112,7 +117,7 @@ const MarkdownViewImpl: FC<{
   // T104: with `mermaid` enabled, split fences before rendering so only the
   // non-Mermaid Markdown goes through marked → DOMPurify. With no fences the
   // output is the exact single-container HTML as before.
-  const { rendered, pending, hasSyntax, paged, chips } = useMemo(() => {
+  const { rendered, pending, hasSyntax, paged, chips, formulas } = useMemo(() => {
     // Let the Markdown renderer identify actual code. Inline examples, raw
     // HTML, diagrams and unfenced prose must not start grammar downloads.
     const missing = new Set<string>();
@@ -124,8 +129,13 @@ const MarkdownViewImpl: FC<{
       ...renderOptions.sessionMention,
       rendered: (id: string, raw: string) => { chips.push({ id, raw }); },
     };
+    const inlineFiles = inlineFileBudget();
+    const formulas = math ? formulaPlan() : undefined;
     const render = (source: string) => renderMarkdown(source, {
       ...renderOptions,
+      previewCode,
+      inlineFiles,
+      formulas,
       uiPreviews,
       sessionMention,
       highlight(code, lang) {
@@ -157,8 +167,12 @@ const MarkdownViewImpl: FC<{
           ),
         }
       : { kind: 'single' as const, html: render(text) };
-    return { rendered, hasSyntax, paged, chips, pending: [...missing].sort().join(' ') };
-  }, [text, renderOptions, mermaid, uiPreviews, appearanceTick]);
+    return { rendered, hasSyntax, paged, chips, formulas, pending: [...missing].sort().join(' ') };
+  }, [text, renderOptions, mermaid, uiPreviews, appearanceTick, previewCode, math]);
+
+  useLayoutEffect(() => {
+    if (root.current && formulas?.entries.length) return observeFormulas(root.current, formulas.entries);
+  }, [rendered, formulas]);
 
   // Default WebKit Tab can skip anchors and exit the dialog. Only assign
   // tab stops to sanitized links the file preview recognizes. Leave the
@@ -168,6 +182,7 @@ const MarkdownViewImpl: FC<{
     for (const anchor of root.current.querySelectorAll<HTMLAnchorElement>('a[href]')) {
       const shown = !anchor.closest('[hidden],[inert],[aria-hidden="true"],[data-md-mermaid]');
       anchor.tabIndex = shown && previewTab(anchor.getAttribute('href') ?? '') ? 0 : -1;
+      if (anchor.hasAttribute('data-inline-file')) guardPreviewCode(anchor);
     }
   }, [rendered, previewTab]);
 

@@ -20,6 +20,7 @@ import { isPlainLanguage, normalizeLanguage } from './highlight';
 import { SESSION_MENTION_PREFIX, matchSessionMentionAtStart } from './sessionMentions';
 import { fileTargetLabel, replyTarget } from './fileNavigation';
 import { inlineFile } from './inlineFile';
+import { formulaBlock, formulaExtension, type Formula, type FormulaPlan } from './mathFormula';
 
 /** Callback provided by the view: returns Shiki HTML or null for plaintext. */
 export type HighlightFn = (code: string, lang: string) => string | null;
@@ -39,6 +40,17 @@ export interface MarkdownOptions {
   workspace?: string;
   /** A file preview supplies its own destination hint, never an authored title. */
   previewLinks?: boolean;
+  /** Only the file reader can resolve inline code against a live document. */
+  previewCode?: (text: string) => string | null;
+  /** A split document shares one link budget across all diagram segments. */
+  inlineFiles?: ReturnType<typeof inlineFileBudget>;
+  /** Opt-in collection for complete prose or files. The sanitized HTML
+   * contains only escaped source. The view enhances it after mounting. */
+  formulas?: FormulaPlan;
+}
+
+export function inlineFileBudget() {
+  return { remaining: 128 };
 }
 
 /** Label/tooltip providers for the Markdown session-link extension (T44). */
@@ -316,11 +328,26 @@ export function renderMarkdown(source: string, options: MarkdownOptions = {}): s
   const highlight = options.highlight;
   const sessionMention = options.sessionMention;
   let linkDepth = 0;
-  let remainingInlineFiles = 128;
+  const inlineFiles = options.inlineFiles ?? inlineFileBudget();
+  const extensions: TokenizerAndRendererExtension[] = [];
+  if (sessionMention) extensions.push(sessionMentionExtension(sessionMention));
+  const formulas = options.formulas;
+  function formula(item: Formula) {
+    const index = !linkDepth && formulas ? formulas.add(item) : null;
+    if (index === null) return null;
+    const tag = item.fenced ? 'code' : 'span';
+    return '<span class="md-formula" data-md-formula="' + index + '"' +
+      (item.display ? ' data-display' : '') + '><' + tag + ' class="md-formula-text">' +
+      escapeHtml(item.source) + '</' + tag + '></span>';
+  }
+  if (formulas && /\$|\\(?:\[|\()/.test(source)) {
+    const render = (item: Formula) => formula(item) ?? escapeHtml(item.source);
+    extensions.push(formulaBlock(render), formulaExtension(formulas, render));
+  }
   const marked = new Marked({
     gfm: true,
     breaks: false,
-    ...(sessionMention ? { extensions: [sessionMentionExtension(sessionMention)] } : {}),
+    ...(extensions.length ? { extensions } : {}),
     renderer: {
       // Raw HTML is displayed literally; it is never trusted as markup.
       html({ text }) {
@@ -328,15 +355,25 @@ export function renderMarkdown(source: string, options: MarkdownOptions = {}): s
       },
       code({ text, lang, raw }) {
         const code = codeBlockSource(raw, text);
+        if (formulas && code.complete && /^(?:math|latex)(?:\s|$)/i.test(lang?.trim() ?? '')) {
+          const block = formula({ source: code.text, tex: code.text, display: true, fenced: true });
+          if (block) return block;
+        }
         const preview = !!options.uiPreviews && code.complete && lang?.trim() === 'ui' &&
           code.text.length <= maxOutlineBytes &&
           !/[\p{Cc}\p{Bidi_Control}]/u.test(code.text.replaceAll('\n', ''));
         return renderCodeBlock(code.text, lang ?? '', preview ? undefined : highlight, code.complete, preview);
       },
       codespan({ text, raw }) {
-        if (!options.workspace || options.previewLinks || linkDepth || !remainingInlineFiles ||
-            /[\r\n]/.test(raw) || !inlineFile(text, options.workspace)) return false;
-        remainingInlineFiles--;
+        if (linkDepth || !inlineFiles.remaining || /[\r\n]/.test(raw)) return false;
+        if (options.previewLinks) {
+          const href = !options.workspace && options.previewCode?.(text);
+          if (!href) return false;
+          inlineFiles.remaining--;
+          return '<a data-inline-file href="' + escapeHtml(href) + '"><code>' + escapeHtml(text) + '</code></a>';
+        }
+        if (!options.workspace || !inlineFile(text, options.workspace)) return false;
+        inlineFiles.remaining--;
         return '<code data-inline-file>' + escapeHtml(text) + '</code>';
       },
       link({ href, title, tokens }) {

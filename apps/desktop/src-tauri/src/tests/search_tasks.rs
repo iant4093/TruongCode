@@ -445,6 +445,37 @@ async fn malformed_search_visibility_never_requests_legacy_results_or_consumes_t
     assert!(search(json!({"query":"needle","request":token,"visiblity":visibility()})).is_err());
     for (key, bad) in [
         ("unknown", json!(true)),
+        ("criteria", json!(null)),
+        ("criteria", json!({})),
+        ("criteria", json!({"since":null,"sort":"relevance"})),
+        (
+            "criteria",
+            json!({"since":null,"end":null,"sort":"relevance"}),
+        ),
+        (
+            "criteria",
+            json!({"since":null,"until":null,"sort":"unknown"}),
+        ),
+        (
+            "criteria",
+            json!({"since":false,"until":null,"sort":"updated"}),
+        ),
+        (
+            "criteria",
+            json!({"since":"2026-02-29","until":null,"sort":"updated"}),
+        ),
+        (
+            "criteria",
+            json!({"since":"2025-03-01","until":"2025-02-28","sort":"updated"}),
+        ),
+        (
+            "criteria",
+            json!({"since":"2025-03-01T00:00:00Z","until":null,"sort":"updated"}),
+        ),
+        (
+            "criteria",
+            json!({"since":null,"until":null,"sort":"updated","extra":true}),
+        ),
         ("showHidden", json!("false")),
         ("showArchived", json!(0)),
         ("archived", json!(null)),
@@ -475,6 +506,72 @@ async fn malformed_search_visibility_never_requests_legacy_results_or_consumes_t
         search(body(&policy)).unwrap(),
         json!({"hits":[],"hidden_count":1,"archived_count":0})
     );
+    assert_eq!(provider.request_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dated_ipc_search_respects_message_boundaries_scope_order_pins_and_archive_counts() {
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    let (host, _sink) = start_runtime(&fixture).await;
+    app.manage(Arc::clone(&host));
+    let main = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let here = host.bootstrap().await.unwrap().workspace_path;
+    let db = open_db(&fixture);
+    let outside = add_project(&fixture, "registered but quiet");
+    add_match(&db, &outside);
+    let mut rows = [add_match(&db, &here), add_match(&db, &here)]
+        .map(|id| db.get_session(id).unwrap().unwrap());
+    rows.sort_by_key(|row| (row.updated_at, row.created_at, std::cmp::Reverse(row.id)));
+    let [older, newer] = rows.map(|row| row.id);
+    for (id, time, text) in [
+        (older, 86_399_999, "needle too early"),
+        (older, 86_400_000, "needle at start"),
+        (older, 172_799_999, "needle at end"),
+        (older, 172_800_000, "needle too late"),
+        (newer, 150_000_000, "needle middle"),
+    ] {
+        db.append_message(&Message::text(id, Role::User, text, time))
+            .unwrap();
+    }
+    let consumer = Uuid::new_v4();
+    let search = |sequence: u64, workspace: &str, policy: &Value, limit: u32| {
+        invoke_ipc(
+            &main,
+            "search_sessions",
+            json!({
+                "request":{"consumer":consumer,"sequence":sequence},"query":"needle","workspace":workspace,
+                "limit":limit,"visibility":policy
+            }),
+        )
+    };
+    let mut policy = visibility();
+    policy["criteria"] = json!({"since":"1970-01-02","until":"1970-01-02","sort":"relevance"});
+    let hits = search(1, &here, &policy, 2).unwrap();
+    assert_eq!(hits["hits"][0]["id"], json!(older));
+    assert_eq!(hits["hits"][0]["title_matches"], json!(0));
+    assert_eq!(hits["hits"][0]["message_matches"], json!(2));
+    assert!(!hits.to_string().contains("too early") && !hits.to_string().contains("too late"));
+    policy["criteria"]["sort"] = json!("updated");
+    let first = search(2, &here, &policy, 1).unwrap();
+    assert_eq!(first["hits"], json!([hits["hits"][1]]));
+    assert_eq!(first["hits"][0]["id"], json!(newer));
+    policy["pinned"] = json!([older]);
+    assert_eq!(
+        search(3, &here, &policy, 1).unwrap()["hits"],
+        json!([hits["hits"][0]])
+    );
+    db.set_session_archived(older, true).unwrap();
+    let remaining = search(4, &here, &policy, 1).unwrap();
+    assert_eq!(remaining["hits"], first["hits"]);
+    assert_eq!(remaining["archived_count"], json!(1));
+    assert_eq!(search(5, &outside, &policy, 1).unwrap()["hits"], json!([]));
+    assert!(search(6, "unknown-project", &policy, 1).is_err());
     assert_eq!(provider.request_count(), 0);
 }
 

@@ -690,6 +690,10 @@ impl AppState {
         }
         let replacement = format!("{path} ");
         let end = self.composer.cursor().min(self.composer.chars().len());
+        if let Err(warning) = self.composer.check_file_mark(path, start.min(end)..end) {
+            self.push_notice(super::state::NoticeKind::Warning, warning);
+            return;
+        }
         // A deliberate @ selection may supply the entire directory.
         // Never treat a surrounding argument, quote or suffix as selected.
         let chars = self.composer.chars();
@@ -704,7 +708,7 @@ impl AppState {
         self.composer
             .replace_token(start.min(end), end, &replacement);
         if valid_relative(path.strip_suffix('/').unwrap_or(path)) {
-            self.composer.note_file(start.min(end), path, false);
+            self.note_workspace_path(start.min(end), path);
             if whole_directory {
                 self.mark_directory_command(true);
             }

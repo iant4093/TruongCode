@@ -172,6 +172,66 @@ async fn windows_echo_smoke() {
     }
 }
 
+#[tokio::test]
+async fn pty_drops_inherited_vte_and_api_keys_before_applying_user_settings() {
+    use opencode_tools::env_secrets::StaticEnvSecrets;
+
+    // Isolate the parent environment without mutating variables observed by
+    // concurrent tests. Use the default interpreter for this platform.
+    let (marker, api_key, setting) = if cfg!(windows) {
+        ("vTe_VeRsIoN", "TC_TEST_Api_Key", "vte_version_extra")
+    } else {
+        ("VTE_VERSION", "TC_TEST_API_KEY", "VTE_VERSION_EXTRA")
+    };
+    const CHILD: &str = "TRUONGCODE_TEST_EMBEDDED_PTY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "pty_drops_inherited_vte_and_api_keys_before_applying_user_settings",
+            ])
+            .env(CHILD, "1")
+            .env_remove("TRUONGCODE_SHELL")
+            .env(marker, "7600")
+            .env(api_key, "dummy-key")
+            .env("VTE_VERSION_EXTRA", "保持")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let temp = TempDir::new().unwrap();
+    let (ctx, _) = allow_context(&temp);
+    let configured = BashTool::new().with_env_secrets(Arc::new(StaticEnvSecrets::from_pairs([
+        ("VTE_VERSION", "explicit"),
+        (setting, "変更"),
+    ])));
+    #[cfg(unix)]
+    let commands = [
+        r#"test -z "${VTE_VERSION+x}" && test -z "${TC_TEST_API_KEY+x}" && test "$VTE_VERSION_EXTRA" = 保持"#,
+        r#"test "$VTE_VERSION" = explicit && test -z "${TC_TEST_API_KEY+x}" && test "$VTE_VERSION_EXTRA" = 変更"#,
+    ];
+    // Keep cmd commands quote-free so they exercise ConPTY, not raw pipes.
+    #[cfg(windows)]
+    let commands = [
+        "if defined VTE_VERSION exit /b 1 & if defined TC_TEST_API_KEY exit /b 2 & if not x%VTE_VERSION_EXTRA%==x保持 exit /b 3 & exit /b 0",
+        "if not x%VTE_VERSION%==xexplicit exit /b 4 & if defined TC_TEST_API_KEY exit /b 5 & if not x%VTE_VERSION_EXTRA%==x変更 exit /b 6 & exit /b 0",
+    ];
+    for (tool, command) in [BashTool::new(), configured].into_iter().zip(commands) {
+        let result = tool
+            .execute(json!({"command": command, "timeout_ms": 5000}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(result.metadata["exit_code"], 0, "{}", result.content);
+    }
+}
+
 #[test]
 #[cfg(windows)]
 fn windows_provider_scrubbing_covers_mixed_case_and_registry_only_entries() {

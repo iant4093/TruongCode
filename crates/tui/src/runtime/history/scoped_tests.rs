@@ -344,3 +344,142 @@ async fn history_scoped_search_pages_the_byte_budget_and_rechecks_workspace() {
         ));
     }
 }
+
+#[tokio::test]
+async fn history_workspace_requires_all_words_in_one_row_and_supports_literal_and_any() {
+    let (db, caller, id) = sessions();
+    let (ctx, gate) = context(caller, usize::MAX);
+    let secrets = StaticEnvSecrets::from_pairs([("SECRET", "private-token")]);
+    let run = |v| execute(&ctx, v, &db, &secrets);
+    let second = db
+        .create_session(&NewSession::new("w", "m").with_title("Alpine"))
+        .unwrap()
+        .id;
+    let put = |id, text| {
+        db.save_message(&Message::text(id, Role::User, text, 1))
+            .unwrap()
+    };
+    put(id, "alpine, tall blue mountains. private-token");
+    put(id, "frost OR wind");
+    put(second, "blue and green");
+    put(second, "alpine only");
+    for q in [
+        "blue alpine",
+        "ALPINE\0blue",
+        "\"tall blue\"* alpi*",
+        "blue AND alpine",
+    ] {
+        let out = run(json!({"path":"history://search","query":q}))
+            .await
+            .unwrap();
+        assert_eq!(out.metadata["count"], 1, "{q}");
+        assert!(out.content.contains(&id.to_string()));
+        assert!(!out.content.contains(&second.to_string()));
+        assert!(!out.content.contains("private-token"));
+    }
+    for choice in [
+        json!({"path":"history://search","query":"blue alpine","match":"any"}),
+        json!({"path":"history://search","query":"blue OR alpine"}),
+    ] {
+        let out = run(choice).await.unwrap();
+        assert_eq!(out.metadata["count"], 2);
+        assert!(out.content.contains(&second.to_string()));
+    }
+    let literal = run(json!({"path":"history://search","query":"frost OR wind","match":"literal"}))
+        .await
+        .unwrap();
+    assert_eq!(literal.metadata["count"], 1);
+    let no_phrase = run(json!({"path":"history://search","query":"blue alpine","match":"literal"}))
+        .await
+        .unwrap();
+    assert_eq!(no_phrase.metadata["count"], 0);
+    let excluded = run(json!({"path":"history://search","query":"alpine private-token"}))
+        .await
+        .unwrap();
+    assert_eq!(excluded.metadata["count"], 0);
+    assert!(gate
+        .targets
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|s| s == "history://search"));
+}
+
+#[tokio::test]
+async fn history_filters_match_timestamp_before_ranking_and_keep_filtered_anchors_stable() {
+    let (db, caller, id) = sessions();
+    let (ctx, gate) = context(caller, usize::MAX);
+    let secrets = StaticEnvSecrets::from_pairs([("SECRET", "private-token")]);
+    let run = |v| execute(&ctx, v, &db, &secrets);
+    let second = db
+        .create_session(&NewSession::new("w", "m").with_title("Second"))
+        .unwrap()
+        .id;
+    let put = |id, text, time| {
+        db.save_message(&Message::text(id, Role::User, text, time))
+            .unwrap()
+    };
+    put(id, "drizzle day one", 86_399_999);
+    put(id, "drizzle early", 86_400_000);
+    put(id, "drizzle late", 86_400_001);
+    put(second, "drizzle noon private-token", 129_600_000);
+    put(id, "later unrelated activity", 129_700_000);
+    put(id, "drizzle tomorrow", 172_800_000);
+    let filter = json!({"path":"history://search","query":"drizzle","sort":"recent","since":"1970-01-02","until":"1970-01-02","limit":1});
+    let first = run(filter.clone()).await.unwrap();
+    assert_eq!(first.metadata["count"], 2);
+    assert_eq!(first.metadata["sort"], "recent");
+    assert_eq!(first.metadata["next_offset"], 2);
+    assert!(first.content.contains(&second.to_string()));
+    assert!(first.content.contains("1970-01-02 12:00:00Z"));
+    assert!(!first.content.contains("private-token"));
+    assert!(!first.content.contains(&id.to_string()));
+    let mut page = filter;
+    page["offset"] = json!(2);
+    let next = run(page).await.unwrap();
+    assert!(next.metadata["next_offset"].is_null());
+    assert!(next.content.contains(&id.to_string()));
+    assert!(!next.content.contains("(offset="));
+    assert!(!next.content.contains("tomorrow"));
+    assert!(!next.content.contains("day one"));
+    assert!(next.content.find("late").unwrap() < next.content.find("early").unwrap());
+    let path = format!("history://{id}");
+    let mut scoped = json!({"path":path,"query":"drizzle","since":"1970-01-02T01:00:00+01:00",
+                          "until":"1970-01-02T00:00:00.001Z","limit":1});
+    let recent = run(scoped.clone()).await.unwrap();
+    assert_eq!(recent.metadata["hits"][0]["created_at"], 86_400_001);
+    scoped["anchor"] = recent.metadata["older"].clone();
+    scoped["direction"] = json!("before");
+    let previous = run(scoped).await.unwrap();
+    assert_eq!(previous.metadata["hits"][0]["created_at"], 86_400_000);
+    assert!(previous.metadata["older"].is_null());
+    let none=run(json!({"path":"history://search","query":"private-title","since":"1970-01-02","until":"1970-01-02"})).await.unwrap();
+    assert_eq!(none.metadata["count"], 0);
+    assert!(gate
+        .targets
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|s| s == "history://search" || s == &path));
+}
+
+#[tokio::test]
+async fn history_bad_time_ranges_and_non_search_filters_never_request_permission() {
+    let (db, caller, id) = sessions();
+    let (ctx, gate) = context(caller, usize::MAX);
+    let secrets = StaticEnvSecrets::from_pairs([("SECRET", "private-token")]);
+    let path = format!("history://{id}");
+    for v in [
+        json!({"path":"history://search","query":"hello","since":"2025-02-29"}),
+        json!({"path":"history://search","since":"2025-02-28","until":"2024-06-01"}),
+        json!({"path":"history://search","query":"\0\0"}),
+        json!({"path":"history://search","match":"any"}),
+        json!({"path":"history://search","sort":"random"}),
+        json!({"path":path,"since":"2026-01-01"}),
+        json!({"path":path,"query":"hello","sort":"recent"}),
+        json!({"path":path,"calls":true,"until":"2026-01-01"}),
+    ] {
+        assert!(execute(&ctx, v, &db, &secrets).await.is_err());
+    }
+    assert!(gate.targets.lock().unwrap().is_empty());
+}

@@ -1,7 +1,41 @@
 import { expect, it } from 'vitest';
-import { markdownLinkTab, markdownLinkTip } from '../lib/markdownLinkTip';
+import { markdownCodeHref, markdownLinkTab, markdownLinkTip } from '../lib/markdownLinkTip';
 
 const label = (href: string, workspace = '/work/repo') => markdownLinkTip(href, 'guide/README.md', workspace);
+
+it('maps literal file code to local Markdown links relative to the displayed document', () => {
+  for (const workspace of ['/work/repo', 'C:\\work\\repo', '\\\\server\\share\\repo']) {
+    for (const [text, description] of [
+      ['README', 'File · guide/README'],
+      ['.\\lib.rs:2:3', 'File · guide/lib.rs:2:3'],
+      ['../src/main.rs:14-16', 'File · src/main.rs:14–16'],
+      ['..\\src\\main.rs#L3C5', 'File · src/main.rs:3:5'],
+      ['../Cargo.toml#L10-L12', 'File · Cargo.toml:10–12'],
+      ['../docs/intro.md#usage', 'File · docs/intro.md#usage'],
+      ['README.md#étape', 'Section · #étape'],
+    ]) {
+      const href = markdownCodeHref(text, 'guide/README.md', workspace);
+      expect(href, text).toBeTruthy();
+      expect(label(href!, workspace), text).toBe(description);
+    }
+  }
+});
+
+it('keeps ambiguous, hidden, private and escaping inline paths inert in the reader', () => {
+  const file = 'guide/README.md';
+  for (const text of [
+    '../../other.rs', '../..\\outside.rs', '../lib/../src/main.rs', '../.github/workflows/a.yml',
+    'src/credentials.json', '../.env', 'node_modules/react/index.js', '../src/auth.json', 'token.ts',
+    'go.md#secret', 'go.md#L0', 'go.md#L4-L1', 'src/a.rs:1:0', 'a.md#../../x', 'main.ts#hello',
+    'cat src/main.rs', 'cat main.rs', 'npm install', 'process.env', 'x.ts?flag', 'src/%2e%2e/x.ts',
+    'javascript:x.ts', 'file:///work/repo/main.rs', 'https://site/file.ts', 'mailto:user@site.test',
+    '//example/a.js', '\\\\example\\a.js', '/work/repo/main.rs', 'C:\\work\\repo\\main.rs',
+    'src/AUX.txt', 'src/file\u202e.ts', './https://site/file.ts', '../C:/work/repo/main.rs',
+  ]) expect(markdownCodeHref(text, file, '/work/repo'), text).toBeNull();
+  for (const path of ['../../notes.md', '.ssh/notes.md', 'config/credentials.md']) {
+    expect(markdownCodeHref('../main.rs', path, '/work/repo'), path).toBeNull();
+  }
+});
 
 it('opts in to Tab only for usable, visible targets, including on Windows', () => {
   for (const workspace of ['C:\\work', '/work']) {

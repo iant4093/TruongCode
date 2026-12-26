@@ -475,6 +475,13 @@ impl AppState {
         {
             return Err("The combined draft exceeds 64 KiB or 1,000 lines. Choose fewer lines.");
         }
+        let replace = if ticket.source.inline() {
+            let end = self.composer.chars().len();
+            end..end
+        } else {
+            ticket.start..ticket.cursor
+        };
+        self.composer.check_file_mark(content, replace)?;
         self.composer.typed_context = None;
         let start = ticket.start + prefix.len();
         if ticket.source.inline() {

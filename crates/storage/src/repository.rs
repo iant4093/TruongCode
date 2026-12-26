@@ -68,7 +68,9 @@ pub use move_session::SessionMoveReview;
 pub use recording_export::SessionExportHistory;
 pub use request_draft::ReviewedRequest;
 pub use runner_store::ChangeGuard;
-pub use search_projection::{RecordingSearch, SavedText, SearchBudget, SearchField};
+pub use search_projection::{
+    RecordingSearch, SavedText, SearchBudget, SearchField, SearchProjection,
+};
 pub use session_delete::{DeleteReplacement, SessionDeleteReview};
 pub use timeline_projection::TimelineProjection;
 pub use tool_changes::{SavedChangeKey, SavedToolChange};

@@ -16,6 +16,10 @@ use super::{runtime, CliError, EXIT_SUCCESS};
 
 /// Add either a local executable and arguments after -- or a remote endpoint.
 #[derive(Clone, PartialEq, Eq, clap::Args)]
+#[command(after_help = format!(
+    "Use whole milliseconds from 1 to {}. Omitted phases inherit the global value, then the built-in default.",
+    opencode_integrations::mcp::McpTimeout::MAX_MS
+))]
 pub struct McpAddArgs {
     /// Lowercase server name. May include digits, hyphens and underscores.
     name: String,
@@ -28,6 +32,8 @@ pub struct McpAddArgs {
     /// Probe for stateless MCP, require that revision, or use legacy sessions.
     #[arg(long, value_parser = ["auto", "2026-07-28", "legacy"], default_value = "auto")]
     protocol: String,
+    #[command(flatten)]
+    timeouts: super::mcp_timeout::TimeoutArgs,
     /// Share this registration directory as the local server's fixed MCP root in every workspace.
     #[arg(long)]
     share_cwd: bool,
@@ -125,6 +131,9 @@ fn prepare(args: &McpAddArgs) -> Result<McpServerConfig, CliError> {
             error("Invalid MCP server. Check the name, command or HTTP(S) URL and key/value pairs.")
         })?;
     let mut config = server.config;
+    // Only persist explicit per-server choices. The settings loader resolves
+    // inherited phases when it loads the trusted global file.
+    config.timeout = args.timeouts.overrides();
     // Import trims values for a form. CLI argv is already tokenized. Keep
     // significant argument whitespace and reject controls before persistence.
     if let Some((program, argv)) = args.command.split_first() {
@@ -201,11 +210,8 @@ impl Drop for Pending {
     }
 }
 
-fn register(mut paths: ConfigPaths, config: &McpServerConfig) -> Result<(), CliError> {
+fn register(mut paths: ConfigPaths, mut config: McpServerConfig) -> Result<(), CliError> {
     let dir = &paths.global_config_dir;
-    if !dir.is_absolute() {
-        return Err(error("The global config directory must be absolute."));
-    }
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -220,7 +226,7 @@ fn register(mut paths: ConfigPaths, config: &McpServerConfig) -> Result<(), CliE
     let destination = paths.global_config.clone();
     let original = read_current(&destination)?;
     let mut table =
-        toml::Table::try_from(config).map_err(|_| error("Could not encode the MCP server."))?;
+        toml::Table::try_from(&config).map_err(|_| error("Could not encode the MCP server."))?;
     table.remove("name");
     match config.transport {
         McpTransport::Stdio => {
@@ -270,15 +276,21 @@ fn register(mut paths: ConfigPaths, config: &McpServerConfig) -> Result<(), CliE
         .and_then(|()| file.sync_all())
         .map_err(|_| error("Could not save the proposed MCP configuration."))?;
     drop(file);
-    // Use the production settings loader on exactly the staged file. Point
-    // the optional project layer at a nonexistent root to avoid consulting
-    // the invoking workspace for a trusted global operation.
+    // Use the production settings loader on exactly the staged global file.
     paths.global_config = pending.path.clone();
-    paths.workspace_root = dir.join(Uuid::new_v4().to_string());
-    paths.project_config = paths.workspace_root.join("opencode.toml");
     let loaded = load_config(&paths)
         .map_err(|_| error("Invalid global config.toml or incompatible MCP table."))?;
-    if loaded.mcp_server(&config.name) != Some(config) {
+    // Compare against exactly the inherited phases in the original bytes.
+    // Filling them before encoding would pin the server to today's defaults.
+    let defaults = parsed
+        .get("mcp")
+        .and_then(|m| m.get("timeout"))
+        .map(|raw| raw.clone().try_into())
+        .transpose()
+        .map_err(|_| error("Invalid global MCP timeouts."))?
+        .unwrap_or_default();
+    config.timeout = config.timeout.with_defaults(defaults);
+    if loaded.mcp_server(&config.name) != Some(&config) {
         return Err(error(
             "MCP registration did not round-trip through the settings loader.",
         ));
@@ -298,14 +310,28 @@ fn register(mut paths: ConfigPaths, config: &McpServerConfig) -> Result<(), CliE
     Ok(())
 }
 
+// Registering and listing global servers must not consult project settings.
+pub(super) fn global_paths() -> Result<ConfigPaths, CliError> {
+    let mut paths = ConfigPaths::from_env(".")
+        .map_err(|_| error("Could not locate the global configuration."))?;
+    // A relative XDG_CONFIG_HOME or APPDATA could otherwise start a server
+    // from the invoking project as if it were a trusted global registration.
+    if !paths.global_config_dir.is_absolute() {
+        return Err(error("The global config directory must be absolute."));
+    }
+    paths.workspace_root = paths.global_config_dir.join(Uuid::new_v4().to_string());
+    paths.project_config = paths.workspace_root.join("opencode.toml");
+    Ok(paths)
+}
+
 pub(super) fn command(args: McpAddArgs) -> Result<i32, CliError> {
     let config = prepare(&args)?;
-    let paths = ConfigPaths::from_env(".")
-        .map_err(|_| error("Could not locate the global configuration."))?;
-    register(paths, &config)?;
+    let paths = global_paths()?;
+    let enabled = config.enabled;
+    register(paths, config)?;
     println!(
         "Registered a {}global MCP server.",
-        if config.enabled { "" } else { "disabled " }
+        if enabled { "" } else { "disabled " }
     );
     Ok(EXIT_SUCCESS)
 }

@@ -47,10 +47,14 @@ use uuid::Uuid;
 mod cancellation;
 #[path = "mcp/events.rs"]
 mod events;
+#[path = "mcp/poll.rs"]
+mod poll;
 #[path = "mcp/progress.rs"]
 mod progress;
 #[path = "mcp/roots.rs"]
 mod roots;
+#[path = "mcp/timeouts.rs"]
+mod timeouts;
 
 const MOCK_ENTRY_TEST: &str = "stdio_mock_server_entrypoint";
 const MOCK_MODE_ENV: &str = "OPENCODE_MCP_TEST_MODE";
@@ -148,7 +152,10 @@ fn run_mock_stdio_server(mode: &str) {
         };
         let method = message.get("method").and_then(Value::as_str).unwrap_or("");
         if matches!(mode, "cancel_legacy" | "cancel_modern")
-            && matches!(method, "tools/call" | "notifications/cancelled")
+            && matches!(
+                method,
+                "tools/call" | "events/poll" | "notifications/cancelled"
+            )
         {
             let mut wire = lifeline.as_ref().unwrap();
             writeln!(wire, "{message}").unwrap();
@@ -189,10 +196,29 @@ fn run_mock_stdio_server(mode: &str) {
         }
         let response = if matches!(mode, "app" | "no_app" | "app_modern") {
             app_reply(mode, &id, method, &params)
-        } else if mode == "event_shapes" {
+        } else if mode == "event_pages" && method == "events/list" {
+            let page = params["cursor"]
+                .as_str()
+                .unwrap_or("0")
+                .parse::<usize>()
+                .unwrap();
+            rpc_result(
+                &id,
+                json!({"resultType":"complete","events":[{
+                "name":format!("page-{page}"),"delivery":["poll"],"inputSchema":{},"payloadSchema":{}
+            }],"nextCursor":(page + 1).to_string()}),
+            )
+        } else if matches!(
+            mode,
+            "event_shapes" | "event_pages" | "event_hidden" | "event_bad_cursor"
+        ) {
             let mut reply = modern_reply(&id, method, &params);
             if method == "events/list" && params.get("cursor").is_none() {
-                events::add_event_cases(&mut reply["result"]["events"]);
+                match mode {
+                    "event_hidden" => reply["result"]["annotations"] = json!({"audience":["user"]}),
+                    "event_bad_cursor" => reply["result"]["nextCursor"] = json!(["private"]),
+                    _ => events::add_event_cases(&mut reply["result"]["events"]),
+                }
             }
             reply
         } else if mode == "modern_schema" {
@@ -1003,6 +1029,8 @@ enum HttpMode {
     AlwaysExpiredCall,
     /// T57: prompts, resources, resource templates and server instructions over HTTP.
     Extras,
+    /// Delay only the specified request. Other phases remain available.
+    Delayed(&'static str),
     /// A second resource server sharing one URI and advertising a stale entry.
     AlternateResources,
     /// T57: the first `prompts/get` answers 404 (expired session); after re-initialization the
@@ -1024,6 +1052,7 @@ fn http_extras_mode(mode: HttpMode) -> bool {
     matches!(
         mode,
         HttpMode::Extras
+            | HttpMode::Delayed(_)
             | HttpMode::AlternateResources
             | HttpMode::SessionExpiredPrompt
             | HttpMode::SessionExpiredRead
@@ -1241,6 +1270,9 @@ async fn handle_http_connection(
         // Notification (`notifications/initialized`): accept without a body.
         return write_empty(&mut stream, 202).await;
     };
+    if matches!(mode, HttpMode::Delayed(method) if method == rpc_method) {
+        tokio::time::sleep(Duration::from_millis(650)).await;
+    }
     // 2025-06-18 session expiry: the first request after the initial handshake answers 404
     // while the original session id is still in use. A re-initialized session (second
     // `initialize`) is accepted.
@@ -5384,6 +5416,16 @@ fn modern_reply(id: &Value, method: &str, params: &Value) -> Value {
         }),
         "tools/call" if params["arguments"]["place"]["label"] == "mcp-form" => forms::reply(params),
         "tools/call" => json!({"resultType":"complete","content":[{"type":"text","text":"pong"}]}),
+        "events/poll"
+            if params["name"] == "skip"
+                && params["cursor"].is_null()
+                && params.get("arguments").is_none()
+                && params.get("maxAgeMs").is_none() =>
+        {
+            json!({
+                "resultType":"complete","events":[],"hasMore":false,"nextPollMs":3000,"truncated":false
+            })
+        }
         "events/list" if params.get("cursor").is_none() => json!({
             "resultType":"complete", "ttlMs":100, "events":[
                 {"name":"issue.opened","description":"new issue","delivery":["poll","push"],

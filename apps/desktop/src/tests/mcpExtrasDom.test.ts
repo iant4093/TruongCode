@@ -85,6 +85,8 @@ describe('McpPanel — connected capability summary (T57)', () => {
     act(() => {
       root.render(
         createElement(McpPanel, {
+          workspacePath: '/work',
+          sessionId: null,
           phase: 'ready',
           busy: false,
           locked: false,

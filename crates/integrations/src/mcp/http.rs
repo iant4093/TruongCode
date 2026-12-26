@@ -402,11 +402,24 @@ impl HttpTransport {
             // response headers are still available. This never retries
             // an established session or a refreshed credential.
             let first = !refreshed_once && !headers.contains_key(SESSION_HEADER);
+            let payload = if method == "events/poll" {
+                // A stream body is not cloneable, disabling transparent HTTP
+                // retries for a manually approved, single-page request.
+                headers.remove(reqwest::header::TRANSFER_ENCODING);
+                headers.insert(
+                    reqwest::header::CONTENT_LENGTH,
+                    HeaderValue::from(body.len()),
+                );
+                let frame = Ok::<_, std::io::Error>(body.clone());
+                reqwest::Body::wrap_stream(futures::stream::once(std::future::ready(frame)))
+            } else {
+                reqwest::Body::from(body.clone())
+            };
             let response = self
                 .client
                 .post(self.url.clone())
                 .headers(headers)
-                .body(body.clone())
+                .body(payload)
                 .send()
                 .await;
             if first {
@@ -441,6 +454,18 @@ impl HttpTransport {
                 // OAuth disabled: keep the pre-T67 plain HTTP error path.
                 return Ok(response);
             };
+            if method == "events/poll" {
+                // Expiry requires another user-initiated attempt. Never resend
+                // this cursor or its routing values after authentication.
+                let message =
+                    "MCP event polling requires authentication. Sign in again from Settings."
+                        .to_owned();
+                oauth.mark_needs_auth(&message);
+                return Err(McpError::AuthRequired {
+                    server: self.server.clone(),
+                    message,
+                });
+            }
             if refreshed_once {
                 let message = format!(
                     "MCP server `{}` rejected the refreshed OAuth token. Sign in again from Settings → MCP servers.",
@@ -849,6 +874,11 @@ impl RpcTransport for HttpTransport {
                 self.remember_session(response.headers());
             }
             if !status.is_success() {
+                if method == "events/poll" {
+                    // A rejection can echo arguments, header values or a
+                    // cursor. Do not read or return the error body.
+                    return Err(self.status_error(method, status, ""));
+                }
                 if modern && method == "tools/call" && status == StatusCode::BAD_REQUEST {
                     let params = &message["params"];
                     if schema.is_some()

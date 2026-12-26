@@ -372,7 +372,7 @@ export function SettingsView({
   onUpsertMcpServer: (input: McpServerInput) => Promise<string | null>;
   onDeleteMcpServer: (name: string) => Promise<string | null>;
   onSetMcpServerEnabled: (name: string, enabled: boolean) => Promise<string | null>;
-  onApplyOpencodeMcpImport: (path: string, names: string[]) => Promise<string | null>;
+  onApplyOpencodeMcpImport: (reviewId: string, names: string[]) => Promise<string | null>;
   /** T67: MCP OAuth sign-in / sign-out / retry actions; each resolves with the host error or null. */
   onStartMcpOAuth: (server: string) => Promise<string | null>;
   onSignOutMcp: (server: string) => Promise<string | null>;
@@ -964,6 +964,10 @@ export function SettingsView({
 
           {activeTab === 'mcp' && (
             <McpPanel
+              key={JSON.stringify([preferences.activeTabId, board.workspacePath,
+                board.activeSessionId, board.activeSession?.created_at])}
+              workspacePath={board.workspacePath}
+              sessionId={board.activeSessionId}
               phase={phase}
               busy={board.busy}
               locked={inFlight}

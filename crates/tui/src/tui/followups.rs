@@ -6,7 +6,7 @@ use std::fmt;
 use uuid::Uuid;
 
 use super::{
-    state::{AppState, NoticeKind, SteerDraft, TranscriptEntry},
+    state::{AppState, NoticeKind, QueueOrigin, SteerDraft, Submission, TranscriptEntry},
     tabs::Tab,
     workspace::DirectoryId,
 };
@@ -74,27 +74,27 @@ pub(super) struct Pending<'a> {
     pub text: &'a str,
 }
 
-// Keep the existing text projection, but remember which rows actually
-// came from plain drafts. Restoration and dispatch do not depend on this.
+// Keep provenance aligned by position. Identical text in another row can
+// have different file selections and different merge eligibility.
 #[derive(Default)]
 struct Drafts {
     text: VecDeque<String>,
-    mergeable: VecDeque<bool>,
+    origins: VecDeque<QueueOrigin>,
 }
 
 impl Drafts {
-    fn insert(&mut self, index: usize, prompt: String, mergeable: bool) {
+    fn insert(&mut self, index: usize, prompt: String, origin: QueueOrigin) {
         self.text.insert(index, prompt);
-        self.mergeable.insert(index, mergeable);
+        self.origins.insert(index, origin);
     }
 
-    fn push(&mut self, prompt: String, mergeable: bool) {
-        self.insert(self.text.len(), prompt, mergeable);
+    fn push(&mut self, prompt: String, origin: QueueOrigin) {
+        self.insert(self.text.len(), prompt, origin);
     }
 
     fn append(&mut self, other: &mut Self) {
         self.text.append(&mut other.text);
-        self.mergeable.append(&mut other.mergeable);
+        self.origins.append(&mut other.origins);
     }
 }
 
@@ -251,10 +251,11 @@ impl Followups {
 
     pub(super) fn park_withdrawn(&mut self, session: Uuid, mut draft: SteerDraft) {
         self.pause();
+        let origin = draft.queue_origin();
         self.drafts
             .entry(session)
             .or_default()
-            .push(std::mem::take(&mut *draft.text), false);
+            .push(std::mem::take(&mut *draft.text), origin);
     }
 
     fn recovery(&self, tab: &Tab) -> Option<&Direct> {
@@ -440,9 +441,8 @@ impl Followups {
     pub(super) fn mergeable(&self, session: Uuid, index: usize) -> bool {
         self.drafts
             .get(&session)
-            .and_then(|rows| rows.mergeable.get(index))
-            .copied()
-            == Some(true)
+            .and_then(|rows| rows.origins.get(index))
+            .is_some_and(|origin| origin.mergeable)
     }
 
     pub(super) fn move_prompt(
@@ -457,20 +457,28 @@ impl Followups {
             return None;
         }
         list.text.swap(index, next);
-        list.mergeable.swap(index, next);
+        list.origins.swap(index, next);
         self.revision = Uuid::new_v4();
         Some(next)
     }
 
     pub(super) fn remove(&mut self, session: Uuid, index: usize) -> Option<String> {
+        self.take_draft(session, index).map(|(prompt, _)| prompt)
+    }
+
+    pub(super) fn take_draft(
+        &mut self,
+        session: Uuid,
+        index: usize,
+    ) -> Option<(String, QueueOrigin)> {
         let list = self.drafts.get_mut(&session)?;
         let prompt = list.text.remove(index)?;
-        list.mergeable.remove(index);
+        let origin = list.origins.remove(index)?;
         self.revision = Uuid::new_v4();
         if list.text.is_empty() {
             self.drafts.remove(&session);
         }
-        Some(prompt)
+        Some((prompt, origin))
     }
 }
 
@@ -570,7 +578,7 @@ impl AppState {
         }
         self.followups.pause();
         let list = self.followups.drafts.entry(tab.id).or_default();
-        list.insert(index.min(list.text.len()), prompt, true);
+        list.insert(index.min(list.text.len()), prompt, QueueOrigin::plain());
         true
     }
 
@@ -588,11 +596,12 @@ impl AppState {
             } else if let Some(warning) = self.queue_limit(&draft) {
                 warning
             } else {
+                let origin = self.composer.queue_origin(&draft);
                 self.followups
                     .drafts
                     .entry(session)
                     .or_default()
-                    .push(draft, self.composer.plain_queue_input());
+                    .push(draft, origin);
                 self.followups.revision = Uuid::new_v4();
                 self.composer.clear();
                 return;
@@ -605,7 +614,7 @@ impl AppState {
         session: Uuid,
         job: u64,
         completed: bool,
-    ) -> Option<String> {
+    ) -> Option<Submission> {
         if self.followups.active != Some((session, job)) {
             return None;
         }
@@ -622,10 +631,10 @@ impl AppState {
         }
         // Keep indentation and final newlines from a queued paste. The
         // plain-prompt check above already rejects blank or command input.
-        let prompt = self.followups.remove(session, 0)?;
-        self.composer.record_prompt(&prompt);
+        let (text, origin) = self.followups.take_draft(session, 0)?;
+        let prompt = self.composer.record_queued(text, origin);
         self.transcript.push(TranscriptEntry::User {
-            text: prompt.clone(),
+            text: prompt.text.clone(),
         });
         self.on_submission();
         Some(prompt)

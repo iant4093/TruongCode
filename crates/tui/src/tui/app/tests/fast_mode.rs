@@ -12,12 +12,19 @@ const MODEL: &str = "claude-opus-5-5";
 #[derive(Default)]
 struct RecordingProvider {
     tiers: Mutex<Vec<bool>>,
+    skill_descriptions: Mutex<Vec<String>>,
     disabled: AtomicBool,
 }
 
 impl RecordingProvider {
-    fn respond(&self, fast: bool) -> ProviderStream {
+    fn respond(&self, fast: bool, request: CompletionRequest) -> ProviderStream {
         self.tiers.lock().unwrap().push(fast);
+        if let Some(skill) = request.tools.into_iter().find(|tool| tool.name == "skill") {
+            self.skill_descriptions
+                .lock()
+                .unwrap()
+                .push(skill.description);
+        }
         Box::pin(futures::stream::iter([
             Ok(StreamChunk::TextDelta("answered".to_owned())),
             Ok(StreamChunk::Usage(TokenUsage {
@@ -39,19 +46,23 @@ impl Provider for RecordingProvider {
     fn supports_fast_mode(&self, model: &str) -> bool {
         model == MODEL && !self.disabled.load(Ordering::SeqCst)
     }
-    async fn stream(&self, _: CompletionRequest) -> Result<ProviderStream, ProviderError> {
-        Ok(self.respond(false))
+    async fn stream(&self, request: CompletionRequest) -> Result<ProviderStream, ProviderError> {
+        Ok(self.respond(false, request))
     }
     async fn stream_fast(
         &self,
         request: CompletionRequest,
     ) -> Result<ProviderStream, ProviderError> {
         assert!(self.supports_fast_mode(&request.model_id));
-        Ok(self.respond(true))
+        Ok(self.respond(true, request))
     }
 }
 
 async fn fast_host(fixture: &TuiFixture) -> (Host, Arc<RecordingProvider>) {
+    mock_host(fixture, false).await
+}
+
+async fn mock_host(fixture: &TuiFixture, audio: bool) -> (Host, Arc<RecordingProvider>) {
     let path = fixture.paths.model_catalog.as_ref().unwrap();
     let catalog = std::fs::read_to_string(path)
         .unwrap()
@@ -72,6 +83,16 @@ async fn fast_host(fixture: &TuiFixture) -> (Host, Arc<RecordingProvider>) {
         custom.provider = provider.clone();
     }
     runtime.loaded.catalog.providers[0].base_url = "https://api.anthropic.com".to_owned();
+    if audio {
+        // Only this in-memory provider accepts the synthetic recording.
+        runtime.model.input_media.get_or_insert_default().recordings =
+            Some(opencode_core::RecordingInput::Audio);
+        for model in &mut runtime.loaded.catalog.models {
+            if model.id == runtime.model.id {
+                model.input_media = runtime.model.input_media.clone();
+            }
+        }
+    }
     let mut host = Host::new(runtime, fixture.options()).unwrap();
     host.rename_session(host.session_id, "fast fixture".into());
     (host, provider)
@@ -94,6 +115,61 @@ fn display(host: &mut Host, width: u16, height: u16) -> String {
 
 async fn approve(host: &mut Host) {
     host_key(host, KeyCode::Char('y'), KeyModifiers::CONTROL).await;
+}
+
+#[tokio::test]
+async fn fast_and_recording_file_skill_collisions_keep_only_typed_mentions() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    for id in ["chosen", "typed"] {
+        fixture.write_workspace_file(
+            &format!(".opencode/skills/{id}/SKILL.md"),
+            "---\ndescription: test\ndisable-model-invocation: true\n---\nPRIVATE_BODY",
+        );
+    }
+    let (mut host, provider) = mock_host(&fixture, true).await;
+    std::fs::write(
+        fixture.workspace.join("mock.wav"),
+        crate::cli::attachments::recording_fixture::WAVE,
+    )
+    .unwrap();
+    for route in ["shortcut", "slash", "recording"] {
+        if route == "recording" {
+            submit_draft(&mut host, "/attach mock.wav").await;
+            assert!(host.state.pending_files.has_recordings());
+        }
+        let prefix = if route == "slash" {
+            "/fast\u{3000}  apply "
+        } else {
+            "apply "
+        };
+        host.state.composer.set_text(&format!("{prefix}@cho"));
+        host.state
+            .insert_workspace_file("cho", 0, prefix.chars().count(), "@chosen");
+        host.state.composer.insert_str("and @typed please");
+        if route == "shortcut" {
+            workspace_shortcut(&mut host, 'f').await;
+        } else {
+            host_key_plain(&mut host, KeyCode::Enter).await;
+        }
+        if route != "recording" {
+            assert!(display(&mut host, 110, 26).contains("Fast mode"));
+            approve(&mut host).await;
+        }
+        assert!(host.state.busy, "{}", rendered_screen(&host.state));
+        next_turn(&mut host).await;
+    }
+    assert_eq!(*provider.tiers.lock().unwrap(), [true, true, false]);
+    let descriptions = provider.skill_descriptions.lock().unwrap();
+    assert_eq!(descriptions.len(), 3);
+    assert!(
+        descriptions
+            .iter()
+            .all(|text| text.ends_with("The current user message mentions typed.")),
+        "{descriptions:?}"
+    );
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
 }
 
 #[tokio::test]

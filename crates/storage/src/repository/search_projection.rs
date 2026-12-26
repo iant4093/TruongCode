@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{parse_role, raw_session, Role, SessionRecord, SqliteRepository, StorageError};
+use crate::recall::RecallRange;
 use opencode_core::agent::TODO_SECTION_HEADING;
 use opencode_core::recording::{recording_kind, sanitize_recording_name};
 use rusqlite::{params, types::ValueRef, Row};
@@ -26,6 +27,30 @@ pub enum RecordingSearch {
     FileName,
     /// The terminal displays an audio/video label and a safe default name.
     KindAndName,
+}
+
+/// Choose the representation of recording labels and restrict transcript
+/// matches by message time. Titles are filtered by the caller separately.
+#[derive(Clone, Copy)]
+pub struct SearchProjection {
+    labels: RecordingSearch,
+    range: RecallRange,
+}
+
+impl RecordingSearch {
+    /// Match only messages created in this inclusive interval.
+    pub fn in_range(self, range: RecallRange) -> SearchProjection {
+        SearchProjection {
+            labels: self,
+            range,
+        }
+    }
+}
+
+impl From<RecordingSearch> for SearchProjection {
+    fn from(labels: RecordingSearch) -> Self {
+        labels.in_range(RecallRange::default())
+    }
 }
 
 /// One bounded, borrowed field. Only chat prose can be a jump target.
@@ -152,8 +177,9 @@ LEFT JOIN json_tree(
         THEN p.payload_json END
     END, '$.arguments'
 ) node ON true
-WHERE m.session_id=?1 AND m.seq<=coalesce((
-    SELECT seq FROM messages WHERE session_id=?1 ORDER BY seq LIMIT 1 OFFSET ?4
+WHERE m.session_id=?1 AND m.created_at BETWEEN ?7 AND ?8 AND m.seq<=coalesce((
+    SELECT seq FROM messages WHERE session_id=?1 AND created_at BETWEEN ?7 AND ?8
+    ORDER BY seq LIMIT 1 OFFSET ?4
 ),9223372036854775807)
 ORDER BY m.seq,p.seq LIMIT ?5";
 
@@ -166,6 +192,20 @@ impl SqliteRepository {
         &self,
         workspace: Option<&str>,
         ids: Option<&[Uuid]>,
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<(SessionRecord, Option<bool>)>, StorageError> {
+        self.search_session_rows_in_range(workspace, ids, RecallRange::default(), cancelled)
+    }
+
+    /// Before limiting the candidate set, admit chats whose title was created
+    /// in range or which have a potentially searchable part in range. Only
+    /// metadata is examined. Visitors must still check exact ownership, the
+    /// title date and individual field dates before returning any text.
+    pub fn search_session_rows_in_range(
+        &self,
+        workspace: Option<&str>,
+        ids: Option<&[Uuid]>,
+        range: RecallRange,
         cancelled: &AtomicBool,
     ) -> Result<Vec<(SessionRecord, Option<bool>)>, StorageError> {
         if cancelled.load(Ordering::Acquire) || ids.is_some_and(<[Uuid]>::is_empty) {
@@ -195,9 +235,15 @@ impl SqliteRepository {
         };
         let mut statement = db.prepare_cached(&format!(
             "SELECT s.id,s.parent_id,s.title,s.workspace_path,s.mode,s.model_id,s.created_at,s.updated_at,{archived}
-             FROM sessions s WHERE {project} AND {selected}"
+             FROM sessions s WHERE {project} AND {selected} AND
+             (s.created_at BETWEEN ?3 AND ?4 OR EXISTS(
+                SELECT 1 FROM messages m JOIN message_parts p ON p.message_id=m.id
+                 WHERE m.session_id=s.id AND m.created_at BETWEEN ?3 AND ?4
+                   AND m.role IN ('user','assistant','tool')
+                   AND p.kind IN ('text','compaction','image','document','recording','tool_call','tool_result')))"
         ))?;
-        let mut rows = statement.query(params![workspace, subset])?;
+        let (since, until) = range.bounds();
+        let mut rows = statement.query(params![workspace, subset, since, until])?;
         let mut result = Vec::new();
         while !cancelled.load(Ordering::Acquire) {
             let Some(row) = rows.next()? else {
@@ -216,14 +262,14 @@ impl SqliteRepository {
         &self,
         expected: &SessionRecord,
         archived: bool,
-        labels: RecordingSearch,
+        projection: impl Into<SearchProjection>,
         budget: &mut SearchBudget,
         visit: impl FnMut(SearchField<'_>),
     ) -> Result<bool, StorageError> {
         self.visit_search_fields_cancellable(
             expected,
             archived,
-            labels,
+            projection,
             budget,
             &AtomicBool::new(false),
             visit,
@@ -238,7 +284,7 @@ impl SqliteRepository {
         &self,
         expected: &SessionRecord,
         archived: bool,
-        labels: RecordingSearch,
+        projection: impl Into<SearchProjection>,
         budget: &mut SearchBudget,
         cancelled: &AtomicBool,
         mut visit: impl FnMut(SearchField<'_>),
@@ -286,6 +332,8 @@ impl SqliteRepository {
         if !owned {
             return Ok(false);
         }
+        let SearchProjection { labels, range } = projection.into();
+        let (since, until) = range.bounds();
         let max_bytes = budget.chars * 4;
         let marker = format!("\n\n{TODO_SECTION_HEADING}\n- [");
         let mut statement = tx.prepare_cached(FIELDS)?;
@@ -296,6 +344,8 @@ impl SqliteRepository {
             (budget.messages - 1) as i64,
             budget.rows as i64,
             marker.as_bytes(),
+            since,
+            until,
         ])?;
         let mut previous = None;
         let mut call = None::<String>;
@@ -682,6 +732,89 @@ mod tests {
         let cached = db.prepare_cached(FIELDS).unwrap();
         assert_eq!(cached.get_status(StatementStatus::Run), 1);
         assert_eq!(cached.get_status(StatementStatus::Sort), 0);
+    }
+
+    #[test]
+    fn dated_search_filters_before_clipping_rows_and_rechecks_scope() {
+        let db = SqliteRepository::open_in_memory().unwrap();
+        let seed = |workspace| {
+            db.create_session(&NewSession::new(workspace, "test"))
+                .unwrap()
+        };
+        let primary = seed("here");
+        let other = seed("elsewhere");
+        let hidden = seed("here");
+        let title = seed("here");
+        for (id, role, value, ms) in [
+            (primary.id, Role::User, "late", 31),
+            (primary.id, Role::Assistant, "early", 19),
+            (primary.id, Role::User, "start", 20),
+            (primary.id, Role::Assistant, "end", 30),
+            (other.id, Role::User, "other", 24),
+            (hidden.id, Role::System, "hidden", 23),
+        ] {
+            db.append_message(&Message::text(id, role, value, ms))
+                .unwrap();
+        }
+        db.lock()
+            .unwrap()
+            .execute(
+                "UPDATE sessions SET created_at=21 WHERE id=?1",
+                [title.id.to_string()],
+            )
+            .unwrap();
+        let range = RecallRange {
+            since: Some(20),
+            until: Some(30),
+        };
+        let cancel = AtomicBool::new(false);
+        let rows = db
+            .search_session_rows_in_range(Some("here"), None, range, &cancel)
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|(s, _)| s.id == title.id));
+        let (owner, _) = rows.iter().find(|(s, _)| s.id == primary.id).unwrap();
+        let visit = |expected: &SessionRecord, archived, window, limit| {
+            let mut hits = Vec::new();
+            let mut work = SearchBudget::new(limit, 400, 100);
+            let ok = db
+                .visit_search_fields(
+                    expected,
+                    archived,
+                    RecordingSearch::FileName.in_range(window),
+                    &mut work,
+                    |field| hits.push(field.text.to_owned()),
+                )
+                .unwrap();
+            (ok, hits)
+        };
+        assert_eq!(visit(owner, false, range, 1), (true, vec!["start".into()]));
+        assert_eq!(
+            visit(owner, false, range, 2),
+            (true, vec!["start".into(), "end".into()])
+        );
+        assert_eq!(visit(owner, true, range, 2), (false, vec![]));
+        let mut stale = owner.clone();
+        stale.title.push('!');
+        assert_eq!(visit(&stale, false, range, 2), (false, vec![]));
+        let inverted = RecallRange {
+            since: Some(30),
+            until: Some(20),
+        };
+        assert_eq!(visit(owner, false, inverted, 2), (true, vec![]));
+        assert!(db
+            .search_session_rows_in_range(None, None, inverted, &cancel)
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .search_session_rows_in_range(None, Some(&[hidden.id]), range, &cancel)
+            .unwrap()
+            .is_empty());
+        cancel.store(true, Ordering::Release);
+        assert!(db
+            .search_session_rows_in_range(None, None, range, &cancel)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

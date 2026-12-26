@@ -11,7 +11,7 @@ import { markdownRects, type MarkdownFindPosition } from '../lib/markdownFindLay
 import type { FindOverlayRect } from '../lib/findDom';
 import { retainMarkdownFocus } from '../lib/markdownHeadings';
 import { splitMarkdownFrontmatter, type MarkdownProperty } from '../lib/markdownFrontmatter';
-import { markdownLinkTab, watchMarkdownLinks } from '../lib/markdownLinkTip';
+import { markdownCodeHref, markdownLinkTab, watchMarkdownLinks } from '../lib/markdownLinkTip';
 import { ownsDiagramKey } from '../lib/mermaidView';
 
 // WebKit can mismeasure ranges and overflow the viewport on very long
@@ -78,6 +78,9 @@ export function MarkdownFilePreview({ file, text, mermaid, workspace, context, r
   const hintId = useId();
   const previewTab = useCallback((href: string) => !blocked && markdownLinkTab(href, file.path, workspace),
     [blocked, file.path, workspace]);
+  const previewCode = useMemo(() => !blocked && !file.truncated && workspace
+    ? (text: string) => markdownCodeHref(text, file.path, workspace) : undefined,
+  [blocked, file.path, file.truncated, workspace]);
   const menu = useRef<number | null>(null);
   const active = !!context && !blocked;
   const owner = useMemo(() => ({ file, revision, active }), [file, revision, active]);
@@ -171,7 +174,7 @@ export function MarkdownFilePreview({ file, text, mermaid, workspace, context, r
       const selected = read();
       if (!selected || selected.problem) return;
       if (menuKey && (!(event.target instanceof Element) || !element.contains(event.target) ||
-          event.target.closest('a,button'))) return;
+          event.target.closest('a:not([data-inline-file]),button'))) return;
       event.preventDefault();
       event.stopPropagation();
       if (menuKey) {
@@ -196,13 +199,15 @@ export function MarkdownFilePreview({ file, text, mermaid, workspace, context, r
   }, [owner]);
 
   const menuAtPointer = (event: MouseEvent<HTMLDivElement>) => {
-    if (!(event.target instanceof Element) || event.target.closest('a,button,input')) return;
+    if (!(event.target instanceof Element) || event.target.closest('a:not([data-inline-file]),button,input')) return;
     const selected = read();
     if (!selected || selected.problem) return;
     event.preventDefault();
     event.stopPropagation();
     showMenu({ x: event.clientX, y: event.clientY }, event.target, selected);
   };
+  const markdown = <MarkdownView key={file.path} text={body} mermaid={mermaid} math={!blocked && !file.truncated}
+    previewTab={previewTab} previewCode={previewCode} />;
   return (
     <>
       <div className="file-preview-scroll" onClick={onClick} onAuxClick={onClick}>
@@ -216,9 +221,9 @@ export function MarkdownFilePreview({ file, text, mermaid, workspace, context, r
                     tabIndex={literal && literal.length > 65536 ? 0 : undefined}>
                     <FileBlockText text={literal ?? ''} />
                   </pre>}
-              {body && <MarkdownView key={file.path} text={body} mermaid={mermaid} previewTab={previewTab} />}
+              {body && markdown}
             </div>
-          ) : <MarkdownView key={file.path} text={body} mermaid={mermaid} previewTab={previewTab} />}
+          ) : markdown}
           {find && <MarkdownHighlights find={find} ready={ready} />}
         </div>
       </div>

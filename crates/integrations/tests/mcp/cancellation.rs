@@ -125,3 +125,38 @@ async fn timeout_and_dropped_waiters_notify_once_and_cancelled_before_approval_n
         .unwrap()
         .is_none());
 }
+
+#[tokio::test]
+async fn server_execution_budget_cancels_only_its_outstanding_request() {
+    use opencode_integrations::mcp::McpTimeout;
+    let temp = TempDir::new().unwrap();
+    let (listener, address) = start_lifeline().await;
+    let mut cfg = stdio_config("custom", "cancel_legacy", None);
+    cfg.env.insert(MOCK_LIFELINE_ENV.to_owned(), address);
+    cfg.timeout.execution = McpTimeout::from_millis(260);
+    let manager = McpManager::with_timeouts(SMALL_TIMEOUT, SMALL_TIMEOUT);
+    manager.connect(&cfg).await.unwrap();
+    let mut wire = BufReader::new(accept_lifeline(listener).await).lines();
+    let tool = find_tool(&manager.tools(), "custom_echo");
+    let (ctx, _) = allowing_context(&temp);
+    let error = tool.execute(json!({"hold":true}), &ctx).await.unwrap_err();
+    assert!(
+        matches!(error, ToolError::Timeout(ref message) if message.contains("260ms")),
+        "{error:?}"
+    );
+    let sent = read(&mut wire).await;
+    assert_eq!(sent["method"], "tools/call");
+    assert_eq!(
+        read(&mut wire).await,
+        json!({
+            "jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":sent["id"]}
+        })
+    );
+    let (ctx, _) = allowing_context(&temp);
+    let output = tool.execute(json!({"text":"fresh"}), &ctx).await.unwrap();
+    assert!(output.content.contains("fresh"));
+    let next = read(&mut wire).await;
+    assert_eq!(next["method"], "tools/call");
+    assert_ne!(next["id"], sent["id"]);
+    manager.shutdown().await;
+}

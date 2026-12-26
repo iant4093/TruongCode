@@ -7590,6 +7590,7 @@ fn mcp_http_input(
     McpServerInput {
         name: name.to_owned(),
         protocol: None,
+        timeout: None,
         original_name: original_name.map(str::to_owned),
         transport: "http".to_owned(),
         command: String::new(),
@@ -12971,7 +12972,8 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
     let overview = invoke_ipc(&webview, "get_settings_overview", json!({}))
         .expect("get_settings_overview IPC ok");
     let object = overview.as_object().expect("overview object");
-    assert_eq!(object.len(), 43, "exact overview keys: {object:?}");
+    assert_eq!(object.len(), 44, "exact overview keys: {object:?}");
+    assert_eq!(overview["mcp_timeout_defaults"], json!({}));
     assert_eq!(
         overview["lsp_navigation"],
         load_config(&fixture.paths)
@@ -13157,12 +13159,13 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
     let demo_keys = mcp[0].as_object().expect("mcp row object");
     assert_eq!(
         demo_keys.len(),
-        18,
+        19,
         "exact mcp row keys (no env/header values): {demo_keys:?}"
     );
     for key in [
         "name",
         "transport",
+        "timeout",
         "summary",
         "enabled",
         "command",
@@ -13182,6 +13185,13 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
         "oauth",
     ] {
         assert!(demo_keys.contains_key(key), "missing mcp key `{key}`");
+    }
+    for row in mcp {
+        assert_eq!(
+            row["timeout"],
+            json!({}),
+            "existing servers inherit the defaults"
+        );
     }
     assert_eq!(demo_keys["auth"], "none", "stdio server has no OAuth");
     assert_eq!(demo_keys["auth_message"], serde_json::Value::Null);
@@ -13261,6 +13271,10 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
     let saved = invoke_ipc(&webview, "get_settings_overview", json!({})).unwrap();
     assert_eq!(saved["websearch_provider"], "exa");
     assert_eq!(saved["mcp_servers"], overview["mcp_servers"]);
+    assert_eq!(
+        saved["mcp_timeout_defaults"],
+        overview["mcp_timeout_defaults"]
+    );
 
     // `set_permission` takes `{ action, effect }`, persists globally, applies live
     // and resolves with the refreshed overview.
@@ -18411,11 +18425,12 @@ enabled = false
     let import_path_str = import_path.to_str().expect("utf8 import path");
     let canonical_import = std::fs::canonicalize(&import_path).expect("canonical import");
 
+    let workspace = &initial.workspace_path;
+    let start_session = initial.session.as_ref().map(|session| session.id);
+    let review = |session| runtime.preview_opencode_mcp_import(import_path_str, workspace, session);
+
     // --- preview is read-only and secret-free ---------------------------------
-    let preview = runtime
-        .preview_opencode_mcp_import(import_path_str)
-        .await
-        .expect("preview");
+    let preview = review(start_session).await.expect("preview");
     assert_eq!(preview.path, canonical_import.display().to_string());
     assert_eq!(preview.file_name, "opencode.json");
     let preview_names: Vec<&str> = preview
@@ -18539,29 +18554,39 @@ enabled = false
     let absent = fixture._root.path().join("absent-opencode.json");
     assert!(absent.is_absolute() && !absent.exists());
     let missing = runtime
-        .preview_opencode_mcp_import(absent.to_str().expect("absolute fixture path"))
+        .preview_opencode_mcp_import(
+            absent.to_str().expect("absolute fixture path"),
+            workspace,
+            start_session,
+        )
         .await
         .expect_err("missing preview");
     assert!(missing.contains("no longer exists"), "{missing}");
     let relative = runtime
-        .preview_opencode_mcp_import("opencode.json")
+        .preview_opencode_mcp_import("opencode.json", workspace, start_session)
         .await
         .expect_err("relative preview");
     assert!(relative.contains("absolute path"), "{relative}");
 
     // --- invalid selections reject atomically (no writes) ---------------------
     let empty = runtime
-        .apply_opencode_mcp_import(import_path_str, &[])
+        .apply_opencode_mcp_import(review(start_session).await.unwrap().review_id, &[])
         .await
         .expect_err("empty selection");
     assert!(empty.contains("Select at least one"), "{empty}");
     let unknown = runtime
-        .apply_opencode_mcp_import(import_path_str, &["ghost".to_owned()])
+        .apply_opencode_mcp_import(
+            review(start_session).await.unwrap().review_id,
+            &["ghost".to_owned()],
+        )
         .await
         .expect_err("unknown name");
     assert!(unknown.contains("not in this file"), "{unknown}");
     let non_importable = runtime
-        .apply_opencode_mcp_import(import_path_str, &["Bad Name".to_owned()])
+        .apply_opencode_mcp_import(
+            review(start_session).await.unwrap().review_id,
+            &["Bad Name".to_owned()],
+        )
         .await
         .expect_err("non-importable selection");
     assert!(
@@ -18586,13 +18611,12 @@ enabled = false
         .await
         .expect("prompt accepted");
     wait_for_requests(&provider, 1, EVENT_TIMEOUT).await;
-    let preview_busy = runtime
-        .preview_opencode_mcp_import(import_path_str)
+    let preview_busy = review(Some(session_id))
         .await
         .expect("read-only preview is allowed while busy");
     assert_eq!(preview_busy.servers.len(), 4);
     let busy_error = runtime
-        .apply_opencode_mcp_import(import_path_str, &["existing".to_owned()])
+        .apply_opencode_mcp_import(preview_busy.review_id, &["existing".to_owned()])
         .await
         .expect_err("busy apply");
     assert!(
@@ -18618,7 +18642,10 @@ enabled = false
         .map(|name| (*name).to_owned())
         .collect();
     let result = runtime
-        .apply_opencode_mcp_import(import_path_str, &selection)
+        .apply_opencode_mcp_import(
+            review(Some(session_id)).await.unwrap().review_id,
+            &selection,
+        )
         .await
         .expect("apply import");
     assert_eq!(
@@ -18705,9 +18732,10 @@ enabled = false
     assert!(existing.get("command").is_none(), "old command dropped");
     assert!(existing.get("args").is_none(), "old args dropped");
     assert!(existing.get("cwd").is_none());
-    assert!(
-        existing.get("timeout").is_none(),
-        "unsupported timeout not written"
+    assert_eq!(
+        serde_json::to_value(&existing["timeout"]).expect("timeout table"),
+        json!({"startup":5000,"catalog":5000,"execution":5000}),
+        "reviewed numeric timeout expands to an exact phase table"
     );
     // T67: the imported OAuth settings are written as an `[oauth]` table
     // (client id + scope readable, client secret write-only in the config).
@@ -18748,6 +18776,7 @@ enabled = false
         .get("legacy_off")
         .and_then(toml::Value::as_table)
         .expect("legacy imported entry");
+    assert_eq!(legacy.get("timeout"), existing.get("timeout"));
     assert_eq!(
         legacy.get("transport").and_then(toml::Value::as_str),
         Some("stdio")
@@ -18800,6 +18829,7 @@ enabled = false
         Some(true)
     );
     assert!(new_remote.get("headers").is_none());
+    assert!(new_remote.get("timeout").is_none());
 
     // Untouched server and every unrelated global-config key survive.
     let before_raw: toml::Table = toml::from_str(&global_before).expect("parse before config");
@@ -18885,10 +18915,7 @@ enabled = false
     );
 
     // Preview after apply marks now-existing names as replacements.
-    let after_preview = runtime
-        .preview_opencode_mcp_import(import_path_str)
-        .await
-        .expect("preview after apply");
+    let after_preview = review(Some(session_id)).await.expect("preview after apply");
     for name in ["existing", "legacy_off", "new_remote"] {
         let row = after_preview
             .servers
@@ -18909,8 +18936,20 @@ enabled = false
     );
     let broken_text = crate::setup::serialize_global_config(&broken).expect("serialize broken");
     std::fs::write(&fixture.paths.global_config, &broken_text).expect("write broken config");
+    let stale = runtime
+        .apply_opencode_mcp_import(after_preview.review_id, &["new_remote".to_owned()])
+        .await
+        .expect_err("destination changed after preview");
+    assert_eq!(stale, crate::app::mcp_import::CHANGED);
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.global_config).unwrap(),
+        broken_text
+    );
     let rollback = runtime
-        .apply_opencode_mcp_import(import_path_str, &["new_remote".to_owned()])
+        .apply_opencode_mcp_import(
+            review(Some(session_id)).await.unwrap().review_id,
+            &["new_remote".to_owned()],
+        )
         .await
         .expect_err("failed rebuild during import");
     assert!(
@@ -18937,21 +18976,21 @@ enabled = false
     );
 
     // --- malformed global config: clean errors, never overwritten --------------
+    let before_malformed = review(Some(session_id)).await.unwrap();
     let malformed = "[mcp.servers.broken\n";
     std::fs::write(&fixture.paths.global_config, malformed).expect("write malformed config");
-    let preview_error = runtime
-        .preview_opencode_mcp_import(import_path_str)
+    let apply_error = runtime
+        .apply_opencode_mcp_import(before_malformed.review_id, &["new_remote".to_owned()])
+        .await
+        .expect_err("malformed global config apply");
+    assert!(apply_error.contains("could not be read"), "{apply_error}");
+    let preview_error = review(Some(session_id))
         .await
         .expect_err("malformed global config preview");
     assert!(
         preview_error.contains("could not be read"),
         "{preview_error}"
     );
-    let apply_error = runtime
-        .apply_opencode_mcp_import(import_path_str, &["new_remote".to_owned()])
-        .await
-        .expect_err("malformed global config apply");
-    assert!(apply_error.contains("could not be read"), "{apply_error}");
     assert_eq!(
         std::fs::read_to_string(&fixture.paths.global_config).expect("malformed config"),
         malformed,
@@ -18960,23 +18999,34 @@ enabled = false
 
     // --- malformed import file: clean parse errors, nothing written -------------
     let bad_file = fixture._root.path().join("broken-opencode.json");
+    std::fs::write(&fixture.paths.global_config, &broken_text).unwrap();
+    std::fs::write(
+        &bad_file,
+        r#"{"mcp":{"x":{"type":"local","command":["x"],"disabled":true}}}"#,
+    )
+    .unwrap();
+    let before_bad = runtime
+        .preview_opencode_mcp_import(bad_file.to_str().unwrap(), workspace, Some(session_id))
+        .await
+        .unwrap();
+    std::fs::write(&fixture.paths.global_config, malformed).unwrap();
     std::fs::write(&bad_file, "{\"mcp\": {\"servers\": {\"x\": ").expect("write broken import");
     let bad_path = bad_file.to_str().expect("utf8 bad path");
-    let parse_error = runtime
-        .preview_opencode_mcp_import(bad_path)
-        .await
-        .expect_err("invalid JSON preview");
-    assert!(
-        parse_error.starts_with("Could not parse the OpenCode config:"),
-        "{parse_error}"
-    );
     let parse_apply = runtime
-        .apply_opencode_mcp_import(bad_path, &["x".to_owned()])
+        .apply_opencode_mcp_import(before_bad.review_id, &["x".to_owned()])
         .await
         .expect_err("invalid JSON apply");
     assert!(
         parse_apply.starts_with("Could not parse the OpenCode config:"),
         "{parse_apply}"
+    );
+    let parse_error = runtime
+        .preview_opencode_mcp_import(bad_path, workspace, Some(session_id))
+        .await
+        .expect_err("invalid JSON preview");
+    assert!(
+        parse_error.starts_with("Could not parse the OpenCode config:"),
+        "{parse_error}"
     );
     assert_eq!(
         std::fs::read_to_string(&fixture.paths.global_config).expect("config after bad import"),
@@ -19061,12 +19111,24 @@ enabled = false
     let import_path_text = import_path.to_str().expect("utf8 import path");
     let canonical_import = std::fs::canonicalize(&import_path).expect("canonical import");
 
-    // `preview_opencode_mcp_import` takes `{ path }` and returns the secret-free
+    let workspace = workspace_key(&fixture.workspace);
+    let review = || {
+        invoke_ipc(
+            &webview,
+            "preview_opencode_mcp_import",
+            json!({
+                "path": import_path_text, "workspacePath": workspace, "sessionId": null
+            }),
+        )
+        .unwrap()
+    };
+
+    // `preview_opencode_mcp_import` takes the file and owner and returns the secret-free
     // snake_case review DTO: kind/summary/key names/flags/notices, no values.
     let preview = invoke_ipc(
         &webview,
         "preview_opencode_mcp_import",
-        json!({ "path": import_path_text }),
+        json!({ "path": import_path_text, "workspacePath": workspace, "sessionId": null }),
     )
     .expect("preview_opencode_mcp_import IPC ok");
     assert_eq!(preview["path"], canonical_import.display().to_string());
@@ -19100,8 +19162,13 @@ enabled = false
             "notices",
             "replaces_existing",
             "summary",
+            "timeout",
         ],
         "exact preview row wire keys (no env/header values, no extra fields)"
+    );
+    assert_eq!(
+        demo["timeout"],
+        json!({"startup":5000,"catalog":5000,"execution":5000})
     );
     assert_eq!(demo["kind"], "local");
     assert_eq!(demo["summary"], "npx -y pkg");
@@ -19184,7 +19251,7 @@ enabled = false
     let empty = invoke_ipc(
         &webview,
         "apply_opencode_mcp_import",
-        json!({ "path": import_path_text, "names": [] }),
+        json!({ "reviewId": preview["review_id"], "names": [] }),
     )
     .expect_err("empty names IPC");
     assert!(
@@ -19197,7 +19264,7 @@ enabled = false
     let unknown = invoke_ipc(
         &webview,
         "apply_opencode_mcp_import",
-        json!({ "path": import_path_text, "names": ["ghost"] }),
+        json!({ "reviewId": review()["review_id"], "names": ["ghost"] }),
     )
     .expect_err("unknown name IPC");
     assert!(
@@ -19210,7 +19277,7 @@ enabled = false
     let non_importable = invoke_ipc(
         &webview,
         "apply_opencode_mcp_import",
-        json!({ "path": import_path_text, "names": ["bad_entry"] }),
+        json!({ "reviewId": review()["review_id"], "names": ["bad_entry"] }),
     )
     .expect_err("non-importable IPC");
     assert!(
@@ -19225,7 +19292,7 @@ enabled = false
     let missing = invoke_ipc(
         &webview,
         "preview_opencode_mcp_import",
-        json!({ "path": absent }),
+        json!({ "path": absent, "workspacePath": workspace, "sessionId": null }),
     )
     .expect_err("missing path IPC");
     assert!(
@@ -19240,14 +19307,14 @@ enabled = false
         global_before
     );
 
-    // `apply_opencode_mcp_import` takes `{ path, names }` and resolves with
-    // `{ imported, replaced, overview }`; only selected servers change and the
+    // `apply_opencode_mcp_import` takes `{ reviewId, names }` and resolves with
+    // `{ imported, replaced }`; only selected servers change and the
     // returned overview never contains env/header values.
     let applied = invoke_ipc(
         &webview,
         "apply_opencode_mcp_import",
         json!({
-            "path": import_path_text,
+            "reviewId": review()["review_id"],
             "names": ["demo", "legacy", "remote"]
         }),
     )
@@ -19406,7 +19473,7 @@ enabled = false
     let preview_after = invoke_ipc(
         &webview,
         "preview_opencode_mcp_import",
-        json!({ "path": import_path_text }),
+        json!({ "path": import_path_text, "workspacePath": workspace, "sessionId": null }),
     )
     .expect("preview after IPC apply");
     let after_rows = preview_after["servers"].as_array().expect("after rows");
@@ -37373,6 +37440,7 @@ mod local_features;
 mod markdown_export;
 mod mcp_apps;
 mod mcp_forms;
+mod mcp_import;
 mod model_choice;
 mod model_setup;
 mod move_review;

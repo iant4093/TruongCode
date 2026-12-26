@@ -859,6 +859,7 @@ function TurnCardImpl({
                       <summary data-quote-ignore="true">Progress message</summary>
                       <StreamingText
                         streaming={false}
+                        math={turn.status === 'completed'}
                         text={item.block.text}
                         sessionLinks={sessionLinks}
                         navigation={navigation}
@@ -870,6 +871,7 @@ function TurnCardImpl({
                     <StreamingText
                       key={item.block.id}
                       streaming={item.block.id === streamingTailId}
+                      math={turn.status === 'completed'}
                       run={liveRun(item.block)}
                       findMessageId={revealPrompts ? item.block.messageId : undefined}
                       text={item.block.text}

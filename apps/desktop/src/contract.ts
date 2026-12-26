@@ -2216,6 +2216,13 @@ export type McpTransport = 'stdio' | 'http';
 /** Configured negotiation policy. Absence preserves the initialize-first default. */
 export type McpProtocol = 'auto' | 'legacy' | '2026-07-28';
 
+/** Per-phase limits in milliseconds. Omitted phases inherit the global setting. */
+export interface McpTimeouts {
+  startup?: number;
+  catalog?: number;
+  execution?: number;
+}
+
 /**
  * T67: OAuth state of one MCP server. `none` = no OAuth involved (stdio,
  * `oauth = false`, or HTTP connected without a token), `needs_auth` = Sign in
@@ -2251,6 +2258,8 @@ export interface McpOAuthSetting {
 export interface McpServerSetting {
   name: string;
   protocol?: McpProtocol;
+  /** Only this server's overrides. Null means the saved values are invalid. */
+  timeout?: McpTimeouts | null;
   /** Normalized transport: `stdio` or `http`. */
   transport: McpTransport;
   /** `command args…` for stdio or the URL for HTTP servers. */
@@ -2359,6 +2368,8 @@ export interface McpServerInput {
   name: string;
   /** Omitted by older clients and unversioned entries. Preserved on edit. */
   protocol?: McpProtocol;
+  /** Omit to leave untouched. An empty object clears all overrides. */
+  timeout?: McpTimeouts;
   originalName?: string | null;
   transport: McpTransport;
   command?: string;
@@ -2493,6 +2504,8 @@ export interface SettingsOverview {
    */
   custom_agent_rows: CustomAgentRow[];
   permissions: PermissionSetting[];
+  /** Missing on older hosts. Empty means built-in defaults. */
+  mcp_timeout_defaults?: McpTimeouts | null;
   mcp_servers: McpServerSetting[];
   /**
    * Custom slash commands (T79) read live from the project
@@ -3292,6 +3305,8 @@ export function listenMcpCatalogChanged(
 
 /** One row of the OpenCode MCP import review (secret-free; key names only). */
 export interface McpImportServerPreview {
+  /** Validated overrides included in the import. */
+  timeout?: McpTimeouts;
   /** Explicit, validated protocol from the reviewed file, if configured. */
   protocol?: McpProtocol;
   /** Exact OpenCode server key (the target `[mcp.servers.<name>]` key when importable). */
@@ -3318,6 +3333,8 @@ export interface McpImportServerPreview {
  * explicitly picked this file; env/header values never leave the backend.
  */
 export interface McpImportPreview {
+  /** Single-use identity scoped to this review in the current window. */
+  review_id: string;
   /** Canonical absolute path of the regular file that was read. */
   path: string;
   /** Basename for compact display. */
@@ -3397,8 +3414,14 @@ export function applyOpenCodeSettings(
  * TruongCode configs and returns env/header key names only, sanitized remote
  * URLs and unsupported-field notices. Project files are never auto-read.
  */
-export function previewOpencodeMcpImport(path: string): Promise<McpImportPreview> {
-  return invoke<McpImportPreview>('preview_opencode_mcp_import', { path });
+export function previewOpencodeMcpImport(
+  path: string, workspacePath: string, sessionId: string | null,
+): Promise<McpImportPreview> {
+  return invoke<McpImportPreview>('preview_opencode_mcp_import', { path, workspacePath, sessionId });
+}
+
+export function cancelOpencodeMcpImport(reviewId: string): Promise<void> {
+  return invoke<void>('cancel_opencode_mcp_import', { reviewId });
 }
 
 /**
@@ -3408,10 +3431,10 @@ export function previewOpencodeMcpImport(path: string): Promise<McpImportPreview
  * imported/replaced names; callers refresh the overview separately. All-or-nothing.
  */
 export function applyOpencodeMcpImport(
-  path: string,
+  reviewId: string,
   names: string[],
 ): Promise<McpImportApplyResult> {
-  return invoke<McpImportApplyResult>('apply_opencode_mcp_import', { path, names });
+  return invoke<McpImportApplyResult>('apply_opencode_mcp_import', { reviewId, names });
 }
 
 /**

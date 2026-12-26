@@ -84,3 +84,6 @@ impl ResponseState {
         Ok(fallback)
     }
 }
+
+#[cfg(test)]
+mod tests;

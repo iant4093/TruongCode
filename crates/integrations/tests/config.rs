@@ -3264,3 +3264,107 @@ fn toml_parser_reports_location_without_source_lines_values_or_dynamic_keys() {
     check(&load_model_catalog(Some(&overlay)).unwrap_err(), &overlay);
     assert_eq!(std::fs::read_to_string(&overlay).unwrap(), text);
 }
+
+#[test]
+fn mcp_timeouts_are_inherited_per_phase_from_global_config_only() {
+    use opencode_integrations::mcp::{McpTimeout, McpTimeouts};
+    let f = Fixture::new();
+    f.write_global(
+        r#"
+[mcp.timeout]
+startup=75
+catalog=101
+
+[mcp.servers.quick]
+transport="stdio"
+command="fast"
+timeout={catalog=12,execution=2000}
+
+[mcp.servers.remote]
+transport="http"
+url="https://example.test/mcp"
+
+[mcp.servers.old]
+transport="stdio"
+command="old"
+timeout=500
+"#,
+    );
+    f.write_project(
+        r#"
+[mcp.timeout]
+startup=0
+execution="not parsed"
+
+[mcp.servers.quick]
+transport="stdio"
+command="untrusted"
+timeout={execution=50}
+
+[mcp.servers.foreign]
+timeout=-1
+"#,
+    );
+    let settings = f.load().config;
+    let ms = McpTimeout::from_millis;
+    let quick = settings.mcp_server("quick").unwrap();
+    assert_eq!(quick.command.as_deref(), Some("fast"));
+    assert_eq!(
+        quick.timeout,
+        McpTimeouts {
+            startup: ms(75),
+            catalog: ms(12),
+            execution: ms(2000)
+        }
+    );
+    assert_eq!(
+        settings.mcp_server("remote").unwrap().timeout,
+        McpTimeouts {
+            startup: ms(75),
+            catalog: ms(101),
+            execution: None
+        }
+    );
+    assert_eq!(
+        settings.mcp_server("old").unwrap().timeout,
+        McpTimeouts {
+            startup: ms(500),
+            catalog: ms(500),
+            execution: ms(500)
+        }
+    );
+    assert!(settings.mcp_server("foreign").is_none());
+}
+
+#[test]
+fn mcp_timeouts_keep_default_servers_unchanged_and_reject_unsafe_global_values() {
+    let f = Fixture::new();
+    let server = "[mcp.servers.sample]\ntransport='stdio'\ncommand='sample'\n";
+    f.write_global(server);
+    let config = f.load().config;
+    let sample = config.mcp_server("sample").unwrap();
+    assert!(sample.timeout.is_empty());
+    assert!(serde_json::to_value(sample)
+        .unwrap()
+        .get("timeout")
+        .is_none());
+    for raw in [
+        "0",
+        "-123",
+        "43200001",
+        "{ startup = 0 }",
+        "{ catalog = 'private_value' }",
+        "{ execution = 200.0 }",
+        "{ startup = 20, invalid = 10 }",
+    ] {
+        for text in [
+            format!("{server}timeout={raw}"),
+            format!("[mcp]\ntimeout={raw}\n{server}"),
+        ] {
+            f.write_global(&text);
+            let error = f.load_result().unwrap_err();
+            assert!(matches!(&error, ConfigError::Parse { .. }), "{raw}");
+            assert!(!error.to_string().contains("private_value"));
+        }
+    }
+}

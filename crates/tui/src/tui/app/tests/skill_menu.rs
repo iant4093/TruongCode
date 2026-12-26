@@ -448,6 +448,77 @@ async fn typed_skill_is_bound_to_this_prompt_without_exposing_its_instructions()
 }
 
 #[tokio::test]
+async fn file_skill_collisions_preserve_the_exact_prompt_and_typed_mentions() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    for id in ["pair-alpha", "pair-beta", "pair-manual"] {
+        fixture.write_workspace_file(&format!(".opencode/skills/{id}/SKILL.md"), MANUAL);
+    }
+    let mut host = test_host(&fixture).await;
+    host.rename_session(host.session_id, "collision fixture".into());
+    host.state.composer.set_text("  \u{3000}東京 👋 ");
+    for path in ["@pair-alpha", "docs/文 @pair-beta suffix", "@pair-alpha"] {
+        let start = host.state.composer.cursor();
+        host.state.composer.insert_str("@pair");
+        host.state.insert_workspace_file("pair", 0, start, path);
+    }
+    host.state.composer.insert_str("@pair-manual, please.  ");
+    let first = "東京 👋 @pair-alpha docs/文 @pair-beta suffix @pair-alpha @pair-manual, please.";
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    next_turn(&mut host).await;
+
+    // An unmarked mention still counts even when an earlier file selection
+    // uses the exact same spelling. History keeps its original selections.
+    assert!(host.state.composer.history_prev());
+    assert_eq!(host.state.composer.text(), first);
+    host.state.composer.insert_str(" @pair-beta! again");
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    next_turn(&mut host).await;
+
+    // Rebuilding the exact same prompt by hand must not inherit any ranges.
+    host.state.composer.set_text(first);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    next_turn(&mut host).await;
+    let requests = provider.turn_requests();
+    assert_eq!(requests.len(), 3);
+    for (body, ids) in requests.iter().zip([
+        "pair-manual",
+        "pair-manual, pair-beta",
+        "pair-alpha, pair-beta, pair-manual",
+    ]) {
+        assert!(!body.contains("PRIVATE_BODY"));
+        let request = request_json(body);
+        let description = request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "skill")
+            .unwrap()["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            description.ends_with(&format!("\nThe current user message mentions {ids}.")),
+            "{description}"
+        );
+    }
+    let messages = host
+        .runtime
+        .repository
+        .load_messages(host.session_id)
+        .unwrap();
+    let users = messages
+        .iter()
+        .filter(|m| m.role == Role::User)
+        .collect::<Vec<_>>();
+    let second = format!("{first} @pair-beta! again");
+    assert_eq!(users.len(), 3);
+    for (user, expected) in users.iter().zip([first, &second, first]) {
+        assert_eq!(user.parts, [MessagePart::text(expected)]);
+    }
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn file_completion_switches_to_a_live_skill_filter_and_fills_only_the_at_token() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);

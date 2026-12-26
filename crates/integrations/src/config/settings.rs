@@ -93,7 +93,9 @@ use opencode_core::provider::ReasoningEffort;
 use opencode_core::{AgentMode, ModelCatalog};
 use serde::Deserialize;
 
-use crate::mcp::{oauth_setting_from_value, McpOAuthSetting, McpServerConfig, McpTransport};
+use crate::mcp::{
+    oauth_setting_from_value, McpOAuthSetting, McpServerConfig, McpTimeouts, McpTransport,
+};
 
 use super::error::ConfigError;
 use super::fs_util::{read_optional_text, read_project_text};
@@ -531,12 +533,14 @@ struct RawAgent {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct RawMcp {
+    timeout: McpTimeouts,
     servers: BTreeMap<String, RawMcpServer>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct RawMcpServer {
+    timeout: McpTimeouts,
     transport: Option<McpTransport>,
     protocol: Option<toml::Value>,
     command: Option<String>,
@@ -729,7 +733,7 @@ fn parse_layer(
     let mcp_servers = if scope == PermissionScope::Project {
         BTreeMap::new()
     } else {
-        let servers = match raw.mcp {
+        let mut mcp = match raw.mcp {
             Some(value) => {
                 value
                     .try_into::<RawMcp>()
@@ -740,10 +744,15 @@ fn parse_layer(
                             "Invalid MCP configuration. Check server transport and field types"
                                 .to_owned(),
                     })?
-                    .servers
             }
-            None => BTreeMap::new(),
+            None => RawMcp::default(),
         };
+        // Resolve per field so setting a longer tool deadline cannot also
+        // lengthen startup or discovery. Project MCP is ignored above.
+        for server in mcp.servers.values_mut() {
+            server.timeout = server.timeout.with_defaults(mcp.timeout);
+        }
+        let servers = mcp.servers;
         for name in servers.keys() {
             if name.trim().is_empty() {
                 return Err(ConfigError::Invalid {
@@ -1148,6 +1157,7 @@ impl RawMcpServer {
             };
         Ok(McpServerConfig {
             name,
+            timeout: self.timeout,
             transport,
             protocol: self
                 .protocol

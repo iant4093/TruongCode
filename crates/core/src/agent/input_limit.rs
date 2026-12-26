@@ -3,6 +3,7 @@
 
 use crate::ProviderError;
 
+mod context;
 mod count;
 
 fn lower_detail(message: &str) -> String {
@@ -87,6 +88,16 @@ impl InputLimit {
             "tokens per minute",
             "tokens per day",
             "quota exceeded",
+            "quota limit",
+            "token quota",
+            "exceeded your current quota",
+            "too many tokens per ",
+            "tokens/min",
+            "tokens per second",
+            "tokens per hour",
+            "tokens per month",
+            "try again later",
+            "retry after",
             "max tokens must be less",
             "max output tokens must be less",
             "output token limit",
@@ -174,9 +185,10 @@ impl InputLimit {
             "exceeded model token limit",
             "tokens in request more than max tokens allowed",
             "contextwindowexceedederror",
-        ]) || (lower.contains("input length")
-            && lower.contains("exceeds")
-            && lower.contains("context length"))
+        ]) || context::input_exceeds_window(&lower)
+            || (lower.contains("input length")
+                && lower.contains("exceeds")
+                && lower.contains("context length"))
             || (lower.contains("prompt has ") && lower.contains("configured context size"))
         {
             return Some(Self::Context);
@@ -214,6 +226,51 @@ mod tests {
                     Some(kind)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn context_limits_distinguish_provider_wording_from_token_throttling() {
+        for reason in [
+            "The input is too long for the requested model.",
+            "Input is too long for selected model",
+            "Your request is too large for the model's configured input limit",
+            "Input token count 50000 exceeds the maximum of 8000.",
+            "Input (9300 tokens) is longer than the model's context length",
+            "The input is longer than the models context length (2048)",
+            "The number of input tokens exceeds maximum length",
+            "Input tokens exceed the model context limit",
+            "Input tokens (64,694) exceed the model's context limit",
+            "Input tokens (908) plus max_tokens (200) total 1108, which exceeds the model context limit 1024",
+            "Model context limit exceeded",
+            "Input too long: model context limit 32,768 tokens exceeded",
+            "The total input and maximum output exceeded this model context window limit",
+            "The request exceeds the context window",
+            "Range of input length should be [1, 8192]",
+            "Input validation error: `inputs` tokens + `max_new_tokens` must be <= 4096",
+            "Too many tokens",
+            "too_many_tokens: size limit exceeded by 400 tokens",
+            r#"{"error":{"message":"Token limit exceeded."}}"#,
+            r#"{"error":{"code":"bad_request","message":"[400003] Input tokens exceed the model context limit."}}"#,
+        ] {
+            for status in [400, 413, 422] {
+                assert_eq!(super::InputLimit::classify(status,reason),Some(Context),"{reason}");
+            }
+        }
+        for message in [
+            "Input tokens are below the model context limit and output is malformed",
+            "Output token limit exceeded",
+            "Output exceeds the context window",
+            "Tool token limit exceeded",
+            "Too many tokens per hour",
+            "Too many tokens, please try again later",
+            "Too many tokens in the API key",
+            "Image token count exceeds the maximum",
+            "Daily token quota: Token limit exceeded",
+            "Input tokens exceed the model context limit. Rate limit exceeded",
+            r#"{"error":{"message":"Invalid tool"},"request":{"input":"Too many tokens"}}"#,
+        ] {
+            assert_eq!(super::InputLimit::classify(400, message), None, "{message}");
         }
     }
 

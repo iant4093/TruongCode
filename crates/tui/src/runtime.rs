@@ -91,9 +91,10 @@ use opencode_integrations::config::{
 use opencode_integrations::lsp::LspManager;
 use opencode_integrations::mcp::{
     render_instructions_section, ListMcpEventsTool, ListMcpResourcesTool, McpFormHandler,
-    McpManager, McpServerConfig, McpServerOutcome, ReadMcpResourceTool, SubscribeMcpResourceTool,
-    UnsubscribeMcpResourceTool, LIST_MCP_EVENTS_TOOL, LIST_MCP_RESOURCES_TOOL,
-    READ_MCP_RESOURCE_TOOL, SUBSCRIBE_MCP_RESOURCE_TOOL, UNSUBSCRIBE_MCP_RESOURCE_TOOL,
+    McpManager, McpServerConfig, McpServerOutcome, PollMcpEventsTool, ReadMcpResourceTool,
+    SubscribeMcpResourceTool, UnsubscribeMcpResourceTool, LIST_MCP_EVENTS_TOOL,
+    LIST_MCP_RESOURCES_TOOL, POLL_MCP_EVENTS_TOOL, READ_MCP_RESOURCE_TOOL,
+    SUBSCRIBE_MCP_RESOURCE_TOOL, UNSUBSCRIBE_MCP_RESOURCE_TOOL,
 };
 use opencode_providers::anthropic::{AnthropicConfig, AnthropicProvider};
 use opencode_providers::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
@@ -520,6 +521,16 @@ impl ResolvedCustomAgent {
     pub fn is_subagent_selectable(&self) -> bool {
         self.definition.mode.is_subagent_selectable()
     }
+}
+
+/// Parse inclusive UTC date filters consistently across local search views.
+/// An explicit timestamp can include its own time zone offset.
+pub fn session_date_range(
+    since: Option<&str>,
+    until: Option<&str>,
+) -> Result<opencode_storage::recall::RecallRange, opencode_core::ToolError> {
+    let (since, until) = history::date_bounds(since, until)?;
+    Ok(opencode_storage::recall::RecallRange { since, until })
 }
 
 /// Shared runtime wiring for one workspace: config, providers, tools, permissions,
@@ -1009,7 +1020,9 @@ impl Runtime {
         if !mcp.servers().is_empty() {
             if mcp.supports_events() {
                 tools.push(Arc::new(ListMcpEventsTool::new(mcp.clone())));
+                tools.push(Arc::new(PollMcpEventsTool::new(mcp.clone())));
                 mcp_managed_tool_names.insert(LIST_MCP_EVENTS_TOOL.to_owned());
+                mcp_managed_tool_names.insert(POLL_MCP_EVENTS_TOOL.to_owned());
             }
             tools.push(Arc::new(ListMcpResourcesTool::new(mcp.clone())));
             tools.push(Arc::new(ReadMcpResourceTool::new(mcp.clone())));
@@ -1091,6 +1104,32 @@ impl Runtime {
     /// instructions.
     pub fn mcp_instructions_section(&self) -> Option<String> {
         render_instructions_section(&self.mcp.instructions())
+    }
+
+    /// Both foreground and nested custom agents need MCP instructions when
+    /// their policy retains only an event tool.
+    fn live_mcp_tool_names(&self) -> BTreeSet<String> {
+        let mut names: BTreeSet<String> = self
+            .mcp
+            .tools()
+            .iter()
+            .map(|tool| tool.name().to_owned())
+            .collect();
+        if !self.mcp.servers().is_empty() {
+            names.extend(
+                [
+                    LIST_MCP_RESOURCES_TOOL,
+                    READ_MCP_RESOURCE_TOOL,
+                    SUBSCRIBE_MCP_RESOURCE_TOOL,
+                    UNSUBSCRIBE_MCP_RESOURCE_TOOL,
+                ]
+                .map(str::to_owned),
+            );
+            if self.mcp.supports_events() {
+                names.extend([LIST_MCP_EVENTS_TOOL, POLL_MCP_EVENTS_TOOL].map(str::to_owned));
+            }
+        }
+        names
     }
 
     /// Keep the public startup snapshot current after an explicit idle
@@ -1251,6 +1290,7 @@ impl Runtime {
         if !self.mcp.servers().is_empty() {
             if self.mcp.supports_events() {
                 tools.push(Arc::new(ListMcpEventsTool::new(self.mcp.clone())));
+                tools.push(Arc::new(PollMcpEventsTool::new(self.mcp.clone())));
             }
             tools.push(Arc::new(ListMcpResourcesTool::new(self.mcp.clone())));
             tools.push(Arc::new(ReadMcpResourceTool::new(self.mcp.clone())));
@@ -1651,23 +1691,11 @@ impl Runtime {
         let store = self.change_store(session, primary, Arc::clone(&permission_requester));
         // T57: the same MCP instructions section is available to every runner
         // that can reach MCP tools: the main turn, General, Explore (read-only
-        // resource tools only) and custom subagents whose tool policy includes
+        // resource and event tools) and custom subagents whose tool policy includes
         // at least one MCP tool. Compaction and titling keep their own separate
         // prompts and are never touched.
         let mcp_section = self.mcp_instructions_section();
-        let mcp_connected = !self.mcp.servers().is_empty();
-        let mut mcp_tool_names: BTreeSet<String> = self
-            .mcp
-            .tools()
-            .iter()
-            .map(|tool| tool.name().to_owned())
-            .collect();
-        if mcp_connected {
-            mcp_tool_names.insert(LIST_MCP_RESOURCES_TOOL.to_owned());
-            mcp_tool_names.insert(READ_MCP_RESOURCE_TOOL.to_owned());
-            mcp_tool_names.insert(SUBSCRIBE_MCP_RESOURCE_TOOL.to_owned());
-            mcp_tool_names.insert(UNSUBSCRIBE_MCP_RESOURCE_TOOL.to_owned());
-        }
+        let mcp_tool_names = self.live_mcp_tool_names();
         // T87: the next turn reads the manager's live MCP tools/caches; the
         // current runner keeps the tool list it was built with.
         let primary_chat = runtime_override.is_none().then_some(session);
@@ -2281,18 +2309,7 @@ impl Runtime {
                 // Same rule as `custom_subagent_configs`: append the MCP
                 // instructions section only when the policy leaves at
                 // least one live MCP tool.
-                let mut mcp_tool_names: BTreeSet<String> = self
-                    .mcp
-                    .tools()
-                    .iter()
-                    .map(|tool| tool.name().to_owned())
-                    .collect();
-                if !self.mcp.servers().is_empty() {
-                    mcp_tool_names.insert(LIST_MCP_RESOURCES_TOOL.to_owned());
-                    mcp_tool_names.insert(READ_MCP_RESOURCE_TOOL.to_owned());
-                    mcp_tool_names.insert(SUBSCRIBE_MCP_RESOURCE_TOOL.to_owned());
-                    mcp_tool_names.insert(UNSUBSCRIBE_MCP_RESOURCE_TOOL.to_owned());
-                }
+                let mcp_tool_names = self.live_mcp_tool_names();
                 let includes_mcp = tools
                     .iter()
                     .any(|tool| mcp_tool_names.contains(tool.name()));

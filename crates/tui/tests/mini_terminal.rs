@@ -294,6 +294,7 @@ impl Pty {
     /// For full-screen drafts with the insertion cursor visible. A PTY
     /// read can stop after the first row of a resize draw. Ratatui writes
     /// ShowCursor after the changed cells, even on a split terminal write.
+    #[track_caller]
     fn wait_for_draft_frame(&mut self, needle: &str) {
         self.wait(needle);
         self.wait("\x1b[?25h");
@@ -2585,12 +2586,20 @@ async fn terminal_worker_activity_follows_the_running_child_after_launch_and_sto
             term.send(F12);
             term.wait(ENTER);
         }
-        term.resize(30, 119);
+        // The requests can arrive before the first activity frame. Drain
+        // that frame (also after Mini switches screens) so its label cannot
+        // acknowledge a later resize. Wait for each changed bottom row and
+        // the end of the draw before sending another signal or Escape.
         term.wait("Worker active");
+        term.wait("\x1b[?25l");
+        term.resize(32, 119);
+        term.wait("Worker active");
+        term.wait("\x1b[32;1H");
         term.wait("\x1b[?25l");
         let visible = term.mark;
         term.resize(29, 115);
         term.wait("Worker active");
+        term.wait("\x1b[29;1H");
         term.wait("\x1b[?25l");
         let frame = String::from_utf8_lossy(&term.bytes[visible..term.mark]);
         assert!(
@@ -3909,6 +3918,71 @@ async fn mini_pty_recalls_only_the_current_interactive_prompt_without_resending_
     server.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_prompt_history_rejects_buffered_sends_on_recall_restore_and_tab_switch() {
+    for mini in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let cassette = root.join("history.jsonl");
+        let turn = include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+            .lines()
+            .nth(3)
+            .unwrap();
+        fs::write(&cassette, format!("{turn}\n{turn}\n")).unwrap();
+        let server = MockCassetteServer::start(cassette).await;
+        let args: &[&str] = if mini {
+            &["mini", "--scrollback", "--quiet", "--replay-limit", "1"]
+        } else {
+            &["tui"]
+        };
+        let mut term = Pty::launch_mode(root, server.base_url(), args, None, None);
+        term.wait(if mini { "Type to edit" } else { "\x1b[?25h" });
+        term.send(b"\x1b[200~AAAAAAAAAAA\x1b[201~\r");
+        if mini {
+            term.wait("All done");
+            term.wait("Type to edit");
+        } else {
+            term.wait_for_draft_frame("Turn complete");
+        }
+        assert_eq!(server.request_count(), 1);
+        term.send(b"\x1b[200~BBBBBBBBBBB\x1b[201~");
+        term.wait_for_draft_frame("BBBBBBBBBBB");
+        for (packet, draft) in [
+            ("\x1b[A\r", "AAAAAAAAAAA"),
+            ("\x1b[1;5B\r", "BBBBBBBBBBB"),
+            ("\x1b[1;5A\r", "AAAAAAAAAAA"),
+            ("\x1b[B\r", "BBBBBBBBBBB"),
+            ("\x0e\x1b[200~CCCCCCCCCCC\x1b[201~", "CCCCCCCCCCC"),
+            ("\x18{\r", "BBBBBBBBBBB"),
+            ("\x18}\r", "CCCCCCCCCCC"),
+            ("\x181\r", "BBBBBBBBBBB"),
+        ] {
+            term.send(packet.as_bytes());
+            term.wait_for_draft_frame(draft);
+            assert_eq!(server.request_count(), 1, "mini={mini}, packet={packet:?}");
+        }
+        // A fresh key after the restored private composer is visible can
+        // still send exactly that draft, never the other tab's draft.
+        term.send(b"\r");
+        if mini {
+            term.wait("All done");
+            term.wait("Type to edit");
+        } else {
+            term.wait_for_draft_frame("Turn complete");
+        }
+        assert_eq!(server.request_count(), 2);
+        let last = server.recorded_requests()[1].json();
+        let messages = last["messages"].as_array().unwrap();
+        assert!(messages.last().unwrap().to_string().contains("BBBBBBBBBBB"));
+        assert!(!last.to_string().contains("CCCCCCCCCCC"));
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for draft in ["AAAAAAAAAAA", "BBBBBBBBBBB", "CCCCCCCCCCC"] {
+            assert!(!public.contains(draft), "mini={mini} leaked {draft}");
+        }
+    }
+}
+
 #[test]
 fn mini_pty_keeps_jobs_and_shell_permissions_off_the_primary_screen() {
     let root = tempfile::tempdir().unwrap();
@@ -4506,7 +4580,9 @@ fn terminal_vertical_wheel_moves_the_real_tab_column_and_never_creates_one_in_mi
         let before = term.mark;
         // Three ticks move the first visible tab from 8 to 5. Fence each
         // gesture with a draft edit, then verify the full line after reflow.
-        term.send(b"\x1b[<64;4;3M\x1b[<64;4;3M\x1b[<64;4;3M\x1b[200~WHEEL_ACK\x1b[201~");
+        // Offset the two _ACK suffixes so a single diff frame that switches
+        // tabs and pastes also emits every byte of CLICK_ACK.
+        term.send(b"\x1b[<64;4;3M\x1b[<64;4;3M\x1b[<64;4;3M\x1b[200~+WHEEL_ACK\x1b[201~");
         term.wait_for_draft_frame("WHEEL_ACK");
         if !mini {
             assert!(!String::from_utf8_lossy(&term.bytes[before..]).contains("scrolled"));
@@ -4515,7 +4591,7 @@ fn terminal_vertical_wheel_moves_the_real_tab_column_and_never_creates_one_in_mi
         term.wait_for_draft_frame("CLICK_ACK");
         term.resize(14, 114);
         if mini {
-            term.wait_for_draft_frame("TAB_WHEEL_DRAFT_12WHEEL_ACKCLICK_ACK");
+            term.wait_for_draft_frame("TAB_WHEEL_DRAFT_12+WHEEL_ACKCLICK_ACK");
             assert!(!String::from_utf8_lossy(&term.bytes).contains("Open tabs ·"));
         } else {
             term.wait_for_draft_frame("TAB_WHEEL_DRAFT_05CLICK_ACK");
@@ -8999,6 +9075,76 @@ fn painted_row(frame: &str, y: u16) -> String {
         text.push_str(&part[end + 1..]);
     }
     text.trim_end().to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_file_skill_collisions_leave_typed_hints_in_both_layouts() {
+    for mini in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let cassette = root.join("reply.jsonl");
+        let answer = include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+            .lines()
+            .nth(3)
+            .unwrap();
+        fs::write(&cassette, format!("{answer}\n")).unwrap();
+        let server = MockCassetteServer::start(cassette).await;
+        let args: &[&str] = if mini {
+            &["mini", "--scrollback", "--quiet", "--replay-limit", "1"]
+        } else {
+            &["tui"]
+        };
+        let cmd = Pty::fixture_command(root, server.base_url(), args, None, None, None, None);
+        let project = root.join("project");
+        fs::write(project.join("@pair-alpha"), "PRIVATE_FILE").unwrap();
+        for id in ["pair-alpha", "pair-beta"] {
+            let skill = project.join(".opencode/skills").join(id);
+            fs::create_dir_all(&skill).unwrap();
+            fs::write(
+                skill.join("SKILL.md"),
+                "---\ndescription: pair skill\ndisable-model-invocation: true\n---\nPRIVATE_SKILL",
+            )
+            .unwrap();
+        }
+        let mut term = Pty::attach(cmd, false);
+        term.wait(if mini { "Type to edit" } else { "\x1b[?25h" });
+        term.send(b"Inspect @pair");
+        // The picker highlights "pair" in a separate ANSI span.
+        term.wait("-alpha");
+        term.wait("\x1b[?25l");
+        term.send(if mini { b"\t" } else { b"\r" });
+        term.wait("\x1b[?25h");
+        term.send(b"\x1b[200~using @pair-beta now\x1b[201~");
+        term.wait_for_draft_frame("now");
+        let prompt = "Inspect @pair-alpha using @pair-beta now";
+        term.resize(31, 118);
+        term.wait_for_draft_frame(prompt);
+        assert_eq!(server.request_count(), 0);
+        term.send(b"\r");
+        if mini {
+            term.wait("All done");
+            term.wait("Type to edit");
+        } else {
+            term.wait_for_draft_frame("Turn complete");
+        }
+        assert_eq!(server.request_count(), 1);
+        let body = server.recorded_requests()[0].json();
+        assert!(body["messages"].to_string().contains(prompt));
+        let description = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "skill")
+            .unwrap()["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            description.ends_with("The current user message mentions pair-beta."),
+            "{description}"
+        );
+        assert!(!body.to_string().contains("PRIVATE_"));
+        term.shutdown();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

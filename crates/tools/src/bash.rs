@@ -564,15 +564,8 @@ async fn run_raw_command(
     check_foreground_launch(&foreground.ctx.cancel)?;
     let mut child = builder.spawn().map_err(io_error)?;
     drop(builder); // Release our copies of the writers so the reader observes EOF.
-    let job = child.raw_handle().and_then(ProcessTree::from_handle);
+    let mut job = child.raw_handle().and_then(ProcessTree::from_handle);
     foreground_started();
-    if job.is_none() && !matches!(child.try_wait(), Ok(Some(_))) {
-        let _ = child.kill().await;
-        return Err(ToolError::Io(
-            "failed to supervise the shell's Windows job".into(),
-        ));
-    }
-
     let pid = child
         .id()
         .filter(|_| job.is_some() && matches!(child.try_wait(), Ok(None)));
@@ -580,14 +573,16 @@ async fn run_raw_command(
     let stop = Arc::new(AtomicBool::new(false));
     let sink = Arc::clone(&output);
     let reader_stop = Arc::clone(&stop);
-    let (done_tx, done) = tokio::sync::oneshot::channel();
-    std::thread::Builder::new()
-        .name("opencode-pipe-reader".into())
-        .spawn(move || {
-            read_pty_blocking(Box::new(reader), &sink, &reader_stop);
-            let _ = done_tx.send(());
-        })
-        .map_err(io_error)?;
+    let done = start_pipe_reader(&mut child, &mut job, &stop, |done_tx| {
+        std::thread::Builder::new()
+            .name("opencode-pipe-reader".into())
+            .spawn(move || {
+                read_pty_blocking(Box::new(reader), &sink, &reader_stop);
+                let _ = done_tx.send(());
+            })
+            .map(drop)
+    })
+    .await?;
     foreground
         .run(
             Process::Pipe {
@@ -603,6 +598,38 @@ async fn run_raw_command(
             CancellationToken::new(),
         )
         .await
+}
+
+/// A quoted cmd command already owns a child when its reader starts. If
+/// either the job or reader failed, finish teardown before reporting it.
+#[cfg(any(windows, test))]
+async fn start_pipe_reader(
+    child: &mut tokio::process::Child,
+    job: &mut Option<ProcessTree>,
+    stop: &AtomicBool,
+    spawn: impl FnOnce(tokio::sync::oneshot::Sender<()>) -> std::io::Result<()>,
+) -> Result<tokio::sync::oneshot::Receiver<()>, ToolError> {
+    let supervised = job.is_some() || matches!(child.try_wait(), Ok(Some(_)));
+    if !supervised {
+        // Stop an unassigned process immediately, before starting the drain.
+        let _ = child.start_kill();
+    }
+    let (done_tx, mut done) = tokio::sync::oneshot::channel();
+    let error = match spawn(done_tx) {
+        Ok(()) if supervised => return Ok(done),
+        Ok(()) => ToolError::Io("failed to supervise the shell's Windows job".into()),
+        Err(error) => ToolError::Io(error.to_string()),
+    };
+
+    // A rejected spawn dropped the only read handle. A running reader
+    // drains through EOF once the job has released both merged writers.
+    if let Some(job) = job.take() {
+        job.kill();
+        let _ = child.start_kill();
+    }
+    let _ = tokio::time::timeout(REAP_GRACE, child.wait()).await;
+    drain_reader(&mut done, stop).await;
+    Err(error)
 }
 
 /// Open a PTY, spawn the shell, and supervise the child until exit, timeout,
@@ -652,7 +679,7 @@ async fn run_command(
 
     // Arm the tree before any fallible terminal handshake. A failed write
     // must not leave a process waiting indefinitely for the cursor report.
-    let guard = TreeGuard::new(
+    let mut guard = TreeGuard::new(
         ProcessTree::from_child(child.as_ref()),
         child.clone_killer(),
     );
@@ -668,7 +695,7 @@ async fn run_command(
     // Keep the writer alive for the lifetime of the command: closing ConPTY
     // stdin early terminates the child on Windows.
     #[cfg(windows)]
-    let _pty_writer = {
+    let _pty_writer = guard.setup(child.as_mut(), || {
         let mut writer = master
             .take_writer()
             .map_err(|error| ToolError::Io(format!("failed to take PTY writer: {error}")))?;
@@ -678,15 +705,17 @@ async fn run_command(
         writer.flush().map_err(|error| {
             ToolError::Io(format!("failed to flush ConPTY cursor reply: {error}"))
         })?;
-        writer
-    };
+        Ok(writer)
+    })?;
 
     let pid = child
         .process_id()
         .filter(|_| guard.tree.is_some() && matches!(child.try_wait(), Ok(None)));
     let output = foreground.capture(pid);
     let stop = Arc::new(AtomicBool::new(false));
-    let done = spawn_reader(master.as_ref(), Arc::clone(&output), Arc::clone(&stop))?;
+    let done = guard.setup(child.as_mut(), || {
+        spawn_reader(master.as_ref(), Arc::clone(&output), Arc::clone(&stop))
+    })?;
     let exited = CancellationToken::new();
     let reaped = exited.clone();
     let waiter = tokio::task::spawn_blocking(move || {
@@ -716,8 +745,7 @@ async fn run_command(
 
 /// Build the platform shell invocation for `command` in `workdir`.
 ///
-/// `CommandBuilder::new` inherits the current process environment, minus
-/// provider API-key variables (see [`scrub_provider_env`]).
+/// Filter inherited variables before injecting explicit per-workspace values.
 fn shell_command(
     command: &ShellCommand<'_>,
     workdir: &Path,
@@ -727,7 +755,7 @@ fn shell_command(
     builder.args(command.shell.flags);
     builder.arg(command.argument.as_ref());
     builder.cwd(workdir);
-    scrub_provider_env(&mut builder);
+    scrub_inherited_pty_env(&mut builder);
     inject_env(&mut builder, env);
     builder
 }
@@ -771,6 +799,15 @@ fn inject_env(builder: &mut CommandBuilder, env: &BTreeMap<String, String>) {
     for (name, value) in env {
         builder.env(name, value);
     }
+}
+
+/// Filter the inherited environment of a workbench or tool PTY before
+/// applying any explicit user settings.
+pub fn scrub_inherited_pty_env(builder: &mut CommandBuilder) {
+    // A shell running inside TruongCode isn't connected to the outer VTE
+    // emulator. Direct removal also handles non-UTF-8 and registry values.
+    builder.env_remove("VTE_VERSION");
+    scrub_provider_env(builder);
 }
 
 /// Remove provider API-key variables from the child shell's inherited
@@ -893,17 +930,21 @@ struct ReaderTask {
     master: Option<Box<dyn MasterPty + Send>>,
 }
 
+async fn drain_reader(done: &mut tokio::sync::oneshot::Receiver<()>, stop: &AtomicBool) {
+    if tokio::time::timeout(READER_GRACE, &mut *done)
+        .await
+        .is_err()
+    {
+        stop.store(true, Ordering::Relaxed);
+        let _ = tokio::time::timeout(READER_STOP_GRACE, done).await;
+    }
+}
+
 impl ReaderTask {
     async fn collect(mut self) -> Vec<u8> {
         #[cfg(windows)]
         drop(self.master.take());
-        if tokio::time::timeout(READER_GRACE, &mut self.done)
-            .await
-            .is_err()
-        {
-            self.stop.store(true, Ordering::Relaxed);
-            let _ = tokio::time::timeout(READER_STOP_GRACE, &mut self.done).await;
-        }
+        drain_reader(&mut self.done, &self.stop).await;
         self.output
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -1108,6 +1149,36 @@ impl ProcessTree {
     }
 }
 
+/// Stop and reap a PTY child when startup fails before the normal waiter
+/// takes ownership. The caller must own the only waiter. The callback can
+/// signal the process group or job but must never wait on the child.
+pub fn abort_pty_startup(
+    child: &mut dyn Child,
+    grace: Duration,
+    terminate_tree: impl FnOnce(),
+) -> Option<portable_pty::ExitStatus> {
+    let start = std::time::Instant::now();
+    let mut terminate = Some(terminate_tree);
+    while start.elapsed() < grace {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {
+                // A prior poll may already have reaped a short command. Only
+                // signal while the unreaped child still owns its PID.
+                if let Some(terminate) = terminate.take() {
+                    terminate();
+                    let _ = child.kill();
+                    continue;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    None
+}
+
 /// Kills the child's process tree when dropped unless disarmed after a clean
 /// reap, so a dropped `execute` future cannot leak the shell.
 struct TreeGuard {
@@ -1123,6 +1194,23 @@ impl TreeGuard {
             killer,
             armed: true,
         }
+    }
+
+    /// Before the waiter exists, the caller still owns the child handle.
+    /// Finish cleanup synchronously so dropping a future cannot skip reaping.
+    fn setup<T>(
+        &mut self,
+        child: &mut dyn Child,
+        start: impl FnOnce() -> Result<T, ToolError>,
+    ) -> Result<T, ToolError> {
+        start().inspect_err(|_| {
+            self.disarm();
+            let _ = abort_pty_startup(child, REAP_GRACE, || {
+                if let Some(tree) = &self.tree {
+                    tree.kill();
+                }
+            });
+        })
     }
 
     /// Signal the whole process tree and keep the guard armed until the child
@@ -1153,6 +1241,130 @@ impl Drop for TreeGuard {
 #[cfg(test)]
 mod allocation_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn failed_quoted_pipe_setup_waits_for_the_child_and_drains_a_live_reader() {
+        use std::io::Write;
+        use std::process::Stdio;
+        use tokio::process::Command;
+
+        for reject_reader in [true, false] {
+            #[cfg(unix)]
+            let mut command = {
+                let mut command = Command::new("/bin/sh");
+                command.args(["-c", "read line"]);
+                command
+            };
+            #[cfg(windows)]
+            let mut command = {
+                let root = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+                let mut command = Command::new(root.join("System32/cmd.exe"));
+                command
+                    .args(["/D", "/S", "/C"])
+                    .raw_arg(r#""set /p "line="""#);
+                command
+            };
+            let (mut reader, mut writer) = std::io::pipe().unwrap();
+            writer.write_all(b"probe").unwrap();
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::from(writer.try_clone().unwrap()))
+                .stderr(Stdio::from(writer))
+                .kill_on_drop(true);
+            let mut child = command.spawn().unwrap();
+            drop(command);
+            let _input = child.stdin.take().unwrap();
+            assert!(child.try_wait().unwrap().is_none());
+            #[cfg(windows)]
+            let mut job = reject_reader.then(|| {
+                child
+                    .raw_handle()
+                    .and_then(ProcessTree::from_handle)
+                    .unwrap()
+            });
+            #[cfg(unix)]
+            let mut job = None;
+            let stop = AtomicBool::new(false);
+            let drained = Arc::new(AtomicBool::new(false));
+            let observed = Arc::clone(&drained);
+            let result = start_pipe_reader(&mut child, &mut job, &stop, |done| {
+                if reject_reader {
+                    return Err(std::io::Error::other("reader rejected"));
+                }
+                std::thread::Builder::new()
+                    .spawn(move || {
+                        let mut data = Vec::new();
+                        reader.read_to_end(&mut data).unwrap();
+                        observed.store(data.starts_with(b"probe"), Ordering::Release);
+                        let _ = done.send(());
+                    })
+                    .map(drop)
+            })
+            .await;
+            let expected = if reject_reader {
+                "reader rejected"
+            } else {
+                "failed to supervise the shell's Windows job"
+            };
+            assert!(matches!(result, Err(ToolError::Io(message)) if message == expected));
+            assert!(child.id().is_none(), "child handle has not been waited");
+            assert!(job.is_none());
+            assert_eq!(drained.load(Ordering::Acquire), !reject_reader);
+            assert!(
+                !stop.load(Ordering::Relaxed),
+                "reader did not finish before its deadline"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_reader_setup_reaps_with_or_without_tree_and_never_signals_after_exit() {
+        for with_tree in [true, false] {
+            #[cfg(unix)]
+            let mut command = {
+                let mut shell = CommandBuilder::new("/bin/sh");
+                shell.args(["-c", "trap '' HUP; read line"]);
+                shell
+            };
+            #[cfg(windows)]
+            let mut command = {
+                let root = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+                let mut shell = CommandBuilder::new(root.join("System32/cmd.exe"));
+                shell.args(["/D", "/S", "/C", "set /p line="]);
+                shell
+            };
+            scrub_inherited_pty_env(&mut command);
+            let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+            let mut child = pair.slave.spawn_command(command).unwrap();
+            drop(pair.slave);
+            let tree = if with_tree {
+                ProcessTree::from_child(child.as_ref())
+            } else {
+                None
+            };
+            let mut guard = TreeGuard::new(tree, child.clone_killer());
+            #[cfg(windows)]
+            let _writer = {
+                let mut writer = pair.master.take_writer().unwrap();
+                writer.write_all(b"\x1b[1;1R").unwrap();
+                writer.flush().unwrap();
+                writer
+            };
+            assert!(child.try_wait().unwrap().is_none());
+            let result = guard.setup::<()>(child.as_mut(), || {
+                Err(ToolError::Io("reader unavailable".into()))
+            });
+            assert!(
+                matches!(result, Err(ToolError::Io(message)) if message == "reader unavailable")
+            );
+            assert!(!guard.armed);
+            assert!(child.try_wait().unwrap().is_some());
+            let status = abort_pty_startup(child.as_mut(), REAP_GRACE, || {
+                panic!("re-signalled a reaped child")
+            });
+            assert!(status.is_some());
+        }
+    }
 
     #[tokio::test]
     async fn temporary_pty_pressure_is_bounded_and_success_is_returned_once() {

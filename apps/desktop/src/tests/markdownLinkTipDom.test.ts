@@ -70,6 +70,42 @@ function expectClosed() {
   expect(region().querySelector('[aria-describedby]')).toBeNull();
 }
 
+it('keeps code searchable and quotable, with keyboard hints only from a complete viewer snapshot', async () => {
+  const text = 'Use `../src/lib.rs:2:3` and [`main.ts`](a.md) or `secret.json`.\n\n~~~txt\nmain.ts\n~~~';
+  const file = { ...original, content: text };
+  render(file);
+  const [first, second] = links();
+  expect(links()).toHaveLength(2);
+  expect(first.getAttribute('href')).toBe('../src/lib.rs#L2C3');
+  expect(second.getAttribute('href')).toBe('a.md');
+  expect(second.querySelector('a')).toBeNull();
+  await focus(first);
+  expect(tip().textContent).toBe('File · src/lib.rs:2:3');
+  expect(first.getAttribute('aria-describedby')).toBe(tip().id);
+  expect(indexMarkdown(region().querySelector<HTMLElement>('.md-body')!).lines[0])
+    .toBe('Use ../src/lib.rs:2:3 and main.ts or secret.json.');
+  document.getSelection()!.selectAllChildren(first);
+  expect(selectedMarkdown(region())?.text).toBe('../src/lib.rs:2:3');
+  document.getSelection()!.removeAllRanges();
+  render(file, '/project', 'Checking file');
+  expect(region().querySelector('[data-inline-file]')).toBeNull();
+  expectClosed();
+  render({ ...file, truncated: true });
+  expect(region().querySelector('[data-inline-file]')).toBeNull();
+  expect(clicked).not.toHaveBeenCalled();
+});
+
+it('bounds generated links across diagram segments without consuming authored links or code text', async () => {
+  const group = Array.from({ length: 90 }, (_, n) => '`file-' + n + '.ts`').join(' ');
+  render({ ...original, content: group + '\n\n```mermaid\nflowchart LR\nA-->B\n```\n\n' + group + ' [end](end.md)' });
+  expect(region().querySelectorAll('[data-md-segment]')).toHaveLength(2);
+  expect(region().querySelectorAll('a[data-inline-file]')).toHaveLength(128);
+  expect(region().querySelectorAll('[data-md-segment] code')).toHaveLength(180);
+  expect(links().at(-1)?.getAttribute('href')).toBe('end.md');
+  // The lazy renderer can move focus while measuring SVG in the document.
+  await act(async () => { await vi.dynamicImportSettled(); });
+});
+
 it('discards spoofed anchor and nested image titles only in previews and keeps authored links intact', () => {
   const source = '[**![alt](image.png "inner")**](docs.md "outer") ![normal](else.png "caption")';
   const normal = renderMarkdown(source);

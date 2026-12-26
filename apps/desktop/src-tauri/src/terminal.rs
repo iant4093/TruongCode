@@ -541,7 +541,7 @@ impl TerminalManager {
         let writer = match master.take_writer() {
             Ok(writer) => writer,
             Err(error) => {
-                abort_spawned_child(&mut child, process_group);
+                let _ = abort_spawned_child(&mut child, process_group);
                 return Err(format!("failed to open the terminal input stream: {error}"));
             }
         };
@@ -551,7 +551,7 @@ impl TerminalManager {
         let writer = {
             let mut writer = writer;
             if let Err(error) = writer.write_all(b"\x1b[1;1R").and_then(|()| writer.flush()) {
-                abort_spawned_child(&mut child, process_group);
+                let _ = abort_spawned_child(&mut child, process_group);
                 return Err(format!("failed to initialize the terminal cursor: {error}"));
             }
             writer
@@ -560,7 +560,7 @@ impl TerminalManager {
         let reader = match make_reader(&master) {
             Ok(reader) => reader,
             Err(error) => {
-                abort_spawned_child(&mut child, process_group);
+                let _ = abort_spawned_child(&mut child, process_group);
                 return Err(format!(
                     "failed to open the terminal output stream: {error}"
                 ));
@@ -596,50 +596,62 @@ impl TerminalManager {
         // Publish the reader count before close_all can remove this session.
         // Otherwise app exit can observe zero readers before the thread starts.
         self.shared.reader_started();
-        drop(state);
 
         let shared = Arc::clone(&self.shared);
         let reader_id = id.clone();
         let reader_stop = Arc::clone(&stop);
-        let spawn_result = thread::Builder::new()
-            .name(format!("tc-terminal-{id}"))
-            .spawn(move || {
-                if let Some((wait, timeout)) = barrier {
-                    // Never hold the registry or a PTY lock while waiting.
-                    // A lost webview must not leave an unreachable shell or
-                    // keep a directory reservation indefinitely.
-                    let result = wait.recv_timeout(timeout);
-                    drop(wait);
-                    if matches!(result, Err(mpsc::RecvTimeoutError::Timeout)) {
-                        reader_stop.store(true, Ordering::SeqCst);
-                        kill_group(process_group);
-                        let _ = child.kill();
+        let reader_directory = Arc::clone(&directory);
+        // Keep registration locked until the worker owns the child. A failed
+        // launch must never expose a stale shell ID or an unowned killer.
+        let spawn_result = start_reader(child, process_group, |receive| {
+            thread::Builder::new()
+                .name(format!("tc-terminal-{id}"))
+                .spawn(move || {
+                    let Ok(mut child) = receive.recv() else {
+                        return;
+                    };
+                    if let Some((wait, timeout)) = barrier {
+                        // Never hold the registry or a PTY lock while waiting.
+                        // A lost webview must not leave an unreachable shell or
+                        // keep a directory reservation indefinitely.
+                        let result = wait.recv_timeout(timeout);
+                        drop(wait);
+                        if matches!(result, Err(mpsc::RecvTimeoutError::Timeout)) {
+                            reader_stop.store(true, Ordering::SeqCst);
+                            kill_group(process_group);
+                            let _ = child.kill();
+                        }
                     }
-                }
-                // Close removes a tab before the shell actually exits. Keep
-                // its directory claimed until the reader has reaped it.
-                run_reader(
-                    shared,
-                    reader_id,
-                    reader,
-                    child,
-                    reader_stop,
-                    process_group,
-                    directory,
-                );
-            });
-        if let Err(error) = spawn_result {
-            // The closure was dropped without running; reap the shell and
-            // release the reservation so no orphan or ghost session remains.
+                    // Close removes a tab before the shell actually exits. Keep
+                    // its directory claimed until the reader has reaped it.
+                    run_reader(
+                        shared,
+                        reader_id,
+                        reader,
+                        child,
+                        reader_stop,
+                        process_group,
+                        reader_directory,
+                    );
+                })
+                .map(drop)
+        });
+        if let Err((error, status)) = spawn_result {
             stop.store(true, Ordering::SeqCst);
-            kill_group(process_group);
-            {
-                let mut state = self.shared.lock_state();
-                state.sessions.retain(|session| session.info.id != id);
-            }
+            let removed = state.sessions.pop();
+            drop(state);
+            drop(removed);
             self.shared.reader_finished();
-            return Err(format!("failed to start the terminal reader: {error}"));
+            let warning = if status.is_none() {
+                "; shell exit unconfirmed"
+            } else {
+                ""
+            };
+            return Err(format!(
+                "failed to start the terminal reader: {error}{warning}"
+            ));
         }
+        drop(state);
         Ok(info)
     }
 
@@ -1243,7 +1255,7 @@ fn configure_terminal_env(builder: &mut CommandBuilder) {
     builder.env("TERM", "xterm-256color");
     builder.env("COLORTERM", "truecolor");
     builder.env("TERM_PROGRAM", "TruongCode");
-    opencode_tools::bash::scrub_provider_env(builder);
+    opencode_tools::bash::scrub_inherited_pty_env(builder);
 }
 
 #[cfg(test)]
@@ -1258,6 +1270,7 @@ mod identity_tests {
         "TERMINAL_EMULATOR",
         "WT_SESSION",
         "WT_PROFILE_ID",
+        "VTE_VERSION",
         "WARP_IS_LOCAL_SHELL_SESSION",
         "ITERM_PROFILE",
         "ITERM2_SQUELCH_MARK",
@@ -1279,6 +1292,7 @@ mod identity_tests {
         "LC_CTYPE",
         "WT_SESSION_COUNT",
         "TERM_PROGRAMMING",
+        "VTE_VERSION_EXTRA",
     ];
 
     #[test]
@@ -1293,8 +1307,27 @@ mod identity_tests {
             builder.env(name, "parent");
         }
         #[cfg(windows)]
-        builder.env("kItTy_wInDoW_Id", "alias");
+        {
+            builder.env("kItTy_wInDoW_Id", "alias");
+            builder.env("vTe_vErSiOn", "alias");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            builder.env("VTE_VERSION", std::ffi::OsString::from_vec(vec![0xff]));
+            builder.env("vte_version", "lowercase");
+        }
+        builder.env("TC_TEST_UNICODE", "環境🌊");
         configure_terminal_env(&mut builder);
+        #[cfg(unix)]
+        assert_eq!(
+            builder.get_env("vte_version"),
+            Some(OsStr::new("lowercase"))
+        );
+        assert_eq!(
+            builder.get_env("TC_TEST_UNICODE"),
+            Some(OsStr::new("環境🌊"))
+        );
         for name in PARENT {
             assert_eq!(builder.get_env(name), None, "{name}");
         }
@@ -1319,6 +1352,7 @@ mod identity_tests {
             test "$TERM_PROGRAM" = TruongCode &&
             test "$TERM" = xterm-256color &&
             test "$COLORTERM" = truecolor &&
+            test -z "${VTE_VERSION+x}" &&
             test -z "$TERM_PROGRAM_VERSION$LC_TERMINAL$KITTY_PID$VSCODE_INJECTION" &&
             test "$VSCODE_GIT_IPC_HANDLE" = keep-me
         "#,
@@ -1326,6 +1360,7 @@ mod identity_tests {
         for name in [
             "TERM_PROGRAM",
             "TERM_PROGRAM_VERSION",
+            "VTE_VERSION",
             "LC_TERMINAL",
             "KITTY_PID",
             "VSCODE_INJECTION",
@@ -1455,6 +1490,85 @@ impl Reader {
     }
 }
 
+type PtyChild = Box<dyn Child + Send + Sync>;
+
+/// Keep ownership in the launching thread until the reader has started.
+/// A failed `thread::spawn` drops the closure without running its cleanup.
+fn start_reader(
+    child: PtyChild,
+    process_group: Option<ProcessGroup>,
+    spawn: impl FnOnce(mpsc::Receiver<PtyChild>) -> std::io::Result<()>,
+) -> Result<(), (std::io::Error, Option<portable_pty::ExitStatus>)> {
+    let (send, receive) = mpsc::sync_channel(1);
+    let (error, mut child) = match spawn(receive) {
+        Err(error) => (error, child),
+        Ok(()) => match send.send(child) {
+            Ok(()) => return Ok(()),
+            Err(error) => (
+                std::io::Error::other("reader stopped during startup"),
+                error.0,
+            ),
+        },
+    };
+    let status = abort_spawned_child(&mut child, process_group);
+    Err((error, status))
+}
+
+#[cfg(test)]
+mod reader_startup_tests {
+    use super::*;
+
+    #[test]
+    fn failed_reader_spawn_and_lost_handoff_reap_the_pty_child() {
+        for started in [false, true] {
+            #[cfg(unix)]
+            let mut command = {
+                let mut shell = CommandBuilder::new("/bin/sh");
+                shell.args(["-c", "trap '' HUP; read line"]);
+                shell
+            };
+            #[cfg(windows)]
+            let mut command = {
+                let cmd = curated_shell_launch("cmd", &ShellEnvironment::from_process()).unwrap();
+                let mut shell = CommandBuilder::new(cmd.program);
+                shell.args(["/D", "/S", "/C", "set /p line="]);
+                shell
+            };
+            configure_terminal_env(&mut command);
+            let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+            let mut child = pair.slave.spawn_command(command).unwrap();
+            drop(pair.slave);
+            #[cfg(windows)]
+            let _writer = {
+                let mut writer = pair.master.take_writer().unwrap();
+                writer.write_all(b"\x1b[1;1R").unwrap();
+                writer.flush().unwrap();
+                writer
+            };
+            assert!(child.try_wait().unwrap().is_none());
+            let group = process_group_of(child.process_id());
+            let (error, status) = start_reader(child, group, |receive| {
+                drop(receive);
+                if started {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::other("spawn rejected"))
+                }
+            })
+            .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                if started {
+                    "reader stopped during startup"
+                } else {
+                    "spawn rejected"
+                }
+            );
+            assert!(status.is_some(), "shell exit was never collected");
+        }
+    }
+}
+
 /// Owned reader loop: drains the PTY into output events, waits for the child,
 /// removes the session and emits the exit event.
 fn run_reader(
@@ -1484,10 +1598,11 @@ fn run_reader(
         let output = thread::Builder::new()
             .name("tc-conpty-output".into())
             .spawn_scoped(scope, || drain_output(&shared, &id, reader, &stop));
-        if output.is_err() {
-            abort_spawned_child(&mut child, process_group);
-        }
-        let status = child.wait().ok();
+        let status = if output.is_err() {
+            abort_spawned_child(&mut child, process_group)
+        } else {
+            child.wait().ok()
+        };
         let finished = {
             let mut state = shared.lock_state();
             state
@@ -1694,21 +1809,14 @@ fn schedule_force_kill(descendants: Vec<ProcessGroup>) {
         });
 }
 
-/// Best-effort cleanup when spawning a reader thread failed.
+/// Best-effort cleanup when terminal setup failed before a waiter took over.
 fn abort_spawned_child(
-    child: &mut Box<dyn Child + Send + Sync>,
+    child: &mut PtyChild,
     process_group: Option<ProcessGroup>,
-) {
-    kill_group(process_group);
-    let _ = child.kill();
-    let deadline = Instant::now() + KILL_REAP_GRACE;
-    while Instant::now() < deadline {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => thread::sleep(Duration::from_millis(10)),
-            Err(_) => break,
-        }
-    }
+) -> Option<portable_pty::ExitStatus> {
+    opencode_tools::bash::abort_pty_startup(child.as_mut(), KILL_REAP_GRACE, || {
+        kill_group(process_group);
+    })
 }
 
 #[cfg(unix)]

@@ -25,7 +25,11 @@ impl Recall<'_> {
                 self.caller,
                 id,
                 start,
-                RecallView::Search,
+                if query.range.since.is_some() || query.range.until.is_some() {
+                    RecallView::SearchRange(query.range)
+                } else {
+                    RecallView::Search
+                },
                 self.subagents,
             )
             .map_err(storage_error)?;
@@ -61,7 +65,9 @@ impl Recall<'_> {
                 "  anchor={} column={column} {}: {preview}\n",
                 entry.anchor, entry.role
             ));
-            hits.push(json!({"anchor": entry.anchor, "column": column}));
+            hits.push(
+                json!({"anchor": entry.anchor, "column": column,"created_at":entry.created_at}),
+            );
             if hits.len() == limit {
                 break;
             }
@@ -83,12 +89,12 @@ impl Recall<'_> {
         }
         if let Some(anchor) = older {
             out.push_str(&format!(
-                "Search older entries with the same query, anchor={anchor} direction=before.\n"
+                "Search older entries with the same query and filters, anchor={anchor} direction=before.\n"
             ));
         }
         if let Some(anchor) = newer {
             out.push_str(&format!(
-                "Search newer entries with the same query, anchor={anchor} direction=after.\n"
+                "Search newer entries with the same query and filters, anchor={anchor} direction=after.\n"
             ));
         }
         let mut result = ToolOutput::text(out);

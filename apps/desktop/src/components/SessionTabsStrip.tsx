@@ -31,7 +31,7 @@ import { MAX_OPEN_TABS } from '../lib/tabs';
 import type { PrepareTabMove } from '../lib/tabDrag';
 import { SessionTabStatus } from './SessionTabStatus';
 import { useTabHints } from './TabHints';
-import { useTabRename, type PrepareTabRename } from '../lib/sessionTabs';
+import { middleClose, useTabRename, type PrepareTabRename } from '../lib/sessionTabs';
 import { TAB_MOVE_HINT, useTabDrag } from './TabDrag';
 import { GroupSelected, sectionTabs, type TabSectionControls } from './TabSections';
 import { useSessionTabPreview, type SessionPreviewTab } from './SessionTabPreview';
@@ -184,12 +184,8 @@ export function SessionTabsStrip({
             onClick={(event) => {
               if (!pick.handle(event) && !rename.select(event, tab.id)) onSelectTab(tab.id);
             }}
-            onAuxClick={(event) => {
-              if (event.button === 1) {
-                event.preventDefault();
-                onCloseTab(tab.id);
-              }
-            }}
+            {...middleClose(tab.id, disabled || menuOpen || drag.active || tabSections?.selection
+              ? undefined : () => onCloseTab(tab.id))}
             onContextMenu={(event) => {
               event.preventDefault();
               event.stopPropagation();

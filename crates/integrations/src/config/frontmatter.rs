@@ -7,7 +7,9 @@
 //! indented maps (`key:` followed by indented `child: value` lines, as used by
 //! OpenCode's `tools:` / `permission:` agent frontmatter). Values may be
 //! unquoted, double-quoted (with `\n`, `\t`, `\r`, `\"` and `\\` escapes) or
-//! single-quoted (`''` escapes a single quote). Inline YAML/TOML collections
+//! single-quoted (`''` escapes a single quote). Top-level prose also accepts
+//! a leading label such as `[Team] Review` and indented text blocks. The
+//! display fields are folded to one line. Inline YAML/TOML collections
 //! (`key: [a, b]` / `key: {a: b}`) are rejected with a readable error; every
 //! other malformed frontmatter block is also a typed
 //! [`super::ConfigError::Parse`] error carrying the file path.
@@ -147,7 +149,8 @@ pub(crate) fn parse(source: &str) -> Result<Document, String> {
     let mut current_map: Option<usize> = None;
     // Index into `blocks` of the block currently accepting indented lines.
     let mut current_block: Option<usize> = None;
-    for (index, raw_line) in frontmatter_source.lines().enumerate() {
+    let mut lines = frontmatter_source.lines().enumerate().peekable();
+    while let Some((index, raw_line)) = lines.next() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -212,9 +215,10 @@ pub(crate) fn parse(source: &str) -> Result<Document, String> {
                 index + 1
             ));
         }
-        let value = parse_value(raw_value.trim())
+        let raw_value = raw_value.trim();
+        let value = parse_field(key, raw_value, &mut lines)
             .map_err(|message| format!("frontmatter `{key}`: {message}"))?;
-        if value.is_empty() && raw_value.trim().is_empty() {
+        if value.is_empty() && raw_value.is_empty() {
             // `key:` with nothing after it opens a one-level map; indented
             // lines that follow belong to it (possibly none).
             maps.push((key.to_owned(), Vec::new()));
@@ -234,6 +238,104 @@ pub(crate) fn parse(source: &str) -> Result<Document, String> {
         blocks,
         body,
     })
+}
+
+fn parse_field<'a>(
+    key: &str,
+    value: &str,
+    lines: &mut std::iter::Peekable<impl Iterator<Item = (usize, &'a str)>>,
+) -> Result<String, String> {
+    if !prose_key(key) {
+        return parse_value(value);
+    }
+    if tagged_prose(value) {
+        return Ok(value.to_owned());
+    }
+    let Some(mut required) = block_indent(value) else {
+        return parse_value(value);
+    };
+    // A line that looks like a setting inside a prose block is
+    // text. Never pass it through the map or policy parser.
+    let mut text = String::new();
+    while let Some((number, part)) =
+        lines.next_if(|(_, part)| part.trim().is_empty() || part.starts_with([' ', '\t']))
+    {
+        let content = part.trim();
+        if content.is_empty() {
+            continue;
+        }
+        let depth = part.len() - part.trim_start().len();
+        if required == 0 {
+            required = depth;
+        }
+        if depth < required {
+            return Err(format!("line {}: insufficient indentation", number + 1));
+        }
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(content);
+    }
+    Ok(text)
+}
+
+/// Only display text and descriptive metadata can use prose repair. A
+/// structured field such as `tools`, `model` or `permission` stays strict.
+fn prose_key(key: &str) -> bool {
+    matches!(
+        key,
+        "name"
+            | "description"
+            | "argument-hint"
+            | "argument_hint"
+            | "prompt"
+            | "summary"
+            | "note"
+            | "hint"
+            | "owner"
+            | "title"
+    )
+}
+
+/// A single balanced label followed by separate prose. A bare collection,
+/// collection plus comment, nested collection or mapping remains an error.
+fn tagged_prose(value: &str) -> bool {
+    let (open, close) = match value.as_bytes().first() {
+        Some(b'[') => ('[', ']'),
+        Some(b'{') => ('{', '}'),
+        _ => return false,
+    };
+    let Some((label, rest)) = value[1..].split_once(close) else {
+        return false;
+    };
+    let label = label.trim();
+    !label.is_empty()
+        && !label.starts_with(['\'', '&', '*', '!'])
+        && !label.contains(['[', ']', '{', '}', ',', '"', '#'])
+        && (open == '[' || !label.contains(':'))
+        && rest.starts_with(char::is_whitespace)
+        && !rest.trim_start().starts_with(['#', ']', '}', ','])
+        && !rest.trim().is_empty()
+}
+
+/// Recognize a literal or folded header with an optional chomping marker,
+/// indentation digit and trailing comment. Zero means infer indentation.
+fn block_indent(value: &str) -> Option<usize> {
+    let suffix = value.strip_prefix(['|', '>'])?;
+    let markers = match suffix.split_once(char::is_whitespace) {
+        Some((markers, comment)) if comment.trim_start().starts_with('#') => markers,
+        Some(_) => return None,
+        None => suffix,
+    };
+    match markers.as_bytes() {
+        [] | [b'+' | b'-'] => Some(0),
+        [digit] | [digit, b'+' | b'-'] | [b'+' | b'-', digit]
+            if digit.is_ascii_digit() && *digit != b'0' =>
+        {
+            Some(usize::from(*digit - b'0'))
+        }
+        _ => None,
+    }
 }
 
 /// Split one indented `key: value` line.

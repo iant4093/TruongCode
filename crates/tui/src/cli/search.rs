@@ -23,6 +23,8 @@
 //! The global search includes both archive states. Project-scoped and
 //! archived listings recheck their requested state at the transcript read.
 
+use super::SessionSort;
+use opencode_storage::recall::RecallRange;
 use serde::Serialize;
 
 use opencode_storage::repository::{
@@ -144,7 +146,23 @@ pub fn search_sessions(
     raw_query: &str,
     limit: Option<u32>,
 ) -> Result<Vec<SessionSearchHit>, String> {
-    search_sessions_scoped(repository, sessions, raw_query, limit, None)
+    search_sessions_scoped(repository, sessions, raw_query, limit, Filters::default())
+}
+
+pub(super) struct Filters {
+    pub archived: Option<bool>,
+    pub range: RecallRange,
+    pub sort: SessionSort,
+}
+
+impl Default for Filters {
+    fn default() -> Self {
+        Self {
+            archived: None,
+            range: RecallRange::default(),
+            sort: SessionSort::Relevance,
+        }
+    }
 }
 
 pub(super) fn search_sessions_scoped(
@@ -152,8 +170,13 @@ pub(super) fn search_sessions_scoped(
     sessions: &[SessionRecord],
     raw_query: &str,
     limit: Option<u32>,
-    archived: Option<bool>,
+    filters: Filters,
 ) -> Result<Vec<SessionSearchHit>, String> {
+    let Filters {
+        archived,
+        range,
+        sort,
+    } = filters;
     let query = normalize_query(raw_query);
     if query.chars().count() < SEARCH_MIN_QUERY_CHARS {
         return Ok(Vec::new());
@@ -188,12 +211,14 @@ pub(super) fn search_sessions_scoped(
         let expected_archive =
             archived.unwrap_or_else(|| archives.get(&session.id).copied().unwrap_or(false));
         let mut accumulator = SessionAccumulator::new(session);
-        accumulator.add_matches(SearchSource::Title, &session.title, &needle);
+        if range.contains(session.created_at) {
+            accumulator.add_matches(SearchSource::Title, &session.title, &needle);
+        }
         let current = repository
             .visit_search_fields(
                 session,
                 expected_archive,
-                RecordingSearch::KindAndName,
+                RecordingSearch::KindAndName.in_range(range),
                 &mut budget,
                 |field| {
                     let source = if field.tool {
@@ -214,14 +239,11 @@ pub(super) fn search_sessions_scoped(
         }
     }
 
-    hits.sort_by(|left, right| {
-        right
-            .score
-            .cmp(&left.score)
-            .then_with(|| right.session.updated_at.cmp(&left.session.updated_at))
-            .then_with(|| right.session.created_at.cmp(&left.session.created_at))
-            .then_with(|| left.session.id.cmp(&right.session.id))
-    });
+    // The candidate pass was newest first. A stable sort retains that
+    // order for equal scores without changing the reported scores.
+    if sort == SessionSort::Relevance {
+        hits.sort_by_key(|hit| std::cmp::Reverse(hit.score));
+    }
     hits.truncate(limit);
     Ok(hits)
 }
@@ -476,9 +498,18 @@ mod tests {
             .unwrap();
         let listed = [row.clone()];
         let hits = |archived| {
-            search_sessions_scoped(&db, &listed, "match", None, archived)
-                .unwrap()
-                .len()
+            search_sessions_scoped(
+                &db,
+                &listed,
+                "match",
+                None,
+                Filters {
+                    archived,
+                    ..Filters::default()
+                },
+            )
+            .unwrap()
+            .len()
         };
         assert_eq!((hits(Some(false)), hits(Some(true)), hits(None)), (1, 0, 1));
         db.set_session_archived(row.id, true).unwrap();

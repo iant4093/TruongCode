@@ -5,7 +5,7 @@ use super::{
     ConfigPaths, ConfigScope, Path, PathBuf, SkillDefinition, CUSTOM_SKILL_DISPLAY_NAME_MAX_CHARS,
     RESERVED_SKILL_NAMES, SKILL_FILENAME,
 };
-use std::{borrow::Cow, fs, path::Component};
+use std::{fs, path::Component};
 
 const LEVELS: usize = 6;
 const ENTRIES_PER_ROOT: usize = 1024;
@@ -154,50 +154,28 @@ fn scan(root: &Path, relative: PathBuf, native: bool) -> Option<Vec<(PathBuf, St
     Some(candidates)
 }
 
-/// Fold block descriptions into a single display line without interpreting
-/// YAML tags, evaluating templates, or rewriting any body text.
-fn normalize(source: &str) -> Option<Cow<'_, str>> {
+/// Supplemental files have a smaller header budget than ordinary skills.
+/// Enforce it before handing the original text to the shared parser.
+fn bounded_header(source: &str) -> bool {
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
-    let mut lines = source.split_inclusive('\n').peekable();
-    if lines.next()?.trim_end() != "---" {
-        return Some(Cow::Borrowed(source));
+    let mut lines = source.split_inclusive('\n');
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    if first.trim_end() != "---" {
+        return true;
     }
-    let mut header = String::from("---\n");
-    let mut consumed = source.len() - source.split_once('\n')?.1.len();
-    while let Some(line) = lines.next() {
+    let mut consumed = first.len();
+    for line in lines {
         consumed += line.len();
         if consumed > 16 * 1024 {
-            return None;
+            return false;
         }
         if line.trim_end() == "---" {
-            header.push_str(line);
-            header.push_str(&source[consumed..]);
-            return Some(Cow::Owned(header));
-        }
-        if line
-            .strip_prefix("description:")
-            .is_some_and(|s| matches!(s.trim(), ">" | ">-" | ">+" | "|" | "|-" | "|+"))
-        {
-            let mut parts = Vec::new();
-            while let Some(part) =
-                lines.next_if(|p| p.trim().is_empty() || p.starts_with([' ', '\t']))
-            {
-                consumed += part.len();
-                if consumed > 16 * 1024 {
-                    return None;
-                }
-                if !part.trim().is_empty() {
-                    parts.push(part.trim());
-                }
-            }
-            header.push_str("description: ");
-            header.push_str(&super::quote_frontmatter(&parts.join(" ")));
-            header.push('\n');
-        } else {
-            header.push_str(line);
+            return true;
         }
     }
-    None
+    false
 }
 
 pub(super) fn collect(
@@ -239,11 +217,11 @@ pub(super) fn collect(
                 .filter(|_| {
                     checked(&root, &relative, false).is_some_and(|(new, n)| new == path && n == len)
                 })
+                .filter(|source| bounded_header(source))
                 .and_then(|source| {
-                    let normalized = normalize(&source)?;
                     skill_from_source(
                         &id,
-                        &normalized,
+                        &source,
                         &paths.workspace_root.join(&relative),
                         ConfigScope::Project,
                     )

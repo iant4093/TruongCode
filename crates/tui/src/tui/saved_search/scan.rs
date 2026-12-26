@@ -94,6 +94,7 @@ pub(in crate::tui) fn private_word(word: &str) -> bool {
         || word.contains("](")
         || word.starts_with(['/', '\\'])
         || word.starts_with("~/")
+        || word.starts_with("~\\")
         || word.split_once(':').is_some_and(|(scheme, rest)| {
             !scheme.is_empty()
                 && !rest.is_empty()

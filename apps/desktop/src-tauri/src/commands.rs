@@ -1142,11 +1142,34 @@ pub async fn retry_mcp_auth(
 /// secret-free review DTO (env/header key names only, sanitized remote URL).
 /// Read-only; only the explicitly chosen path is read.
 #[tauri::command]
-pub async fn preview_opencode_mcp_import(
+pub async fn preview_opencode_mcp_import<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
     state: State<'_, Arc<AppRuntime>>,
     path: String,
+    workspace_path: String,
+    session_id: Option<uuid::Uuid>,
 ) -> Result<McpImportPreview, String> {
-    state.inner().preview_opencode_mcp_import(&path).await
+    if webview.label() != "main" {
+        return Err(crate::app::mcp_import::CHANGED.into());
+    }
+    state
+        .inner()
+        .preview_opencode_mcp_import(&path, &workspace_path, session_id)
+        .await
+}
+
+/// Dismiss only the matching review. A late close cannot revoke a new one.
+#[tauri::command]
+pub(crate) async fn cancel_opencode_mcp_import<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    review_id: uuid::Uuid,
+) -> Result<(), String> {
+    if webview.label() != "main" {
+        return Err(crate::app::mcp_import::CHANGED.into());
+    }
+    state.inner().cancel_opencode_mcp_import(review_id).await;
+    Ok(())
 }
 
 /// Apply the reviewed selection from an OpenCode config file: re-reads and
@@ -1155,12 +1178,19 @@ pub async fn preview_opencode_mcp_import(
 /// the imported/replaced names (callers refresh the overview separately).
 /// All-or-nothing: any invalid selection rejects with nothing written.
 #[tauri::command]
-pub async fn apply_opencode_mcp_import(
+pub async fn apply_opencode_mcp_import<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
     state: State<'_, Arc<AppRuntime>>,
-    path: String,
+    review_id: uuid::Uuid,
     names: Vec<String>,
 ) -> Result<McpImportApplyResult, String> {
-    state.inner().apply_opencode_mcp_import(&path, &names).await
+    if webview.label() != "main" {
+        return Err(crate::app::mcp_import::CHANGED.into());
+    }
+    state
+        .inner()
+        .apply_opencode_mcp_import(review_id, &names)
+        .await
 }
 
 /// Fork a session in the current workspace (optionally a specific session id);

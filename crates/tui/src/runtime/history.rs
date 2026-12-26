@@ -1,5 +1,7 @@
 //! User-approved recall of visible text from the current workspace only.
 mod anchors;
+mod dates;
+pub(crate) use dates::bounds as date_bounds;
 mod query;
 mod scoped;
 #[cfg(test)]
@@ -7,10 +9,10 @@ mod scoped_tests;
 
 use opencode_core::secret_redaction::Redactor;
 use opencode_core::{normalize_path, PermissionAction, ToolContext, ToolError, ToolOutput};
-use opencode_storage::recall::RecallView;
+use opencode_storage::recall::{RecallRange, RecallView};
 use opencode_storage::repository::{SqliteRepository, StorageError};
 use opencode_tools::env_secrets::EnvSecretProvider;
-use query::{Frequencies, Query};
+use query::{Frequencies, Matching, Query, Sort};
 use serde::Deserialize;
 use serde_json::Value;
 use std::cmp::Reverse;
@@ -25,6 +27,11 @@ struct Args {
     #[serde(default)]
     calls: bool,
     query: Option<String>,
+    #[serde(rename = "match")]
+    matching: Option<Matching>,
+    sort: Option<Sort>,
+    since: Option<String>,
+    until: Option<String>,
     offset: Option<usize>,
     limit: Option<usize>,
     column: Option<usize>,
@@ -58,7 +65,18 @@ pub(super) async fn execute(
     let offset = args.offset.unwrap_or(1);
     let limit = args.limit.unwrap_or(7);
     let column = args.column.unwrap_or(1);
-    let query = args.query.as_deref().unwrap_or_default().trim();
+    // A NUL is a word boundary. Do not truncate a query at it or allow an
+    // accidental all-NUL search to turn into a history listing.
+    let original = args.query.as_deref().unwrap_or_default();
+    let normalized = original.replace('\0', " ");
+    let query = normalized.trim();
+    let (since, until) = date_bounds(args.since.as_deref(), args.until.as_deref())?;
+    if (id.is_some()
+        && (args.sort.is_some() || (query.is_empty() && (since.is_some() || until.is_some()))))
+        || (query.is_empty() && (args.matching.is_some() || original.contains('\0')))
+    {
+        return Err(ToolError::InvalidInput("Use sort only with history://search. Use match with a query. Date bounds apply to search or listing.".into()));
+    }
     if args.calls && (id.is_none() || args.query.is_some()) {
         return Err(ToolError::InvalidInput(
             "Tool summaries require history://<session UUID> without a search query.".into(),
@@ -81,7 +99,12 @@ pub(super) async fn execute(
         ));
     }
     let start = args.start()?;
-    let query = Query::parse(query)?;
+    let query = Query::search(
+        query,
+        args.matching.unwrap_or_default(),
+        args.sort.unwrap_or_default(),
+        RecallRange { since, until },
+    )?;
     if !query.is_empty()
         && (matches!(args.direction, Some(anchors::Direction::Around))
             || (args.anchor.is_some() && args.direction.is_none()))
@@ -197,27 +220,51 @@ impl Recall<'_> {
     ) -> Result<ToolOutput, ToolError> {
         let sessions = self
             .repo
-            .recall_catalog(self.workspace, self.caller, self.subagents)
+            .recall_candidates(
+                self.workspace,
+                self.caller,
+                self.subagents,
+                query.range,
+                query.is_empty(),
+            )
             .map_err(storage_error)?;
         let mut budget = 4 * 1024 * 1024;
         let mut hits = Vec::new();
         let mut frequencies = Frequencies::default();
-        for (session_id, title, child) in sessions {
+        let by_time = query.is_empty() || query.sort == Sort::Recent;
+        let bounded = query.range.since.is_some() || query.range.until.is_some();
+        for candidate in sessions {
+            let session_id = candidate.id;
+            let child = candidate.subagent;
             if cancelled() {
                 return Err(ToolError::Cancelled);
             }
-            let title = self.redactor.redact(&title);
-            let title_match = query.find(&title);
+            let title = self.redactor.redact(&candidate.title);
+            let title_time = if query.is_empty() {
+                candidate.updated_at
+            } else {
+                candidate.created_at
+            };
+            let title_match = query
+                .range
+                .contains(title_time)
+                .then(|| query.find(&title))
+                .flatten();
+            let mut latest = if title_match.is_some() {
+                title_time
+            } else {
+                i64::MIN
+            };
             let mut terms = title_match.map_or(0, |hit| hit.terms);
             let mut snippets = Vec::new();
             if !query.is_empty() && budget > 0 {
                 let rows = self
                     .repo
-                    .recall_page(
+                    .recall_matches(
                         self.workspace,
                         self.caller,
                         session_id,
-                        (0, 150),
+                        query.range,
                         budget,
                         self.subagents,
                     )
@@ -232,20 +279,26 @@ impl Recall<'_> {
                         continue;
                     };
                     terms |= hit.terms;
+                    latest = latest.max(row.created_at);
                     let (column, preview) = match_preview(&text, hit.position);
                     let location = if column > 1 {
                         format!(" column={column}")
                     } else {
                         String::new()
                     };
+                    // Date bounds change offsets. Only an anchor from a
+                    // filtered result can be used to open an unfiltered row.
+                    let hint = if bounded {
+                        String::new()
+                    } else {
+                        format!(" (offset={})", index + 1)
+                    };
+                    let date = crate::cli::format_utc_millis(row.created_at);
                     let snippet = format!(
-                        "  anchor={}{location} (offset={}) {}: {}\n",
-                        row.anchor,
-                        index + 1,
-                        row.role,
-                        preview
+                        "  anchor={}{location}{hint} {date} {}: {}\n",
+                        row.anchor, row.role, preview
                     );
-                    snippets.push((hit.terms, snippet));
+                    snippets.push((hit.terms, row.created_at, snippet));
                 }
             }
             if title_match.is_some() || !snippets.is_empty() {
@@ -255,20 +308,34 @@ impl Recall<'_> {
                 } else {
                     ""
                 };
-                let header = format!("history://{session_id}{badge} · {}\n", excerpt(&title, 120));
-                hits.push((terms, title_match.is_some(), header, snippets));
+                let header = format!(
+                    "history://{session_id}{badge} · {} · {}\n",
+                    excerpt(&title, 120),
+                    crate::cli::format_utc_millis(latest)
+                );
+                hits.push((terms, title_match.is_some(), latest, header, snippets));
             }
         }
-        hits.sort_by_key(|(terms, title, _, _)| Reverse((frequencies.score(*terms), *title)));
+        if by_time {
+            hits.sort_by_key(|(_, _, time, _, _)| Reverse(*time));
+        } else {
+            hits.sort_by_key(|(terms, title, _, _, _)| {
+                Reverse((frequencies.score(*terms), *title))
+            });
+        }
         let mut out = format!(
             "{} matches in recent workspace history. Read a history:// ID with the matching anchor and optional column, or use offset alone. Historical text may be outdated.\n",
             hits.len()
         );
         let mut next = offset;
         let total = hits.len();
-        for (_, _, mut line, mut snippets) in hits.into_iter().skip(offset - 1).take(limit) {
-            snippets.sort_by_key(|(terms, _)| Reverse(frequencies.score(*terms)));
-            for (_, snippet) in snippets.into_iter().take(3) {
+        for (_, _, _, mut line, mut snippets) in hits.into_iter().skip(offset - 1).take(limit) {
+            if by_time {
+                snippets.sort_by_key(|(_, time, _)| Reverse(*time));
+            } else {
+                snippets.sort_by_key(|(terms, _, _)| Reverse(frequencies.score(*terms)));
+            }
+            for (_, _, snippet) in snippets.into_iter().take(3) {
                 line.push_str(&snippet);
             }
             if out.len() + line.len() > 30 * 1024 {
@@ -283,7 +350,16 @@ impl Recall<'_> {
         if !query.is_empty() {
             out.push_str("Search covers recent visible text only (up to 256 sessions, 150 entries each, 4 MiB total).");
         }
-        Ok(ToolOutput::text(out))
+        let mut result = ToolOutput::text(out);
+        result.metadata = serde_json::json!({
+            "count":total,
+            "returned":next-offset,
+            "next_offset": (next<=total).then_some(next),
+            "sort": if by_time {"recent"}else{"relevance"},
+            "since":query.range.since,
+            "until":query.range.until
+        });
+        Ok(result)
     }
 }
 

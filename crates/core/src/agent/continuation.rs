@@ -94,20 +94,34 @@ impl Finish {
 #[derive(Default)]
 pub(super) struct Continuation {
     attempts: u8,
+    empty_replies: u8,
     prefix: String,
 }
 
 impl Continuation {
-    /// Count consecutive limited answers. Clear partial prose on normal tool
+    /// Bound limited and empty answers. Clear partial prose on normal tool
     /// progress so child summaries only combine segments of the same answer.
     pub(super) fn next(
         &mut self,
         finish: Finish,
         calls: bool,
-        fragment: Option<String>,
+        parts: &[MessagePart],
+        recover_empty: bool,
     ) -> Result<Option<&'static str>, AgentError> {
         if calls {
             self.prefix.clear();
+        }
+        // Reasoning, signatures, replay metadata and usage are not an
+        // answer. A stop labelled "tool_calls" can also arrive without
+        // a single tool. Never continue a refusal or a failed stream.
+        let empty = recover_empty
+            && finish == Finish::Complete
+            && !calls
+            && !parts
+                .iter()
+                .any(|part| matches!(part, MessagePart::Text{text} if !text.trim().is_empty()));
+        if !empty {
+            self.empty_replies = 0;
         }
         match finish {
             Finish::Failed => Err(AgentError::Provider(ProviderError::Stream {
@@ -116,6 +130,17 @@ impl Continuation {
             Finish::Refused => Err(AgentError::Provider(ProviderError::Other(
                 "The provider filtered or refused the response.".into(),
             ))),
+            Finish::Complete if empty => {
+                if self.empty_replies >= 2 {
+                    return Err(AgentError::Provider(ProviderError::Other(
+                        "The provider returned no visible answer after two continuations.".into(),
+                    )));
+                }
+                self.empty_replies += 1;
+                // A blank step must not reset the separate length limit or
+                // discard a visible prefix that is still being completed.
+                Ok(Some("No visible answer or tool request was returned. Continue with the next action or a visible answer. Do not repeat completed work."))
+            }
             Finish::Complete => {
                 self.attempts = 0;
                 Ok(None)
@@ -128,8 +153,10 @@ impl Continuation {
             Finish::Length => {
                 self.attempts += 1;
                 if !calls {
-                    if let Some(fragment) = fragment {
-                        self.prefix.push_str(&fragment);
+                    for part in parts {
+                        if let MessagePart::Text { text } = part {
+                            self.prefix.push_str(text);
+                        }
                     }
                 }
                 Ok(Some(if calls {
@@ -149,6 +176,7 @@ impl Continuation {
     pub(super) fn reset(&mut self) {
         self.prefix.clear();
         self.attempts = 0;
+        self.empty_replies = 0;
     }
 
     pub(super) fn combine(&mut self, outcome: &mut TurnOutcome) {

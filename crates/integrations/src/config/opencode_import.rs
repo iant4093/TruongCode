@@ -34,13 +34,14 @@
 //! | `headers` | `headers` |
 //! | remote `oauth: false` / `oauth: true` / `oauth: {…}` | `oauth = false` / `oauth = true` / `[oauth]` (T67: `client_id`, `client_secret`, `scope`, `redirect_uri`, `auth_server_metadata_url`) |
 //! | `disabled: true` / legacy `enabled: false` | `enabled = false` (default `true`) |
+//! | `timeout` integer or phase map | server `timeout` in milliseconds, inheriting individual phases from `mcp.timeout` and legacy `experimental.mcp_timeout` |
 //!
-//! Unsupported OpenCode fields (`timeout`, `codemode`, `pool`,
+//! Unsupported OpenCode fields (`codemode`, `pool`,
 //! `identity`, remote `oauth.callback_port`, and any unknown extra field) do
 //! **not** block the import: they are ignored with a per-server notice so
 //! nothing is dropped silently. Entries that cannot be mapped validly (invalid
 //! config-key name, missing command/URL, malformed env/header/args, malformed
-//! `oauth`, unsupported type) are kept in the outcome with `importable: false`
+//! `oauth` or `timeout`, unsupported type) are kept in the outcome with `importable: false`
 //! and the blocking reasons in `notices`; the UI shows them disabled and the
 //! Tauri apply command refuses them.
 //!
@@ -58,8 +59,11 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
-use crate::mcp::{McpOAuthConfig, McpOAuthSetting, McpServerConfig, McpTransport};
+use crate::mcp::{
+    McpOAuthConfig, McpOAuthSetting, McpServerConfig, McpTimeout, McpTimeouts, McpTransport,
+};
 
 /// Largest OpenCode config file accepted for import (2 MiB).
 pub const OPENCODE_MCP_IMPORT_MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -295,6 +299,21 @@ pub fn parse_opencode_mcp_import(source: &str) -> Result<ImportOutcome, OpenCode
     let mut notices: Vec<String> = Vec::new();
     let mut legacy: BTreeMap<String, Value> = BTreeMap::new();
     let mut native: BTreeMap<String, Value> = BTreeMap::new();
+    // Materialize defaults on reviewed rows only. Importing one server must
+    // never modify global settings for other servers in the destination.
+    let mut defaults = McpTimeouts::default();
+    if let Some(value) = root.get("experimental").and_then(|v| v.get("mcp_timeout")) {
+        // V1 applied this to catalog and execution, never to connecting.
+        if let Some(limit) = timeout_ms(value) {
+            defaults.catalog = Some(limit);
+            defaults.execution = Some(limit);
+            notices.push(
+                "Legacy `experimental.mcp_timeout` supplies catalog and execution defaults.".into(),
+            );
+        } else {
+            notices.push("Ignored invalid `experimental.mcp_timeout`.".into());
+        }
+    }
 
     for (key, value) in mcp {
         if key == "servers" && !is_direct_server(value) {
@@ -311,10 +330,16 @@ pub fn parse_opencode_mcp_import(source: &str) -> Result<ImportOutcome, OpenCode
             continue;
         }
         if key == "timeout" && !is_direct_server(value) {
-            notices.push(
-                "The top-level `mcp.timeout` setting isn't supported; the default startup timeout applies."
-                    .to_owned(),
-            );
+            let (limits, valid) = parse_timeouts(value);
+            defaults = limits.with_defaults(defaults);
+            if !valid {
+                notices.push("Ignored invalid top-level `mcp.timeout` values.".into());
+            }
+            if !limits.is_empty() {
+                notices.push(
+                    "The top-level `mcp.timeout` defaults apply only to selected servers.".into(),
+                );
+            }
             continue;
         }
         if !value.is_object() {
@@ -337,7 +362,7 @@ pub fn parse_opencode_mcp_import(source: &str) -> Result<ImportOutcome, OpenCode
 
     let mut servers: Vec<ImportedMcpServer> = Vec::new();
     for (name, value) in merged {
-        match parse_server_entry(&name, &value) {
+        match parse_server_entry(&name, &value, defaults) {
             Ok(server) => servers.push(server),
             Err(notice) => notices.push(notice),
         }
@@ -364,7 +389,45 @@ enum ImportKind {
     Remote,
 }
 
-fn parse_server_entry(name: &str, value: &Value) -> Result<ImportedMcpServer, String> {
+fn timeout_ms(value: &Value) -> Option<McpTimeout> {
+    value.as_u64().and_then(McpTimeout::from_millis)
+}
+
+/// Global defaults are recovered phase by phase, as in OpenCode's normalizer.
+/// An invalid per-server setting instead blocks that row. Never echo unknown
+/// keys, values or a deserializer error into a review notice.
+fn parse_timeouts(value: &Value) -> (McpTimeouts, bool) {
+    if let Some(ms) = timeout_ms(value) {
+        return (
+            McpTimeouts {
+                startup: Some(ms),
+                catalog: Some(ms),
+                execution: Some(ms),
+            },
+            true,
+        );
+    }
+    let mut limits = McpTimeouts::default();
+    let Some(phases) = value.as_object() else {
+        return (limits, false);
+    };
+    let mut valid = true;
+    for (key, value) in phases {
+        match (key.as_str(), timeout_ms(value)) {
+            ("startup", Some(ms)) => limits.startup = Some(ms),
+            ("catalog", Some(ms)) => limits.catalog = Some(ms),
+            ("execution", Some(ms)) => limits.execution = Some(ms),
+            _ => valid = false,
+        }
+    }
+    (limits, valid)
+}
+
+fn parse_server_entry(
+    name: &str,
+    value: &Value,
+    defaults: McpTimeouts,
+) -> Result<ImportedMcpServer, String> {
     let Some(entry) = value.as_object() else {
         return Err(format!(
             "Skipped MCP server `{name}`: entry is not an object."
@@ -418,6 +481,23 @@ fn parse_server_entry(name: &str, value: &Value) -> Result<ImportedMcpServer, St
         ImportKind::Remote => McpTransport::StreamableHttp,
     };
     let mut config = McpServerConfig {
+        timeout: match entry.get("timeout") {
+            None => defaults,
+            Some(value) => {
+                let (limits, valid) = parse_timeouts(value);
+                if valid {
+                    notices
+                        .push("Server `timeout` settings override file defaults by phase.".into());
+                    limits.with_defaults(defaults)
+                } else {
+                    issues.push(format!(
+                        "Invalid `timeout`. Use 1 to {} whole milliseconds for all phases or for startup, catalog and execution individually.",
+                        McpTimeout::MAX_MS
+                    ));
+                    McpTimeouts::default()
+                }
+            }
+        },
         name: name.to_owned(),
         transport,
         protocol: match entry.get("protocol") {
@@ -505,8 +585,7 @@ fn collect_unsupported_notices(
             continue;
         }
         match key.as_str() {
-            "timeout" => notices
-                .push("`timeout` isn't supported; the default startup timeout applies.".to_owned()),
+            "timeout" => {}
             "codemode" => notices.push("`codemode` isn't supported.".to_owned()),
             "protocol" => {
                 notices.push("The imported `protocol` controls MCP negotiation.".to_owned())
@@ -890,6 +969,15 @@ impl OpenCodeImportError {
 pub fn load_opencode_mcp_import(
     raw_path: &str,
 ) -> Result<LoadedOpenCodeImport, OpenCodeImportError> {
+    load_opencode_mcp_import_with_digest(raw_path).map(|(loaded, _)| loaded)
+}
+
+/// Read a reviewable import and fingerprint the exact bytes parsed by that
+/// read, including comments and any BOM. Keep the digest private to the
+/// native review state. It is never a client-visible review identifier.
+pub fn load_opencode_mcp_import_with_digest(
+    raw_path: &str,
+) -> Result<(LoadedOpenCodeImport, [u8; 32]), OpenCodeImportError> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
         return Err(OpenCodeImportError::EmptyPath);
@@ -921,6 +1009,15 @@ pub fn load_opencode_mcp_import(
     }
     let file =
         File::open(&canonical).map_err(|error| OpenCodeImportError::from_read_error(&error))?;
+    let opened = file
+        .metadata()
+        .map_err(|error| OpenCodeImportError::from_read_error(&error))?;
+    if !opened.is_file() {
+        return Err(OpenCodeImportError::NotAFile);
+    }
+    if opened.len() > OPENCODE_MCP_IMPORT_MAX_BYTES as u64 {
+        return Err(OpenCodeImportError::TooLarge);
+    }
     let mut bytes = Vec::new();
     file.take((OPENCODE_MCP_IMPORT_MAX_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
@@ -930,10 +1027,13 @@ pub fn load_opencode_mcp_import(
     }
     let text = String::from_utf8(bytes).map_err(|_| OpenCodeImportError::InvalidUtf8)?;
     let outcome = parse_opencode_mcp_import(&text)?;
-    Ok(LoadedOpenCodeImport {
-        path: canonical,
-        outcome,
-    })
+    Ok((
+        LoadedOpenCodeImport {
+            path: canonical,
+            outcome,
+        },
+        Sha256::digest(text.as_bytes()).into(),
+    ))
 }
 
 /// Non-secret display summary for one imported server: `command args…` for

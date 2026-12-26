@@ -236,6 +236,26 @@ fn valid_name(name: &str) -> bool {
             .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
+/// Keep home-relative references local. A second separator, drive name
+/// or alternate stream must never replace the base passed to Path::join.
+fn home_tail(path: &str, windows: bool) -> Option<&str> {
+    let relative = if let Some(relative) = path.strip_prefix("~/") {
+        relative
+    } else if windows {
+        path.strip_prefix("~\\")?
+    } else {
+        return None;
+    };
+    if relative.is_empty()
+        || relative.starts_with(['/', '\\'])
+        || relative.contains(':')
+        || (!windows && relative.contains('\\'))
+    {
+        return None;
+    }
+    Some(relative)
+}
+
 fn parse(
     name: &str,
     value: &toml::Value,
@@ -292,19 +312,22 @@ fn parse(
     {
         return None;
     }
-    let directory = if let Some(relative) = path.strip_prefix("~/") {
-        if scope != ConfigScope::Global
-            || relative.is_empty()
-            || relative.starts_with(['/', '\\'])
-            || Path::new(relative).is_absolute()
+    let directory = if path.starts_with('~') {
+        let relative = home_tail(path, cfg!(windows))?;
+        let home = home?;
+        if scope != ConfigScope::Global || !home.is_absolute() {
+            return None;
+        }
+        #[cfg(windows)]
+        if !matches!(home.components().next(), Some(std::path::Component::Prefix(prefix))
+            if matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)))
         {
             return None;
         }
-        resolve_path(home?, Path::new(relative))
+        let resolved = resolve_path(home, Path::new(relative));
+        resolved.strip_prefix(home).ok()?;
+        resolved
     } else {
-        if path.starts_with('~') {
-            return None;
-        }
         resolve_path(base, Path::new(path))
     };
     if !directory.is_absolute() || directory.parent().is_none() {
@@ -345,5 +368,80 @@ mod tests {
         );
         assert!(parse_for(ConfigScope::Global, None).is_none());
         assert!(parse_for(ConfigScope::Project, Some(base)).is_none());
+    }
+
+    #[test]
+    fn windows_tilde_accepts_local_separators_only_and_never_a_rooted_tail() {
+        assert_eq!(home_tail(r"~\docs\guide", true), Some(r"docs\guide"));
+        assert_eq!(home_tail("~/docs/guide", true), Some("docs/guide"));
+        assert_eq!(home_tail(r"~\docs", false), None);
+        for invalid in [
+            "~",
+            "~/",
+            "~\\",
+            "~user/docs",
+            "~//host/share",
+            r"~\\host\share",
+            r"~/\host\share",
+            r"~\/host/share",
+            r"~\\?\C:\temp",
+            r"~\\.\device",
+            r"~\C:\docs",
+            r"~\C:docs",
+            "~/D:/docs",
+            "~/file:stream",
+            r"~\docs\D:more",
+        ] {
+            assert_eq!(home_tail(invalid, true), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn home_references_obey_native_platform_and_global_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let home = base.join("profile");
+        let lookup = |path: &str, scope| {
+            parse(
+                "docs",
+                &toml::Value::String(path.into()),
+                scope,
+                base,
+                base,
+                Some(&home),
+            )
+        };
+        for path in [
+            "~/../outside",
+            r"~\..\outside",
+            r"~\\host\share",
+            r"~\C:\docs",
+            "~/D:docs",
+        ] {
+            assert!(lookup(path, ConfigScope::Global).is_none(), "{path}");
+        }
+        assert!(lookup(r"~\docs", ConfigScope::Project).is_none());
+        let native = lookup(r"~\docs\guide", ConfigScope::Global);
+        #[cfg(windows)]
+        {
+            assert_eq!(native.unwrap().directory(), home.join("docs").join("guide"));
+            for network in [
+                r"\\server\share\user",
+                r"\\?\UNC\server\share\user",
+                r"\\.\device",
+            ] {
+                assert!(parse(
+                    "docs",
+                    &toml::Value::String(r"~\docs".into()),
+                    ConfigScope::Global,
+                    base,
+                    base,
+                    Some(Path::new(network))
+                )
+                .is_none());
+            }
+        }
+        #[cfg(not(windows))]
+        assert!(native.is_none());
     }
 }

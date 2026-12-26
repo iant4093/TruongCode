@@ -540,3 +540,42 @@ async fn cancelled_resized_and_changed_queries_cannot_deliver_old_rows_or_visit_
     assert!(!paint(&mut host).contains("distant message"));
     assert!(provider.turn_requests().is_empty());
 }
+
+#[tokio::test]
+async fn windows_home_paths_are_private_in_saved_titles_and_excerpts_on_every_platform() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let row = saved_session(&host, "Safe search", None);
+    let private = saved_session(&host, r#"notes (~\private-title\report)"#, None);
+    add(
+        &host,
+        row.id,
+        Role::Assistant,
+        r#"~\private-left\folder clear marker here "~\private-right\doc""#,
+    );
+    add(
+        &host,
+        private.id,
+        Role::Assistant,
+        "clear marker unsafe title",
+    );
+    begin(&mut host, "clear marker").await;
+    submit(&mut host).await;
+    let screen = paint(&mut host);
+    assert!(screen.contains("clear marker here"), "{screen}");
+    for hidden in [
+        "private-left",
+        "private-right",
+        "private-title",
+        "unsafe title",
+    ] {
+        assert!(!screen.contains(hidden), "{screen}");
+    }
+    ctrl(&mut host, 'u').await;
+    host.state.handle_paste("private-left");
+    paint(&mut host);
+    submit(&mut host).await;
+    assert!(paint(&mut host).contains("No matching visible text"));
+    assert!(provider.turn_requests().is_empty());
+}

@@ -1455,6 +1455,76 @@
   margin: 0 0 10px;
 }
 
+/* The original TeX stays in the same text node for Find, quotes and
+   selection. The shadow tree adds only the typeset view and its controls. */
+.md-formula {
+  position: relative;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.md-formula[data-view="rendered"] {
+  display: inline-block;
+  max-width: 100%;
+  vertical-align: middle;
+}
+.md-formula[data-display] {
+  display: block;
+  margin-block: 10px;
+  text-align: center;
+}
+.md-formula[data-view="rendered"] > .md-formula-text {
+  position: absolute;
+  inset: 0;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  overflow: hidden;
+  pointer-events: none;
+  color: transparent;
+  user-select: all;
+  -webkit-user-select: all;
+}
+.md-formula-host {
+  display: inline-block;
+  vertical-align: middle;
+  overflow: auto;
+  max-width: 100%;
+  max-height: min(45vh, 360px);
+  user-select: none;
+  -webkit-user-select: none;
+  white-space: nowrap;
+}
+.md-formula-host::part(toggle),
+.md-formula-host::part(copy) {
+  padding: 2px 4px;
+  border: none;
+  border-radius: var(--radius-sm);
+  font: inherit;
+  font-size: 1.1em;
+  color: inherit;
+  background: transparent;
+  cursor: pointer;
+}
+.md-formula[data-display] .md-formula-host::part(toggle) { padding: 6px; font-size: 1.2em; }
+.md-formula[data-view="source"] .md-formula-host::part(toggle),
+.md-formula-host::part(copy) {
+  padding: 3px 6px;
+  margin-left: 4px;
+  background: var(--surface-input);
+  color: var(--text-secondary);
+  font: 12px/1.4 var(--font-sans);
+}
+.md-formula-host::part(toggle):hover,
+.md-formula-host::part(copy):hover { background: var(--border); color: var(--text-primary); }
+.md-formula-host::part(toggle):focus-visible,
+.md-formula-host::part(copy):focus-visible { outline: 2px solid var(--info-text); outline-offset: -2px; }
+
+/* Show the searchable spelling at its true width while Find highlights it. */
+:is(.workbench-scroll-wrap:has(> .session-find-bar), .file-viewer-panel:has(.file-find-bar))
+  .md-formula[data-view="rendered"] > .md-formula-text { position: static; color: inherit; pointer-events: auto; }
+:is(.workbench-scroll-wrap:has(> .session-find-bar), .file-viewer-panel:has(.file-find-bar))
+  .md-formula[data-view="rendered"] > .md-formula-host { display: none; }
+
 .md-body h1,
 .md-body h2,
 .md-body h3,
@@ -8827,6 +8897,12 @@ html[data-resolved-scheme='light'] .move-target-glyph {
 }
 
 /* Add/edit dialog */
+/* The Windows frame creates its own stacking context. Put previous save
+   notices beneath it while the local MCP dialogs show inline feedback. */
+body:has(.modal-backdrop > :is(.mcp-dialog, .mcp-import-dialog)) .toast-stack {
+  z-index: -1;
+}
+
 .confirm-dialog.mcp-dialog {
   width: min(560px, calc(100% - 32px));
   max-height: calc(100% - 48px);
@@ -8899,7 +8975,7 @@ html[data-resolved-scheme='light'] .move-target-glyph {
 
 .mcp-transport-group {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(160px, 100%), 1fr));
   gap: 8px;
 }
 
@@ -8938,6 +9014,7 @@ html[data-resolved-scheme='light'] .move-target-glyph {
 
 .mcp-transport-title {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   color: var(--text-primary);
@@ -9070,6 +9147,43 @@ html[data-resolved-scheme='light'] .move-target-glyph {
 
 .mcp-form-error {
   margin-top: 6px;
+}
+
+.mcp-timeouts {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-block: 6px 12px;
+  overflow-wrap: anywhere;
+}
+
+.mcp-timeouts > .mcp-hint {
+  flex: 1 1 150px;
+}
+
+.mcp-timeouts [aria-expanded='true'] svg {
+  transform: rotate(90deg);
+}
+
+.mcp-timeouts > div {
+  width: 100%;
+}
+
+.mcp-timeouts p {
+  margin: 0 0 8px;
+}
+
+.mcp-timeout-inputs {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(135px, 100%), 1fr));
+  gap: 12px;
+}
+
+.mcp-timeout-inputs .mcp-field,
+.mcp-timeout-inputs input {
+  min-width: 0;
+  margin-bottom: 0;
 }
 
 .mcp-dialog-actions {
@@ -16266,6 +16380,7 @@ html[data-resolved-scheme='light'] .file-viewer-layer {
 .file-viewer-panel {
   display: flex;
   flex-direction: column;
+  container: file-viewer / inline-size;
   width: 100%;
   max-width: 1040px;
   height: 100%;
@@ -16378,8 +16493,9 @@ html[data-resolved-scheme='light'] .file-viewer-layer {
 .file-viewer-head {
   flex: none;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 5px 10px;
   padding: 11px 12px 11px 14px;
   border-bottom: 1px solid var(--border-subtle);
   background: var(--surface-card);
@@ -16398,7 +16514,9 @@ html[data-resolved-scheme='light'] .file-viewer-layer {
 }
 
 .file-viewer-title-wrap {
-  flex: 1 1 auto;
+  /* Give the filename and metadata a row before the actions can
+     squeeze them to zero. The viewer can be far narrower than the window. */
+  flex: 1 1 248px;
   min-width: 0;
 }
 
@@ -16406,11 +16524,11 @@ html[data-resolved-scheme='light'] .file-viewer-layer {
   display: flex;
   align-items: center;
   gap: 7px;
-  flex-wrap: wrap;
 }
 
 .file-viewer-name {
   margin: 0;
+  min-width: 0;
   max-width: 100%;
   overflow: hidden;
   white-space: nowrap;
@@ -16422,10 +16540,16 @@ html[data-resolved-scheme='light'] .file-viewer-layer {
 }
 
 .file-viewer-lang {
+  flex: none;
+  display: block;
+  overflow: hidden;
+  max-width: 30%;
+  text-overflow: ellipsis;
   font-size: 10.5px;
 }
 
 .file-viewer-size {
+  white-space: nowrap;
   color: var(--text-muted);
   font-size: 11.5px;
   font-variant-numeric: tabular-nums;
@@ -16452,8 +16576,20 @@ html[data-resolved-scheme='light'] .file-viewer-layer {
 .file-viewer-actions {
   flex: none;
   display: flex;
+  max-width: 100%;
+  margin-left: auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
+}
+
+/* Keep the editor menu beside its trigger, and Close with the file
+   actions, when the source and navigation controls need a separate row. */
+.file-viewer-file-actions {
+  display: flex;
+  align-items: center;
+  gap: inherit;
 }
 
 .file-wrap-toggle[aria-pressed='true'],
@@ -16571,23 +16707,39 @@ html[data-resolved-scheme='light'] .file-viewer-layer {
 
 .file-find-bar .find-input:focus-visible { outline: none; box-shadow: none; }
 
-@media (max-width: 640px) {
-  .file-viewer-head,
-  .file-viewer-head .file-viewer-actions {
-    flex-wrap: wrap;
-    max-width: 100%;
-  }
-
-  .file-viewer-head .file-viewer-copy span,
-  .file-viewer-head .file-viewer-icon,
-  .file-viewer-head .file-viewer-size {
-    display: none;
-  }
-
-  .file-viewer-head .file-viewer-copy {
+@container file-viewer (max-width: 810px) {
+  .file-viewer-head :is(.file-viewer-copy, .file-viewer-open-in) {
     width: 28px;
     padding: 0;
   }
+  .file-viewer-head :is(.file-viewer-copy, .file-viewer-open-in) span { display: none; }
+}
+
+@container file-viewer (max-width: 680px) {
+  .file-viewer-head { padding: 6px 8px; gap: 4px 6px; }
+  .file-viewer-icon { display: none; }
+  .file-viewer-head .file-viewer-actions { gap: 2px; }
+  .file-viewer-head .file-viewer-mode .button { padding-inline: 4px; }
+}
+
+@container file-viewer (max-width: 460px) {
+  .file-viewer-head .file-viewer-actions :is(.icon-button, .file-viewer-open-in, .file-viewer-copy) {
+    width: 26px;
+    min-height: 26px;
+    height: 26px;
+  }
+  .file-viewer-body .file-context-bar { padding: 5px 8px; gap: 4px; }
+  .file-context-bar > button { padding-inline: 7px; }
+  .file-context-bar kbd { display: none; }
+  .file-viewer-body .file-context-bar:has(.source-comments) > [role='status'] {
+    flex: 1 1 136px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+}
+
+@container file-viewer (max-width: 335px) {
+  .file-viewer-lang { display: none; }
 }
 
 .file-viewer-copy {
@@ -16957,8 +17109,8 @@ button.file-viewer-ln[aria-pressed="true"] {
 }
 
 .file-viewer-mode .button {
-  min-height: 24px;
-  height: 24px;
+  min-height: 26px;
+  height: 26px;
   padding: 0 8px;
   font-size: 11.5px;
   line-height: 1;
@@ -17088,7 +17240,6 @@ button.file-viewer-ln[aria-pressed="true"] {
 
 @media (max-height: 460px) {
   .file-viewer-panel.has-tabs:has(.office-preview) {
-    .file-viewer-head { flex-wrap: nowrap; }
     .file-viewer-lang, .file-viewer-size { display: none; }
     .file-viewer-live { padding: 1px 6px; min-height: 25px; }
   }
@@ -17170,7 +17321,7 @@ button.file-viewer-ln[aria-pressed="true"] {
 /* In short windows the selected tab already identifies the document.
    Keep the title accessible and use the saved space for the search result. */
 @media (max-height: 460px) {
-  .file-viewer-panel.has-tabs:has(.file-find-bar):has([data-markdown-preview], [data-html-reader], [data-mermaid-preview], .file-viewer-code-wrap, .office-preview, .file-preview-table-wrap) {
+  .file-viewer-panel.has-tabs:has(.file-find-bar) {
     .file-viewer-title-wrap,
     .file-viewer-icon {
       position: absolute;
@@ -17318,7 +17469,6 @@ button.file-preview-table-location:hover { color: var(--text-primary); }
 button.file-preview-table-location:focus-visible { outline: 1px solid var(--text-secondary); }
 #table-cell-confirm .context-menu-meta { white-space: normal; }
 
-.file-viewer-panel:is([data-viewing-table], :has([data-file-view-mode="reader"], [data-mermaid-preview])) { container: table-view / inline-size; }
 .file-preview-table-notices { display: contents; }
 
 @media (max-height: 480px) {
@@ -17331,8 +17481,8 @@ button.file-preview-table-location:focus-visible { outline: 1px solid var(--text
   .file-preview-table-notices:focus-visible { outline: 1px solid var(--text-secondary); outline-offset: -1px; }
 }
 
-@container table-view (max-width: 400px) {
-  .file-viewer-panel.has-tabs:is([data-viewing-table], :has([data-html-reader], [data-mermaid-preview])):has(.file-find-bar) {
+@container file-viewer (max-width: 400px) {
+  .file-viewer-panel.has-tabs:has(.file-find-bar) {
     .file-viewer-title-wrap, .file-viewer-icon {
       position: absolute;
       width: 1px;
@@ -17348,6 +17498,7 @@ button.file-preview-table-location:focus-visible { outline: 1px solid var(--text
       grid-template-rows: 24px 24px;
       width: calc(100% - 12px);
       height: auto;
+      min-height: 58px;
       gap: 2px 4px;
       margin: 3px 6px;
       padding: 3px 5px;
@@ -17956,23 +18107,6 @@ html[data-resolved-scheme='light'] .mermaid-diagram {
 }
 .file-preview-html-reader .md-body th { background: var(--surface-card); }
 .file-preview-html-reader .html-reader-wide { white-space: pre; }
-
-/* Leave the file name and all three modes visible at the minimum window
-   width, including a sidebar and increased app zoom. */
-@container table-view (max-width: 810px) {
-  .file-viewer-panel:has([data-file-view-mode="reader"], [data-mermaid-preview]) {
-    .file-viewer-head :is(.file-viewer-copy, .file-viewer-open-in) { width: 28px; padding: 0; }
-    .file-viewer-head :is(.file-viewer-copy, .file-viewer-open-in) span { display: none; }
-  }
-}
-@container table-view (max-width: 680px) {
-  .file-viewer-panel:has([data-file-view-mode="reader"], [data-mermaid-preview]) {
-    .file-viewer-head, .file-viewer-actions { flex-wrap: wrap; max-width: 100%; }
-    .file-viewer-head { gap: 4px 6px; padding: 6px 8px; }
-    .file-viewer-icon, .file-viewer-size, .file-viewer-lang { display: none; }
-    .file-viewer-mode .button { padding-inline: 4px; }
-  }
-}
 
 @media (max-width: 640px), (max-height: 460px) {
   .file-preview-html-reader .file-preview-scroll { padding: 10px 12px; }
@@ -21159,21 +21293,6 @@ html[data-resolved-scheme='light'] .files-row.is-open .files-row-icon {
 .file-viewer-reveal {
   width: 28px;
   height: 28px;
-}
-
-.file-viewer-actions {
-  gap: 3px;
-}
-
-@media (max-width: 760px) {
-  .file-viewer-open-in span {
-    display: none;
-  }
-  .file-viewer-open-in {
-    width: 28px;
-    padding: 0;
-    justify-content: center;
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {

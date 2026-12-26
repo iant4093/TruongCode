@@ -5489,6 +5489,12 @@ async fn context_overflow_accepts_provider_aliases_and_replays_the_current_promp
         (400, "model_context_window_exceeded"),
         (413, "context window exceeded"),
         (422, "Prompt too long"),
+        (
+            400,
+            "Input tokens (32769) exceed the model context limit 32768",
+        ),
+        (413, "Request exceeded this model context window limit"),
+        (422, "This input is too long for the selected model."),
     ] {
         let mut h = harness(Options::new(vec![
             Script::ok(vec![text("first answer"), done()]),

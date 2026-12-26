@@ -23,6 +23,7 @@ import {
   mcpImportReplacementCount,
   mcpImportToggleSelection,
 } from '../lib/settings';
+import { mcpTimeoutSummary } from '../lib/mcpTimeouts';
 import { useDialogKeyboard } from '../lib/dialogKeyboard';
 import { Badge, Spinner } from './ui';
 
@@ -220,6 +221,9 @@ export function McpImportModal({
                     <span className="mcp-import-row-summary mono" title={server.summary}>
                       {server.summary}
                     </span>
+                    {server.importable && server.timeout && (
+                      <span className="mcp-hint">{mcpTimeoutSummary(server.timeout)}</span>
+                    )}
                     {keyNames.length > 0 && (
                       <span className="mcp-import-row-keys muted">
                         {keyField}: {keyNames.join(', ')}

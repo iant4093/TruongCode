@@ -1,5 +1,6 @@
 import { previewLinkCurrent, publicTerminalAddress, terminalBrowserDestination } from './browserTerminalLink';
 import { previewDestination } from './filePreview';
+import { inlineFile } from './inlineFile';
 import { sanitizeNotificationText } from './notifications';
 import { visibleWorkspacePath } from './visiblePath';
 
@@ -46,6 +47,23 @@ export function markdownLinkTip(href: string, path: string, workspace?: string):
 
 export function markdownLinkTab(href: string, path: string, workspace?: string): boolean {
   return describe(href, path, workspace).tab === true;
+}
+
+/** Keep the spelling in the code span, but hand the reader its usual
+ * document-relative link syntax. Parse only a leading ./ or ../ chain
+ * here. The reader owns resolution and rejection at the workspace edge. */
+export function markdownCodeHref(text: string, path: string, workspace: string): string | null {
+  if (!text || text.length > 2048) return null;
+  const value = text.replaceAll('\\', '/');
+  const prefix = /^(?:\.\.?\/)+/.exec(value)?.[0] ?? '';
+  const local = value.slice(prefix.length);
+  if (/^(?:[a-z]:|\/|~)/i.test(local)) return null;
+  const target = inlineFile(local, workspace, 'preview');
+  if (!target || !visibleWorkspacePath(workspace, path)) return null;
+  const end = target.column ? 'C' + target.column : target.endLine ? '-L' + target.endLine : '';
+  const fragment = target.line ? '#L' + target.line + end : target.heading ? '#' + target.heading : '';
+  const href = prefix + target.path + fragment;
+  return markdownLinkTab(href, path, workspace) ? href : null;
 }
 
 function anchorAt(target: EventTarget | null) {

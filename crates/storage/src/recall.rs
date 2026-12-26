@@ -9,12 +9,47 @@ use crate::repository::{SqliteRepository, StorageError};
 
 const READ_BUDGET: usize = 4 * 1024 * 1024;
 
+/// Inclusive Unix millisecond bounds. Either end may be omitted. An
+/// inverted range matches nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RecallRange {
+    pub since: Option<i64>,
+    pub until: Option<i64>,
+}
+
+impl RecallRange {
+    pub fn contains(self, ms: i64) -> bool {
+        let (since, until) = self.bounds();
+        (since..=until).contains(&ms)
+    }
+
+    pub(crate) fn bounds(self) -> (i64, i64) {
+        (
+            self.since.unwrap_or(i64::MIN),
+            self.until.unwrap_or(i64::MAX),
+        )
+    }
+}
+
+/// A session authorized for listing or for a bounded search. A message
+/// can qualify an older session, so match a title only when its creation
+/// timestamp independently satisfies the search range.
+pub struct RecallCandidate {
+    pub id: Uuid,
+    pub title: String,
+    pub subagent: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
 /// A visible part of a conversation. The part UUID survives appends but
 /// ceases to resolve when the containing message is rewritten or removed.
 pub struct RecallEntry {
     pub anchor: Uuid,
     pub role: String,
     pub text: String,
+    /// Message creation time, independent of the session activity date.
+    pub created_at: i64,
 }
 
 /// A stable boundary for reads. Both directional variants exclude the anchor.
@@ -37,6 +72,8 @@ pub enum RecallView {
     WithCalls(usize),
     /// Scan at most 500 visible text parts before redaction and matching.
     Search,
+    /// Apply message time bounds to the entire scan, including the anchor.
+    SearchRange(RecallRange),
 }
 
 /// Entries run from the boundary outwards. The other side of an exclusive
@@ -62,11 +99,22 @@ struct Scope<'a> {
     workspace: &'a str,
     caller: String,
     target: String,
+    range: RecallRange,
 }
 
-// All queries, including the lookup of a user-supplied anchor, must share
-// the same scope and visibility predicate. Never hydrate hidden data.
-const VISIBLE: &str = "
+// Candidate discovery, paging and anchor resolution all recheck both
+// sides. Direct children require a root parent in the same workspace.
+const AUTHORIZED: &str = "
+    s.workspace_path=?1 AND s.id<>?2
+    AND (s.parent_id IS NULL OR (?3 AND EXISTS(
+        SELECT 1 FROM sessions parent WHERE parent.id=s.parent_id
+        AND parent.parent_id IS NULL AND parent.workspace_path=?1)))
+    AND EXISTS(SELECT 1 FROM sessions a WHERE a.id=?2 AND a.workspace_path=?1 AND a.parent_id IS NULL)";
+
+const TEXT: &str = "m.role IN ('user','assistant') AND p.kind IN ('text','compaction')";
+
+fn visible_query(suffix: &str) -> String {
+    format!("
     SELECT p.id, CASE WHEN p.kind='compaction' THEN 'summary'
                       WHEN p.kind='tool_call' THEN 'call' ELSE m.role END,
            CASE WHEN p.kind='tool_call' THEN
@@ -99,16 +147,13 @@ const VISIBLE: &str = "
                 WHEN length(CAST(p.payload_json AS BLOB))>262144 THEN '[oversized message omitted]'
                 WHEN p.kind='compaction' THEN json_extract(p.payload_json,'$.summary')
                 ELSE json_extract(p.payload_json,'$.text') END,
-           m.seq,p.seq
+           m.seq,p.seq,m.created_at
     FROM sessions s JOIN messages m ON m.session_id=s.id
     JOIN message_parts p ON p.message_id=m.id
-    WHERE s.id=?1 AND s.id<>?2 AND s.workspace_path=?3
-    AND (s.parent_id IS NULL OR (?4 AND EXISTS(
-        SELECT 1 FROM sessions parent WHERE parent.id=s.parent_id
-        AND parent.parent_id IS NULL AND parent.workspace_path=?3)))
-    AND EXISTS(SELECT 1 FROM sessions a WHERE a.id=?2 AND a.workspace_path=?3 AND a.parent_id IS NULL)
-    AND m.role IN ('user','assistant') AND (p.kind IN ('text','compaction')
-        OR (?5 AND m.role='assistant' AND p.kind='tool_call'))";
+    WHERE {AUTHORIZED} AND s.id=?4 AND m.created_at BETWEEN ?6 AND ?7
+    AND (({TEXT}) OR (?5 AND m.role='assistant' AND p.kind='tool_call'))
+    {suffix}")
+}
 
 fn row_id(row: &rusqlite::Row<'_>) -> rusqlite::Result<Uuid> {
     let id: String = row.get(0)?;
@@ -124,10 +169,47 @@ fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<RecallEntry> {
     if role == "user" && opencode_core::agent::starts_with_background_result(&text) {
         text = "[background tool result omitted]".to_owned();
     }
-    Ok(RecallEntry { anchor, role, text })
+    Ok(RecallEntry {
+        anchor,
+        role,
+        text,
+        created_at: row.get(5)?,
+    })
 }
 
-impl Scope<'_> {
+impl<'a> Scope<'a> {
+    fn new(
+        db: &'a Connection,
+        workspace: &'a str,
+        caller: Uuid,
+        target: Uuid,
+        subagents: bool,
+        calls: bool,
+        range: RecallRange,
+    ) -> Self {
+        Self {
+            db,
+            workspace,
+            caller: caller.to_string(),
+            target: target.to_string(),
+            subagents,
+            calls,
+            range,
+        }
+    }
+
+    fn page(
+        &self,
+        skip: usize,
+        limit: usize,
+        budget: usize,
+    ) -> Result<Vec<RecallEntry>, StorageError> {
+        let mut remaining = budget.min(READ_BUDGET);
+        Ok(self
+            .slice(None, false, skip, limit.min(500), &mut remaining)?
+            .entries)
+    }
+
     fn slice(
         &self,
         boundary: Option<(i64, i64)>,
@@ -144,17 +226,20 @@ impl Scope<'_> {
             ("DESC", "<", i64::MAX)
         };
         let (message, part) = boundary.unwrap_or((start, start));
-        let sql = format!(
-            "{VISIBLE} AND (m.seq,p.seq) {comparison} (?6,?7)
-            ORDER BY m.seq {order},p.seq {order} LIMIT ?8 OFFSET ?9"
-        );
+        let (since, until) = self.range.bounds();
+        let sql = visible_query(&format!(
+            "AND (m.seq,p.seq) {comparison} (?8,?9)
+            ORDER BY m.seq {order},p.seq {order} LIMIT ?10 OFFSET ?11"
+        ));
         let mut statement = self.db.prepare_cached(&sql)?;
         let mut rows = statement.query(params![
-            self.target,
-            self.caller,
             self.workspace,
+            self.caller,
             self.subagents,
+            self.target,
             self.calls,
+            since,
+            until,
             message,
             part,
             (limit + 1) as i64,
@@ -200,21 +285,54 @@ impl SqliteRepository {
         caller: Uuid,
         subagents: bool,
     ) -> Result<Vec<(Uuid, String, bool)>, StorageError> {
-        let db = self.lock()?;
-        let mut statement=db.prepare_cached(
-            "SELECT s.id, CASE WHEN length(CAST(s.title AS BLOB))>16384 THEN '[oversized title omitted]' ELSE s.title END,s.parent_id IS NOT NULL
-             FROM sessions s
-             WHERE s.workspace_path=?1 AND s.id<>?2
-             AND (s.parent_id IS NULL OR (?3 AND EXISTS(
-                 SELECT 1 FROM sessions parent WHERE parent.id=s.parent_id
-                 AND parent.parent_id IS NULL AND parent.workspace_path=?1)))
-             AND EXISTS(SELECT 1 FROM sessions a WHERE a.id=?2 AND a.workspace_path=?1 AND a.parent_id IS NULL)
+        Ok(self
+            .recall_candidates(workspace, caller, subagents, RecallRange::default(), true)?
+            .into_iter()
+            .map(|row| (row.id, row.title, row.subagent))
+            .collect())
+    }
+
+    /// List by activity date, or find sessions whose title or a visible
+    /// message falls in the search range. Filter before the 256-session cap.
+    /// The membership check never reads message payloads.
+    pub fn recall_candidates(
+        &self,
+        workspace: &str,
+        caller: Uuid,
+        subagents: bool,
+        range: RecallRange,
+        listing: bool,
+    ) -> Result<Vec<RecallCandidate>, StorageError> {
+        let (since, until) = range.bounds();
+        let when = if listing || range == RecallRange::default() {
+            "s.updated_at BETWEEN ?4 AND ?5".to_owned()
+        } else {
+            format!(
+                "s.created_at BETWEEN ?4 AND ?5 OR EXISTS(
+                SELECT 1 FROM messages m JOIN message_parts p ON p.message_id=m.id
+                WHERE m.session_id=s.id AND m.created_at BETWEEN ?4 AND ?5 AND {TEXT})"
+            )
+        };
+        let sql = format!(
+            "SELECT s.id, CASE WHEN length(CAST(s.title AS BLOB))>16384 THEN '[oversized title omitted]' ELSE s.title END,
+                    s.parent_id IS NOT NULL, s.created_at, s.updated_at
+             FROM sessions s WHERE {AUTHORIZED} AND ({when})
              ORDER BY s.updated_at DESC,s.rowid DESC LIMIT 256"
+        );
+        let db = self.lock()?;
+        let mut statement = db.prepare_cached(&sql)?;
+        let rows = statement.query_map(
+            params![workspace, caller.to_string(), subagents, since, until],
+            |row| {
+                Ok(RecallCandidate {
+                    id: row_id(row)?,
+                    title: row.get(1)?,
+                    subagent: row.get(2)?,
+                    created_at: row.get(3)?,
+                    updated_at: row.get(4)?,
+                })
+            },
         )?;
-        let rows = statement
-            .query_map(params![workspace, caller.to_string(), subagents], |row| {
-                Ok((row_id(row)?, row.get(1)?, row.get(2)?))
-            })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
@@ -243,18 +361,40 @@ impl SqliteRepository {
         subagents: bool,
     ) -> Result<Vec<RecallEntry>, StorageError> {
         let connection = self.lock()?;
-        let scope = Scope {
-            subagents,
-            calls: false,
-            db: &connection,
+        Scope::new(
+            &connection,
             workspace,
-            caller: caller.to_string(),
-            target: target.to_string(),
-        };
-        let mut remaining = budget.min(READ_BUDGET);
-        Ok(scope
-            .slice(None, false, skip, limit.min(500), &mut remaining)?
-            .entries)
+            caller,
+            target,
+            subagents,
+            false,
+            RecallRange::default(),
+        )
+        .page(skip, limit, budget)
+    }
+
+    /// Up to 150 visible text parts, newest transcript positions first.
+    /// SQL applies message dates before either the row or byte budget.
+    pub fn recall_matches(
+        &self,
+        workspace: &str,
+        caller: Uuid,
+        target: Uuid,
+        range: RecallRange,
+        budget: usize,
+        subagents: bool,
+    ) -> Result<Vec<RecallEntry>, StorageError> {
+        let connection = self.lock()?;
+        Scope::new(
+            &connection,
+            workspace,
+            caller,
+            target,
+            subagents,
+            false,
+            range,
+        )
+        .page(0, 150, budget)
     }
 
     /// Resolve an exact visible part and page by the pair of sequence numbers,
@@ -302,21 +442,15 @@ impl SqliteRepository {
         view: RecallView,
         subagents: bool,
     ) -> Result<RecallWindow, StorageError> {
-        let (limit, calls) = match view {
-            RecallView::Text(n) => (n.clamp(1, 20), false),
-            RecallView::WithCalls(n) => (n.clamp(1, 20), true),
-            RecallView::Search => (500, false),
+        let (limit, calls, range) = match view {
+            RecallView::Text(n) => (n.clamp(1, 20), false, RecallRange::default()),
+            RecallView::WithCalls(n) => (n.clamp(1, 20), true, RecallRange::default()),
+            RecallView::Search => (500, false, RecallRange::default()),
+            RecallView::SearchRange(range) => (500, false, range),
         };
         let mut db = self.lock()?;
         let tx = db.transaction()?;
-        let scope = Scope {
-            subagents,
-            calls,
-            db: &tx,
-            workspace,
-            caller: caller.to_string(),
-            target: target.to_string(),
-        };
+        let scope = Scope::new(&tx, workspace, caller, target, subagents, calls, range);
         let mut budget = READ_BUDGET;
         let mut page = RecallWindow::default();
         match start {
@@ -326,16 +460,19 @@ impl SqliteRepository {
             }
             RecallStart::Oldest => page.newer = scope.slice(None, true, 0, limit, &mut budget)?,
             RecallStart::Before(id) | RecallStart::After(id) | RecallStart::Around(id) => {
-                let sql = format!("{VISIBLE} AND p.id=?6");
+                let (since, until) = range.bounds();
+                let sql = visible_query("AND p.id=?8");
                 let (entry, seq) = tx
                     .query_row(
                         &sql,
                         params![
-                            scope.target,
-                            scope.caller,
                             workspace,
+                            scope.caller,
                             subagents,
+                            scope.target,
                             calls,
+                            since,
+                            until,
                             id.to_string()
                         ],
                         |row| Ok((decode(row)?, (row.get(3)?, row.get(4)?))),
@@ -365,6 +502,9 @@ impl SqliteRepository {
         Ok(page)
     }
 }
+
+#[cfg(test)]
+mod time;
 
 #[cfg(test)]
 mod tests {

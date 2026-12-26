@@ -97,6 +97,30 @@ const menuItem = (label: string) =>
   );
 
 describe('SessionTabsStrip — compact Side-layout tab strip (T73)', () => {
+  it('prevents middle autoscroll and closes on release, preserving focus, modifiers and blocked states', () => {
+    const props = renderStrip();
+    const press = (type: string, options: MouseEventInit = {}) => {
+      const event = new MouseEvent(type, { bubbles: true, cancelable: true, button: 1, detail: 1, ...options });
+      act(() => { tabById('tab:b')!.querySelector('.session-tab-close')!.dispatchEvent(event); });
+      expect(event.defaultPrevented).toBe(true);
+    };
+    tabById('tab:a')!.focus();
+    press('mousedown');
+    expect(props.onCloseTab).not.toHaveBeenCalled();
+    press('auxclick');
+    expect(props.onCloseTab).toHaveBeenCalledExactlyOnceWith('tab:b');
+    press('mousedown', { shiftKey: true });
+    press('auxclick');
+    press('mousedown');
+    press('auxclick', { ctrlKey: true });
+    press('mousedown');
+    renderStrip({ ...props, disabled: true });
+    press('auxclick');
+    expect(props.onCloseTab).toHaveBeenCalledTimes(1);
+    expect(props.onSelectTab).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(tabById('tab:a'));
+  });
+
   it('offers closed search on the New tab context trigger and in Tab actions even with only recent chats', () => {
     const onSearchClosedTabs = vi.fn();
     const props = renderStrip({ canReopen: false, onSearchClosedTabs });

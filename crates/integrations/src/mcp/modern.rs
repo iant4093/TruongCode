@@ -234,7 +234,7 @@ pub(super) fn route(
     );
     let params = &message["params"];
     let name = match method {
-        "tools/call" | "prompts/get" => Some(&params["name"]),
+        "tools/call" | "prompts/get" | "events/poll" => Some(&params["name"]),
         "resources/read" => Some(&params["uri"]),
         _ => None,
     };

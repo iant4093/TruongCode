@@ -9,11 +9,19 @@
 // removing a stored key sends an explicit removal list so the host deletes the
 // secret. Save calls the App IPC handler and keeps the dialog open with an
 // inline error when the host refuses.
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { useDialogKeyboard } from '../lib/dialogKeyboard';
-import { AlertTriangle, KeyRound, Plus, Server, Trash2, X } from 'lucide-react';
-import { pickMcpDirectory, type McpServerInput, type McpServerSetting } from '../contract';
+import { AlertTriangle, ChevronRight, KeyRound, Plus, Server, Trash2, X } from 'lucide-react';
+import { pickMcpDirectory, type McpServerInput, type McpServerSetting, type McpTimeouts } from '../contract';
+import {
+  MCP_PHASES,
+  mcpTimeoutSummary,
+  readMcpTimeouts,
+  sameMcpTimeouts,
+  timeoutChange,
+  timeoutDraft,
+} from '../lib/mcpTimeouts';
 import {
   MCP_PROTOCOL_OPTIONS,
   mcpAddRow,
@@ -47,6 +55,7 @@ function FieldError({ id, message }: { id: string; message: string | null }) {
 export function McpServerModal({
   server,
   existing,
+  timeoutDefaults,
   disabled = false,
   onCancel,
   onSave,
@@ -55,6 +64,7 @@ export function McpServerModal({
   server: McpServerSetting | null;
   /** Current overview rows, used for name-collision validation. */
   existing: McpServerSetting[];
+  timeoutDefaults?: McpTimeouts | null;
   /** True while the host is busy / an update is installing. */
   disabled?: boolean;
   onCancel: () => void;
@@ -66,6 +76,32 @@ export function McpServerModal({
   const [serverError, setServerError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const panelRef = useRef<HTMLDivElement>(null);
+  // The form is keyed to one server. Never replace an override changed
+  // by a settings refresh underneath an open editor.
+  const liveTimeout = server === null ? {} : readMcpTimeouts(server.timeout);
+  const [originalTimeout] = useState(liveTimeout);
+  const [timeouts, setTimeouts] = useState(() => timeoutDraft(originalTimeout));
+  const [timeoutsOpen, setTimeoutsOpen] = useState(false);
+  const inherited = timeoutDefaults === undefined ? undefined : readMcpTimeouts(timeoutDefaults);
+  const [originalDefaults] = useState(inherited);
+  const legacy = originalDefaults === undefined && inherited === undefined;
+  const timeoutIssue = !sameMcpTimeouts(originalDefaults, inherited) ||
+    !sameMcpTimeouts(originalTimeout, liveTimeout)
+    ? 'Timeout settings changed. Reopen this editor to review the current values.'
+    : !legacy && (!inherited || !liveTimeout)
+      ? 'Check the timeouts in your global MCP configuration before editing this server.'
+      : null;
+  const change = timeoutChange(timeouts, originalTimeout ?? {});
+  const timeoutErrors = errors ? change.invalid : [];
+  const focusTimeout = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    const key = focusTimeout.current;
+    if (timeoutsOpen && key) {
+      focusTimeout.current = null;
+      panelRef.current?.querySelector<HTMLInputElement>(`#mcp-timeout-${key}`)?.focus();
+    }
+  }, [errors, timeoutsOpen]);
+
   const nameRef = useRef<HTMLInputElement>(null);
   const commandRef = useRef<HTMLInputElement>(null);
   const cwdRef = useRef<HTMLInputElement>(null);
@@ -131,7 +167,7 @@ export function McpServerModal({
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (saving || disabled) return;
+    if (saving || disabled || timeoutIssue) return;
     revision.current += 1;
     const nextErrors = validateMcpServerForm(form, existing);
     setErrors(nextErrors);
@@ -150,9 +186,16 @@ export function McpServerModal({
       (target ?? panelRef.current)?.focus();
       return;
     }
+    if (inherited && change.invalid.length) {
+      focusTimeout.current = change.invalid[0] ?? null;
+      setTimeoutsOpen(true);
+      return;
+    }
     setServerError(null);
     setSaving(true);
-    const error = await onSave(mcpServerInputFromForm(form));
+    const input = mcpServerInputFromForm(form);
+    if (inherited && change.timeout) input.timeout = change.timeout;
+    const error = await onSave(input);
     if (error !== null) {
       setServerError(error);
       setSaving(false);
@@ -561,6 +604,69 @@ export function McpServerModal({
             </section>
           )}
 
+          {timeoutIssue ? (
+            <p className="mcp-field-error" role="alert">{timeoutIssue}</p>
+          ) : inherited && (
+            <section className="mcp-timeouts">
+              <button
+                type="button"
+                className="button"
+                aria-expanded={timeoutsOpen}
+                aria-controls="mcp-timeout-fields"
+                onClick={() => setTimeoutsOpen(!timeoutsOpen)}
+              >
+                <ChevronRight size={14} aria-hidden="true" />
+                Advanced timeouts
+              </button>
+              <span className="mcp-hint">
+                {change.invalid.length > 0
+                  ? 'Check your timeouts.'
+                  : mcpTimeoutSummary(change.timeout ?? originalTimeout) ?? 'Using defaults'}
+              </span>
+              <div id="mcp-timeout-fields" hidden={!timeoutsOpen}>
+                <p className="mcp-hint" id="mcp-timeout-range">
+                  Use whole milliseconds from 1 to 43,200,000 (12 hours). Leave a field blank to
+                  inherit the global or built-in limit. These settings apply to this server in every workspace.
+                </p>
+                <div className="mcp-timeout-inputs">
+                  {MCP_PHASES.map(({ key, label, hint }) => {
+                    const id = `mcp-timeout-${key}`;
+                    const invalid = timeoutErrors.includes(key);
+                    return (
+                      <div className="settings-field mcp-field" key={key}>
+                        <label htmlFor={id}>{label} (ms)</label>
+                        <input
+                          id={id}
+                          className="text-input mono"
+                          type="text"
+                          inputMode="numeric"
+                          autoComplete="off"
+                          spellCheck={false}
+                          value={timeouts[key]}
+                          placeholder={String(inherited[key] ?? 'Built-in')}
+                          onChange={(event) => {
+                            revision.current += 1;
+                            setTimeouts({ ...timeouts, [key]: event.currentTarget.value });
+                            setServerError(null);
+                          }}
+                          disabled={!timeoutsOpen || saving || disabled}
+                          aria-invalid={invalid || undefined}
+                          aria-describedby={`${id}-hint mcp-timeout-range${invalid ? ` ${id}-error` : ''}`}
+                        />
+                        <span className="mcp-hint" id={`${id}-hint`}>
+                          {hint} {inherited[key] !== undefined && `Default ${inherited[key]} ms.`}
+                        </span>
+                        {timeoutsOpen && invalid && (
+                          <FieldError id={`${id}-error`} message="Enter 1–43,200,000 or leave blank." />
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </section>
+          )}
+
           <div className="mcp-enabled-row">
             <div>
               <div className="settings-card-title">Enabled</div>
@@ -595,7 +701,7 @@ export function McpServerModal({
             <button
               type="submit"
               className="button button-primary"
-              disabled={saving || disabled}
+              disabled={saving || disabled || timeoutIssue !== null}
               title={editing ? 'Save changes (Enter)' : 'Add server (Enter)'}
             >
               {saving ? <Spinner size={14} /> : <Plus size={14} aria-hidden="true" />}

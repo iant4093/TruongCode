@@ -445,7 +445,8 @@ import {
   backgroundOwner, backgroundPlan, unavailableBackground, verifyBackground, type BackgroundTab,
 } from './lib/tabBackground';
 import { KeyboardTabLoad, requestedTab, sameDestination, type TabDestination, type TabPick } from './lib/tabNavigation';
-import { renameFromTabMenu, type TabRenameAction } from './lib/sessionTabs';
+import { renameFromTabMenu, type DismissRow, type TabRenameAction } from './lib/sessionTabs';
+import { sessionRoots } from './lib/sessionTree';
 import {
   MAX_SNOOZED, reconcileSnoozes, retainSnooze, sameSnoozeTarget, snoozeTarget, snoozeUntil,
   verifySnoozeOwners, type SnoozedTab, type SnoozeTarget,
@@ -884,6 +885,7 @@ import {
   isSessionSilenced,
   isSessionUnread,
   loadSessionState,
+  MAX_SESSION_STATE_IDS,
   readSessionState,
   saveCompletionMark,
   saveHomeRead,
@@ -7508,11 +7510,14 @@ export function App() {
   // servers and refuses a running turn), then updates the overview and toasts.
   // Returns the clean host error so the review dialog can keep it inline.
   async function handleApplyOpencodeMcpImport(
-    path: string,
+    reviewId: string,
     names: string[],
   ): Promise<string | null> {
     const cur = ref.current;
-    if (cur.phase !== 'ready' || cur.resyncing || isUpdateInFlight(cur.update.phase)) {
+    const workspace = board.workspacePath;
+    if (cur.phase !== 'ready' || cur.resyncing || isUpdateInFlight(cur.update.phase) ||
+        cur.board.workspacePath !== workspace || cur.settingsWorkspace !== workspace ||
+        cur.board.activeSessionId !== board.activeSessionId) {
       const message = 'Settings are read-only right now; try again in a moment.';
       pushToast('error', message);
       return message;
@@ -7525,9 +7530,9 @@ export function App() {
     if (names.length === 0) {
       return 'Select at least one MCP server to import.';
     }
-    settingsSeqRef.current += 1;
+    const sequence = ++settingsSeqRef.current;
     try {
-      const result = await applyOpencodeMcpImport(path, names);
+      const result = await applyOpencodeMcpImport(reviewId, names);
       // Apply itself returns only names; refresh the overview separately (it
       // reconnects live and reflects replaced entries) so the MCP list and
       // config state stay in sync without the apply response carrying URLs.
@@ -7537,6 +7542,11 @@ export function App() {
         overview = await getSettingsOverview();
       } catch (reason) {
         refreshError = describeError(reason);
+      }
+      if (sequence !== settingsSeqRef.current || ref.current.board.workspacePath !== workspace ||
+          ref.current.board.activeSessionId !== board.activeSessionId) {
+        void refreshSettingsOverview();
+        return null;
       }
       update((s) => ({
         ...s,
@@ -10496,11 +10506,15 @@ export function App() {
   }
 
   /** Retain the local overlay even if native archive storage is unavailable. */
-  function commitSessionUi(next: SessionUiState, requireSave: boolean | 'restore' = false) {
+  function commitSessionUi(next: SessionUiState, requireSave: boolean | 'restore' | 'hide' = false) {
     const saved = saveSessionUpdate(ref.current.sessionUi, next);
     if (saved === 'stale') syncPinLayout();
     if (requireSave === 'restore' && saved !== 'ok') {
       pushToast('warning', 'Could not save the restored session. It remains archived.');
+      return false;
+    }
+    if (requireSave === 'hide' && saved !== 'ok') {
+      pushToast('warning', 'Could not update hidden sessions. Try again.');
       return false;
     }
     if (requireSave && saved !== 'ok') {
@@ -13447,6 +13461,10 @@ export function App() {
     const { activeTabId, openTabs } = cur.preferences;
     if (!activeTabId || !openTabs.some((tab) =>
       tab.id === activeTabId && tab.sessionId === cur.board.activeSessionId)) return 'No active tab';
+    return composerCloseBlocked(cur);
+  }
+
+  function composerCloseBlocked(cur: AppState): string | undefined {
     // Text is retained in the draft store. Inline editors and staged context
     // belong to the current surface and cannot safely follow a switch.
     if (document.querySelector('[data-source-editor], [data-review-comment-input]') ||
@@ -19134,6 +19152,73 @@ export function App() {
     // or session (restoring the saved text + agent/model/access choices).
     void handleOpenNewThreadDraft();
   }, []);
+  const onDismissRowStable = useCallback<DismissRow>((row) => {
+    const cur = ref.current;
+    if (sectionActionBlocked(cur) || cur.tabSectionDialog || cur.tabSelection || cur.sessionMenu ||
+        cur.projectMenuAnchor || getContextMenuRequest() || settingsActionLocked(cur)) return;
+    const { id, workspace } = row;
+    if (id === null) {
+      // The ephemeral composer has no tab to delete. Park its exact state
+      // on Home, where the same row can resume it without creating a chat.
+      if (cur.view !== 'workbench' || cur.board.workspacePath !== workspace ||
+          cur.board.activeSessionId !== null || cur.sendingTurnId) return;
+      const reason = composerCloseBlocked(cur);
+      if (reason) pushToast('info', reason);
+      else handleOpenHome();
+      return;
+    }
+    const owner = closedOwner(cur, id);
+    if (owner?.workspace !== workspace || owner.createdAt !== row.createdAt ||
+        cur.pendingDelete?.hiddenIds.includes(id) || cur.emptySessionIds.includes(id) ||
+        isSessionArchived(cur.sessionUi, id) || isSessionHidden(cur.sessionUi, id)) return;
+    const { openTabs, activeTabId } = cur.preferences;
+    const views = openTabs.filter((tab) => tab.sessionId === id);
+    if (views.length) {
+      const tab = views.length === 1 ? views[0] : views.find((entry) => entry.id === activeTabId);
+      if (tab) void closeTabById(tab.id);
+      else pushToast('info', 'This session has multiple tabs. Close the tab you want from the tab bar.');
+      return;
+    }
+    // Only a closed, idle chat may be hidden. Never hide the displayed
+    // thread, a live run or a newer list saved by another window.
+    const visible = runningSessionIdsForTabs(cur.board);
+    if (cur.board.activeSessionId) visible.add(cur.board.activeSessionId);
+    for (const running of cur.overview?.running_session_ids ?? []) visible.add(running);
+    const roots = sessionRoots(workspace === cur.board.workspacePath ? cur.board.sessions :
+      cur.overview?.sessions.filter((session) => session.workspace_path === workspace) ?? []);
+    for (const session of visible) if (session === id || roots.get(session) === id) return;
+    const unchanged = (state: AppState) => {
+      const stored = readSessionState();
+      return stored && !stored.archived.includes(id) && stored.hidden.length === state.sessionUi.hidden.length &&
+        stored.hidden.every((item, index) => item === state.sessionUi.hidden[index]);
+    };
+    if (!unchanged(cur) || cur.sessionUi.hidden.length >= MAX_SESSION_STATE_IDS) {
+      pushToast('info', 'Check hidden sessions in Search before hiding another session.');
+      return;
+    }
+    const next = toggleHidden(cur.sessionUi, id);
+    if (!commitSessionUi(next, 'hide')) return;
+    const notice = pushToast('success', 'Session hidden. Restore it from Search sessions → Show hidden.', {
+      duration: 8000,
+      action: {
+        label: 'Undo', ariaLabel: 'Undo hiding session',
+        onClick: () => {
+          const latest = ref.current;
+          if (!latest.toasts.some((toast) => toast.id === notice)) return;
+          dismissToast(notice);
+          const current = closedOwner(latest, id);
+          if (!latest.sessionUi.hidden.includes(id)) return;
+          if (current?.workspace !== workspace || current.createdAt !== owner.createdAt ||
+              latest.sessionUi.archived.includes(id) || latest.pendingDelete?.hiddenIds.includes(id) ||
+              !unchanged(latest)) {
+            pushToast('info', 'Sessions changed. Check Search sessions → Show hidden.');
+            return;
+          }
+          commitSessionUi(toggleHidden(latest.sessionUi, id), 'hide');
+        },
+      },
+    });
+  }, []);
   const onOpenSettingsStable = useCallback(() => {
     handleOpenSettings();
   }, []);
@@ -23319,6 +23404,7 @@ export function App() {
             onOpenSearch={onOpenSearchStable}
             onNewSession={onNewSessionStable}
             onOpenNewThreadDraft={onOpenNewThreadDraftStable}
+            onDismissRow={onDismissRowStable}
             onSelectSession={onSelectSessionStable}
             onOpenProjectMenu={onOpenProjectMenuStable}
             onOpenSettings={onOpenSettingsStable}
