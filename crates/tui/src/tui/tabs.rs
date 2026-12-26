@@ -7,6 +7,7 @@ pub(super) mod persistence;
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::time::{Duration, Instant};
 
 use opencode_core::{AgentEvent, TurnStopReason};
 use opencode_storage::repository::SessionRecord;
@@ -453,6 +454,35 @@ pub(super) struct Tabs {
     places: VecDeque<(Identity, bookmark::Place)>,
     // Hidden primary chats only. Never retain request details here.
     pub(super) running: HashMap<Uuid, Activity>,
+    pub(super) spinner: Spinner,
+}
+
+// All visible running tabs share a single clock. The clock has no task
+// of its own and holds no tab IDs, labels or background request content.
+#[derive(Default)]
+pub(super) struct Spinner {
+    pub(super) due: Option<Instant>,
+    pub(super) frame: u64,
+}
+
+impl Spinner {
+    const STEP: Duration = Duration::from_millis(80);
+
+    pub(super) fn painted(&mut self, previous: Option<Instant>, now: Instant) {
+        // A stream of input or foreground draws must not postpone a step.
+        self.due = Some(previous.unwrap_or(now + Self::STEP));
+    }
+
+    pub(super) fn advance(&mut self, now: Instant) -> bool {
+        if self.due.is_none_or(|due| now < due) {
+            return false;
+        }
+        self.frame = self.frame.wrapping_add(1);
+        // Rearm only after the next visible paint. A slow draw must not
+        // keep this timer ready ahead of the hidden-turn poll.
+        self.due = None;
+        true
+    }
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
@@ -834,6 +864,7 @@ impl Tabs {
 
 impl AppState {
     pub(super) fn leave_tab(&mut self) {
+        self.failure = None;
         self.park_tab_input(self.session_id, self.scroll_back);
         if let Some(owner) = self
             .session_id
@@ -943,6 +974,15 @@ impl AppState {
                 && self.mini_replay.is_none()
                 && self.worker_parent.is_none()
                 && self.prompt_available())
+    }
+
+    pub(super) fn animate_tabs(&self) -> bool {
+        self.view.animations
+            && !self.directory_blurred
+            && self.overlay.is_none()
+            && self.prompt_available()
+            && self.mini_replay.is_none()
+            && !self.selection.active()
     }
 
     pub(super) fn tab_request(&mut self, action: TabAction, slash: bool) -> Vec<Effect> {

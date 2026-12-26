@@ -1608,6 +1608,188 @@ async fn clipped(f: &TuiFixture) -> (Host, [Uuid; 3]) {
 }
 
 #[tokio::test]
+async fn tab_spinner_steps_in_one_cell_without_input_and_keeps_background_waits_static() {
+    use crate::tui::tabs::{Activity, RunState};
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let (mut host, ids) = three(&fixture).await;
+    host.state.view.vertical_tabs = true;
+    host.state.view.tab_width = 5;
+    host.state.view.mouse_capture = false;
+    host.state.view.animations = true;
+    let running = Activity {
+        state: RunState::Running,
+        queued: 0,
+    };
+    host.state.tabs.running.insert(ids[0], running);
+    host.state.tabs.running.insert(ids[1], running);
+    let before = lines(&mut host, W, H);
+    let mut due = host.state.tabs.spinner.due.unwrap();
+    assert!(!host
+        .state
+        .tabs
+        .spinner
+        .advance(due - Duration::from_millis(1)));
+    for glyph in "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏".chars() {
+        let frame = lines(&mut host, W, H);
+        assert_eq!(frame[..2], before[..2]);
+        assert!(
+            frame[2].starts_with(&format!(" 1{glyph} │")),
+            "{}",
+            frame[2]
+        );
+        assert!(
+            frame[3].starts_with(&format!(" 2{glyph} │")),
+            "{}",
+            frame[3]
+        );
+        assert_eq!(frame[4..], before[4..]);
+        assert_eq!(host.state.tabs.spinner.due, Some(due));
+        assert!(host.state.tabs.spinner.advance(due));
+        assert!(!host.state.tabs.spinner.advance(due));
+        assert!(host.state.tabs.spinner.due.is_none());
+        host.state.tabs.spinner.painted(None, due);
+        due += Duration::from_millis(80);
+    }
+    assert_eq!(lines(&mut host, W, H), before);
+    // Only one redraw after a long suspend, no catch-up burst.
+    let late = due + Duration::from_secs(90);
+    assert!(host.state.tabs.spinner.advance(late));
+    assert!(host.state.tabs.spinner.due.is_none());
+    host.state.tabs.spinner.painted(None, late);
+    assert_eq!(
+        host.state.tabs.spinner.due,
+        Some(late + Duration::from_millis(80))
+    );
+    // A draw that takes longer than a frame leaves time for other work.
+    assert!(host
+        .state
+        .tabs
+        .spinner
+        .advance(late + Duration::from_millis(80)));
+    let painted = late + Duration::from_secs(2);
+    assert!(!host.state.tabs.spinner.advance(painted));
+    host.state.tabs.spinner.painted(None, painted);
+    assert_eq!(
+        host.state.tabs.spinner.due,
+        Some(painted + Duration::from_millis(80))
+    );
+    host.state.tabs.running.remove(&ids[1]);
+    for (state, marker) in [
+        (RunState::Input, '?'),
+        (RunState::Question, '?'),
+        (RunState::Permission, '!'),
+    ] {
+        host.state
+            .tabs
+            .running
+            .insert(ids[0], Activity { state, queued: 4 });
+        let frame = lines(&mut host, W, H);
+        assert!(frame[2].starts_with(&format!(" 1{marker} │")));
+        assert!(host.state.tabs.spinner.due.is_none());
+        assert!(!host
+            .state
+            .tabs
+            .spinner
+            .advance(late + Duration::from_secs(1)));
+    }
+    host.state.tabs.running.clear();
+    lines(&mut host, W, H);
+    assert!(host.state.tabs.spinner.due.is_none());
+    assert_eq!(host.state.composer.text(), "private gamma");
+    assert_eq!(host.state.tick, 0);
+    assert_eq!(order(&host), ids);
+}
+
+#[tokio::test]
+async fn tab_spinner_only_ticks_for_visible_focused_rows_with_animations_enabled() {
+    use crate::tui::tabs::{Activity, RunState};
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let (mut host, ids) = three(&fixture).await;
+    host.state.tabs.running.insert(
+        ids[0],
+        Activity {
+            state: RunState::Running,
+            queued: 0,
+        },
+    );
+    host.state.view.vertical_tabs = false;
+    host.state.view.animations = true;
+    let wide = lines(&mut host, W, H);
+    assert!(wide[1].contains("⠋ Wide"), "{}", wide[1]);
+    assert!(host.state.tabs.spinner.due.is_some());
+    for width in [36, 26] {
+        let hidden = lines(&mut host, width, H);
+        assert!(!hidden[1].contains("Wide"));
+        assert!(host.state.tabs.spinner.due.is_none());
+    }
+    assert_eq!(lines(&mut host, W, H), wide);
+    host.state.view.animations = false;
+    let reduced = lines(&mut host, W, H);
+    assert!(reduced[1].contains("… Wide"));
+    assert!(host.state.tabs.spinner.due.is_none());
+    host.state.view.vertical_tabs = true;
+    host.state.view.tab_width = 5;
+    assert!(lines(&mut host, W, H)[2].starts_with(" 1~ │"));
+    assert!(host.state.tabs.spinner.due.is_none());
+    host.state.view.animations = true;
+    assert!(lines(&mut host, W, H)[2].starts_with(" 1⠋ │"));
+    assert!(host.state.tabs.spinner.due.is_some());
+    host.handle_terminal_event(Event::FocusLost).await;
+    assert!(lines(&mut host, W, H)[2].starts_with(" 1~ │"));
+    assert!(host.state.tabs.spinner.due.is_none());
+    host.handle_terminal_event(Event::FocusGained).await;
+    assert!(lines(&mut host, W, H)[2].starts_with(" 1⠋ │"));
+    assert!(host.state.tabs.spinner.due.is_some());
+    host.state.overlay = Overlay::Help;
+    lines(&mut host, W, H);
+    assert!(host.state.tabs.spinner.due.is_none());
+    host.state.close_overlay();
+    lines(&mut host, W, H);
+    assert!(host.state.tabs.spinner.due.is_some());
+    host.state.tabs.running.clear();
+    lines(&mut host, W, H);
+    assert!(host.state.tabs.spinner.due.is_none());
+}
+
+#[tokio::test]
+async fn tab_spinner_keeps_the_hover_receipt_and_advances_independently_of_the_title() {
+    use crate::tui::tabs::{Activity, RunState};
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let (mut host, ids) = clipped(&fixture).await;
+    host.state.tabs.running.insert(
+        ids[0],
+        Activity {
+            state: RunState::Running,
+            queued: 0,
+        },
+    );
+    host.state.view.vertical_tabs = true;
+    host.state.view.tab_width = 24;
+    host.state.view.animations = true;
+    let original = lines(&mut host, W, H);
+    assert!(original[2].contains("⠋ Review"));
+    send(&mut host, Moved, 8, 2, KeyModifiers::NONE).await;
+    let hover = host.state.tab_pointer.hover_deadline().unwrap();
+    let step = host.state.tabs.spinner.due.unwrap();
+    assert!(host.state.tabs.spinner.advance(step));
+    let stepped = lines(&mut host, W, H);
+    assert_eq!(stepped[2].replace('⠙', "⠋"), original[2]);
+    assert_eq!(host.state.tab_pointer.hover_deadline(), Some(hover));
+    assert!(host.finish_tab_hover_at((W, H).into(), hover));
+    let title = lines(&mut host, W, H);
+    assert!(title[0].contains("Tab 1"));
+    let marquee = host.state.tab_pointer.marquee_deadline().unwrap();
+    assert!(host.finish_tab_hover_at((W, H).into(), marquee));
+    assert!(host.state.tabs.spinner.advance(marquee));
+    let scrolled = lines(&mut host, W, H);
+    assert!(scrolled[2].contains("⠹ eview") && scrolled[2].contains(" │"));
+    assert_eq!(scrolled[0], title[0]);
+    assert_eq!(scrolled[3..], title[3..]);
+    assert_eq!(host.state.composer.text(), "private gamma");
+    assert_eq!(order(&host), ids);
+}
+
+#[tokio::test]
 async fn tab_marquee_advances_whole_graphemes_once_and_leaves_the_header_and_draft_still() {
     let fixture = TuiFixture::new("http://127.0.0.1:1");
     let (mut host, ids) = clipped(&fixture).await;

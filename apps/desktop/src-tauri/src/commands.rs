@@ -1081,6 +1081,33 @@ pub async fn delete_mcp_server(
     state.inner().delete_mcp_server(&name).await
 }
 
+/// The active @ menu can compare inert catalog entries before insertion.
+#[tauri::command]
+pub(crate) async fn list_mcp_skill_mentions<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    expected_workspace: String,
+) -> Result<crate::dto::McpSkillMentions, String> {
+    let visible = || {
+        let window = webview.window();
+        webview.label() == "main"
+            && window.label() == "main"
+            && window.is_visible().is_ok_and(|shown| shown)
+            && window.is_minimized().is_ok_and(|minimized| !minimized)
+            && webview
+                .url()
+                .is_ok_and(|url| crate::settings_window::local_document(&url))
+    };
+    if !visible() {
+        return Err(crate::app::mcp_mentions::CHANGED.into());
+    }
+    let rows = state.list_mcp_skill_mentions(&expected_workspace).await?;
+    if !visible() {
+        return Err(crate::app::mcp_mentions::CHANGED.into());
+    }
+    Ok(rows)
+}
+
 /// Change metadata discovery for one reviewed global MCP registration.
 #[tauri::command]
 pub(crate) async fn set_mcp_server_skills<R: tauri::Runtime>(

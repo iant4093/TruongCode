@@ -1085,6 +1085,14 @@ export interface ComposerSkill {
   path: string;
 }
 
+/** Inert, filtered display rows. The revision compares two listings and
+ * does not grant access to skill contents or resources. */
+export interface McpSkillMentions {
+  workspace_path: string;
+  revision: string | null;
+  items: { id: string; server: string }[];
+}
+
 /** One declared argument of an MCP prompt (T57). */
 export interface ComposerMcpPromptArgument {
   /** Argument name sent in `prompts/get` `arguments`. */
@@ -4256,6 +4264,10 @@ export function listMcpAppViews(sessionId: string): Promise<McpAppLink[]> {
 
 export function openMcpAppView(sessionId: string, viewId: string): Promise<void> {
   return invoke<void>('open_mcp_app_view', { sessionId, viewId });
+}
+
+export function listMcpSkillMentions(expectedWorkspace: string): Promise<McpSkillMentions> {
+  return invoke<McpSkillMentions>('list_mcp_skill_mentions', { expectedWorkspace });
 }
 
 /** Workbench cache only. Prompt list changes do not require a workspace scan. */

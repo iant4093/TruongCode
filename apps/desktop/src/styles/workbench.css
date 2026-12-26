@@ -3155,6 +3155,19 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
   color: var(--text-secondary);
 }
 
+/* A qualified MCP alias can reach 192 bytes, including a shared prefix.
+   Show the distinguishing suffix and keep its source badge visible. */
+.composer-popup-skill[data-skill-scope='mcp'] .composer-popup-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.composer-popup-skill[data-skill-scope='mcp'] .composer-popup-description {
+  flex: 1 0 16%;
+}
+
 .composer-popup-empty {
   padding: 10px 10px;
   color: var(--text-muted);

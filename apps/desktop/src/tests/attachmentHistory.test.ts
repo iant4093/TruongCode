@@ -230,3 +230,25 @@ it('leaves native undo intact outside observed paths and forgets a split on any 
   expect(ordinary).toEqual(before);
   expect(h.hasSplit(true)).toBe(false);
 });
+
+it('keeps a non-native mention bound to its draft, ordered tray, exact caret and redo cursor', () => {
+  const history = new AttachmentHistory();
+  const before = { text: 'Use @rel now', files: [pdf], selection: { start: 8, end: 8, direction: 'none' as const } };
+  const after = { text: 'Use @release  now', files: before.files,
+    selection: { start: 13, end: 13, direction: 'none' as const } };
+  history.record(before, after, 'fallback');
+  expect(history.hasCard(false)).toBe(true);
+  expect(history.nativePath(after.text, after.files, false)).toBe(false);
+  const undo = history.replay(after.text, after.files, false)!;
+  expect(undo).toEqual(before);
+  expect(history.replay(undo.text, undo.files, true)).toEqual(after);
+  history.clear();
+  history.record(before, after, 'fallback');
+  expect(history.replay(after.text, [...after.files], false)).toBeUndefined();
+  expect(history.replay(after.text, after.files, false)).toBeUndefined();
+  history.record(before, after, 'fallback');
+  const previous = history.replay(after.text, after.files, false)!;
+  history.record(previous, { ...previous, text: 'Another draft' }, 'typing');
+  expect(history.hasCard(true)).toBe(false);
+  expect(history.replay('Another draft', previous.files, true)).toBeUndefined();
+});

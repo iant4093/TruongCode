@@ -51,6 +51,9 @@ function sameTarget(current: PopupItem, prior: PopupItem): boolean {
     case 'skill': {
       if (prior.kind !== 'skill') return false;
       const a = current.skill, b = prior.skill;
+      if (a.scope === 'mcp' || b.scope === 'mcp') {
+        return a.scope === 'mcp' && b.scope === 'mcp' && a.server === b.server && a.revision === b.revision;
+      }
       return a.scope === b.scope && a.path === b.path && a.name === b.name && a.description === b.description;
     }
     case 'session': {

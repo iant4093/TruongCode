@@ -6,6 +6,7 @@ use super::{
 };
 
 use opencode_integrations::config::{ConfigScope, SkillDefinition};
+use opencode_integrations::mcp::McpSkillSource;
 use std::hash::{BuildHasher, RandomState};
 use uuid::Uuid;
 
@@ -19,10 +20,50 @@ pub(super) struct SkillMenu {
     // Including the marker, ID and gap. Keep detail space stable when
     // moving between filtered results without measuring every row on paint.
     pub(super) widest: usize,
+    pub(super) remote_width: u16,
     keys: RandomState,
     owner: u64,
     rows: Vec<u64>,
+    pub(super) remote: Option<RemoteSkills>,
     completion: Option<SkillCompletion>,
+}
+
+/// The picker holds only checked, listed aliases and opaque generations.
+/// It cannot retrieve a manifest or issue a resource request.
+#[derive(PartialEq, Eq)]
+pub(super) struct RemoteSkills {
+    pub(super) sources: Vec<McpSkillSource>,
+    entries: Vec<(String, String)>,
+}
+
+fn qualified_id(id: &str) -> Option<&str> {
+    let (server, name) = id.split_once(':')?;
+    (id.len() <= 192
+        && !name.is_empty()
+        && !name.ends_with('.')
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._~-".contains(&c))
+        && opencode_storage::repository::mcp_skill_header(server).is_some())
+    .then_some(server)
+}
+
+impl RemoteSkills {
+    pub(super) fn checked(
+        sources: Vec<McpSkillSource>,
+        mut entries: Vec<(String, String)>,
+    ) -> Option<Self> {
+        let servers: std::collections::BTreeSet<_> =
+            sources.iter().map(McpSkillSource::server).collect();
+        entries.retain(|(id, server)| {
+            qualified_id(id) == Some(server.as_str()) && servers.contains(server.as_str())
+        });
+        entries.sort_unstable();
+        if entries.is_empty() || entries.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return None;
+        }
+        Some(Self { sources, entries })
+    }
 }
 
 // Captured only on the explicit switch from file suggestions. Never
@@ -46,7 +87,12 @@ impl SkillCompletion {
         let end = state.composer.cursor();
         let chars = state.composer.chars();
         if state.file_menu.directory
-            || query.len() > 128
+            || query.len()
+                > if query.contains(':') {
+                    QUERY_LIMIT
+                } else {
+                    128
+                }
             || !state.composer.skill_completion_available(start..end)
             || chars.get(start) != Some(&'@')
             || (start > 0 && !chars[start - 1].is_whitespace())
@@ -56,15 +102,16 @@ impl SkillCompletion {
             return None;
         }
         let prefix = opencode_tools::skill::mention_stem(query);
-        if prefix.len() > 64
-            || (!query.is_empty()
-                && !prefix
-                    .as_bytes()
-                    .first()
-                    .is_some_and(u8::is_ascii_alphanumeric))
-            || !prefix
-                .bytes()
-                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.'))
+        if qualified_id(prefix).is_none()
+            && (prefix.len() > 64
+                || (!query.is_empty()
+                    && !prefix
+                        .as_bytes()
+                        .first()
+                        .is_some_and(u8::is_ascii_alphanumeric))
+                || !prefix
+                    .bytes()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.')))
         {
             return None;
         }
@@ -91,8 +138,10 @@ impl SkillMenu {
             pointer: Default::default(),
             focused: true,
             widest: 0,
+            remote_width: 0,
             owner: Self::owner(&keys, state),
             completion: SkillCompletion::current(state),
+            remote: None,
             keys,
             rows: Vec::new(),
         }
@@ -145,6 +194,57 @@ impl SkillMenu {
 
     pub(super) fn remember(&mut self, skill: &SkillDefinition) {
         self.rows.push(self.fingerprint(skill));
+    }
+
+    pub(super) fn append_remote(
+        &mut self,
+        listing: Option<RemoteSkills>,
+        rows: &mut Vec<(String, String)>,
+    ) {
+        let known = |name: &str| {
+            listing.as_ref().is_some_and(|catalog| {
+                catalog
+                    .entries
+                    .iter()
+                    .any(|(_, server)| server.eq_ignore_ascii_case(name))
+            })
+        };
+        // A colon can belong to a filename or a drive-relative path.
+        // Never replace it as a qualified mention without a visible namespace.
+        if self
+            .completion
+            .as_ref()
+            .and_then(|edit| qualified_id(&edit.filter))
+            .is_some_and(|server| !known(server))
+        {
+            self.completion = None;
+        }
+        if let Some(edit) = self.completion.as_mut() {
+            // A trailing colon is punctuation on a local mention, but
+            // starts a namespace when that server actually offers skills.
+            if let Some((dots, rest)) = edit.punctuation.split_once(':') {
+                let namespace = format!("{}{dots}", edit.filter);
+                if known(&namespace) {
+                    edit.filter = format!("{namespace}:");
+                    edit.punctuation = rest.to_owned();
+                }
+            }
+        }
+        let Some(listing) = listing else { return };
+        rows.extend(
+            listing
+                .entries
+                .iter()
+                .map(|(id, server)| (id.clone(), format!("MCP {server}"))),
+        );
+        self.remote = Some(listing);
+    }
+
+    pub(super) fn remote_row(&self, index: usize) -> Option<&(String, String)> {
+        self.remote
+            .as_ref()?
+            .entries
+            .get(index.checked_sub(self.rows.len())?)
     }
 
     pub(super) fn unchanged(&self, index: usize, skill: &SkillDefinition) -> bool {
@@ -590,6 +690,7 @@ impl AppState {
                     return;
                 }
                 menu.widest = 0;
+                menu.remote_width = 0;
             }
         }
         let query = match &mut self.overlay {
@@ -646,7 +747,11 @@ impl AppState {
                             *selected = matches.len();
                         }
                         if let Some(menu) = &mut self.skill_menu {
-                            if !label.is_empty() {
+                            if let Some((alias, server)) = menu.remote_row(index) {
+                                // List marker, @, two spaces, full badge, both borders.
+                                let cells = alias.len() + server.len() + 11;
+                                menu.remote_width = menu.remote_width.max(cells as u16);
+                            } else if !label.is_empty() {
                                 let cells = ratatui::text::Span::raw(label.as_str()).width();
                                 menu.widest = menu.widest.max(5 + id.len() + cells);
                             }
@@ -660,20 +765,30 @@ impl AppState {
     }
 
     pub(super) fn insert_skill(&mut self, id: String) {
-        let completion = self.skill_menu.take().and_then(|menu| menu.completion);
+        let menu = self.skill_menu.take();
+        let remote = menu
+            .as_ref()
+            .and_then(|m| m.remote.as_ref())
+            .is_some_and(|r| r.entries.iter().any(|(name, _)| name == &id));
+        let completion = menu.and_then(|m| m.completion);
         self.close_overlay();
         self.suppress_repeat = true;
         if self.worker_parent.is_some()
-            || !opencode_integrations::config::valid_skill_mention_id(&id)
+            || (!remote && !opencode_integrations::config::valid_skill_mention_id(&id))
         {
             return;
         }
         let mention = format!("@{id}");
+        // Replacing the exact current MCP token can still add its
+        // separator. Any second occurrence is a real duplicate.
+        let replacing = remote && completion.as_ref().is_some_and(|edit| edit.filter == id);
         if self
             .composer
             .text()
             .split_whitespace()
-            .any(|token| opencode_tools::skill::mention_stem(token) == mention)
+            .filter(|token| opencode_tools::skill::mention_stem(token) == mention)
+            .nth(usize::from(replacing))
+            .is_some()
         {
             self.push_notice(NoticeKind::Info, format!("{mention} already in draft."));
             return;

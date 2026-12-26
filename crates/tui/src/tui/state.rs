@@ -2356,6 +2356,9 @@ pub struct AppState {
     pub last_exit_code: i32,
     /// Last error message shown inline, if any.
     pub last_error: Option<String>,
+    /// Ephemeral, local to a private terminal. Only an actual turn settlement
+    /// can issue a failure notice, never replayed history.
+    pub(super) failure: Option<Box<super::render::failure::Banner>>,
     /// Why the last turn stopped.
     pub last_stop: Option<TurnStopReason>,
     /// Whether the `TurnFinished` event for the current turn was observed.
@@ -2679,6 +2682,7 @@ impl AppState {
             tick: 0,
             last_exit_code: 0,
             last_error: None,
+            failure: None,
             last_stop: None,
             turn_finished_seen: true,
             transcript: Vec::new(),
@@ -3130,6 +3134,7 @@ impl AppState {
         self.busy = false;
         self.cancelling = false;
         self.last_error = None;
+        self.failure = None;
         self.last_stop = None;
         self.turn_finished_seen = true;
         self.follow_latest();
@@ -5254,6 +5259,7 @@ impl AppState {
         self.busy = true;
         self.cancelling = false;
         self.last_error = None;
+        self.failure = None;
         self.last_stop = None;
         self.turn_finished_seen = false;
         self.on_submission();

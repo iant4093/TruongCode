@@ -23,7 +23,9 @@ pub struct McpSkillsArgs {
     /// Exact global server name. Omit to list all opted-in sources.
     server: Option<String>,
     /// Inspect a verified SKILL.md on the named server, including an unlisted skill.
-    #[arg(long, value_name = "skill://.../SKILL.md", requires = "server")]
+    /// Use a server identifier such as skill://docs/guide/SKILL.md or
+    /// docs://team/guide/SKILL.md. The CLI never opens the identifier as a URL.
+    #[arg(long, value_name = "SCHEME://.../SKILL.md", requires = "server")]
     uri: Option<String>,
     /// Inspect this listed supporting file instead of SKILL.md (UTF-8 text up to 64 KiB).
     #[arg(long, value_name = "REL", requires = "uri")]
@@ -46,14 +48,35 @@ fn error(message: &'static str) -> CliError {
 }
 
 fn valid_uri(uri: &str) -> bool {
-    uri.starts_with("skill://") && McpSkill::valid_uri(uri)
+    // A resource ID is opaque to the CLI. Exclude common URL transports
+    // and drive letters before listing or sending the exact original ID.
+    McpSkill::valid_uri(uri)
+        && uri.split_once("://").is_some_and(|(scheme, _)| {
+            scheme.len() > 1
+                && !scheme.to_ascii_lowercase().split('+').any(|part| {
+                    matches!(
+                        part,
+                        "http"
+                            | "https"
+                            | "ws"
+                            | "wss"
+                            | "ftp"
+                            | "ftps"
+                            | "sftp"
+                            | "ssh"
+                            | "git"
+                            | "smb"
+                            | "file"
+                    )
+                })
+        })
 }
 
 fn validate(args: &McpSkillsArgs) -> Result<(), CliError> {
     if let Some(uri) = args.uri.as_deref() {
         if args.server.is_none() || !valid_uri(uri) {
             return Err(error(
-                "Use a named server and a skill:// URI ending in /SKILL.md.",
+                "Use a named server and a custom MCP resource identifier ending in /SKILL.md.",
             ));
         }
     }

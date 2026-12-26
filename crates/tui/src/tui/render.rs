@@ -60,6 +60,7 @@ mod diagnostics;
 mod diff;
 mod excerpt;
 mod export;
+pub(super) mod failure;
 mod file_paths;
 mod fork;
 mod goal;
@@ -137,6 +138,12 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
 /// PageUp/PageDown can use ordinary scroll offsets regardless of wrapping.
 pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     let start = Instant::now();
+    // Every private overlay, early return and hidden strip retires the
+    // clock unless this draw actually paints a running tab.
+    let prior_spinner = state.tabs.spinner.due.take();
+    if let Some(banner) = &mut state.failure {
+        banner.painted = None;
+    }
     state.paste_labels = None;
     state.check_pip(frame.area().as_size());
     if state.terminals.exclusive(frame.area()) {
@@ -410,7 +417,7 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
             menu.layout = layout;
         }
     } else {
-        draw_chat(frame, state, prior_question, prior_latest);
+        draw_chat(frame, state, prior_question, prior_latest, prior_spinner);
         if state.terminals.visible() {
             state.terminals.paint(frame, state.monochrome());
         }
@@ -436,6 +443,7 @@ fn draw_chat(
     state: &mut AppState,
     prior_question: Option<QuestionPage>,
     prior_latest: Option<Box<super::display::Latest>>,
+    prior_spinner: Option<Instant>,
 ) {
     state.prepare_permission_frame();
     // A very small viewport falls back to a borderless prompt at full width.
@@ -731,6 +739,9 @@ fn draw_chat(
     }
     state.question_page = prior_question;
     let (viewport, modals) = draw_frame(frame, state, true);
+    if let Some(banner) = &mut state.failure {
+        banner.painted = modals.failure;
+    }
     if let Some(player) = &mut state.pip {
         if let Some(frame) = modals.pip {
             player.bind(frame);
@@ -817,6 +828,9 @@ fn draw_chat(
     }
     state.bind_scrollbar(viewport.as_ref().and_then(|view| view.track));
     state.tab_pointer.bind(modals.tabs);
+    if modals.animated_tabs {
+        state.tabs.spinner.painted(prior_spinner, Instant::now());
+    }
     state.tabs.picker = modals.tab_picker;
     state.tab_pointer.paint_close(frame);
     state.queue_labels = modals.queue_labels;
@@ -904,6 +918,7 @@ struct Viewport {
 
 #[derive(Default)]
 struct ModalLayout {
+    failure: Option<failure::Target>,
     media: Option<super::media::PanelFrame>,
     pip: Option<super::media::pip::Paint>,
     question: Option<QuestionPage>,
@@ -920,6 +935,7 @@ struct ModalLayout {
     completion_labels: Option<CompletionLabels>,
     navigation: Option<super::find::Selection>,
     tabs: Option<tab_strip::Projection>,
+    animated_tabs: bool,
     tab_picker: Option<Box<tab_picker::Frame>>,
     queue_labels: super::queue::Labels,
     paste_labels: Option<Box<PasteLabels>>,
@@ -954,6 +970,7 @@ fn draw_frame(
         return (
             None,
             ModalLayout {
+                failure: None,
                 media: None,
                 pip: None,
                 question: None,
@@ -969,6 +986,7 @@ fn draw_frame(
                 file_path: None,
                 completion_labels: None,
                 tabs: None,
+                animated_tabs: false,
                 tab_picker: None,
                 queue_labels: Default::default(),
                 paste_labels: None,
@@ -1037,6 +1055,7 @@ fn draw_frame(
     );
 
     let mut transcript_area = sidebar::draw(frame, transcript_area, state, &theme);
+    let mut animated_tabs = false;
     let tabs = if tab_width > 0 {
         let column = Rect {
             width: tab_width,
@@ -1044,9 +1063,24 @@ fn draw_frame(
         };
         transcript_area.x = column.right();
         transcript_area.width -= tab_width;
-        render_tab_column(frame, column, width_limit, state, &theme, interactive)
+        render_tab_column(
+            frame,
+            column,
+            width_limit,
+            state,
+            &theme,
+            interactive,
+            &mut animated_tabs,
+        )
     } else if tabs_height > 0 {
-        render_tab_strip(frame, tabs_area, state, &theme, interactive)
+        render_tab_strip(
+            frame,
+            tabs_area,
+            state,
+            &theme,
+            interactive,
+            &mut animated_tabs,
+        )
     } else {
         None
     };
@@ -1056,6 +1090,11 @@ fn draw_frame(
         && state.pip_allowed();
     let pip = if interactive {
         media::pip::draw(frame, state, &mut transcript_area, &theme)
+    } else {
+        None
+    };
+    let failure = if interactive {
+        failure::draw(frame, state, &mut transcript_area, &theme)
     } else {
         None
     };
@@ -1111,10 +1150,12 @@ fn draw_frame(
         modals.navigation = Some(find.selection);
     }
     modals.tabs = tabs;
+    modals.animated_tabs = animated_tabs;
     modals.latest = latest;
     modals.queue_labels = queue_labels;
     modals.paste_labels = paste_labels;
     modals.background_hint = background_hint;
+    modals.failure = failure;
     (offset, modals)
 }
 
@@ -4843,6 +4884,7 @@ fn render_modal_overlays(
     let mut question_pointer = QuestionPointer::default();
     let question = render_question_modal(frame, area, state, theme, &mut question_pointer);
     ModalLayout {
+        failure: None,
         media,
         pip: None,
         question,
@@ -4859,6 +4901,7 @@ fn render_modal_overlays(
         completion_labels: None,
         navigation,
         tabs: None,
+        animated_tabs: false,
         tab_picker,
         queue_labels: Default::default(),
         paste_labels: None,
@@ -5897,9 +5940,10 @@ fn vertical_tab_width(area: Rect, state: &AppState) -> (u16, u16) {
     (width, limit)
 }
 
-// One static status across the row, compact rail and picker. Pending work
+// One status across the row, compact rail and picker. Pending work
 // takes priority over unread activity, with marks distinct even without color.
 struct TabStatus {
+    spinner: Option<&'static str>,
     marker: &'static str,
     compact: &'static str,
     label: &'static str,
@@ -5912,7 +5956,11 @@ fn tab_status(state: &AppState, tab: &super::tabs::Tab, theme: &Theme) -> TabSta
         .running
         .get(&tab.id)
         .map(|activity| activity.state);
-    activity_status(running, tab.unread_kind, theme)
+    let mut status = activity_status(running, tab.unread_kind, theme);
+    if running == Some(super::tabs::RunState::Running) && state.animate_tabs() {
+        status.spinner = Some(SPINNER[(state.tabs.spinner.frame % SPINNER.len() as u64) as usize]);
+    }
+    status
 }
 
 fn activity_status(
@@ -5931,6 +5979,7 @@ fn activity_status(
         (None, None) => ("", "", "", theme.muted),
     };
     TabStatus {
+        spinner: None,
         marker,
         compact,
         label,
@@ -5941,7 +5990,10 @@ fn activity_status(
 fn tab_prefix(index: usize, tab: &super::tabs::Tab, draft: bool, status: &TabStatus) -> String {
     let draft = if draft { "*" } else { "" };
     let worker = if tab.parent.is_some() { "↳ " } else { "" };
-    format!(" {}{draft}{} {worker}", index + 1, status.marker)
+    let (marker, spinner) = status
+        .spinner
+        .map_or((status.marker, ""), |glyph| (" ", glyph));
+    format!(" {}{draft}{marker}{spinner} {worker}", index + 1)
 }
 
 fn tab_label(
@@ -5952,7 +6004,7 @@ fn tab_label(
     slot: usize,
     interactive: bool,
     compact: bool,
-) -> (Span<'static>, bool) {
+) -> (Span<'static>, bool, bool) {
     let selected = Some(tab.id) == state.session_id;
     let status = tab_status(state, tab, theme);
     let color = if selected { theme.accent } else { status.color };
@@ -5966,7 +6018,7 @@ fn tab_label(
         // Preserve tab identity and the most urgent indicator in four
         // cells, even without color, mouse capture or enhanced key events.
         let marker = if selected { ">" } else { " " };
-        let activity = match status.compact {
+        let activity = match status.spinner.unwrap_or(status.compact) {
             "" if draft => "*",
             "" if tab.parent.is_some() => "^",
             marker => marker,
@@ -5987,7 +6039,11 @@ fn tab_label(
         }
         style = style.add_modifier(Modifier::UNDERLINED);
     }
-    (Span::styled(label, style), overflow)
+    (
+        Span::styled(label, style),
+        overflow,
+        status.spinner.is_some(),
+    )
 }
 
 const MARQUEE_GAP: &str = " · ";
@@ -6067,6 +6123,7 @@ fn render_tab_column(
     state: &AppState,
     theme: &Theme,
     interactive: bool,
+    animated_tabs: &mut bool,
 ) -> Option<tab_strip::Projection> {
     let tabs = &state.tabs.open;
     let active = tabs
@@ -6116,7 +6173,9 @@ fn render_tab_column(
     }
     let mut lines = vec![Line::from(heading)];
     for (index, tab) in tabs.iter().enumerate().skip(start).take(count) {
-        let (span, clipped) = tab_label(state, theme, index, tab, width, map.is_some(), compact);
+        let (span, clipped, animated) =
+            tab_label(state, theme, index, tab, width, map.is_some(), compact);
+        *animated_tabs |= animated;
         if let Some(map) = &mut map {
             map.add(index, tab, 0, lines.len(), span.width(), clipped);
         }
@@ -6189,6 +6248,7 @@ fn render_tab_strip(
     state: &AppState,
     theme: &Theme,
     interactive: bool,
+    animated_tabs: &mut bool,
 ) -> Option<tab_strip::Projection> {
     let tabs = &state.tabs.open;
     let active = tabs
@@ -6230,7 +6290,9 @@ fn render_tab_strip(
     let mut column = line.iter().map(Span::width).sum::<usize>();
     for (offset, tab) in tabs.iter().skip(start).take(count).enumerate() {
         let index = start + offset;
-        let (span, clipped) = tab_label(state, theme, index, tab, slot, map.is_some(), false);
+        let (span, clipped, animated) =
+            tab_label(state, theme, index, tab, slot, map.is_some(), false);
+        *animated_tabs |= animated;
         if let Some(map) = &mut map {
             map.add(index, tab, column, 0, span.width(), clipped);
         }
@@ -6893,7 +6955,14 @@ fn skill_detail(
     let Some(menu) = &state.skill_menu else {
         return (available, Vec::new());
     };
-    if width < 10 || menu.widest <= width || !menu.focused || !state.prompt_available() {
+    if width < 10
+        || menu.widest <= width
+        || !menu.focused
+        || !state.prompt_available()
+        || matches
+            .get(*selected)
+            .is_some_and(|&i| menu.remote_row(i).is_some())
+    {
         return (available, Vec::new());
     }
     // Keep at least half the viewport for matches when the list is long.
@@ -6985,9 +7054,14 @@ fn render_navigation(
         ),
         _ => return None,
     };
+    let limit = state
+        .skill_menu
+        .as_ref()
+        .filter(|_| skills.is_some())
+        .map_or(94, |menu| menu.remote_width.max(94));
     let rect = centered_rect(
         area,
-        area.width.saturating_sub(2).min(94),
+        area.width.saturating_sub(2).min(limit),
         area.height.saturating_sub(2).min(18),
     );
     let block = modal_block(title, theme.accent, theme);
@@ -7038,7 +7112,14 @@ fn render_navigation(
             if let Some((id, label)) = rows.get(index) {
                 // IDs use ASCII. Never arm a selection when truncation
                 // would make two distinct entries look identical.
-                if id.len().saturating_add(3) > width {
+                // MCP aliases are only actionable with their full origin.
+                let remote = state
+                    .skill_menu
+                    .as_ref()
+                    .and_then(|menu| menu.remote_row(index));
+                if id.len().saturating_add(3) > width
+                    || remote.is_some_and(|(_, server)| id.len() + server.len() + 9 > width)
+                {
                     lines.push(Line::styled(
                         truncate_display("Widen to view ID", width),
                         theme.muted_style(),

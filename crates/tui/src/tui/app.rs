@@ -91,6 +91,7 @@ mod directory;
 mod excerpt_host;
 #[path = "export_host.rs"]
 mod export_host;
+mod failure;
 #[path = "fast.rs"]
 mod fast;
 #[path = "fork_host.rs"]
@@ -1384,6 +1385,8 @@ impl Host {
                     false
                 };
                 if native {
+                    self.state.failure = None;
+                    self.state.tabs.spinner.due = None;
                     self.background_pointer = None;
                     self.queue_pointer = None;
                     self.state.queue_labels = Default::default();
@@ -1487,6 +1490,7 @@ impl Host {
             // Retire hints and private location details even while idle.
             let leader = self.state.leader_deadline();
             let forget = self.state.file_menu.forget_deadline();
+            let failure = self.state.failure.as_ref().map(|notice| notice.until);
             let folder = self.state.status_deadline();
             let approvals = self.state.approval_deadline();
             let release = self.state.update_deadline();
@@ -1495,6 +1499,8 @@ impl Host {
                 .tab_pointer
                 .hover_deadline()
                 .or_else(|| self.state.tab_pointer.marquee_deadline());
+            let spinner = self.state.tabs.spinner.due;
+            let tab_step = hover.into_iter().chain(spinner).min();
             let follow = self.job_follow_deadline();
             if !self.state.playable() {
                 if let Overlay::Media(menu) = &mut self.state.overlay {
@@ -1506,6 +1512,7 @@ impl Host {
                 .into_iter()
                 .chain(forget)
                 .chain(folder)
+                .chain(failure)
                 .chain(approvals)
                 .chain(release)
                 .min();
@@ -1520,6 +1527,7 @@ impl Host {
                     if wake == leader {self.state.leader_at = None;}
                     if wake == forget {self.state.file_menu.cancel_forget();}
                     if wake == folder {self.state.status_folder = None;}
+                    if wake == failure {self.state.failure = None;}
                     if wake == release {
                         self.state.close_overlay();
                         self.state.push_notice(NoticeKind::Warning, update::EXPIRED);
@@ -1697,6 +1705,11 @@ impl Host {
                                     || ((self.state.tab_pointer.captures_tab_scroll() || self.state.tabs.picker.is_some())
                                         && matches!(mouse.kind, ScrollUp | ScrollDown | ScrollLeft | ScrollRight))) {
                                     let size=terminal.size()?;
+                                    if self.state.failure.as_ref().is_some_and(|banner| banner.moved_screen(size)) {
+                                        self.state.failure = None;
+                                        dirty = true;
+                                        continue;
+                                    }
                                     if self.state.selection.moved_screen(size)
                                         || self.state.tab_pointer.moved_screen(size)
                                         || self.state.tabs.picker.as_ref().is_some_and(|frame| frame.screen != size)
@@ -1859,13 +1872,18 @@ impl Host {
                 }, if follow.is_some() => {
                     dirty |= self.poll_job_follow(Instant::now(), terminal.size()?);
                 }
-                // Prefer queued input and changes of ownership over a hover.
+                // Prefer queued input and changes of ownership over tab motion.
                 _ = async {
-                    if let Some(deadline) = hover {
+                    if let Some(deadline) = tab_step {
                         tokio::time::sleep_until(deadline.into()).await;
                     }
-                }, if hover.is_some() => {
-                    dirty |= self.finish_tab_hover(terminal.size()?);
+                }, if tab_step.is_some() => {
+                    if tab_step == hover {
+                        dirty |= self.finish_tab_hover(terminal.size()?);
+                    }
+                    if tab_step == spinner {
+                        dirty |= self.state.tabs.spinner.advance(Instant::now());
+                    }
                 }
                 _ = resize.tick(), if cfg!(windows) && mini.is_some() && !self.state.busy && !mouse_capture => {
                     if let Some(surface) = &mini {
@@ -2357,6 +2375,9 @@ impl Host {
             self.state.latest_pointer = None;
         }
         let tools = self.state.tool_pointer.take();
+        if self.handle_failure(&event).await {
+            return true;
+        }
         let confirm_tabs=self.state.tabs.memory_frame.take().is_some_and(|frame|{
             use crossterm::event::{KeyCode,KeyEventKind};
             matches!(&event,Event::Key(key) if key.kind==KeyEventKind::Press
@@ -4587,6 +4608,7 @@ impl Host {
         self.state.busy = true;
         self.state.cancelling = false;
         self.state.last_error = None;
+        self.state.failure = None;
         self.state.last_stop = None;
         self.state.turn_finished_seen = false;
         self.job_seq = self.job_seq.wrapping_add(1);
@@ -4739,6 +4761,7 @@ impl Host {
         self.state.busy = true;
         self.state.cancelling = false;
         self.state.last_error = None;
+        self.state.failure = None;
         self.state.last_stop = None;
         self.state.turn_finished_seen = false;
         self.job_seq = self.job_seq.wrapping_add(1);
@@ -5785,6 +5808,7 @@ impl Host {
         self.state.busy = true;
         self.state.cancelling = false;
         self.state.last_error = None;
+        self.state.failure = None;
         self.state.last_stop = None;
         self.state.turn_finished_seen = false;
         self.state.on_submission();
@@ -6403,6 +6427,16 @@ impl Host {
                         Err(_) => Some(TurnStopReason::Error),
                     })
                     .flatten();
+                let failed = !self.options.mini_scrollback
+                    && self.local_turn(job_id)
+                    && self.state.prompt_available()
+                    && match &result {
+                        Ok(turn) => {
+                            turn.session_id == self.session_id
+                                && turn.reason == TurnStopReason::Error
+                        }
+                        Err(_) => true,
+                    };
                 let notify = can_continue && self.bell_turn(job_id);
                 self.bells.end_turn();
                 self.active_job = None;
@@ -6500,6 +6534,13 @@ impl Host {
                         self.state.finish_mini_turn(job_id, None);
                         self.rebuild_runner();
                     }
+                }
+                if failed
+                    && !denied
+                    && self.state.last_stop == Some(TurnStopReason::Error)
+                    && self.state.last_exit_code == EXIT_ERROR
+                {
+                    self.record_failure();
                 }
                 self.finish_goal(job_id);
                 self.state
@@ -6748,6 +6789,7 @@ mod tests {
     mod editor_context;
     mod excerpt;
     mod export;
+    mod failure;
     mod fast_mode;
     mod favorites;
     mod file_pointer;

@@ -333,6 +333,13 @@ Probe 'opencode-rs run --json "--" --j' '--j'
 Probe 'opencode-rs session create --title $(throw "unexpected") --tit' '--tit'
 Probe 'opencode-rs session --log-level de' 'de'
 Probe 'opencode-rs --log-level=de' '--log-level=de'
+Probe 'opencode-rs run --format op' 'op'
+Probe 'opencode-rs session list --format=t' '--format=t'
+Probe 'opencode-rs auth list --format ' ''
+Probe 'opencode-rs --wizard session create --mode p' 'p'
+Probe 'opencode-rs debug paths d' 'd'
+Probe 'opencode-rs mcp add demo --protocol=auto --protocol le' 'le'
+Probe 'opencode-rs session list -- --format t' 't'
 "#;
     let script = invoke(&["--completions", "pwsh"]);
     let mut cmd = Command::new(shell);
@@ -376,7 +383,14 @@ Probe 'opencode-rs --log-level=de' '--log-level=de'
             "[]",
             "[--title]",
             "[debug]",
-            "[--log-level=debug]"
+            "[--log-level=debug]",
+            "[opencode]",
+            "[--format=table]",
+            "[default json]",
+            "[plan]",
+            "[data db]",
+            "[legacy]",
+            "[]"
         ]
     );
 }
@@ -425,4 +439,231 @@ printf '%s\n' "${COMPREPLY[@]}""#,
             assert_eq!(output.trim(), "--max-count");
         }
     }
+}
+
+#[test]
+fn static_values_only_include_visible_clap_choices_on_every_shell() {
+    for name in ["bash", "zsh", "fish", "powershell", "sh"] {
+        let script = invoke(&["--completions", name]);
+        for value in [
+            "--format=opencode",
+            "--format=table",
+            "--mode=plan",
+            "--protocol=2026-07-28",
+            "--discover=litellm",
+            "--method=api-key",
+            "--sort=relevance",
+            "--completions=powershell",
+            "--color=always",
+            "home data config cache state tmp bin log repos db",
+        ] {
+            assert!(script.contains(value), "{name} missing {value}");
+        }
+        for hidden in [
+            "--completions=pwsh",
+            "--format=opencode-json",
+            "--sort=recent",
+        ] {
+            assert!(!script.contains(hidden), "{name} exposed {hidden}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn bash_and_zsh_complete_values_in_the_selected_command_with_literal_prefixes() {
+    let probes = r#"
+probe run --format ''
+probe run --format=o
+probe session list --format ''
+probe auth list --format ''
+probe session create --title 'a b' --mode p
+probe session new --mode=b
+probe --wizard session --log-level info list --sort re
+probe mcp add demo --global --protocol 2
+probe mcp add demo --protocol=legacy --protocol a
+probe models --provider local --discover l
+probe --completions po
+probe debug paths d
+probe debug paths --json d
+probe debug paths db d
+probe run --json -- --format j
+probe run --format '$(touch bad)'
+probe session list --format=o
+probe tui --color=n
+probe session list --format json --max-c
+probe run --mode plan --format op
+test ! -e bad
+"#;
+    let expected = [
+        "[default json opencode]",
+        "[--format=opencode]",
+        "[table json]",
+        "[default json]",
+        "[plan]",
+        "[--mode=build]",
+        "[relevance]",
+        "[2026-07-28]",
+        "[auto]",
+        "[litellm lmstudio]",
+        "[powershell]",
+        "[data db]",
+        "[data db]",
+        "[]",
+        "[]",
+        "[]",
+        "[]",
+        "[--color=never]",
+        "[--max-count]",
+        "[opencode]",
+    ];
+    let bash = invoke(&["--completions", "bash"]);
+    let setup = r#"
+probe() {
+  COMP_WORDS=(opencode-rs "$@")
+  COMP_CWORD=$((${#COMP_WORDS[@]} - 1))
+  _opencode_rs
+  printf '[%s]\n' "${COMPREPLY[*]}"
+}
+"#;
+    assert_eq!(
+        shell_lines(
+            "bash",
+            &["--noprofile", "--norc", "-c"],
+            &bash,
+            &format!("{setup}{probes}")
+        ),
+        expected
+    );
+    let split = r#"
+probe run --format = op
+probe run --format =
+probe tui --color = a
+probe session list --format = table --sort re
+probe session list --format = table -- --sort re
+"#;
+    assert_eq!(
+        shell_lines(
+            "bash",
+            &["--noprofile", "--norc", "-c"],
+            &bash,
+            &format!("{setup}{split}")
+        ),
+        [
+            "[opencode]",
+            "[default json opencode]",
+            "[auto always]",
+            "[relevance]",
+            "[]"
+        ]
+    );
+    if std::path::Path::new("/bin/zsh").is_file() {
+        let zsh = invoke(&["--completions", "zsh"]);
+        let setup = r#"
+compadd() {
+  shift
+  local item
+  local -a hits
+  for item in "$@"; do
+    [[ $item == "${words[CURRENT]}"* ]] && hits+=("$item")
+  done
+  printf '%s' "${hits[*]}"
+}
+_files() { printf '<fallback>'; }
+probe() {
+  local -a words=(opencode-rs "$@")
+  local -i CURRENT=$#words
+  printf '['
+  _opencode_rs
+  printf ']\n'
+}
+"#;
+        assert_eq!(
+            shell_lines(
+                "/bin/zsh",
+                &["-f", "-c"],
+                &format!("compdef() {{ :; }}\n{zsh}"),
+                &format!("{setup}{probes}")
+            ),
+            expected
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn sh_helpers_offer_visible_values_and_filter_partial_arguments_literally() {
+    let script = invoke(&["--completions", "sh"]);
+    let probes = r#"
+probe() {
+  printf '[%s]\n' "$(opencode_rs_complete "$@" | tr '\n' ' ')"
+}
+probe run --format
+probe session list --format j
+probe auth list --format=
+probe debug paths
+probe debug paths d
+probe debug paths --json d
+probe mcp add archive --protocol=2
+probe session create --title text --mode p
+probe --wizard --log-level=warn session list --format table --sort re
+probe run -- --format
+probe run --format '*'
+probe run --format '$(touch bad)'
+probe run --format ''
+test ! -e bad
+"#;
+    for shell in ["/bin/sh", "/bin/dash", "/bin/ksh"] {
+        if !std::path::Path::new(shell).is_file() {
+            continue;
+        }
+        let actual = shell_lines(shell, &["-c"], &script, probes);
+        assert_eq!(
+            actual,
+            [
+                "[default json opencode ]",
+                "[json ]",
+                "[--format=default --format=json ]",
+                "[home data config cache state tmp bin log repos db ]",
+                "[data db ]",
+                "[data db ]",
+                "[--protocol=2026-07-28 ]",
+                "[plan ]",
+                "[relevance ]",
+                "[]",
+                "[]",
+                "[]",
+                "[default json opencode ]"
+            ],
+            "{shell}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn fish_complete_uses_the_selected_scope_when_fish_is_installed() {
+    let Some(shell) = [
+        "/usr/bin/fish",
+        "/usr/local/bin/fish",
+        "/opt/homebrew/bin/fish",
+        "/bin/fish",
+    ]
+    .into_iter()
+    .find(|path| std::path::Path::new(path).is_file()) else {
+        return;
+    };
+    let script = invoke(&["--completions", "fish"]);
+    let probes = r#"
+complete -C 'opencode-rs session list --format t'
+complete -C 'opencode-rs run --format op'
+complete -C 'opencode-rs session create --mode pl'
+complete -C 'opencode-rs mcp add docs --protocol=leg'
+complete -C 'opencode-rs debug paths db'
+complete -C 'opencode-rs run -- --format op'
+"#;
+    assert_eq!(
+        shell_lines(shell, &["--no-config", "-c"], &script, probes),
+        ["table", "opencode", "plan", "--protocol=legacy", "db"]
+    );
 }

@@ -171,20 +171,25 @@ impl Host {
             );
             return;
         };
-        if registry.is_empty() || !self.skills_available() || !menu.current(&self.state) {
+        let remote = self.picker_remote_skills();
+        if (registry.is_empty() && remote.is_none())
+            || !self.skills_available()
+            || !menu.current(&self.state)
+        {
             self.state.push_notice(
                 NoticeKind::Info,
                 "No skills available for this agent. Add .opencode/skills/<id>/SKILL.md or check access.",
             );
             return;
         }
-        let rows = registry
+        let mut rows = registry
             .values()
             .map(|skill| {
                 menu.remember(skill);
                 (skill.id.clone(), skill_label(skill))
             })
             .collect();
+        menu.append_remote(remote, &mut rows);
         let filter = menu.filter().unwrap_or(query).to_owned();
         self.state.skill_menu = Some(Box::new(menu));
         self.state.overlay = Overlay::Skills {
@@ -194,6 +199,32 @@ impl Host {
             selected: 0,
         };
         self.state.edit_navigation(Some(&filter));
+    }
+
+    // Discovery reads the already negotiated listing only. Bind it to
+    // the same chat and agent used for the local skill loader. A server
+    // reusing a name after reconnection cannot inherit the selection.
+    fn picker_remote_skills(&self) -> Option<crate::tui::navigation::RemoteSkills> {
+        let sources = self.runtime.mcp.skill_sources();
+        let composer = &self.state.composer;
+        if sources.is_empty()
+            || self.state.directory_blurred
+            || !self.skills_available()
+            || !composer.reference_origin()
+            || !composer.skill_completion_available(composer.cursor()..composer.cursor())
+            || !self
+                .prompt_owner(self.session_id)
+                .is_some_and(|row| self.visible_copy_owner(&row))
+        {
+            return None;
+        }
+        let ids = self
+            .runtime
+            .mcp_skill_mentions(self.active_agent.as_deref());
+        let listing = crate::tui::navigation::RemoteSkills::checked(sources, ids)?;
+        (self.runtime.handoff_settings_current()
+            && self.runtime.mcp.skill_sources() == listing.sources)
+            .then_some(listing)
     }
 
     pub(super) async fn insert_checked_skill(&mut self, ticket: Uuid, index: usize) {
@@ -222,17 +253,26 @@ impl Host {
         };
         let id = id.clone();
         let valid = menu.current(&self.state)
-            && self
-                .picker_skills()
-                .await
-                .as_ref()
-                .and_then(|skills| skills.get(&id))
-                .is_some_and(|skill| {
-                    menu.unchanged(index, skill)
-                        && crate::tui::navigation::skill_label(skill) == *label
-                })
+            && self.picker_skills().await.is_some_and(|skills| {
+                if let Some((expected, server)) = menu.remote_row(index) {
+                    &id == expected
+                        && *label == format!("MCP {server}")
+                        && menu.pointer.complete(&self.state)
+                        && self.picker_remote_skills() == menu.remote
+                } else {
+                    skills.get(&id).is_some_and(|skill| {
+                        menu.unchanged(index, skill)
+                            && crate::tui::navigation::skill_label(skill) == *label
+                    })
+                }
+            })
             && self.skills_available()
-            && menu.current(&self.state);
+            && menu.current(&self.state)
+            && (menu.remote_row(index).is_none()
+                || menu
+                    .remote
+                    .as_ref()
+                    .is_some_and(|listing| self.runtime.mcp.skill_sources() == listing.sources));
         if valid {
             self.state.insert_skill(id);
         } else {

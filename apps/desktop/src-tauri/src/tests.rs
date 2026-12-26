@@ -37495,6 +37495,7 @@ mod markdown_export;
 mod mcp_apps;
 mod mcp_forms;
 mod mcp_import;
+mod mcp_mentions;
 mod mcp_skills;
 mod model_choice;
 mod model_setup;

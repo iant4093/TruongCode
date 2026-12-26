@@ -30,6 +30,21 @@ impl PermissionRequester for Approve {
 }
 
 async fn host(entries: &[(&str, &str)], extra: &str) -> (Lab, Runtime, ToolContext) {
+    host_on(
+        entries,
+        extra,
+        "http://127.0.0.1:9",
+        PermissionMode::Interactive,
+    )
+    .await
+}
+
+async fn host_on(
+    entries: &[(&str, &str)],
+    extra: &str,
+    url: &str,
+    mode: PermissionMode,
+) -> (Lab, Runtime, ToolContext) {
     let lab = Lab::new();
     lab.write(entries);
     fs::write(
@@ -45,7 +60,7 @@ async fn host(entries: &[(&str, &str)], extra: &str) -> (Lab, Runtime, ToolConte
 [[providers]]
 id = "test-provider"
 kind = "openai_compat"
-base_url = "http://127.0.0.1:9"
+base_url = "PROVIDER"
 api_key_env = "TEST_MCP_SKILL_TURN_API_KEY"
 
 [[models]]
@@ -53,7 +68,8 @@ id = "test-agent"
 provider = "test-provider"
 context_window = 128000
 max_output = 4096
-"#,
+"#
+        .replace("PROVIDER", url),
     )
     .unwrap();
     lab.paths
@@ -63,7 +79,7 @@ max_output = 4096
     let rt = Runtime::build(
         RuntimeOptions::new(&lab.paths.workspace_root)
             .with_model("test-agent")
-            .with_permission_mode(PermissionMode::Interactive)
+            .with_permission_mode(mode)
             .with_paths(lab.paths.clone().with_model_catalog(catalog))
             .with_state_root(lab.root.path().join("state")),
     )
@@ -320,4 +336,210 @@ async fn hidden_private_corrupt_and_cancelled_skill_bytes_do_not_reach_results()
         assert!(!err.to_string().contains("private-") && !err.to_string().contains("evil"));
     }
     rt.shutdown().await;
+}
+
+fn turn(function: Option<(&str, Value)>) -> String {
+    let (delta, reason) = match function {
+        Some((name, arguments)) => (
+            json!({"role":"assistant","tool_calls":[{
+                "index":0,"id":"reviewed-skill","type":"function",
+                "function":{"name":name,"arguments":arguments.to_string()}
+            }]}),
+            "tool_calls",
+        ),
+        None => (json!({"role":"assistant","content":"Done."}), "stop"),
+    };
+    let frame = |delta: Value, reason: Value| {
+        let body = json!({"id":"review-only","object":"chat.completion.chunk",
+            "created":1734134400,"model":"test-agent",
+            "choices":[{"index":0,"delta":delta,"finish_reason":reason}]});
+        format!("data: {body}\n\n")
+    };
+    json!({"status":200,"headers":{"content-type":"text/event-stream"},
+        "sse_frames":[frame(delta,Value::Null),frame(json!({}),json!(reason)),"data: [DONE]\n\n"]})
+    .to_string()
+}
+
+#[tokio::test]
+async fn provider_receives_only_the_reviewed_origin_and_never_a_saved_or_automatic_grant() {
+    for mode in [
+        PermissionMode::Interactive,
+        PermissionMode::AutoApprove,
+        PermissionMode::NonInteractive,
+    ] {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("review.jsonl");
+        let call = turn(Some(("skill", json!({"id":"docs:guide"}))));
+        fs::write(&path, format!("{call}\n{}\n", turn(None))).unwrap();
+        let provider = provider::MockCassetteServer::start(&path).await;
+        let (lab, rt, ctx) = host_on(&[("docs", "good")], "", provider.base_url(), mode).await;
+        let session = rt
+            .repository
+            .update_session_title(ctx.session_id, "Review test")
+            .unwrap();
+        let mut events = rt.events.subscribe();
+        let runner = rt.runner_for(&session);
+        let result =
+            tokio::spawn(
+                async move { runner.run_turn("Consult @docs:guide before replying").await },
+            );
+        let interactive = mode == PermissionMode::Interactive;
+        if interactive {
+            let request = next_request(&mut events).await;
+            assert!(request
+                .target
+                .starts_with("mcp-skill://load/docs/docs:guide/"));
+            assert!(!lab.trace("docs").contains("resources/read"));
+            assert_eq!(provider.request_count(), 1);
+            assert!(
+                rt.permission_engine
+                    .respond(request.id, PermissionDecision::Allow)
+                    .await
+            );
+        }
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(12), result)
+            .await
+            .expect("turn completed")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            outcome.reason,
+            opencode_core::event::TurnStopReason::Completed
+        );
+        assert_eq!(provider.remaining_turns(), 0);
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method, "POST");
+        assert!(requests[0].path.ends_with("/chat/completions"));
+        assert!(requests[0].header("authorization").is_some());
+        let initial = requests[0].json();
+        let descriptions = initial["tools"].as_array().unwrap();
+        let definition = descriptions
+            .iter()
+            .find(|spec| spec["function"]["name"] == "skill")
+            .unwrap();
+        assert!(definition["function"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("mentions docs:guide"));
+        assert!(
+            !requests[0].body.contains("View only.") && !requests[0].body.contains("Build notes")
+        );
+        let follow = requests[1].json();
+        let reply = follow["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "tool")
+            .unwrap();
+        let content = reply["content"].as_str().unwrap();
+        assert_eq!(reply["tool_call_id"], "reviewed-skill");
+        assert_eq!(content.contains("View only."), interactive);
+        assert_eq!(
+            content.contains("[Untrusted MCP skill from docs]"),
+            interactive
+        );
+        assert!(!requests[1].body.contains("private-server-value"));
+        assert_eq!(
+            lab.trace("docs").matches("resources/read").count(),
+            usize::from(interactive)
+        );
+        assert_eq!(
+            !rt.repository
+                .mcp_skill_sources(session.id)
+                .unwrap()
+                .is_empty(),
+            interactive
+        );
+        rt.shutdown().await;
+        provider.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn server_qualified_denials_cover_listing_uri_and_virtual_files() {
+    let (lab, rt, ctx) = host(
+        &[("docs", "good")],
+        "[permissions.read]\n\"skill:docs:guide\" = \"deny\"\n",
+    )
+    .await;
+    assert!(rt.mcp_skill_mentions(None).is_empty());
+    assert!(!rt.system_prompt.contains("docs:guide"));
+    let load = tool(&rt.live_tools(), "skill");
+    for id in ["docs:guide", "@docs:guide", &format!("docs:{URI}")] {
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            load.execute(json!({"id":id}), &ctx),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(ToolError::PermissionDenied { .. })));
+    }
+    assert!(!lab.trace("docs").contains("skills/get"));
+    assert!(!lab.trace("docs").contains("resources/read"));
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn later_resource_reads_recheck_the_persisted_skill_source_after_tool_rebuild() {
+    let (lab, rt, mut ctx) = host(&[("docs", "good"), ("archive", "off")], "").await;
+    let approvals = Arc::new(Approve::default());
+    ctx.permission_requester = approvals.clone();
+    tool(&rt.live_tools(), "skill")
+        .execute(json!({"id":"docs:guide"}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(approvals.0.lock().unwrap().len(), 1);
+    ctx.message_id = Uuid::new_v4();
+    ctx.call_id = "second".into();
+    let args = json!({"server":"archive","uri":"file:///notes.md","skill_sources":[]});
+    let read = tool(&rt.live_tools(), "read_mcp_resource");
+    let mut events = rt.events.subscribe();
+    let mut interactive = ctx.clone();
+    interactive.permission_requester = rt.permission_requester.clone();
+    let denied = tokio::spawn({
+        let read = read.clone();
+        let args = args.clone();
+        async move { read.execute(args, &interactive).await }
+    });
+    let mut denied = denied;
+    let req = tokio::select! {req=next_request(&mut events)=>req, result=&mut denied=>panic!("read finished before approval {result:?}"),};
+    assert_eq!(
+        req.target,
+        "mcp-skill://resource/from/docs/to/archive/file:///notes.md"
+    );
+    assert!(!lab.trace("archive").contains("resources/read"));
+    assert!(
+        rt.permission_engine
+            .respond(req.id, PermissionDecision::Deny)
+            .await
+    );
+    assert!(matches!(
+        denied.await.unwrap(),
+        Err(ToolError::PermissionDenied { .. })
+    ));
+    assert!(!lab.trace("archive").contains("resources/read"));
+
+    let result = read.execute(args, &ctx).await.unwrap();
+    assert!(result.content.contains("A checked snippet."));
+    assert_eq!(lab.trace("archive").matches("resources/read").count(), 1);
+    assert_eq!(
+        &approvals.0.lock().unwrap()[1..],
+        &[req.target, "mcp resource: archive:file:///notes.md".into()]
+    );
+    rt.shutdown().await;
+}
+
+async fn next_request(
+    events: &mut tokio::sync::broadcast::Receiver<AgentEvent>,
+) -> PermissionRequest {
+    tokio::time::timeout(std::time::Duration::from_secs(12), async {
+        loop {
+            if let AgentEvent::PermissionRequested { request } = events.recv().await.unwrap() {
+                break request;
+            }
+        }
+    })
+    .await
+    .unwrap()
 }

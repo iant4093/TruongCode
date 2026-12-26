@@ -123,12 +123,14 @@ export function setFieldValue(el: EditableField, value: string, caret: number): 
 /**
  * Insert `text` at `[start, end)` in the field. Tries the native
  * `insertText` command first (undo-friendly, fires input), then falls back to
- * the React-compatible setter + input event. Returns the resulting value.
+ * the React-compatible setter + input event. The fallback callback runs
+ * before that event, so editors can record a non-native history step.
  */
 export function insertFieldText(
   el: EditableField,
   range: TextRange,
   text: string,
+  beforeFallback?: () => void,
 ): { value: string; caret: number } {
   const before = el.value;
   const expected = replaceTextRange(before, range.start, range.end, text);
@@ -151,6 +153,7 @@ export function insertFieldText(
       // execCommand blocked — fall through to the setter path.
     }
   }
+  beforeFallback?.();
   setFieldValue(el, expected.value, expected.caret);
   return { value: expected.value, caret: expected.caret };
 }

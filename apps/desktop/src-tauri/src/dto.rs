@@ -1630,6 +1630,21 @@ pub struct ComposerSkill {
     pub path: String,
 }
 
+/// A literal skill token from the already listed, authorized MCP catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSkillMention {
+    pub id: String,
+    pub server: String,
+}
+
+/// Display comparison only. No connection handle, capability or content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpSkillMentions {
+    pub workspace_path: String,
+    pub revision: Option<Uuid>,
+    pub items: Vec<McpSkillMention>,
+}
+
 /// One declared argument of an MCP prompt exposed as a composer slash command (T57).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComposerMcpPromptArgument {

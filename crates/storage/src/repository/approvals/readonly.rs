@@ -167,7 +167,7 @@ struct State {
     wal: Option<(Id, Id)>,
 }
 
-fn quiet_uri(path: &Path) -> Result<String, StorageError> {
+pub(crate) fn quiet_uri(path: &Path) -> Result<String, StorageError> {
     let raw = path.to_str().ok_or_else(unavailable)?;
     #[cfg(windows)]
     let raw = format!(
@@ -192,7 +192,7 @@ fn pin(path: &Path) -> Result<Option<(File, File)>, StorageError> {
     Ok(pin_file(path, false)?.map(|file| (dir, file)))
 }
 
-fn parent_id(parent: &Path) -> Result<Option<Id>, StorageError> {
+pub(crate) fn parent_id(parent: &Path) -> Result<Option<Id>, StorageError> {
     for component in parent.ancestors().collect::<Vec<_>>().into_iter().rev() {
         match fs::symlink_metadata(component) {
             Ok(meta) if meta.is_dir() && !linked(&meta) => (),
@@ -226,7 +226,10 @@ fn valid(meta: &fs::Metadata, directory: bool) -> bool {
 // On Unix, closing a second descriptor would discard SQLite's process
 // locks for that file. Never open another fd to inspect an active reader.
 #[cfg(unix)]
-fn entry(path: &Path, directory: bool) -> Result<Option<(Id, fs::Metadata)>, StorageError> {
+pub(crate) fn entry(
+    path: &Path,
+    directory: bool,
+) -> Result<Option<(Id, fs::Metadata)>, StorageError> {
     match fs::symlink_metadata(path) {
         Ok(meta) if valid(&meta, directory) => Ok(Some((unix_id(&meta)?, meta))),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -235,7 +238,10 @@ fn entry(path: &Path, directory: bool) -> Result<Option<(Id, fs::Metadata)>, Sto
 }
 
 #[cfg(not(unix))]
-fn entry(path: &Path, directory: bool) -> Result<Option<(Id, fs::Metadata)>, StorageError> {
+pub(crate) fn entry(
+    path: &Path,
+    directory: bool,
+) -> Result<Option<(Id, fs::Metadata)>, StorageError> {
     pin_file(path, directory)?
         .map(|file| Ok((id(&file)?, file.metadata()?)))
         .transpose()

@@ -246,7 +246,7 @@ impl Host {
             })
     }
 
-    fn local_turn(&self, job: u64) -> bool {
+    pub(super) fn local_turn(&self, job: u64) -> bool {
         self.bell_turn(job)
             || self.options.mini_replay.is_some()
                 && !self.options.mini_scrollback

@@ -39,7 +39,7 @@ use uuid::Uuid;
 
 use crate::migrations::{LATEST_SCHEMA_VERSION, MIGRATIONS};
 
-mod approvals;
+pub(crate) mod approvals;
 mod chat_image;
 pub use chat_image::ChatImageSource;
 mod chat_window;

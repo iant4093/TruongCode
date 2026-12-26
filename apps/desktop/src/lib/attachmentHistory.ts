@@ -16,7 +16,7 @@ interface Position {
   files: Files;
   selection?: MediaSelection;
 }
-type Kind = 'native' | 'card' | 'typing' | 'path' | 'paste' | 'review';
+type Kind = 'native' | 'card' | 'typing' | 'path' | 'fallback' | 'paste' | 'review';
 interface Step { before: Position; after: Position; kind: Kind; split?: symbol }
 const STEPS = 64;
 const TEXT_UNITS = 256 * 1024;
@@ -112,7 +112,7 @@ export class AttachmentHistory {
   /** Card-only and bounded programmatic edits have no native undo entry. */
   hasCard(redo: boolean) {
     const kind = this.steps[redo ? this.cursor : this.cursor - 1]?.kind;
-    return kind === 'card' || kind === 'paste' || kind === 'review';
+    return kind === 'card' || kind === 'paste' || kind === 'review' || kind === 'fallback';
   }
 
   /** Read only the newest, unreplayed native edit of this exact live draft.
@@ -197,7 +197,7 @@ export class AttachmentHistory {
       const step = this.steps[index];
       const target = redo ? step.after : step.before;
       if (typing && step.kind !== 'typing') break;
-      if (split || ((step.kind === 'paste' || step.kind === 'review') && nativeText === undefined) ||
+      if (split || ((step.kind === 'paste' || step.kind === 'review' || step.kind === 'fallback') && nativeText === undefined) ||
           target.text === (nativeText ?? text)) {
         this.cursor = redo ? index + 1 : index;
         const after = { ...target, files: [...target.files] };

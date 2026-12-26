@@ -515,6 +515,14 @@ impl Host {
                     .followups
                     .transfer_paused(None, &mut self.state.followups);
                 self.state.tabs.running.remove(&id);
+                if peer.session_id == id {
+                    if let Some(mut banner) = peer.state.failure.take() {
+                        banner.keep_origin_only();
+                        if banner.matches(&self.state) {
+                            self.state.failure = Some(banner);
+                        }
+                    }
+                }
                 self.live_tabs.remove(&id);
             } else {
                 self.state.tabs.running.insert(id, activity);

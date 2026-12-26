@@ -2,10 +2,14 @@
 //! provider account, saved prompts or user clipboard are involved.
 #![cfg(unix)]
 
+#[path = "mini_terminal/failure.rs"]
+mod failure;
 #[path = "mini_terminal/mcp_auth.rs"]
 mod mcp_auth;
 #[path = "support/mcp_form.rs"]
 mod mcp_form;
+#[path = "support/mention_skills.rs"]
+mod mention_skills;
 #[path = "mini_terminal/program_status.rs"]
 mod program_status;
 #[path = "mini_terminal/settings_keys.rs"]
@@ -13,6 +17,8 @@ mod settings_keys;
 #[path = "support/silent_video.rs"]
 mod silent_video;
 mod support;
+#[path = "mini_terminal/tab_activity.rs"]
+mod tab_activity;
 
 use opencode_core::{normalize_path, Message, Role};
 use opencode_integrations::config::ConfigPaths;
@@ -3610,6 +3616,68 @@ fn worker_details_keep_exact_ancestry_and_history_private_in_both_layouts() {
             assert!(!public.contains(private), "released {private}");
         }
         assert_eq!(db.list_sessions().unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn mcp_mention_picker_fills_only_the_reviewed_token_in_both_private_layouts() {
+    for mode in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let command = Pty::fixture_command(
+            root.path(),
+            "http://127.0.0.1:1",
+            &[mode],
+            None,
+            None,
+            None,
+            None,
+        );
+        let trace = root.path().join("methods");
+        fs::create_dir_all(paths.global_config.parent().unwrap()).unwrap();
+        fs::write(&paths.global_config, mention_skills::config(&trace, "docs")).unwrap();
+        let mut term = Pty::attach(command, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"Keep @docs:re,");
+        screen.wait(&mut term, &["Keep @docs:re,", "F5 skills"]);
+        term.send(b"\x1b[15~");
+        screen.check(
+            &mut term,
+            &["Skills · 1 result", "@docs:review  MCP docs"],
+            &[
+                "@docs:guide",
+                "HIDDEN_SERVER_INSTRUCTIONS",
+                "hidden-parent",
+                "skill://",
+            ],
+        );
+        term.send(b"\r");
+        screen.check(
+            &mut term,
+            &["Keep @docs:review,"],
+            &["Skills ·", "MCP docs"],
+        );
+        term.send(b"X");
+        screen.wait(&mut term, &["Keep @docs:review, X"]);
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for text in ["@docs:", "MCP docs", "RECENT_REPLY"] {
+            assert!(!public.contains(text));
+        }
+        let all = String::from_utf8_lossy(&term.bytes);
+        for text in ["HIDDEN_SERVER_INSTRUCTIONS", "hidden-parent", "skill://"] {
+            assert!(!all.contains(text));
+        }
+        mention_skills::assert_list_only(&trace, 1);
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let rows = db.list_sessions().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(db.load_messages(rows[0].id).unwrap().len(), 4);
     }
 }
 

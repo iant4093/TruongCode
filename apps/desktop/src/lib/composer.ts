@@ -331,10 +331,18 @@ function skillFieldScore(haystack: string, needle: string, weights: SkillFieldWe
   );
 }
 
-function skillScore(skill: ComposerSkill, needle: string): number | null {
+export interface RemoteSkill {
+  scope: 'mcp';
+  id: string;
+  server: string;
+  revision: string;
+}
+type MentionSkill = ComposerSkill | RemoteSkill;
+
+function skillScore(skill: MentionSkill, needle: string): number | null {
   const id = skill.id.toLowerCase();
-  const name = (skill.name ?? '').toLowerCase();
-  const description = (skill.description ?? '').toLowerCase();
+  const name = skill.scope === 'mcp' ? id.slice(id.indexOf(':') + 1) : (skill.name ?? '').toLowerCase();
+  const description = skill.scope === 'mcp' ? '' : (skill.description ?? '').toLowerCase();
   // Id/name matches always outrank description matches; the description is a
   // case-insensitive substring fallback ("what does this skill do?").
   const primary = [
@@ -354,15 +362,15 @@ function skillScore(skill: ComposerSkill, needle: string): number | null {
  * does. An empty query keeps the host's sorted id order; results are capped
  * at `limit` (default [`MAX_SKILL_ITEMS`]). Ties keep host order.
  */
-export function filterSkills(
-  skills: readonly ComposerSkill[],
+export function filterSkills<T extends MentionSkill>(
+  skills: readonly T[],
   query: string,
   limit: number = MAX_SKILL_ITEMS,
-): ComposerSkill[] {
+): T[] {
   if (limit <= 0) return [];
   const needle = query.trim().toLowerCase();
   if (needle.length === 0) return skills.slice(0, limit);
-  const ranked: Array<{ skill: ComposerSkill; score: number; index: number }> = [];
+  const ranked: Array<{ skill: T; score: number; index: number }> = [];
   skills.forEach((skill, index) => {
     const score = skillScore(skill, needle);
     if (score !== null) ranked.push({ skill, score, index });
@@ -374,7 +382,7 @@ export function filterSkills(
 /** One selectable `@` popup row: a skill, a custom primary agent, a session or a workspace file. */
 export type MentionItem =
   | { kind: 'attachment'; choice: AttachmentChoice }
-  | { kind: 'skill'; skill: ComposerSkill }
+  | { kind: 'skill'; skill: MentionSkill }
   | { kind: 'agent'; agent: AgentOption }
   | { kind: 'session'; session: HomeSession }
   | { kind: 'file'; path: string };
@@ -448,7 +456,7 @@ export function filterAgents(
  */
 export function buildMentionItems(
   files: readonly string[],
-  skills: readonly ComposerSkill[],
+  skills: readonly MentionSkill[],
   sessions: readonly HomeSession[],
   query: string,
   limits: { skills?: number; sessions?: number; files?: number; agents?: number } = {},
@@ -531,7 +539,7 @@ export function groupMentionItems(items: readonly MentionItem[]): MentionGroup[]
  * original "No matching files" wording.
  */
 export function mentionEmptyLabel(
-  skills: readonly ComposerSkill[],
+  skills: readonly MentionSkill[],
   sessions: readonly HomeSession[] = [],
   agents: readonly AgentOption[] = [],
   hasAttachments = false,

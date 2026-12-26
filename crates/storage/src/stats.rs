@@ -11,7 +11,7 @@ use std::{
     },
 };
 
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{params, Connection};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -19,6 +19,7 @@ use crate::repository::StorageError;
 
 mod local;
 mod outcomes;
+mod snapshot;
 pub use local::SystemCalendar;
 pub use outcomes::{ToolCounts, ToolOutcomes};
 
@@ -268,16 +269,12 @@ fn read(
         local::check(from)?;
         local::check(to.saturating_sub(1).max(from))?;
     }
-    if !path.try_exists()? {
+    let Some((snapshot, mut db)) = snapshot::Snapshot::open(path)? else {
         if let Some(id) = root {
             return Err(StorageError::SessionNotFound(id));
         }
         return Ok(Stats::default());
-    }
-    let mut db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+    };
     scan.interrupt.set(db.get_interrupt_handle()).map_err(|_| {
         io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -286,6 +283,7 @@ fn read(
     })?;
     scan.check()?;
     let tx = db.transaction()?;
+    snapshot.verify(&tx)?;
     let session = root.map(|id| id.to_string());
     let params = params![workspace, from, to, session];
     // For a single family, SQLite may otherwise scan every message part
@@ -518,6 +516,7 @@ fn read(
     scan.check()?;
     outcomes::read(scan, &tx, window, scope, join, original, &mut stats)?;
     scan.check()?;
+    snapshot.verify(&tx)?;
     Ok(stats)
 }
 
@@ -526,6 +525,7 @@ mod tests {
     use super::*;
     use crate::repository::{NewSession, SqliteRepository};
     use opencode_core::{Message, MessagePart, Role};
+    use rusqlite::OpenFlags;
 
     #[test]
     fn checked_usage_excludes_ambiguous_steps_and_flags_unpriced_requests_before_grouping() {

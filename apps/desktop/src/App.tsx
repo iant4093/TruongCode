@@ -5690,6 +5690,7 @@ export function App() {
   // Keep the most recent successful read even if the older request finishes last.
   const promptReads = useRef({ requested: 0, delivered: 0 });
   const catalogRefresh = useRef<ReturnType<typeof mcpCatalogRefresh> | null>(null);
+  const [mcpSkillSignal, setMcpSkillSignal] = useState(0);
   useLayoutEffect(() => {
     const owner = state.composerOwner;
     let disposed = false;
@@ -5730,6 +5731,7 @@ export function App() {
   const mcpPromptBusyRef = useRef(false);
   async function refreshComposerMenu(force = false): Promise<void> {
     if (ref.current.phase !== 'ready') return;
+    if (force) setMcpSkillSignal(s => s + 1);
     const now = Date.now();
     if (!force && now - composerMenuAtRef.current < 1500) return;
     composerMenuAtRef.current = now;
@@ -7748,6 +7750,7 @@ export function App() {
   }
 
   function handleMcpAuthEvent(event: McpAuthChangedEvent): void {
+    setMcpSkillSignal(s => s + 1);
     applyMcpAuthRow(event.server, event.auth, event.auth_message);
     if (event.auth === 'authorized' || event.auth === 'error') {
       catalogRefresh.current?.reconnected();
@@ -7767,6 +7770,7 @@ export function App() {
 
   // --- T87: live MCP catalog changes ----------------------------------------
   function handleMcpCatalogEvent(event: McpCatalogChangedEvent): void {
+    setMcpSkillSignal(s => s + 1);
     catalogRefresh.current?.changed(event.change);
   }
 
@@ -23652,6 +23656,7 @@ export function App() {
               todoIndicator={todoIndicator}
               composeTarget={composeInput.target}
               ownsDictation={primaryAvailable ? ownsPrimaryPrompt : undefined}
+              mcpSkillSignal={primaryAvailable && !state.shellMode && isTauri() ? mcpSkillSignal : undefined}
               promptHistory={primaryAvailable ? promptHistory : undefined}
               sessionFindOpen={state.findOpen}
               sessionId={board.activeSessionId}

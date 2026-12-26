@@ -118,6 +118,7 @@ pub use draft_picks::DraftSelection;
 pub(crate) mod local_context;
 pub(crate) mod mcp_apps;
 pub(crate) mod mcp_import;
+pub(crate) mod mcp_mentions;
 pub(crate) mod mcp_skills;
 pub(crate) mod mention_context;
 pub(crate) mod model_setup;
@@ -769,6 +770,7 @@ struct Inner {
     settings_import: opencode_settings::Slot,
     mcp_import_review: Option<mcp_import::Review>,
     mcp_skill_reviews: BTreeMap<String, mcp_skills::Review>,
+    mcp_mention_review: Option<mcp_mentions::Review>,
     permission_review: Option<permission_settings::Review>,
     project_approvals: project_approvals::Slot,
     pending_import: Option<session_imports::Review>,
@@ -884,6 +886,7 @@ impl Inner {
     /// menu opens. Replacing a directory need not change its path.
     fn replace_runtime(&mut self, runtime: Arc<Runtime>) -> Option<Arc<Runtime>> {
         self.mcp_skill_reviews.clear();
+        self.mcp_mention_review = None;
         self.open_in_root = crate::file_identity::stamp(&runtime.workspace_root, true, true);
         self.runtime.replace(runtime)
     }
@@ -922,6 +925,7 @@ impl Inner {
             settings_import: Default::default(),
             mcp_import_review: None,
             mcp_skill_reviews: BTreeMap::new(),
+            mcp_mention_review: None,
             permission_review: None,
             project_approvals: Default::default(),
             pending_import: None,

@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { act, createElement, type ComponentProps } from 'react';
 import { createRoot } from 'react-dom/client';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as contract from '../contract';
 import { Composer } from '../components/Composer';
 import type { ComposerCommand } from '../contract';
 import { buildDesktopCommands } from '../lib/composer';
@@ -450,4 +451,211 @@ it('keeps an active-chat or ambiguous worker token literal and protects a pendin
   expect(host.querySelector('[role=option]')).toBeNull();
   expect(key('Enter', { ctrlKey: true })).toBe(true);
   unchanged();
+});
+
+describe('verified MCP skill mentions', () => {
+  const item = { server: 'docs', id: 'docs:release' };
+  const listing = { workspace_path: '/work', revision: SESSION_ID, items: [item] };
+  const options: Partial<Props> = {
+    value: 'Check @docs:', localContextEnabled: true, ownsDictation: () => true, mcpSkillSignal: 0,
+  };
+  const mock = () => vi.spyOn(contract, 'listMcpSkillMentions').mockResolvedValue(listing);
+  const settle = () => act(async () => {});
+  afterEach(() => vi.restoreAllMocks());
+
+  it.each(['Enter', 'Tab', 'click'])('rechecks visible metadata and inserts one literal token via %s', async action => {
+    const list = mock();
+    const { selected, key, unchanged, onChange, onSend, onQueue, onSteer, input } = mount(options);
+    await settle();
+    expect(list).toHaveBeenCalledExactlyOnceWith('/work');
+    const row = selected()!;
+    expect(row.dataset.skillScope).toBe('mcp');
+    expect(row.title).toContain('MCP skill from docs');
+    expect(row.querySelector('.composer-popup-badge')?.textContent).toBe('MCP');
+    expect(input.getAttribute('aria-activedescendant')).toBe(row.id);
+    expect(key('Enter', { isComposing: true })).toBe(false);
+    unchanged();
+    if (action === 'click') act(() => row.click());
+    else expect(key(action)).toBe(true);
+    expect(key('Enter', { repeat: true })).toBe(true);
+    await settle();
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(onChange).toHaveBeenCalledExactlyOnceWith('Check @docs:release ', {
+      draft: options.value, source: [], next: [],
+    });
+    expect(onSend).not.toHaveBeenCalled();
+    expect(onQueue).not.toHaveBeenCalled();
+    expect(onSteer).not.toHaveBeenCalled();
+  });
+
+  it.each(['reconnect', 'disabled', 'error', 'cross-project'])('drops stale %s choices without falling through', async reason => {
+    const list = mock();
+    const { selected, key, unchanged, host } = mount(options);
+    await settle();
+    if (reason === 'error') list.mockRejectedValueOnce(new Error('private'));
+    else list.mockResolvedValueOnce({ ...listing, ...(reason === 'reconnect' ? { revision: SESSION_ID_2 }
+      : reason === 'cross-project' ? { workspace_path: '/elsewhere' } : { revision: null, items: [] }) });
+    expect(selected()?.dataset.skillId).toBe(item.id);
+    key('Enter');
+    await settle();
+    expect(selected()).toBeNull();
+    expect(host.textContent).not.toContain('private');
+    expect(host.querySelector('[data-skill-scope="mcp"]')).toBeNull();
+    expect(key('Enter')).toBe(true);
+    expect(key('Tab')).toBe(true);
+    unchanged();
+  });
+
+  it.each(['caret', 'focus', 'agent', 'owner', 'model', 'catalog', 'revision', 'composing', 'menu'])(
+    'discards a late confirmation after a change in %s', async reason => {
+      let current = true;
+      const list = mock();
+      const { selected, key, refresh, unchanged, input } = mount({ ...options, ownsDictation: () => current });
+      await settle();
+      let resolve!: (value: typeof listing) => void;
+      list.mockReturnValueOnce(new Promise(done => { resolve = done; }));
+      expect(selected()?.dataset.skillId).toBe(item.id);
+      expect(key('Enter')).toBe(true);
+      expect(list).toHaveBeenCalledTimes(2);
+      if (reason === 'caret') input.setSelectionRange(0, 0);
+      if (reason === 'focus') act(() => input.blur());
+      if (reason === 'agent') refresh({ agent: 'observer' });
+      if (reason === 'owner') refresh({ fileMentionOwner: 'other' });
+      if (reason === 'model') refresh({ modelId: 'other' });
+      if (reason === 'catalog') refresh({ mcpSkillSignal: 1 });
+      if (reason === 'revision') current = false;
+      if (reason === 'composing') act(() => { input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
+      if (reason === 'menu') key('Escape');
+      await act(async () => resolve(listing));
+      unchanged();
+      expect(input.value).toBe(options.value);
+    });
+
+  it('prefers an exact local skill and never rechecks a local selection', async () => {
+    const list = mock();
+    const { host, selected, key, onChange } = mount({
+      ...options, skills: [{ id: item.id, name: 'Local', scope: 'project', path: 'SKILL.md', description: null }],
+    });
+    await settle();
+    expect(selected()?.dataset.skillScope).toBe('project');
+    expect(host.querySelector('[data-skill-scope="mcp"]')).toBeNull();
+    expect(key('Tab')).toBe(true);
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledExactlyOnceWith('Check @docs:release ');
+  });
+
+  it('retains no implicit activation when an event invalidates a highlighted skill', async () => {
+    const list = mock();
+    const { host, selected, key, refresh, unchanged } = mount(options);
+    await settle();
+    expect(selected()?.dataset.skillId).toBe(item.id);
+    list.mockResolvedValue({ ...listing, revision: SESSION_ID_2 });
+    refresh({ mcpSkillSignal: 1 });
+    await settle();
+    expect(selected()).toBeNull();
+    expect(host.textContent).toContain('Suggestions changed');
+    expect(key('Enter')).toBe(true);
+    unchanged();
+    key('ArrowDown');
+    expect(selected()?.dataset.skillId).toBe(item.id);
+  });
+
+  it('reserves legacy skill: aliases for matching local skills even across separate inventory refreshes', async () => {
+    mock().mockResolvedValue({ ...listing, items: [{ server: 'skill', id: 'skill:release' }] });
+    const { host, selected, key, onChange } = mount({
+      ...options, value: '@release', skills: [
+        { id: 'release', name: 'Local', scope: 'global', path: 'SKILL.md', description: null },
+      ],
+    });
+    await settle();
+    expect(host.querySelector('[data-skill-scope="mcp"]')).toBeNull();
+    expect(selected()?.dataset.skillScope).toBe('global');
+    expect(key('Enter')).toBe(true);
+    expect(onChange).toHaveBeenCalledExactlyOnceWith('@release ');
+  });
+
+  it('skips non-primary, unavailable and exact-session contexts', async () => {
+    const list = mock();
+    const { refresh, focusEnd, unchanged } = mount({ ...options, mcpSkillSignal: undefined });
+    refresh({ ...options, ownsDictation: undefined });
+    focusEnd();
+    refresh({ ...options, value: exactToken });
+    focusEnd();
+    await settle();
+    expect(list).not.toHaveBeenCalled();
+    unchanged();
+  });
+
+  it('prevents sending while loading and discards a late list from an earlier editor', async () => {
+    let resolve!: (value: typeof listing) => void;
+    const list = mock().mockReturnValueOnce(new Promise(done => { resolve = done; }));
+    const { host, key, unchanged, refresh, focusEnd, selected } = mount(options);
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(host.querySelector('.composer-popup')?.textContent).toContain('Checking available skills');
+    expect(key('Enter')).toBe(true);
+    expect(key('Tab')).toBe(true);
+    refresh({ sessionId: SESSION_ID_2, fileMentionOwner: 'other' });
+    expect(list).toHaveBeenCalledTimes(1);
+    list.mockResolvedValue({ ...listing, revision: SESSION_ID_2, items: [{ ...item, id: 'docs:other' }] });
+    focusEnd();
+    await settle();
+    expect(selected()?.dataset.skillId).toBe('docs:other');
+    await act(async () => resolve(listing));
+    expect(selected()?.dataset.skillId).toBe('docs:other');
+    expect(host.querySelector('[data-skill-id="docs:release"]')).toBeNull();
+    unchanged();
+  });
+
+  it('only reopens remote suggestions after a paired caret movement in the active editor', async () => {
+    const list = mock();
+    const prefix = 'Check @docs:rel';
+    const { field, key, selected, onChange, unchanged, refresh } = mount({ ...options, value: prefix + ' next' });
+    function release() {
+      act(() => {
+        field().setSelectionRange(prefix.length, prefix.length);
+        field().dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowLeft', bubbles: true }));
+      });
+    }
+    release();
+    key('ArrowLeft', { isComposing: true });
+    release();
+    expect(list).not.toHaveBeenCalled();
+    key('ArrowLeft');
+    refresh({ sessionId: SESSION_ID_2 });
+    act(() => field().focus());
+    release();
+    expect(list).not.toHaveBeenCalled();
+    unchanged();
+    act(() => field().setSelectionRange(prefix.length + 1, prefix.length + 1));
+    key('ArrowLeft');
+    release();
+    await settle();
+    expect(list).toHaveBeenCalledExactlyOnceWith('/work');
+    expect(selected()?.dataset.skillId).toBe('docs:release');
+    key('ArrowDown');
+    act(() => { field().dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowDown', bubbles: true })); });
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(key('Enter')).toBe(true);
+    await settle();
+    expect(onChange.mock.calls[0][0]).toBe('Check @docs:release  next');
+  });
+});
+
+it.each(['focus', 'caret', 'locked', 'owner'])('never replaces a stale local mention after a change in %s', reason => {
+  let owns = true;
+  const { key, input, unchanged, refresh, selected } = mount({ value: 'Look @al', ownsDictation: () => owns });
+  expect(selected()?.dataset.mentionKind).toBe('file');
+  const other = document.createElement('button');
+  document.body.appendChild(other);
+  try {
+    if (reason === 'focus') act(() => other.focus());
+    if (reason === 'caret') input.setSelectionRange(0, 0);
+    if (reason === 'locked') refresh({ locked: true });
+    if (reason === 'owner') owns = false;
+    key('Enter');
+    unchanged();
+    expect(input.value).toBe('Look @al');
+  } finally {
+    other.remove();
+  }
 });

@@ -1,5 +1,7 @@
 use super::*;
 
+mod mcp;
+
 const MANUAL: &str =
     "---\ndescription: Édition 東京\ndisable-model-invocation: true\n---\nPRIVATE_BODY";
 

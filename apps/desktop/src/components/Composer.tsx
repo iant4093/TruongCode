@@ -182,6 +182,7 @@ import {
 } from '../lib/composer';
 import { reviewedChoiceIndex, type PopupItem } from '../lib/composerChoice';
 import { composerFileQuery, composerOpenFiles, composerSample, useComposerFiles } from '../lib/composerFiles';
+import { useMcpSkillMentions } from '../lib/mcpSkillMentions';
 import type { FileTabs } from '../lib/fileTabs';
 import { agentDisplayName, agentModelBadge } from '../lib/agents';
 import {
@@ -359,6 +360,7 @@ function ComposerImpl({
   viewport,
   composeTarget,
   ownsDictation,
+  mcpSkillSignal,
   sessionId,
   value,
   onChange,
@@ -482,6 +484,8 @@ function ComposerImpl({
   composeTarget?: Ref<ComposeTarget>;
   /** Issued only to a primary prompt. Changes on every owner or input revision. */
   ownsDictation?: () => boolean;
+  /** Only main, active chat editors may request the native MCP listing. */
+  mcpSkillSignal?: number;
   onChange: (next: string, media?: MediaChange, directory?: DirectoryEdit) => void;
   busy: boolean;
   cancelling: boolean;
@@ -728,8 +732,11 @@ function ComposerImpl({
     value: string; start: number; end: number; direction?: MediaSelection['direction'];
   } | null>(null);
   const pathEnter = useRef(false);
+  const mentionMove = useRef<{
+    key: string; field: HTMLTextAreaElement; owner: object; start: number; end: number;
+  } | null>(null);
   const mediaEdit = useRef<{
-    operation: MediaEdit; before: MediaSelection; applied: boolean; kind: 'native' | 'path';
+    operation: MediaEdit; before: MediaSelection; applied: boolean; plain: boolean; kind: 'native' | 'path' | 'fallback';
   } | null>(null);
   const [attachmentHistory] = useState(() => new AttachmentHistory());
   const restoreSelection = useRef<{
@@ -1051,7 +1058,7 @@ function ComposerImpl({
   // Only mention-safe skill ids (no whitespace, no leading `@`) can be inserted
   // as one `@<id>` token; others stay available to the model via the prompt
   // listing + `skill` tool but are not offered as mention rows.
-  const mentionSkills = useMemo(
+  const localSkills = useMemo(
     () => skills.filter((skill) => isMentionableSkillId(skill.id)),
     [skills],
   );
@@ -1074,12 +1081,24 @@ function ComposerImpl({
   // files remain plain mentions and never expose the read action.
   const hash = mentioning ? trigger.query.indexOf('#') : -1;
   const literal = mentioning && hash >= 0 && filterWorkspaceFiles(sample, trigger.query).some(path => path.includes('#'));
+  // App supplies the same live draft revision guard for dictation.
+  const currentPrompt = localContextEnabled && !local && !editingComment && !dictation.recording &&
+    !attachmentBusy && !plusBusy && !preview && !plusOpen && !agentOpen && !accessOpen
+    ? ownsDictation : undefined;
+  const mcpSkills = useMcpSkillMentions({
+    field: textareaRef, workspace: workspacePath, owner: searchOwner, value, caret, agent, model: modelId,
+    current: currentPrompt, signal: mcpSkillSignal,
+    start: mentioning && !exactSession && !agentPending && !modelBusy && !modePending && !modelPickerOpen
+      ? trigger.start : undefined,
+  });
+  const mentionSkills = useMemo(() => {
+    if (!mcpSkills.rows.length) return localSkills;
+    const ids = new Set(localSkills.map(skill => skill.id));
+    return [...localSkills, ...mcpSkills.rows.filter(skill => !ids.has(skill.id) &&
+      !(skill.server === 'skill' && ids.has(skill.id.slice('skill:'.length))))];
+  }, [localSkills, mcpSkills.rows]);
   const fileSearch = useComposerFiles({
-    field: textareaRef, workspace: workspacePath, owner: searchOwner,
-    // App supplies the same live draft revision guard for dictation.
-    current: localContextEnabled && !local && !editingComment && !dictation.recording &&
-      !attachmentBusy && !plusBusy && !preview && !plusOpen && !agentOpen && !accessOpen
-      ? ownsDictation : undefined,
+    field: textareaRef, workspace: workspacePath, owner: searchOwner, current: currentPrompt,
     trigger: mentioning && !literal && !exactSession ? trigger : null,
   });
   // After success the fresh query replaces the small menu sample. A removed
@@ -1182,9 +1201,17 @@ function ComposerImpl({
     window.addEventListener('storage', check);
     return () => window.removeEventListener('storage', check);
   }, [exactSession, popupChoice, items, sessionMentionCurrent]);
+  // A catalog refresh must never turn Enter on a remote skill into a
+  // different completion or a send, even on the first highlighted row.
+  useLayoutEffect(() => {
+    const row = items[0];
+    if (!popupChoice && row?.kind === 'skill' && row.skill.scope === 'mcp') highlight(0);
+    if (changedChoice) mcpSkills.cancel();
+  }, [popupChoice, items, changedChoice]);
   function highlight(index: number) {
     const item = items[index];
     if (!trigger || !item || (popupChoice && active === index)) return;
+    mcpSkills.cancel();
     setPopupChoice({
       owner: pasteOwner, historySignal, value, item,
       kind: trigger.kind, start: trigger.start, end: trigger.end,
@@ -1196,8 +1223,10 @@ function ComposerImpl({
     trigger.query.length <= 528 && !workspaceMention(trigger.query) &&
     !!composerFileQuery(workspacePath, trigger.query.slice(0, hash));
   const missingSession = !!exactSession && !items.length;
-  const unresolvedMention = missingSession || invalidRange || (!items.length && fileSearch.incomplete);
-  const mentionEmpty = !missingSession && !invalidRange && !changedChoice && !fileSearch.hint && mentioning && items.length === 0;
+  const unresolvedMention = missingSession || invalidRange || (!items.length && (fileSearch.incomplete || mcpSkills.loading));
+  const checkingSkills = mcpSkills.loading && items.length === 0;
+  const mentionEmpty = !missingSession && !invalidRange && !changedChoice && !fileSearch.hint &&
+    !checkingSkills && mentioning && items.length === 0;
   const popupOpen = trigger !== null && (items.length > 0 || mentioning || changedChoice);
   const choice = items[active];
   const reviewPath = choice?.kind === 'file' && !choice.path.includes('#') && fileSearch.review &&
@@ -1211,7 +1240,8 @@ function ComposerImpl({
     ? items.length ? 'Suggestions changed. Choose again or press Esc to dismiss.'
       : 'Suggestion unavailable. Edit the prompt or press Esc to dismiss.'
     : missingSession ? 'Session unavailable. Press Esc to keep the token as text.'
-    : invalidRange ? 'Use #7, #7-12 or #7- for up to 200 lines. Press Esc to keep plain text.' : fileSearch.hint;
+    : invalidRange ? 'Use #7, #7-12 or #7- for up to 200 lines. Press Esc to keep plain text.'
+    : fileSearch.hint ?? (checkingSkills ? 'Checking available skills…' : null);
   const [historySearch, setHistorySearch] = useState<{
     source: PromptHistorySource; entries: string[]; signal: number;
   } | null>(null);
@@ -1470,26 +1500,33 @@ function ComposerImpl({
     if (value !== edit.value && historyCursor === null) {
       attachmentHistory.record(
         { text: value, files: attachments, selection: current.before },
-        { text: edit.value, files: edit.attachments, selection: { ...edit.selection, direction: current.before.direction } },
+        { text: edit.value, files: current.plain ? attachments : edit.attachments,
+          selection: { ...edit.selection, direction: current.before.direction } },
         current.kind,
       );
     } else attachmentHistory.clear();
-    onChange(edit.value, { draft: value, source: attachments, next: edit.attachments });
+    if (current.plain) onChange(edit.value);
+    else onChange(edit.value, { draft: value, source: attachments, next: edit.attachments });
   }
 
   // Make the replacement a single native undo step even for several removed
   // occurrences. Publish the ranges together with the controlled input event.
-  function applyMediaEdit(field: HTMLTextAreaElement, edit: MediaEdit, kind: 'native' | 'path' = 'native') {
+  function applyMediaEdit(field: HTMLTextAreaElement, edit: MediaEdit, kind: 'native' | 'path' | 'mention' = 'native',
+    plain = false) {
     const direction = field.selectionDirection;
     setDismissed(true);
     mediaEdit.current = {
-      operation: edit, applied: false, kind,
+      operation: edit, applied: false, kind: kind === 'mention' ? 'path' : kind,
+      plain,
       before: { start: field.selectionStart, end: field.selectionEnd, direction },
     };
     beforeInput.current = null;
     try {
       if (edit.value !== value) {
-        if (edit.text) insertFieldText(field, edit.replace, edit.text);
+        if (edit.text) insertFieldText(field, edit.replace, edit.text, () => {
+          const pending = mediaEdit.current;
+          if (kind === 'mention' && pending && !pending.applied) pending.kind = 'fallback';
+        });
         else deleteFieldRange(field, edit.replace);
       }
       // No input event when the user explicitly links an identical token.
@@ -1499,7 +1536,7 @@ function ComposerImpl({
     }
     if (!field.isConnected || field.value !== edit.value) return;
     field.focus({ preventScroll: true });
-    pathEnter.current = kind === 'path';
+    pathEnter.current = kind !== 'native';
     field.setSelectionRange(edit.selection.start, edit.selection.end, direction);
     setCaret(edit.selection.start);
     resize();
@@ -1595,18 +1632,25 @@ function ComposerImpl({
         : item.kind === 'session'
           ? (sessionMentionTarget(item.session.id) ?? item.session.id)
           : workspaceMentionLabel(item.path, item.path.includes('#') ? null : fileSearch.lines);
+    // Use the same native replacement as Quick Open. Replacing a controlled
+    // textarea value directly loses Undo and can duplicate text on Redo.
+    const doc = field.ownerDocument;
+    if (!editablePrompt(field) || !field.isConnected || field.dataset.composing ||
+        field.closest('[inert], [hidden]') || doc.hidden || (ownsDictation && !ownsDictation()) ||
+        (doc.activeElement === field ? field.selectionEnd !== trigger.end : doc.activeElement !== doc.body)) return;
     const inserted = applyMention(value, trigger, token);
-    pendingCaret.current = inserted.caret;
-    setDismissed(false);
-    setCaret(inserted.caret);
-    editPrompt(inserted.value, trigger);
-    queueMicrotask(() => {
-      const textarea = textareaRef.current;
-      if (!editablePrompt(textarea)) return;
-      textarea.focus();
-      const position = Math.min(inserted.caret, textarea.value.length);
-      textarea.setSelectionRange(position, position);
-    });
+    const replace = { start: trigger.start, end: trigger.end };
+    const remote = item.kind === 'skill' && item.skill.scope === 'mcp' ? item.skill : null;
+    const insert = () => applyMediaEdit(field, {
+      replace, value: inserted.value, text: inserted.value.slice(trigger.start, inserted.caret),
+      attachments: moveAttachmentMarks(attachments, value, inserted.value, replace),
+      selection: { start: inserted.caret, end: inserted.caret },
+    }, 'mention', !remote && !hasMarks);
+    if (remote) {
+      void mcpSkills.confirm(remote, insert, () => setPopupChoice({
+        owner: pasteOwner, historySignal, value, item: null, kind: trigger.kind, ...replace,
+      }));
+    } else insert();
   }
 
   // --- "+" menu (T6.2 / T34): Commands / Context / Attach file / image -----
@@ -2789,14 +2833,15 @@ function ComposerImpl({
           data-skill-id={item.skill.id}
           data-skill-scope={item.skill.scope}
           className={`composer-popup-row composer-popup-skill${selected ? ' is-active' : ''}`}
-          title={`${item.skill.name} · ${item.skill.scope === 'project' ? 'project' : 'global'} skill — inserts @${item.skill.id}`}
+          title={item.skill.scope === 'mcp' ? `MCP skill from ${item.skill.server} — inserts @${item.skill.id}`
+            : `${item.skill.name} · ${item.skill.scope === 'project' ? 'project' : 'global'} skill — inserts @${item.skill.id}`}
         >
           <Sparkles size={13} className="composer-popup-icon" aria-hidden="true" />
           <span className="composer-popup-name mono">@{item.skill.id}</span>
-          <span className="composer-popup-badge">Skill</span>
-          {item.skill.description && (
-            <span className="composer-popup-description">{item.skill.description}</span>
-          )}
+          <span className="composer-popup-badge">{item.skill.scope === 'mcp' ? 'MCP' : 'Skill'}</span>
+          {item.skill.scope === 'mcp'
+            ? <span className="composer-popup-description">{item.skill.server}</span>
+            : item.skill.description && <span className="composer-popup-description">{item.skill.description}</span>}
         </div>
       );
     }
@@ -3304,15 +3349,17 @@ function ComposerImpl({
           autoCorrect={local ? 'off' : undefined}
           value={value}
           data-composing={composing || undefined}
-          onCompositionStart={() => setComposing(true)}
+          onCompositionStart={() => { mentionMove.current = null; setComposing(true); }}
           onCompositionEnd={() => {
             // A cancelled composition may restore the same text at a
             // different caret, without a final change or select event.
             syncCaret();
             fileSearch.arm('composition');
+            mcpSkills.arm();
             setComposing(false);
           }}
           onInput={(event) => {
+            mentionMove.current = null;
             // Replacing a selection with identical clipboard text generates
             // an input event, but React may suppress the unchanged onChange.
             if (locked || mediaEdit.current || event.currentTarget.value !== value) return;
@@ -3351,6 +3398,9 @@ function ComposerImpl({
             };
             if (undo || redo) fileSearch.clear();
             else fileSearch.arm(edit);
+            if (!inputType || inputType === 'insertText' || inputType === 'insertFromComposition' ||
+                inputType.startsWith('deleteContent')) mcpSkills.arm();
+            else mcpSkills.clear();
             setDismissed(undo || redo);
             setCaret(textarea.selectionStart);
             if (undo || redo) {
@@ -3359,15 +3409,42 @@ function ComposerImpl({
             }
             editPrompt(textarea.value, before?.value === value ? before : undefined, textarea.selectionStart, edit);
           }}
-          onKeyDown={handleKeydown}
-          onKeyUp={event => { if (event.key === 'Enter') pathEnter.current = false; }}
+          onKeyDown={event => {
+            handleKeydown(event);
+            const field = event.currentTarget;
+            if (mcpSkillSignal !== undefined && !event.defaultPrevented && !locked && !composing &&
+                !event.nativeEvent.isComposing && event.keyCode !== 229 && !event.getModifierState('AltGraph') &&
+                !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey &&
+                ['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key) && currentPrompt?.()) {
+              if (!event.repeat || mentionMove.current?.key !== event.key) mentionMove.current = {
+                field, key: event.key, owner: searchOwner, start: field.selectionStart, end: field.selectionEnd,
+              };
+            } else mentionMove.current = null;
+          }}
+          onKeyUp={event => {
+            if (event.key === 'Enter') pathEnter.current = false;
+            // A deliberate caret move can reopen a token before an untouched
+            // suffix. Programmatic selection restores must not request rows.
+            const move = mentionMove.current;
+            mentionMove.current = null;
+            const field = event.currentTarget;
+            if (move && move.key === event.key && move.field === field && move.owner === searchOwner &&
+                !composing && !event.nativeEvent.isComposing && event.keyCode !== 229 && currentPrompt?.() &&
+                (move.start !== field.selectionStart || move.end !== field.selectionEnd)) {
+              syncCaret();
+              mcpSkills.arm();
+            }
+          }}
           onSelect={syncCaret}
           onClick={() => {
             syncCaret();
             fileSearch.arm();
+            mcpSkills.arm();
           }}
           onBlur={event => {
             pathEnter.current = false;
+            mentionMove.current = null;
+            mcpSkills.clear();
             if (!reviewButton.current || event.relatedTarget !== reviewButton.current) fileSearch.clear();
           }}
           disabled={locked && !keepFocusWhileLocked}

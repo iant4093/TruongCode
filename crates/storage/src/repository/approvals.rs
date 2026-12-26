@@ -8,7 +8,7 @@ use opencode_core::permission::engine::is_paid_classification;
 use rusqlite::{OptionalExtension, TransactionBehavior};
 use std::collections::BTreeMap;
 
-mod readonly;
+pub(crate) mod readonly;
 pub use readonly::ReadOnlyApprovals;
 
 /// Private snapshot of one project's approvals. Only the aggregate group

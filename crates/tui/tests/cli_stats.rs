@@ -1354,3 +1354,87 @@ fn stats_copies_never_repeat_original_activity_and_real_new_steps_still_count() 
     assert!(output.contains("Recorded cost · $0.250000"));
     assert!(!output.contains("private") && !output.contains(&fork.session.id.to_string()));
 }
+
+#[test]
+fn utc_and_local_reports_leave_quiet_databases_untouched_and_include_live_wal() {
+    let lab = Lab::new();
+    let db = database_path(&lab.paths);
+    let repo = SqliteRepository::open(&db).unwrap();
+    let workspace = normalize_path(&lab.paths.workspace_root);
+    let session = repo
+        .create_session(&NewSession::new(&workspace, "base"))
+        .unwrap();
+    let id = session.id.to_string();
+    let append = || {
+        repo.append_message(&Message::new(
+            session.id,
+            Role::Assistant,
+            vec![MessagePart::step_meta("base", 10, 5, 0, 0, 0.125)],
+            now_millis() - 100,
+        ))
+        .unwrap()
+    };
+    let check = |n: u64| {
+        for options in [&[][..], &["--local-time"][..]] {
+            let report = lab.json(options);
+            assert_eq!(report["assistant_messages"], n);
+            assert_eq!(report["usage"]["steps"], n);
+            let checked =
+                lab.json(&[options, &["--session", &id, "--token-target", "123"]].concat());
+            assert_eq!(checked["assistant_messages"], n);
+            assert_eq!(checked["usage"]["steps"], n);
+        }
+        assert!(!lab.root.path().join("state").exists());
+        assert!(!lab.root.path().join("cfg").exists());
+    };
+    append();
+    check(1);
+    append();
+    check(2);
+    drop(repo);
+    let directory = db.parent().unwrap();
+    let assert_quiet = || {
+        let before = std::fs::read(&db).unwrap();
+        assert_eq!(std::fs::read_dir(directory).unwrap().count(), 1);
+        check(2);
+        assert_eq!(std::fs::read_dir(directory).unwrap().count(), 1);
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+    };
+    assert_quiet();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o555)).unwrap();
+        assert_quiet();
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+}
+
+#[test]
+fn stats_never_rebuilds_missing_sidecars_or_reports_stale_totals() {
+    for suffix in ["-shm", "-wal", "-journal"] {
+        let lab = Lab::new();
+        lab.seed();
+        let db = database_path(&lab.paths);
+        let mut name = db.as_os_str().to_owned();
+        name.push(suffix);
+        let companion = std::path::PathBuf::from(name);
+        std::fs::write(&companion, b"unverified").unwrap();
+        let before = std::fs::read(&db).unwrap();
+        for options in [&["--json"][..], &["--local-time"][..]] {
+            let result = lab.run(options);
+            assert!(!result.status.success() && result.stdout.is_empty());
+            let err = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                err.contains("usage database") && !err.contains("unverified"),
+                "{err}"
+            );
+            assert_eq!(std::fs::read_dir(db.parent().unwrap()).unwrap().count(), 2);
+            assert_eq!(std::fs::read(&db).unwrap(), before);
+            assert_eq!(std::fs::read(&companion).unwrap(), b"unverified");
+            assert!(!lab.root.path().join("state").exists());
+        }
+    }
+}

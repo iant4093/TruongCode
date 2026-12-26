@@ -2195,3 +2195,48 @@ it('discards an early creation after a rejected first send and retries with the 
   expect(count()).toBe(1);
   expect(JSON.stringify(localStorage)).not.toMatch(/Retry follow-up|Private fixture only/);
 });
+
+it.each(['Enter', 'Tab', 'click'])('undoes and redoes a local skill before a linked upload via %s without native commands', async action => {
+  const original = bridge.invoke;
+  bridge.invoke = async (name, args) => {
+    if (name === 'get_composer_menu') return { files: [], commands, mcp_prompts: [], skills: [{
+      id: 'release', name: 'Release', scope: 'project', path: 'SKILL.md', description: null,
+    }] };
+    return original(name, args);
+  };
+  await mount();
+  await attach('paste');
+  await type('Use @rel for now');
+  await selectRange('Use @rel for '.length);
+  await click('[aria-label="Mention @fixture.pdf"]');
+  expect(input().value).toBe('Use @rel for @fixture.pdf now');
+  // Start a fresh, explicit edit before the linked attachment.
+  await type('Use @re for @fixture.pdf now');
+  await selectRange('Use @re'.length);
+  await click('.composer-input');
+  const selection = () => [input().selectionStart, input().selectionEnd];
+  const before = input().value;
+  const after = 'Use @release  for @fixture.pdf now';
+  const row = '[data-skill-id="release"]';
+  // "re" also matches fixture.pdf. Move past the attachment result.
+  expect(mentionRows()[0]?.getAttribute('aria-selected')).toBe('true');
+  await press('ArrowDown');
+  expect(container.querySelector(row)?.getAttribute('aria-selected')).toBe('true');
+  await press('Enter', true);
+  expect(input().value).toBe(before);
+  if (action === 'click') await click(row);
+  else await press(action);
+  expect(input().value).toBe(after);
+  expect(selection()).toEqual([13, 13]);
+  expect(document.activeElement).toBe(input());
+  expect(await mediaKey('z')).toBe(true);
+  expect(input().value).toBe(before);
+  expect(selection()).toEqual([7, 7]);
+  expect(await mediaKey('z', { shiftKey: true })).toBe(true);
+  expect(input().value).toBe(after);
+  expect(selection()).toEqual([13, 13]);
+  expect(count()).toBe(1);
+  await click('[aria-label="Remove fixture.pdf"]');
+  expect(input().value).toBe('Use @release  for now');
+  expect(sent).toEqual([]);
+});
