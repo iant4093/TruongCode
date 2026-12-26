@@ -475,11 +475,11 @@ impl Host {
                 let (identity, image) = match source {
                     MotionSource::SavedVideo(proof) => {
                         let data = repo
-                            .visible_recording(&workspace, session, parent, &proof)
+                            .visible_recording_bytes(&workspace, session, parent, &proof)
                             .ok()
                             .flatten()
                             .ok_or("Video unavailable")?;
-                        return thumbnail::animation::video::decode(item.mime, &data, current);
+                        return thumbnail::animation::video::decode_bytes(item.mime, data, current);
                     }
                     MotionSource::Video(data) => {
                         return thumbnail::animation::video::decode(item.mime, &data, current)

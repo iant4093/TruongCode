@@ -15459,6 +15459,9 @@ export function App() {
     const cur = ref.current;
     const path = cur.fileViewerPath;
     if (!cur.fileViewerOpen || path.length === 0) return null;
+    // This read starts after every currently queued event. Retire only
+    // the viewer debounce. A later change still invalidates the new token.
+    watchSchedulerRef.current?.cancelViewer();
     const diagnosticWorkspace = cur.fileViewerDiagnosticWorkspace;
     const token = ++fileViewerRequestRef.current;
     // Check on completion. A user can start or cancel an edit during the

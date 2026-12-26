@@ -8,13 +8,14 @@ import { attachmentPrompt } from '../lib/attachmentMentions';
 import { mediaConflict, mediaLabel, mediaSearchTerms, stagedMedia } from '../lib/inputMedia';
 import { buildTurnsFromMessages, requestAttachments, type TurnRequest } from '../lib/ledger';
 import { canReadTextDrop } from '../lib/localContext';
+import { matchModels } from '../lib/modelSearch';
 import { matchesPendingContext, trackPendingContext } from '../lib/localContextHistory';
 import {
   attachmentDigest, MAX_RECORDING_BYTES, readRecordingFile, recordingBytes, recordingName,
-  recordingProofs, RECORDING_ERRORS, type RecordingMime,
+  recordingProofs, RECORDING_ERRORS, RECORDING_EXTENSIONS, type RecordingMime,
 } from '../lib/recordings';
 import { draftTarget, recoverRequest } from '../lib/requestDraft';
-import { session, SESSION_ID, SESSION_ID_2, userMessage } from './fixtures';
+import { model, session, SESSION_ID, SESSION_ID_2, userMessage } from './fixtures';
 
 const audio: ReadRecordingAttachment = {
   media_type: 'audio/mpeg', name: 'recording.mp3', size: 6, data: btoa('\xff\xfb\x90\x00\x01\x02'),
@@ -89,6 +90,37 @@ it('enforces canonical base64, recording limits and aggregate message capacity b
   expect(stageAttachments(at, [audio], id).attachments).toHaveLength(3);
   expect(stageAttachments([at[0], pdf(rest / 2 + 1)], [audio], id).attachments).toHaveLength(2);
   expect(stageAttachments(Array(8).fill(pdf(1)), [audio], id).attachments).toHaveLength(8);
+});
+
+it('offers M4V in the picker and requires the native check before staging an MP4 video drop', async () => {
+  expect(RECORDING_EXTENSIONS).toContain('m4v');
+  const data = 'AAAAEGZ0eXBNNFYgAAAAAAAAACxtb292AAAAJHRyYWsAAAAcbWRpYQAAABRoZGxyAAAAAAAAAAB2aWRlAAAACW1kYXR4';
+  const file = new File([Uint8Array.from(atob(data), byte => byte.charCodeAt(0))], '夏.m4V', { type: 'video/x-m4v' });
+  const inspect = vi.fn(async () => ({ media_type: clip.media_type, name: file.name, size: file.size }));
+  expect(canReadTextDrop(file)).toBe(false);
+  expect(clipboardAttachmentFiles({ files: [file] })).toEqual([]);
+  expect(await readRecordingFile(file)).toBe(RECORDING_ERRORS.native);
+  const stage = await stageAttachmentFiles([], [file], id, true, inspect);
+  expect(inspect).toHaveBeenCalledExactlyOnceWith(file.name, data);
+  expect(stage.errors).toEqual([]);
+  expect(attachmentInputs(stage.attachments)).toEqual([{ media_type: 'video/mp4', name: file.name, data }]);
+  for (const media_type of ['audio/mp4', 'video/quicktime'] as const) {
+    const wrong = { data, size: file.size, media_type, name: file.name };
+    expect(await readRecordingFile(file, async () => wrong)).toBe(RECORDING_ERRORS.invalid);
+    expect(stageAttachments([], [wrong], id).attachments).toHaveLength(0);
+  }
+  expect(await readRecordingFile(new File(['sample'], 'demo.m4v.cmd'), inspect)).toBe(RECORDING_ERRORS.type);
+});
+
+it('treats recording suffixes as formats without requiring a model version or short model ID', () => {
+  const audioOnly = model({ id: 'listener', input_media: { recordings: 'audio' } });
+  const video = model({ id: 'watcher', input_media: { recordings: 'audio_video' } });
+  const text = model({ id: 'text-4', input_media: {} });
+  const find = (term: string) => matchModels([audioOnly, video, text], term).matches;
+  for (const query of ['.M4V', 'mp4', 'video m4v']) expect(find(query)).toEqual([video]);
+  for (const query of ['mp3', 'm4a']) expect(find(query)).toEqual([audioOnly, video]);
+  expect(find('4')).toEqual([text]);
+  expect(find('4v')).toEqual([]);
 });
 
 it('checks explicit dropped bytes locally, handles audio-only WebM and keeps clipboard and stale reads private', async () => {

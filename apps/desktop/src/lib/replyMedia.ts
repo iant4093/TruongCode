@@ -8,7 +8,8 @@ import { windowVisible } from './visibility';
 
 const formats = new Map<string, RecordingMime>([
   ['wav', 'audio/wav'], ['mp3', 'audio/mpeg'], ['m4a', 'audio/mp4'], ['ogg', 'audio/ogg'],
-  ['flac', 'audio/flac'], ['mp4', 'video/mp4'], ['webm', 'video/webm'], ['mov', 'video/quicktime'],
+  ['flac', 'audio/flac'], ['mp4', 'video/mp4'], ['m4v', 'video/mp4'],
+  ['webm', 'video/webm'], ['mov', 'video/quicktime'],
 ]);
 const maxRows = 8;
 

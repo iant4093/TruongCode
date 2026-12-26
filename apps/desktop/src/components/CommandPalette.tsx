@@ -18,6 +18,8 @@ import {
   ArrowLeft,
   ArrowLeftRight,
   Bot,
+  Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Clock3,
@@ -73,11 +75,13 @@ import {
   Zap,
 } from 'lucide-react';
 import { focusFilterField } from '../lib/filterField';
-import { detectMacPlatform, type EffectiveKeymap } from '../lib/keymap';
+import { chordFromEvent, detectMacPlatform, resolveKeymapAction, type EffectiveKeymap } from '../lib/keymap';
 import { pickerAliases } from '../lib/pickerNavigation';
 import { useWorkspaceFileSearch } from '../lib/workspaceFileSearch';
 import type { HomeOverview, HomeSession, WorkspaceFileMatch } from '../contract';
 import { useProjectChats, type PaletteInventory, type ProjectDrill } from '../lib/paletteProject';
+import { projectChoices, projectInput, projectOptions, projectToken, type ProjectInput } from '../lib/quickProject';
+import type { SidebarProject } from '../lib/sidebarProjects';
 import { edgeScope, quickMessageKey, SCOPE_LABELS, type QuickScope } from '../lib/quickSwitch';
 import { useQuickMessages } from '../lib/quickSwitchMessages';
 import type { SearchTarget } from '../lib/search';
@@ -324,7 +328,10 @@ export function CommandPalette({
   const [drill, setDrill] = useState<ProjectDrill | null>(null);
   const [retry, setRetry] = useState(0);
   const [scope, setScope] = useState<QuickScope | null>(null);
-  const restore = useRef<ProjectDrill | null>(null);
+  const restore = useRef<ProjectInput | null>(null);
+  const [filter, setFilter] = useState<SidebarProject | null>(null);
+  const [pick, setPick] = useState<{ saved: ProjectInput; key: string | null } | null>(null);
+  const [caret, setCaret] = useState<number | null>(null);
   const composing = useRef(false);
   const [composingQuery, setComposingQuery] = useState(false);
   function setComposing(active: boolean) {
@@ -332,10 +339,11 @@ export function CommandPalette({
     setComposingQuery(active);
   }
   const returnedWithBackspace = useRef(false);
-  function setQuery(text: string) {
+  function setQuery(text: string, position: number | null = null) {
     changeText(text);
+    setCaret(position);
     setActiveKey(null);
-    if (scope === 'quick' && !text.trimStart().startsWith('>')) setScope(null);
+    if (!pick && scope === 'quick' && !text.trimStart().startsWith('>')) setScope(null);
   }
   const [now] = useState(() => Date.now());
   // T69 Files section: debounced host search, bounded and stale-guarded.
@@ -360,12 +368,21 @@ export function CommandPalette({
   const mac = pickerKeymap?.isMac ?? detectMacPlatform();
   const browseShortcut = mac ? '⌥ ↵' : 'Alt ↵';
   const switcher = mode === 'quick' && !drill;
-  const prefix = query.trimStart().startsWith('>');
+  const prefix = !pick && query.trimStart().startsWith('>');
   const selected: QuickScope = scope ?? (prefix && !drill ? 'commands' : 'quick');
   const commandsOnly = !drill && prefix && (mode === 'all' || (switcher && selected === 'commands'));
   const currentMode = mode === 'quick' ? selected : commandsOnly ? 'commands' : mode;
   const restoreChat = switcher && selected === 'archived';
-  const verifySelection = restoreChat || (switcher && selected === 'sessions');
+  const canFilter = switcher && selected !== 'commands' && selected !== 'projects';
+  const choices = useMemo(() => canFilter ? projectChoices(inventory, projects) : [], [canFilter, inventory, projects]);
+  const reserved = canFilter && /(?:^|\s)project:/i.test(query);
+  const inline = reserved && !pick ? projectToken(query, caret) : null;
+  const picker = pick || inline;
+  const needle = pick ? query : inline?.needle;
+  const options = useMemo(() => needle === undefined ? null : projectOptions(choices, needle), [choices, needle]);
+  const selectedProject = canFilter && !picker ? filter : null;
+  const project = drill ?? selectedProject;
+  const verifySelection = !project && !picker && (restoreChat || (switcher && selected === 'sessions'));
   const scoped = useQuickSwitchRows(verifySelection, restoreChat, restoreChat ? archived : sessions, inventory,
     projectBlocked || (restoreChat ? archiveBlocked : undefined));
 
@@ -375,26 +392,35 @@ export function CommandPalette({
     if (!input) return;
     const { selectionStart, selectionEnd, selectionDirection } = input;
     setScope(next === 'quick' && !prefix ? null : next);
+    if (pick) {
+      finishFilter(pick.saved, null);
+      return;
+    }
     setActiveKey(null);
     input.focus();
     input.setSelectionRange(selectionStart, selectionEnd, selectionDirection ?? undefined);
     document.getElementById(LISTBOX_ID)?.scrollTo?.(0, 0);
   }
   const canBrowse = !!inventory && !!onPickProjectChat && (currentMode === 'quick' || currentMode === 'projects');
-  const blocked = !!drill && (!canBrowse || !!projectBlocked ||
-    !projects?.some((project) => project.path === drill.path));
-  const chats = useProjectChats(inventory, drill, blocked, retry, query, pinnedIds);
-  const display = drill ? {
+  const blocked = !!project && (!!projectBlocked || (restoreChat && !!archiveBlocked) || (drill
+    ? !canBrowse || !projects?.some((item) => item.path === drill.path)
+    : !choices.some((item) => item.project.path === project.path && item.project.name === selectedProject?.name)));
+  const chats = useProjectChats(inventory, project, blocked, retry, query, pinnedIds,
+    selectedProject ? { archived: restoreChat, rows: restoreChat ? archived : sessions } : undefined);
+  const display = picker ? {
+    title: 'Filter by project', hint: 'Filter by project name or folder', empty: 'Type a folder path to distinguish projects.',
+  } : project ? {
     title: 'Project chats', hint: 'Search by chat title or ID', empty: 'Try another title or ID, or go back to projects.',
   } : MODES[currentMode];
-  const includeSettings = !drill && !!onOpenSetting && (currentMode === 'all' || currentMode === 'quick');
+  const globalQuery = !project && !picker && !reserved;
+  const includeSettings = globalQuery && !!onOpenSetting && (currentMode === 'all' || currentMode === 'quick');
   const hint = !includeSettings ? display.hint : currentMode === 'quick'
     ? 'Search projects, sessions, files and settings' : 'Search commands, files, sessions and settings';
   const trimmedQuery = commandsOnly ? query.trimStart().slice(1).trim() : query.trim();
-  const showQuickActions = switcher && selected === 'quick' && !!trimmedQuery;
-  const mention = parseSessionMention(trimmedQuery);
+  const showQuickActions = globalQuery && switcher && selected === 'quick' && !!trimmedQuery;
+  const mention = !picker && parseSessionMention(trimmedQuery);
   const fileTarget = fileQueryTarget(
-    !drill && !mention && (currentMode === 'all' || currentMode === 'quick') ? trimmedQuery : '',
+    globalQuery && !mention && (currentMode === 'all' || currentMode === 'quick') ? trimmedQuery : '',
   );
 
   const fileQuery = fileTarget.query;
@@ -431,7 +457,7 @@ export function CommandPalette({
   }, [fileQuery, watchTick, currentMode, workspacePath, scheduleFiles]);
 
   const results = useMemo(
-    () => chats.results ??
+    () => options ?? chats.results ??
       paletteResults(
         commands,
         verifySelection ? scoped.filtered : sessions,
@@ -441,7 +467,7 @@ export function CommandPalette({
         { mode: currentMode, projects, projectBlocked, archived: restoreChat ? scoped.filtered : archived,
           recentFiles, closedSearch, workers, workerBlocked, includeSettings, settingsBlocked, showLanguageServers, inventory, verifySelection, showQuickActions },
       ),
-    [chats.results, commands, sessions, pinnedIds, trimmedQuery, fileQuery, fileResults, currentMode, projects, projectBlocked,
+    [options, chats.results, commands, sessions, pinnedIds, trimmedQuery, fileQuery, fileResults, currentMode, projects, projectBlocked,
       archived, recentFiles, closedSearch, workers, workerBlocked, includeSettings, settingsBlocked, showLanguageServers, inventory,
       verifySelection, scoped.filtered, restoreChat, showQuickActions],
   );
@@ -461,6 +487,7 @@ export function CommandPalette({
     if (activeKey !== null) {
       return entries.findIndex((entry) => isPaletteEntrySelectable(entry) && selectionKey(entry) === activeKey);
     }
+    if (picker) return entries.length === 1 || !needle?.trim() ? 0 : -1;
     if (mention) {
       // Notes mentioning this token remain clickable and arrow-selectable.
       // Enter on a pasted ID can open only its exact visible chat.
@@ -475,7 +502,7 @@ export function CommandPalette({
     const first = firstSelectableIndex(entries);
     if (entries[first]?.kind === 'message' && filesLoading) return -1;
     return showQuickActions && entries[first]?.kind === 'command' ? -1 : first;
-  }, [entries, activeKey, checkingClosed, restoreChat, showQuickActions, filesLoading, mention]);
+  }, [entries, activeKey, checkingClosed, restoreChat, showQuickActions, filesLoading, mention, picker, needle]);
   const activeEntry = activeIndex >= 0 ? entries[activeIndex] : undefined;
   const activeOptionId = activeEntry ? optionDomId(paletteEntryKey(activeEntry)) : undefined;
 
@@ -484,7 +511,7 @@ export function CommandPalette({
   // Keep the selected chat's identity even if a refresh removes it. Never
   // transfer Enter to the next row until a fresh selection or query.
   useLayoutEffect(() => {
-    if (!activeKey && activeEntry && (drill || activeEntry.kind === 'message' ||
+    if (!activeKey && activeEntry && (project || activeEntry.kind === 'filter' || activeEntry.kind === 'message' ||
         (activeEntry.kind === 'session' && (activeEntry.reference || activeEntry.verified)))) {
       setActiveKey(selectionKey(activeEntry));
     }
@@ -493,7 +520,7 @@ export function CommandPalette({
     restore.current = null;
     inputRef.current?.focus();
     inputRef.current?.setSelectionRange(origin.start, origin.end, origin.direction);
-  }, [activeEntry, activeKey, drill]);
+  }, [activeEntry, activeKey, drill, project, query, pick]);
 
   function browse(entry: Extract<PaletteEntry, { kind: 'project' }>) {
     const input = inputRef.current;
@@ -514,18 +541,47 @@ export function CommandPalette({
     setDrill(null);
   }
 
+  function openFilter() {
+    const input = inputRef.current;
+    if (!canFilter || !input || pick || composing.current || input.value !== query) return;
+    const key = activeKey ?? (activeEntry && selectionKey(activeEntry)) ?? null;
+    setPick({ saved: inline?.saved ?? projectInput(input), key: inline ? null : key });
+    setQuery(inline?.needle ?? '');
+    input.focus();
+  }
+
+  function finishFilter(saved: ProjectInput, key: string | null) {
+    setPick(null);
+    restore.current = saved;
+    changeText(saved.query);
+    setCaret(saved.start === saved.end ? saved.start : null);
+    setActiveKey(key);
+    document.getElementById(LISTBOX_ID)?.scrollTo?.(0, 0);
+  }
+
+  function escape() {
+    if (picker) finishFilter(picker.saved, pick?.key ?? null);
+    else if (drill) goBack();
+    else onDismiss();
+  }
+
   // Browse and Back are real controls. Tab moves focus around the dialog,
   // including the clear / retry actions, with Escape available from each.
   function panelKey(event: ReactKeyboardEvent<HTMLDivElement>) {
     if (event.defaultPrevented || (!canBrowse && !drill && !switcher) || composing.current || event.nativeEvent.isComposing ||
-        event.keyCode === 229 || event.metaKey || event.ctrlKey || event.altKey) return;
+        event.keyCode === 229) return;
+    if (canFilter && (pickerKeymap ? resolveKeymapAction(event, pickerKeymap) === 'openProject'
+      : chordFromEvent(event, mac) === 'Mod+O')) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) openFilter();
+      return;
+    }
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
     if (event.key === 'Escape' && !event.shiftKey) {
       event.preventDefault();
       event.stopPropagation();
-      if (!event.repeat) {
-        if (drill) goBack();
-        else onDismiss();
-      }
+      if (!event.repeat) escape();
     } else if (event.key === 'Tab') {
       event.preventDefault();
       // Treat the tablist as one stop, even while an unselected tab has focus.
@@ -551,9 +607,16 @@ export function CommandPalette({
 
   function execute(entry: PaletteEntry | undefined) {
     if (composing.current || !entry || inputRef.current?.value !== query || !isPaletteEntrySelectable(entry)) return;
-    if (drill) {
+    if (entry.kind === 'filter') {
+      if (!picker || !entries.includes(entry)) return;
+      setFilter(entry.project);
+      finishFilter(picker.saved, null);
+      return;
+    }
+    if (project) {
       if (entry.kind === 'session' && entry.scoped && inventory?.source && !blocked && entries.includes(entry)) {
-        onPickProjectChat?.(entry.session, inventory.source);
+        if (restoreChat) onPickArchived?.(entry.session, inventory.source);
+        else onPickProjectChat?.(entry.session, inventory.source);
       }
       return;
     }
@@ -594,7 +657,7 @@ export function CommandPalette({
       event.stopPropagation();
       return;
     }
-    if (switcher && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
+    if (switcher && !picker && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
       if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.getModifierState('AltGraph')) return;
       const input = event.currentTarget;
       const next = edgeScope(selected, event.key, input, getComputedStyle(input).direction === 'rtl', event.repeat);
@@ -629,11 +692,15 @@ export function CommandPalette({
           return;
         }
         returnedWithBackspace.current = false;
-        if (modified || event.altKey || !drill || query.length > 0) return;
+        if (modified || event.altKey || !project || query.length > 0) return;
         event.preventDefault();
         if (!event.repeat) {
           returnedWithBackspace.current = true;
-          goBack();
+          if (drill) goBack();
+          else {
+            setFilter(null);
+            setActiveKey(null);
+          }
         }
         return;
       }
@@ -648,10 +715,7 @@ export function CommandPalette({
         if (modified || event.altKey) return;
         event.preventDefault();
         event.stopPropagation();
-        if (!event.repeat) {
-          if (drill) goBack();
-          else onDismiss();
-        }
+        if (!event.repeat) escape();
         return;
       }
       case 'Tab': {
@@ -667,11 +731,14 @@ export function CommandPalette({
   }
 
   const filtered = query.trim().length > 0;
+  const filterShortcut = !pickerKeymap || pickerKeymap.byChord['Mod+O'] === 'openProject'
+    ? (mac ? 'Meta+O' : 'Control+O') : null;
   // While the first file search is in flight an empty command/session list is
   // not "no matches" yet — the subtle Files loading row is shown instead.
   const nothing = entries.length === 0 && !checkingClosed && !(fileQuery && filesLoading) &&
     !messages.pending && !messages.failed;
   const headings: Record<PaletteGroup, string> = {
+    filter: 'Filter by project',
     message: 'Messages in this project',
     worker: 'Chat and workers',
     closed: 'Recently closed',
@@ -681,7 +748,7 @@ export function CommandPalette({
       currentMode === 'quick' || currentMode === 'projects' ? 'Actions' : 'Commands',
     project: currentMode === 'projects' || trimmedQuery ? 'Projects' : 'Recent projects',
     file: fileQuery ? 'Files' : 'Recent files',
-    session: drill ? (chats.truncated ? 'Most recent 200 chats' : 'Recent chats')
+    session: project && !restoreChat ? (chats.truncated ? 'Most recent 200 chats' : 'Recent chats')
       : restoreChat ? 'Choose a session to restore and open' : currentMode === 'archived' ? 'Archived sessions' : 'Recent sessions',
   };
 
@@ -697,10 +764,24 @@ export function CommandPalette({
       'aria-disabled': disabled || undefined,
       className: `palette-row palette-${entry.kind}-row${active ? ' is-active' : ''}${disabled ? ' is-disabled' : ''}`,
       onMouseMove: () => {
-        if (!disabled && !restoreChat && !mention && !(showQuickActions && entry.kind === 'command')) setActiveKey(selectionKey(entry));
+        if (!disabled && (!restoreChat || picker) && !mention && !(showQuickActions && entry.kind === 'command')) setActiveKey(selectionKey(entry));
       },
       onClick: () => execute(entry),
     };
+    if (entry.kind === 'filter') {
+      const { project: choice } = entry;
+      const current = filter?.path === choice?.path;
+      return (
+        <div key={key} {...common} title={choice?.path} data-path={choice?.path} aria-current={current || undefined}>
+          <span className="palette-row-icon" aria-hidden="true">
+            {choice ? <ProjectIcon path={choice.path} size={15} /> : <FolderSearch size={15} />}
+          </span>
+          <span className="palette-row-label">{choice?.name ?? 'All projects'}</span>
+          {choice && <span className="palette-row-description">{choice.path}</span>}
+          {current && <Check size={14} aria-hidden="true" />}
+        </div>
+      );
+    }
     if (entry.kind === 'command') {
       const { command } = entry;
       const Icon = COMMAND_ICONS[command.id];
@@ -845,7 +926,12 @@ export function CommandPalette({
         onMouseDown={(event) => event.stopPropagation()}
       >
         <div className="palette-search" onMouseDown={focusFilterField}>
-          {drill ? (
+          {pick ? (
+            <button type="button" className="palette-project-action" aria-label="Cancel project filter"
+              title="Cancel project filter (Esc)" onMouseDown={(event) => event.preventDefault()} onClick={escape}>
+              <ArrowLeft size={15} aria-hidden="true" /> Back
+            </button>
+          ) : drill ? (
             <button type="button" className="palette-project-action" title="Back to projects (Esc or Backspace in an empty search)"
               aria-label="Back to projects" onMouseDown={(event) => event.preventDefault()} onClick={goBack}>
               <ArrowLeft size={15} aria-hidden="true" /> Back
@@ -859,17 +945,21 @@ export function CommandPalette({
             role="combobox"
             aria-label={drill ? hint + ' in ' + drill.path : hint}
             aria-keyshortcuts={[
+              canFilter && !pick && filterShortcut,
               projectChoice && 'Alt+Enter',
               sections.length > 1 && 'Alt+ArrowUp Alt+ArrowDown',
               mac && sections.length > 1 && 'Meta+ArrowUp Meta+ArrowDown',
               entries.length > 0 && pickerAliases(pickerKeymap),
-              drill && !query && 'Backspace',
+              project && !query && 'Backspace',
             ].filter(Boolean).join(' ') || undefined}
             aria-description={[
-              switcher && SCOPE_LABELS[selected] + (restoreChat
+              picker && 'Choose a project to filter sessions. Escape returns to the previous search.',
+              switcher && !picker && SCOPE_LABELS[selected] + (restoreChat
                 ? '. Choose a session with the arrow keys. Enter restores and opens it.'
                 : '. Use Tab to change search scope.'),
-              switcher && selected === 'quick' && onOpenMessage && !projectBlocked &&
+              canFilter && !picker && 'Type project: to filter sessions by project.',
+              selectedProject && 'Filtering sessions in ' + selectedProject.path + '. Backspace in an empty search clears the filter.',
+              globalQuery && switcher && selected === 'quick' && onOpenMessage && !projectBlocked &&
                 'Type two or more characters to search saved messages in this project.',
               sections.length > 1 && (mac ? 'Option' : 'Alt') + ' and Up or Down jump between sections.',
               drill && 'Backspace in an empty search returns to projects.',
@@ -878,10 +968,18 @@ export function CommandPalette({
             aria-autocomplete="list"
             aria-controls={LISTBOX_ID}
             aria-activedescendant={activeOptionId}
-            placeholder={switcher && selected === 'quick' && onOpenMessage && !projectBlocked
+            placeholder={globalQuery && switcher && selected === 'quick' && onOpenMessage && !projectBlocked
               ? 'Search projects, sessions, messages, files and settings' : hint}
             value={query}
-            onChange={(event) => setQuery(event.target.value)}
+            onChange={({ currentTarget: input }) => setQuery(input.value,
+              input.selectionStart === input.selectionEnd ? input.selectionStart : null)}
+            onSelect={({ currentTarget: input }) => {
+              if (reserved && !pick && input.value === query) {
+                const position = input.selectionStart === input.selectionEnd ? input.selectionStart : null;
+                if (projectToken(query, position)?.saved.start !== inline?.saved.start) setActiveKey(null);
+                setCaret(position);
+              }
+            }}
             onKeyDown={handleInputKeydown}
             onCompositionStart={() => setComposing(true)}
             onCompositionEnd={() => setComposing(false)}
@@ -897,6 +995,17 @@ export function CommandPalette({
               title={`Browse chats in ${projectChoice.project.path} (Alt+Enter)`}
               onMouseDown={(event) => event.preventDefault()} onClick={() => browse(projectChoice)}>
               Browse chats <kbd aria-hidden="true">{browseShortcut}</kbd>
+            </button>
+          )}
+          {canFilter && !pick && (!!filter || choices.length > 1 || inline) && (
+            <button className="palette-project-action palette-project-filter" type="button"
+              aria-label={'Filter by project, ' + (filter?.name ?? 'All projects')}
+              aria-keyshortcuts={filterShortcut ?? undefined} aria-controls={LISTBOX_ID} aria-expanded={!!inline}
+              title={(filter?.path ?? 'Filter by project') + ' · Type project:'}
+              onMouseDown={(event) => event.preventDefault()} onClick={openFilter}>
+              <FolderSearch size={14} aria-hidden="true" />
+              <span>{filter?.name ?? 'All projects'}</span>
+              <ChevronDown size={12} aria-hidden="true" />
             </button>
           )}
           {filtered ? (
@@ -921,7 +1030,7 @@ export function CommandPalette({
         </div>
 
         {switcher && <QuickSwitchTabs selected={selected} choose={chooseScope} />}
-        {drill && <div className="palette-project-path" title={drill.path}>{drill.path}</div>}
+        {project && <div className="palette-project-path" title={project.path}>{project.path}</div>}
         <div className="palette-results" role={switcher ? 'tabpanel' : undefined}
           id={switcher ? QUICK_RESULTS : undefined} aria-labelledby={switcher ? quickScopeId(selected) : undefined}>
         <div
@@ -933,13 +1042,13 @@ export function CommandPalette({
           {checkingClosed && <div className="palette-files-status" role="status">Checking closed tabs…</div>}
           {scoped.status ? (
             <div className="palette-empty" role="status"><p className="palette-empty-title">{scoped.status}</p></div>
-          ) : drill && (chats.loading || chats.unavailable || chats.error) ? (
+          ) : project && (chats.loading || chats.unavailable || chats.error) ? (
             <div className="palette-empty" role="status">
               <p className="palette-empty-title">
-                {chats.loading ? 'Loading recent chats…' : projectBlocked || (chats.error || inventory?.error
+                {chats.loading ? 'Loading recent chats…' : projectBlocked || (restoreChat && archiveBlocked) || (chats.error || inventory?.error
                   ? 'Could not load recent chats.' : 'This project is no longer available.')}
               </p>
-              {!chats.loading && !projectBlocked && (chats.error || onRefreshProjects) && (
+              {!chats.loading && !projectBlocked && !(restoreChat && archiveBlocked) && (chats.error || onRefreshProjects) && (
                 <button type="button" className="button palette-empty-clear" onClick={() => {
                   inputRef.current?.focus();
                   if (chats.error) setRetry((value) => value + 1);
@@ -949,7 +1058,9 @@ export function CommandPalette({
             </div>
           ) : nothing ? (
             <div className="palette-empty" role="status">
-              <p className="palette-empty-title">{drill && !filtered ? 'No visible recent chats'
+              <p className="palette-empty-title">{picker && inventory?.loading ? 'Checking projects…'
+                : picker && inventory?.error ? 'Could not verify these projects.'
+                : project && !restoreChat && !filtered ? 'No visible recent chats'
                 : restoreChat && !filtered ? 'No archived sessions'
                 : currentMode === 'closed' && !filtered
                 ? 'No closed tabs or recent chats' : 'No matches'}</p>
@@ -1005,13 +1116,13 @@ export function CommandPalette({
           )}
           <span className="palette-footer-keys">
             <kbd>↵</kbd>
-            {currentMode === 'archived' ? 'restore and open' : activeEntry?.kind === 'project' ? 'new thread' : 'open'}
+            {picker ? 'filter' : currentMode === 'archived' ? 'restore and open' : activeEntry?.kind === 'project' ? 'new thread' : 'open'}
           </span>
           <span className="palette-footer-keys">
             <kbd>esc</kbd>
-            {drill ? 'back' : 'close'}
+            {picker || drill ? 'back' : 'close'}
           </span>
-          {!drill && (currentMode === 'all' || currentMode === 'quick') && (
+          {!picker && !drill && (currentMode === 'all' || currentMode === 'quick') && (
             <span className="palette-footer-keys"><kbd>&gt;</kbd> commands</span>
           )}
           <span className="palette-footer-brand">

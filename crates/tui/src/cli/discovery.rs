@@ -16,6 +16,9 @@ pub enum DiscoveryFormat {
     /// LiteLLM deployment info with plain model-list fallback.
     #[value(name = "litellm")]
     LiteLlm,
+    /// LM Studio language models at this loopback provider's /v1 chat base.
+    #[value(name = "lmstudio")]
+    LmStudio,
 }
 
 pub(super) async fn preview(
@@ -60,6 +63,7 @@ pub(super) async fn preview(
     let format = match format {
         DiscoveryFormat::OpenAi => Format::OpenAi,
         DiscoveryFormat::LiteLlm => Format::LiteLlm,
+        DiscoveryFormat::LmStudio => Format::LmStudio,
     };
     let preview = discover_in_workspace(
         &provider.base_url,

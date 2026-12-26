@@ -35,6 +35,44 @@ const alias: DiscoveredModel = {
 const preview: DiscoveryPreview = { source: 'model_info', models: [row, alias], omitted: 1 };
 
 describe('explicit model discovery', () => {
+  it('restricts LM Studio discovery to an unambiguous loopback chat base, including prefixed deployments', () => {
+    for (const [url, origin] of [
+      ['http://localhost:1234/v1', 'http://localhost:1234'],
+      ['https://LOCALHOST/v1/', 'https://localhost'],
+      ['http://127.3.2.1:00080/inference/test-._~/v1', 'http://127.3.2.1'],
+      ['https://[::1]:65535/v1', 'https://[::1]:65535'],
+    ]) expect(gatewayOrigin(url, 'lmstudio')).toBe(origin);
+    for (const url of [
+      'https://proxy.test/v1', 'https://localhost.example/v1', 'http://localhost./v1',
+      'http://127.1/v1', 'http://2130706433/v1', 'http://127.0.0.01/v1', 'http://0177.0.0.1/v1',
+      'http://127.256.0.1/v1', 'http://128.0.0.1/v1', 'http://０１２７.0.0.1/v1',
+      'http://[::ffff:127.0.0.1]/v1', 'http://[0:0:0:0:0:0:0:1]/v1', 'HTTP://localhost/v1',
+      'http://localhost/v1 ', ' http://localhost/v1',
+      'http://token@localhost/v1', 'https://localhost:1/v1?query', 'http://localhost/v1#x',
+      ...[':0/v1', ':000123/v1', ':65536/v1', ':/v1', '', '/', '/v1//', '/api/v1', '/v1/v1',
+        '/V1', '/API/v1/', '/prefix/api/v1', '/a//v1', '/./v1', '/../v1', '/%2e/v1', '/x\\y/v1',
+        '/v1/models', '/chat:user/v1', '/api/v1/models', '/猫/v1'].map((suffix) => 'http://localhost' + suffix),
+    ]) expect(gatewayOrigin(url, 'lmstudio'), url).toBeNull();
+  });
+
+  it('binds the preview to the exact list type and projects only supported LM Studio reports', () => {
+    const local: DiscoveryRequest = { ...request, baseUrl: 'http://127.0.0.1:1234/v1', format: 'lmstudio' };
+    const model = { ...row, id: 'local/group-4b', upstream: null, pdf: true, reasoning: true };
+    const report: DiscoveryPreview = { source: 'lmstudio', models: [model], omitted: 1 };
+    const list = gatewayList(report, local)!;
+    expect(list.models[0].settings).toEqual({ id: model.id, contextWindow: row.contextWindow, tools: true, vision: false });
+    expect(gatewayReview(list, [model.id])?.selected).toEqual([]);
+    expect(gatewayList(report, { ...local, baseUrl: request.baseUrl })).toBeNull();
+    expect(gatewayList({ ...report, models: [row] }, local)).toBeNull();
+    for (const source of ['models', 'fallback', 'model_info'] as const) {
+      expect(gatewayList({ ...report, source }, local)).toBeNull();
+    }
+    for (const format of ['openai', 'litellm'] as const) expect(gatewayList(report, { ...local, format })).toBeNull();
+    const openai = gatewayList({ ...report, source: 'models' }, { ...local, format: 'openai' })!;
+    expect(openai.models[0].settings?.contextWindow).toBe(row.contextWindow);
+    expect(openai.models[0].settings?.maxOutput).toBe(row.maxOutput);
+  });
+
   it('shows the recipient origin only for a safe endpoint', () => {
     expect(gatewayOrigin(' https://PROXY.test:443/sub/v1/ ')).toBe('https://proxy.test');
     expect(gatewayOrigin('http://127.0.2.1:4000/v1')).toBe('http://127.0.2.1:4000');

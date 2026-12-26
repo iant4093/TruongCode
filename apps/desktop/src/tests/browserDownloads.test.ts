@@ -298,7 +298,7 @@ describe('Browser download revisions and native action hints', () => {
         expect(downloadActionReasons({ ...first, ...bad }, win).reveal).toContain('Refresh');
       }
     }
-    for (const filename of ['report.exe', 'report.txt.url', 'run.LNK', 'run.cmd', 'report.pdf.zip', 'report']) {
+    for (const filename of ['report.exe', 'report.txt.url', 'run.LNK', 'run.cmd', 'report.pdf.zip', 'report', 'unverified.M4V']) {
       expect(downloadActionReasons({ ...first, filename }, true)).toEqual({
         open: 'This file type can only be revealed in File Explorer.', reveal: '',
       });

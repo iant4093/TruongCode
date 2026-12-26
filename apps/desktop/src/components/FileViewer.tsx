@@ -19,7 +19,7 @@
 //    Reader replaces that frame with bounded text and Find on explicit choice.
 //
 // T83 extends the same media command to audio (MP3/WAV/M4A/OGG/FLAC, 24 MiB),
-// video (MP4/WebM/MOV, 32 MiB) and PDF (32 MiB). Audio/video render through the
+// video (MP4/M4V/WebM/MOV, 32 MiB) and PDF (32 MiB). Audio/video render through the
 // WebView's native `<audio controls>` / `<video controls>` players on a
 // checkerboard stage (playback errors + Retry; metadata duration when the
 // WebView reports one). PDFs render in the WebView's built-in viewer via an
@@ -548,6 +548,10 @@ export function FileViewer({
     (expectedWorkspace === undefined ? readWorkspaceMedia(mediaPath) : readWorkspaceMedia(mediaPath, expectedWorkspace))
       .then((media) => {
         if (cancelled) return;
+        if (/\.m4v$/i.test(mediaPath) && (media.mime !== 'video/mp4' || media.path !== mediaPath ||
+            media.name !== mediaPath.split('/').at(-1))) {
+          throw new Error('This M4V file could not be verified as MP4 video.');
+        }
         // Chromium refuses `data:video/quicktime` by content type but plays
         // the same MOV bytes from an object URL; every other type stays on
         // the opaque data: URL. The blob URL is revoked below.
@@ -867,7 +871,13 @@ export function FileViewer({
     const pathNow = activePathRef.current;
     if (pathNow.trim().length === 0) return;
     refreshInFlightRef.current = true;
-    if (!auto) setRefreshing(true);
+    if (!auto) {
+      // A stat requested before this click may still be in flight, even
+      // when the parent has already cancelled the viewer debounce.
+      watchProbeRef.current++;
+      setCheckingPreview(false);
+      setRefreshing(true);
+    }
     try {
       let next: Awaited<ReturnType<typeof onRefresh>> = null;
       try {

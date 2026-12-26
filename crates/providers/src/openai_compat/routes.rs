@@ -49,8 +49,32 @@ pub(super) fn opencode_responses(provider: &str, base: &str, model: &str) -> boo
         && model == "muse-ember-1.1-free"
 }
 
-/// A shared or empty token cannot authenticate stored private history. For
-/// that route, limit replay to the current process. This key never changes
+/// Setup uses this exact placeholder for a custom provider saved without
+/// a key. Only a loopback API may treat it as anonymous. A provider ID,
+/// URL substring, or similarly named real credential is not sufficient.
+pub(super) fn keyless_local(endpoint: &str, credential: &str) -> bool {
+    if credential != "local-no-key" {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(endpoint) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.host_str().is_some_and(|host| {
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        })
+}
+
+/// Shared and placeholder tokens cannot authenticate stored private history.
+/// Limit replay on these routes to the current process. This key never changes
 /// the actual HTTP authorization header or grants access to the API.
 pub(super) fn responses_scope(
     provider: &str,
@@ -58,11 +82,11 @@ pub(super) fn responses_scope(
     model: &str,
     credential: &str,
 ) -> super::Scope {
-    if endpoint
+    let public = endpoint
         .strip_suffix("/responses")
         .is_some_and(|base| opencode_responses(provider, base, model))
-        && matches!(credential.trim(), "" | "public")
-    {
+        && matches!(credential.trim(), "" | "public");
+    if public || keyless_local(endpoint, credential) {
         static NONCE: std::sync::OnceLock<Uuid> = std::sync::OnceLock::new();
         let nonce = NONCE.get_or_init(Uuid::new_v4);
         return super::Scope::new(provider, endpoint, model, &format!("{nonce}\0{credential}"));
@@ -899,6 +923,102 @@ mod tests {
                 {"role":"user","content":"Inspect"}, {"role":"assistant","content":"Visible."}
             ])
         );
+    }
+
+    #[test]
+    fn keyless_local_routes_preserve_real_and_nonlocal_authorization() {
+        for (endpoint, key, anonymous) in [
+            (
+                "http://localhost:1234/v1/chat/completions",
+                "local-no-key",
+                true,
+            ),
+            (
+                "https://127.1.2.3:8080/team/v1/responses",
+                "local-no-key",
+                true,
+            ),
+            ("http://[::1]:11434/v1/responses", "local-no-key", true),
+            ("https://api.openai.com/v1/responses", "local-no-key", false),
+            (
+                "https://localhost.example/v1/responses",
+                "local-no-key",
+                false,
+            ),
+            (
+                "https://127.0.0.1.invalid/v1/chat/completions",
+                "local-no-key",
+                false,
+            ),
+            (
+                "http://192.168.0.1/v1/chat/completions",
+                "local-no-key",
+                false,
+            ),
+            ("https://localhost/v1/responses", "local-no-key-real", false),
+            ("https://localhost/v1/responses", KEY, false),
+        ] {
+            let adapter = client("gateway", endpoint, key);
+            let post = adapter
+                .build_post(adapter.client.as_ref().unwrap(), endpoint, &json!({}))
+                .unwrap()
+                .build()
+                .unwrap();
+            let auth = post.headers().get("authorization");
+            if anonymous {
+                assert!(auth.is_none(), "{endpoint}");
+            } else {
+                assert_eq!(auth.unwrap(), format!("Bearer {key}").as_str());
+            }
+        }
+    }
+
+    #[test]
+    fn keyless_local_responses_restore_only_in_process_for_the_same_route() {
+        let url = "http://127.0.0.1:1234/v1/responses";
+        for key in ["local-no-key", KEY] {
+            let mut req = request("local-model");
+            let native = client("lab", url, key);
+            let mut response = stream(&native, &req);
+            response.handle_event("", &json!({"type":"response.completed","response":{
+                "status":"completed","output":[
+                    {"type":"reasoning","id":"rs_1","encrypted_content":"PRIVATE-proof","summary":[]},
+                    {"type":"message","role":"assistant","id":"msg_1","content":[{"type":"output_text","text":"Visible."}]}
+                ]
+            }}).to_string());
+            let mut parts = Vec::new();
+            for item in response.queue {
+                match item.unwrap() {
+                    StreamChunk::ProviderReplay(meta) => {
+                        parts.push(MessagePart::ProviderReplay(meta))
+                    }
+                    StreamChunk::TextDelta(text) => parts.push(MessagePart::text(text)),
+                    StreamChunk::Done { .. } => {}
+                    _ => panic!("unexpected response chunk"),
+                }
+            }
+            req.messages.push(message(2, Role::Assistant, parts));
+            let (_, _, body) = client("lab", url, key).prepare(&req, false).unwrap();
+            assert_eq!(body["input"][1]["encrypted_content"], "PRIVATE-proof");
+            // A persisted literal credential is sufficient only for a real key.
+            let mut literal = Scope::new("lab", url, "local-model", key);
+            literal.bind(&req);
+            assert_eq!(
+                literal
+                    .restore(req.messages.first(), &req.messages[1])
+                    .is_some(),
+                key == KEY
+            );
+            for next in [
+                client("other", url, key),
+                client("lab", "http://127.0.0.1:1235/v1/responses", key),
+                client("lab", url, "other-key"),
+            ] {
+                let (_, _, body) = next.prepare(&req, false).unwrap();
+                assert!(body.to_string().contains("Visible."));
+                assert!(!body.to_string().contains("PRIVATE"));
+            }
+        }
     }
 
     #[test]

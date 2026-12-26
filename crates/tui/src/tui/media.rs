@@ -237,7 +237,7 @@ impl MediaHistory {
             if sent.data.is_some() {
                 sent.saved = VisibleImage::capture(message, ordinal);
             } else if matches!(sent.item.mime, "video/mp4" | "video/quicktime") {
-                sent.item.recording = VisibleRecording::capture(message, ordinal);
+                sent.item.recording = VisibleRecording::index(message, ordinal);
             }
         }
     }

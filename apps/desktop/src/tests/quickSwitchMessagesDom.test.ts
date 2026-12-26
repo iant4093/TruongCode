@@ -198,7 +198,7 @@ it('checks live filters and keyboard choice, including silent changes before cli
 it('runs only for ordinary unprefixed All text in a verified project and suppresses IME', async () => {
   await render();
   for (const q of [' ', '🦀', '🦀'.repeat(201), '> riverstone', '@session:' + saved.id, saved.id,
-    'riverstone.ts:4:2', 'riverstone.ts#L20']) {
+    'riverstone.ts:4:2', 'riverstone.ts#L20', 'project:', 'riverstone Project:missing', 'project:river riverstone']) {
     await type(q);
     await flush();
   }
@@ -216,6 +216,38 @@ it('runs only for ordinary unprefixed All text in a verified project and suppres
     expect(rows()).toHaveLength(0);
   }
   expect(search).toHaveBeenCalledTimes(1);
+  expect(pick).not.toHaveBeenCalled();
+});
+
+it('withdraws outstanding file and message results when project scoping starts and does not search across projects', async () => {
+  let resume!: (value: unknown) => void;
+  search.mockImplementationOnce(() => new Promise((resolve) => { resume = resolve; }));
+  const searchFiles = vi.fn(async () => [{ name: 'a.ts', path: 'a.ts', dir: '' }]);
+  const target = { path: 'D:/work/marsh', name: 'Marsh', session_count: 1, updated_at: NOW };
+  const remote = { ...saved, id: '10000000-9999-4999-8999-999999999999', workspace_path: target.path, title: 'riverstone' };
+  const source = { ...overview, projects: [...overview.projects, target], sessions: [saved, remote] };
+  const choose = vi.fn();
+  await render({
+    inventory: { ...inventory, source }, projects: source.projects.map((p) => ({
+      path: p.path, name: p.name, isCurrent: p.path === here, sessionCount: p.session_count, updatedAt: p.updated_at,
+    })), onPickProjectChat: choose, searchFiles,
+  });
+  await type('riverstone');
+  await flush();
+  expect(active()?.textContent).toContain('a.ts');
+  await type('riverstone project:marsh');
+  await flush();
+  await key('Enter');
+  await flush();
+  await act(async () => resume(page()));
+  expect(input().value).toBe('riverstone');
+  expect(calls('cancel_session_search')).toEqual([{ request: calls('search_sessions')[0].request }]);
+  expect(rows()).toHaveLength(0);
+  expect(host.querySelector('.palette-file-row')).toBeNull();
+  expect(searchFiles).toHaveBeenCalledOnce();
+  expect(search).toHaveBeenCalledOnce();
+  await key('Enter');
+  expect(choose).toHaveBeenCalledWith(remote, source);
   expect(pick).not.toHaveBeenCalled();
 });
 

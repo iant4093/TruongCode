@@ -49,7 +49,7 @@ export function mediaSearchTerms(media?: InputMedia) {
   return [
     ...(media?.recordings === 'audio' || media?.recordings === 'audio_video'
       ? ['audio', 'recordings', 'wav', 'mp3', 'm4a', 'ogg', 'webm', 'weba'] : []),
-    ...(media?.recordings === 'audio_video' ? ['video', 'mp4', 'mov', 'flac'] : []),
+    ...(media?.recordings === 'audio_video' ? ['video', 'mp4', 'm4v', 'mov', 'flac'] : []),
     ...(images?.length ? ['images', ...images.map((type) => formats[type]),
       ...(images.includes('image/jpeg') ? ['jpg'] : [])] : []),
     ...(pdf && pdf !== 'unsupported' ? ['pdf', pdf, ...(pdf === 'gateway' ? ['ocr'] : [])] : []),

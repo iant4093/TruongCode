@@ -14,6 +14,246 @@ fn reply(status: u16, body: impl ToString) -> String {
     format!("HTTP/1.1 {status} Status\r\nConnection: close\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n{body}",body.len())
 }
 
+fn lmstudio() -> Format {
+    serde_json::from_str(r#""lmstudio""#).unwrap()
+}
+
+#[tokio::test]
+async fn lmstudio_projects_only_chat_fields_and_the_smallest_loaded_context() {
+    let list = json!({"models":[
+        {"type":"llm","key":"org/model@q4","display_name":"PRIVATE","architecture":"PRIVATE",
+            "loaded_instances":[{"config":{"context_length":32768}},{"config":{"context_length":16384}}],
+            "max_context_length":262144,"capabilities":{"vision":true,"trained_for_tool_use":true},
+            "upstream":"PRIVATE","model":"PRIVATE","supports_pdf_input":true,
+            "supports_reasoning":true,"max_output_tokens":900,"pricing":{"prompt":"0.5"}},
+        {"type":"llm","key":"unloaded","loaded_instances":[],"max_context_length":131072,
+            "capabilities":{"vision":false,"trained_for_tool_use":false}},
+        {"type":"decision","key":"decision","has_vision_adapter":true},
+        {"type":"embedding","key":"embedding"},
+        {"type":"llm","key":"secret-FAKE-KEY"},
+        {"type":"llm","key":"sk-danger"},
+        {"type":"llm","key":"bad\nidentifier"},
+        {"type":"llm","key":"mixed","loaded_instances":[],"max_context_length":2000},
+        {"type":"embedding","key":"mixed"}
+    ], "next":"https://example.invalid", "apiKey":"PRIVATE"});
+    let (base, task) = mock(vec![reply(200, list)]).await;
+    let result = discover(
+        &format!("{base}/proxy/tenant-1/v1/"),
+        lmstudio(),
+        Some("FAKE-KEY"),
+    )
+    .await
+    .unwrap();
+    let requests = task.await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].starts_with("GET /proxy/tenant-1/api/v1/models HTTP/1.1\r\n"));
+    assert!(requests[0]
+        .to_ascii_lowercase()
+        .contains("authorization: bearer fake-key\r\n"));
+    assert_eq!(serde_json::to_value(result.source).unwrap(), "lmstudio");
+    assert_eq!(result.omitted, 7);
+    assert_eq!(result.models.len(), 2);
+    let active = &result.models[0];
+    assert_eq!(active.id, "org/model@q4");
+    assert_eq!(
+        (active.context_window, active.tools, active.vision),
+        (Some(16384), Some(true), Some(true))
+    );
+    assert_eq!(
+        (
+            active.upstream.as_deref(),
+            active.max_output,
+            active.reasoning,
+            active.pdf
+        ),
+        (None, None, None, None)
+    );
+    assert_eq!(
+        (active.input_cost_per_mtok, active.output_cost_per_mtok),
+        (None, None)
+    );
+    assert!(active.efforts.is_none());
+    let idle = &result.models[1];
+    assert_eq!(
+        (idle.context_window, idle.tools, idle.vision),
+        (Some(131072), Some(false), Some(false))
+    );
+    for secret in [
+        "PRIVATE",
+        "FAKE-KEY",
+        "sk-danger",
+        "identifier",
+        "example.invalid",
+    ] {
+        assert!(!serde_json::to_string(&result).unwrap().contains(secret));
+    }
+}
+
+#[tokio::test]
+async fn lmstudio_requires_an_explicit_unambiguous_loopback_chat_base() {
+    // An invalid key ensures even a validation regression cannot contact
+    // an external host. Endpoint validation must run before key validation.
+    for raw in [
+        "http://localhost",
+        "http://localhost/",
+        "http://localhost//v1",
+        "http://127.0.0.1/prefix//v1",
+        "http://localhost/v1//",
+        "http://localhost/api/v1",
+        "http://localhost/team/API/v1",
+        "http://localhost/v1/v1",
+        "http://localhost/v10",
+        "http://localhost/v1/chat/completions",
+        "http://localhost/v1/responses",
+        "http://localhost/V1",
+        "http://localhost/../v1",
+        "http://localhost/%2e/v1",
+        "http://localhost/%2F/v1",
+        "http://localhost/team;name/v1",
+        "http://localhost/v1?key=x",
+        "http://localhost/v1#ref",
+        "http://localhost:0/v1",
+        "http://localhost:65536/v1",
+        "http://localhost:012345/v1",
+        "http://user@localhost/v1",
+        "http://localhost@other.test/v1",
+        "https://other.test/v1",
+        "https://localhost.example/v1",
+        "https://127.0.0.1.example/v1",
+        "https://192.168.0.5/v1",
+        "https://[::2]/v1",
+        "http://2130706433/v1",
+        "http://127.1/v1",
+        "http://0177.0.0.1/v1",
+        "http://0x7f000001/v1",
+        "http://localhost/v1 ",
+        "file:///localhost/v1",
+    ] {
+        assert_eq!(
+            discover(raw, lmstudio(), Some("bad\nkey")).await,
+            Err(DiscoveryError::LocalEndpoint),
+            "{raw}"
+        );
+    }
+    for raw in [
+        "http://localhost/v1",
+        "https://LOCALHOST:01234/v1/",
+        "http://127.0.1.9:65535/a_-.~/v1",
+        "http://[::1]:1234/v1",
+        "https://[::1]/v1/",
+    ] {
+        assert_eq!(
+            discover(raw, lmstudio(), Some("bad\nkey")).await,
+            Err(DiscoveryError::Credential),
+            "{raw}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn lmstudio_omits_uncertain_limits_and_coalesces_duplicate_reports() {
+    let list = json!({"models":[
+        {"type":"llm","key":"a","max_context_length":131072,
+            "loaded_instances":[{"config":{"context_length":16384}},{"config":{"context_length":"8192"}}],
+            "capabilities":{"vision":"yes","trained_for_tool_use":1}},
+        {"type":"llm","key":"b","max_context_length":0,"loaded_instances":[]},
+        {"type":"llm","key":"c","max_context_length":8192,"loaded_instances":[{"config":{"context_length":16384}}],
+            "capabilities":{"vision":true,"trained_for_tool_use":true}},
+        {"type":"llm","key":"c","max_context_length":4096,"loaded_instances":[],
+            "capabilities":{"vision":true,"trained_for_tool_use":false}},
+        {"type":"llm","key":"d","max_context_length":262144},
+        {"type":"llm","key":"e","max_context_length":2048,"loaded_instances":[{"config":{"context_length":8192}}]}
+    ]});
+    let (base, task) = mock(vec![reply(200, list)]).await;
+    let result = discover(&format!("{base}/v1"), lmstudio(), None)
+        .await
+        .unwrap();
+    let requests = task.await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].starts_with("GET /api/v1/models HTTP/1.1"));
+    assert!(!requests[0].to_ascii_lowercase().contains("authorization:"));
+    assert_eq!(result.omitted, 1);
+    assert_eq!(
+        result
+            .models
+            .iter()
+            .map(|m| m.context_window)
+            .collect::<Vec<_>>(),
+        [None, None, Some(4096), None, Some(2048)]
+    );
+    assert_eq!(
+        (result.models[0].vision, result.models[0].tools),
+        (None, None)
+    );
+    assert_eq!(
+        (result.models[2].vision, result.models[2].tools),
+        (Some(true), Some(false))
+    );
+}
+
+#[tokio::test]
+async fn lmstudio_has_no_pagination_redirect_or_fallback_and_keeps_shared_bounds() {
+    for (raw, error) in [
+        (reply(200,json!({"data":[{"id":"private"}]})), DiscoveryError::InvalidList),
+        (reply(200,json!({"models":[],"has_more":true,"last_id":"private"})),DiscoveryError::InvalidList),
+        (reply(200,json!({"models":[],"next_page_token":"private"})),DiscoveryError::InvalidList),
+        (reply(200,json!({"models":vec![json!({"type":"llm","key":"a"});4097]})), DiscoveryError::TooLarge),
+        ("HTTP/1.1 200 OK\r\nContent-Length: 5000000\r\nConnection: close\r\n\r\n".into(),DiscoveryError::TooLarge),
+        ("HTTP/1.1 307 Redirect\r\nConnection: close\r\nLocation: /private\r\nContent-Length: 0\r\n\r\n".into(), DiscoveryError::Redirect),
+        (reply(401,"private"),DiscoveryError::Denied(401)),
+        (reply(404,"private"),DiscoveryError::Status(404)),
+    ] {
+        let (base, task) = mock(vec![raw]).await;
+        let got = discover(&format!("{base}/v1"), lmstudio(), Some("secret-key")).await.unwrap_err();
+        assert_eq!(got,error);
+        assert!(!format!("{got:?} {got}").contains("private"));
+        assert_eq!(task.await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn openai_vllm_context_is_a_typed_owner_specific_fallback_only() {
+    let list = json!({"data":[
+        {"id":"a","owned_by":"vllm","max_model_len":65536},
+        {"id":"b","owned_by":"vllm","max_model_len":65536,"max_input_tokens":4096},
+        {"id":"c","owned_by":"vllm","max_model_len":65536,"context_length":8192},
+        {"id":"d","owned_by":"other","max_model_len":65536},
+        {"id":"e","max_model_len":65536},
+        {"id":"f","owned_by":"vllm","max_model_len":0},
+        {"id":"g","owned_by":"vllm","max_model_len":"8192"},
+        {"id":"h","owned_by":"vllm","max_model_len":4294967296u64}
+    ]});
+    let (base, task) = mock(vec![reply(200, list)]).await;
+    let result = discover(&format!("{base}/v1"), Format::OpenAi, None)
+        .await
+        .unwrap();
+    let requests = task.await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].starts_with("GET /v1/models HTTP/1.1"));
+    assert_eq!(result.source, Source::Models);
+    assert_eq!(
+        result
+            .models
+            .iter()
+            .map(|m| m.context_window)
+            .collect::<Vec<_>>(),
+        [
+            Some(65536),
+            Some(4096),
+            Some(8192),
+            None,
+            None,
+            None,
+            None,
+            None
+        ]
+    );
+    assert!(result
+        .models
+        .iter()
+        .all(|m| m.max_output.is_none() && m.tools.is_none() && m.vision.is_none()));
+}
+
 async fn mock(replies: Vec<String>) -> (String, JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());

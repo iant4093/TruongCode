@@ -45,8 +45,21 @@ pub(super) fn validate(
     mime: &str,
     input: AttachmentInput,
 ) -> Result<(UserAttachment, usize), String> {
-    let size = validate_recording_payload(mime, &input.data).map_err(invalid)?;
     let name = sanitize_recording_name(mime, input.name.as_deref());
+    let size = if Path::new(&name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("m4v"))
+    {
+        // A pending attachment can outlive the original picker. Recheck its
+        // container and canonical MIME on send, just as on a fresh drop.
+        let checked = inspect(&name, &input.data)?;
+        if checked.media_type != mime {
+            return Err(INVALID.into());
+        }
+        checked.size
+    } else {
+        validate_recording_payload(mime, &input.data).map_err(invalid)?
+    };
     Ok((
         UserAttachment::Recording(RecordingAttachment {
             media_type: mime.to_owned(),

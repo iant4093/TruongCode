@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, net::IpAddr, time::Duration};
 use thiserror::Error;
 
+mod local;
 mod models;
 
 const MAX_BYTES: usize = 4 * 1024 * 1024;
@@ -23,6 +24,8 @@ pub enum Format {
     OpenAi,
     #[serde(rename = "litellm")]
     LiteLlm,
+    #[serde(rename = "lmstudio")]
+    LmStudio,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -31,6 +34,8 @@ pub enum Source {
     Models,
     ModelInfo,
     Fallback,
+    #[serde(rename = "lmstudio")]
+    LmStudio,
 }
 
 /// Strictly projected fields. In particular never forward arbitrary provider
@@ -64,6 +69,8 @@ pub struct Preview {
 pub enum DiscoveryError {
     #[error("Use a provider API base URL with HTTPS, or HTTP on localhost. Leave out credentials, query parameters and fragments.")]
     Endpoint,
+    #[error("LM Studio discovery requires a loopback HTTP or HTTPS chat base URL ending in /v1.")]
+    LocalEndpoint,
     #[error("The API key is not a valid request header.")]
     Credential,
     #[error("Could not reach the model list. Check the base URL and the provider connection.")]
@@ -137,6 +144,9 @@ pub fn accepts_new_credentials(url: &Url) -> bool {
 }
 
 fn endpoint(raw: &str, source: Source) -> Result<Url, DiscoveryError> {
+    if source == Source::LmStudio {
+        return local::lmstudio_endpoint(raw);
+    }
     let mut url = parse_gateway_base(raw)?;
     if !accepts_new_credentials(&url) {
         return Err(DiscoveryError::Endpoint);
@@ -146,9 +156,10 @@ fn endpoint(raw: &str, source: Source) -> Result<Url, DiscoveryError> {
         .strip_suffix("/responses")
         .or_else(|| path.strip_suffix("/chat/completions"))
         .unwrap_or(path);
-    let path = match source {
-        Source::ModelInfo => format!("{}/v1/model/info", path.strip_suffix("/v1").unwrap_or(path)),
-        Source::Models | Source::Fallback => format!("{path}/models"),
+    let path = if source == Source::ModelInfo {
+        format!("{}/v1/model/info", path.strip_suffix("/v1").unwrap_or(path))
+    } else {
+        format!("{path}/models")
     };
     url.set_path(&path);
     Ok(url)
@@ -216,7 +227,11 @@ impl Request<'_> {
             }
             let mut page = self.page(url).await?;
             let data = page
-                .get_mut("data")
+                .get_mut(if source == Source::LmStudio {
+                    "models"
+                } else {
+                    "data"
+                })
                 .and_then(|v| v.as_array_mut())
                 .ok_or(DiscoveryError::InvalidList)?;
             if data.len() > MAX_ENTRIES - catalog.count {
@@ -254,7 +269,9 @@ impl Request<'_> {
             } else {
                 return catalog.finish(schema);
             };
-            if cursor.is_empty()
+            // The native LM Studio list is a single GET without parameters.
+            if source == Source::LmStudio
+                || cursor.is_empty()
                 || cursor.len() > 512
                 || cursor.contains(char::is_control)
                 || (!key.is_empty() && cursor.contains(key))
@@ -289,6 +306,7 @@ pub async fn discover_in_workspace(
     let source = match format {
         Format::OpenAi => Source::Models,
         Format::LiteLlm => Source::ModelInfo,
+        Format::LmStudio => Source::LmStudio,
     };
     let url = endpoint(base, source)?;
     let key = api_key.unwrap_or("").trim();

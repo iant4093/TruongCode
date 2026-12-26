@@ -250,6 +250,29 @@ describe('T83 audio preview', () => {
 });
 
 describe('T83 video preview', () => {
+  it('keeps mixed-case M4V as a checked MP4 with explicit playback', async () => {
+    const name = 'scene.M4v';
+    const bytes = 'AAAAEGZ0eXBNNFYgAAAAAAAAACxtb292AAAAJHRyYWsAAAAcbWRpYQAAABRoZGxyAAAAAAAAAAB2aWRlAAAACW1kYXR4';
+    vi.mocked(readWorkspaceMedia).mockResolvedValue(
+      mediaOf('video/mp4', bytes, { path: name, name, bytes: 69 }),
+    );
+    await render(fileOf(name));
+    const video = q<HTMLVideoElement>('video[data-video-preview]');
+    expect(video.controls).toBe(true);
+    expect(video.autoplay).toBe(false);
+    expect(video.getAttribute('src')).toBe('data:video/mp4;base64,' + bytes);
+    expect(q('.file-preview-media-caption').textContent).toContain(name);
+  });
+
+  it('rejects a mismatched M4V preview before creating a player', async () => {
+    vi.mocked(readWorkspaceMedia).mockResolvedValue(
+      mediaOf('video/quicktime', 'AAAA', { path: 'movie.m4v', name: 'movie.m4v', bytes: 3 }),
+    );
+    await render(fileOf('movie.m4v'));
+    expect(maybe('video')).toBeNull();
+    expect(q('[role="alert"][data-video-error="true"]').textContent).toContain('MP4 video');
+  });
+
   it('renders a contained video player with playsInline, metadata and duration', async () => {
     vi.mocked(readWorkspaceMedia).mockResolvedValue(
       mediaOf('video/mp4', 'AAAA', { path: 'movie.mp4', name: 'movie.mp4', bytes: 2048 }),

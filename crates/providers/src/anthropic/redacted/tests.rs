@@ -22,10 +22,20 @@ struct Attempt {
 }
 
 async fn binding_attempts(
+    provider: AnthropicProvider,
+    req: &CompletionRequest,
+    fast: bool,
+    replies: &[(u16, &str, &str)],
+) -> (Result<(), ProviderError>, Vec<Attempt>) {
+    binding_attempts_with_missing_bytes(provider, req, fast, replies, 0).await
+}
+
+async fn binding_attempts_with_missing_bytes(
     mut provider: AnthropicProvider,
     req: &CompletionRequest,
     fast: bool,
     replies: &[(u16, &str, &str)],
+    missing: usize,
 ) -> (Result<(), ProviderError>, Vec<Attempt>) {
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -83,7 +93,8 @@ async fn binding_attempts(
                     beta: beta.first().map(|v| v.to_string()),
                     body: serde_json::from_slice(&bytes[end..end + size]).unwrap(),
                 });
-                stream.write_all(format!("HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{response}",response.len()).as_bytes()).await.unwrap();
+                let length = response.len() + missing;
+                stream.write_all(format!("HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n{headers}\r\n{response}").as_bytes()).await.unwrap();
             }
         };
         tokio::select! {
@@ -321,6 +332,65 @@ fn prefix_recovery_requires_native_adaptive_replay_and_a_matching_wire_position(
         assert!(recover(&native, &mut wire, &rejection), "{model}");
         assert!(!recover(&native, &mut wire, &rejection));
     }
+}
+
+#[tokio::test]
+async fn prefix_repair_requires_a_complete_unbilled_rejection() {
+    let req = signed_request(MODEL);
+    let mut rejection: Value =
+        serde_json::from_str(&prefix_rejection("messages.1.content.0")).unwrap();
+    rejection["request_id"] = json!("req_1");
+    rejection["error"]["details"] = json!({"error_code":null});
+    let ordinary = rejection.to_string();
+    let replies = [
+        (400, "Retry-After: 0\r\n", ordinary.as_str()),
+        (200, "", ""),
+    ];
+    let (result, attempts) =
+        binding_attempts(client("anthropic", BASE, KEY), &req, false, &replies).await;
+    result.unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert!(attempts[1].beta.is_some());
+    // Complete JSON does not imply a complete body. The socket closed
+    // before all the bytes the provider announced were received.
+    let (result, attempts) = binding_attempts_with_missing_bytes(
+        client("anthropic", BASE, KEY),
+        &req,
+        false,
+        &replies,
+        1,
+    )
+    .await;
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(result.unwrap_err().status(), Some(400));
+
+    let mut unexpected = Vec::new();
+    for position in ["", "/error", "/error/details"] {
+        for extra in ["usage", "output", "cost", "billing", "response"] {
+            let mut ambiguous = rejection.clone();
+            ambiguous.pointer_mut(position).unwrap()[extra] = json!({"value":"PRIVATE-MARKER"});
+            let body = ambiguous.to_string();
+            let (result, attempts) = binding_attempts(
+                client("anthropic", BASE, KEY),
+                &req,
+                false,
+                &[(400, "X-Should-Retry: true\r\n", &body), (200, "", "")],
+            )
+            .await;
+            if attempts.len() != 1 || result.is_ok() {
+                unexpected.push((position, extra));
+                continue;
+            }
+            assert!(attempts[0].beta.is_none());
+            let error = result.unwrap_err();
+            assert_eq!(error.status(), Some(400));
+            assert!(!format!("{error:?}").contains("PRIVATE"));
+        }
+    }
+    assert!(
+        unexpected.is_empty(),
+        "ambiguous replay repair for {unexpected:?}"
+    );
 }
 
 fn request(model: &str) -> CompletionRequest {

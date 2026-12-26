@@ -48,6 +48,7 @@ import {
   getSetupInfo,
   pickWorkspaceDirectory,
   type CustomProviderInput,
+  type DiscoveryRequest,
   type SetupInfo,
   type SetupModel,
   type SetupProvider,
@@ -339,6 +340,7 @@ export function SetupView({
   const [customInput, setCustomInput] = useState<CustomProviderInput | null>(null);
   const [customActive, setCustomActive] = useState(false);
   const [customKeyCleared, setCustomKeyCleared] = useState(false);
+  const [discoveryFormat, setDiscoveryFormat] = useState<DiscoveryRequest['format']>('openai');
   const [review, setReview] = useState<GatewayReview | null>(null);
 
   const [keyError, setKeyError] = useState<string | null>(null);
@@ -364,6 +366,7 @@ export function SetupView({
     const ticket = Symbol();
     owner.current = ticket;
     setInfo(null);
+    setDiscoveryFormat('openai');
     setReview(null);
     setCustomDraft(EMPTY_CUSTOM_PROVIDER_DRAFT);
     setCustomInput(null);
@@ -1084,6 +1087,8 @@ export function SetupView({
                 key={JSON.stringify([fromProject, reconfigure])}
                 draft={customDraft}
                 disabled={busy}
+                format={discoveryFormat}
+                onFormat={setDiscoveryFormat}
                 source={review?.source}
                 onReset={() => setReview(null)}
                 onAdd={(text, nextReview) => {

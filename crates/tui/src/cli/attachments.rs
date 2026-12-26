@@ -434,6 +434,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn m4v_paths_stage_only_checked_video_with_the_original_leaf() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::runtime::strip_verbatim_prefix(dir.path().canonicalize().unwrap());
+        let selected = root.join("旅行.M4v");
+        let data = b"\0\0\0\x10ftypM4V \0\0\0\0\0\0\0\x2cmoov\0\0\0\x24trak\0\0\0\x1cmdia\0\0\0\x14hdlr\0\0\0\0\0\0\0\0vide\0\0\0\x09mdatx";
+        assert!(recording_path(&selected));
+        assert_eq!(media_type(&selected), Some("video/mp4"));
+        fs::write(&selected, data).unwrap();
+        let files = load(std::slice::from_ref(&selected), 0).unwrap();
+        assert!(matches!(files.as_slice(), [UserAttachment::Recording(file)]
+            if file.name.as_deref() == Some("旅行.M4v") && file.media_type == "video/mp4"
+                && file.data == encode_base64(data)));
+        for bytes in [
+            recording_fixture::VIDEO,
+            recording_fixture::WAVE,
+            b"not video",
+        ] {
+            fs::write(&selected, bytes).unwrap();
+            let error = load(std::slice::from_ref(&selected), 0).unwrap_err();
+            assert!(!error.to_string().contains("旅行"));
+        }
+    }
+
+    #[test]
     fn recordings_are_staged_once_in_explicit_order_and_share_both_count_and_byte_budgets() {
         use recording_fixture::{VIDEO, WAVE};
         let dir = tempfile::tempdir().unwrap();

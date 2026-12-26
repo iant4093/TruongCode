@@ -18,7 +18,7 @@ const TABLE_EXTENSIONS = new Set(['csv', 'tsv', 'tab']);
 const HTML_EXTENSIONS = new Set(['html', 'htm']);
 const IMAGE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg']);
 const AUDIO_EXTENSIONS = new Set(['mp3', 'wav', 'm4a', 'ogg', 'flac']);
-const VIDEO_EXTENSIONS = new Set(['mp4', 'webm', 'mov']);
+const VIDEO_EXTENSIONS = new Set(['mp4', 'm4v', 'webm', 'mov']);
 const PDF_EXTENSIONS = new Set(['pdf']);
 /** Preview kinds whose Preview mode renders binary media via `read_workspace_media`. */
 const MEDIA_PREVIEW_KINDS: ReadonlySet<FilePreviewKind> = new Set<FilePreviewKind>([

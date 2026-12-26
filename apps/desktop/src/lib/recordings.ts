@@ -8,7 +8,7 @@ const formats = {
   'video/quicktime': 'mov',
 } as const;
 export type RecordingMime = keyof typeof formats;
-export const RECORDING_EXTENSIONS: string[] = Object.values(formats);
+export const RECORDING_EXTENSIONS: string[] = [...Object.values(formats), 'm4v'];
 export const MAX_RECORDINGS = 4;
 export const MAX_RECORDING_BYTES = 16 * 1024 * 1024;
 
@@ -73,7 +73,7 @@ export function recordingDetails(mime: unknown, name: unknown, size: number, dat
   if (!recordingMime(mime)) return RECORDING_ERRORS.type;
   if (size > MAX_RECORDING_BYTES) return RECORDING_ERRORS.tooLarge;
   if (typeof data !== 'string' || !Number.isSafeInteger(size) || size < 1 || size !== recordingBytes(data) ||
-      typeof name !== 'string') return RECORDING_ERRORS.invalid;
+      typeof name !== 'string' || (extension(name) === 'm4v' && mime !== 'video/mp4')) return RECORDING_ERRORS.invalid;
   return { media_type: mime, name: recordingName(mime, name), size, data };
 }
 
@@ -97,9 +97,11 @@ export async function readRecordingFile(
     }
     const data = chunks.join('');
     const { media_type, size, name } = await inspect(file.name, data);
+    const suffix = extension(file.name);
     if (!recordingMime(media_type) || size !== file.size || name !== recordingName(media_type, file.name) ||
-        (extension(file.name) !== formats[media_type] &&
-         !(media_type === 'audio/webm' && extension(file.name) === 'webm'))) return RECORDING_ERRORS.invalid;
+        (suffix !== formats[media_type] &&
+         !(media_type === 'video/mp4' && suffix === 'm4v') &&
+         !(media_type === 'audio/webm' && suffix === 'webm'))) return RECORDING_ERRORS.invalid;
     return { media_type, name, size, data };
   } catch (reason) {
     return recordingError(reason);

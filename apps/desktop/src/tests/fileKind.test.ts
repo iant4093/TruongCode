@@ -7,7 +7,7 @@ import type { WorkspaceFileContent } from '../contract';
 it('rejects every media format for source navigation, including missing extension hints', async () => {
   for (const type of [
     'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg',
-    'mp3', 'wav', 'm4a', 'ogg', 'flac', 'mp4', 'webm', 'mov', 'pdf',
+    'mp3', 'wav', 'm4a', 'ogg', 'flac', 'mp4', 'm4v', 'webm', 'mov', 'pdf',
   ]) {
     for (const extension of [type, null]) {
       const name = 'demo.' + type.toUpperCase();

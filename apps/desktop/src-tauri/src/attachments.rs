@@ -537,8 +537,48 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(test)]
+pub(crate) const M4V_SAMPLE: &[u8] = b"\0\0\0\x10ftypM4V \0\0\0\0\0\0\0\x2cmoov\0\0\0\x24trak\0\0\0\x1cmdia\0\0\0\x14hdlr\0\0\0\0\0\0\0\0vide\0\0\0\x09mdatx";
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m4v_picker_drop_and_send_share_the_same_video_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let leaf = "Demo.m4V";
+        let path = dir.path().canonicalize().unwrap().join(leaf);
+        std::fs::write(&path, M4V_SAMPLE).unwrap();
+        let encoded = opencode_core::encode_base64(M4V_SAMPLE);
+        let picked =
+            serde_json::to_value(recording::read(path.to_str().unwrap()).unwrap()).unwrap();
+        let dropped = serde_json::to_value(recording::inspect(leaf, &encoded).unwrap()).unwrap();
+        let metadata =
+            serde_json::json!({"name":leaf, "media_type":"video/mp4", "size":M4V_SAMPLE.len()});
+        assert_eq!(dropped, metadata);
+        let mut expected = metadata;
+        expected["data"] = serde_json::json!(encoded);
+        assert_eq!(picked, expected);
+        let send = |mime: &str, data: &str| {
+            validate_attachments_owned(vec![input(mime, Some(leaf), data.to_owned())])
+        };
+        assert!(matches!(send("video/mp4", &encoded).unwrap().as_slice(),
+            [UserAttachment::Recording(file)] if file.name.as_deref() == Some(leaf)
+                && file.media_type == "video/mp4" && file.data == encoded));
+        for mime in ["video/x-m4v", "audio/mp4", "video/quicktime"] {
+            assert!(send(mime, &encoded).is_err());
+        }
+        for brand in [b"qt  ", b"M4A ", b"heic"] {
+            let mut changed = M4V_SAMPLE.to_vec();
+            changed[8..12].copy_from_slice(brand);
+            std::fs::write(&path, &changed).unwrap();
+            let data = opencode_core::encode_base64(&changed);
+            assert!(recording::read(path.to_str().unwrap()).is_err());
+            assert!(recording::inspect(leaf, &data).is_err());
+            assert!(send("video/mp4", &data).is_err());
+            assert!(send("video/quicktime", &data).is_err());
+        }
+    }
 
     const PNG_HEADER: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 

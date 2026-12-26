@@ -223,6 +223,22 @@ fn output_dir() -> (tempfile::TempDir, PathBuf) {
 }
 
 #[test]
+fn m4v_copy_suffix_requires_a_verified_video() {
+    assert_eq!(
+        suggestion("clips/Demo.M4V", crate::attachments::M4V_SAMPLE),
+        ("Demo.M4V".to_owned(), "m4v".to_owned())
+    );
+    assert_eq!(
+        suggestion("clips/Demo.M4V", b"not mpeg"),
+        ("Demo.M4V.bin".to_owned(), "bin".to_owned())
+    );
+    assert_eq!(
+        suggestion("Demo.M4V.cmd", crate::attachments::M4V_SAMPLE).1,
+        "txt"
+    );
+}
+
+#[test]
 fn copy_keeps_safe_suffixes_and_never_proposes_a_launcher() {
     for name in [
         "Résumé.md",
@@ -232,7 +248,7 @@ fn copy_keeps_safe_suffixes_and_never_proposes_a_launcher() {
         "sample.mp4",
         "asset.png",
     ] {
-        let (proposal, ext) = suggestion(name);
+        let (proposal, ext) = suggestion(name, &[]);
         assert_eq!(proposal, name);
         assert!(valid_leaf(&proposal, &ext));
     }
@@ -251,7 +267,7 @@ fn copy_keeps_safe_suffixes_and_never_proposes_a_launcher() {
         "NUL",
         "doc.docm",
     ] {
-        let (proposal, ext) = suggestion(name);
+        let (proposal, ext) = suggestion(name, &[]);
         assert!(matches!(ext.as_str(), "bin" | "txt"), "{name}");
         assert!(valid_leaf(&proposal, &ext), "{proposal}");
     }

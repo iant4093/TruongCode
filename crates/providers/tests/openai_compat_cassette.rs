@@ -2866,6 +2866,59 @@ async fn gateway_aliases_change_only_explicit_wire_names_and_keep_literal_slashe
 }
 
 #[tokio::test]
+async fn keyless_local_chat_and_responses_omit_the_setup_placeholder_on_every_attempt() {
+    for responses in [false, true] {
+        for key in ["local-no-key", "real-local-credential"] {
+            let mut turns = vec![CassetteTurn {
+                status: 503,
+                headers: HashMap::from([("retry-after".into(), "0".into())]),
+                sse_frames: vec![],
+            }];
+            if responses {
+                turns.push(responses_turn(vec![json!({
+                    "type":"response.completed", "response":{"status":"completed","output":[]}
+                })]));
+            } else {
+                turns.extend(load_cassette("basic_text.jsonl"));
+            }
+            let server = MockServer::start(turns).await;
+            let path = if responses {
+                "/v1/responses"
+            } else {
+                "/v1/chat/completions"
+            };
+            let client = OpenAiCompatProvider::with_responses_transport(
+                OpenAiCompatConfig {
+                    base_url: format!("{}{path}", server.base_url),
+                    api_key: key.into(),
+                },
+                vec![],
+                true,
+            )
+            .with_provider_id("lab")
+            .with_retry_policy(fast_retry_policy());
+            let mut request = base_request();
+            request.messages[0].session_id = Uuid::new_v4();
+            ok_chunks(&collect_chunks(&client, request).await);
+            let sent = server.requests();
+            assert_eq!(sent.len(), 2);
+            for post in sent {
+                assert_eq!(post.path, path);
+                assert_eq!(post.method, "POST");
+                assert!(!post.headers.contains_key("upgrade"));
+                assert!(!post.headers.contains_key("x-api-key"));
+                assert!(!post.body.to_string().contains(key));
+                if key == "local-no-key" {
+                    assert!(!post.headers.contains_key("authorization"));
+                } else {
+                    assert_eq!(post.headers["authorization"], format!("Bearer {key}"));
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn gateway_aliases_cannot_enable_a_native_route_or_rebind_a_different_provider() {
     let server = MockServer::from_cassette("basic_text.jsonl").await;
     for (id, local, remote) in [("lan", "other/foo", "foo"), ("lan", "lan/foo", "bar")] {

@@ -3,7 +3,30 @@
 //! URLs. Neither decoder can open a file or request remote content.
 use super::super::{ALLOWED_IMAGE_TYPES, PDF_MEDIA_TYPE};
 use super::{invalid, malformed, Deserialize, MessagePart, RawValue, TransferError};
-use opencode_core::recording::recording_kind;
+use opencode_core::recording::{
+    recording_kind, recording_mime_for_file, validate_recording_payload, RecordingError,
+    MAX_ENCODED_RECORDING_LEN,
+};
+
+const M4V: &str = "video/x-m4v";
+
+fn recording(mime: &str) -> bool {
+    mime == M4V || recording_kind(mime).is_some()
+}
+
+// Keep the declared MIME until legacy data URLs have matched their exact
+// prefix. Canonicalize only after checking the embedded video itself.
+pub(super) fn validate_recording(mime: &mut String, data: &str) -> Result<usize, RecordingError> {
+    if mime.as_str() != M4V {
+        return validate_recording_payload(mime, data);
+    }
+    if data.len() > MAX_ENCODED_RECORDING_LEN {
+        return Err(RecordingError::TooLarge);
+    }
+    let bytes = opencode_core::decode_base64(data).map_err(|_| RecordingError::Encoding)?;
+    *mime = recording_mime_for_file("m4v", &bytes)?.to_owned();
+    Ok(bytes.len())
+}
 
 #[derive(Deserialize)]
 struct Source {
@@ -38,10 +61,8 @@ struct LegacyFile {
 
 fn supported(mime: Option<String>) -> Option<String> {
     let mime = mime?.trim().to_ascii_lowercase();
-    (mime == PDF_MEDIA_TYPE
-        || ALLOWED_IMAGE_TYPES.contains(&mime.as_str())
-        || recording_kind(&mime).is_some())
-    .then_some(mime)
+    (mime == PDF_MEDIA_TYPE || ALLOWED_IMAGE_TYPES.contains(&mime.as_str()) || recording(&mime))
+        .then_some(mime)
 }
 
 // The shared transfer validator checks the bytes, count, total size and
@@ -55,7 +76,7 @@ fn embedded(media_type: String, data: String, name: Option<String>) -> MessagePa
             data,
             name,
         }
-    } else if recording_kind(&media_type).is_some() {
+    } else if recording(&media_type) {
         MessagePart::Recording {
             media_type,
             data,

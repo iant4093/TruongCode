@@ -2101,7 +2101,14 @@ fn http_error_message(status: u16, body: &str, api_key: &str) -> String {
     } else {
         bounded
     };
-    redact_secret(&base, api_key)
+    let message = redact_secret(&base, api_key);
+    // History can still contain Responses receipts after a model switch.
+    // Their exact retry signal must never originate from an Anthropic error.
+    if matches!(status, 400 | 422) && message == "invalid_encrypted_content" {
+        "Anthropic rejected the encrypted content in this request.".into()
+    } else {
+        message
+    }
 }
 
 fn extract_error_detail(body: &str) -> Option<String> {
@@ -3458,6 +3465,12 @@ mod tests {
     #[test]
     fn http_errors_map_statuses_and_redact_the_api_key() {
         let secret = "sk-ant-super-secret";
+        let actionable = "Unexpected invalid_encrypted_content field";
+        assert_eq!(http_error_message(400, actionable, secret), actionable);
+        assert_eq!(
+            http_error_message(409, "invalid_encrypted_content", secret),
+            "invalid_encrypted_content"
+        );
         let body = json!({
             "type": "error",
             "error": {"type": "authentication_error", "message": "bad key sk-ant-super-secret"}

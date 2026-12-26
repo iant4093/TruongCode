@@ -780,7 +780,7 @@ fn media_type_for_extension(extension: &str) -> Option<(&'static str, MediaCateg
         "m4a" => Some(("audio/mp4", MediaCategory::Audio)),
         "ogg" => Some(("audio/ogg", MediaCategory::Audio)),
         "flac" => Some(("audio/flac", MediaCategory::Audio)),
-        "mp4" => Some(("video/mp4", MediaCategory::Video)),
+        "mp4" | "m4v" => Some(("video/mp4", MediaCategory::Video)),
         "webm" => Some(("video/webm", MediaCategory::Video)),
         "mov" => Some(("video/quicktime", MediaCategory::Video)),
         "pdf" => Some(("application/pdf", MediaCategory::Pdf)),
@@ -1013,7 +1013,7 @@ fn sniff_media_mime(bytes: &[u8]) -> Option<&'static str> {
 /// absolute/`..` paths, missing files and directories are rejected). The
 /// extension allowlist maps to a MIME type and category-specific byte cap:
 /// images (PNG/JPEG/GIF/WebP/BMP/SVG) 8 MiB, audio (MP3/WAV/M4A/OGG/FLAC)
-/// 24 MiB, video (MP4/WebM/MOV) 32 MiB, PDF 32 MiB. Over-cap files are
+/// 24 MiB, video (MP4/M4V/WebM/MOV) 32 MiB, PDF 32 MiB. Over-cap files are
 /// rejected with the category's clean error, never truncated, and the read
 /// itself is bounded at cap + 1 bytes. The bytes must sniff to the extension's
 /// MIME type. Returns standard padded base64; nothing is logged.
@@ -1030,7 +1030,7 @@ pub fn read_media(root: &Path, raw: &str) -> Result<WorkspaceMedia, String> {
         .unwrap_or_default();
     let Some((mime, category)) = media_type_for_extension(&extension) else {
         return Err(format!(
-            "`{raw}` isn't a supported preview type. Only images (PNG, JPEG, GIF, WebP, BMP, SVG), audio (MP3, WAV, M4A, OGG, FLAC), video (MP4, WebM, MOV) and PDF files can be previewed."
+            "`{raw}` isn't a supported preview type. Only images (PNG, JPEG, GIF, WebP, BMP, SVG), audio (MP3, WAV, M4A, OGG, FLAC), video (MP4, WebM, MOV) and PDF files can be previewed. M4V files must contain MP4 video."
         ));
     };
     let max_bytes = category.max_bytes();
@@ -1044,7 +1044,14 @@ pub fn read_media(root: &Path, raw: &str) -> Result<WorkspaceMedia, String> {
     if bytes.is_empty() {
         return Err(format!("`{raw}` is empty."));
     }
-    if sniff_media_mime(&bytes) != Some(mime) {
+    // M4V may also be an elementary stream. Require an MPEG-4 container
+    // with a video track before returning it as video/mp4.
+    let matches = if extension == "m4v" {
+        opencode_core::recording::is_mp4_video(&bytes)
+    } else {
+        sniff_media_mime(&bytes) == Some(mime)
+    };
+    if !matches {
         return Err(format!(
             "`{raw}` does not match its {} file type.",
             category.label()
@@ -1667,6 +1674,33 @@ mod tests {
             fs::write(root.path().join(name), bytes).expect("write media fixture");
         }
         root
+    }
+
+    #[test]
+    fn m4v_preview_verifies_container_and_tracks_under_the_video_cap() {
+        let root = tempfile::tempdir().unwrap();
+        let name = "demo.M4v";
+        let path = root.path().join(name);
+        let bytes = crate::attachments::M4V_SAMPLE;
+        fs::write(&path, bytes).unwrap();
+        let media = read_media(root.path(), name).unwrap();
+        assert_eq!(media.mime, "video/mp4");
+        assert_eq!(media.name, name);
+        assert_eq!(media.base64, encode_base64(bytes));
+        for wrong in [MP4_BYTES, M4A_BYTES, MOV_BYTES, WEBM_BYTES, WAV_BYTES] {
+            fs::write(&path, wrong).unwrap();
+            assert!(read_media(root.path(), name)
+                .unwrap_err()
+                .contains("does not match its video file type"));
+        }
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_VIDEO_BYTES as u64 + 1)
+            .unwrap();
+        assert_eq!(
+            read_media(root.path(), name).unwrap_err(),
+            ERR_VIDEO_TOO_LARGE
+        );
     }
 
     #[test]

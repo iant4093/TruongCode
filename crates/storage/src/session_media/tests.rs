@@ -331,3 +331,31 @@ fn reviewed_recording_rejects_replacement_or_archive_during_validation_and_inval
         assert!(read(&|| {}).is_none());
     }
 }
+
+#[test]
+fn history_index_defers_decoding_and_never_delivers_invalid_media() {
+    let db = SqliteRepository::open_in_memory().unwrap();
+    let session = db.create_session(&NewSession::new("work", "test")).unwrap();
+    for data in [sound(5), "!!!!".into(), video()] {
+        let mut request = row(session.id);
+        request.parts[1] = MessagePart::recording("audio/wav", &data, None);
+        db.append_message(&request).unwrap();
+        let index = VisibleRecording::index(&request, 1).unwrap();
+        let valid = data == sound(5);
+        assert_eq!(VisibleRecording::capture(&request, 1).is_some(), valid);
+        assert_eq!(
+            db.visible_recording("work", session.id, None, &index)
+                .unwrap(),
+            valid.then(|| data.clone())
+        );
+        assert_eq!(
+            db.visible_recording_bytes("work", session.id, None, &index)
+                .unwrap(),
+            valid.then(|| opencode_core::decode_base64(&data).unwrap())
+        );
+    }
+    let mut wrong = row(session.id);
+    assert!(VisibleRecording::index(&wrong, 2).is_none());
+    wrong.role = Role::Assistant;
+    assert!(VisibleRecording::index(&wrong, 1).is_none());
+}

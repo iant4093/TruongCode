@@ -192,6 +192,22 @@ it('orders and bounds visible mentions across blocks, apart from stale or forged
   expect(host.querySelectorAll('[data-md-clip]')).toHaveLength(28);
 });
 
+it('recognizes mixed-case M4V replies only as local, matching MPEG-4 video', () => {
+  const item = clipMention('/project', './clips/夏.M4v')!;
+  expect(item.path).toBe('clips/夏.M4v');
+  expect(item.mime).toBe('video/mp4');
+  const reply: WorkspaceMedia = {
+    path: item.path, name: '夏.M4v', mime: 'video/mp4', mtime_ms: 1, bytes: 69,
+    base64: 'AAAAEGZ0eXBNNFYgAAAAAAAAACxtb292AAAAJHRyYWsAAAAcbWRpYQAAABRoZGxyAAAAAAAAAAB2aWRlAAAACW1kYXR4',
+  };
+  expect(clipBlob(item, reply)).toMatchObject({ type: 'video/mp4', size: 69 });
+  expect(clipBlob(item, { ...reply, mime: 'video/x-m4v' })).toBeUndefined();
+  for (const path of ['../outside.m4v', 'https://site/file.M4V', 'demo.m4v.svg', '.secret/a.m4v']) {
+    expect(clipMention('/project', path)).toBeUndefined();
+  }
+  expect(invoke).not.toHaveBeenCalled();
+});
+
 it('rejects an unexpected IPC identity, name, payload, MIME or size before allocating a source', () => {
   const { item } = clip();
   expect(clipBlob(item, audio)?.type).toBe('audio/wav');

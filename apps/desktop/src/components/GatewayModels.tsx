@@ -15,6 +15,9 @@ import {
 } from '../lib/gatewayDiscovery';
 
 const pageSize = 30;
+const formats = {
+  openai: 'OpenAI-compatible', litellm: 'LiteLLM', lmstudio: 'LM Studio',
+} satisfies Record<DiscoveryRequest['format'], string>;
 
 function GatewaySelection({ list, text, onAdd }: {
   list: GatewayList;
@@ -136,21 +139,20 @@ function GatewaySelection({ list, text, onAdd }: {
   );
 }
 
-export function GatewayModels({ draft, disabled, onAdd, source, onReset }: {
+export function GatewayModels({ draft, disabled, onAdd, source, onReset, format, onFormat }: {
   draft: CustomProviderDraft;
+  format: DiscoveryRequest['format'];
+  onFormat: (format: DiscoveryRequest['format']) => void;
   source?: GatewayList['source'];
   onReset: () => void;
   disabled: boolean;
   onAdd: (value: string, review: GatewayReview | null) => void;
 }) {
-  const [format, setFormat] = useState<DiscoveryRequest['format']>(
-    source && source !== 'models' ? 'litellm' : 'openai',
-  );
   const [pending, setPending] = useState(false);
   const [list, setList] = useState<GatewayList | null>(null);
   const [error, setError] = useState<string | null>(null);
   const active = useRef<symbol | null>(null);
-  const origin = gatewayOrigin(draft.baseUrl);
+  const origin = gatewayOrigin(draft.baseUrl, format);
   const apiKey = draft.apiKey.trim() || null;
 
   function reset() {
@@ -180,9 +182,9 @@ export function GatewayModels({ draft, disabled, onAdd, source, onReset }: {
       if (active.current !== ticket) return;
       const projected = gatewayList(response, request);
       if (projected) setList(projected);
-      else setError(gatewayFailure(null));
+      else setError(gatewayFailure(null, format));
     } catch (reason) {
-      if (active.current === ticket) setError(gatewayFailure(reason));
+      if (active.current === ticket) setError(gatewayFailure(reason, format));
     } finally {
       if (active.current === ticket) {
         active.current = null;
@@ -195,27 +197,37 @@ export function GatewayModels({ draft, disabled, onAdd, source, onReset }: {
     <div className="gateway-discovery">
       <div className="gateway-bar">
         <div className="segmented-control" role="group" aria-label="Model list type">
-          {(['openai', 'litellm'] as const).map((type) => (
+          {(['openai', 'litellm', 'lmstudio'] as const).map((type) => (
             <button key={type} type="button" className="button" aria-pressed={format === type}
               disabled={disabled} onClick={() => {
                 if (type !== format) onReset();
-                setFormat(type);
+                onFormat(type);
               }}>
-              {type === 'openai' ? 'OpenAI-compatible' : 'LiteLLM'}
+              {formats[type]}
             </button>
           ))}
         </div>
         <button type="button" className="button" disabled={disabled || !origin}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter' && (event.repeat || event.nativeEvent.isComposing || event.keyCode === 229)) {
+              event.preventDefault();
+            }
+          }}
           aria-describedby="gateway-hint" onClick={pending || list ? reset : () => void find()}>
           {!pending && !list && <Search size={14} aria-hidden="true" />}
           {pending ? 'Stop waiting' : list ? 'Close list' : 'Find models'}
         </button>
       </div>
       <p id="gateway-hint" className="muted onboarding-hint">
-        {!origin ? 'To find models, use HTTPS or HTTP on localhost. For other HTTP servers, enter IDs manually.' : <>
+        {!origin && format === 'lmstudio' ? <>
+          Enter the LM Studio chat URL on this computer, such as <code>http://localhost:1234/v1</code>.
+          Use a loopback address ending in <code>/v1</code>.
+        </> : !origin ? 'To find models, use HTTPS or HTTP on localhost. For other HTTP servers, enter IDs manually.' : <>
           Find models {apiKey ? 'sends the key entered above to' : 'contacts'}{' '}
           {apiKey && origin.includes(apiKey) ? 'the base URL above' : <bdi dir="ltr">{origin}</bdi>}
           {apiKey ? '.' : ' without a key.'} Saved and environment keys are never used here.
+          {format === 'lmstudio' && <> The list uses <code>/api/v1/models</code> under the same path prefix.
+            Chat stays on <code>/v1</code>.</>}
         </>}
       </p>
       {source && <p className="muted onboarding-hint">Changing the list type or starting a new lookup clears the current review.</p>}

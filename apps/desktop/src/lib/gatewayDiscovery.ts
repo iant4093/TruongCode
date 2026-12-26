@@ -5,11 +5,22 @@ const bytes = new TextEncoder();
 const number = new Intl.NumberFormat();
 const maxRows = 4096;
 
-/** Mirror the host's discovery constraints for an honest preflight hint. The
- * host still validates and builds every request, including fallback pages. */
-export function gatewayOrigin(value: string): string | null {
+/** LM Studio uses a sibling endpoint under the same prefix. Check the raw
+ * spelling too, before URL can expand shorthand IPv4 or fold path segments.
+ * The host remains responsible for validating and building the request. */
+function localStudioBase(raw: string, url: URL): boolean {
+  const [authority, ...segments] = raw.slice(raw.indexOf('://') + 3).split('/');
+  const match = /^(localhost|\[::1\]|127(?:\.[0-9]{1,3}){3})(?::[0-9]{1,5})?$/i.exec(authority);
+  if (!match || match[1].toLowerCase() !== url.hostname) return false;
+  if (segments.at(-1) === '') segments.pop();
+  if (segments.pop() !== 'v1' || /^(api|v1)$/i.test(segments.at(-1) ?? '')) return false;
+  return segments.every((part) => /^[A-Za-z0-9._~-]+$/.test(part));
+}
+
+export function gatewayOrigin(value: string, format: DiscoveryRequest['format'] = 'openai'): string | null {
   const url = customBaseUrl(value);
   if (!url) return null;
+  if (format === 'lmstudio') return value === value.trim() && localStudioBase(value, url) ? url.origin : null;
   const loopback = url.hostname === 'localhost' || url.hostname === '[::1]' ||
     /^127\.\d+\.\d+\.\d+$/.test(url.hostname);
   return url.protocol === 'https:' || loopback ? url.origin : null;
@@ -19,6 +30,7 @@ export const gatewaySources = {
   models: 'OpenAI-compatible list',
   model_info: 'LiteLLM model info',
   fallback: 'LiteLLM returned a basic list instead of deployment info',
+  lmstudio: 'LM Studio local model list',
 };
 
 export interface GatewayModel {
@@ -86,8 +98,12 @@ export function gatewayEvidence(row: CustomModelSettings): string {
 
 /** The list is preview-only. Adding IDs never opts into any settings. */
 export function gatewayList(preview: DiscoveryPreview, request: DiscoveryRequest): GatewayList | null {
-  if (!preview || (request.format === 'openai' ? preview.source !== 'models'
-    : preview.source !== 'model_info' && preview.source !== 'fallback') ||
+  const matches = preview && (
+    (request.format === 'openai' && preview.source === 'models') ||
+    (request.format === 'litellm' && (preview.source === 'model_info' || preview.source === 'fallback')) ||
+    (request.format === 'lmstudio' && preview.source === 'lmstudio' && gatewayOrigin(request.baseUrl, request.format))
+  );
+  if (!matches ||
     !Array.isArray(preview.models) || !Number.isInteger(preview.omitted) ||
     preview.omitted < 0 || preview.omitted + preview.models.length > maxRows) return null;
   const models: GatewayModel[] = [];
@@ -96,7 +112,10 @@ export function gatewayList(preview: DiscoveryPreview, request: DiscoveryRequest
     if (!identifier(row?.id, request.apiKey) || ids.has(row.id) ||
         (row.upstream !== null && !identifier(row.upstream, request.apiKey))) return null;
     ids.add(row.id);
-    const settings = projectSettings(row);
+    if (request.format === 'lmstudio' && row.upstream !== null) return null;
+    const settings = projectSettings(request.format === 'lmstudio' ? {
+      id: row.id, contextWindow: row.contextWindow, tools: row.tools, vision: row.vision,
+    } : row);
     models.push({ id: row.id, upstream: row.upstream, evidence: settings ? gatewayEvidence(settings) : '', settings });
   }
   return { source: preview.source, models, omitted: preview.omitted };
@@ -176,7 +195,13 @@ export function gatewayRows(
 }
 
 /** Never render an arbitrary IPC error or include a provider response. */
-export function gatewayFailure(reason: unknown): string {
+export function gatewayFailure(reason: unknown, format?: DiscoveryRequest['format']): string {
+  if (format === 'lmstudio') {
+    if (typeof reason === 'string' && /^The gateway refused model discovery \(HTTP (401|403)\)\./.test(reason)) {
+      return 'Access denied. Check authentication on the local LM Studio server.';
+    }
+    return 'Could not list LM Studio models. Check the local server and its chat URL, or enter IDs manually.';
+  }
   if (typeof reason === 'string') {
     if (reason === 'Model discovery timed out.') return 'The gateway timed out. Try again or enter IDs manually.';
     if (reason === 'The gateway redirected model discovery. Enter its final API base URL directly.') {

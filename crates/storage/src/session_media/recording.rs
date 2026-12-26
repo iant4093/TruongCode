@@ -36,6 +36,21 @@ pub struct VisibleRecording {
 impl VisibleRecording {
     /// Capture the part at its original ordinal among all message parts.
     pub fn capture(message: &Message, ordinal: usize) -> Option<Self> {
+        let receipt = Self::index(message, ordinal)?;
+        let MessagePart::Recording {
+            media_type, data, ..
+        } = message.parts.get(ordinal)?
+        else {
+            return None;
+        };
+        validate_recording_payload(media_type, data).ok()?;
+        Some(receipt)
+    }
+
+    /// Bind a displayed row without base64 decoding each clip on session
+    /// open. The receipt grants no access by itself. A selected recording
+    /// must still match this exact row and pass the full container check.
+    pub fn index(message: &Message, ordinal: usize) -> Option<Self> {
         if message.role != Role::User {
             return None;
         }
@@ -51,7 +66,13 @@ impl VisibleRecording {
         if name.as_ref().is_some_and(|name| name.len() > MAX_NAME) {
             return None;
         }
-        validate_recording_payload(media_type, data).ok()?;
+        if data.is_empty()
+            || data.len() > MAX_ENCODED_RECORDING_LEN
+            || !data.len().is_multiple_of(4)
+            || opencode_core::recording::recording_kind(media_type).is_none()
+        {
+            return None;
+        }
         // The repository serializes a MessagePart directly. Hash that exact
         // representation, including the original optional name and MIME,
         // without keeping a second copy of the base64 in memory.
@@ -68,7 +89,7 @@ impl VisibleRecording {
 }
 
 impl SqliteRepository {
-    /// Retrieve only the exact, previously validated recording's base64.
+    /// Retrieve only the exact, newly validated recording's base64.
     /// A missing, corrupt, archived or replaced selection is unavailable.
     pub fn visible_recording(
         &self,
@@ -77,10 +98,33 @@ impl SqliteRepository {
         parent: Option<Uuid>,
         recording: &VisibleRecording,
     ) -> Result<Option<String>, StorageError> {
+        self.with_recording(workspace, session, parent, recording, |data, _| data)
+    }
+
+    /// Deliver bounded bytes to the selected local decoder. The terminal
+    /// never needs to retain an encoded copy or decode the same part twice.
+    pub fn visible_recording_bytes(
+        &self,
+        workspace: &str,
+        session: Uuid,
+        parent: Option<Uuid>,
+        recording: &VisibleRecording,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        self.with_recording(workspace, session, parent, recording, |_, bytes| bytes)
+    }
+
+    fn with_recording<T>(
+        &self,
+        workspace: &str,
+        session: Uuid,
+        parent: Option<Uuid>,
+        recording: &VisibleRecording,
+        finish: impl FnOnce(String, Vec<u8>) -> T,
+    ) -> Result<Option<T>, StorageError> {
         if recording.session != session {
             return Ok(None);
         }
-        self.recording_at(
+        let selected = self.recording_at(
             workspace,
             (session, None),
             parent,
@@ -93,11 +137,22 @@ impl SqliteRepository {
                     return None;
                 }
                 match serde_json::from_slice::<MessagePart>(payload) {
-                    Ok(MessagePart::Recording { data, .. }) => Some(data),
+                    Ok(MessagePart::Recording {
+                        media_type, data, ..
+                    }) => Some((media_type, data)),
                     _ => None,
                 }
             },
-        )
+        )?;
+        // Never run base64 and media validation under the SQLite lock.
+        Ok(selected.and_then(|(mime, data)| {
+            if data.len() > MAX_ENCODED_RECORDING_LEN {
+                return None;
+            }
+            let bytes = opencode_core::decode_base64(&data).ok()?;
+            opencode_core::recording::validate_recording_bytes(&mime, &bytes).ok()?;
+            Some(finish(data, bytes))
+        }))
     }
 
     /// Check a desktop projection against one saved user recording on a

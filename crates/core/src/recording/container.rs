@@ -91,6 +91,51 @@ fn member<'a>(mut atoms: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
     None
 }
 
+/// An M4V suffix can also mean a raw elementary stream. Require a known
+/// MPEG-4 video or generic major brand and reject conflicting audio, still
+/// image and QuickTime brands before inspecting the actual tracks.
+pub(super) fn mp4_video(input: &[u8]) -> bool {
+    let mut remaining = input;
+    let Some((b"ftyp", brands)) = atom(&mut remaining) else {
+        return false;
+    };
+    brands.len() >= 8
+        && brands.len().is_multiple_of(4)
+        && matches!(
+            &brands[..4],
+            b"M4V "
+                | b"M4VH"
+                | b"M4VP"
+                | b"mp41"
+                | b"mp42"
+                | b"avc1"
+                | b"isom"
+                | b"iso2"
+                | b"iso3"
+                | b"iso4"
+                | b"iso5"
+                | b"iso6"
+                | b"dash"
+                | b"MSNV"
+                | b"msnv"
+        )
+        && !brands[8..].chunks_exact(4).any(|brand| {
+            matches!(
+                brand,
+                b"qt  "
+                    | b"M4A "
+                    | b"M4B "
+                    | b"M4P "
+                    | b"F4A "
+                    | b"F4B "
+                    | b"avif"
+                    | b"heic"
+                    | b"mif1"
+            )
+        })
+        && iso(input) == Some("video/mp4")
+}
+
 pub(super) fn iso(mut input: &[u8]) -> Option<&'static str> {
     let mut qt = None;
     let mut samples = false;

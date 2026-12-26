@@ -1249,7 +1249,7 @@ export interface CustomProviderInput {
 /** One read-only gateway lookup. The host only uses a key supplied here. */
 export interface DiscoveryRequest {
   baseUrl: string;
-  format: 'openai' | 'litellm';
+  format: 'openai' | 'litellm' | 'lmstudio';
   apiKey: string | null;
 }
 
@@ -1268,7 +1268,7 @@ export interface DiscoveredModel {
 }
 
 export interface DiscoveryPreview {
-  source: 'models' | 'model_info' | 'fallback';
+  source: 'models' | 'model_info' | 'fallback' | 'lmstudio';
   models: DiscoveredModel[];
   omitted: number;
 }
@@ -4850,7 +4850,7 @@ export interface TerminalFileLink {
 /**
  * T59/T83 preview media payload from `read_workspace_media`: an allowlisted
  * image (PNG/JPEG/GIF/WebP/BMP/SVG), audio (MP3/WAV/M4A/OGG/FLAC), video
- * (MP4/WebM/MOV) or PDF file as standard padded base64 (no `data:` prefix).
+ * (MP4/M4V/WebM/MOV) or PDF file as standard padded base64 (no `data:` prefix).
  * `bytes` is the decoded byte count and `mtime_ms` the file modification time
  * in Unix epoch milliseconds. Per-category caps (images 8 MiB, audio 24 MiB,
  * video/PDF 32 MiB) reject over-cap files, never truncate them. The command

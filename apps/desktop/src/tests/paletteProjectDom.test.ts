@@ -94,6 +94,107 @@ const chooseScope = (label: string) => click('#quick-switch-' + label);
 const selectedScope = () => host.querySelector<HTMLElement>('.quick-switch-tabs [aria-selected=true]')?.textContent;
 
 describe('Quick switcher tabs', () => {
+  it('turns bug project:river into a scoped query and keeps it through Archived without starting a new thread', async () => {
+    const restore = vi.fn();
+    const first = { ...local, title: 'bug in local project' };
+    const second = { ...visible, title: 'bug in river' };
+    const archived = { ...rows[3]!, title: 'bug fixed in river' };
+    const overview = { ...source, sessions: [first, second, archived, muted, ...rows.slice(4)] };
+    const scope = { ...inventory, source: overview };
+    localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ archived: [archived.id] }));
+    await render({
+      inventory: scope, sessions: [first, second], archived: [archived], onPickArchived: restore,
+      projects: [projects[0]!, { ...projects[1]!, name: 'River' }],
+    });
+    await type('bug project:river');
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    expect(active()?.textContent).toContain('River');
+    expect(titles()).toEqual([]);
+    expect(files).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalled();
+    await key('Enter');
+    expect(selectedScope()).toBe('All');
+    expect(input().value).toBe('bug');
+    expect(input().selectionStart).toBe(3);
+    expect(titles()).toEqual([second.title]);
+    await chooseScope('sessions');
+    expect(input().value).toBe('bug');
+    expect(titles()).toEqual([second.title]);
+    await chooseScope('archived');
+    expect(input().value).toBe('bug');
+    expect(titles()).toEqual([archived.title]);
+    expect(active()).toBeNull();
+    await key('Enter');
+    expect(restore).not.toHaveBeenCalled();
+    await key('ArrowDown');
+    await key('Enter');
+    expect(restore).toHaveBeenCalledWith(archived, overview);
+    expect(pick).not.toHaveBeenCalled();
+    expect(open).not.toHaveBeenCalled();
+    expect(files).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it('uses the current quick switcher binding, preserves selection on cancel and clears only an empty filter', async () => {
+    const pickerKeymap = effectiveKeymap({ openProject: ['Mod+Alt+P'] }, true);
+    expect(pickerKeymap.byChord['Mod+Alt+P']).toBe('openProject');
+    await render({ pickerKeymap });
+    await chooseScope('sessions');
+    await type('Local');
+    input().setSelectionRange(1, 4, 'backward');
+    const chord = { metaKey: true, altKey: true, code: 'KeyP' };
+    await key('o', { metaKey: true });
+    expect(host.querySelector('.palette-filter-row')).toBeNull();
+    for (const init of [{ ...chord, repeat: true }, { ...chord, isComposing: true }]) {
+      await key('p', init);
+      expect(host.querySelector('.palette-filter-row')).toBeNull();
+    }
+    await key('p', chord);
+    expect(input().value).toBe('');
+    expect(host.querySelectorAll('.palette-filter-row')).toHaveLength(3);
+    await type('D:/work');
+    await key('Escape');
+    expect(close).not.toHaveBeenCalled();
+    expect([input().value, input().selectionStart, input().selectionEnd, input().selectionDirection])
+      .toEqual(['Local', 1, 4, 'backward']);
+    await click('.palette-project-filter');
+    await click('.palette-filter-row[data-path="' + other + '"]');
+    expect(input().value).toBe('Local');
+    expect(titles()).toEqual([]);
+    await type('Visible');
+    expect(titles()).toEqual(['Visible']);
+    await type('');
+    await key('Backspace', { repeat: true });
+    expect(titles()).toEqual(['Visible', 'Muted']);
+    await key('Backspace');
+    expect(titles()).toEqual(['Local']);
+    expect(selectedScope()).toBe('Sessions');
+    expect(document.activeElement).toBe(input());
+    expect(invoke.mock.calls).toEqual([['get_home_overview', { workspace: other }]]);
+  });
+
+  it('does not show a stale project, reuse a changed alias or transfer a scoped pick to another owner', async () => {
+    const named = [projects[0]!, { ...projects[1]!, name: 'Rivière' }];
+    const settings = { projects: named };
+    await render(settings);
+    await type('Visible project:riv');
+    await key('Enter');
+    expect(titles()).toEqual(['Visible']);
+    await render({ ...settings, inventory: { ...inventory, loading: true } });
+    expect(titles()).toEqual([]);
+    await key('Enter');
+    await render({ projects: named.map((p, i) => ({ ...p, name: i ? 'Other' : 'Rivière' })) });
+    expect(titles()).toEqual([]);
+    expect(host.textContent).toContain('no longer available');
+    await key('Enter');
+    await render({ ...settings, inventory: { ...inventory, hidden: [...inventory.hidden, visible.id] } });
+    expect(titles()).toEqual([]);
+    await key('Enter');
+    expect(pick).not.toHaveBeenCalled();
+    expect(open).not.toHaveBeenCalled();
+    expect(files).not.toHaveBeenCalled();
+  });
+
   it('uses only unbound Mac aliases while the palette input owns focus', async () => {
     await render({ pickerKeymap: effectiveKeymap({}, true) });
     const before = active();

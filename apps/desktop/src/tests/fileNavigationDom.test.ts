@@ -3,6 +3,7 @@ import { act, createElement, useLayoutEffect } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
+import { FILE_VIEWER_WATCH_DEBOUNCE_MS } from '../lib/workspaceWatch';
 import { ToolTimeline } from '../components/ToolTimeline';
 import type { ToolStepView } from '../lib/ledger';
 import { FILE_TABS_KEY, loadFileTabs, type FileTabs } from '../lib/fileTabs';
@@ -695,12 +696,22 @@ it('rejects a snapshot request when the file changed during its read, then permi
   bridge.read.mockImplementationOnce(() => new Promise<WorkspaceFileContent>(done => { resolve = done; }));
   await mount('[Source](src/lines.rs)');
   await activate(link);
-  await changeSource(snapPath);
-  await act(async () => resolve(valid()));
-  await activate('.file-keep-source');
-  expect(container.querySelector(dockedSource)).toBeNull();
-  bridge.read.mockResolvedValueOnce(valid());
-  await activate('[data-refresh-file]');
+  // Deliberately deliver the old notification after the fresh read.
+  // Otherwise the watcher and click race on slow runners.
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    await changeSource(snapPath);
+    await act(async () => resolve(valid()));
+    await activate('.file-keep-source');
+    expect(container.querySelector(dockedSource)).toBeNull();
+    expect(bridge.read).toHaveBeenCalledTimes(1);
+    bridge.read.mockResolvedValueOnce(valid());
+    await activate('[data-refresh-file]');
+    await act(async () => { await vi.advanceTimersByTimeAsync(FILE_VIEWER_WATCH_DEBOUNCE_MS); });
+    expect(bridge.read).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
+  }
   await activate('.file-keep-source');
   expect(container.querySelector(dockedSource)).toBeTruthy();
   expect(bridge.read).toHaveBeenCalledTimes(2);

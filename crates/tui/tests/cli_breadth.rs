@@ -3361,6 +3361,55 @@ api_key_env="TEST_API_KEY"
 }
 
 #[tokio::test]
+async fn model_discovery_lmstudio_is_explicit_read_only_and_preserves_the_selected_origin() {
+    let list = r#"{"models":[{"type":"llm","key":"org/coder","display_name":"raw-proxy-secret","loaded_instances":[{"config":{"context_length":4096}}],"max_context_length":65536,"capabilities":{"vision":false,"trained_for_tool_use":true}},{"type":"embedding","key":"hidden"}]}"#;
+    let (output, request) = discovery_oracle(
+        &[
+            "models",
+            "--provider",
+            "proxy",
+            "--discover",
+            "lmstudio",
+            "--json",
+        ],
+        200,
+        list,
+        "/",
+    )
+    .await;
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert!(request.starts_with("GET /org/api/v1/models HTTP/1.1"));
+    assert!(request
+        .to_ascii_lowercase()
+        .contains("authorization: bearer local-test-credential\r\n"));
+    let result: Value = serde_json::from_str(&stdout_of(&output)).unwrap();
+    assert_eq!(result["source"], "lmstudio");
+    assert_eq!(result["omitted"], 1);
+    assert_eq!(result["models"][0]["id"], "org/coder");
+    assert_eq!(result["models"][0]["contextWindow"], 4096);
+    assert_eq!(result["models"][0]["vision"], false);
+    assert_eq!(result["models"][0]["tools"], true);
+    let (ids, request) = discovery_oracle(
+        &[
+            "models",
+            "--provider",
+            "proxy",
+            "--discover",
+            "lmstudio",
+            "--anonymous",
+            "--ids",
+        ],
+        200,
+        list,
+        "",
+    )
+    .await;
+    assert!(ids.status.success(), "{}", stderr_of(&ids));
+    assert_eq!(stdout_of(&ids), "proxy/org/coder\n");
+    assert!(!request.to_ascii_lowercase().contains("authorization:"));
+}
+
+#[tokio::test]
 async fn model_discovery_uses_only_the_configured_origin_and_never_saves_remote_aliases() {
     let (output,request)=discovery_oracle(
         &["models","--provider","proxy","--discover","litellm","--json"],200,

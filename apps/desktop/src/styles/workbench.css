@@ -6830,6 +6830,26 @@ body:has(> .context-menu) .toast-stack:not([inert]) {
   font-size: 10.5px;
 }
 
+.palette-project-filter {
+  max-width: min(168px, 30%);
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--text-primary) 6%, transparent);
+}
+
+.palette-project-filter span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.palette-project-filter svg,
+.palette-filter-row svg {
+  flex: none;
+}
+
+.palette-filter-row .palette-row-label {
+  max-width: 40%;
+}
+
 .palette-project-drill {
   width: 26px;
   height: 26px;
@@ -6859,6 +6879,11 @@ body:has(> .context-menu) .toast-stack:not([inert]) {
 }
 
 @media (max-width: 560px) {
+  .palette-project-filter span,
+  .palette-project-filter svg:last-child {
+    display: none;
+  }
+
   .palette-panel[data-project-browse] .palette-scope {
     display: none;
   }
@@ -10605,6 +10630,12 @@ body:has(.modal-backdrop > :is(.mcp-dialog, .mcp-import-dialog)) .toast-stack {
 .gateway-page {
   justify-content: flex-end;
   margin-left: auto;
+}
+
+/* Keep Find models, Stop waiting and Close list on the same row when the
+   form is just narrow enough for the controls to wrap. */
+.gateway-discovery > .gateway-bar > .button {
+  min-inline-size: 118px;
 }
 
 .gateway-page .button[aria-disabled='true'] {

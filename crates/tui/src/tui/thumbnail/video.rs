@@ -50,8 +50,19 @@ pub(in crate::tui) fn decode(mime: &str, data: &str, current: impl Fn() -> bool)
     {
         return Err(INVALID);
     }
-    let started = Instant::now();
     let bytes = decode_base64(data).map_err(|_| INVALID)?;
+    decode_bytes(mime, bytes, current)
+}
+
+pub(in crate::tui) fn decode_bytes(
+    mime: &str,
+    bytes: Vec<u8>,
+    current: impl Fn() -> bool,
+) -> Decoded {
+    let started = Instant::now();
+    if !matches!(mime, "video/mp4" | "video/quicktime") || !current() {
+        return Err(INVALID);
+    }
     validate_recording_bytes(mime, &bytes).map_err(|_| INVALID)?;
     inspect_movie(&bytes)?;
     if !current() {

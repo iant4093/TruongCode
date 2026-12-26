@@ -20,6 +20,8 @@ function normalized(text: string) {
 }
 
 function splitTerm(word: string) {
+  // Keep format searches independent of model numbers such as 4 or 4v.
+  if (/^(?:mp[34]|m4[av])$/.test(word)) return [word];
   // o3, 4o, r1 and 7b are identifiers in their own right. Splitting them
   // would let unrelated letters in a provider name satisfy half the query.
   if (/^(?:[a-z]\d+|\d+[a-z])$/.test(word)) return [word];

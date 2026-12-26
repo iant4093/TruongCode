@@ -84,7 +84,7 @@ fn is_chat(id: &str, info: &Value) -> bool {
     .any(|prefix| raw.starts_with(prefix))
 }
 
-fn count(v: &Value) -> Option<u32> {
+pub(super) fn count(v: &Value) -> Option<u32> {
     let number = u32::try_from(v.as_u64()?).ok()?;
     (number > 0).then_some(number)
 }
@@ -208,19 +208,29 @@ fn combine(current: &mut DiscoveredModel, other: DiscoveredModel) {
 impl Collector {
     pub(super) fn add(&mut self, row: Value, source: Source, key: &str) {
         self.count += 1;
-        let (id, info) = if source == Source::ModelInfo {
-            (&row["model_name"], &row["model_info"])
-        } else {
-            (&row["id"], &row)
+        let (id, info) = match source {
+            Source::ModelInfo => (&row["model_name"], &row["model_info"]),
+            Source::LmStudio => (&row["key"], &row),
+            Source::Models | Source::Fallback => (&row["id"], &row),
         };
         let Some(id) = name(id, key) else { return };
+        let model = if source == Source::LmStudio {
+            super::local::lmstudio_model(id, info)
+        } else {
+            is_chat(id, info).then(|| project(id, &row, info, key))
+        };
         // One non-chat deployment makes the entire alias unsuitable for
         // this coding harness. Later duplicates cannot re-enable it.
-        if !is_chat(id, info) {
+        let Some(mut model) = model else {
             self.entries.insert(id.to_owned(), None);
             return;
+        };
+        if source == Source::Models && info["owned_by"] == "vllm" {
+            // vLLM reports total context, not a separate completion budget.
+            model.context_window = model
+                .context_window
+                .or_else(|| count(&info["max_model_len"]));
         }
-        let model = project(id, &row, info, key);
         match self.entries.entry(model.id.clone()) {
             Entry::Vacant(v) => {
                 v.insert(Some(model));

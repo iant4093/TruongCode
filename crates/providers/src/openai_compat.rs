@@ -383,6 +383,9 @@ impl OpenAiCompatProvider {
             let value = crate::timeout::api_key_header(&self.config.api_key)?;
             return Ok(post.header("x-goog-api-key", value));
         }
+        if routes::keyless_local(url, &self.config.api_key) {
+            return Ok(post);
+        }
         Ok(post.bearer_auth(&self.config.api_key))
     }
 

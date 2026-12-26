@@ -89,6 +89,115 @@ afterEach(() => {
 
 const setting = (index: number) => host.querySelectorAll<HTMLInputElement>('.gateway-setting input')[index];
 
+const studioUrl = 'http://localhost:1234/runner/v1/';
+function localPreview(): DiscoveryPreview {
+  const result = preview('lmstudio', 2, 'local');
+  for (const row of result.models) Object.assign(row, {
+    upstream: null, maxOutput: null, tools: false, vision: true, contextWindow: 8192,
+    reasoning: null, inputCostPerMtok: null, outputCostPerMtok: null,
+  });
+  return result;
+}
+
+it('requests LM Studio only on direct activation, then requires separate capability review and setup consent', async () => {
+  await click('LM Studio');
+  expect(button('Find models').disabled).toBe(true);
+  expect(host.querySelector('#gateway-hint')?.textContent).toContain('http://localhost:1234/v1');
+  await click('Find models');
+  expect(lookups()).toEqual([]);
+  fill(field('url'), studioUrl);
+  fill(field('context'), '4096');
+  expect(host.querySelector('#gateway-hint')?.textContent).toContain('without a key');
+  expect(host.querySelector('#gateway-hint')?.textContent).toContain('/api/v1/models');
+  for (const init of [{ repeat: true }, { isComposing: true }, { keyCode: 229 }]) {
+    const held = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...init });
+    act(() => { button('Find models').dispatchEvent(held); });
+    expect(held.defaultPrevented).toBe(true);
+  }
+  expect(lookups()).toEqual([]);
+  discover.mockResolvedValueOnce(localPreview());
+  await click('Find models');
+  expect(lookups()).toEqual([{ baseUrl: studioUrl, format: 'lmstudio', apiKey: null }]);
+  expect(host.querySelector('.gateway-selection')?.textContent).toContain('LM Studio local model list');
+  expect(field('models').value).toBe('');
+  act(() => option(1).click());
+  act(() => option(0).click());
+  await click('Add selected');
+  expect(field('models').value).toBe('local/1\nlocal/0');
+  expect(setting(0).checked).toBe(false);
+  expect(setting(1).checked).toBe(false);
+  expect(field('context').value).toBe('4096');
+  expect(setting(0).parentElement?.textContent).toContain('chat only');
+  expect(setting(0).parentElement?.textContent).toContain('images');
+  act(() => setting(1).click());
+  await click('Continue to workspace');
+  expect(host.querySelector('.onboarding-summary-model')?.textContent).toContain((4096).toLocaleString());
+  expect(calls('complete_setup')).toEqual([]);
+  await click('Custom provider');
+  expect(button('LM Studio').getAttribute('aria-pressed')).toBe('true');
+  expect(setting(0).checked).toBe(false);
+  expect(setting(1).checked).toBe(true);
+  await click('Continue to workspace');
+  await click('Start');
+  expect(calls('complete_setup')[0].customProvider).toEqual({
+    id: 'my-gateway', baseUrl: studioUrl.slice(0, -1), apiKey: null, modelIds: ['local/1', 'local/0'],
+    contextWindow: 4096, modelSettings: [{ id: 'local/0', contextWindow: 8192, tools: false, vision: true }],
+  });
+  expect(lookups()).toHaveLength(1);
+});
+
+it('rejects silent LM Studio fallbacks, late results and reflected errors without leaking a typed key or activating', async () => {
+  await click('LM Studio');
+  fill(field('url'), studioUrl);
+  fill(field('key'), placeholder);
+  const complete: Array<() => void> = [];
+  const delay = () => discover.mockImplementationOnce(() => new Promise((resolve) => {
+    complete.push(() => resolve(localPreview()));
+  }));
+  delay();
+  await click('Find models');
+  expect(lookups()[0]).toEqual({ baseUrl: studioUrl, format: 'lmstudio', apiKey: placeholder });
+  await click('Stop waiting');
+  delay();
+  await click('Find models');
+  await click('OpenAI-compatible');
+  await click('LM Studio');
+  delay();
+  await click('Find models');
+  fill(field('url'), url);
+  expect(field('key').value).toBe('');
+  expect(button('Find models').disabled).toBe(true);
+  fill(field('url'), studioUrl);
+  for (const resume of complete) await act(async () => resume());
+  expect(option(0)).toBeUndefined();
+  expect(lookups()).toHaveLength(3);
+  await click('Find models');
+  expect(option(0)).toBeUndefined();
+  expect(host.querySelector('[role=alert]')?.textContent).toContain('LM Studio');
+  discover.mockRejectedValueOnce('unsafe ' + placeholder);
+  await click('Find models');
+  expect(lookups().at(-1)?.apiKey).toBeNull();
+  expect(host.textContent).not.toContain(placeholder);
+  expect(host.textContent).not.toContain('unsafe');
+  expect(calls('complete_setup')).toEqual([]);
+  expect(JSON.stringify(localStorage)).not.toContain(placeholder);
+});
+
+it('retains LM Studio selection with manual IDs across Back and drops it when the setup owner changes', async () => {
+  await click('LM Studio');
+  fill(field('url'), studioUrl);
+  fill(field('models'), 'manual');
+  await click('Continue to workspace');
+  await click('Custom provider');
+  expect(button('LM Studio').getAttribute('aria-pressed')).toBe('true');
+  expect(lookups()).toEqual([]);
+  await render('/another/project');
+  open();
+  expect(button('OpenAI-compatible').getAttribute('aria-pressed')).toBe('true');
+  expect(field('models').value).toBe('');
+  expect(calls('complete_setup')).toEqual([]);
+});
+
 async function reviewPair() {
   const result = preview('model_info', 3);
   Object.assign(result.models[0], {

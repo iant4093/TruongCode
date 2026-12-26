@@ -12,9 +12,9 @@ use serde::{
 use serde_json::value::RawValue;
 
 use super::{
-    invalid, now_millis, sanitize_import_title, too_large, valid_import_timestamp, validate_parts,
-    ImportedMessage, MessagePart, ParsedSessionImport, Role, TransferError, Uuid,
-    MAX_IMPORT_MESSAGES, MAX_IMPORT_PARTS_PER_MESSAGE, MAX_IMPORT_TOTAL_PARTS,
+    invalid, now_millis, sanitize_import_title, too_large, valid_import_timestamp,
+    validate_parts_with_recordings, ImportedMessage, MessagePart, ParsedSessionImport, Role,
+    TransferError, Uuid, MAX_IMPORT_MESSAGES, MAX_IMPORT_PARTS_PER_MESSAGE, MAX_IMPORT_TOTAL_PARTS,
     MAX_SESSION_IMPORT_BYTES,
 };
 
@@ -129,7 +129,7 @@ pub fn parse_opencode_text(json: &str) -> Result<ParsedSessionImport, TransferEr
     parse(json, false)
 }
 
-/// Import visible text plus supported user images and PDFs whose bytes are
+/// Import visible text plus supported user images, PDFs and recordings whose bytes are
 /// present in this export. No path or URL in the JSON is dereferenced.
 pub fn parse_opencode_media(json: &str) -> Result<ParsedSessionImport, TransferError> {
     parse(json, true)
@@ -219,7 +219,13 @@ fn parse(json: &str, include_media: bool) -> Result<ParsedSessionImport, Transfe
         }
         seen.insert(id);
         if !parts.is_empty() {
-            validate_parts(index + 1, role, &mut parts, &Default::default())?;
+            validate_parts_with_recordings(
+                index + 1,
+                role,
+                &mut parts,
+                &Default::default(),
+                media::validate_recording,
+            )?;
             imported.push(ImportedMessage {
                 id: Uuid::new_v4(),
                 role,
@@ -428,6 +434,116 @@ mod tests {
         }
         let giant = export(json!(vec![json!({}); MAX_IMPORT_MESSAGES + 1]));
         assert!(parse_opencode_media(&giant).is_err());
+    }
+
+    const M4V: &str = "AAAAEGZ0eXBNNFYgAAAAAAAAACxtb292AAAAJHRyYWsAAAAcbWRpYQAAABRoZGxyAAAAAAAAAAB2aWRlAAAACW1kYXR4";
+
+    #[test]
+    fn opencode_m4v_normalizes_only_embedded_user_bytes_across_both_formats() {
+        let payload = export(json!([
+            {"id":"msg_1","type":"user","text":"check","files":[
+                {"mime":"video/x-m4v","name":"C:\\private\\夏.M4V","source":{"type":"inline"},"data":M4V},
+                {"mime":"video/x-m4v","source":{"type":"uri","uri":"file:///private/movie.m4v"},"data":M4V},
+                {"mime":"video/x-m4v","source":{"type":"uri","uri":"file:///private/skip.m4v"}},
+                {"mime":"video/x-m4v","hidden":true,"data":"ignored"},
+                {"mime":"video/x-m4v","synthetic":true,"data":"ignored"},
+                {"mime":"video/x-m4v","ignored":true,"data":"ignored"}
+            ]},
+            {"info":{"id":"msg_2","role":"user","sessionID":"ses_1"},"parts":[
+                {"type":"file","mime":"video/x-m4v","filename":"dir/clip.m4v","sessionID":"ses_1",
+                "messageID":"msg_2","url":format!("data:video/x-m4v;base64,{M4V}")},
+                {"type":"file","mime":"video/x-m4v","url":"https://private/skip.m4v"},
+                {"type":"file","mime":"video/x-m4v","url":"file:///private/skip.m4v"},
+                {"type":"file","mime":"video/x-m4v","url":"data:bad","hidden":true}
+            ]},
+            {"info":{"id":"msg_3","role":"assistant"},"parts":[
+                {"type":"file","mime":"video/x-m4v","url":format!("data:video/x-m4v;base64,{M4V}")}
+            ]}
+        ]));
+        let media = parse_opencode_media(&payload).unwrap();
+        assert_eq!(media.messages.len(), 2);
+        let clip = |name: &str| MessagePart::recording("video/mp4", M4V, Some(name.to_owned()));
+        assert_eq!(
+            media.messages[0].parts,
+            [
+                MessagePart::text("check"),
+                clip("夏.M4V"),
+                clip("video.mp4")
+            ]
+        );
+        assert_eq!(media.messages[1].parts, [clip("clip.m4v")]);
+        let text = parse_opencode_text(&payload).unwrap();
+        assert_eq!(text.messages.len(), 1);
+        assert_eq!(text.messages[0].parts, [MessagePart::text("check")]);
+    }
+
+    #[test]
+    fn opencode_m4v_rejects_wrong_track_brand_prefix_owner_and_count_without_leaking_data() {
+        use crate::cli::attachments::recording_fixture::WAVE;
+        let current = |data| json!({"mime":"video/x-m4v","name":"private.m4v","source":{"type":"inline"},"data":data});
+        let mut other = opencode_core::decode_base64(M4V).unwrap();
+        other[8..12].copy_from_slice(b"M4A ");
+        let mut audio = opencode_core::decode_base64(M4V).unwrap();
+        audio[56..60].copy_from_slice(b"soun");
+        let reject = |payload: String| {
+            let error = parse_opencode_media(&payload).unwrap_err().to_string();
+            assert!(!error.contains("private") && !error.contains(M4V));
+            assert_eq!(
+                parse_opencode_text(&payload).unwrap().messages[0].parts,
+                [MessagePart::text("keep")]
+            );
+        };
+        for files in [
+            json!([current(opencode_core::encode_base64(WAVE))]),
+            json!([current(opencode_core::encode_base64(&other))]),
+            json!([current(opencode_core::encode_base64(&audio))]),
+            json!([current("file:///private/movie.m4v".to_owned())]),
+            json!([{"mime":"video/x-m4v","data":M4V,"source":{"type":"other"}}]),
+            json!(vec![current(M4V.to_owned()); 5]),
+        ] {
+            reject(export(
+                json!([{"id":"msg_1","type":"user","text":"keep","files":files}]),
+            ));
+        }
+        for (prefix, owner) in [
+            ("data:video/mp4;base64,", "msg_1"),
+            ("data:video/x-m4v;codecs=private;base64,", "msg_1"),
+            ("data:video/x-m4v;base64,", "msg_other"),
+        ] {
+            reject(export(
+                json!([{"info":{"id":"msg_1","role":"user"},"parts":[
+                    {"type":"text","text":"keep"},
+                    {"type":"file","mime":"video/x-m4v","messageID":owner,"url":format!("{prefix}{M4V}")}
+                ]}]),
+            ));
+        }
+    }
+
+    #[test]
+    fn opencode_m4v_does_not_expand_native_mime_or_encoded_size_limits() {
+        use opencode_core::recording::{RecordingError, MAX_ENCODED_RECORDING_LEN};
+        let mut native = [MessagePart::recording(
+            "video/x-m4v",
+            M4V,
+            Some("demo.m4v".into()),
+        )];
+        assert!(
+            super::super::validate_parts(1, Role::User, &mut native, &Default::default()).is_err()
+        );
+        let mut mime = "video/x-m4v".to_owned();
+        let oversized = "A".repeat(MAX_ENCODED_RECORDING_LEN + 4);
+        assert_eq!(
+            media::validate_recording(&mut mime, &oversized),
+            Err(RecordingError::TooLarge)
+        );
+        assert_eq!(mime, "video/x-m4v");
+        let references = export(json!([{"id":"msg_1","type":"user","text":"","files":[
+            {"mime":"video/x-m4v","uri":"media:unknown","source":{"type":"inline"}},
+            {"mime":"video/x-m4v","source":{"type":"uri","uri":"https://private/movie.m4v"}},
+            {"mime":"video/x-m4v","data":"","source":{"type":"uri","uri":"file:///private/movie.m4v"}}
+        ]}]));
+        let error = parse_opencode_media(&references).unwrap_err().to_string();
+        assert!(!error.contains("private") && !error.contains("movie.m4v"));
     }
 
     #[test]

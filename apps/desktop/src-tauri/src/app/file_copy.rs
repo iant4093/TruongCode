@@ -175,7 +175,7 @@ pub(super) const FAILED: &str = "The copy could not be saved.";
 
 // Use a passive extension for scripts, launchers and unknown formats. Do
 // not carry execute bits or file associations from workspace metadata.
-fn suggestion(path: &str) -> (String, String) {
+fn suggestion(path: &str, bytes: &[u8]) -> (String, String) {
     let leaf = path.rsplit('/').next().unwrap_or_default();
     let ext = Path::new(leaf)
         .extension()
@@ -231,7 +231,7 @@ fn suggestion(path: &str) -> (String, String) {
             | "odt"
             | "ods"
             | "odp"
-    );
+    ) || (lower == "m4v" && opencode_core::recording::is_mp4_video(bytes));
     let (name, extension) = if keep {
         (leaf.to_owned(), lower)
     } else {
@@ -297,8 +297,10 @@ impl AppRuntime {
                 app.copy_source(&state, ticket).map(|_| ())
             };
             check()?;
-            let digest = blake3::hash(&source.bytes()?);
-            let (name, extension) = suggestion(&source.path);
+            let (digest, (name, extension)) = {
+                let bytes = source.bytes()?;
+                (blake3::hash(&bytes), suggestion(&source.path, &bytes))
+            };
             check()?;
             let Some(output) = choose(&name, &extension)? else {
                 return Ok(false);

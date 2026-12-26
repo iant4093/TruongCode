@@ -101,6 +101,76 @@ fn track(handler: &[u8; 4]) -> Vec<u8> {
 }
 
 #[test]
+fn m4v_requires_mpeg_video_tracks_samples_and_a_matching_brand() {
+    let file = |brands: &[u8], tracks: &[u8], samples: &[u8]| {
+        [
+            atom(b"ftyp", brands),
+            atom(b"moov", tracks),
+            atom(b"mdat", samples),
+        ]
+        .concat()
+    };
+    let video = track(b"vide");
+    let generic = file(b"isom\0\0\0\0mp42", &video, b"frames");
+    let apple = file(
+        b"M4V \0\0\0\0isom",
+        &[track(b"soun"), video.clone()].concat(),
+        b"frames",
+    );
+    for extension in ["m4v", "M4V", "M4v"] {
+        assert_eq!(recording_mime_for_extension(extension), Some("video/mp4"));
+        for bytes in [&generic, &apple] {
+            assert_eq!(recording_mime_for_file(extension, bytes), Ok("video/mp4"));
+        }
+    }
+    assert_eq!(recording_kind("video/x-m4v"), None);
+    assert_eq!(
+        sanitize_recording_name("video/mp4", Some(r"C:\clips\Demo.M4V")),
+        "Demo.M4V"
+    );
+    assert_eq!(sanitize_recording_name("video/mp4", None), "video.mp4");
+    for bytes in [
+        file(b"M4V \0\0\0\0", &track(b"soun"), b"audio"),
+        file(b"qt  \0\0\0\0isom", &video, b"frames"),
+        file(b"M4A \0\0\0\0isom", &video, b"frames"),
+        file(b"heic\0\0\0\0", &video, b"frames"),
+        file(b"isom\0\0\0\0qt  ", &video, b"frames"),
+        file(b"isom\0\0\0\0x", &video, b"frames"),
+        file(b"isom\0\0\0\0", &video, b""),
+        wave(),
+    ] {
+        assert_eq!(
+            recording_mime_for_file("m4v", &bytes),
+            Err(RecordingError::Invalid)
+        );
+    }
+    for prefix in 0..apple.len() {
+        assert!(recording_mime_for_file("m4v", &apple[..prefix]).is_err());
+    }
+}
+
+#[test]
+fn m4v_preview_does_not_expand_the_attachment_budget() {
+    let mut bytes = [
+        atom(b"ftyp", b"M4V \0\0\0\0"),
+        atom(b"moov", &track(b"vide")),
+        b"\0\0\0\0mdat".to_vec(),
+    ]
+    .concat();
+    bytes.resize(MAX_RECORDING_BYTES, 1);
+    assert_eq!(recording_mime_for_file("m4v", &bytes), Ok("video/mp4"));
+    bytes.push(1);
+    assert_eq!(
+        recording_mime_for_file("m4v", &bytes),
+        Err(RecordingError::TooLarge)
+    );
+    bytes.resize(32 * 1024 * 1024, 1);
+    assert!(is_mp4_video(&bytes));
+    bytes.push(1);
+    assert!(!is_mp4_video(&bytes));
+}
+
+#[test]
 fn mp4_and_webm_track_headers_distinguish_audio_video_and_spoofed_files() {
     let file = |brand: &[u8; 4], tracks: &[u8]| {
         [

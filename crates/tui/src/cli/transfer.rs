@@ -856,6 +856,24 @@ pub(super) fn validate_parts(
     parts: &mut [MessagePart],
     id_map: &HashMap<Uuid, Uuid>,
 ) -> Result<(), TransferError> {
+    validate_parts_with_recordings(position, role, parts, id_map, |mime, data| {
+        opencode_core::recording::validate_recording_payload(mime, data)
+    })
+}
+
+// Only the OpenCode importer needs to normalize foreign recording MIME
+// spellings. Keep owner, count and combined budget checks in one place
+// and decode each payload once, after checking the attachment count.
+fn validate_parts_with_recordings(
+    position: usize,
+    role: Role,
+    parts: &mut [MessagePart],
+    id_map: &HashMap<Uuid, Uuid>,
+    check_recording: fn(
+        &mut String,
+        &str,
+    ) -> Result<usize, opencode_core::recording::RecordingError>,
+) -> Result<(), TransferError> {
     let count = parts
         .iter()
         .filter(|part| {
@@ -955,9 +973,7 @@ pub(super) fn validate_parts(
                 data,
                 name,
             } => {
-                use opencode_core::recording::{
-                    sanitize_recording_name, validate_recording_payload, MAX_MESSAGE_RECORDINGS,
-                };
+                use opencode_core::recording::{sanitize_recording_name, MAX_MESSAGE_RECORDINGS};
                 if role != Role::User {
                     return Err(invalid(format!("message {position} has an invalid recording attachment: only user messages can contain recordings")));
                 }
@@ -966,7 +982,7 @@ pub(super) fn validate_parts(
                     return Err(invalid(format!("message {position} has too many recordings ({recordings}, limit {MAX_MESSAGE_RECORDINGS})")));
                 }
                 *media_type = media_type.trim().to_ascii_lowercase();
-                total_bytes += validate_recording_payload(media_type, data).map_err(|error| {
+                total_bytes += check_recording(media_type, data).map_err(|error| {
                     invalid(format!(
                         "message {position} has an invalid recording attachment: {error}"
                     ))

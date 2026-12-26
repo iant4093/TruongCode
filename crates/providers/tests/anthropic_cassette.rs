@@ -1415,6 +1415,118 @@ async fn prefix_rejections_on_relays_and_open_streams_never_resubmit_signed_hist
 }
 
 #[tokio::test]
+async fn switching_to_anthropic_cannot_trigger_a_responses_repair() {
+    use opencode_core::agent::{
+        AgentError, AgentRunner, AgentRunnerConfig, InMemoryMessageStore, MessageStore,
+    };
+    use opencode_core::{ModelSpec, ProviderReplay};
+
+    const CODE: &str = "invalid_encrypted_content";
+    let mut repeated = Vec::new();
+    for (name, status, body, header) in [
+        ("plaintext", 400, format!(" \n{CODE}\t"), None),
+        (
+            "message",
+            422,
+            json!({"error":{"message":CODE}}).to_string(),
+            Some(("retry-after", "30")),
+        ),
+        (
+            "type",
+            400,
+            json!({"error":{"type":CODE}}).to_string(),
+            Some(("x-should-retry", "false")),
+        ),
+    ] {
+        let mut turns = vec![CassetteTurn {
+            status,
+            headers: header
+                .into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect(),
+            sse_frames: vec![body],
+        }];
+        turns.extend(load_cassette("tool_use_stream.jsonl"));
+        turns.extend(load_cassette("text_stream.jsonl"));
+        let server = MockServer::start(turns).await;
+        let session = Uuid::new_v4();
+        let store = Arc::new(InMemoryMessageStore::new());
+        let prior = [
+            Message::text(session, Role::User, "Read the file", 1),
+            Message::new(
+                session,
+                Role::Assistant,
+                vec![
+                    MessagePart::text("Reading now"),
+                    MessagePart::tool_call("old", "read", json!({"path":"src/main.rs"})),
+                    MessagePart::ProviderReplay(ProviderReplay {
+                        provider: "openai_responses".into(),
+                        data: json!({"encrypted_content":"private-proof"}),
+                    }),
+                ],
+                2,
+            ),
+            Message::new(
+                session,
+                Role::Tool,
+                vec![MessagePart::tool_result(
+                    "old",
+                    "read",
+                    "old result",
+                    false,
+                    false,
+                )],
+                3,
+            ),
+        ];
+        for message in &prior {
+            store.save_message(message).unwrap();
+        }
+        let model: ModelSpec = serde_json::from_value(json!({
+            "id":"claude-sonnet-4-5","provider":"anthropic","context_window":100000,"max_output":1024
+        })).unwrap();
+        let provider = Arc::new(provider_for(&server, API_KEY));
+        let runner = AgentRunner::new(
+            AgentRunnerConfig::new(session, provider, model, "test", store.clone())
+                .with_max_steps_per_turn(3),
+        );
+        let result = runner.run_turn("Continue").await;
+        let sent = server.recorded_requests();
+        assert!(sent[0].body.contains("old result"));
+        assert!(!sent[0].body.contains("private-proof"));
+        if sent.len() != 1 {
+            repeated.push(name);
+            continue;
+        }
+        let Err(AgentError::Provider(ProviderError::Http {
+            status: actual,
+            message,
+            retry_after,
+        })) = result
+        else {
+            panic!("expected HTTP rejection for {name}");
+        };
+        assert_eq!(actual, status);
+        assert_ne!(message, CODE);
+        assert!(message.contains("encrypted content"));
+        assert_eq!(
+            retry_after,
+            (status == 422).then_some(Duration::from_secs(30))
+        );
+        let rows = store.load_messages(session).unwrap();
+        assert_eq!(&rows[..prior.len()], &prior);
+        assert!(!rows[prior.len()..]
+            .iter()
+            .flat_map(|row| &row.parts)
+            .any(|part| matches!(
+                part,
+                MessagePart::ToolCall { .. } | MessagePart::ToolResult { .. }
+            )));
+    }
+    assert!(repeated.is_empty(), "unexpected retry at {repeated:?}");
+}
+
+#[tokio::test]
 async fn cumulative_iteration_receipts_replace_earlier_totals_without_requesting_compaction() {
     let receipt = json!({
         "input_tokens":50,"output_tokens":200,"cache_read_input_tokens":90000,

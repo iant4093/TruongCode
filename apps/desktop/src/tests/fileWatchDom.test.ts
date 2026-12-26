@@ -207,6 +207,25 @@ afterEach(() => {
 });
 
 describe('T105 FileViewer watch refresh — text', () => {
+  it('ignores a late watch stat after an explicit refresh but still accepts the next change', async () => {
+    vi.mocked(workspaceFileStat).mockResolvedValue(liveStat(true, 9));
+    const refresh = vi.fn(async () => textFile('notes.md', '# manual\n'));
+    await render(textFile('notes.md', '# origin\n'), { refresh });
+    let resolve!: (stat: ReturnType<typeof liveStat>) => void;
+    vi.mocked(workspaceFileStat).mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+    await watch('changed');
+    await click(q('[data-refresh-file]'));
+    expect(refresh).toHaveBeenCalledTimes(1);
+    await act(async () => resolve(liveStat(true, 9)));
+    await settle();
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(q('[data-md-mock]').textContent).toBe('# manual\n');
+    refresh.mockResolvedValueOnce(textFile('notes.md', '# edited\n'));
+    await watch('changed');
+    expect(refresh).toHaveBeenCalledTimes(2);
+    expect(q('[data-md-mock]').textContent).toBe('# edited\n');
+  });
+
   it('auto-refreshes Markdown in place immediately (no poll wait) and shows Updated just now', async () => {
     let disk = { content: '# v1\n', size: 5, mtime: MTIME };
     const stat = () => liveStat(true, disk.size, disk.mtime);

@@ -16,14 +16,20 @@ pub(super) struct BlockBinding {
     prefix_mismatch_behavior: &'static str,
 }
 
+// A mismatch is only safe to repair on a rejection alone. Extra fields
+// can describe completed work, an output fragment, or a billed response.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Rejection {
     #[serde(rename = "type")]
     kind: String,
     error: Detail,
+    #[serde(rename = "request_id")]
+    _request_id: Option<String>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Detail {
     #[serde(rename = "type")]
     kind: String,
@@ -32,6 +38,7 @@ struct Detail {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Details {
     error_code: Option<serde::de::IgnoredAny>,
 }

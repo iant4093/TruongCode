@@ -127,6 +127,18 @@ fn websocket_requires_direct_endpoint_stateless_session_and_explicit_opt_in() {
             .is_none()
     );
     assert!(eligible("openai", &url, &req, &body).is_some());
+    let local = OpenAiCompatProvider::with_responses_transport(
+        OpenAiCompatConfig {
+            base_url: "http://localhost:1234/v1/responses".into(),
+            api_key: "local-no-key".into(),
+        },
+        vec![],
+        true,
+    )
+    .with_provider_id("openai");
+    assert!(local.socket.is_none());
+    let (local_url, _, local_body) = local.prepare(&req, false).unwrap();
+    assert!(eligible("openai", &local_url, &req, &local_body).is_none());
     assert!(eligible("gateway", &url, &req, &body).is_none());
     assert!(eligible("openai", &format!("{url}?api-version=any"), &req, &body).is_none());
     for key in [

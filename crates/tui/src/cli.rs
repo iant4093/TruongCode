@@ -317,7 +317,7 @@ pub struct RunArgs {
     /// files (20 MiB total), including up to 4 images (8 MiB each, 16 MiB
     /// combined). Each PDF may be up to 16 MiB. Up to 4 recordings, 16 MiB
     /// each, on supported direct routes only. Audio supports WAV, MP3, M4A,
-    /// OGG, FLAC and WebM. Video supports MP4, MOV and WebM.
+    /// OGG, FLAC and WebM. Video supports MP4, M4V, MOV and WebM.
     #[arg(short = 'f', long = "file", value_name = "PATH")]
     pub files: Vec<PathBuf>,
     /// Continue the most recently updated unarchived top-level session in this workspace.

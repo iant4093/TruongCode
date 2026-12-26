@@ -838,6 +838,79 @@ async fn opencode_recording_import_needs_explicit_review_of_exact_bytes_and_hide
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opencode_m4v_import_keeps_embedded_bytes_behind_exact_review() {
+    use crate::{attachments::M4V_SAMPLE, session_import::Target};
+    use tauri_plugin_dialog::FilePath;
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _) = start_runtime(&fixture).await;
+    let workspace = runtime.begin_new_thread().await.unwrap().workspace_path;
+    let target = || Target {
+        workspace_path: workspace.clone(),
+        session_id: None,
+    };
+    let db = SqliteRepository::open(import_file_path(&fixture)).unwrap();
+    let file = fixture.workspace.join("export.json");
+    let export = |data: String| {
+        json!({
+        "info":{"id":"ses_demo","title":"private title"},
+        "messages":[{"type":"user","id":"msg_demo","text":"","files":[
+            {"name":"private/Movie.M4V","data":data,"mime":"video/x-m4v","source":{"type":"inline"}},
+            {"name":"private/missing.m4v","mime":"video/x-m4v","source":{"type":"uri","uri":"file:///never.m4v"}}
+        ]}],
+    }).to_string()
+    };
+    let review = || {
+        runtime.review_opencode_import_with(target(), |reply| {
+            reply(Some(FilePath::Path(file.clone())))
+        })
+    };
+    std::fs::write(&file, export(encode_base64(WAVE))).unwrap();
+    assert!(review().await.is_err());
+    let data = encode_base64(M4V_SAMPLE);
+    std::fs::write(&file, export(data.clone())).unwrap();
+    let preview = review().await.unwrap().unwrap();
+    assert_eq!(
+        json!(preview),
+        json!({
+            "ticket":preview.ticket,"messages":1,"images":0,"documents":0,"recordings":1,
+            "attachmentBytes":M4V_SAMPLE.len()
+        })
+    );
+    let mut changed = M4V_SAMPLE.to_vec();
+    *changed.last_mut().unwrap() = b'y';
+    std::fs::write(&file, export(encode_base64(&changed))).unwrap();
+    assert!(runtime
+        .confirm_opencode_import(target(), preview.ticket)
+        .await
+        .is_err());
+    assert!(db.list_sessions().unwrap().is_empty());
+    std::fs::write(&file, export(data.clone())).unwrap();
+    let selected = review().await.unwrap().unwrap();
+    let result = runtime
+        .confirm_opencode_import(target(), selected.ticket)
+        .await
+        .unwrap();
+    let id = result.session.as_ref().unwrap().id;
+    assert_eq!(
+        db.load_messages(id).unwrap()[0].parts,
+        [MessagePart::recording(
+            "video/mp4",
+            &data,
+            Some("Movie.M4V".into())
+        )]
+    );
+    assert_eq!(
+        json!(result)["messages"][0]["parts"][0]["media_type"],
+        "video/mp4"
+    );
+    assert!(!json!(result).to_string().contains(&data));
+    assert_eq!(provider.request_count(), 0);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn timeline_previews_follow_public_ordinals_and_the_exact_live_owner() {
     let provider = MockProvider::start(Vec::new()).await;
     let fixture = WorkspaceFixture::new(&provider.base_url);

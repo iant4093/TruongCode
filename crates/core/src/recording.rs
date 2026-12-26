@@ -87,6 +87,9 @@ const FORMATS: &[(&str, &str, &str)] = &[
 /// Return the default canonical media type. Use recording_mime_for_file
 /// when bytes are available, since WebM can also contain audio only.
 pub fn recording_mime_for_extension(extension: &str) -> Option<&'static str> {
+    if extension.eq_ignore_ascii_case("m4v") {
+        return Some("video/mp4");
+    }
     FORMATS
         .iter()
         .find(|(_, _, ext)| extension.eq_ignore_ascii_case(ext))
@@ -130,6 +133,13 @@ pub fn sanitize_recording_name(mime: &str, name: Option<&str>) -> String {
     }
 }
 
+/// Check an MPEG-4 video container up to the 32 MiB local preview limit.
+/// This checks the file type, video track and media data without decoding
+/// codecs. Attachment callers must still enforce the smaller input budget.
+pub fn is_mp4_video(bytes: &[u8]) -> bool {
+    bytes.len() <= 32 * 1024 * 1024 && container::mp4_video(bytes)
+}
+
 /// Require the requested file type and a matching container signature.
 /// WebM files from a microphone often have the generic .webm extension.
 pub fn recording_mime_for_file(
@@ -137,6 +147,14 @@ pub fn recording_mime_for_file(
     bytes: &[u8],
 ) -> Result<&'static str, RecordingError> {
     let mime = recording_mime_for_extension(extension).ok_or(RecordingError::Unsupported)?;
+    if extension.eq_ignore_ascii_case("m4v") {
+        if bytes.len() > MAX_RECORDING_BYTES {
+            return Err(RecordingError::TooLarge);
+        }
+        return is_mp4_video(bytes)
+            .then_some(mime)
+            .ok_or(RecordingError::Invalid);
+    }
     if mime == "video/webm" && bytes.len() <= MAX_RECORDING_BYTES {
         return container::webm(bytes).ok_or(RecordingError::Invalid);
     }
