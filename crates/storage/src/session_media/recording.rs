@@ -12,6 +12,7 @@ const LOOKUP: &str = "
     JOIN messages m ON m.session_id=s.id
     JOIN message_parts p ON p.message_id=m.id
     WHERE s.id=?1 AND s.workspace_path=?2 AND s.parent_id IS ?3
+        AND (?8 IS NULL OR s.created_at=?8)
         AND m.id=?4 AND m.role='user' AND m.created_at=?5
         AND p.seq=?6 AND p.kind='recording'
         AND typeof(p.payload_json)='text' AND octet_length(p.payload_json) BETWEEN 1 AND ?7
@@ -76,7 +77,91 @@ impl SqliteRepository {
         parent: Option<Uuid>,
         recording: &VisibleRecording,
     ) -> Result<Option<String>, StorageError> {
-        if recording.session != session || workspace.trim().is_empty() {
+        if recording.session != session {
+            return Ok(None);
+        }
+        self.recording_at(
+            workspace,
+            (session, None),
+            parent,
+            (recording.message, recording.created_at),
+            recording.ordinal,
+            |payload| {
+                // Compare on SQLite's bounded slice before parsing arbitrary
+                // replacement JSON or copying anything out of the row.
+                if blake3::hash(payload) != recording.fingerprint {
+                    return None;
+                }
+                match serde_json::from_slice::<MessagePart>(payload) {
+                    Ok(MessagePart::Recording { data, .. }) => Some(data),
+                    _ => None,
+                }
+            },
+        )
+    }
+
+    /// Check a desktop projection against one saved user recording on a
+    /// primary chat. The host verifies the displayed name, MIME and digest.
+    /// Never hold the connection during verification or media decoding.
+    pub fn reviewed_recording(
+        &self,
+        workspace: &str,
+        session: (Uuid, i64),
+        message: (Uuid, i64),
+        ordinal: usize,
+        matches: impl FnOnce(&str, Option<&str>, &str) -> bool,
+    ) -> Result<Option<(String, usize)>, StorageError> {
+        // The projection permits a leading text part plus the attachment cap.
+        if ordinal > opencode_core::document::MAX_MESSAGE_ATTACHMENTS {
+            return Ok(None);
+        }
+        // Parse only flat fields from the unverified row. A malformed payload
+        // must not expand into tool arguments, nested media or another part.
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RecordingFields {
+            #[serde(rename = "type")]
+            kind: String,
+            media_type: String,
+            name: Option<String>,
+            data: String,
+        }
+        let revision = self.saved_search_revision()?;
+        let Some(part) = self.recording_at(
+            workspace,
+            (session.0, Some(session.1)),
+            None,
+            message,
+            ordinal as i64,
+            |payload| serde_json::from_slice::<RecordingFields>(payload).ok(),
+        )?
+        else {
+            return Ok(None);
+        };
+        if part.kind != "recording"
+            || part.name.as_ref().is_some_and(|name| name.len() > MAX_NAME)
+            || !matches(&part.media_type, part.name.as_deref(), &part.data)
+        {
+            return Ok(None);
+        }
+        let Ok(size) = validate_recording_payload(&part.media_type, &part.data) else {
+            return Ok(None);
+        };
+        // Reject intervening local or external writes, including an archive
+        // or same-ID, same-size replacement, without loading the clip twice.
+        Ok((self.saved_search_revision()? == revision).then_some((part.data, size)))
+    }
+
+    fn recording_at<T>(
+        &self,
+        workspace: &str,
+        session: (Uuid, Option<i64>),
+        parent: Option<Uuid>,
+        message: (Uuid, i64),
+        ordinal: i64,
+        read: impl FnOnce(&[u8]) -> Option<T>,
+    ) -> Result<Option<T>, StorageError> {
+        if workspace.trim().is_empty() {
             return Ok(None);
         }
         let db = self.lock()?;
@@ -87,27 +172,23 @@ impl SqliteRepository {
         let data = query
             .query_row(
                 params![
-                    session.to_string(),
+                    session.0.to_string(),
                     workspace,
                     parent.map(|id| id.to_string()),
-                    recording.message.to_string(),
-                    recording.created_at,
-                    recording.ordinal,
-                    MAX_ROW as i64
+                    message.0.to_string(),
+                    message.1,
+                    ordinal,
+                    MAX_ROW as i64,
+                    session.1,
                 ],
                 |row| {
                     let ValueRef::Text(payload) = row.get_ref(0)? else {
                         return Ok(None);
                     };
-                    // Compare on SQLite's bounded slice before parsing arbitrary
-                    // replacement JSON or copying anything out of the row.
-                    if payload.len() > MAX_ROW || blake3::hash(payload) != recording.fingerprint {
+                    if payload.len() > MAX_ROW {
                         return Ok(None);
                     }
-                    Ok(match serde_json::from_slice::<MessagePart>(payload) {
-                        Ok(MessagePart::Recording { data, .. }) => Some(data),
-                        _ => None,
-                    })
+                    Ok(read(payload))
                 },
             )
             .optional()?;

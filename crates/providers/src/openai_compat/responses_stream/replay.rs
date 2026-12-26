@@ -1,15 +1,15 @@
-//! Responses state belongs to the credential and route that issued it.
+//! Responses state belongs to the credential, route and request that issued it.
 //! Keep only native metadata and offsets into the normal assistant message.
 //! Never treat imported metadata as raw input or synthesize calls from it.
 
 use std::ops::Range;
 
-use opencode_core::{Message, MessagePart, ProviderReplay, Role, StreamChunk};
+use opencode_core::{CompletionRequest, Message, MessagePart, ProviderReplay, Role, StreamChunk};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::super::responses_patch;
+use super::super::{responses_patch, routes::Binding};
 use super::{Decoder, Part};
 
 const PROVIDER: &str = "openai_responses";
@@ -73,7 +73,8 @@ struct Replay {
 type Call<'a> = (&'a str, &'a str, Value);
 
 pub(in crate::openai_compat) struct Scope {
-    key: [u8; 32],
+    checkpoint_key: [u8; 32],
+    binding: Binding,
     pub(in crate::openai_compat) patch_session: Option<Uuid>,
 }
 
@@ -85,15 +86,32 @@ impl Scope {
         credential: &str,
     ) -> Self {
         Self {
-            key: crate::openai_compat::replay_key(
+            checkpoint_key: crate::openai_compat::replay_key(
                 "TruongCode Responses replay key v1",
                 provider,
                 endpoint,
                 model,
                 credential,
             ),
+            binding: Binding::new(
+                "TruongCode Responses assistant replay key v2",
+                provider,
+                endpoint,
+                model,
+                // The public OpenCode route supplies a process-local value.
+                // A literal shared token cannot authenticate stored history.
+                if credential.trim() == "public" {
+                    ""
+                } else {
+                    credential
+                },
+            ),
             patch_session: None,
         }
+    }
+
+    pub(in crate::openai_compat) fn bind(&mut self, request: &CompletionRequest) {
+        self.binding.bind(request);
     }
 
     /// The replacement window and its canonical history are authenticated
@@ -102,7 +120,7 @@ impl Scope {
         &self,
         value: &impl Serialize,
     ) -> Option<blake3::Hash> {
-        let mut hasher = blake3::Hasher::new_keyed(&self.key);
+        let mut hasher = blake3::Hasher::new_keyed(&self.checkpoint_key);
         hasher.update(b"TruongCode Responses compacted window v1");
         serde_json::to_writer(&mut hasher, value).ok()?;
         Some(hasher.finalize())
@@ -113,6 +131,7 @@ impl Scope {
     // stale items. No stable credential fingerprint is stored.
     fn tag(
         &self,
+        anchor: [u8; 32],
         items: &[(String, Slot)],
         visible: &Transcript,
         calls: &mut [Call<'_>],
@@ -120,9 +139,8 @@ impl Scope {
         for (_, _, args) in &mut *calls {
             args.sort_all_objects();
         }
-        let mut hasher = blake3::Hasher::new_keyed(&self.key);
-        // Leave all older replay tags byte-for-byte compatible. A patch
-        // also belongs to the originating session and live tool projection.
+        let mut hasher = blake3::Hasher::new_keyed(&anchor);
+        // A patch also requires the live tool projection for this session.
         if items
             .iter()
             .any(|(_, slot)| matches!(slot, Slot::CustomPatch))
@@ -136,6 +154,7 @@ impl Scope {
     }
 
     pub(super) fn save(&self, decoder: &Decoder, transcript: &Transcript) -> Option<StreamChunk> {
+        let anchor = self.binding.request_anchor()?;
         if !decoder.items.values().any(|i| {
             matches!(i.kind.as_str(), "reasoning" | "custom_tool_call") || i.phase.is_some()
         }) || decoder.items.last_key_value()?.1.kind == "reasoning"
@@ -184,7 +203,7 @@ impl Scope {
             };
             items.push((item.id.clone(), slot));
         }
-        let tag = self.tag(&items, transcript, &mut calls)?;
+        let tag = self.tag(anchor, &items, transcript, &mut calls)?;
         let replay = Replay {
             items,
             tag: tag.to_hex().to_string(),
@@ -195,7 +214,11 @@ impl Scope {
         }))
     }
 
-    pub(in crate::openai_compat) fn restore(&self, message: &Message) -> Option<Vec<Value>> {
+    pub(in crate::openai_compat) fn restore(
+        &self,
+        previous: Option<&Message>,
+        message: &Message,
+    ) -> Option<Vec<Value>> {
         if message.role != Role::Assistant {
             return None;
         }
@@ -207,6 +230,7 @@ impl Scope {
         if record.provider != PROVIDER || records.next().is_some() {
             return None;
         }
+        let anchor = self.binding.replay_anchor(previous?, message)?;
         let replay: Replay = serde_json::from_value(record.data.clone()).ok()?;
         let mut visible = Transcript::default();
         let mut calls = Vec::new();
@@ -226,7 +250,7 @@ impl Scope {
                 _ => return None,
             }
         }
-        let actual = self.tag(&replay.items, &visible, &mut calls)?;
+        let actual = self.tag(anchor, &replay.items, &visible, &mut calls)?;
         if blake3::Hash::from_hex(&replay.tag).ok()? != actual {
             return None;
         }

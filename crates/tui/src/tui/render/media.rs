@@ -83,6 +83,15 @@ fn panel_rows(
         ("→  ]  PgDn", "Next item".to_owned()),
         ("Home / End", "First or last item".to_owned()),
     ];
+    if menu.video() {
+        rows.extend([
+            ("Space", "Play or pause silent video".to_owned()),
+            ("Shift+← →", "Seek five seconds in Fit view".to_owned()),
+            ("0 – 9", "Jump to 0 – 90%".to_owned()),
+            ("L", "Toggle repeat".to_owned()),
+            (",  .", "Step back or forward and pause".to_owned()),
+        ]);
+    }
     if matches!(menu.preview, Preview::Ready(_)) {
         rows.extend([
             ("+  =  -", "Zoom in or out".to_owned()),
@@ -222,6 +231,7 @@ pub(super) fn render_browser(
         Preview::Metadata if item.mime.starts_with("audio/") => {
             Some("Audio recording · file details only")
         }
+        Preview::Metadata if menu.video() => Some("Video recording · Silent H.264 preview"),
         Preview::Metadata if item.mime.starts_with("video/") => {
             Some("Video recording · file details only")
         }
@@ -235,6 +245,19 @@ pub(super) fn render_browser(
     }
     let (hint, color) = if menu.removing() {
         ("Del again to detach · Esc to keep".into(), theme.warning)
+    } else if menu.video() {
+        let label = menu.motion.video_label();
+        let hint = if matches!(menu.preview, Preview::Ready(_)) {
+            format!("{label} · 0–9 jump · , . step · ? controls")
+        } else {
+            let action = if matches!(item.source, Source::Staged(_)) {
+                "Del to detach"
+            } else {
+                "Saved · read only"
+            };
+            format!("{label} · ? controls · {action}")
+        };
+        (hint, theme.secondary)
     } else if matches!(menu.preview, Preview::Ready(_)) {
         let action = if matches!(item.source, Source::Staged(_)) {
             "Del to detach"

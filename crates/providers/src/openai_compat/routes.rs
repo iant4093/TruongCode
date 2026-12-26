@@ -776,6 +776,132 @@ mod tests {
     }
 
     #[test]
+    fn responses_unowned_requests_keep_visible_output_and_usage_without_private_items() {
+        for case in ["owned", "nil", "mixed", "empty", "blank_key", "public_key"] {
+            let mut req = request("gpt-6.3-astra");
+            let mut key = KEY;
+            match case {
+                "owned" => {}
+                "nil" => req.messages[0].session_id = Uuid::nil(),
+                "mixed" => req
+                    .messages
+                    .insert(0, Message::text(Uuid::new_v4(), Role::User, "Earlier", 0)),
+                "empty" => req.messages.clear(),
+                "blank_key" => key = "",
+                "public_key" => key = "public",
+                _ => unreachable!(),
+            }
+            let client = client("openai", "https://api.openai.com/v1/responses", key);
+            let mut state = stream(&client, &req);
+            state.handle_event("", &json!({"type":"response.completed","response":{
+                "status":"completed","usage":{"input_tokens":23,"output_tokens":5},
+                "output":[
+                    {"type":"reasoning","id":"rs_1","encrypted_content":"private-state","summary":[]},
+                    {"type":"message","id":"msg_1","role":"assistant","phase":"final_answer",
+                     "content":[{"type":"output_text","text":"Visible."}]}
+                ]
+            }}).to_string());
+            let chunks = state
+                .queue
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert!(chunks
+                .iter()
+                .any(|item| matches!(item, StreamChunk::TextDelta(text) if text == "Visible.")));
+            assert!(chunks
+                .iter()
+                .any(|item| matches!(item, StreamChunk::Usage(usage) if usage.output_tokens == 5)));
+            assert!(
+                matches!(chunks.last(), Some(StreamChunk::Done { stop_reason }) if stop_reason == "stop")
+            );
+            assert_eq!(
+                chunks
+                    .iter()
+                    .filter(|item| matches!(item, StreamChunk::ProviderReplay(_)))
+                    .count(),
+                usize::from(case == "owned"),
+                "{case}"
+            );
+            assert!(!format!("{chunks:?}").contains("private-state"));
+        }
+    }
+
+    #[test]
+    fn responses_v1_native_checkpoint_still_opens_but_unscoped_assistant_items_do_not() {
+        use opencode_core::agent::{NativeBoundary, NativeCheckpoint, NativeCompactor};
+
+        // Both examples came from the previous production serializer with
+        // this test's synthetic account and fixed message IDs. Only the
+        // checkpoint already verified its source session and exact rows.
+        let native = client("openai", "https://api.openai.com/v1/responses", KEY);
+        let mut req = request("gpt-6.3-astra");
+        let prompt = &req.messages[0];
+        let boundary = NativeBoundary {
+            id: Uuid::from_u128(2),
+            session_id: prompt.session_id,
+            cutoff: prompt.id,
+            tail: prompt.id,
+            created_at: 11,
+        };
+        let output =
+            json!([{"encrypted_content":"synthetic-window","id":"cmp_frozen","type":"compaction"}]);
+        let checkpoint = NativeCheckpoint {
+            boundary,
+            state: ProviderReplay {
+                provider: "openai_responses_compaction".into(),
+                data: json!({
+                    "boundary":boundary, "output":output,
+                    "tag":"0e59d6a471eba5092675eceef6545df93e7c7a4d6afb4f3a6bb4723e78b18159",
+                    "source":"d2396456c9c68c1175fe8b1a4bf0fba6eab6f0c9df359f59ab26b795a0e0074c"
+                }),
+            },
+        };
+        assert!(native.accepts_checkpoint(&req.model_id, &checkpoint, &[prompt]));
+        let mut compacted = req.clone();
+        compacted.messages = vec![Message {
+            id: boundary.id,
+            session_id: boundary.session_id,
+            role: Role::User,
+            created_at: boundary.created_at,
+            parts: vec![
+                MessagePart::compaction("", boundary.cutoff),
+                MessagePart::ProviderReplay(checkpoint.state),
+            ],
+        }];
+        assert_eq!(
+            native.prepare(&compacted, false).unwrap().2["input"],
+            output
+        );
+        let old = ProviderReplay {
+            provider: "openai_responses".into(),
+            data: json!({
+                "items":[
+                    ["rs_legacy",{"encrypted":"synthetic-proof","kind":"reasoning","summary":[]}],
+                    ["msg_legacy",{"content":[[{"end":8,"start":0}]],"kind":"message","phase":null}]
+                ],
+                "tag":"d4a00d4a619e8bc4cddb049cbb817f14c4c5f277a2e66f03b9f6a5ee964030ab"
+            }),
+        };
+        req.messages.push(message(
+            2,
+            Role::Assistant,
+            vec![
+                MessagePart::text("Visible."),
+                MessagePart::ProviderReplay(old),
+            ],
+        ));
+        let (_, protocol, body) = native.prepare(&req, false).unwrap();
+        assert!(protocol.private_history(&body).is_none());
+        assert_eq!(
+            body["input"],
+            json!([
+                {"role":"user","content":"Inspect"}, {"role":"assistant","content":"Visible."}
+            ])
+        );
+    }
+
+    #[test]
     fn opencode_responses_replay_bound_to_credential_and_public_tokens_are_process_local() {
         for key in [KEY, "", "public"] {
             let mut req = request(MUSE);
@@ -805,8 +931,14 @@ mod tests {
                 protocol.private_history(&body),
                 Some(PrivateHistory::Responses)
             ));
-            let public_key = Scope::new("opencode", &endpoint, MUSE, key);
-            assert_eq!(public_key.restore(&req.messages[1]).is_some(), key == KEY);
+            let mut public_key = Scope::new("opencode", &endpoint, MUSE, key);
+            public_key.bind(&req);
+            assert_eq!(
+                public_key
+                    .restore(req.messages.first(), &req.messages[1])
+                    .is_some(),
+                key == KEY
+            );
             for next in [
                 client("opencode", OPENCODE, "other"),
                 client("proxy", &endpoint, key),

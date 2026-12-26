@@ -124,6 +124,10 @@ impl ImageView {
         })
     }
 
+    pub(in crate::tui) fn fitted(self) -> bool {
+        self.mode == Mode::Fit
+    }
+
     pub(in crate::tui) fn label(self) -> String {
         match self.mode {
             Mode::Fit => "Fit".into(),

@@ -129,7 +129,7 @@ fn only_verified_responses_models_and_the_active_patch_schema_get_lark() {
             "function"
         );
     }
-    for change in 0..7 {
+    for change in 0..8 {
         let mut req = request();
         match change {
             0 => req.tools.clear(),
@@ -140,6 +140,7 @@ fn only_verified_responses_models_and_the_active_patch_schema_get_lark() {
             3 => req.tools[1].parameters["properties"]["other"] = json!({"type":"string"}),
             4 => req.tools[1].parameters["required"] = json!(["patchText"]),
             5 => req.tools[1].parameters["properties"]["patch"]["type"] = json!("integer"),
+            6 => req.messages[0].session_id = Uuid::nil(),
             _ => req
                 .messages
                 .push(Message::text(Uuid::from_u128(2), Role::User, "other", 2)),
@@ -334,7 +335,7 @@ fn authenticated_patch_replay_is_local_to_the_session_credentials_model_and_tool
     ] {
         ordinary_history(&provider.prepare(&original, false).unwrap().2);
     }
-    for change in 0..8 {
+    for change in 0..12 {
         let mut req = original.clone();
         match change {
             0 => req.model_id = "gpt-6.2-sol".into(),
@@ -365,6 +366,13 @@ fn authenticated_patch_replay_is_local_to_the_session_credentials_model_and_tool
                 req.messages[2].parts[0] =
                     MessagePart::tool_result("call_other", NAME, "wrong id", false, false)
             }
+            7 => req.messages[0].parts[0] = MessagePart::text("different edit"),
+            8 => req.messages[0].id = Uuid::new_v4(),
+            9 => req.messages[2].session_id = Uuid::new_v4(),
+            10 => req
+                .messages
+                .iter_mut()
+                .for_each(|row| row.session_id = Uuid::nil()),
             _ => req.messages[1].parts.truncate(1),
         }
         let (_, _, body) = native.prepare(&req, false).unwrap();

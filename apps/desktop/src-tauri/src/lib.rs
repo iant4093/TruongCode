@@ -604,6 +604,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             commands::add_global_reference,
             commands::remove_global_reference,
             commands::read_user_draft,
+            commands::read_chat_recording,
             commands::prepare_session_fork,
             commands::confirm_session_fork,
             commands::discard_session_fork,

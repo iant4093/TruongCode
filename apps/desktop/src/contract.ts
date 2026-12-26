@@ -4196,6 +4196,22 @@ export function readRecordingAttachment(path: string): Promise<ReadRecordingAtta
   return invoke<ReadRecordingAttachment>('read_recording_attachment', { path });
 }
 
+export interface ChatRecordingRequest {
+  target: RequestDraftTarget;
+  /** Index among all stored message parts, including text and other media. */
+  ordinal: number;
+  sha256: string;
+  mediaType: RecordingMime;
+  name: string;
+}
+
+/** Request just the reviewed attachment. No file path or content is sent. */
+export function readChatRecording({
+  target, ordinal, sha256, mediaType, name,
+}: ChatRecordingRequest): Promise<ReadRecordingAttachment> {
+  return invoke<ReadRecordingAttachment>('read_chat_recording', { target, ordinal, sha256, mediaType, name });
+}
+
 export function inspectRecordingAttachment(name: string, data: string): Promise<RecordingDetails> {
   return invoke<RecordingDetails>('inspect_recording_attachment', { name, data });
 }

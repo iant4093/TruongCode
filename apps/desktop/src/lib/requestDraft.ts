@@ -20,7 +20,12 @@ export interface DraftAction {
 type Media = Extract<MessagePart, { type: 'document' | 'image' | 'recording' }>;
 interface RecordProof {
   sessionId: string;
-  media: { name?: string; type: Media['type']; digest?: Promise<string | null> | string }[];
+  media: {
+    name?: string;
+    type: Media['type'];
+    digest?: Promise<string | null> | string;
+    recording?: ReturnType<typeof recordingPart>;
+  }[];
 }
 
 // Images and text are visible in the immutable request. Keep a digest for
@@ -73,13 +78,37 @@ function byteLength(data: string) {
   return data.length / 4 * 3 - (data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0);
 }
 
+function recordingPart(message: MessageDto, file: Media, index: number, offset: number, request: TurnRequest) {
+  const shown = request.attachments?.[index];
+  if (file.type !== 'recording' || !file.name || !file.size || !file.sha256 ||
+      !shown || !('kind' in shown) || shown.kind !== 'recording') return;
+  return Object.freeze({
+    shown, ordinal: index + offset, sessionId: message.session_id, messageId: message.id, createdAt: message.created_at,
+    name: file.name, mediaType: file.media_type, size: file.size, sha256: file.sha256,
+  });
+}
+
+/** Only a validated immutable request can identify a persisted recording.
+ * The displayed list omits text, while the storage ordinal counts it. */
+export function recordingProof(request: TurnRequest, index: number) {
+  const proof = proofs.get(request);
+  const file = proof?.media[index]?.recording;
+  const shown = request.attachments?.[index];
+  if (!file || shown !== file.shown ||
+      request.attachments?.length !== proof?.media.length || file.messageId !== request.id ||
+      file.createdAt !== request.createdAt || file.mediaType !== shown.media_type ||
+      file.name !== shown.name || file.size !== shown.size) return;
+  return file;
+}
+
 export function rememberRequest(request: TurnRequest, message: MessageDto) {
   const fields = split(message);
   if (!fields || message.id !== request.id || fields.text !== request.text ||
       message.created_at !== request.createdAt || !message.session_id) return;
   proofs.set(request, {
     sessionId: message.session_id,
-    media: fields.media.map((file) => ({
+    media: fields.media.map((file, index) => ({
+      recording: recordingPart(message, file, index, message.parts.length - fields.media.length, request),
       type: file.type, name: proofName(file), digest: file.type === 'document' ? attachmentDigest(file.data) :
         file.type === 'recording' ? file.sha256 : undefined,
     })),

@@ -3257,6 +3257,8 @@ impl AppState {
                                 media_type,
                                 data,
                             );
+                            self.media_history
+                                .bind(self.transcript.len(), message, ordinal);
                         }
                         let kind = opencode_core::recording::recording_kind(media_type)
                             .unwrap_or("recording");

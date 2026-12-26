@@ -217,3 +217,117 @@ fn visible_recording_accepts_only_valid_bounded_user_media() {
         assert!(VisibleRecording::capture(&request, 1).is_none());
     }
 }
+
+#[test]
+fn reviewed_recording_loads_one_root_user_part_by_original_index_and_exact_times() {
+    let db = SqliteRepository::open_in_memory().unwrap();
+    let session = db.create_session(&NewSession::new("work", "test")).unwrap();
+    let child = db
+        .create_session(&NewSession::new("work", "sub").with_parent_id(session.id))
+        .unwrap();
+    let request = row(session.id);
+    let other = row(child.id);
+    db.append_message(&request).unwrap();
+    db.append_message(&other).unwrap();
+    db.lock()
+        .unwrap()
+        .execute(
+            "UPDATE message_parts SET payload_json='{' WHERE message_id=?1 AND seq!=3",
+            [request.id.to_string()],
+        )
+        .unwrap();
+    let session_key = (session.id, session.created_at);
+    let message_key = (request.id, request.created_at);
+    let read = |workspace: &str, session, message, ordinal| {
+        db.reviewed_recording(workspace, session, message, ordinal, |mime, name, data| {
+            mime == "video/webm" && name.is_none() && data == video()
+        })
+        .unwrap()
+    };
+    let (data, size) = read("work", session_key, message_key, 3).unwrap();
+    assert_eq!(data, video());
+    assert_eq!(
+        size,
+        opencode_core::image::decode_base64(&data).unwrap().len()
+    );
+    {
+        let connection = db.lock().unwrap();
+        let statement = connection.prepare_cached(LOOKUP).unwrap();
+        assert_eq!(statement.get_status(StatementStatus::Run), 1);
+        assert_eq!(statement.get_status(StatementStatus::FullscanStep), 0);
+        assert_eq!(statement.get_status(StatementStatus::Sort), 0);
+    }
+    assert!(read("elsewhere", session_key, message_key, 3).is_none());
+    assert!(read("work", (session.id, session.created_at + 1), message_key, 3).is_none());
+    assert!(read("work", session_key, (request.id, request.created_at + 1), 3).is_none());
+    assert!(read(
+        "work",
+        (child.id, child.created_at),
+        (other.id, other.created_at),
+        3
+    )
+    .is_none());
+    for ordinal in [0, 1, 2, 4, usize::MAX] {
+        assert!(read("work", session_key, message_key, ordinal).is_none());
+    }
+    assert!(db
+        .reviewed_recording("work", session_key, message_key, 3, |_, _, _| false)
+        .unwrap()
+        .is_none());
+    db.set_session_archived(session.id, true).unwrap();
+    assert!(read("work", session_key, message_key, 3).is_none());
+    db.set_session_archived(session.id, false).unwrap();
+    db.lock()
+        .unwrap()
+        .execute("UPDATE messages SET role='assistant'", [])
+        .unwrap();
+    assert!(read("work", session_key, message_key, 3).is_none());
+}
+
+#[test]
+fn reviewed_recording_rejects_replacement_or_archive_during_validation_and_invalid_containers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chat.db");
+    let db = SqliteRepository::open(&path).unwrap();
+    let external = SqliteRepository::open(&path).unwrap();
+    let session = db.create_session(&NewSession::new("work", "test")).unwrap();
+    let request = row(session.id);
+    db.append_message(&request).unwrap();
+    let read = |during: &dyn Fn()| {
+        db.reviewed_recording(
+            "work",
+            (session.id, session.created_at),
+            (request.id, request.created_at),
+            1,
+            |_, _, _| {
+                during();
+                true
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(read(&|| {}), Some((sound(1), 46)));
+    assert!(read(&|| db.set_session_archived(session.id, true).unwrap()).is_none());
+    db.set_session_archived(session.id, false).unwrap();
+    let replace = |part| {
+        external
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE message_parts SET payload_json=?1 WHERE seq=1",
+                [serde_json::to_string(&part).unwrap()],
+            )
+            .unwrap();
+    };
+    assert!(read(&|| replace(MessagePart::recording("audio/wav", sound(2), None))).is_none());
+    assert_eq!(read(&|| {}), Some((sound(2), 46)));
+    for bad in [
+        MessagePart::recording("audio/wav", "AQIDBA==", None),
+        MessagePart::recording("video/webm", sound(1), None),
+        MessagePart::image("audio/wav", sound(1), None),
+        MessagePart::recording("audio/wav", sound(1), Some("n".repeat(MAX_NAME + 1))),
+    ] {
+        replace(bad);
+        assert!(read(&|| {}).is_none());
+    }
+}

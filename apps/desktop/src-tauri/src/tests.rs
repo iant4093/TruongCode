@@ -37474,6 +37474,7 @@ mod active_order;
 mod activity;
 mod archive_replay;
 mod aside;
+mod chat_recording;
 mod chat_window;
 mod closed_tabs;
 mod compaction;

@@ -1,6 +1,9 @@
 //! Animated previews are requested separately from thumbnails. No frame
 //! iteration happens on an ordinary conversation, gallery or strip paint.
 
+#[path = "video.rs"]
+pub(in crate::tui) mod video;
+
 use super::{
     decode_base64, dimensions_allowed, fit, image_limits, image_mime_for_bytes, Cursor,
     DynamicImage, ImageDecoder, Thumbnail, MAX_ENCODED, MAX_MESSAGE_IMAGE_BYTES,

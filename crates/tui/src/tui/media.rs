@@ -13,7 +13,7 @@ use opencode_core::{
     agent::UserAttachment,
     image::{MAX_ENCODED_TOOL_IMAGE_LEN, MAX_TOOL_RESULT_IMAGES},
 };
-use opencode_storage::session_media::VisibleImage;
+use opencode_storage::session_media::{VisibleImage, VisibleRecording};
 use ratatui::layout::{Rect, Size};
 use uuid::Uuid;
 
@@ -40,6 +40,8 @@ pub(super) struct Item {
     pub(super) name: String,
     pub(super) mime: &'static str,
     pub(super) bytes: Option<usize>,
+    /// Set only while replaying a visible, persisted user message.
+    pub(super) recording: Option<VisibleRecording>,
 }
 
 impl Item {
@@ -66,6 +68,7 @@ impl Item {
             name,
             mime,
             bytes,
+            recording: None,
         }
     }
 
@@ -233,6 +236,8 @@ impl MediaHistory {
         if let Some(sent) = self.items.get_mut(&entry) {
             if sent.data.is_some() {
                 sent.saved = VisibleImage::capture(message, ordinal);
+            } else if matches!(sent.item.mime, "video/mp4" | "video/quicktime") {
+                sent.item.recording = VisibleRecording::capture(message, ordinal);
             }
         }
     }
@@ -311,6 +316,7 @@ pub struct MediaViewer {
     pub(super) selected: usize,
     pub(super) preview: Preview,
     pub(super) motion: animation::Motion,
+    pub(super) recording_revision: Option<((i64, u64), std::time::Instant)>,
     pub(super) view: ImageView,
     pub(super) pointer: pointer::Pointer,
     pub(super) panel: Option<Panel>,
@@ -380,6 +386,7 @@ impl MediaViewer {
         self.selected = index;
         self.selection = Uuid::new_v4();
         self.motion = animation::Motion::default();
+        self.recording_revision = None;
         self.preview = Preview::Pending;
         self.view = ImageView::default();
         self.frame = None;
@@ -529,6 +536,7 @@ impl AppState {
             selected,
             preview,
             motion: animation::Motion::default(),
+            recording_revision: None,
             view: ImageView::default(),
             pointer: pointer::Pointer::default(),
             panel: None,
@@ -571,6 +579,27 @@ impl AppState {
                     .then(|| Arc::from(image.data.as_str()))
             }
         }
+    }
+
+    pub(super) fn saved_recording(&self, item: &Item) -> Option<VisibleRecording> {
+        let Source::User(entry) = item.source else {
+            return None;
+        };
+        let Overlay::Media(menu) = &self.overlay else {
+            return None;
+        };
+        let sent = self.media_history.items.get(&entry)?;
+        if sent.item != *item
+            || Some(menu.session) != self.session_id
+            || menu.item() != Some(item)
+            || !matches!(
+                self.transcript.get(entry),
+                Some(TranscriptEntry::User { .. })
+            )
+        {
+            return None;
+        }
+        sent.item.recording.clone()
     }
 
     /// No automatic inline preview uses this fallback. The requested item
@@ -649,6 +678,7 @@ impl AppState {
             menu.selected = index.min(menu.rows.len() - 1);
             menu.selection = Uuid::new_v4();
             menu.motion = animation::Motion::default();
+            menu.recording_revision = None;
             menu.preview = Preview::Pending;
             menu.view = ImageView::default();
             menu.frame = None;

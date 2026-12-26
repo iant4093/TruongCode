@@ -35365,6 +35365,22 @@ button.turn-document {
 }
 
 .turn-recording > svg, .turn-recording > strong { flex: none; }
+
+.turn-attachments [data-chat-recording] {
+  flex: 1 1 100%;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.turn-attachments [data-chat-recording] .turn-document {
+  flex: 1 1 175px;
+  max-width: 100%;
+}
+
+.turn-bubble:has([data-chat-recording] :is(video, audio)) {
+  width: 520px;
+}
+
 button.turn-document > svg { flex: none; }
 button.turn-document:hover,
 button.turn-document[aria-expanded='true'] { border-color: var(--text-muted); }

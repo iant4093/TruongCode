@@ -1,22 +1,27 @@
-import { useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type KeyboardEvent, type MouseEvent } from 'react';
+import { useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { FileAudio, FileVideo, Loader2 } from 'lucide-react';
 import { playerKey, videoRates, watchNativeVideo } from '../lib/fileVideo';
 import { watchVisibility } from '../lib/visibility';
-import { clipSession, type ReplyClip, type ReplyMediaSlot, type replyClipIndex } from '../lib/replyMedia';
+import { clipSession, type ReplyClip, type ReplyMediaSlot, type SavedClip, type replyClipIndex } from '../lib/replyMedia';
 
 interface Playback {
   slot: ReplyMediaSlot;
   onResize?: () => void;
 }
 
-function Clip({ item, slot, onResize }: Playback & { item: ReplyClip }) {
+export function Clip({ item, slot, onResize, children }: Playback & {
+  item: ReplyClip | SavedClip;
+  children?: ReactNode;
+}) {
   const row = useRef<HTMLSpanElement>(null);
   const [speed, setSpeed] = useState(1);
   const [warning, setWarning] = useState('');
   const [, refresh] = useReducer(count => count + 1, 0);
   const session = useMemo(() => clipSession(slot, item, refresh), [slot, item]);
   const { state, blob } = session;
+  const saved = 'read' in item;
+  const name = saved ? item.name : item.path;
   const video = item.mime.startsWith('video/');
   const kind = video ? 'video' : 'audio';
   const label = state === 'loading' ? 'Loading…' : blob ? 'Hide ' + kind :
@@ -90,8 +95,9 @@ function Clip({ item, slot, onResize }: Playback & { item: ReplyClip }) {
         event.altKey || event.shiftKey || !row.current?.contains(button) || state !== session.state) return;
     if (!open && blob) return session.close();
     if (state === 'loading' || !session.valid(button)) return;
-    if (open) item.owner.open(item.path, button);
-    else {
+    if (open) {
+      if (!saved) item.owner.open(item.path, button);
+    } else {
       setSpeed(1);
       setWarning('');
       void session.load(button, row.current);
@@ -101,6 +107,17 @@ function Clip({ item, slot, onResize }: Playback & { item: ReplyClip }) {
   function playKey(event: KeyboardEvent<HTMLMediaElement>) {
     const media = event.currentTarget;
     if (!blob) return;
+    if (saved && event.key === 'Escape' && event.type === 'keydown' && !event.defaultPrevented &&
+        !event.repeat && event.isTrusted && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+        document.activeElement === media && session.bound(media) && session.valid(media)) {
+      event.preventDefault();
+      event.stopPropagation();
+      session.close();
+      const button = row.current?.querySelector<HTMLButtonElement>('[data-clip-load]');
+      button?.focus({ preventScroll: true });
+      button?.scrollIntoView({ block: 'nearest' });
+      return;
+    }
     playerKey(event, {
       allowed: () => event.isTrusted && session.blob === blob && session.bound(media) && session.valid(media),
       failed: () => session.fail(blob),
@@ -123,26 +140,29 @@ function Clip({ item, slot, onResize }: Playback & { item: ReplyClip }) {
 
   const controls = blob && {
     controls: true, preload: 'metadata', tabIndex: 0, disableRemotePlayback: true,
-    controlsList: 'nofullscreen noremoteplayback nodownload',
-    'aria-label': kind + ' preview of ' + item.path,
-    title: 'Space to play or pause · M to mute · ← → to seek 5s',
-    'aria-keyshortcuts': 'Space M ArrowLeft ArrowRight', onKeyDownCapture: playKey, onKeyUpCapture: playKey,
+    controlsList: 'nofullscreen noremoteplayback nodownload', 'x-webkit-airplay': 'deny',
+    'aria-label': kind + ' preview of ' + name,
+    title: 'Space to play or pause · M to mute · ← → to seek 5s' + (saved ? ' · Esc to hide' : ''),
+    'aria-keyshortcuts': 'Space M ArrowLeft ArrowRight' + (saved ? ' Escape' : ''),
+    onKeyDownCapture: playKey, onKeyUpCapture: playKey,
     onRateChange: (event: { currentTarget: HTMLMediaElement }) => {
       if (session.bound(event.currentTarget)) setSpeed(event.currentTarget.playbackRate);
     },
     onPlay: session.verify, onError: () => session.fail(blob), ref: session.bind,
   };
   return (
-    <span className="reply-clip" ref={row} data-reply-clip={kind}>
+    <span className="reply-clip" ref={row} data-reply-clip={saved ? undefined : kind}
+      data-chat-recording={saved ? kind : undefined} data-quote-ignore={saved ? 'true' : undefined}>
       <span className="reply-clip-header">
+        {children}
         <button className="button" type="button" data-clip-load data-label={label}
-          aria-label={label + ' · ' + item.path} aria-disabled={state === 'loading' || undefined}
+          aria-label={label + ' · ' + name} aria-disabled={state === 'loading' || undefined}
           onClick={event => act(event, false)}>
           <Icon className={state === 'loading' ? 'spin' : undefined} size={14} aria-hidden />
         </button>
-        <button className="reply-clip-path mono" type="button" dir="ltr" data-label={item.path}
+        {!saved && <button className="reply-clip-path mono" type="button" dir="ltr" data-label={item.path}
           title={'Open ' + item.path} aria-label={'Open ' + item.path}
-          onClick={event => act(event, true)} aria-disabled={state === 'loading' || undefined} />
+          onClick={event => act(event, true)} aria-disabled={state === 'loading' || undefined} />}
         {blob && <select className="settings-select file-video-speed" value={speed}
           aria-label="Playback speed" title="Playback speed" onChange={event => changeSpeed(event.currentTarget)}>
           {!videoRates.includes(speed) && <option value={speed}>{speed}×</option>}
@@ -150,7 +170,8 @@ function Clip({ item, slot, onResize }: Playback & { item: ReplyClip }) {
         </select>}
       </span>
       {blob && warning && <span role="status">{warning}</span>}
-      {state === 'error' && <span role="status">Preview unavailable. Retry or open the file.</span>}
+      {state === 'error' && <span role="status">{saved
+        ? 'Recording unavailable. Try again.' : 'Preview unavailable. Retry or open the file.'}</span>}
       {controls && (video ?
         <video {...controls} playsInline disablePictureInPicture onDoubleClick={event => event.preventDefault()} /> :
         <audio {...controls} />)}

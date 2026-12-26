@@ -683,7 +683,8 @@ fn draw_chat(
         }
         menu.view.painted = (visible
             && menu.panel.is_none()
-            && matches!(menu.preview, super::media::Preview::Ready(_)))
+            && (matches!(menu.preview, super::media::Preview::Ready(_))
+                || menu.video() && matches!(menu.preview, super::media::Preview::Metadata)))
         .then(|| media::preview_area(frame.area()).as_size());
     }
     let steer = state.queue_source();

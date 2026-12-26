@@ -2613,6 +2613,39 @@ pub(crate) async fn read_user_draft<R: tauri::Runtime>(
     state.read_user_draft(target).await
 }
 
+/// Only the visible local workbench may load the selected clip.
+#[tauri::command]
+pub(crate) async fn read_chat_recording<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    target: crate::app::request_draft::Target,
+    ordinal: usize,
+    sha256: String,
+    media_type: String,
+    name: String,
+) -> Result<crate::app::chat_recording::Playback, String> {
+    let visible = || {
+        let window = webview.window();
+        webview.label() == "main"
+            && window.label() == "main"
+            && window.is_visible().is_ok_and(|shown| shown)
+            && window.is_minimized().is_ok_and(|minimized| !minimized)
+            && webview
+                .url()
+                .is_ok_and(|url| crate::settings_window::local_document(&url))
+    };
+    if !visible() {
+        return Err(crate::app::chat_recording::UNAVAILABLE.into());
+    }
+    let playback = state
+        .read_chat_recording(target, ordinal, sha256, media_type, name)
+        .await?;
+    if !visible() {
+        return Err(crate::app::chat_recording::UNAVAILABLE.into());
+    }
+    Ok(playback)
+}
+
 /// Management returns only the same public listing and an opaque ticket.
 #[tauri::command]
 pub(crate) async fn get_reference_management(

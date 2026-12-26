@@ -439,6 +439,59 @@ fn check_tail(body: &Value, id: &str, call: &str) {
 }
 
 #[tokio::test]
+async fn encrypted_socket_items_return_only_with_the_unchanged_prompt() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = url(&listener);
+    let worker = tokio::spawn(async move {
+        let mut socket = open(&listener).await;
+        let first = incoming(&mut socket).await;
+        let items = json!([
+            {"type":"reasoning","id":"rs_1","encrypted_content":"private-state","summary":[]},
+            function("a"),
+        ]);
+        send(
+            &mut socket,
+            completed("resp_first", items),
+            &first["stream_id"],
+        )
+        .await;
+        let suffix = raw_incoming(&mut socket).await;
+        check_tail(&suffix, "resp_first", "a");
+        // An explicit cache miss sends the full original history once.
+        send(&mut socket, missing(), &suffix["stream_id"]).await;
+        let mut observed = Vec::new();
+        for id in ["resp_second", "resp_third"] {
+            let body = incoming(&mut socket).await;
+            let input = &body["input"];
+            assert_eq!(
+                input.as_array().unwrap().last().unwrap()["output"],
+                "observed a"
+            );
+            observed.push(input.to_string().contains("private-state"));
+            send(
+                &mut socket,
+                completed(id, json!([function("b")])),
+                &body["stream_id"],
+            )
+            .await;
+        }
+        observed
+    });
+    let provider = client();
+    let id = Uuid::new_v4();
+    let mut req = tool_request(id);
+    let proof = run_calls(&provider, &endpoint, &req).await.unwrap();
+    append(&mut req, id, "a", Some(proof));
+    run_calls(&provider, &endpoint, &req).await;
+    req.messages[0].parts = vec![MessagePart::text("edited")];
+    run_calls(&provider, &endpoint, &req).await;
+    assert_eq!(
+        timeout(LIMIT, worker).await.unwrap().unwrap(),
+        [true, false]
+    );
+}
+
+#[tokio::test]
 async fn namespaced_socket_call_rejects_siblings_and_cannot_resume_or_retry() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = url(&listener);

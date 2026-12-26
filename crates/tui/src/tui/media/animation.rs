@@ -3,7 +3,10 @@
 
 use super::{AppState, MediaViewer, Overlay, Preview, Thumbnail, Uuid};
 use crate::tui::thumbnail::animation::{Clip, Decoded};
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Default, PartialEq)]
 pub(in crate::tui) enum Motion {
@@ -15,6 +18,7 @@ pub(in crate::tui) enum Motion {
         clip: Arc<Clip>,
         index: usize,
         completed: u32,
+        looping: bool,
         deadline: Option<Instant>,
     },
 }
@@ -52,6 +56,40 @@ impl Motion {
         }
     }
 
+    pub(in crate::tui) fn video_label(&self) -> String {
+        let Self::Loaded {
+            clip,
+            index,
+            deadline,
+            completed,
+            looping,
+        } = self
+        else {
+            return self.label();
+        };
+        let action = if deadline.is_some() { "pause" } else { "play" };
+        let stamp = |n: usize| {
+            let t: Duration = clip.frames.iter().take(n).map(|(_, delay)| *delay).sum();
+            format!(
+                "{}:{:02}.{}",
+                t.as_secs() / 60,
+                t.as_secs() % 60,
+                t.subsec_millis() / 100
+            )
+        };
+        let cursor = if *completed == 0 {
+            *index
+        } else {
+            clip.frames.len()
+        };
+        let repeat = if *looping { " · Loop" } else { "" };
+        format!(
+            "Space {action} · {}/{} · Silent{repeat}",
+            stamp(cursor),
+            stamp(clip.frames.len())
+        )
+    }
+
     /// Return a decode ticket only for a new explicit play request.
     pub(in crate::tui) fn control(&mut self, key: char, now: Instant) -> Option<Arc<Uuid>> {
         match self {
@@ -69,6 +107,7 @@ impl Motion {
                 index,
                 deadline,
                 completed,
+                looping,
             } => {
                 let count = clip.frames.len();
                 match key {
@@ -80,6 +119,37 @@ impl Motion {
                         *deadline = Some(now + clip.frames[*index].1);
                     }
                     ' ' => *deadline = None,
+                    'l' => *looping = !*looping,
+                    '<' | '>' | '0'..='9' => {
+                        let elapsed: Duration =
+                            clip.frames[..*index].iter().map(|(_, delay)| *delay).sum();
+                        let jump = Duration::from_secs(5);
+                        let target = match key.to_digit(10) {
+                            Some(part) => {
+                                clip.frames
+                                    .iter()
+                                    .map(|(_, delay)| *delay)
+                                    .sum::<Duration>()
+                                    * part
+                                    / 10
+                            }
+                            None if key == '<' => elapsed.saturating_sub(jump),
+                            None => elapsed + jump,
+                        };
+                        let mut end = Duration::ZERO;
+                        *index = clip
+                            .frames
+                            .iter()
+                            .position(|(_, delay)| {
+                                end += *delay;
+                                end > target
+                            })
+                            .unwrap_or(count - 1);
+                        *completed = 0;
+                        if deadline.is_some() {
+                            *deadline = Some(now + clip.frames[*index].1);
+                        }
+                    }
                     ',' | '.' => {
                         *deadline = None;
                         *completed = 0;
@@ -93,19 +163,26 @@ impl Motion {
         }
     }
 
-    pub(in crate::tui) fn complete(&mut self, request: Uuid, result: Decoded, now: Instant) {
+    pub(in crate::tui) fn complete(
+        &mut self,
+        request: Uuid,
+        result: Decoded,
+        now: Instant,
+    ) -> bool {
         if !matches!(self, Self::Loading(active) if **active == request) {
-            return;
+            return false;
         }
         *self = match result {
             Ok(clip) => Self::Loaded {
                 deadline: Some(now + clip.frames[0].1),
                 index: 0,
                 completed: 0,
+                looping: false,
                 clip,
             },
             Err(reason) => Self::Failed(reason),
         };
+        true
     }
 
     fn tick(&mut self, now: Instant) -> bool {
@@ -114,6 +191,7 @@ impl Motion {
             index,
             deadline,
             completed,
+            looping,
         } = self
         else {
             return false;
@@ -123,7 +201,11 @@ impl Motion {
             return false;
         }
         if *index + 1 == clip.frames.len() {
-            *completed = completed.saturating_add(1);
+            *completed = if *looping {
+                0
+            } else {
+                completed.saturating_add(1)
+            };
             if clip.loops == Some(*completed) {
                 *deadline = None;
                 return true;
@@ -147,12 +229,19 @@ impl MediaViewer {
         still.animation
     }
 
+    pub(in crate::tui) fn video(&self) -> bool {
+        self.item().is_some_and(|item| {
+            (matches!(item.source, super::Source::Staged(_)) || item.recording.is_some())
+                && matches!(item.mime, "video/mp4" | "video/quicktime")
+        })
+    }
+
     fn can_play(&self) -> bool {
         self.panel.is_none()
             && self.frame.is_some()
             && self.view.painted.is_some()
             && !self.removing()
-            && self.animation_id().is_some()
+            && (self.animation_id().is_some() || self.video())
     }
 }
 
@@ -191,7 +280,6 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn finite_playback_stops_on_the_final_frame_and_explicit_replay_rewinds() {

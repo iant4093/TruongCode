@@ -14,6 +14,13 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 
 // A discarded workspace may still be finishing its last decode.
 static DECODERS: Semaphore = Semaphore::const_new(2);
+static VIDEO_DECODER: Semaphore = Semaphore::const_new(1);
+
+enum MotionSource {
+    Image(blake3::Hash, Payload),
+    Video(Arc<str>),
+    SavedVideo(opencode_storage::session_media::VisibleRecording),
+}
 
 enum Payload {
     Resident(Arc<str>),
@@ -340,27 +347,95 @@ impl Host {
         }
     }
 
+    fn motion_source(&self, item: &Item, identity: Option<blake3::Hash>) -> Option<MotionSource> {
+        if let Some(identity) = identity {
+            let payload = self
+                .state
+                .preview_source(item)
+                .map(Payload::Resident)
+                .or_else(|| self.state.saved_preview(item).map(Payload::Saved))?;
+            return Some(MotionSource::Image(identity, payload));
+        }
+        let Source::Staged(index) = item.source else {
+            return self
+                .state
+                .saved_recording(item)
+                .map(MotionSource::SavedVideo);
+        };
+        let file = self.state.pending_files.iter().nth(index)?;
+        let UserAttachment::Recording(recording) = file else {
+            return None;
+        };
+        (matches!(item.mime, "video/mp4" | "video/quicktime")
+            && recording.data.len() <= opencode_core::recording::MAX_ENCODED_RECORDING_LEN
+            && *item == Item::staged(index, file))
+        .then(|| MotionSource::Video(Arc::from(recording.data.as_str())))
+    }
+
+    // Validate the same connection again on delivery and every manual
+    // action. During playback, probe a cheap revision at most twice per
+    // second. Never load the recording from a redraw or timer.
+    fn recording_current(&mut self, now: Instant, immediate: bool) -> bool {
+        let Overlay::Media(menu) = &mut self.state.overlay else {
+            return false;
+        };
+        let Some((revision, next)) = menu.recording_revision else {
+            return true;
+        };
+        if !immediate && now < next {
+            return true;
+        }
+        if self.runtime.repository.saved_search_revision().ok() == Some(revision) {
+            menu.recording_revision = Some((revision, now + std::time::Duration::from_millis(500)));
+            return true;
+        }
+        menu.motion = crate::tui::media::animation::Motion::Failed("Chat changed · Space retry");
+        menu.recording_revision = None;
+        menu.preview = Preview::Metadata;
+        menu.view = Default::default();
+        false
+    }
+
+    pub(super) fn advance_media(&mut self, now: Instant) -> bool {
+        !self.recording_current(now, false) || self.state.advance_animation(now)
+    }
+
     // Only a physical key on a painted preview can request animation.
     // Neither a synthetic effect nor opening a gallery starts playback.
     pub(super) fn animation_key(&mut self, key: KeyEvent) -> bool {
-        let KeyCode::Char(control @ (' ' | ',' | '.')) = key.code else {
+        let Overlay::Media(menu) = &self.state.overlay else {
             return false;
         };
-        if !key.modifiers.is_empty() || !self.state.playable() {
+        let shift = key.modifiers == crossterm::event::KeyModifiers::SHIFT;
+        let seek = shift && menu.video() && menu.view.fitted();
+        let control = match key.code {
+            KeyCode::Char(c @ (' ' | ',' | '.')) if key.modifiers.is_empty() => c,
+            KeyCode::Char(c @ ('0'..='9' | 'l')) if key.modifiers.is_empty() && menu.video() => c,
+            KeyCode::Left if seek => '<',
+            KeyCode::Right if seek => '>',
+            _ => return false,
+        };
+        if !self.state.playable() {
             return false;
         }
         if key.kind != KeyEventKind::Press || self.active_preview.is_some() {
             return true;
         }
         let session = self.session_id;
-        if !self.image_owner(session) || !self.media_owner(session) {
+        if !self.recording_current(Instant::now(), true)
+            || !self.image_owner(session)
+            || !self.media_owner(session)
+        {
             return true;
         }
         let Overlay::Media(menu) = &mut self.state.overlay else {
             return false;
         };
-        let Some(identity) = menu.animation_id() else {
-            return false;
+        let identity = menu.animation_id();
+        let pool = if menu.video() {
+            &VIDEO_DECODER
+        } else {
+            &DECODERS
         };
         let Some(active) = menu.motion.control(control, Instant::now()) else {
             return true;
@@ -370,16 +445,18 @@ impl Host {
         let Some(item) = menu.item().cloned() else {
             return true;
         };
-        let Ok(permit) = DECODERS.try_acquire() else {
+        if item.recording.is_some() {
+            let Ok(revision) = self.runtime.repository.saved_search_revision() else {
+                self.finish_animation(session, selection, request, Err("Busy · Space retry"));
+                return true;
+            };
+            menu.recording_revision = Some((revision, Instant::now()));
+        }
+        let Ok(permit) = pool.try_acquire() else {
             self.finish_animation(session, selection, request, Err("Busy · Space retry"));
             return true;
         };
-        let Some(source) = self
-            .state
-            .preview_source(&item)
-            .map(Payload::Resident)
-            .or_else(|| self.state.saved_preview(&item).map(Payload::Saved))
-        else {
+        let Some(source) = self.motion_source(&item, identity) else {
             self.finish_animation(session, selection, request, Err("Animation unavailable"));
             return true;
         };
@@ -395,7 +472,21 @@ impl Host {
                 if !current() {
                     return Err("Animation unavailable");
                 }
-                let bytes = match source {
+                let (identity, image) = match source {
+                    MotionSource::SavedVideo(proof) => {
+                        let data = repo
+                            .visible_recording(&workspace, session, parent, &proof)
+                            .ok()
+                            .flatten()
+                            .ok_or("Video unavailable")?;
+                        return thumbnail::animation::video::decode(item.mime, &data, current);
+                    }
+                    MotionSource::Video(data) => {
+                        return thumbnail::animation::video::decode(item.mime, &data, current)
+                    }
+                    MotionSource::Image(identity, payload) => (identity, payload),
+                };
+                let bytes = match image {
                     Payload::Resident(data) => data,
                     Payload::Saved(saved) => repo
                         .visible_image(&workspace, session, parent, &saved)
@@ -425,6 +516,15 @@ impl Host {
         request: Uuid,
         result: thumbnail::animation::Decoded,
     ) {
+        if !matches!(&self.state.overlay,Overlay::Media(menu)
+            if menu.session==session && menu.selection==selection
+            && matches!(&menu.motion,crate::tui::media::animation::Motion::Loading(active) if **active==request))
+        {
+            return;
+        }
+        if !self.recording_current(Instant::now(), true) {
+            return;
+        }
         let owned = self.state.playable() && self.image_owner(session) && self.media_owner(session);
         if let Overlay::Media(menu) = &mut self.state.overlay {
             if menu.session == session && menu.selection == selection {
@@ -433,7 +533,17 @@ impl Host {
                 } else {
                     Err("Animation unavailable")
                 };
-                menu.motion.complete(request, result, Instant::now());
+                if menu.motion.complete(request, result, Instant::now()) && menu.video() {
+                    if let Some(first) = menu.motion.frame() {
+                        // Keep one poster for the existing pan/zoom geometry.
+                        // No second decoder or copy of the recording is kept.
+                        menu.preview = Preview::Ready(Arc::new(Thumbnail {
+                            original: first.original,
+                            pixels: first.pixels.clone(),
+                            animation: None,
+                        }));
+                    }
+                }
             }
         }
     }

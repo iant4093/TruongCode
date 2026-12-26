@@ -209,6 +209,22 @@ fn validate(runtime: &Runtime, message: &Message) -> Result<(), &'static str> {
 
 impl AppRuntime {
     pub(crate) async fn read_user_draft(&self, target: Target) -> Result<MessageDto, String> {
+        self.read_selected_request(target, |owner, runtime, message, created| {
+            owner.read(runtime, message, created, None)
+        })
+        .await
+        .map_err(String::from)
+    }
+
+    /// Drafts and explicit recording playback share a single in-flight slot.
+    /// A navigation, turn or window reload retires the original selection
+    /// even if the same chat is selected again before the read finishes.
+    pub(super) async fn read_selected_request<T: Send + 'static>(
+        &self,
+        target: Target,
+        read: impl FnOnce(&Owner, &Runtime, Uuid, i64) -> Result<T, &'static str> + Send + 'static,
+    ) -> Result<T, &'static str> {
+        let document = self.review_window.load(Ordering::Acquire);
         let (owner, runtime) = {
             let mut state = self.inner.lock().await;
             let runtime = state.runtime.clone().ok_or(CHANGED)?;
@@ -222,21 +238,36 @@ impl AppRuntime {
                 )
                 .ok_or(CHANGED)?,
             );
-            if state.request_draft.strong_count() > 0 || !owner.current(&state, self) {
-                return Err(CHANGED.into());
+            if document != owner.document
+                || state.request_draft.strong_count() > 0
+                || !owner.current(&state, self)
+            {
+                return Err(CHANGED);
             }
             state.request_draft = Arc::downgrade(&owner);
             (owner, runtime)
         };
-        let read = owner.clone();
+        let held = owner.clone();
         let message = tokio::task::spawn_blocking(move || {
-            read.read(&runtime, target.message_id, target.message_created_at, None)
+            read(
+                &held,
+                &runtime,
+                target.message_id,
+                target.message_created_at,
+            )
         })
         .await
         .map_err(|_| INVALID)??;
+        #[cfg(test)]
+        {
+            let hook = self.inner.lock().await.review_read_hook.take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         let state = self.inner.lock().await;
         if !state.request_draft.ptr_eq(&Arc::downgrade(&owner)) || !owner.current(&state, self) {
-            return Err(CHANGED.into());
+            return Err(CHANGED);
         }
         Ok(message)
     }

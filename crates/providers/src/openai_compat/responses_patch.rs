@@ -85,10 +85,7 @@ pub(super) fn session(
         return None;
     }
     let session = request.messages.first()?.session_id;
-    request
-        .messages
-        .iter()
-        .all(|m| m.session_id == session)
+    (!session.is_nil() && request.messages.iter().all(|m| m.session_id == session))
         .then_some(session)
 }
 

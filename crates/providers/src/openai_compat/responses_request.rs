@@ -8,6 +8,59 @@ use super::{
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
+/// This exact diagnostic is a control signal to the runner. Only a
+/// pre-stream rejection of an encrypted item on the wire can produce it.
+pub(super) const REPLAY_REJECTION: &str = "invalid_encrypted_content";
+
+/// Unlike ordinary backoff, the runner's repair would be immediate. Don't
+/// let a lower-priority delay or an unreadable hint get lost in the handoff.
+pub(super) fn replay_headers_allow_retry(headers: &reqwest::header::HeaderMap) -> bool {
+    ["retry-after", "retry-after-ms"].iter().all(|name| {
+        headers.get_all(*name).iter().all(|value| {
+            value
+                .to_str()
+                .is_ok_and(|s| s.trim().parse::<f64>() == Ok(0.0))
+        })
+    }) && headers.get_all("x-should-retry").iter().all(|value| {
+        value
+            .to_str()
+            .is_ok_and(|s| s.trim().eq_ignore_ascii_case("true"))
+    })
+}
+
+/// Confirm the rejection shape without accepting a partial result, a
+/// usage/billing envelope, or duplicate keys hidden by a JSON map.
+fn replay_rejection(text: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Rejection {
+        error: Detail,
+        #[serde(rename = "type")]
+        kind: Option<String>,
+        #[serde(rename = "request_id")]
+        _request_id: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Detail {
+        code: String,
+        #[serde(rename = "type")]
+        kind: Option<String>,
+        #[serde(rename = "message")]
+        _message: Option<String>,
+        #[serde(rename = "param")]
+        _param: Option<String>,
+    }
+    serde_json::from_str::<Rejection>(text).is_ok_and(|body| {
+        body.error.code == REPLAY_REJECTION
+            && matches!(body.kind.as_deref(), None | Some("error"))
+            && matches!(
+                body.error.kind.as_deref(),
+                None | Some("invalid_request_error")
+            )
+    })
+}
+
 pub(super) fn encode(
     request: &CompletionRequest,
     scope: &Scope,
@@ -15,7 +68,7 @@ pub(super) fn encode(
     let (mut input, mut start) = super::native_compaction::restore_input(&request.messages, scope)?;
     let mut custom = HashSet::new();
     for (index, message) in request.messages.iter().enumerate().skip(start) {
-        if let Some(items) = scope.restore(message) {
+        if let Some(items) = scope.restore(request.messages[..index].last(), message) {
             let Some(outputs) =
                 responses_patch::paired_outputs(&items, &request.messages[index + 1..])
             else {
@@ -132,12 +185,14 @@ pub(super) fn private_error(
     if matches!(status, 400 | 422) {
         if let Ok(body) = serde_json::from_str::<Value>(text) {
             match body["error"]["code"].as_str() {
-                Some("invalid_encrypted_content")
-                    if repair_allowed && private == PrivateHistory::Responses =>
+                Some(REPLAY_REJECTION)
+                    if repair_allowed
+                        && private == PrivateHistory::Responses
+                        && replay_rejection(text) =>
                 {
-                    return "invalid_encrypted_content"
+                    return REPLAY_REJECTION
                 }
-                Some("invalid_encrypted_content") => {
+                Some(REPLAY_REJECTION) => {
                     return "Provider rejected the saved reasoning. No retry permitted."
                 }
                 _ => {}
@@ -187,6 +242,70 @@ pub(super) fn private_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_rejection_requires_one_known_unbilled_error() {
+        let error = json!({"code":REPLAY_REJECTION,"type":"invalid_request_error",
+            "param":null,"message":"private-echo"});
+        let body = json!({"type":"error","error":error,"request_id":"request_1"});
+        assert_eq!(
+            private_error(PrivateHistory::Responses, 422, &body.to_string(), true),
+            REPLAY_REJECTION,
+        );
+        for extra in [
+            "cost",
+            "output_text",
+            "usage",
+            "response",
+            "metadata",
+            "billing",
+        ] {
+            for nested in [false, true] {
+                let mut ambiguous = body.clone();
+                let target = if nested {
+                    &mut ambiguous["error"]
+                } else {
+                    &mut ambiguous
+                };
+                target[extra] = json!({"details":"private-echo"});
+                let safe =
+                    private_error(PrivateHistory::Responses, 400, &ambiguous.to_string(), true);
+                assert_ne!(safe, REPLAY_REJECTION);
+                assert!(!safe.contains("private-echo"));
+            }
+        }
+        for ambiguous in [
+            format!(r#"{{"error":{{"code":"bad_field"}},"error":{error}}}"#),
+            format!(r#"{{"error":{{"code":"bad_field","code":"{REPLAY_REJECTION}"}}}}"#),
+            json!({"type":"response.completed","error":error}).to_string(),
+            json!({"error":{"type":"billing_error","code":REPLAY_REJECTION}}).to_string(),
+            json!({"error":{"message":{"usage":{}}, "code":REPLAY_REJECTION}}).to_string(),
+        ] {
+            assert_ne!(
+                private_error(PrivateHistory::Responses, 400, &ambiguous, true),
+                REPLAY_REJECTION
+            );
+        }
+    }
+
+    #[test]
+    fn replay_repair_needs_clear_consistent_immediate_headers() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-should-retry", "True".parse().unwrap());
+        headers.insert("retry-after-ms", "0".parse().unwrap());
+        assert!(replay_headers_allow_retry(&headers));
+        for (name, hint) in [
+            ("retry-after", "1"),
+            ("retry-after-ms", "0.1"),
+            ("retry-after", "invalid"),
+            ("x-should-retry", "false"),
+            ("x-should-retry", "unknown"),
+        ] {
+            let mut conflicting = headers.clone();
+            conflicting.append(name, hint.parse().unwrap());
+            assert!(!replay_headers_allow_retry(&conflicting));
+        }
+    }
 
     #[test]
     fn private_rejections_keep_only_actionable_limit_signals() {

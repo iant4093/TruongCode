@@ -95,6 +95,7 @@ use tokio::sync::Mutex;
 mod approval_tests;
 pub(crate) mod aside;
 mod chat_image;
+pub(crate) mod chat_recording;
 pub(crate) mod chat_window;
 mod compaction;
 mod draft_picks;

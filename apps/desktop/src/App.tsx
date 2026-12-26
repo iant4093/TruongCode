@@ -954,6 +954,7 @@ import type { FileNavigation } from './lib/fileNavigation';
 import { imageBudget } from './lib/markdownImage';
 import { replyMediaSlot } from './lib/replyMedia';
 import { ChatImageContext, type ChatImageScope } from './lib/chatImage';
+import { ChatRecordingContext, type ChatRecordingScope } from './lib/chatRecording';
 import { referenceQuery } from './lib/referenceSearch';
 import { matchesTimelineFile, type ToolChangeRequest } from './lib/toolChange';
 import type { FilesReviewRequest } from './lib/reviewFile';
@@ -20857,6 +20858,28 @@ export function App() {
   // Retire an active clip even if an incoming prompt did not take keyboard
   // focus. The memoized reply may itself skip this render.
   useLayoutEffect(() => { fileNavigation.pictures?.clips?.verify(); });
+  const chatRecordings = useMemo<ChatRecordingScope | null>(() => {
+    const slot = fileNavigation.pictures?.clips;
+    if (!chatImages || !slot || !board.activeSession || board.busy || state.resyncing || state.pendingSessionId) return null;
+    return {
+      session: board.activeSession, workspace: board.workspacePath, turns: chatImages.turns, slot,
+      current(anchor, turnId) {
+        const cur = ref.current;
+        const viewport = scrollerRef.current;
+        if (!viewport || !windowVisible() || !document.hasFocus() || !anchor.isConnected ||
+            !anchor.closest('.turn-request-row [data-chat-recording]') ||
+            anchor.closest('[inert],[hidden],[aria-hidden="true"],details:not([open])') ||
+            cur.board.busy || cur.resyncing || cur.pendingDelete?.hiddenIds.includes(chatImages.sessionId) ||
+            cur.stoppingSessionIds.includes(chatImages.sessionId) || !primaryComposerAvailable(cur)) return null;
+        const bounds = viewport.getBoundingClientRect();
+        const item = anchor.getBoundingClientRect();
+        if (!(item.width > 0 && item.height > 0 && item.bottom > bounds.top && item.top < bounds.bottom &&
+              item.right > bounds.left && item.left < bounds.right)) return null;
+        return chatImages.current(anchor, turnId, null);
+      },
+    };
+  }, [chatImages, fileNavigation.pictures, board.activeSession, board.workspacePath, board.busy,
+    state.resyncing, state.pendingSessionId]);
   // Only build a directory if the user opens @ or renders a real chip.
   // Keep the rendered owner while reading live navigation guards on click.
   const sessionLinkIndex = useMemo(() => sessionMentionDirectory({
@@ -23931,7 +23954,9 @@ export function App() {
             : state.view === 'search'
               ? searchView
               : <AttachmentFindKeymap value={currentKeymap}>
-                  <ChatImageContext value={chatImages}>{workbenchView}</ChatImageContext>
+                  <ChatImageContext value={chatImages}>
+                    <ChatRecordingContext value={chatRecordings}>{workbenchView}</ChatRecordingContext>
+                  </ChatImageContext>
                 </AttachmentFindKeymap>;
 
   return (

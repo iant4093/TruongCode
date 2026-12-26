@@ -1782,7 +1782,7 @@ impl Host {
                         tokio::time::sleep_until(deadline.into()).await;
                     }
                 }, if animation.is_some() => {
-                    dirty |= self.state.advance_animation(Instant::now());
+                    dirty |= self.advance_media(Instant::now());
                 }
                 _ = terminals.tick(), if self.state.terminals.visible() => {
                     dirty |= self.state.terminals.poll();

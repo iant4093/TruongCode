@@ -1,4 +1,4 @@
-import { readWorkspaceMedia, type WorkspaceMedia } from '../contract';
+import { readWorkspaceMedia, type ReadRecordingAttachment, type WorkspaceMedia } from '../contract';
 import { nativeBase64Decoder } from './imageContainer';
 import { leaveNativeVideo } from './fileVideo';
 import type { ImageDocument } from './markdownImage';
@@ -22,6 +22,14 @@ interface Mention {
 export interface ReplyClip extends Mention {
   owner: ImageDocument;
   source: HTMLElement;
+}
+
+/** A stored user attachment has no local path or Open file capability. */
+export interface SavedClip {
+  name: string;
+  mime: RecordingMime;
+  current(anchor: HTMLElement): boolean;
+  read(current: () => boolean): Promise<Blob | undefined>;
 }
 
 /** This is a file hint, never a URL, shell expression or source location.
@@ -122,10 +130,15 @@ export function clipBlob(item: Mention, value: WorkspaceMedia) {
       value.mime !== item.mime) return;
   const recording = recordingDetails(value.mime, value.name, value.bytes, value.base64);
   if (typeof recording === 'string') return;
+  return recordingBlob(recording);
+}
+
+/** Both paths validate recordingDetails before decoding a bounded payload. */
+export function recordingBlob(recording: ReadRecordingAttachment) {
   try {
     const decode = nativeBase64Decoder();
     const data = decode ? decode(recording.data) : Uint8Array.from(atob(recording.data), c => c.charCodeAt(0));
-    if (data.length === recording.size) return new Blob([data], { type: item.mime });
+    if (data.length === recording.size) return new Blob([data], { type: recording.media_type });
   } catch { /* Invalid payload. Never fall back to a remote source. */ }
 }
 
@@ -151,13 +164,14 @@ export function replyMediaSlot() {
 
 export type ReplyMediaSlot = ReturnType<typeof replyMediaSlot>;
 
-export function clipSession(slot: ReplyMediaSlot, item: ReplyClip, refresh: () => void) {
+export function clipSession(slot: ReplyMediaSlot, item: ReplyClip | SavedClip, refresh: () => void) {
   let state: 'idle' | 'loading' | 'ready' | 'error' = 'idle';
   let blob: Blob | undefined;
   let url: string | undefined;
   let anchor: HTMLElement | undefined;
   let player: HTMLMediaElement | null = null;
-  const valid = (element?: HTMLElement) => !!element && windowVisible() && visible(item) && item.owner.current(element);
+  const valid = (element?: HTMLElement) => !!element && windowVisible() &&
+    ('read' in item ? item.current(element) : visible(item) && item.owner.current(element));
   function releaseMedia() {
     if (player) {
       if (!player.paused) player.pause();
@@ -236,9 +250,16 @@ export function clipSession(slot: ReplyMediaSlot, item: ReplyClip, refresh: () =
       anchor = button;
       refresh();
       try {
-        const result = await readWorkspaceMedia(item.path, item.owner.workspace);
-        if (anchor !== button || !valid(button)) return;
-        blob = clipBlob(item, result);
+        const current = () => anchor === button && valid(button);
+        if ('read' in item) {
+          const data = await item.read(current);
+          if (!current()) return;
+          blob = data;
+        } else {
+          const result = await readWorkspaceMedia(item.path, item.owner.workspace);
+          if (!current()) return;
+          blob = clipBlob(item, result);
+        }
         if (!blob) return;
         state = 'ready';
         anchor = row;

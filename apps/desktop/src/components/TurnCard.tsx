@@ -43,6 +43,7 @@ import { formatImageSize } from '../lib/attachments';
 import { recordingKind, recordingLabel } from '../lib/recordings';
 import { ImageGallery } from './ImageLightbox';
 import { ReplyMedia } from './ReplyMedia';
+import { ChatRecording } from './ChatRecording';
 import { ReplyImages } from './ReplyImages';
 import { replyImageIndex } from '../lib/replyImage';
 import { replyClipIndex } from '../lib/replyMedia';
@@ -768,12 +769,14 @@ function TurnCardImpl({
                   aria-label={`Attached ${hasFiles ? 'files' : 'images'} (${attachments.length})`}
                 >
                   {attachments.map((image, index) => 'kind' in image && image.kind === 'recording' ? (
-                    <span key={index} className="turn-document turn-recording" data-testid="turn-recording" title={image.name}>
-                      {recordingKind(image.media_type) === 'audio' ?
-                        <FileAudio size={16} aria-hidden="true" /> : <FileVideo size={16} aria-hidden="true" />}
-                      <span>{image.name}</span>
-                      <strong>{recordingLabel(image.media_type)}{image.size ? ' · ' + formatImageSize(image.size) : ''}</strong>
-                    </span>
+                    <ChatRecording key={index} index={index} turn={turn} onResize={onPromptResize}>
+                      <span className="turn-document turn-recording" data-testid="turn-recording" title={image.name}>
+                        {recordingKind(image.media_type) === 'audio' ?
+                          <FileAudio size={16} aria-hidden="true" /> : <FileVideo size={16} aria-hidden="true" />}
+                        <span>{image.name}</span>
+                        <strong>{recordingLabel(image.media_type)}{image.size ? ' · ' + formatImageSize(image.size) : ''}</strong>
+                      </span>
+                    </ChatRecording>
                   ) : 'kind' in image ? (
                     <span key={index} className="turn-document" data-testid="turn-document" title={image.name}>
                       <FileText size={16} aria-hidden="true" />

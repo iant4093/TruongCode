@@ -129,6 +129,7 @@ async fn detached_chat_is_bound_to_one_primary_and_never_invokes_workbench_comma
         "reply_permission",
         "prepare_session_delete",
         "read_user_draft",
+        "read_chat_recording",
         "discard_session_delete",
         "delete_session",
         "open_chat_window",

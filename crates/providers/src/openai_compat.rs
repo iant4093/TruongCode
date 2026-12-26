@@ -439,9 +439,12 @@ impl OpenAiCompatProvider {
                 true,
             );
         }
+        let replay_allowed = private == Some(PrivateHistory::Responses)
+            && responses_request::replay_headers_allow_retry(response.headers());
+        let mut complete = false;
         let body = self
             .timeouts
-            .read_error(Self::read_error_body(response))
+            .read_error(Self::read_error_prefix(response, &mut complete))
             .await;
         let parsed = media == Media::Document && response_error::parsed_document(&body);
         let repair_allowed = !veto && !parsed && retry_after.is_none_or(|d| d.is_zero());
@@ -464,7 +467,14 @@ impl OpenAiCompatProvider {
         } else {
             redact_secret(&bounded_excerpt(&body), &self.config.api_key)
         };
-        let message = if excerpt.is_empty() {
+        let message = if matches!(status, 400 | 422)
+            && excerpt == responses_request::REPLAY_REJECTION
+            && !(replay_allowed && complete)
+        {
+            // The runner can still see a receipt that the adapter withheld.
+            // Never pass an untrusted plaintext body through as a retry signal.
+            "Provider rejected the request. No retry permitted.".to_owned()
+        } else if excerpt.is_empty() {
             "empty response body".to_string()
         } else {
             friendly_error_message(status, &excerpt)
@@ -494,6 +504,10 @@ impl OpenAiCompatProvider {
     }
 
     async fn read_error_body(response: reqwest::Response) -> String {
+        Self::read_error_prefix(response, &mut false).await
+    }
+
+    async fn read_error_prefix(response: reqwest::Response, complete: &mut bool) -> String {
         let mut stream = response.bytes_stream();
         let mut buffer: Vec<u8> = Vec::new();
         while buffer.len() < ERROR_BODY_LIMIT {
@@ -506,7 +520,13 @@ impl OpenAiCompatProvider {
                         break;
                     }
                 }
-                Some(Err(_)) | None => break,
+                None => {
+                    // A valid JSON prefix at the cap or before a transport
+                    // failure isn't evidence of a complete rejection.
+                    *complete = std::str::from_utf8(&buffer).is_ok();
+                    break;
+                }
+                Some(Err(_)) => break,
             }
         }
         String::from_utf8_lossy(&buffer).into_owned()
@@ -700,6 +720,7 @@ impl OpenAiCompatProvider {
             Protocol::Mistral(scope) => scope.bind(request),
             Protocol::OpenRouter(scope) => scope.bind(request),
             Protocol::Responses { scope, .. } => {
+                scope.bind(request);
                 scope.patch_session = responses_patch::session(
                     &self.provider_id,
                     &url,

@@ -2192,6 +2192,8 @@ async fn responses_preserve_interleaved_summaries_empty_reasoning_phases_and_cal
     ]).await;
     let p = provider(&format!("{}/v1/responses", server.base_url));
     let mut req = base_request();
+    let session = Uuid::new_v4();
+    req.messages[0].session_id = session;
     let chunks = collect_chunks(&p, req.clone()).await;
     assert!(!format!("{chunks:?}").contains("proof_"));
     let mut parts = Vec::new();
@@ -2223,10 +2225,10 @@ async fn responses_preserve_interleaved_summaries_empty_reasoning_phases_and_cal
     let tool_call = |id: &&str| MessagePart::tool_call(*id, "read", json!({}));
     parts.extend(seen_calls.iter().map(tool_call));
     req.messages
-        .push(Message::new(Uuid::nil(), Role::Assistant, parts, 1001));
+        .push(Message::new(session, Role::Assistant, parts, 1001));
     for id in seen_calls {
         req.messages.push(Message::new(
-            Uuid::nil(),
+            session,
             Role::Tool,
             vec![MessagePart::tool_result(id, "read", "ok", false, false)],
             1002,
@@ -2255,6 +2257,8 @@ async fn responses_native_items_are_bound_to_route_model_credential_and_unchange
     let route = format!("{}/v1/responses", server.base_url);
     let client = provider(&route);
     let mut req = base_request();
+    let session = Uuid::new_v4();
+    req.messages[0].session_id = session;
     let output = collect_chunks(&client, req.clone()).await;
     let replay = ok_chunks(&output)
         .into_iter()
@@ -2264,7 +2268,7 @@ async fn responses_native_items_are_bound_to_route_model_credential_and_unchange
         })
         .unwrap();
     req.messages.push(Message::new(
-        Uuid::nil(),
+        session,
         Role::Assistant,
         vec![
             MessagePart::reasoning("private-summary", None),
@@ -2380,6 +2384,8 @@ async fn encrypted_rejections_obey_veto_and_omit_provider_echoes_without_masking
     let server = MockServer::start(turns).await;
     let client = provider(&format!("{}/responses", server.base_url));
     let mut req = base_request();
+    let session = Uuid::new_v4();
+    req.messages[0].session_id = session;
     let initial = collect_chunks(&client, req.clone()).await;
     let replay = ok_chunks(&initial)
         .into_iter()
@@ -2389,7 +2395,7 @@ async fn encrypted_rejections_obey_veto_and_omit_provider_echoes_without_masking
         })
         .unwrap();
     req.messages.push(Message::new(
-        Uuid::nil(),
+        session,
         Role::Assistant,
         vec![
             MessagePart::text("Done."),
@@ -2908,6 +2914,370 @@ mod gateway_dispatch {
             self.0.lock().unwrap().push(args);
             Ok(ToolOutput::text("observed"))
         }
+    }
+
+    #[tokio::test]
+    async fn responses_private_items_follow_the_exact_sqlite_session_and_previous_message() {
+        use opencode_core::agent::ImageAttachment;
+        use opencode_storage::repository::{NewSession, SqliteRepository};
+
+        let turn = |output: Value| {
+            responses_turn(vec![json!({
+                "type":"response.completed","response":{"status":"completed","output":output},
+            })])
+        };
+        let mut turns = vec![
+            turn(json!([
+                {"type":"reasoning","id":"rs_first","encrypted_content":"private-first","summary":[]},
+                {"type":"function_call","id":"fc_read","call_id":"call_1","name":"record","arguments":"{\"n\":7}","status":"completed"}
+            ])),
+            turn(json!([
+                {"type":"reasoning","id":"rs_second","encrypted_content":"private-second","summary":[]},
+                {"type":"message","id":"msg_final","phase":"final_answer","content":[{"type":"output_text","text":"Done."}]}
+            ])),
+        ];
+        turns.extend(std::iter::repeat_n(turn(json!([])), 8));
+        let server = MockServer::start(turns).await;
+        let adapter = Arc::new(
+            provider(&format!("{}/v1/responses", server.base_url)).with_provider_id("lab"),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.db");
+        let store = Arc::new(SqliteRepository::open(&path).unwrap());
+        let id = store
+            .create_session(&NewSession::new("/project", "local"))
+            .unwrap()
+            .id;
+        let recorder = Arc::new(Record::default());
+        let model: ModelSpec = serde_json::from_value(json!({
+            "id":"local","provider":"lab","context_window":100000,"max_output":1024
+        }))
+        .unwrap();
+        let runner = AgentRunner::new(
+            AgentRunnerConfig::new(id, adapter.clone(), model, "test", store.clone())
+                .with_tools(vec![recorder.clone()])
+                .with_max_steps_per_turn(2),
+        );
+        runner
+            .run_turn_with_images(
+                "Observe once",
+                vec![ImageAttachment {
+                    media_type: "image/png".to_owned(),
+                    data: "iVBORw0KGgo=".to_owned(),
+                    name: Some("item.png".into()),
+                }],
+            )
+            .await
+            .unwrap();
+        drop(runner);
+        drop(store);
+        let repo = SqliteRepository::open(&path).unwrap();
+        let source = repo.get_session(id).unwrap().unwrap();
+        let fork = repo
+            .fork_session_copy(&source, "fork", None, false)
+            .unwrap();
+        let rows = repo.load_messages(id).unwrap();
+        assert_eq!(rows.len(), 4);
+        assert!(rows
+            .iter()
+            .all(|row| !row.id.is_nil() && row.session_id == id));
+        let mut request = base_request();
+        request.model_id = "local".to_owned();
+        request.tools.push(recorder.definition());
+        let mut mismatches = Vec::new();
+        for change in [
+            "reopen", "fork", "mixed", "nil", "text", "image", "id", "result",
+        ] {
+            request.messages = rows.clone();
+            match change {
+                "reopen" => {}
+                "fork" => {
+                    request.messages = repo.load_messages(fork.session.id).unwrap();
+                    assert!(rows.iter().zip(&request.messages).all(|(original, copy)| {
+                        original.session_id != copy.session_id && original.id != copy.id
+                    }));
+                }
+                "mixed" => request.messages[3].session_id = fork.session.id,
+                "nil" => request
+                    .messages
+                    .iter_mut()
+                    .for_each(|row| row.session_id = Uuid::nil()),
+                "text" | "image" | "id" => {
+                    request.messages.truncate(3);
+                    let user = &mut request.messages[0];
+                    if change == "id" {
+                        user.id = Uuid::new_v4();
+                    } else {
+                        let mut changed = false;
+                        for part in &mut user.parts {
+                            match part {
+                                MessagePart::Text { text } if change == "text" => {
+                                    *text = "Changed task".into()
+                                }
+                                MessagePart::Image { data, .. } if change == "image" => {
+                                    *data = "iVBORw0KGgox".into()
+                                }
+                                _ => continue,
+                            }
+                            changed = true;
+                        }
+                        assert!(changed);
+                    }
+                }
+                "result" => {
+                    let MessagePart::ToolResult { output, .. } = &mut request.messages[2].parts[0]
+                    else {
+                        panic!("missing saved tool result");
+                    };
+                    *output = "changed result".into();
+                }
+                _ => unreachable!(),
+            }
+            ok_chunks(&collect_chunks(&adapter, request.clone()).await);
+            let recorded = server.requests();
+            let body = recorded.last().unwrap().body.to_string();
+            assert!(body.contains("call_1") && body.contains("function_call_output"));
+            assert!(body.contains(if change == "result" {
+                "changed result"
+            } else {
+                "observed"
+            }));
+            if request.messages.len() == 4 {
+                assert!(body.contains("Done."));
+            }
+            let first = matches!(change, "reopen" | "result");
+            let second = change == "reopen";
+            if body.contains("private-first") != first
+                || body.contains("fc_read") != first
+                || body.contains("private-second") != second
+                || body.contains("final_answer") != second
+            {
+                mismatches.push(change);
+            }
+        }
+        assert_eq!(server.requests().len(), 10);
+        assert_eq!(*recorder.0.lock().unwrap(), vec![json!({"n":7})]);
+        assert_eq!(repo.load_messages(id).unwrap(), rows);
+        assert!(
+            mismatches.is_empty(),
+            "wrong native history after {mismatches:?}"
+        );
+    }
+
+    fn replay_runner(
+        session: Uuid,
+        adapter: Arc<OpenAiCompatProvider>,
+        store: Arc<InMemoryMessageStore>,
+        recorder: Arc<Record>,
+    ) -> AgentRunner {
+        let model: ModelSpec = serde_json::from_value(json!({
+            "id":"local","provider":"lab","context_window":100000,"max_output":1024
+        }))
+        .unwrap();
+        AgentRunner::new(
+            AgentRunnerConfig::new(session, adapter, model, "test", store)
+                .with_tools(vec![recorder])
+                .with_max_steps_per_turn(4),
+        )
+    }
+
+    const REPLAY_CODE: &str = "invalid_encrypted_content";
+
+    #[tokio::test]
+    async fn responses_withheld_replay_cannot_be_retried_by_a_plaintext_rejection() {
+        for status in [400, 422] {
+            let first = responses_turn(vec![json!({"type":"response.completed","response":{
+                "output":[
+                    {"type":"reasoning","id":"rs_1","encrypted_content":"private-proof","summary":[]},
+                    {"type":"message","id":"msg_1","content":[{"type":"output_text","text":"Done."}]}
+                ]
+            }})]);
+            let rejection = CassetteTurn {
+                status,
+                headers: HashMap::new(),
+                sse_frames: vec![format!(" \t{REPLAY_CODE}\r\n")],
+            };
+            let server = MockServer::start(vec![first.clone(), rejection, first]).await;
+            let adapter = Arc::new(
+                provider(&format!("{}/v1/responses", server.base_url)).with_provider_id("lab"),
+            );
+            let session = Uuid::new_v4();
+            let store = Arc::new(InMemoryMessageStore::new());
+            let mut request = base_request();
+            request.model_id = "local".into();
+            request.messages[0].session_id = session;
+            let chunks = collect_chunks(&adapter, request.clone()).await;
+            let replay = ok_chunks(&chunks)
+                .into_iter()
+                .find_map(|chunk| match chunk {
+                    StreamChunk::ProviderReplay(record) => Some(record.clone()),
+                    _ => None,
+                })
+                .unwrap();
+            // The row still contains a real receipt, but the changed prompt
+            // prevents the adapter from sending any private history.
+            request.messages[0].parts = vec![MessagePart::text("Changed task")];
+            store.save_message(&request.messages[0]).unwrap();
+            store
+                .save_message(&Message::new(
+                    session,
+                    Role::Assistant,
+                    vec![
+                        MessagePart::text("Done."),
+                        MessagePart::ProviderReplay(replay),
+                    ],
+                    1001,
+                ))
+                .unwrap();
+            let recorder = Arc::new(Record::default());
+            let runner = replay_runner(session, adapter, store, recorder.clone());
+            let result = runner.run_turn("Follow up").await;
+            let requests = server.requests();
+            let input = requests[1].body["input"].to_string();
+            assert!(input.contains("Changed task") && input.contains("Done."));
+            assert!(!input.contains("private-proof"));
+            assert!(recorder.0.lock().unwrap().is_empty());
+            assert_eq!(requests.len(), 2);
+            assert!(
+                matches!(result, Err(AgentError::Provider(ProviderError::Http{
+                status: actual, message, ..
+            })) if actual == status && message != REPLAY_CODE)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_repair_requires_unambiguous_rejection_and_never_repeats_a_tool() {
+        let first = responses_turn(vec![json!({"type":"response.completed","response":{
+            "status":"completed","output":[
+                {"type":"reasoning","id":"rs_1","encrypted_content":"private-proof","summary":[]},
+                {"type":"function_call","id":"fc_1","call_id":"call_1","name":"record","arguments":"{\"n\":7}","status":"completed"}
+            ]
+        }})]);
+        let done = responses_turn(vec![json!({"type":"response.completed","response":{
+            "status":"completed","output":[
+                {"type":"message","id":"msg_1","content":[{"type":"output_text","text":"Done."}]}
+            ]
+        }})]);
+        let error = json!({"code":REPLAY_CODE,"type":"invalid_request_error","param":"input","message":"private-proof"});
+        let refusal = json!({"error":error}).to_string();
+        let cases = [
+            ("genuine", 400, refusal.clone(), None, true),
+            ("rejected again", 422, refusal.clone(), None, true),
+            (
+                "zero",
+                422,
+                refusal.clone(),
+                Some(("retry-after", "0")),
+                true,
+            ),
+            (
+                "veto",
+                400,
+                refusal.clone(),
+                Some(("x-should-retry", "false")),
+                false,
+            ),
+            (
+                "delay",
+                422,
+                refusal.clone(),
+                Some(("retry-after-ms", "25")),
+                false,
+            ),
+            ("plain", 400, REPLAY_CODE.to_owned(), None, false),
+            (
+                "usage",
+                400,
+                json!({"error":error,"usage":{"output_tokens":1}}).to_string(),
+                None,
+                false,
+            ),
+            (
+                "billed",
+                422,
+                json!({"error":{"code":REPLAY_CODE,"billing":{"charged":true}}}).to_string(),
+                None,
+                false,
+            ),
+            (
+                "output",
+                400,
+                json!({"error":error,"output":["private-proof"]}).to_string(),
+                None,
+                false,
+            ),
+            (
+                "truncated",
+                400,
+                format!("{refusal:2048}{}", json!({"usage":{"input_tokens":2}})),
+                None,
+                false,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (name, status, body, header, repair) in cases {
+            let rejection = CassetteTurn {
+                status,
+                headers: header
+                    .into_iter()
+                    .map(|(k, v)| (k.into(), v.into()))
+                    .collect(),
+                sse_frames: vec![body],
+            };
+            let repeated = name == "rejected again";
+            let final_turn = if repeated {
+                CassetteTurn {
+                    status,
+                    headers: HashMap::new(),
+                    sse_frames: vec![json!({"error":{"code":REPLAY_CODE}}).to_string()],
+                }
+            } else {
+                done.clone()
+            };
+            let server = MockServer::start(vec![first.clone(), rejection, final_turn]).await;
+            let adapter = Arc::new(
+                provider(&format!("{}/v1/responses", server.base_url)).with_provider_id("lab"),
+            );
+            let session = Uuid::new_v4();
+            let store = Arc::new(InMemoryMessageStore::new());
+            let recorder = Arc::new(Record::default());
+            let runner = replay_runner(session, adapter, store.clone(), recorder.clone());
+            let result = runner.run_turn("Observe once").await;
+            assert_eq!(*recorder.0.lock().unwrap(), vec![json!({"n":7})]);
+            let requests = server.requests();
+            assert!(requests[1].body["input"]
+                .to_string()
+                .contains("private-proof"));
+            if requests.len() != 2 + usize::from(repair) || result.is_ok() != (repair && !repeated)
+            {
+                failures.push(name);
+                continue;
+            }
+            if repair {
+                let input = requests[2].body["input"].to_string();
+                assert!(!input.contains("private-proof") && !input.contains("fc_1"));
+                assert!(input.contains("call_1") && input.contains("observed"));
+            }
+            if !repair || repeated {
+                assert!(
+                    matches!(result, Err(AgentError::Provider(ProviderError::Http{
+                    status: actual, message, ..
+                })) if actual == status && !message.contains("private-proof") && message != REPLAY_CODE)
+                );
+            }
+            let rows = store.load_messages(session).unwrap();
+            assert!(rows
+                .iter()
+                .flat_map(|row| &row.parts)
+                .any(|part| matches!(part,
+                    MessagePart::ProviderReplay(record) if record.provider == "openai_responses"
+                )));
+        }
+        assert!(
+            failures.is_empty(),
+            "unexpected replay repair in {failures:?}"
+        );
     }
 
     async fn check(arguments: Value, extra: Option<Value>, finish: Value, expected: Option<Value>) {

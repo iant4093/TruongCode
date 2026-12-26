@@ -2327,3 +2327,207 @@ async fn animation_needs_a_painted_physical_request_and_stops_on_focus_loss() {
     assert_eq!(host.state.pending_files.iter().count(), 2);
     assert!(!path.exists());
 }
+
+#[tokio::test]
+async fn selected_video_uses_only_attached_bytes_and_halts_on_loss_of_ownership() {
+    use crate::tui::thumbnail::animation::video::tests::CLIP;
+    let _media = MEDIA_TEST.lock().await;
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    let path = fixture.workspace.join("private.mp4");
+    std::fs::write(&path, opencode_core::image::decode_base64(CLIP).unwrap()).unwrap();
+    submit_draft(&mut host, "/attach private.mp4").await;
+    assert_eq!(host.state.pending_files.iter().count(), 1);
+    std::fs::remove_file(&path).unwrap();
+    let other = fixture.workspace.join("other.png");
+    std::fs::write(&other, png(2, 2)).unwrap();
+    host.state.pending_files.append(&other).unwrap();
+    host.state.composer.set_text("draft");
+    workspace_shortcut(&mut host, 'i').await;
+    assert!(host.active_preview.is_none());
+    host.handle_terminal_event(play_key(' ')).await;
+    let before = display(&mut host, 100, 26);
+    assert!(
+        before.contains("Space play") && before.contains("Silent H.264 preview"),
+        "{before}"
+    );
+    let mut repeat = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE);
+    repeat.kind = KeyEventKind::Repeat;
+    host.handle_terminal_event(Event::Key(repeat)).await;
+    host_key_plain(&mut host, KeyCode::Char(' ')).await;
+    assert!(host.bg_rx.try_recv().is_err());
+    assert!(display(&mut host, 100, 26).contains("Space play"));
+    host.handle_terminal_event(play_key(' ')).await;
+    let dismissed = next_animation(&mut host).await;
+    host.handle_terminal_event(play_key(' ')).await;
+    host.handle_background(dismissed).await;
+    assert!(host.state.animation_deadline().is_none());
+    assert!(display(&mut host, 100, 26).contains("Space play"));
+    host.handle_terminal_event(play_key(' ')).await;
+    let event = next_animation(&mut host).await;
+    host.handle_background(event).await;
+    let screen = display(&mut host, 100, 26);
+    assert!(
+        screen.contains("Space pause · 0:00.0/0:01.0 · Silent"),
+        "{screen}"
+    );
+    let color = |host: &Host| {
+        let Overlay::Media(menu) = &host.state.overlay else {
+            panic!()
+        };
+        menu.motion.frame().unwrap().pixels.get_pixel(0, 0).0
+    };
+    assert!(color(&host)[0] > 210);
+    let seek = |code| Event::Key(KeyEvent::new(code, KeyModifiers::SHIFT));
+    host.handle_terminal_event(seek(KeyCode::Right)).await;
+    assert!(color(&host)[2] > 210);
+    assert!(host.state.animation_deadline().is_some());
+    host.handle_terminal_event(play_key(' ')).await;
+    host.handle_terminal_event(seek(KeyCode::Left)).await;
+    assert!(color(&host)[0] > 210);
+    host.handle_terminal_event(play_key('5')).await;
+    assert!(color(&host)[2] > 210);
+    host.handle_terminal_event(play_key('l')).await;
+    assert!(display(&mut host, 100, 26).contains("Silent · Loop"));
+    host.handle_terminal_event(play_key('0')).await;
+    assert!(host.state.animation_deadline().is_none());
+    assert!(color(&host)[0] > 210);
+    host.handle_terminal_event(play_key('.')).await;
+    assert!(display(&mut host, 100, 26).contains("0:00.2/0:01.0"));
+    host.handle_terminal_event(play_key(' ')).await;
+    host.handle_terminal_event(Event::FocusLost).await;
+    host.handle_terminal_event(Event::FocusGained).await;
+    display(&mut host, 100, 26);
+    assert!(host.state.animation_deadline().is_none());
+    host_key_plain(&mut host, KeyCode::Right).await;
+    finish_preview(&mut host).await;
+    assert!(!display(&mut host, 100, 26).contains("Space play"));
+    host_key_plain(&mut host, KeyCode::Left).await;
+    assert!(display(&mut host, 100, 26).contains("Space play"));
+    host.handle_terminal_event(play_key(' ')).await;
+    let event = next_animation(&mut host).await;
+    host.state.present_permission(PermissionRequest {
+        id: Uuid::new_v4(),
+        session_id: host.session_id,
+        action: PermissionAction::Read,
+        target: "pending".into(),
+        description: None,
+    });
+    host.handle_background(event).await;
+    assert!(host.state.animation_deadline().is_none());
+    assert!(host.state.overlay.is_none());
+    assert!(!path.exists());
+    assert_eq!(host.state.composer.text(), "draft");
+    assert_eq!(host.state.pending_files.iter().count(), 2);
+    assert!(endpoint.turn_requests().is_empty());
+}
+
+#[tokio::test]
+async fn stored_video_rechecks_each_visible_owner_and_retires_after_archive() {
+    use crate::tui::thumbnail::animation::video::tests::CLIP;
+    let _media = MEDIA_TEST.lock().await;
+    let endpoint = MockAnthropic::start().await;
+    for case in ["ok", "replaced", "before", "during", "after", "navigate"] {
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        let mut host = test_host(&fixture).await;
+        let id = host.session_id;
+        let row = host.runtime.repository.get_session(id).unwrap().unwrap();
+        let image = MessagePart::image(
+            "image/png",
+            opencode_core::encode_base64(&png(2, 3)),
+            Some("pic.png".into()),
+        );
+        let item = |data: &str| {
+            MessagePart::recording("video/mp4", data.to_owned(), Some("saved.mp4".into()))
+        };
+        let mut sent = Message::new(
+            id,
+            Role::User,
+            vec![MessagePart::text("review"), image, item(CLIP)],
+            2,
+        );
+        let omitted = Message::new(
+            id,
+            Role::User,
+            vec![MessagePart::recording(
+                "video/mp4",
+                CLIP,
+                Some("hidden.mp4".into()),
+            )],
+            1,
+        );
+        for m in [&omitted, &sent] {
+            host.runtime.repository.append_message(m).unwrap();
+        }
+        if case == "replaced" {
+            let mut other = opencode_core::decode_base64(CLIP).unwrap();
+            other[8..12].copy_from_slice(b"mp42");
+            let other = opencode_core::encode_base64(&other);
+            assert_eq!(other.len(), CLIP.len());
+            sent.parts[2] = item(&other);
+        }
+        host.state.mini_replay = Some(1);
+        host.state.begin_session(&row, &[omitted, sent]);
+        submit_draft(&mut host, "/media").await;
+        let Overlay::Media(menu) = &host.state.overlay else {
+            panic!("expected gallery")
+        };
+        assert_eq!(menu.rows.len(), 2);
+        let item = menu.item().unwrap();
+        assert!(host.state.saved_recording(item).is_some());
+        assert!(host.state.preview_source(item).is_none());
+        assert!(host.active_preview.is_none());
+        let screen = display(&mut host, 100, 26);
+        assert!(
+            screen.contains("saved.mp4")
+                && screen.contains("Space play")
+                && screen.contains("Saved · read only"),
+            "{screen}"
+        );
+        assert!(!screen.contains("hidden.mp4") && !screen.contains("Del to detach"));
+        assert!(host.bg_rx.try_recv().is_err());
+        if case == "before" {
+            host.runtime
+                .repository
+                .set_session_archived(id, true)
+                .unwrap();
+        }
+        host.handle_terminal_event(play_key(' ')).await;
+        let event = next_animation(&mut host).await;
+        if case == "during" {
+            host.runtime
+                .repository
+                .set_session_archived(id, true)
+                .unwrap();
+        }
+        if case == "navigate" {
+            host_key_plain(&mut host, KeyCode::Left).await;
+        }
+        host.handle_background(event).await;
+        if case == "navigate" {
+            finish_preview(&mut host).await;
+        }
+        let screen = display(&mut host, 100, 26);
+        let played = matches!(case, "ok" | "after");
+        assert_eq!(
+            host.state.animation_deadline().is_some(),
+            played,
+            "{case} {screen}"
+        );
+        assert_eq!(screen.contains("32×16"), played, "{case} {screen}");
+        if case == "after" {
+            host.runtime
+                .repository
+                .set_session_archived(id, true)
+                .unwrap();
+            assert!(host.advance_media(Instant::now() + Duration::from_secs(1)));
+            assert!(host.state.animation_deadline().is_none());
+            let screen = display(&mut host, 100, 26);
+            assert!(screen.contains("Chat changed") && !screen.contains("32×16"));
+        }
+        assert!(!fixture.workspace.join("saved.mp4").exists());
+    }
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}

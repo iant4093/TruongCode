@@ -187,6 +187,7 @@ async fn even_local_child_webviews_cannot_invoke_workbench_commands_or_plugins()
             "save_provider",
             "read_image_attachment",
             "read_user_draft",
+            "read_chat_recording",
             "remote_start",
             "resolve_permission",
             "open_settings_window",
