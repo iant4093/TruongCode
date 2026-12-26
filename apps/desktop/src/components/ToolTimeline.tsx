@@ -7,11 +7,11 @@
 // the working plan lives in the inspector. Errors show a `N failed` marker and
 // auto-expand so they are never silent.
 import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ChevronRight, CircleCheck, CircleX, FileText, GitCompare, Loader2 } from 'lucide-react';
+import { AlertTriangle, ChevronRight, CircleCheck, CircleX, FileText, GitCompare, Loader2 } from 'lucide-react';
 import { timelineTargets, type PatchChange, type TimelineTargets } from '../lib/toolChange';
 import { fileTargetLabel, type FileNavigation } from '../lib/fileNavigation';
 import { useTimelineDisclosure, type DisclosureControls } from '../lib/timelineDisclosure';
-import { visibleToolRows, type TurnView, type ToolStepView } from '../lib/ledger';
+import { UNKNOWN_TOOL_OUTCOME, visibleToolRows, type TurnView, type ToolStepView } from '../lib/ledger';
 import type { Placement } from '../lib/timelineDetail';
 import { newestDiffTool, summarizeTools } from '../lib/toolSummary';
 import { formatDuration, summarizeToolCall } from '../lib/format';
@@ -85,13 +85,14 @@ export function ToolTimeline({
 
   // Errors, images and app views always reveal themselves as they arrive.
   // User choices apply only to the exact, verified group of completed calls.
-  const automatic = summary.errorCount > 0 || hasImages || hasView;
+  const hasUnknown = rows.some(tool => tool.status === 'unknown');
+  const automatic = summary.errorCount > 0 || hasImages || hasView || hasUnknown;
   const stable = !automatic && !summary.running && turn?.status === 'completed' ? turn : null;
   // Live calls retain their own manual state while tokens arrive. A
   // rebuilt durable group must prove its membership and contents again.
   const durable = disclosures && tools.every(tool => tool.resultId) ? allTools : undefined;
   const scope = useMemo(() => Symbol(), [
-    disclosures, turn?.id, turn?.startedAt, placement, summary.errorCount, hasImages, hasView, durable,
+    disclosures, turn?.id, turn?.startedAt, placement, summary.errorCount, hasImages, hasView, hasUnknown, durable,
   ]);
   const item = useMemo(() => disclosures && stable
     ? { kind: 'tools' as const, turn: stable, rows: tools, placement } : null, [disclosures, stable, tools, placement]);
@@ -208,6 +209,7 @@ export function ToolTimeline({
               tool.output.length > 0 ||
               tool.progress.length > 0 ||
               tool.isError ||
+              tool.status === 'unknown' ||
               tool.truncated ||
               tool.images.length > 0;
             return (
@@ -228,6 +230,8 @@ export function ToolTimeline({
                     <span className={`tool-status tool-status-${status}`} aria-hidden="true">
                       {status === 'running' ? (
                         <Loader2 size={14} className="spin" />
+                      ) : tool.status === 'unknown' ? (
+                        <AlertTriangle size={14} />
                       ) : tool.status === 'error' ? (
                         <CircleX size={14} />
                       ) : (
@@ -255,7 +259,9 @@ export function ToolTimeline({
                         {tool.images.length === 1 ? 'Image' : `${tool.images.length} images`}
                       </span>
                     )}
-                    {tool.status === 'running' ? <ToolElapsed start={tool.startedAt} /> : !workerRunning && (
+                    {tool.status === 'unknown' ? (
+                      <span className="tool-duration tool-status-unknown" title={UNKNOWN_TOOL_OUTCOME}>Outcome unknown</span>
+                    ) : tool.status === 'running' ? <ToolElapsed start={tool.startedAt} /> : !workerRunning && (
                       <span className="tool-duration tabular">{formatDuration(tool.durationMs)}</span>
                     )}
                   </button>
@@ -287,11 +293,14 @@ export function ToolTimeline({
                       className="icon-button tool-expand"
                       aria-expanded={previewOpen}
                       aria-label={
-                        previewOpen
+                        tool.status === 'unknown'
+                          ? (previewOpen ? 'Hide' : 'Show') + ' details about the missing result for ' + tool.name
+                          : previewOpen
                           ? `Hide ${tool.name} output preview`
                           : `Show ${tool.name} output preview`
                       }
-                      title={previewOpen ? 'Hide output preview' : 'Preview output'}
+                      title={tool.status === 'unknown' ? 'Missing result details'
+                        : previewOpen ? 'Hide output preview' : 'Preview output'}
                       onClick={() => setChoice({
                         ...choice, previews: { ...choice.previews, [previewId]: !previewOpen },
                       })}
@@ -323,7 +332,9 @@ export function ToolTimeline({
 
                 {previewOpen && (
                   <div className="tool-preview">
-                    {tool.status === 'running' && tool.output.length === 0 ? (
+                    {tool.status === 'unknown' ? (
+                      <div className="tool-preview-empty">{UNKNOWN_TOOL_OUTCOME}</div>
+                    ) : tool.status === 'running' && tool.output.length === 0 ? (
                       tool.progress.length > 0 ? (
                         <pre className="tool-preview-pre">{tool.progress}</pre>
                       ) : (

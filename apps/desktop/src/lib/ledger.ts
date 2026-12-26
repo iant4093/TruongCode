@@ -34,7 +34,8 @@ export interface NoticeView {
 }
 
 export type TurnStatus = 'streaming' | TurnStopReason;
-export type ToolStatus = 'running' | 'completed' | 'error';
+export type ToolStatus = 'running' | 'completed' | 'error' | 'unknown';
+export const UNKNOWN_TOOL_OUTCOME = 'No result was recorded. Check the current state before trying again.';
 
 /** Accumulated token/cost telemetry (summed from `StepMeta` / `step_finished`). */
 export interface TokenTotalsView {
@@ -535,7 +536,8 @@ function upsertToolCallDraft(
     name: part.name,
     arguments: part.arguments ?? null,
     argumentsText: prettyJson(part.arguments ?? null),
-    status: result ? (result.isError ? 'error' : 'completed') : (previous?.status ?? 'running'),
+    status: result ? (result.isError ? 'error' : 'completed') :
+      previous?.status === 'unknown' && previous.messageId !== messageId ? 'running' : (previous?.status ?? 'running'),
     progress: '',
     output: result ? result.output : (previous?.output ?? ''),
     isError: result ? result.isError : (previous?.isError ?? false),

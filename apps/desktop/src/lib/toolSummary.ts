@@ -169,6 +169,7 @@ export function summarizeTools(
   const latestRunning = runningRows.at(-1);
   const runningTool = latestRunning ? actionLabel(latestRunning) : workers ? 'Background agent' : null;
   const errorCount = rows.filter((tool) => tool.status === 'error').length;
+  const unknown = rows.filter(tool => tool.status === 'unknown').length;
   const diffCallId = newestDiffCallId(rows);
 
   let label: string;
@@ -183,9 +184,13 @@ export function summarizeTools(
     const breakdown = parts
       .map((part) => (part.count > 1 ? `${part.label} ×${part.count}` : part.label))
       .join(', ');
-    label = `Used ${rows.length} ${rows.length === 1 ? 'tool' : 'tools'} · ${breakdown}`;
+    label = unknown ? breakdown : `Used ${rows.length} ${rows.length === 1 ? 'tool' : 'tools'} · ${breakdown}`;
   }
 
+  if (unknown) {
+    const missing = `${unknown} outcome${unknown === 1 ? '' : 's'} unknown`;
+    label = running ? label + ' · ' + missing : missing + ' · ' + label;
+  }
   return {
     total: rows.length,
     parts,

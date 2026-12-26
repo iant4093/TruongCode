@@ -179,6 +179,13 @@ pub struct PreparedShell {
     pub execute: Pin<Box<dyn Future<Output = Result<ShellResult, &'static str>> + Send>>,
 }
 
+fn valid_command(command: &str) -> bool {
+    command.len() <= 32_768
+        && !command.trim().is_empty()
+        && !command.chars().any(char::is_control)
+        && !command.contains(['\u{2028}', '\u{2029}'])
+}
+
 impl super::Runtime {
     pub(super) fn local_access(
         &self,
@@ -245,6 +252,50 @@ impl super::Runtime {
         Ok((access, working_dir))
     }
 
+    /// A missing tool is knowable before any command or permission request.
+    /// Only keep the typed line if all other local checks still pass.
+    pub(crate) fn can_keep_unavailable_shell(
+        &self,
+        runner: &AgentRunner,
+        owner: &SessionRecord,
+        agent: Option<&str>,
+        command: &str,
+    ) -> bool {
+        let config = runner.config();
+        if runner.mode() != AgentMode::Build
+            || config.tools.iter().any(|tool| tool.name() == "bash")
+            || !valid_command(command)
+        {
+            return false;
+        }
+        let Ok((mut access, directory)) = self.local_access(runner, owner, agent, false, STALE)
+        else {
+            return false;
+        };
+        if !access
+            .protected()
+            .is_some_and(|guard| guard.automatic(command))
+        {
+            return false;
+        }
+        let target = Zeroizing::new(opencode_tools::bash::permission_target(
+            command,
+            (directory != config.workspace_root).then_some(directory.as_path()),
+        ));
+        if self
+            .permission_engine
+            .evaluate(PermissionAction::Shell, &target)
+            == PermissionEffect::Deny
+        {
+            return false;
+        }
+        access.command = Some(CommandReview {
+            target,
+            automatic: false,
+        });
+        access.current()
+    }
+
     /// The caller must reserve the idle session until this future completes.
     /// Use the active primary agent's filtered tool registry and requester.
     pub fn prepare_user_shell(
@@ -255,11 +306,7 @@ impl super::Runtime {
         command: String,
     ) -> Result<PreparedShell, &'static str> {
         let session = owner.id;
-        if command.trim().is_empty()
-            || command.chars().any(char::is_control)
-            || command.contains(['\u{2028}', '\u{2029}'])
-            || command.len() > 32_768
-        {
+        if !valid_command(&command) {
             return Err("Enter one command up to 32 KiB without control characters.");
         }
         let config = runner.config();

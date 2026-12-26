@@ -17,15 +17,8 @@ pub(super) struct Input {
 }
 
 pub(super) fn open(fd: BorrowedFd<'_>, stop: Arc<AtomicBool>) -> io::Result<(File, Input)> {
-    let reader = File::from(fd.try_clone_to_owned()?);
+    let reader = opencode_tools::bash::nonblocking_pty_master(fd)?;
     let writer = reader.try_clone()?;
-    let raw = reader.as_raw_fd();
-    // SAFETY: reader owns the live file description for both synchronous
-    // fcntl calls. F_GETFL takes no argument, F_SETFL takes the status flags.
-    let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
-    if flags == -1 || unsafe { libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
-        return Err(io::Error::last_os_error());
-    }
     Ok((reader, Input { file: writer, stop }))
 }
 

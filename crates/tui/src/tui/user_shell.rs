@@ -70,6 +70,7 @@ impl Host {
 
     pub(super) fn start_user_shell(&mut self, session: Uuid) {
         if self.state.user_shell != UserShell::Editing
+            || self.state.picker_barrier
             || self.active_job.is_some()
             || self.state.busy
             || self.state.has_files()
@@ -89,8 +90,30 @@ impl Host {
             self.rebuild_runner();
         }
         let command = self.state.composer.text();
-        let execute = self
-            .local_owner()
+        let owner = self.local_owner();
+        if self.typed_shell == Some(session)
+            && self.state.workspace_root == self.runtime.workspace_root
+            && owner.as_ref().is_some_and(|owner| {
+                self.runtime.can_keep_unavailable_shell(
+                    &self.runner,
+                    owner,
+                    self.active_agent.as_deref(),
+                    &command,
+                )
+            })
+        {
+            // Leave the private editor, selection and cursor intact. Drain
+            // queued keys before a visible frame can rearm plain Enter.
+            self.state.picker_barrier = true;
+            self.state.suppress_repeat = true;
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "The active agent does not expose the shell tool. Command kept. Esc discards it.",
+            );
+            return;
+        }
+        self.typed_shell = None;
+        let execute = owner
             .ok_or("The active chat changed. Reopen it before running a command.")
             .and_then(|owner| {
                 self.runtime.prepare_user_shell(
@@ -100,9 +123,9 @@ impl Host {
                     command,
                 )
             });
-        self.state.composer.clear();
         let execute = match execute {
             Ok(_) if !self.workspace_identity_matches() => {
+                self.state.composer.start_shell_edit();
                 self.state.push_notice(
                     NoticeKind::Warning,
                     "The project changed. Reopen it before running a command.",
@@ -110,10 +133,14 @@ impl Host {
                 return;
             }
             Ok(prepared) => {
+                self.state.composer.clear();
                 self.shell_access = Some(prepared.access);
                 prepared.execute
             }
             Err(error) => {
+                // Discard the rejected line, but keep future shell edits
+                // out of the normal draft's undo history until Esc.
+                self.state.composer.start_shell_edit();
                 self.state.push_notice(NoticeKind::Warning, error);
                 return;
             }

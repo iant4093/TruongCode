@@ -4781,6 +4781,37 @@ export async function saveWorkspaceCopy(ticket: string): Promise<boolean> {
   return saved;
 }
 
+export interface ChatImageOwner {
+  expectedWorkspace: string;
+  sessionId: string;
+  /** Persisted user message or the assistant message that issued the call. */
+  messageId: string;
+  callId: string | null;
+}
+
+export function validChatImageId(value: unknown): value is string {
+  return typeof value === 'string' && value !== '00000000-0000-0000-0000-000000000000' &&
+    /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(value);
+}
+
+export function validChatImageOwner({ expectedWorkspace, sessionId, messageId, callId }: ChatImageOwner) {
+  return typeof expectedWorkspace === 'string' && !!expectedWorkspace.trim() && !expectedWorkspace.includes('\0') &&
+    validChatImageId(sessionId) && validChatImageId(messageId) &&
+    (callId === null || (typeof callId === 'string' && !!callId.trim() && callId.length <= 512 &&
+      !/[\u0000-\u001f\u007f-\u009f\ud800-\udfff]/u.test(callId) && new TextEncoder().encode(callId).length <= 512));
+}
+
+/** A proof of the displayed image, never an output path, filename or payload. */
+export async function saveChatImage(owner: ChatImageOwner, sha256: string): Promise<boolean> {
+  if (!validChatImageOwner(owner) || typeof sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(sha256)) {
+    throw new Error('Reopen the image to save a copy.');
+  }
+  const { expectedWorkspace, sessionId, messageId, callId } = owner;
+  const saved = await invoke<unknown>('save_chat_image', { expectedWorkspace, sessionId, messageId, callId, sha256 });
+  if (typeof saved !== 'boolean') throw new Error('Could not confirm the image save.');
+  return saved;
+}
+
 /** A source location must still belong to the project that reported it. */
 export function readDiagnosticFile(path: string, expectedWorkspace: string): Promise<WorkspaceFileContent> {
   if (!expectedWorkspace) return Promise.reject(new Error('The project is unavailable.'));

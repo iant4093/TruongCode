@@ -2320,6 +2320,53 @@ pub(crate) fn cancel_workspace_file_symbols<R: tauri::Runtime>(
     state.outline_requests.cancel(webview.label(), request)
 }
 
+fn choose_copy_destination<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    name: &str,
+    extension: &str,
+) -> Result<Option<std::path::PathBuf>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    app.dialog()
+        .file()
+        .set_title("Save a copy as a new file")
+        .set_file_name(name)
+        .add_filter("File copy", &[extension])
+        .blocking_save_file()
+        .map(|path| {
+            path.into_path()
+                .map_err(|_| "Choose a new local file.".to_owned())
+        })
+        .transpose()
+}
+
+/// Bind Save As to a visible, saved chat image. Neither a destination
+/// path nor any file bytes are accepted from the webview.
+#[tauri::command]
+pub async fn save_chat_image<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    expected_workspace: String,
+    session_id: uuid::Uuid,
+    message_id: uuid::Uuid,
+    call_id: Option<String>,
+    sha256: String,
+) -> Result<bool, String> {
+    if webview.label() != "main" {
+        return Err("This command is unavailable from this window.".into());
+    }
+    let app = webview.app_handle().clone();
+    state
+        .save_chat_image(
+            &expected_workspace,
+            session_id,
+            message_id,
+            call_id,
+            sha256,
+            move |name, extension| choose_copy_destination(&app, name, extension),
+        )
+        .await
+}
+
 /// Save the displayed document with its native bytes. Paths and byte
 /// buffers never arrive as arguments and never leave the host.
 #[tauri::command]
@@ -2329,23 +2376,12 @@ pub async fn save_workspace_copy<R: tauri::Runtime>(
     state: State<'_, Arc<AppRuntime>>,
     ticket: uuid::Uuid,
 ) -> Result<bool, String> {
-    use tauri_plugin_dialog::DialogExt;
     if webview.label() != "main" {
         return Err("Save a copy from the main file viewer.".into());
     }
     state
         .save_copy(ticket, move |name, extension| {
-            app.dialog()
-                .file()
-                .set_title("Save a copy as a new file")
-                .set_file_name(name)
-                .add_filter("File copy", &[extension])
-                .blocking_save_file()
-                .map(|path| {
-                    path.into_path()
-                        .map_err(|_| "Choose a new local file.".to_owned())
-                })
-                .transpose()
+            choose_copy_destination(&app, name, extension)
         })
         .await
 }

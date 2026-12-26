@@ -18,6 +18,7 @@
 
 import type {
   AgentEvent,
+  MessageDto,
   AgentMode,
   AgentOption,
   AttachmentInput,
@@ -846,6 +847,31 @@ function differentKnownRequests(a: TurnView, b: TurnView): boolean {
   return previous != null && next != null && previous !== next;
 }
 
+// A saved call without a result may have already changed the workspace.
+// Only the current assistant batch can still be running. Keep the display
+// marker out of provider history, saved output and the activity clock.
+function closeUnreportedTools(turn: TurnView, liveOwner?: string): TurnView {
+  const lost = (tool: ToolStepView) =>
+    tool.status === 'running' && (!liveOwner || tool.messageId !== liveOwner);
+  if (!turn.tools.some(lost)) return turn;
+  return {
+    ...turn,
+    tools: turn.tools.map(tool => !lost(tool) ? tool : {
+      ...tool, status: 'unknown', progress: '', output: '', isError: false,
+      // Keep independently observed timings and verified change metadata.
+      // These can arrive live before the tool result is durably saved.
+      images: [], truncated: false, foregroundAt: undefined,
+    }),
+  };
+}
+
+function settleSavedTools(turns: TurnView[], messages: readonly MessageDto[], busy: boolean): TurnView[] {
+  const tail = busy ? messages.at(-1) : undefined;
+  const owner = tail?.role === 'assistant' ? tail.id : undefined;
+  return turns.map((turn, index) =>
+    closeUnreportedTools(turn, index === turns.length - 1 ? owner : undefined));
+}
+
 /**
  * Hydrate from `bootstrap` / `set_model` / `open_workspace`.
  *
@@ -884,6 +910,7 @@ export function stateFromSnapshot(
     : runningSessionId !== null
       ? runningSessionId === (snapshot.session?.id ?? null)
       : snapshot.busy;
+  turns = settleSavedTools(turns, snapshot.messages, viewingRunning);
 
   if (previous && !fresh) {
     turns = turns.map((turn, index) => {
@@ -1059,7 +1086,9 @@ export function stateFromSessionDetail(
       livePermissionRoots.has(request.session_id) ||
       livePermissionRoots.has(rootSessionIdFor(knownForPermissions, request.session_id)),
   );
-  let turns = buildTurnsFromMessages(detail.messages, undefined, detail.foreground_shells);
+  let turns = settleSavedTools(
+    buildTurnsFromMessages(detail.messages, undefined, detail.foreground_shells), detail.messages, viewingRunning,
+  );
   const settledChanges = restoreToolChanges({
     workspace_path: state.workspacePath, session, sessions: state.sessions, messages: detail.messages,
   }, turns);
@@ -1356,7 +1385,7 @@ function applyTurnFinished(
       turns: state.turns.map((turn) => {
         if (turn.id !== turnId && !streaming.has(turn.id)) return turn;
         return {
-          ...turn,
+          ...closeUnreportedTools(turn),
           status: event.reason,
           steps: turn.id === turnId ? Math.max(turn.steps, event.steps) : turn.steps,
           finishedAt: turn.id === turnId ? now : (turn.finishedAt ?? now),
@@ -1366,7 +1395,7 @@ function applyTurnFinished(
   }
   if (turnId) {
     next = updateTurn(next, turnId, (turn) => ({
-      ...turn,
+      ...closeUnreportedTools(turn),
       status: event.reason,
       steps: Math.max(turn.steps, event.steps),
       finishedAt: now,

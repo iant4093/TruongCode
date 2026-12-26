@@ -169,9 +169,9 @@ impl AppRuntime {
     }
 }
 
-const BUSY: &str = "A file copy dialog is already open.";
-const INVALID: &str = "Choose a new local file with the suggested extension.";
-const FAILED: &str = "The copy could not be saved.";
+pub(super) const BUSY: &str = "A file copy dialog is already open.";
+pub(super) const INVALID: &str = "Choose a new local file with the suggested extension.";
+pub(super) const FAILED: &str = "The copy could not be saved.";
 
 // Use a passive extension for scripts, launchers and unknown formats. Do
 // not carry execute bits or file associations from workspace metadata.
@@ -267,7 +267,7 @@ fn suggestion(path: &str) -> (String, String) {
     (name, extension)
 }
 
-fn valid_leaf(name: &str, ext: &str) -> bool {
+pub(super) fn valid_leaf(name: &str, ext: &str) -> bool {
     !name.contains(['/', '\\'])
         && crate::browser_downloads::sanitize_download_candidate(name).as_deref() == Some(name)
         && super::review_export::context::visible_name(name)

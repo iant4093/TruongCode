@@ -500,6 +500,8 @@ pub(crate) struct Host {
     lagged_turn: Option<(Uuid, u64, u64)>,
     active_job: Option<u64>,
     shell_access: Option<Arc<crate::runtime::user_shell::ShellAccess>>,
+    // Only a local ! key can opt the current editor into draft recovery.
+    typed_shell: Option<Uuid>,
     directory_access: Option<Arc<crate::runtime::user_shell::DirectoryAccess>>,
     /// T98: session's persisted primary agent (`None` = Build).
     active_agent: Option<String>,
@@ -861,6 +863,7 @@ impl Host {
             lagged_turn: None,
             active_job: None,
             shell_access: None,
+            typed_shell: None,
             directory_access: None,
             active_agent: agent,
             turn_runner: None,
@@ -1949,6 +1952,11 @@ impl Host {
     }
 
     async fn handle_platform_event(&mut self, event: Event, windows: bool) -> bool {
+        if self.state.user_shell != UserShell::Editing
+            || matches!(event, Event::Paste(_) | Event::FocusLost)
+        {
+            self.typed_shell = None;
+        }
         use crossterm::event::MouseEventKind;
         // Any other input or earlier consumer (including a transcript
         // selection) breaks a background gesture, even between frames.
@@ -2309,6 +2317,12 @@ impl Host {
                         }
                         excerpt_host::reference_protection(&self.runtime, &self.secret_store)
                     });
+                if direct_key
+                    && key.code == crossterm::event::KeyCode::Char('!')
+                    && self.state.user_shell == UserShell::Editing
+                {
+                    self.typed_shell = Some(self.session_id);
+                }
                 if !viewing_tasks
                     && matches!(self.state.overlay, Overlay::Todos(_))
                     && !self.state.todos.is_empty()
@@ -8790,6 +8804,199 @@ mod tests {
         }
         assert!(provider.turn_requests().is_empty());
         provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn local_shell_missing_tool_keeps_only_the_editable_command_and_blocks_typeahead() {
+        use opencode_core::permission::{PermissionAction, PermissionRequest};
+        let provider = MockAnthropic::start().await;
+        for mini in [None, Some(20)] {
+            let fixture = TuiFixture::new(&provider.base_url);
+            fixture.write_global_config("[permissions]\nbash = \"allow\"\n");
+            fixture
+                .write_project_agent("reader", "---\nmode: primary\ntools: read\n---\nRead only.");
+            let mut host = test_host(&fixture).await;
+            host.state.mini_replay = mini;
+            host.switch_agent(Some("reader".into()));
+            let command = "echo restored Ω > never.txt";
+            type_shell_keys(&mut host, command).await;
+            shell_key(&mut host, KeyCode::Left).await;
+            let cursor = host.state.composer.cursor();
+            shell_key(&mut host, KeyCode::Enter).await;
+            assert_eq!(host.state.user_shell, UserShell::Editing);
+            assert_eq!(host.state.composer.text(), command);
+            assert_eq!(host.state.composer.cursor(), cursor);
+            assert!(host.state.picker_barrier && host.awaiting_confirmation_frame());
+            let notices = host.state.transcript.clone();
+            shell_key(&mut host, KeyCode::Enter).await;
+            host.execute_effect(Effect::RunShell {
+                session: host.session_id,
+            })
+            .await;
+            assert_eq!(host.state.transcript, notices);
+            fork_picker::draw(&mut host, 15, 6);
+            assert!(host.state.picker_barrier);
+            host.state.open_help();
+            fork_picker::draw(&mut host, 110, 32);
+            assert!(host.state.picker_barrier);
+            host.state.close_overlay();
+            host.state.present_permission(PermissionRequest {
+                id: Uuid::new_v4(),
+                session_id: host.session_id,
+                action: PermissionAction::Read,
+                target: "notes.txt".into(),
+                description: None,
+            });
+            fork_picker::draw(&mut host, 110, 32);
+            assert!(host.state.picker_barrier);
+            assert!(host.state.pending_permission.take().is_some());
+            let frame = fork_picker::draw(&mut host, 110, 32);
+            assert!(
+                frame.contains("does not expose") && frame.contains(command),
+                "{frame}"
+            );
+            assert!(!host.state.picker_barrier);
+            host.handle_terminal_event(Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+                crossterm::event::KeyEventKind::Repeat,
+            )))
+            .await;
+            assert_eq!(host.state.transcript, notices);
+            shell_key(&mut host, KeyCode::Char('s')).await;
+            assert_eq!(host.state.composer.text(), "echo restored Ω > never.txst");
+            assert!(!host.state.composer.has_draft_edits());
+            shell_key(&mut host, KeyCode::Esc).await;
+            assert_eq!(host.state.user_shell, UserShell::Off);
+            assert!(host.state.composer.is_empty());
+            assert!(!host.state.composer.history_prev());
+            assert!(host.active_job.is_none() && !fixture.workspace.join("never.txt").exists());
+            assert!(host
+                .runtime
+                .repository
+                .load_messages(host.session_id)
+                .unwrap()
+                .is_empty());
+        }
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn local_shell_missing_tool_discards_sensitive_pasted_denied_and_unowned_commands() {
+        let provider = MockAnthropic::start().await;
+        for cause in [
+            "stored secret",
+            "provider key",
+            "credential header",
+            "paste",
+            "lost focus",
+            "archive",
+            "agent",
+            "workspace",
+            "changed policy",
+            "denied",
+        ] {
+            let fixture = TuiFixture::new(&provider.base_url);
+            let effect = if cause == "denied" { "deny" } else { "allow" };
+            fixture.write_global_config(&format!("[permissions]\nbash = \"{effect}\"\n"));
+            fixture
+                .write_project_agent("reader", "---\nmode: primary\ntools: read\n---\nRead only.");
+            let mut host = test_host(&fixture).await;
+            host.switch_agent(Some("reader".into()));
+            let command = match cause {
+                "stored secret" => "echo private-value-237",
+                "provider key" => "echo tui-test-key",
+                "credential header" => "echo Authorization: Bearer private",
+                _ => "echo do-not-keep",
+            };
+            type_shell_keys(&mut host, command).await;
+            let id = host.session_id;
+            match cause {
+                "stored secret" => {
+                    host.secret_store
+                        .set(
+                            &host.runtime.workspace_root,
+                            "LOCAL_TEST_VALUE",
+                            "private-value-237",
+                            EnvSecretScope::Project,
+                        )
+                        .unwrap();
+                }
+                "paste" => {
+                    host.handle_terminal_event(Event::Paste(" pasted".into()))
+                        .await;
+                    assert!(host.state.composer.text().ends_with(" pasted"));
+                }
+                "lost focus" => {
+                    host.handle_terminal_event(Event::FocusLost).await;
+                    host.handle_terminal_event(Event::FocusGained).await;
+                }
+                "archive" => {
+                    host.runtime
+                        .repository
+                        .set_session_archived(id, true)
+                        .unwrap();
+                }
+                "agent" => {
+                    host.runtime.repository.set_session_agent(id, None).unwrap();
+                }
+                "workspace" => {
+                    let other = fixture.workspace.parent().unwrap().join("moved");
+                    std::fs::create_dir(&other).unwrap();
+                    host.runtime
+                        .repository
+                        .move_session_to_workspace(id, opencode_core::normalize_path(&other))
+                        .unwrap();
+                }
+                "changed policy" => {
+                    fixture.write_global_config("[permissions]\nbash = \"deny\"\n");
+                }
+                _ => {}
+            }
+            shell_key(&mut host, KeyCode::Enter).await;
+            assert!(host.state.composer.is_empty(), "{cause}");
+            assert!(
+                !host.state.picker_barrier && host.active_job.is_none(),
+                "{cause}"
+            );
+            assert!(
+                !fork_picker::draw(&mut host, 110, 32).contains(command),
+                "{cause}"
+            );
+            // Rejection leaves the user in shell mode. New edits here
+            // must not enter the ordinary prompt's undo journal either.
+            assert_eq!(host.state.user_shell, UserShell::Editing, "{cause}");
+            shell_key(&mut host, KeyCode::Char('x')).await;
+            assert_eq!(host.state.composer.text(), "x");
+            assert!(!host.state.composer.has_draft_edits(), "{cause}");
+            shell_key(&mut host, KeyCode::Esc).await;
+            assert!(host.state.composer.is_empty());
+            assert!(
+                host.runtime
+                    .repository
+                    .load_messages(id)
+                    .unwrap()
+                    .is_empty(),
+                "{cause}"
+            );
+            assert!(!host.state.composer.history_prev());
+        }
+        assert!(provider.turn_requests().is_empty());
+        provider.shutdown();
+    }
+
+    async fn shell_key(host: &mut Host, code: KeyCode) {
+        host.handle_terminal_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
+            .await;
+    }
+
+    async fn type_shell_keys(host: &mut Host, command: &str) {
+        shell_key(host, KeyCode::Char('!')).await;
+        assert_eq!(host.state.user_shell, UserShell::Editing);
+        for ch in command.chars() {
+            shell_key(host, KeyCode::Char(ch)).await;
+        }
     }
 
     #[tokio::test]

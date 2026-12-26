@@ -1,6 +1,10 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { copyableRaster, copyImagePng } from '../lib/imageClipboard';
+import { imageSession } from '../lib/markdownImage';
+
+const invoke = vi.hoisted(() => vi.fn());
+vi.mock('@tauri-apps/api/core', () => ({ invoke }));
 
 const src = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==';
 const png = new Blob(['encoded'], { type: 'image/png' });
@@ -40,6 +44,42 @@ afterEach(() => {
 });
 
 describe('Copy a preview as PNG', () => {
+  it.each(['current', 'retired', 'preparing', 'encoding'])(
+    'requires a live session-bound Markdown blob while %s', async phase => {
+      const { image, drawImage, write, commit, encode, current } = fixture(1, 1);
+      const url = 'blob:private-local';
+      vi.stubGlobal('URL', class extends URL {
+        static createObjectURL = () => url;
+        static revokeObjectURL = vi.fn();
+      });
+      const base64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGOYysDwHwADWAGV+ErUsAAAAABJRU5ErkJggg==';
+      const item = { path: 'shot.png', mime: 'image/png', alt: 'Shot' };
+      invoke.mockReset().mockResolvedValue({ ...item, name: item.path, base64, bytes: atob(base64).length, mtime_ms: 1 });
+      const view = imageSession({ workspace: '/demo', path: null, current, open: vi.fn() });
+      await view.load(0, item);
+      const picture = view.get(0);
+      if (typeof picture !== 'object') throw new Error('Expected a validated picture');
+      image.src = url;
+      Object.defineProperty(image, 'currentSrc', { value: url });
+      expect(copyableRaster(url)).toBe(false);
+      expect(copyableRaster(url, { ...picture })).toBe(false);
+      expect(copyableRaster('blob:other', picture)).toBe(false);
+      expect(copyableRaster(url, picture)).toBe(true);
+      if (phase === 'retired') view.close();
+      if (phase === 'preparing') encode.mockImplementationOnce(() => view.hide(0));
+      const copy = copyImagePng(image, url, current, picture);
+      if (phase === 'encoding') view.close();
+      encode.mock.calls[0]?.[0](png);
+      expect(await copy).toBe(phase === 'current' ? 'copied' : 'stale');
+      expect(drawImage).toHaveBeenCalledTimes(phase === 'retired' ? 0 : 1);
+      expect(write).toHaveBeenCalledTimes(['retired', 'preparing'].includes(phase) ? 0 : 1);
+      expect(commit).toHaveBeenCalledTimes(phase === 'current' ? 1 : 0);
+      expect(invoke).toHaveBeenCalledOnce();
+      view.close();
+      expect(copyableRaster(url, picture)).toBe(false);
+    },
+  );
+
   it('accepts bounded local raster bytes with matching signatures only', () => {
     for (const value of [src, 'data:image/gif;base64,' + btoa('GIF89a'),
       'data:image/jpeg;base64,' + btoa('\xff\xd8\xffjpeg'),

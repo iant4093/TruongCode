@@ -976,13 +976,18 @@ fn spawn_reader(
     let thread = std::thread::Builder::new().name("opencode-pty-reader".to_owned());
     #[cfg(unix)]
     if let Some(fd) = master.as_raw_fd() {
-        use std::os::fd::{AsRawFd, BorrowedFd};
+        use std::os::fd::BorrowedFd;
         // SAFETY: the borrowed master owns this descriptor during dup.
         // The reader then owns its copy even if cancellation drops the
         // original master while the reader is still polling.
-        let fd = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
+        let reader = nonblocking_pty_master(unsafe { BorrowedFd::borrow_raw(fd) })?;
         thread.spawn(move || {
-            read_pty_unix(fd.as_raw_fd(), &output, &stop);
+            read_pty_unix(reader, &stop, |bytes| {
+                output
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .append(bytes);
+            });
             let _ = done_tx.send(());
         })?;
         return Ok(done_rx);
@@ -1043,10 +1048,34 @@ fn read_pty_blocking(mut reader: Box<dyn Read + Send>, output: &Mutex<Capture>, 
     }
 }
 
-/// Unix PTY reader that polls the master descriptor so it can observe the
-/// `stop` flag even when a background process keeps the slave side open.
+/// Duplicate a PTY master for stop-aware I/O. Setting nonblocking mode also
+/// affects the original and all other duplicates. Callers must handle
+/// WouldBlock on both reads and writes, even immediately after a ready poll.
 #[cfg(unix)]
-fn read_pty_unix(fd: libc::c_int, output: &Mutex<Capture>, stop: &AtomicBool) {
+pub fn nonblocking_pty_master(
+    master: std::os::fd::BorrowedFd<'_>,
+) -> std::io::Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::File::from(master.try_clone_to_owned()?);
+    let fd = file.as_raw_fd();
+    // SAFETY: file owns fd for both synchronous fcntl calls. F_GETFL
+    // takes no argument and F_SETFL takes the current flags plus O_NONBLOCK.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(file)
+}
+
+/// Read from the nonblocking master. The slave may flush pending output
+/// between poll and read, or stay open long after the shell exits.
+#[cfg(unix)]
+fn read_pty_unix(
+    mut reader: impl Read + std::os::fd::AsRawFd,
+    stop: &AtomicBool,
+    mut append: impl FnMut(&[u8]),
+) {
+    let fd = reader.as_raw_fd();
     let mut buffer = [0_u8; 8192];
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -1075,21 +1104,18 @@ fn read_pty_unix(fd: libc::c_int, output: &Mutex<Capture>, stop: &AtomicBool) {
         if events & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
             continue;
         }
-        // SAFETY: `buffer` is valid for writes of `buffer.len()` bytes and `fd`
-        // is the live PTY master descriptor owned by the reader task.
-        let count = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
-        if count > 0 {
-            output
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .append(&buffer[..count as usize]);
-        } else if count == 0 {
-            break;
-        } else if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-            continue;
-        } else {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => append(&buffer[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    && events & (libc::POLLHUP | libc::POLLERR) == 0 =>
+            {
+                continue
+            }
             // EIO on a PTY master means the slave side has been closed.
-            break;
+            Err(_) => break,
         }
     }
 }
@@ -1250,6 +1276,84 @@ impl Drop for TreeGuard {
     fn drop(&mut self) {
         if self.armed {
             self.kill();
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_reader_tests {
+    use super::*;
+    use std::fs::File;
+    use std::io::{self, Write};
+    use std::os::fd::{AsFd, AsRawFd, RawFd};
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc;
+
+    // Reproduce a slave flushing its pending bytes between poll and read
+    // without relying on terminal driver or scheduler timing.
+    struct FlushOnce {
+        file: File,
+        flushed: Option<mpsc::Sender<()>>,
+    }
+
+    impl AsRawFd for FlushOnce {
+        fn as_raw_fd(&self) -> RawFd {
+            self.file.as_raw_fd()
+        }
+    }
+
+    impl Read for FlushOnce {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if let Some(tx) = self.flushed.take() {
+                let mut pending = [0; 1];
+                self.file.read_exact(&mut pending)?;
+                assert_eq!(pending, *b"x");
+                let err = self.file.read(out).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+                tx.send(()).unwrap();
+                return Err(err);
+            }
+            self.file.read(out)
+        }
+    }
+
+    #[test]
+    fn stale_pty_readiness_preserves_later_output_and_still_honors_stop_or_eof() {
+        for cancel in [true, false] {
+            let (master, mut peer) = UnixStream::pair().unwrap();
+            let timeout = Duration::from_secs(5);
+            let (tx, flushed) = mpsc::channel();
+            let reader = FlushOnce {
+                file: nonblocking_pty_master(master.as_fd()).unwrap(),
+                flushed: Some(tx),
+            };
+            drop(master);
+            let (sent, data) = mpsc::channel();
+            let (done, finished) = mpsc::channel();
+            let stop = Arc::new(AtomicBool::new(false));
+            let signal = stop.clone();
+            let worker = std::thread::spawn(move || {
+                read_pty_unix(reader, &signal, |chunk| {
+                    for byte in chunk {
+                        sent.send(*byte).unwrap();
+                    }
+                });
+                done.send(()).unwrap();
+            });
+            peer.write_all(b"x").unwrap();
+            flushed.recv_timeout(timeout).unwrap();
+            peer.write_all(b"next").unwrap();
+            for byte in b"next" {
+                assert_eq!(data.recv_timeout(timeout).unwrap(), *byte);
+            }
+            if cancel {
+                stop.store(true, Ordering::Release);
+            } else {
+                peer.shutdown(std::net::Shutdown::Write).unwrap();
+            }
+            finished.recv_timeout(timeout).unwrap();
+            worker.join().unwrap();
+            assert!(data.try_recv().is_err());
         }
     }
 }

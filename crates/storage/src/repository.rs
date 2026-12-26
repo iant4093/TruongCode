@@ -40,6 +40,8 @@ use uuid::Uuid;
 use crate::migrations::{LATEST_SCHEMA_VERSION, MIGRATIONS};
 
 mod approvals;
+mod chat_image;
+pub use chat_image::ChatImageSource;
 mod chat_window;
 pub(crate) use chat_window::revision::{current as current_revision, review as pin_revision};
 mod export_pick;

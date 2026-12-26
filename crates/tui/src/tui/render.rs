@@ -134,7 +134,17 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     let start = Instant::now();
     if state.picker_barrier
         && !state.overlay.is_modal()
-        && state.prompt_available()
+        && (state.prompt_available()
+            || state.user_shell == UserShell::Editing
+                && state.overlay.is_none()
+                && !state.busy
+                && !state.cancelling
+                && state.pending_permission.is_none()
+                && state.permission_backlog.is_empty()
+                && state.pending_question.is_none()
+                && state.question_backlog.is_empty()
+                && state.pending_secret.is_none()
+                && state.secret_backlog.is_empty())
         && frame.area().width >= 24
         && frame.area().height >= 8
     {

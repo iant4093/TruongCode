@@ -4,6 +4,9 @@ import {
 import { createPortal } from 'react-dom';
 import { ChevronLeft, ChevronRight, X } from 'lucide-react';
 import { initialImageZoom, type ImageSize } from '../lib/imageViewer';
+import type { ImageAttachmentInput } from '../contract';
+import { liveReplyPicture, type LoadedPicture } from '../lib/markdownImage';
+import { ChatImageContext, saveOriginalAction, type SaveOriginal } from '../lib/chatImage';
 import { ImageZoomViewer } from './ImageZoomViewer';
 
 export interface PreviewImage {
@@ -14,8 +17,8 @@ export interface PreviewImage {
 type Thumbnail = {
   button: HTMLButtonElement;
   preview: () => PreviewImage;
-};
-interface Gallery {
+} & ({ image: ImageAttachmentInput; picture?: never } | { picture: LoadedPicture; image?: never });
+export interface Gallery {
   register: (item: Thumbnail) => () => void;
   open: (button: HTMLButtonElement) => void;
 }
@@ -26,8 +29,9 @@ interface Selection {
 }
 export const ImageGalleryContext = createContext<Gallery | null>(null);
 
-function visible({ button }: Thumbnail) {
+function visible({ button, picture }: Thumbnail) {
   return button.isConnected && !button.disabled &&
+    (!picture || liveReplyPicture(picture, picture.url)) &&
     !button.closest('[hidden], [inert], [aria-hidden="true"], details:not([open])') &&
     button.checkVisibility?.({ visibilityProperty: true }) !== false;
 }
@@ -110,6 +114,11 @@ function ImageLightbox({ selection, onClose }: { selection: Selection; onClose: 
   const { items, origin } = selection;
   const [index, setIndex] = useState(() => items.indexOf(origin));
   const preview = useMemo(() => items[index].preview(), [items, index]);
+  const scope = useContext(ChatImageContext);
+  const save = useMemo(() => {
+    const item = items[index];
+    return scope && item.image ? saveOriginalAction(scope, item.image, preview.src, item.button, () => visible(item)) : null;
+  }, [scope, items, index, preview]);
   const dialog = useRef<HTMLDivElement>(null);
   const close = useRef<HTMLButtonElement>(null);
   const restore = useRef('');
@@ -182,7 +191,7 @@ function ImageLightbox({ selection, onClose }: { selection: Selection; onClose: 
       onClick={event => { if (event.target === event.currentTarget) onClose(); }}>
       <div ref={dialog} className="image-lightbox" role="dialog" aria-modal="true"
         aria-label={'Image preview: ' + preview.alt} data-testid="image-lightbox">
-        <GalleryImage key={index} preview={preview} header={header} />
+        <GalleryImage key={index} preview={preview} header={header} save={save} picture={items[index].picture} />
       </div>
     </div>,
     document.body,
@@ -191,12 +200,14 @@ function ImageLightbox({ selection, onClose }: { selection: Selection; onClose: 
 
 /** Each item gets a fresh fitted stage, its own decode and no pending gesture
  * from the previous image, including when two items share identical pixels. */
-function GalleryImage({ preview, header }: { preview: PreviewImage; header: ReactNode }) {
+function GalleryImage({ preview, header, save, picture }: {
+  preview: PreviewImage; header: ReactNode; save: SaveOriginal | null; picture?: LoadedPicture;
+}) {
   const [zoom, setZoom] = useState(initialImageZoom);
   const [natural, setNatural] = useState<ImageSize | null>(null);
   return (
-    <ImageZoomViewer src={preview.src} alt={preview.alt} name={preview.alt} galleryHeader={header}
-      natural={natural} onNaturalSize={setNatural} zoom={zoom} onZoomChange={setZoom}
+    <ImageZoomViewer src={preview.src} alt={preview.alt} name={preview.alt} galleryHeader={header} saveOriginal={save}
+      picture={picture} natural={natural} onNaturalSize={setNatural} zoom={zoom} onZoomChange={setZoom}
     />
   );
 }

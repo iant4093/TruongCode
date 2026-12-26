@@ -37,6 +37,11 @@ pub(super) struct Owner {
 
 impl Owner {
     fn capture(app: &AppRuntime, state: &Inner, path: &str, workspace: &str) -> Option<Self> {
+        let owner = Self::displayed(app, state, workspace)?;
+        displayable_path(workspace, path).then_some(owner)
+    }
+
+    pub(super) fn displayed(app: &AppRuntime, state: &Inner, workspace: &str) -> Option<Self> {
         let runtime = state.runtime.as_ref()?;
         let runner = state.runner.as_ref()?;
         let row = state.session.as_ref()?;
@@ -45,7 +50,6 @@ impl Owner {
             || row.parent_id.is_some()
             || runner.config().session_id != row.id
             || runner.config().workspace_root != runtime.workspace_root
-            || !displayable_path(workspace, path)
         {
             return None;
         }

@@ -23,6 +23,7 @@ import type {
 } from '../contract';
 import {
   countDiagnostics,
+  UNKNOWN_TOOL_OUTCOME,
   todoProgress,
   type ToolStepView,
 } from '../lib/ledger';
@@ -41,6 +42,8 @@ import { Badge, EmptyState, Spinner } from './ui';
 
 function statusIcon(status: ToolStepView['status']) {
   switch (status) {
+    case 'unknown':
+      return <AlertTriangle size={15} aria-hidden="true" />;
     case 'running':
       return <Spinner size={15} />;
     case 'error':
@@ -324,6 +327,8 @@ function InspectorImpl({
                   <DiffView diff={tool.diff} />
                 ) : effectiveTab === 'arguments' ? (
                   <pre className="inspector-code mono">{tool.argumentsText}</pre>
+                ) : tool.status === 'unknown' ? (
+                  <div className="inspector-state">{UNKNOWN_TOOL_OUTCOME}</div>
                 ) : tool.status === 'running' ? (
                   <>
                     <div className="inspector-state">

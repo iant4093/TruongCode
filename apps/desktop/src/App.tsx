@@ -932,6 +932,7 @@ import { watchToastPlacement } from './lib/toastPlacement';
 import { isTauri, openExternalUrl } from './lib/tauri';
 import type { FileNavigation } from './lib/fileNavigation';
 import { imageBudget } from './lib/markdownImage';
+import { ChatImageContext, type ChatImageScope } from './lib/chatImage';
 import { referenceQuery } from './lib/referenceSearch';
 import { matchesTimelineFile, type ToolChangeRequest } from './lib/toolChange';
 import type { FilesReviewRequest } from './lib/reviewFile';
@@ -1044,7 +1045,7 @@ import { keepAdmittedTurns } from './lib/sessionHandoff';
 import {
   backgroundTurnNotice,
   isTransientSwitchError,
-  mergeLiveTurns,
+  restoreCachedSession,
   overlayLiveSessionExtras,
   runningSessionIdFor,
   sameWorkspaceRunningIdsFor,
@@ -7881,9 +7882,8 @@ export function App() {
     hiddenRunningRef.current.delete(sessionId);
     if (hidden.handoffOnly && (!busy || board.activeSession?.id !== sessionId ||
         board.activeSession.parent_id !== null)) return board;
-    const merged = hidden.handoffOnly
-      ? mergeHandoffTurns(messages, board.turns, hidden.board)
-      : mergeLiveTurns(messages, board.turns, hidden.board);
+    if (!hidden.handoffOnly) return restoreCachedSession(board, messages, hidden.board);
+    const merged = mergeHandoffTurns(messages, board.turns, hidden.board);
     return {
       ...overlayLiveSessionExtras(board, hidden.board),
       turns: merged.turns,
@@ -20284,6 +20284,33 @@ export function App() {
     };
   }, [state.paletteOpen, state.paletteMode, state.overview?.sessions, state.sessionUi, board.sessions,
     board.workspacePath, pendingDeletedIds, hiddenEmptyIds]);
+  const chatImages = useMemo<ChatImageScope | null>(() => {
+    const { activeSession: chat, activeSessionId: sessionId, workspacePath: expectedWorkspace } = board;
+    const owner = state.composerOwner;
+    const tab = state.preferences.activeTabId;
+    if (!sessionId || chat?.id !== sessionId || chat.parent_id !== null ||
+        isSessionArchived(state.sessionUi, sessionId) || isSessionHidden(state.sessionUi, sessionId) ||
+        state.pendingDelete?.hiddenIds.includes(sessionId)) return null;
+    return {
+      sessionId, expectedWorkspace, turns: board.turns,
+      current(anchor, turnId, tool) {
+        const cur = ref.current;
+        const active = cur.board.activeSession;
+        if (cur.board.workspacePath !== expectedWorkspace || cur.board.activeSessionId !== sessionId ||
+            active?.id !== sessionId || active.created_at !== chat.created_at || active.parent_id !== null ||
+            cur.composerOwner !== owner || cur.preferences.activeTabId !== tab ||
+            isSessionArchived(cur.sessionUi, sessionId) || isSessionHidden(cur.sessionUi, sessionId) ||
+            !canUseWorkbenchOverlay() || selectionTransition(cur) || getContextMenuRequest()) return null;
+        if (anchor.closest('.inspector-tool-images')) {
+          if (!tool || !canInspectToolText(cur) || selectedTool(cur.board) !== tool) return null;
+        } else if (!workbenchInputAvailable(cur.findOpen ? { ...cur, findOpen: false } : cur) ||
+            !scrollerRef.current?.contains(anchor) ||
+            anchor.closest<HTMLElement>('.turn')?.dataset.turnId !== turnId) return null;
+        return cur.board.turns;
+      },
+    };
+  }, [board.activeSession, board.activeSessionId, board.workspacePath, board.turns,
+    state.composerOwner, state.preferences.activeTabId, state.sessionUi, state.pendingDelete]);
   const fileNavigation = useMemo<FileNavigation>(() => {
     const origin = { workspacePath: board.workspacePath, activeSessionId: board.activeSessionId };
     const owner = state.composerOwner;
@@ -23389,7 +23416,9 @@ export function App() {
             ? homeView
             : state.view === 'search'
               ? searchView
-              : <AttachmentFindKeymap value={currentKeymap}>{workbenchView}</AttachmentFindKeymap>;
+              : <AttachmentFindKeymap value={currentKeymap}>
+                  <ChatImageContext value={chatImages}>{workbenchView}</ChatImageContext>
+                </AttachmentFindKeymap>;
 
   return (
     <ProjectIconContext value={state.projectIcons}>

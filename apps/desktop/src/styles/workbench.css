@@ -2145,6 +2145,11 @@ html[data-resolved-scheme='light'] .md-body th {
   color: var(--danger-text);
 }
 
+.tool-status-unknown,
+.tool-duration.tool-status-unknown {
+  color: var(--warn-text);
+}
+
 .tool-status-running {
   color: var(--info-text);
 }
@@ -2190,6 +2195,7 @@ html[data-resolved-scheme='light'] .md-body th {
   overflow-wrap: anywhere;
 }
 
+.tool-step-main:has(.tool-status-unknown),
 .tool-step-main:has(.tool-worker-running) {
   flex-wrap: wrap;
 }
@@ -2198,6 +2204,7 @@ html[data-resolved-scheme='light'] .md-body th {
   flex-basis: 8rem;
 }
 
+.tool-step-main:has(.tool-status-unknown) .tool-name,
 .tool-step-main:has(.tool-elapsed) .tool-name {
   flex: 0 1 auto;
   min-width: 0;
@@ -17469,7 +17476,12 @@ button.file-viewer-ln[aria-pressed="true"] {
   object-fit: contain;
   max-height: clamp(88px, calc(100dvh / var(--ui-zoom, 1) - 345px), 400px);
 }
-.md-picture .md-picture-hide { flex: none; }
+.md-picture-actions {
+  display: inline-flex;
+  flex-direction: column;
+  flex: none;
+  gap: 3px;
+}
 .md-picture-label {
   display: inline-flex;
   align-items: center;

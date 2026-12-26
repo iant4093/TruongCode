@@ -28,8 +28,10 @@ import type {
   SyntheticEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { Check, Copy, Maximize2, X, ZoomIn, ZoomOut } from 'lucide-react';
-import { copyableRaster, copyImagePng, type ImageCopyResult } from '../lib/imageClipboard';
+import { Check, Copy, Download, Maximize2, X, ZoomIn, ZoomOut } from 'lucide-react';
+import { copyableRaster, copyImagePng, displayedRaster, type ImageCopyResult } from '../lib/imageClipboard';
+import type { SaveImageResult, SaveOriginal } from '../lib/chatImage';
+import type { LoadedPicture } from '../lib/markdownImage';
 import {
   actualImageZoom,
   accumulateImageWheelZoom,
@@ -54,14 +56,20 @@ import {
   type ImageZoomState,
 } from '../lib/imageViewer';
 
-const copyLabels = {
-  pending: 'Copying PNG…',
+const actionLabels = {
+  copying: 'Copying PNG…',
   copied: 'Image copied as PNG',
   unavailable: 'PNG copy is unavailable here. Copy the image from another app.',
   blocked: 'Clipboard access blocked. Allow access and try again.',
   large: 'Too large to copy. Use an image up to 16 megapixels and 8192 px per side.',
   failed: 'Couldn’t copy the image. Try again or copy from another app.',
   stale: 'Image copy interrupted. Try again.',
+  saving: 'Saving image…',
+  saved: 'Image saved',
+  saveBusy: 'Finish saving the other image and try again.',
+  saveFailed: 'Couldn’t save this image. Reopen the chat and try again.',
+  invalidImage: 'This image is too large, incomplete or unsupported.',
+  chooseNew: 'Choose a new file with the suggested extension. Existing files are never replaced.',
 };
 
 export function ImageZoomViewer({
@@ -76,6 +84,8 @@ export function ImageZoomViewer({
   fullscreen,
   onFullscreenChange,
   galleryHeader,
+  saveOriginal,
+  picture,
 }: {
   src: string;
   alt: string;
@@ -85,9 +95,11 @@ export function ImageZoomViewer({
   onZoomChange: (next: ImageZoomState) => void;
   onNaturalSize: (size: ImageSize) => void;
 } & (
-  | { meta: string; fullscreen: boolean; onFullscreenChange: (open: boolean) => void; galleryHeader?: never }
+  | { meta: string; fullscreen: boolean; onFullscreenChange: (open: boolean) => void; galleryHeader?: never;
+      saveOriginal?: never; picture?: never }
   // A chat gallery already owns the modal, focus and previous/next controls.
-  | { galleryHeader: ReactNode; meta?: never; fullscreen?: never; onFullscreenChange?: never }
+  | { galleryHeader: ReactNode; saveOriginal?: SaveOriginal | null; picture?: LoadedPicture;
+      meta?: never; fullscreen?: never; onFullscreenChange?: never }
 )) {
   const inlineStageRef = useRef<HTMLDivElement>(null);
   const fullscreenStageRef = useRef<HTMLDivElement>(null);
@@ -106,18 +118,19 @@ export function ImageZoomViewer({
   const [fullscreenSize, setFullscreenSize] = useState<ImageSize>({ width: 0, height: 0 });
   const [dragging, setDragging] = useState(false);
   const [failed, setFailed] = useState(false);
-  const canCopy = useMemo(() => copyableRaster(src), [src]);
-  const [copy, setCopy] = useState<ImageCopyResult | 'pending' | null>(null);
-  const copying = useRef<symbol | null>(null);
+  const raster = useMemo(() => copyableRaster(src, picture), [src, picture]);
+  const [notice, setNotice] = useState<ImageCopyResult | SaveImageResult | 'copying' | 'saving' | null>(null);
+  const pending = useRef<symbol | null>(null);
+  const busy = notice === 'copying' || notice === 'saving';
   useLayoutEffect(() => {
-    setCopy(null);
-    return () => { copying.current = null; };
-  }, [src, name, fullscreen, natural?.width, natural?.height]);
+    setNotice(null);
+    return () => { pending.current = null; };
+  }, [src, name, picture, fullscreen, natural?.width, natural?.height]);
   useEffect(() => {
-    if (!copy || copy === 'pending') return;
-    const timer = window.setTimeout(() => setCopy(null), copy === 'copied' ? 2200 : 6000);
+    if (!notice || busy) return;
+    const timer = window.setTimeout(() => setNotice(null), notice === 'copied' || notice === 'saved' ? 2200 : 6000);
     return () => window.clearTimeout(timer);
-  }, [copy]);
+  }, [notice, busy]);
 
   const stageSize = fullscreen ? fullscreenSize : inlineSize;
   const scale = imageZoomScale(zoom, natural, stageSize);
@@ -428,26 +441,35 @@ export function ImageZoomViewer({
     }
   }
 
-  async function copyImage(event: ReactMouseEvent<HTMLButtonElement>) {
+  async function exportImage(event: ReactMouseEvent<HTMLButtonElement>, save?: SaveOriginal) {
     const image = imageRef.current;
     const button = event.currentTarget;
-    if (!canCopy || !image || !natural || copying.current || event.defaultPrevented || !event.isTrusted ||
+    if (!raster || !image || !natural || pending.current || event.defaultPrevented || !event.isTrusted ||
         event.button || event.detail > 1 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
     const token = Symbol();
-    copying.current = token;
-    setCopy('pending');
-    const result = await copyImagePng(image, src, () => {
+    pending.current = token;
+    setNotice(save ? 'saving' : 'copying');
+    const current = () => {
       const stage = (fullscreen ? fullscreenStageRef : inlineStageRef).current;
-      if (copying.current !== token || !button.isConnected || !stage || imageRef.current !== image ||
+      if (pending.current !== token || !button.isConnected || !stage || imageRef.current !== image ||
           natural.width !== image.naturalWidth || natural.height !== image.naturalHeight) return false;
       // A dialog may have covered a still-mounted preview during encoding.
       const { left, top, width, height } = stage.getBoundingClientRect();
       return width > 0 && height > 0 &&
         stage.contains(document.elementFromPoint(left + width / 2, top + height / 2));
-    });
-    if (copying.current !== token) return;
-    copying.current = null;
-    setCopy(result);
+    };
+    const result = await (save ? save(() => current() && displayedRaster(image, src))
+      : copyImagePng(image, src, current, picture));
+    if (pending.current !== token) return;
+    pending.current = null;
+    setNotice(result);
+  }
+
+  function guardExportKey(event: ReactKeyboardEvent<HTMLButtonElement>) {
+    if ((event.key === 'Enter' || event.key === ' ') && (event.repeat || event.nativeEvent.isComposing ||
+        event.keyCode === 229 || event.altKey || event.shiftKey || event.metaKey || event.ctrlKey)) {
+      event.preventDefault();
+    }
   }
 
   // --- Shared UI ------------------------------------------------------------
@@ -520,24 +542,33 @@ export function ImageZoomViewer({
         >
           1:1
         </button>
-        {canCopy && <button
+        {raster && <button
           type="button"
           className="icon-button image-viewer-tool"
           data-image-copy
           disabled={!natural}
-          aria-disabled={copy === 'pending' || undefined}
-          aria-busy={copy === 'pending' || undefined}
+          aria-disabled={busy || undefined}
+          aria-busy={notice === 'copying' || undefined}
           aria-label="Copy image as PNG"
           title="Copy image as PNG (one frame for animations)"
-          onKeyDown={event => {
-            if ((event.key === 'Enter' || event.key === ' ') && (event.repeat || event.nativeEvent.isComposing ||
-                event.keyCode === 229 || event.altKey || event.shiftKey || event.metaKey || event.ctrlKey)) {
-              event.preventDefault();
-            }
-          }}
-          onClick={copyImage}
+          onKeyDown={guardExportKey}
+          onClick={event => exportImage(event)}
         >
-          {copy === 'copied' ? <Check size={15} aria-hidden="true" /> : <Copy size={15} aria-hidden="true" />}
+          {notice === 'copied' ? <Check size={15} aria-hidden="true" /> : <Copy size={15} aria-hidden="true" />}
+        </button>}
+        {raster && !picture && saveOriginal && <button
+          type="button"
+          className="icon-button image-viewer-tool"
+          data-image-save
+          disabled={!natural}
+          aria-disabled={busy || undefined}
+          aria-busy={notice === 'saving' || undefined}
+          aria-label="Save image as…"
+          title="Save image as… (original chat file, including metadata)"
+          onKeyDown={guardExportKey}
+          onClick={event => exportImage(event, saveOriginal)}
+        >
+          <Download size={15} aria-hidden="true" />
         </button>}
       </div>
     );
@@ -583,8 +614,8 @@ export function ImageZoomViewer({
           onLoad={handleImageLoad}
           onError={galleryHeader ? () => setFailed(true) : undefined}
         />
-        {copy && <span data-image-copy-status className="image-viewer-copy-status" role="status">
-          {copyLabels[copy]}
+        {notice && <span data-image-copy-status className="image-viewer-copy-status" role="status">
+          {actionLabels[notice]}
         </span>}
       </div>
     );

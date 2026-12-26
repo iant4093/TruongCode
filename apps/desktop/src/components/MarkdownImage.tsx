@@ -1,9 +1,46 @@
-import { useLayoutEffect, useMemo, useReducer, useState, type MouseEvent, type RefObject } from 'react';
+import { useContext, useLayoutEffect, useMemo, useReducer, useRef, useState, type MouseEvent, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
-import { Image, X, ZoomIn } from 'lucide-react';
-import { imageSession, type ImageDocument, type markdownImagePlan } from '../lib/markdownImage';
+import { GalleryHorizontal, Image, X, ZoomIn } from 'lucide-react';
+import { imageSession, liveReplyPicture, type ImageDocument, type LoadedPicture, type markdownImagePlan } from '../lib/markdownImage';
+import { ImageGalleryContext, type Gallery } from './ImageLightbox';
 
 type Pictures = ReturnType<typeof markdownImagePlan>['entries'];
+
+/** Register the verified local object only once its thumbnail has decoded.
+ * A failed or still-loading image cannot appear via a different tool tile. */
+function GalleryButton({ gallery, picture, path, onClick }: {
+  gallery: Gallery;
+  picture: LoadedPicture;
+  path: string;
+  onClick: (event: MouseEvent<HTMLButtonElement>) => void;
+}) {
+  const ref = useRef<HTMLButtonElement>(null);
+  const [ready, setReady] = useState(false);
+  useLayoutEffect(() => {
+    const button = ref.current;
+    const img = button?.closest('.md-picture')?.querySelector<HTMLImageElement>('.md-picture-action img');
+    if (!button || !img) return;
+    let remove: (() => void) | undefined;
+    const register = () => {
+      if (remove || !img.complete || !img.naturalWidth || !img.naturalHeight ||
+          img.currentSrc !== picture.url || !liveReplyPicture(picture, picture.url)) return;
+      remove = gallery.register({ button, picture, preview: () => ({ src: picture.url, alt: path }) });
+      setReady(true);
+    };
+    img.addEventListener('load', register);
+    register();
+    return () => {
+      img.removeEventListener('load', register);
+      remove?.();
+    };
+  }, [gallery, picture, path]);
+  return (
+    <button ref={ref} type="button" className="icon-button md-picture-gallery" tabIndex={0} disabled={!ready}
+      aria-label={'View in gallery · ' + path} title="View in gallery" onClick={onClick}>
+      <GalleryHorizontal size={14} aria-hidden />
+    </button>
+  );
+}
 
 /** Portals keep the sanitized Markdown immutable. No image source or target
  * path is read back from its markup, even after a syntax/theme repaint. */
@@ -13,7 +50,11 @@ export function MarkdownImages({ region, owner, pictures }: {
   pictures: Pictures;
 }) {
   const [, refresh] = useReducer(count => count + 1, 0);
-  const session = useMemo(() => imageSession(owner, refresh), [owner]);
+  const gallery = useContext(ImageGalleryContext);
+  // A repaint can recreate the same plan, while an edit can reuse an
+  // ordinal for an entirely different path. Retire only changed plans.
+  const plan = useMemo(() => JSON.stringify(pictures), [pictures]);
+  const session = useMemo(() => imageSession(owner, refresh), [owner, plan]);
   useLayoutEffect(() => () => session.close(), [session]);
   const [bound, bind] = useState<{ pictures: Pictures; nodes: HTMLElement[] }>();
   useLayoutEffect(() => {
@@ -31,19 +72,20 @@ export function MarkdownImages({ region, owner, pictures }: {
     const label = loaded ? 'Open image' : cell === 'error' ? 'Preview unavailable · Retry'
       : cell === 'pending' ? 'Loading image…' : 'Load image';
     const disabled = !loaded && session.busy();
-    function activate(event: MouseEvent<HTMLButtonElement>, hide = false) {
+    function activate(event: MouseEvent<HTMLButtonElement>, action: 'open' | 'hide' | 'gallery' = 'open') {
       event.preventDefault();
       event.stopPropagation();
       if (!event.isTrusted || event.button || event.detail > 1 || event.ctrlKey || event.metaKey ||
           event.altKey || event.shiftKey || !node.isConnected || !region.current?.contains(node) ||
           node.closest('a,[hidden],[inert],[aria-hidden="true"]') || session.get(index) !== cell) return;
       const anchor = event.currentTarget;
-      if (!hide && !owner.current(anchor)) return;
+      if (action !== 'hide' && !owner.current(anchor)) return;
       if (loaded) {
-        if (!hide) return owner.open(item.path, anchor);
+        if (action === 'gallery') return gallery?.open(anchor);
+        if (action === 'open') return owner.open(item.path, anchor);
         node.querySelector('button')?.focus({ preventScroll: true });
         session.hide(index);
-      } else if (!disabled && !hide) {
+      } else if (!disabled && action === 'open') {
         void session.load(index, item, anchor).then(refresh);
       }
       refresh();
@@ -77,10 +119,14 @@ export function MarkdownImages({ region, owner, pictures }: {
             if (bounds && top >= bounds.top && top < bounds.bottom) button.scrollIntoView({ block: 'nearest' });
           }} />}
         </button>
-        {loaded && <button type="button" className="icon-button md-picture-hide" tabIndex={0}
-          aria-label={'Hide image · ' + item.path} title="Hide image" onClick={event => activate(event, true)}>
-          <X size={14} aria-hidden />
-        </button>}
+        {loaded && <span className="md-picture-actions">
+          <button type="button" className="icon-button md-picture-hide" tabIndex={0}
+            aria-label={'Hide image · ' + item.path} title="Hide image" onClick={event => activate(event, 'hide')}>
+            <X size={14} aria-hidden />
+          </button>
+          {owner.path === null && gallery && <GalleryButton key={loaded.url} gallery={gallery} picture={loaded}
+            path={item.path} onClick={event => activate(event, 'gallery')} />}
+        </span>}
       </span>,
       node, String(index),
     );

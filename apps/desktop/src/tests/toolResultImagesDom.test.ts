@@ -10,7 +10,9 @@ import type { ToolResultImage } from '../contract';
 import { Inspector } from '../components/Inspector';
 import { ToolTimeline } from '../components/ToolTimeline';
 import { ToolResultImageGrid } from '../components/ToolResultImages';
-import type { ToolStepView } from '../lib/ledger';
+import { createTurn, type ToolStepView } from '../lib/ledger';
+import { ChatImageContext, type ChatImageScope } from '../lib/chatImage';
+import { MESSAGE_ID, MESSAGE_ID_2, SESSION_ID } from './fixtures';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -380,10 +382,38 @@ describe('Scoped image gallery', () => {
     expect(dialog()).toBeNull();
   });
 
+  it('requires the main chat scope to save a persisted tool image, including during a running turn', () => {
+    const turn = createTurn('streaming', null, 1);
+    const step = tool({ messageId: MESSAGE_ID, resultId: MESSAGE_ID_2 });
+    turn.tools = [step];
+    const scope: ChatImageScope = {
+      sessionId: SESSION_ID, expectedWorkspace: '/work/demo', turns: [turn],
+      current() { throw new Error('A synthetic click cannot authorize saving'); },
+    };
+    const tile = createElement(ToolResultImageGrid, { images: step.images });
+    render(createElement(ChatImageContext.Provider, { value: scope }, tile));
+    open(0);
+    const save = inside('[data-image-save]') as HTMLButtonElement;
+    expect(save.getAttribute('aria-label')).toBe('Save image as…');
+    expect(save.disabled).toBe(true);
+    Object.defineProperties(image(), { naturalWidth: { value: 10 }, naturalHeight: { value: 10 } });
+    act(() => { image().dispatchEvent(new Event('load')); });
+    expect(save.disabled).toBe(false);
+    act(() => save.focus());
+    expect(key('Enter', { repeat: true })).toBe(true);
+    expect(key(' ', { isComposing: true })).toBe(true);
+    act(() => save.click());
+    expect(dialog()?.querySelector('[data-image-copy-status]')).toBeNull();
+    act(() => root!.render(createElement(ChatImageContext.Provider, { value: null }, tile)));
+    expect(save.isConnected).toBe(false);
+    expect(inside('[data-image-copy]')).not.toBeNull();
+  });
+
   it('offers copy only for decoded local raster previews and revalidates on navigation', () => {
     render(grid());
     open(0);
     const copy = inside('[data-image-copy]') as HTMLButtonElement;
+    expect(dialog()?.querySelector('[data-image-save]')).toBeNull();
     expect(copy.disabled).toBe(true);
     Object.defineProperties(image(), { naturalWidth: { value: 10 }, naturalHeight: { value: 10 } });
     act(() => { image().dispatchEvent(new Event('load')); });

@@ -632,6 +632,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             commands::cancel_workspace_file_symbols,
             read_workspace_file,
             commands::save_workspace_copy,
+            commands::save_chat_image,
             read_workspace_media,
             workspace_file_stat,
             workspace_watch_status,

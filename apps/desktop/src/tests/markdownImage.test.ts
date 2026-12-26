@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { WorkspaceMedia } from '../contract';
-import { checkedPicture, imageBudget, imageSession, markdownImagePlan } from '../lib/markdownImage';
+import { checkedPicture, imageBudget, imageSession, liveReplyPicture, markdownImagePlan } from '../lib/markdownImage';
 
 const invoke = vi.hoisted(() => vi.fn());
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
@@ -134,10 +134,14 @@ it('limits simultaneous reads and retained images across different cards in the 
   const first = imageSession(reply, refresh);
   const others = Array.from({ length: 4 }, () => imageSession(reply));
   await Promise.all([first, ...others].map(view => view.load(0, file)));
+  const initial = first.get(0);
+  if (typeof initial !== 'object') throw new Error('Expected loaded reply');
+  expect(liveReplyPicture(initial, initial.url)).toBe(true);
   expect(invoke).toHaveBeenCalledTimes(2);
   expect(others[1].get(0)).toBe('error');
   for (const card of others.slice(1)) await card.load(0, file);
   expect(first.get(0)).toBeUndefined();
+  expect(liveReplyPicture(initial, initial.url)).toBe(false);
   expect(refresh).toHaveBeenCalledOnce();
   expect(revoke).toHaveBeenCalledExactlyOnceWith('blob:private-1');
   const independent = imageSession({ ...reply, budget: imageBudget() });

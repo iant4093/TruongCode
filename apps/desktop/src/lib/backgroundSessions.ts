@@ -487,6 +487,13 @@ export function mergeLiveTurns(
   return { turns, streamingTurnId };
 }
 
+function sameCachedOwner(board: WorkbenchState, live: LiveRunningView): boolean {
+  const id = board.activeSessionId;
+  return !!id && board.activeSession?.id === id && live.activeSessionId === id &&
+    live.activeSession?.id === id && board.activeSession.created_at === live.activeSession.created_at &&
+    board.workspacePath === live.workspacePath;
+}
+
 /**
  * Apply the hidden live cache's non-transcript state (todos, diagnostics,
  * alerts, selection) to a freshly hydrated board for the same session. Kept
@@ -496,9 +503,7 @@ export function overlayLiveSessionExtras(
   board: WorkbenchState,
   live: LiveRunningView,
 ): WorkbenchState {
-  if (!board.activeSession || board.activeSessionId !== live.activeSessionId ||
-      board.activeSession.created_at !== live.activeSession?.created_at ||
-      board.workspacePath !== live.workspacePath) return board;
+  if (!sameCachedOwner(board, live)) return board;
   return {
     ...board,
     ...reconcileTodos(board, board, live),
@@ -508,4 +513,19 @@ export function overlayLiveSessionExtras(
     selectedToolCallId: live.selectedToolCallId,
     selectedToolOwner: live.selectedToolOwner,
   };
+}
+
+/** Restore the live transcript and notices as one unit. If a finish event
+ * was missed while the chat was hidden, an idle native snapshot wins over
+ * a cache that still claims to be streaming. A settled cache can still
+ * contribute its final timings, stop notices and verified changes. */
+export function restoreCachedSession(
+  board: WorkbenchState,
+  messages: readonly MessageDto[],
+  live: LiveRunningView,
+): WorkbenchState {
+  if (!board.busy && (live.busy || live.streamingTurnId !== null)) return board;
+  if (!sameCachedOwner(board, live)) return board;
+  const merged = mergeLiveTurns(messages, board.turns, live);
+  return { ...overlayLiveSessionExtras(board, live), ...merged };
 }

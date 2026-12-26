@@ -6765,6 +6765,7 @@ dependencies = [
  "block2",
  "directories",
  "if-addrs",
+ "image",
  "libc",
  "mdns-sd",
  "notify",

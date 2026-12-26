@@ -41,8 +41,8 @@ export const ImageThumbnail = memo(function ImageThumbnail({
   useLayoutEffect(() => {
     const button = trigger.current;
     if (!register || !button || failed || !source || onOpen) return;
-    return register({ button, preview: () => ({ src: imageDataUrl(source.mime, source.data), alt }) });
-  }, [register, onOpen, source, failed, alt]);
+    return register({ button, image, preview: () => ({ src: imageDataUrl(source.mime, source.data), alt }) });
+  }, [register, onOpen, source, failed, alt, image]);
 
   useLayoutEffect(() => {
     const button = trigger.current;

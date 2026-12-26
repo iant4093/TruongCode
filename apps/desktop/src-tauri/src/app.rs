@@ -94,6 +94,7 @@ use tokio::sync::Mutex;
 #[cfg(test)]
 mod approval_tests;
 pub(crate) mod aside;
+mod chat_image;
 pub(crate) mod chat_window;
 mod compaction;
 mod draft_picks;
@@ -752,6 +753,7 @@ struct Inner {
     tree_owner: Option<FilesScope>,
     outlines: file_outline::Tickets,
     copies: file_copy::Tickets,
+    image_copy: std::sync::Weak<file_outline::Owner>,
     rewind: Option<rewind::Slot>,
     fork_review: Option<fork::Slot>,
     turn_redo: Option<rewind::TurnSlot>,
@@ -891,6 +893,7 @@ impl Inner {
             tree_owner: None,
             outlines: Default::default(),
             copies: Default::default(),
+            image_copy: std::sync::Weak::new(),
             rewind: None,
             fork_review: None,
             turn_redo: None,
@@ -1003,6 +1006,13 @@ impl Inner {
         }
         if self.rewind.as_ref().is_some_and(|slot| !slot.current(self)) {
             self.rewind = None;
+        }
+        if self
+            .image_copy
+            .upgrade()
+            .is_some_and(|copy| !copy.matches(self))
+        {
+            self.image_copy = std::sync::Weak::new();
         }
         if !self.copies.current(self) {
             self.copies = Default::default();

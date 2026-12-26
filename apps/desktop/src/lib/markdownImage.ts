@@ -71,8 +71,16 @@ export function checkedPicture(value: WorkspaceMedia, target: Picture) {
   }
 }
 
-type Loaded = { url: string; bytes: number; pixels: number; evict: () => void };
+export type LoadedPicture = Readonly<{ url: string; bytes: number; pixels: number; evict: () => void }>;
+type Loaded = LoadedPicture;
 type Cell = Loaded | 'pending' | 'error';
+
+// A blob URL alone never authorizes a gallery preview or clipboard write.
+// Keep only the identity of each verified, explicitly loaded reply picture.
+const replyPictures = new WeakMap<Loaded, string>();
+export function liveReplyPicture(picture: Loaded, src: string): boolean {
+  return src.startsWith('blob:') && picture.url === src && replyPictures.get(picture) === src;
+}
 
 /** All blocks of a transcript share one budget, including offscreen replies.
  * Old images are collapsed and require a new click, never a background read. */
@@ -96,7 +104,9 @@ export function imageBudget() {
       }
     },
     remove(picture: Loaded) {
-      if (pictures.delete(picture)) URL.revokeObjectURL(picture.url);
+      if (!pictures.delete(picture)) return;
+      replyPictures.delete(picture);
+      URL.revokeObjectURL(picture.url);
     },
   };
 }
@@ -127,10 +137,15 @@ export function imageSession(owner: ImageDocument, refresh?: () => void) {
       if (ticket !== pending || !owner.current(anchor)) return;
       const checked = checkedPicture(result, target);
       if (!checked) return;
-      const loaded = {
+      const loaded = Object.freeze({
         url: URL.createObjectURL(checked.blob), bytes: checked.blob.size, pixels: checked.pixels,
-        evict() { discard(index); refresh?.(); },
-      };
+        evict() {
+          if (cells.get(index) !== loaded) return;
+          discard(index);
+          refresh?.();
+        },
+      });
+      if (owner.path === null) replyPictures.set(loaded, loaded.url);
       cells.set(index, loaded);
       budget.add(loaded);
     } catch {
