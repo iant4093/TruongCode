@@ -6,6 +6,7 @@ use super::{AppState, Effect, NoticeKind, Overlay};
 use crate::tui::{
     completions::{BuiltinCommand, SlashCommandKind},
     display::{DiffLayout, Setting},
+    keymap::{Action as Shortcut, Keymap},
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use opencode_storage::review::ReviewSource;
@@ -135,6 +136,7 @@ pub struct Menu {
     pub(in crate::tui) choice: Option<ReviewSource>,
     pub(in crate::tui) visible_choice: Option<ReviewSource>,
     pub(in crate::tui) help: bool,
+    pub(in crate::tui) help_row: usize,
     pub(in crate::tui) page: usize,
     pub(in crate::tui) side_by_side: bool,
     first_g: bool,
@@ -299,88 +301,96 @@ impl Menu {
         self.visible_choice = None;
     }
 
-    fn key(&mut self, key: KeyEvent) {
-        use KeyCode::*;
+    fn key(&mut self, key: KeyEvent, action: Option<Shortcut>, keys: &Keymap) {
+        use Shortcut::*;
         let plain = key.modifiers.is_empty();
-        let ctrl = key.modifiers == KeyModifiers::CONTROL;
-        let alt = key.modifiers == KeyModifiers::ALT;
-        let letter = plain || key.modifiers == KeyModifiers::SHIFT;
         let press = key.kind == KeyEventKind::Press;
         let g = std::mem::take(&mut self.first_g);
         if self.choice.is_some() {
             self.choose(key);
             return;
         }
-        if press && letter && matches!(key.code, Char('?')) {
+        if self.help && plain && keys.custom_review_keys() {
+            let page = self.page.saturating_sub(2).max(1);
+            let last = keys.review_rows().len().saturating_sub(1);
+            let row = match key.code {
+                KeyCode::Down => Some(self.help_row.saturating_add(1)),
+                KeyCode::Up => Some(self.help_row.saturating_sub(1)),
+                KeyCode::PageDown => Some(self.help_row.saturating_add(page)),
+                KeyCode::PageUp => Some(self.help_row.saturating_sub(page)),
+                KeyCode::Home => Some(0),
+                KeyCode::End => Some(last),
+                _ => None,
+            };
+            if let Some(row) = row {
+                self.help_row = row.min(last);
+                return;
+            }
+        }
+        if press && (action == Some(DiffHelp) || plain && key.code == KeyCode::F(1)) {
             self.help = !self.help;
+            self.help_row = 0;
             return;
         }
         if self.help || self.pending.is_some() || self.loading.is_some() {
             return;
         }
         let page = self.page.max(1);
-        if ctrl {
-            match key.code {
-                Char('f' | 'b') => self.scroll(key.code == Char('f'), page),
-                Char('d' | 'u') => self.scroll(key.code == Char('d'), (page / 2).max(1)),
-                _ => {}
+        match action {
+            Some(DiffDown | DiffUp) => self.scroll(action == Some(DiffDown), 1),
+            Some(DiffPageDown | DiffPageUp) => self.scroll(action == Some(DiffPageDown), page),
+            Some(DiffHalfDown | DiffHalfUp) => {
+                self.scroll(action == Some(DiffHalfDown), (page / 2).max(1))
             }
-        } else if alt && matches!(key.code, PageUp | PageDown) {
-            self.chat.page(key.code == PageDown);
-        } else if alt && matches!(key.code, Up | Down) {
-            self.file(key.code == Down);
-        } else if letter && key.code == Char('G') {
-            self.scroll(true, usize::MAX);
-        } else if plain {
-            match key.code {
-                Down | Char('j') => self.scroll(true, 1),
-                Up | Char('k') => self.scroll(false, 1),
-                PageDown | PageUp => self.scroll(key.code == PageDown, page),
-                Home => self.scroll(false, usize::MAX),
-                End => self.scroll(true, usize::MAX),
-                Char('g') if g => self.scroll(false, usize::MAX),
-                Char('g') => self.first_g = true,
-                Char('n' | 'p') => self.file(key.code == Char('n')),
-                Char('[' | ']') => self.hunk(key.code == Char(']')),
-                Char('w') if press => self.toggle_wrap(),
-                Char('f') if press && self.chat.area.is_some() => {
-                    self.chat.enabled = !self.chat.enabled;
-                    self.invalidate_files();
+            Some(DiffLast | DiffFirst) => self.scroll(action == Some(DiffLast), usize::MAX),
+            Some(DiffNextFile | DiffPrevFile) => self.file(action == Some(DiffNextFile)),
+            Some(DiffNextHunk | DiffPrevHunk) => self.hunk(action == Some(DiffNextHunk)),
+            Some(DiffWrap) if press => self.toggle_wrap(),
+            Some(DiffFull) if press && self.chat.area.is_some() => {
+                self.chat.enabled = !self.chat.enabled;
+                self.invalidate_files();
+            }
+            Some(DiffMark) if press && self.page != 0 => {
+                if let Some(file) = self.files.get_mut(self.selected).filter(|f| f.hidden == 0) {
+                    file.reviewed = !file.reviewed;
                 }
-                Left if !self.wrap => {
+            }
+            Some(DiffView) if press => {
+                self.layout = match self.layout {
+                    DiffLayout::Auto if self.side_by_side => DiffLayout::Unified,
+                    DiffLayout::Split => DiffLayout::Unified,
+                    _ => DiffLayout::Split,
+                };
+            }
+            Some(DiffTree) if press => self.tree = !self.tree,
+            Some(DiffSingle) if press => self.continuous = !self.continuous,
+            Some(DiffChoose) if press => {
+                self.choice = Some(self.source);
+                self.visible_choice = None;
+            }
+            // Fixed keys are also protected from reassignment by the parser.
+            None if key.modifiers == KeyModifiers::ALT
+                && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) =>
+            {
+                self.chat.page(key.code == KeyCode::PageDown)
+            }
+            None if plain => match key.code {
+                KeyCode::Char('g') if g => self.scroll(false, usize::MAX),
+                KeyCode::Char('g') => self.first_g = true,
+                KeyCode::Left if !self.wrap => {
                     self.anchor = 0;
                     self.offset = self.offset.saturating_sub(8);
                 }
-                Right if !self.wrap => {
+                KeyCode::Right if !self.wrap => {
                     let last = self.current().map(|file| file.longest).unwrap_or(0);
                     if self.offset + 8 < last {
                         self.anchor = 0;
                         self.offset += 8;
                     }
                 }
-                Char('m') if press && self.page != 0 => {
-                    if let Some(file) = self.files.get_mut(self.selected).filter(|f| f.hidden == 0)
-                    {
-                        file.reviewed = !file.reviewed;
-                    }
-                }
-                Char('v') if press => {
-                    // Auto follows resize until the user chooses a layout
-                    // for this review. Toggle from the visible columns.
-                    self.layout = match self.layout {
-                        DiffLayout::Auto if self.side_by_side => DiffLayout::Unified,
-                        DiffLayout::Split => DiffLayout::Unified,
-                        _ => DiffLayout::Split,
-                    };
-                }
-                Char('b') if press => self.tree = !self.tree,
-                Char('s') if press => self.continuous = !self.continuous,
-                Char('d') if press => {
-                    self.choice = Some(self.source);
-                    self.visible_choice = None;
-                }
                 _ => {}
-            }
+            },
+            _ => {}
         }
     }
 }
@@ -504,6 +514,7 @@ impl AppState {
             page: 0,
             first_g: false,
             help: false,
+            help_row: 0,
         }));
         vec![Effect::Diff(id)]
     }
@@ -570,9 +581,20 @@ impl AppState {
     pub(in crate::tui) fn handle_diff_key(&mut self, key: KeyEvent) {
         let plain = key.modifiers.is_empty();
         let hide = plain && key.code == KeyCode::F(7);
-        let close = plain && matches!(key.code, KeyCode::Esc | KeyCode::Char('q'))
-            || key.modifiers == KeyModifiers::CONTROL
-                && matches!(key.code, KeyCode::Char('c' | 'C'));
+        let active = self.displayed_diff().is_some_and(|menu| {
+            menu.filter.is_none()
+                && menu.find.is_none()
+                && menu.bases.is_none()
+                && menu.confirm.is_none()
+                && menu.choice.is_none()
+                && menu.review_confirmation().is_none()
+        });
+        let shortcut = active.then(|| self.keymap.review_key(key)).flatten();
+        let interrupt =
+            key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('c' | 'C'));
+        let close = interrupt
+            || shortcut == Some(Shortcut::DiffClose)
+            || plain && (key.code == KeyCode::Esc || !active && key.code == KeyCode::Char('q'));
         self.suppress_repeat = hide || close;
         if (close || hide) && key.kind != KeyEventKind::Press {
             return;
@@ -594,7 +616,7 @@ impl AppState {
                 menu.choice = None;
                 menu.visible_choice = None;
             }
-        } else if close && plain && self.displayed_diff().is_some_and(|menu| menu.help) {
+        } else if close && !interrupt && self.displayed_diff().is_some_and(|menu| menu.help) {
             if let Overlay::Diff(menu) = &mut self.overlay {
                 menu.help = false;
             }
@@ -605,7 +627,7 @@ impl AppState {
             }
             self.refresh_completion_overlay();
         } else if let Overlay::Diff(menu) = &mut self.overlay {
-            menu.key(key);
+            menu.key(key, shortcut, &self.keymap);
         }
     }
 }

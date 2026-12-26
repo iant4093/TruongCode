@@ -4678,6 +4678,78 @@ release={name="Nimbus Archive",family="cloud-nine",released="2025-09-14"}
 }
 
 #[test]
+fn terminal_skill_detail_stays_private_and_requires_fresh_input_after_paging_and_focus() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let args: &[&str] = if mini {
+            &["mini", "--scrollback", "--replay-limit", "1"]
+        } else {
+            &["tui"]
+        };
+        let cmd = Pty::fixture_command(dir, "http://127.0.0.1:1", args, None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        for i in 0..=12 {
+            let tail = match i {
+                0 => "AAAAAAAA",
+                10 => "BBBBBBBB",
+                12 => "CCCCCCCC",
+                _ => "DDDDDDDD",
+            };
+            let folder = paths.project_skills_dir.join(format!("publish-{i:02}"));
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(
+                folder.join("SKILL.md"),
+                format!(
+                    "---\ndescription: Inspect a release and check its artifacts and published metadata before posting the report to this build slot {tail}\n---\nPRIVATE_SKILL_INSTRUCTION"
+                ),
+            )
+            .unwrap();
+        }
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let session = db.list_sessions().unwrap().pop().unwrap().id;
+        let before = db.load_messages(session).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        term.send(b"/skills\r");
+        term.wait("Skills");
+        term.wait("AAAAAAAA");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[6~\r");
+        term.wait("BBBBBBBB");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[O");
+        term.wait("Focus this terminal");
+        term.wait("\x1b[?25l");
+        term.send(b"\r\x1b[F\x1b[I\r");
+        term.wait("BBBBBBBB");
+        term.wait("\x1b[?25l");
+        term.resize(22, 66);
+        term.wait("BBBBBBBB");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[F");
+        term.wait("CCCCCCCC");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        term.wait("\x1b[?25h");
+        term.resize(21, 92);
+        term.wait_for_draft_frame("@publish-12");
+        term.shutdown();
+        let all = String::from_utf8_lossy(&term.bytes);
+        assert!(!all.contains("PRIVATE_SKILL_INSTRUCTION"));
+        let public = Pty::primary(&term.bytes);
+        for private in ["AAAAAAAA", "BBBBBBBB", "CCCCCCCC", "@publish-"] {
+            assert!(!public.contains(private), "exposed {private}");
+        }
+        assert_eq!(db.load_messages(session).unwrap(), before);
+    }
+}
+
+#[test]
 fn terminal_skill_menu_rechecks_live_manifest_and_clipped_id_in_both_layouts() {
     for mini in [true, false] {
         let root = tempfile::tempdir().unwrap();
@@ -4944,6 +5016,65 @@ fn mini_pty_model_connect_keeps_search_and_masked_entry_off_scrollback() {
         assert!(!public.contains(private));
     }
     assert!(!root.path().join("data/opencode-rs/auth.toml").exists());
+}
+
+#[test]
+fn scoped_diff_shortcuts_keep_their_help_and_chooser_private_in_both_layouts() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        fs::create_dir_all(&paths.data_dir).unwrap();
+        fs::write(
+            paths.data_dir.join("tui-keys.json"),
+            r#"{"keybinds":{"diff.help":"t","diff.switch_source":"r","diff.close":"x"}}"#,
+        )
+        .unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            let mut term = Pty::launch(root.path(), url, &["--no-replay"]);
+            term.wait("Scrollback on");
+            term
+        } else {
+            let mut term = Pty::launch_mode(root.path(), url, &["tui"], None, None);
+            term.wait(ENTER);
+            term.wait_for_draft_frame("RECENT_REPLY");
+            term
+        };
+        term.send(b"/diff\r");
+        term.wait("Live file changes");
+        term.wait("No live changes");
+        term.send(b"t");
+        term.wait("keyboard shortcuts");
+        term.wait("Esc / x");
+        term.send(b"\x1b");
+        term.wait("No live changes");
+        term.send(b"r");
+        term.wait("Worktree");
+        term.wait("Branch");
+        term.send(b"\x1b");
+        term.wait("No live changes");
+        term.send(b"x");
+        if mini {
+            term.wait("Scrollback on");
+        } else {
+            term.wait("\x1b[?25h");
+        }
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for private in [
+            "Live file changes",
+            "Esc / x",
+            "keyboard shortcuts",
+            "No live changes",
+            "Change diff source",
+        ] {
+            assert!(!public.contains(private), "{private}");
+        }
+    }
 }
 
 #[test]
@@ -6049,6 +6180,49 @@ fn terminal_shortcut_editor_uses_reviewed_physical_keys_in_full_and_mini() {
 }
 
 #[test]
+fn mini_footer_only_offers_reachable_session_keys_and_leader_suffixes() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = ConfigPaths::from_roots(
+        root.path().join("config"),
+        root.path().join("data"),
+        root.path().join("project"),
+    );
+    fs::create_dir_all(&paths.data_dir).unwrap();
+    let keys = paths.data_dir.join("tui-keys.json");
+    let keymap = r#"{"session.tab.list":"f3,<leader>z","session.list":"f7,<leader>e","model.list":"none","session.queued_prompts":"none"}"#;
+    fs::write(&keys, keymap).unwrap();
+    let mut term = Pty::launch(root.path(), "http://127.0.0.1:1", &["--replay-limit", "1"]);
+    term.wait("Scrollback on");
+    term.wait("F7 sessions");
+    let begin = term.mark;
+    term.send(b"\x18");
+    term.wait("? guide   Esc cancel");
+    term.wait("Z tabs");
+    // Let the prefix time out. Inspect the entire draw, including a split
+    // PTY write, without racing a buffered follow-up against the deadline.
+    term.wait("Scrollback on");
+    let frame = String::from_utf8_lossy(&term.bytes[begin..term.mark]);
+    for wrong in [
+        "T tabs",
+        "E editor",
+        "Q queue",
+        "M models",
+        "Ctrl+R sessions",
+    ] {
+        assert!(!frame.contains(wrong), "{wrong}: {frame}");
+    }
+    term.send(b"\x18e");
+    term.wait(ENTER);
+    term.wait("sessions ·");
+    term.wait("\x1b[?25l");
+    term.send(b"\x1b");
+    term.wait("Scrollback on");
+    term.shutdown();
+    assert_eq!(fs::read_to_string(keys).unwrap(), keymap);
+    assert!(!Pty::primary(&term.bytes).contains("private_title"));
+}
+
+#[test]
 fn terminal_user_shortcuts_accept_legacy_and_kitty_leaders_without_editing_the_prompt() {
     for mini in [false, true] {
         let root = tempfile::tempdir().unwrap();
@@ -6711,6 +6885,77 @@ async fn terminal_typeahead_cannot_authorize_a_side_question_or_goal() {
             }
             server.shutdown().await;
         }
+    }
+}
+
+#[test]
+fn terminal_stash_pages_require_fresh_keys_to_save_or_copy_in_both_layouts() {
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let session = db.list_sessions().unwrap().pop().unwrap().id;
+        let before = db.load_messages(session).unwrap();
+        let mut input = String::new();
+        for index in (0..=12).rev() {
+            input.push_str(&format!("PAGED_PRIVATE_{index:02}\x1b[20~"));
+        }
+        input.push_str("\x1b[21~");
+        term.send(input.as_bytes());
+        term.wait("Memory");
+        term.wait("PAGED_PRIVATE_00");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[6~\r");
+        term.wait("PAGED_PRIVATE_10");
+        term.wait("\x1b[?25l");
+        term.send(b"sy");
+        term.wait("Save memory draft 11?");
+        term.wait("Y Save copy");
+        term.wait("\x1b[?25l");
+        term.send(b"y");
+        term.wait("Saved drafts");
+        term.wait("PAGED_PRIVATE_10");
+        term.wait("\x1b[?25l");
+        term.send(b"\t");
+        term.wait("Memory");
+        term.wait("PAGED_PRIVATE_10");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[F");
+        term.wait("PAGED_PRIVATE_12");
+        term.wait("\x1b[?25l");
+        term.send(b"s");
+        term.wait("Save memory draft 13?");
+        term.wait("Y Save copy");
+        term.wait("\x1b[?25l");
+        term.send(b"y");
+        term.wait("Saved drafts");
+        term.wait("PAGED_PRIVATE_12");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[F\r");
+        term.wait("PAGED_PRIVATE_10");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        term.wait("\x1b[?25h");
+        term.resize(25, 99);
+        term.wait_for_draft_frame("PAGED_PRIVATE_10");
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        assert!(!public.contains("PAGED_PRIVATE_") && !public.contains("Y Save copy"));
+        assert_eq!(db.load_messages(session).unwrap(), before);
     }
 }
 

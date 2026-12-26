@@ -45,6 +45,15 @@ fn has_notice(state: &AppState) -> bool {
     )
 }
 
+fn session_key(state: &AppState) -> String {
+    // Ctrl+L belongs to the primary terminal while this footer is visible.
+    state
+        .key_hint("session.list", "Ctrl+R")
+        .split(" / ")
+        .find(|key| !key.is_empty() && *key != "Ctrl+L")
+        .unwrap_or("/sessions")
+        .to_owned()
+}
 fn compact_title(state: &AppState, status: &str, room: usize) -> String {
     if state.leader_pending() {
         return format!(" {}   ? guide   Esc cancel", state.leader_label());
@@ -57,10 +66,11 @@ fn compact_title(state: &AppState, status: &str, room: usize) -> String {
     let mode = state.mode.as_str();
     let full = format!(" {label} {mode} {status}");
     let narrow = format!("{short} {mode} {status}");
+    let sessions = session_key(state);
     for keys in [
-        "  F12 chat  Ctrl+R sessions",
-        " F12 Ctrl+R sessions",
-        " F12 Ctrl+R",
+        format!("  F12 chat  {sessions} sessions"),
+        format!(" F12 {sessions} sessions"),
+        format!(" F12 {sessions}"),
     ] {
         for title in [&full, &narrow] {
             if title.len() + keys.len() <= room {
@@ -204,12 +214,17 @@ impl Preview {
             }
         };
         const EDIT: &str = " > Type to edit   / commands   F1 help   Ctrl+L clear";
-        const SCROLLBACK: &str = " Scrollback on for the starting chat   Ctrl+R sessions";
-        const NOTICE: &str = " Notice available   F12 to review   Ctrl+R sessions";
         let room = usize::from(width.saturating_sub(2));
         let leader = state.leader_pending();
+        let controls;
         let action = if leader {
-            " T tabs  M models  Q queue  E editor"
+            controls = state
+                .leader_controls()
+                .into_iter()
+                .map(|(key, label)| format!(" {key} {label}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            controls.as_str()
         } else if state.quit_armed {
             " Press Ctrl+C or Esc again to quit"
         } else if state.goal_active() {
@@ -289,16 +304,19 @@ impl Preview {
             format!(" {mark} Waiting for the current step")
         } else if !settled {
             " Waiting for the final result".to_owned()
-        } else if has_notice(state) {
-            if room >= NOTICE.len() {
-                NOTICE.to_owned()
-            } else {
-                " Notice available   Ctrl+R sessions".to_owned()
-            }
-        } else if room >= SCROLLBACK.len() {
-            SCROLLBACK.to_owned()
         } else {
-            " Scrollback on   Ctrl+R sessions".to_owned()
+            let sessions = session_key(state);
+            let (short, full) = if has_notice(state) {
+                ("Notice available", "Notice available   F12 to review")
+            } else {
+                ("Scrollback on", "Scrollback on for the starting chat")
+            };
+            let detail = format!(" {full}   {sessions} sessions");
+            if detail.len() <= room {
+                detail
+            } else {
+                format!(" {short}   {sessions} sessions")
+            }
         };
         format!(
             "{heading}{}\x1b[0m\r\n{}\r\n{keys}{}\x1b[0m\r\x1b[2A",

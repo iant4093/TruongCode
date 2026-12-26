@@ -653,6 +653,11 @@ mod tests {
         assert!(matches!(result, Err(CliError::Message(_))));
         assert_eq!((attempts, waits), (1, 1));
         assert_eq!(fs::read(&path).unwrap(), b"other");
+        // The exclusive lock follows the original file across the rename.
+        // Check identity under the lock. Windows requires releasing it before
+        // a separate handle (including fs::read in this process) reads bytes.
+        same_file(&held.original, &File::open(tmp.path().join("was")).unwrap()).unwrap();
+        drop(held);
         assert_eq!(fs::read(tmp.path().join("was")).unwrap(), b"first");
     }
 

@@ -2707,6 +2707,13 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
 
 .composer-recovery strong { font-weight: 500; }
 .composer-recovery button { flex: none; }
+.parked-attachments {
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 6px 8px;
+}
+.parked-attachments > div { flex: 1 1 148px; }
+.parked-attachments .button { padding-inline: 6px; }
 /* Keep the editor and Stop accessible when repeated failures fill both
    the alert stack and the recovery picker in a small workbench. */
 .workbench-shell:has(.unsent-messages) > .workbench-alerts {
@@ -22206,6 +22213,11 @@ html[data-resolved-scheme='light'] .files-row.is-open .files-row-icon {
 .review-path-field input:focus-visible { outline: none; box-shadow: none; }
 .review-path-field input::placeholder { color: var(--text-muted); }
 .review-path-filter .icon-button { width: 24px; height: 24px; flex: none; }
+.review-folder-toggle[aria-pressed="true"] {
+  color: var(--text-primary);
+  background: var(--surface-input);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
 
 .review-path-total {
   flex: none;
@@ -22298,6 +22310,19 @@ html[data-resolved-scheme='light'] .files-row.is-open .files-row-icon {
   outline: 1px solid var(--border-strong);
   outline-offset: -1px;
 }
+
+.review-groups[data-review-folders] .review-row {
+  gap: 5px;
+  padding-block: 4px;
+}
+.review-groups[data-review-folders] .review-row-path { unicode-bidi: isolate; }
+.review-groups[data-review-folders]:focus-visible .is-cursor {
+  outline: 1px solid var(--text-secondary);
+  outline-offset: -1px;
+}
+.review-row[data-review-folder] { color: var(--text-secondary); }
+.review-row[data-review-folder] svg { flex: none; }
+.review-row[data-current-folder] { box-shadow: inset 2px 0 var(--text-secondary); }
 
 .review-mark {
   flex: none;

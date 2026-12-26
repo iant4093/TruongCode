@@ -1428,30 +1428,7 @@ async fn an_abandoned_anthropic_write_never_reaches_disk_or_provider_history() {
 /// unambiguous choice may reach the tool or trigger another HTTP request.
 #[tokio::test]
 async fn chat_write_requires_one_complete_choice_before_dispatch_or_follow_up() {
-    use opencode_core::agent::AgentError;
-    use opencode_core::provider::ProviderError;
-    use opencode_providers::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
-    use opencode_tools::write::WriteTool;
-
-    for case in ["confirmed", "alternative", "error", "pause_turn"] {
-        let confirmed = case == "confirmed";
-        let work = TempDir::new().expect("workspace");
-        let root = canonical_workspace_root(work.path());
-        let state = TempDir::new().expect("state");
-        let store = SqliteRepository::open(state.path().join("test.db")).expect("database");
-        let model = ModelSpec {
-            id: "test/chat".into(),
-            provider: "openai_compat".into(),
-            supports_tools: Some(true),
-            supports_thinking: false,
-            supports_caching: false,
-            ..shipped_model()
-        };
-        let session = store
-            .create_session(
-                &NewSession::new(normalize_path(&root), &model.id).with_mode(AgentMode::Build),
-            )
-            .expect("session");
+    let turns = |case: &str| {
         let start = json!({"choices":[{"index":0,"delta":{"tool_calls":[{
             "index":0,"id":"staged","type":"function","function":{
                 "name":"write","arguments":"{\"path\":\"checked.txt\",\"content\":"
@@ -1468,21 +1445,181 @@ async fn chat_write_requires_one_complete_choice_before_dispatch_or_follow_up() 
         }
         let usage = json!({"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":7}});
         let done = json!({"choices":[{"delta":{"content":"Done"},"finish_reason":"stop"}]});
-        let turns = [vec![start, finish, usage], vec![done]].map(|values| {
+        [vec![start, finish, usage], vec![done]].map(|values| {
             let mut frames = values
                 .iter()
                 .map(|v| format!("data: {v}\n\n"))
                 .collect::<Vec<_>>();
             frames.push("data: [DONE]\n\n".into());
             json!({"status":200,"sse_frames":frames}).to_string()
+        })
+    };
+    check_write_cases(
+        WriteProtocol::Chat,
+        &["confirmed", "alternative", "error", "pause_turn"],
+        turns,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn responses_write_requires_matching_events_and_an_error_free_item() {
+    let turns = |case: &str| {
+        let call = json!({
+            "type":"function_call","id":"fc","call_id":"staged","name":"write",
+            "arguments":json!({"path":"checked.txt","content":"ok"}).to_string(),
+            "status":"completed"
         });
+        let mut first = json!({"type":"response.completed","response":{
+            "status":"completed","usage":{"input_tokens":9,"output_tokens":7},"output":[call]
+        }});
+        let mut kind = "response.completed";
+        match case {
+            "conflict" => kind = "response.failed",
+            "error" => {
+                first["response"]["output"][0]["error"] = json!({"message":"hidden-stream-detail"})
+            }
+            "pause_turn" => first["response"]["stop_reason"] = json!("pause_turn"),
+            _ => {}
+        }
+        let done = json!({"type":"response.completed","response":{"status":"completed","output":[
+            {"type":"message","id":"answer","content":[{"type":"output_text","text":"Done"}]}
+        ]}});
+        [(kind, first), ("response.completed", done)].map(|(event, data)| {
+            json!({"status":200,"sse_frames":[format!("event: {event}\ndata: {data}\n\n")]})
+                .to_string()
+        })
+    };
+    check_write_cases(
+        WriteProtocol::Responses,
+        &["confirmed", "conflict", "error", "pause_turn"],
+        turns,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn anthropic_write_requires_consistent_events_and_an_error_free_stop() {
+    let turns = |case: &str| {
+        let mut close = json!({"type":"content_block_stop","index":0});
+        let mut finish = json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":7}});
+        match case {
+            "conflict" => close["type"] = json!("message_delta"),
+            "error" => close["error"] = json!({"message":"hidden-stream-detail"}),
+            "nested" => finish["delta"]["error"] = json!({"message":"hidden-stream-detail"}),
+            _ => {}
+        }
+        let frame = |name: &str, data: Value| format!("event: {name}\ndata: {data}\n\n");
+        let mut first = vec![
+            frame(
+                "message_start",
+                json!({"message":{"usage":{"input_tokens":9}}}),
+            ),
+            frame(
+                "content_block_start",
+                json!({"index":0,"content_block":{
+                    "type":"tool_use","id":"staged","name":"write","input":{"path":"checked.txt","content":"ok"}
+                }}),
+            ),
+            frame("content_block_stop", close),
+            format!("data: {finish}\n\n"),
+        ];
+        match case {
+            "future_named" => first.push(frame(
+                "future_event",
+                json!({"type":"error","message":"hidden-stream-detail"}),
+            )),
+            "future_implicit" => first.push(format!(
+                "data: {}\n\n",
+                json!({"type":"future_payload","error":"hidden-stream-detail"})
+            )),
+            _ => {}
+        }
+        first.push(frame("message_stop", json!({})));
+        let last = vec![
+            frame(
+                "content_block_start",
+                json!({"index":0,"content_block":{"type":"text","text":"Done"}}),
+            ),
+            frame("content_block_stop", json!({"index":0})),
+            frame("message_stop", json!({"stop_reason":"end_turn"})),
+        ];
+        [first, last].map(|frames| json!({"status":200,"sse_frames":frames}).to_string())
+    };
+    check_write_cases(
+        WriteProtocol::Messages,
+        &[
+            "confirmed",
+            "conflict",
+            "error",
+            "nested",
+            "future_named",
+            "future_implicit",
+        ],
+        turns,
+    )
+    .await;
+}
+
+enum WriteProtocol {
+    Chat,
+    Responses,
+    Messages,
+}
+
+async fn check_write_cases(
+    protocol: WriteProtocol,
+    cases: &[&str],
+    turns: impl Fn(&str) -> [String; 2],
+) {
+    use opencode_core::agent::AgentError;
+    use opencode_core::provider::ProviderError;
+    use opencode_providers::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
+    use opencode_tools::write::WriteTool;
+
+    for &case in cases {
+        let confirmed = case == "confirmed";
+        let work = TempDir::new().expect("workspace");
+        let root = canonical_workspace_root(work.path());
+        let state = TempDir::new().expect("state");
+        let store = SqliteRepository::open(state.path().join("test.db")).expect("database");
         let cassette = state.path().join("turns.jsonl");
-        std::fs::write(&cassette, turns.join("\n")).expect("local responses");
+        std::fs::write(&cassette, turns(case).join("\n")).expect("local responses");
         let server = MockCassetteServer::start(cassette).await;
-        let provider = Arc::new(OpenAiCompatProvider::new(OpenAiCompatConfig {
-            base_url: server.base_url().into(),
-            api_key: API_KEY.into(),
-        }));
+        let (model, provider): (ModelSpec, Arc<dyn Provider>) = match protocol {
+            WriteProtocol::Messages => (
+                shipped_model(),
+                Arc::new(AnthropicProvider::new(AnthropicConfig::new(
+                    server.base_url(),
+                    API_KEY,
+                ))),
+            ),
+            WriteProtocol::Chat | WriteProtocol::Responses => {
+                let endpoint = if matches!(protocol, WriteProtocol::Responses) {
+                    "/responses"
+                } else {
+                    ""
+                };
+                let model = ModelSpec {
+                    id: "test/chat".into(),
+                    provider: "openai_compat".into(),
+                    supports_tools: Some(true),
+                    supports_thinking: false,
+                    supports_caching: false,
+                    ..shipped_model()
+                };
+                let provider = OpenAiCompatProvider::new(OpenAiCompatConfig {
+                    base_url: format!("{}{endpoint}", server.base_url()),
+                    api_key: API_KEY.into(),
+                });
+                (model, Arc::new(provider))
+            }
+        };
+        let session = store
+            .create_session(
+                &NewSession::new(normalize_path(&root), &model.id).with_mode(AgentMode::Build),
+            )
+            .expect("session");
         let events = EventBus::new(128);
         let mut rx = events.subscribe();
         let permissions = PermissionEngine::new(events.clone(), [], PermissionMode::AutoApprove)
@@ -1535,6 +1672,12 @@ async fn chat_write_requires_one_complete_choice_before_dispatch_or_follow_up() 
                 result,
                 Err(AgentError::Provider(ProviderError::Stream { .. }))
             ));
+            if matches!(protocol, WriteProtocol::Responses) {
+                assert!(!history.iter().flat_map(|m| &m.parts).any(|part| matches!(
+                    part,
+                    MessagePart::ToolCall { .. } | MessagePart::ProviderReplay(_)
+                )));
+            }
             assert!(!path.try_exists().expect("stat"), "{case}");
         }
         server.shutdown().await;

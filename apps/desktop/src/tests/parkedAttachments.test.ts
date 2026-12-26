@@ -1,0 +1,141 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { session, SESSION_ID, SESSION_ID_2 } from './fixtures';
+import {
+  afterExternalEdit, currentParkedFiles, reconcileAttachments, stillSaved, type ParkedFiles,
+} from '../lib/parkedAttachments';
+import { saveDrafts, DRAFTS_STORAGE_KEY, draftStorageKey } from '../lib/drafts';
+import { SESSION_STATE_STORAGE_KEY } from '../lib/sessionState';
+import { saveMarks } from '../lib/attachmentMentions';
+import type { PendingAttachment, PendingImage } from '../lib/attachments';
+
+type State = Parameters<typeof currentParkedFiles>[0];
+const a = session(), b = session({ id: SESSION_ID_2 });
+const note = 'Look @猫.png';
+function image(): PendingImage {
+  return { id: 'item1', media_type: 'image/png', name: '猫 📷.png', size: 8, data: 'iVBORw0KGgo=',
+    previewUrl: 'data:image/png;base64,iVBORw0KGgo=', mentions: [{ label: '猫.png', start: 5 }] };
+}
+const context: PendingAttachment = {
+  id: 'item2', media_type: 'text/plain', name: 'résumé.txt', size: 4, data: 'text',
+};
+function display(row = a, change: Partial<State> = {}): State {
+  return {
+    board: { workspacePath: 'C:/Demo', activeSession: row, activeSessionId: row.id, sessions: [a, b] },
+    pendingDelete: null, sessionUi: { archived: [], hidden: [] }, pendingSessionId: null,
+    phase: 'ready', draft: row === a ? note : '', pendingAttachments: [], attachmentRead: null,
+    historyCursor: null, historyDraft: '', sendingTurnId: null, shellMode: false,
+    setupReconfigure: false, rejected: [], parkedAttachments: [], ...change,
+  };
+}
+const source = (change: Partial<State> = {}) =>
+  display(a, { pendingAttachments: [image(), context], pendingSessionId: b.id, ...change });
+const saved = (id: string) => id === SESSION_ID ? note : '';
+const switchTo = (from = source(), to = display(b)) => reconcileAttachments(from, to, saved, new Map());
+const back = (rows: readonly ParkedFiles[]) => display(a, { parkedAttachments: rows });
+beforeEach(() => {
+  localStorage.clear();
+  saveDrafts({ [draftStorageKey(a.id)]: note });
+});
+afterEach(() => { vi.restoreAllMocks(); localStorage.clear(); });
+
+it('retains only the ordered, immutable files and intact marks for the same Windows root', () => {
+  const put = vi.spyOn(Storage.prototype, 'setItem');
+  const file = image();
+  const rows = switchTo(source({ pendingAttachments: [context, file] }));
+  expect(rows).toHaveLength(1);
+  const original = rows[0];
+  expect(original.files).toEqual([context, file]);
+  expect(original.bytes).toBe(12);
+  expect(stillSaved(original)).toBe(true);
+  expect(currentParkedFiles(display(b, { parkedAttachments: rows }))).toBeUndefined();
+  expect(currentParkedFiles(back(rows))).toBe(original);
+  file.name = 'replacement.png';
+  file.mentions![0].start = 0;
+  expect(original.files[1]).toEqual(image());
+  expect(put).not.toHaveBeenCalled();
+  expect(JSON.stringify(localStorage)).not.toMatch(/iVBOR|猫 📷|résumé/);
+});
+
+it('links only existing marks to the actual draft during history navigation, never a recalled prompt', () => {
+  const file = image();
+  const marks = saveMarks([file]);
+  delete file.mentions;
+  const rows = reconcileAttachments(
+    source({ draft: 'old prompt', historyCursor: 0, historyDraft: note, pendingAttachments: [file] }),
+    display(b), saved, marks);
+  expect(rows[0].draft).toBe(note);
+  expect(rows[0].files[0]).toEqual(image());
+  expect(switchTo(source({ pendingAttachments: [file] }))[0].files[0].mentions).toBeUndefined();
+  expect(currentParkedFiles({ ...back(rows), historyCursor: 0, historyDraft: note })).toBeUndefined();
+});
+
+it('refuses unstaged payloads, stale owners, ambiguous sessions and pending or failed sends', () => {
+  const image1 = image();
+  for (const file of [{ ...image1, data: 'altered' }, { ...image1, previewUrl: 'https://invalid.test' },
+    { ...image1, size: 1 }, { ...image1, name: 'a/b.png' }, { ...image1, name: 'x\u202e.png' },
+    { ...context, size: 42 }, { ...context, name: 'a/b.txt' }]) {
+    expect(switchTo(source({ pendingAttachments: [file] }))).toEqual([]);
+  }
+  expect(switchTo(source({ pendingAttachments: [image1, image()] }))).toEqual([]);
+  for (const change of [
+    { setupReconfigure: true }, { attachmentRead: Symbol() }, { sendingTurnId: 'turn' },
+    { shellMode: true }, { pendingSessionId: null }, { retainedSubmission: {} }, { phase: 'loading' },
+    { rejected: [{ activeSessionId: a.id }] }, { sessionUi: { hidden: [a.id], archived: [] } },
+    { board: { ...source().board, sessions: [a, b, a] } },
+    { board: { ...source().board, activeSession: session({ parent_id: b.id }) } },
+    { board: { ...source().board, activeSession: null } },
+    { draft: '/secret name' }, { draft: 'unsaved text' },
+  ]) expect(switchTo(source(change))).toEqual([]);
+});
+
+it('retires recovery after edit, new file, workspace change, replacement, hide, archive and deletion', () => {
+  const rows = switchTo();
+  const here = back(rows);
+  for (const change of [
+    { draft: 'changed' }, { pendingAttachments: [image()] }, { pendingDelete: { hiddenIds: [a.id] } },
+    { sessionUi: { archived: [a.id], hidden: [] } }, { sessionUi: { archived: [], hidden: [a.id] } },
+    { board: { ...here.board, sessions: [b] } }, { board: { ...here.board, workspacePath: '/work/demo' } },
+    { board: { ...here.board, activeSession: session({ created_at: a.created_at + 1 }) } },
+    { board: { ...here.board, sessions: [session({ parent_id: b.id }), b] } },
+    { rejected: [{ activeSessionId: a.id }] },
+  ]) {
+    const next = { ...here, ...change };
+    expect(currentParkedFiles(next)).toBeUndefined();
+    expect(switchTo(here, next)).toEqual([]);
+  }
+  expect(reconcileAttachments(here, here, () => '', new Map())).toEqual([]);
+});
+
+it('observes intervening external edits even if a later write brought the original draft back', () => {
+  const rows = switchTo();
+  const change = (key: string, value: unknown) => new StorageEvent('storage', { key, newValue: JSON.stringify(value) });
+  expect(afterExternalEdit(rows, change('other', {}))).toBe(rows);
+  expect(afterExternalEdit(rows, change(DRAFTS_STORAGE_KEY, {
+    version: 1, drafts: { [draftStorageKey(a.id)]: note },
+  }))).toBe(rows);
+  expect(afterExternalEdit(rows, change(DRAFTS_STORAGE_KEY, {
+    version: 1, drafts: { [draftStorageKey(a.id)]: 'changed' },
+  }))).toEqual([]);
+  expect(afterExternalEdit(rows, change(SESSION_STATE_STORAGE_KEY, { hidden: [a.id] }))).toEqual([]);
+  expect(afterExternalEdit(rows, new StorageEvent('storage'))).toEqual([]);
+  localStorage.setItem(DRAFTS_STORAGE_KEY, 'invalid');
+  expect(stillSaved(rows[0])).toBe(false);
+});
+
+it('bounds the list by both chat count and aggregate bytes without splitting or swapping files', () => {
+  const chats = Array.from({ length: 9 }, (_, i) =>
+    session({ id: String(i) + '4444444-4444-4444-8444-444444444444' }));
+  const state = (index: number) => display(chats[index], {
+    board: { ...display().board, sessions: chats, activeSessionId: chats[index].id, activeSession: chats[index] },
+  });
+  let rows: readonly ParkedFiles[] = [];
+  for (let i = 0; i < 8; i++) {
+    const prev = { ...state(i), pendingSessionId: chats[i + 1].id, pendingAttachments: [image(), context] };
+    rows = switchTo(prev, { ...state(i + 1), parkedAttachments: rows });
+  }
+  expect(rows.map(row => row.session)).toEqual(chats.slice(2, 8).reverse().map(chat => chat.id));
+  const large = rows.map(row => ({ ...row, bytes: 12 * 1024 * 1024 }));
+  const full = { ...state(8), parkedAttachments: large };
+  expect(switchTo(full, full)).toEqual([large[0]]);
+});

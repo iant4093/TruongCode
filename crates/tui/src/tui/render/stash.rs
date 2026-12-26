@@ -38,8 +38,12 @@ fn body(area: Rect, panel: &Panel, theme: &Theme) -> Option<Vec<Line<'static>>> 
                 (" ", Style::new().fg(theme.text))
             };
             let age = format_session_age(row.created, now);
+            let count = crate::tui::state::stash::line_badge(&row.text);
             lines.push(Line::styled(
-                truncate_display(&format!("{marker} {age}  {}", sample(row, width)), width),
+                truncate_display(
+                    &format!("{marker} {age}{count}  {}", sample(row, width)),
+                    width,
+                ),
                 style,
             ));
         }

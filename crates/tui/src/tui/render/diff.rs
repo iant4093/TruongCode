@@ -6,6 +6,7 @@ use super::{
 };
 use crate::tui::{
     display::DiffLayout,
+    keymap::Keymap,
     state::diff::{
         files::{Filter, Painted},
         wrap, File, Kind, Menu, Row,
@@ -410,6 +411,74 @@ fn body(
     lines
 }
 
+fn custom_help(
+    frame: &mut Frame,
+    inner: Rect,
+    theme: &Theme,
+    menu: &Menu,
+    keys: &Keymap,
+    git: bool,
+) {
+    let rows = keys.review_rows();
+    let count = rows.len();
+    let pos = menu.help_row.min(count.saturating_sub(1));
+    let width = usize::from(inner.width);
+    let height = usize::from(inner.height);
+    let title = if git { "Git changes" } else { "Chat changes" };
+    let heading = if width >= 48 {
+        format!(
+            "{title} · keyboard shortcuts · {} of {count} · ↑↓ select",
+            pos + 1
+        )
+    } else {
+        format!("Keys · {} of {count} · ↑↓", pos + 1)
+    };
+    let mut content = vec![Line::styled(
+        truncate_display(&heading, width),
+        Style::new().fg(theme.accent).bold(),
+    )];
+    let details = if height >= 9 { 2 } else { 0 };
+    let visible = height.saturating_sub(details + 2).max(1);
+    let start = super::visible_window(pos, count, visible);
+    for (i, (name, key)) in rows.into_iter().enumerate().skip(start).take(visible) {
+        let focus = pos == i;
+        let prefix = if focus { "› " } else { "  " };
+        let label = if width >= 48 {
+            format!("{prefix}{name:<21} {key}")
+        } else {
+            format!("{prefix}{name} · {key}")
+        };
+        content.push(Line::styled(
+            truncate_display(&label, width),
+            if focus {
+                Style::new().fg(theme.accent_soft).bold()
+            } else {
+                theme.base()
+            },
+        ));
+    }
+    if details > 0 {
+        content.push(Line::styled(
+            truncate_display(
+                "/ Files · Shift+F Find · B Base · ←→ Pan · Alt+PgUp/PgDn Chat",
+                width,
+            ),
+            theme.muted_style(),
+        ));
+        let instructions = if git {
+            "M Menu · A Draft · hidden lines cannot be marked"
+        } else {
+            "M Menu · hidden lines cannot be marked"
+        };
+        content.push(Line::styled(
+            truncate_display(instructions, width),
+            theme.muted_style(),
+        ));
+    }
+    content.push(Line::styled("Esc Back · F7 Hide", theme.muted_style()));
+    frame.render_widget(Paragraph::new(content), inner);
+}
+
 fn help(frame: &mut Frame, inner: Rect, theme: &Theme, git: bool) {
     let lines = [
         if git {
@@ -697,6 +766,7 @@ pub(super) fn draw(
     menu: &Menu,
     theme: &Theme,
     idle: bool,
+    keys: &Keymap,
 ) -> Painted {
     let mut painted = Painted::default();
     frame.render_widget(Clear, area);
@@ -751,7 +821,11 @@ pub(super) fn draw(
         return painted;
     }
     if menu.help {
-        help(frame, inner, theme, git);
+        if keys.custom_review_keys() {
+            custom_help(frame, inner, theme, menu, keys, git);
+        } else {
+            help(frame, inner, theme, git);
+        }
         return painted;
     }
     if git && (menu.pending.is_some() || menu.loading.is_some()) {
@@ -923,7 +997,13 @@ pub(super) fn draw(
         frame.render_widget(Paragraph::new(content), inner);
         return painted;
     }
-    let hint = if area.width < frame.area().width {
+    let hint = if keys.custom_review_keys() {
+        if width < 44 {
+            "Esc Back · F1 Keys"
+        } else {
+            "Esc Back · F1 Keys · / Files · Shift+F Find · M Menu"
+        }
+    } else if area.width < frame.area().width {
         "Esc ? / Find F Text w Wrap s One/all d Source B Base v View m Review f Full"
     } else if super::review_chat::available(frame.area()) {
         "/ Find  Shift+F Text  n p File  [ ] Hunk  s One/all  d Source  B Base  v View w Wrap m Review f Chat ? Esc"

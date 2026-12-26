@@ -110,14 +110,17 @@ impl Stroke {
             }
         } else {
             match code {
-                KeyCode::Char(_) if !(mods - Mods::SHIFT).intersects(Mods::CONTROL | Mods::ALT) => {
+                // A physical key can be valid in a loaded diff but never
+                // in a prompt. Keep draft, filter, find, menu and base keys
+                // out of the review keymap as well.
+                KeyCode::Char('a' | 'g' | '/') if mods.is_empty() => return None,
+                KeyCode::Char('a' | 'b' | 'd' | 'f' | 'm' | '?' | '/') if mods == Mods::SHIFT => {
                     return None
                 }
+                KeyCode::Char('b') if mods == Mods::CONTROL => {}
                 KeyCode::Enter if !matches!(mods, Mods::SHIFT | Mods::CONTROL | Mods::ALT) => {
                     return None
                 }
-                // Up and Down are context-dependent history and activity keys.
-                KeyCode::Up | KeyCode::Down if mods.is_empty() => return None,
                 // Interruption, flow control, paste, suspend and the command
                 // menu must never turn into a configurable action.
                 KeyCode::Char('j') if mods == Mods::CONTROL => {}
@@ -154,6 +157,29 @@ impl Stroke {
     // Permit plain editing keys only within the editor. They must never
     // switch chats, move focus out of the prompt or become a prefix.
     pub(super) fn accepted_by(self, action: Action) -> bool {
+        if action.review() {
+            if self.leader {
+                return false;
+            }
+            return match self.code {
+                KeyCode::Enter
+                | KeyCode::F(7)
+                | KeyCode::Backspace
+                | KeyCode::Delete
+                | KeyCode::Tab => false,
+                KeyCode::Char('j') => self.mods != Mods::CONTROL,
+                KeyCode::PageUp | KeyCode::PageDown => self.mods != Mods::ALT,
+                KeyCode::Left | KeyCode::Right => !self.mods.is_empty(),
+                _ => true,
+            };
+        }
+        if !self.leader
+            && (matches!(self.code, KeyCode::Char(_)) && (self.mods - Mods::SHIFT).is_empty()
+                || matches!(self.code, KeyCode::Up | KeyCode::Down) && self.mods.is_empty()
+                || self.code == KeyCode::Char('b') && self.mods == Mods::CONTROL)
+        {
+            return false;
+        }
         match self.code {
             KeyCode::Enter => action == Action::Newline,
             KeyCode::Char('j') if self.mods == Mods::CONTROL => action == Action::Newline,
@@ -192,6 +218,7 @@ impl Stroke {
             }
         }
         match self.code {
+            KeyCode::Char(c) if !self.leader && self.mods.is_empty() => label.push(c),
             KeyCode::Char(c) => label.push(c.to_ascii_uppercase()),
             KeyCode::F(n) => label.push_str(&format!("F{n}")),
             other => label.push_str(&format!("{other:?}")),

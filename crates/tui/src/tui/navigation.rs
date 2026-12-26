@@ -15,6 +15,10 @@ use uuid::Uuid;
 pub(super) struct SkillMenu {
     pub(super) ticket: Uuid,
     pub(super) pointer: super::app::skill_pointer::Pointer,
+    pub(super) focused: bool,
+    // Including the marker, ID and gap. Keep detail space stable when
+    // moving between filtered results without measuring every row on paint.
+    pub(super) widest: usize,
     keys: RandomState,
     owner: u64,
     rows: Vec<u64>,
@@ -85,6 +89,8 @@ impl SkillMenu {
         Self {
             ticket: Uuid::new_v4(),
             pointer: Default::default(),
+            focused: true,
+            widest: 0,
             owner: Self::owner(&keys, state),
             completion: SkillCompletion::current(state),
             keys,
@@ -94,6 +100,13 @@ impl SkillMenu {
 
     pub(super) fn filter(&self) -> Option<&str> {
         self.completion.as_ref().map(|c| c.filter.as_str())
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        // A delayed insert must not become valid again after navigating
+        // away and back to the same row or returning to the terminal.
+        self.ticket = Uuid::new_v4();
+        self.pointer.invalidate();
     }
 
     fn owner(keys: &RandomState, state: &AppState) -> u64 {
@@ -565,7 +578,13 @@ impl AppState {
         }
         let skill = matches!(self.overlay, Overlay::Skills { .. });
         if let Some(menu) = &mut self.skill_menu {
-            menu.pointer.invalidate();
+            menu.invalidate();
+            if skill {
+                if !menu.focused {
+                    return;
+                }
+                menu.widest = 0;
+            }
         }
         let query = match &mut self.overlay {
             Overlay::Navigation { query, .. } | Overlay::Skills { query, .. } => query,
@@ -619,6 +638,12 @@ impl AppState {
                     {
                         if id == query.trim().trim_start_matches('@') {
                             *selected = matches.len();
+                        }
+                        if let Some(menu) = &mut self.skill_menu {
+                            if !label.is_empty() {
+                                let cells = ratatui::text::Span::raw(label.as_str()).width();
+                                menu.widest = menu.widest.max(5 + id.len() + cells);
+                            }
                         }
                         matches.push(index);
                     }

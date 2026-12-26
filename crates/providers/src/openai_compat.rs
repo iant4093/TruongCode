@@ -1759,6 +1759,11 @@ impl ResponseState {
     }
 
     fn handle_event(&mut self, event_name: &str, payload: &str) {
+        let event_name = if self.responses.is_some() {
+            event_name.trim()
+        } else {
+            event_name
+        };
         let trimmed = payload.trim();
         if let Some(decoder) = self.interactions.as_mut() {
             match decoder.event(event_name, trimmed, &mut self.queue) {
@@ -1840,10 +1845,9 @@ impl ResponseState {
 
     fn decoded_event(&mut self, event_name: &str, value: &Value) {
         if let Some(decoder) = &mut self.responses {
-            if decoder.patches_enabled()
-                && event_name.starts_with("response.")
-                && value["type"] != event_name
-            {
+            // A named SSE event must agree with the JSON envelope before
+            // releasing any tool. WebSocket and data-only events have no name.
+            if event_name.starts_with("response.") && value["type"] != event_name {
                 self.queue
                     .extend(decoder.error_usage(value).into_iter().map(Ok));
                 self.fail_stream("Conflicting Responses stream event types.".into());
@@ -1946,12 +1950,9 @@ impl ResponseState {
     fn handle_choice(&mut self, choice: &serde_json::Map<String, Value>) {
         // A proxy may normalize a paused native answer to "tool_calls".
         // Keep text-only pauses compatible but never authorize a pending call.
-        self.paused |= ["finish_reason", "native_finish_reason"].iter().any(|key| {
-            choice
-                .get(*key)
-                .and_then(Value::as_str)
-                .is_some_and(|s| s.trim().eq_ignore_ascii_case("pause_turn"))
-        });
+        self.paused |= ["finish_reason", "native_finish_reason"]
+            .into_iter()
+            .any(|key| choice.get(key).is_some_and(is_pause));
         // Account for trailing usage even after a failure, but do not add
         // content or accept a new tool after a terminal marker.
         if let Some(delta) = choice.get("delta").and_then(Value::as_object) {
@@ -2522,6 +2523,12 @@ fn merge_identity(slot: &mut Option<String>, fragment: &str) {
             }
         }
     }
+}
+
+fn is_pause(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("pause_turn"))
 }
 
 fn value_as_u64(value: &Value) -> Option<u64> {
@@ -3543,6 +3550,7 @@ mod refusal_tests {
     #[test]
     fn responses_preserve_billing_but_never_release_calls_on_failed_terminal_events() {
         for (reason, expected) in [
+            ("pause_turn", None),
             ("model_context_window_exceeded", Some("length")),
             ("truncated", Some("length")),
             ("sensitive", Some("content_filter")),
@@ -3588,6 +3596,28 @@ mod refusal_tests {
                     },
                 );
             }
+        }
+    }
+
+    #[test]
+    fn conflicting_named_response_events_reject_a_complete_standard_function() {
+        let completed = json!({
+            "type":"response.completed",
+            "response":{"status":"completed","usage":{"input_tokens":12,"output_tokens":6},
+                "output":[{"type":"function_call","name":"edit","call_id":"c","arguments":"{}"}]}
+        });
+        for kind in [
+            " error ",
+            "response.failed",
+            "response.cancelled",
+            "response.incomplete",
+            "response.output_item.done",
+        ] {
+            let mut state = ResponseState::new(Box::pin(futures::stream::empty()), String::new());
+            state.responses = Some(responses_stream::Decoder::default());
+            state.private_errors = true;
+            state.handle_event(kind, &completed.to_string());
+            assert_interrupted(state, None);
         }
     }
 

@@ -1156,7 +1156,7 @@ impl Host {
                 .state
                 .skill_menu
                 .as_ref()
-                .is_some_and(|m| m.pointer.waiting())
+                .is_some_and(|m| m.focused && m.pointer.waiting())
             || self.state.history_barrier
             || self.state.picker_barrier
             || self.state.tabs.button_barrier
@@ -1216,6 +1216,10 @@ impl Host {
                     || super::sessions::literal_id(query) == Some(*id)
             }),
             Overlay::ToolOutput(menu) => menu.awaiting_copy_frame(),
+            Overlay::Stash {
+                deleting: false, ..
+            } => self.state.paged_draft_waiting(),
+            Overlay::SavedDrafts(panel) => !panel.visible && panel.pending.is_none(),
             Overlay::Excerpt(review)
                 if matches!(
                     review.phase,
@@ -1500,6 +1504,9 @@ impl Host {
                             }
                             if let Some(menu) = &mut self.state.skill_menu {
                                 menu.pointer.check_screen(terminal.size()?);
+                            }
+                            if matches!(self.state.overlay, Overlay::Stash { .. } | Overlay::SavedDrafts(_)) {
+                                self.state.check_draft_screen(terminal.size()?);
                             }
                             if let Overlay::Update(menu) = &mut self.state.overlay {
                                 menu.check_screen(terminal.size()?);
@@ -2228,6 +2235,22 @@ impl Host {
                     menu.focused = matches!(event, Event::FocusGained);
                 }
             }
+            if let Some(menu) = &mut self.state.skill_menu {
+                menu.invalidate();
+                if matches!(event, Event::FocusLost | Event::FocusGained) {
+                    menu.focused = matches!(event, Event::FocusGained);
+                }
+            }
+            if matches!(
+                self.state.overlay,
+                Overlay::Stash { .. } | Overlay::SavedDrafts(_)
+            ) {
+                self.state.interrupt_drafts(match event {
+                    Event::FocusLost => Some(false),
+                    Event::FocusGained => Some(true),
+                    _ => None,
+                });
+            }
             if let Some(link) = &mut self.state.tab_link {
                 link.screen = None;
             }
@@ -2325,9 +2348,6 @@ impl Host {
             }
             if let Overlay::Mcp(menu) = &mut self.state.overlay {
                 menu.disarm_help();
-            }
-            if let Some(menu) = &mut self.state.skill_menu {
-                menu.pointer.invalidate();
             }
             if let Some(menu) = &mut self.state.agent_menu {
                 menu.painted = false;
@@ -2535,6 +2555,16 @@ impl Host {
                     && matches!(key.code, crossterm::event::KeyCode::Char('r' | 'R'));
                 let local = self.state.session_id == Some(self.session_id)
                     && self.state.workspace_root == self.runtime.workspace_root;
+                if !local
+                    && self.state.prompt_available()
+                    && matches!(
+                        self.state.overlay,
+                        Overlay::Stash { .. } | Overlay::SavedDrafts(_)
+                    )
+                {
+                    self.state.close_overlay();
+                    return true;
+                }
                 if !local
                     && matches!(
                         self.state.overlay,
@@ -2916,9 +2946,6 @@ impl Host {
                 }
                 if let Overlay::Diff(menu) = &mut self.state.overlay {
                     menu.invalidate_files();
-                }
-                if let Overlay::SavedDrafts(panel) = &mut self.state.overlay {
-                    panel.disarm();
                 }
                 if let Overlay::McpPrompt(menu) = &mut self.state.overlay {
                     menu.visible = false;

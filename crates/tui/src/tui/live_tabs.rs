@@ -504,7 +504,7 @@ impl Host {
             if done || needs_input {
                 if let Some(position) = self.state.tabs.open.iter().position(|tab| tab.id == id) {
                     let number = position + 1;
-                    let action = self.state.shortcut_text(&self.state.view.tab_hint(number));
+                    let action = self.state.live_tab_key(number);
                     let message = if stopped {
                         "stopped"
                     } else if done {

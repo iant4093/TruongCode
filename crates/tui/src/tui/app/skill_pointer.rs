@@ -115,7 +115,7 @@ impl Host {
         {
             return false;
         }
-        let Some(menu) = self.state.skill_menu.as_ref() else {
+        let Some(menu) = self.state.skill_menu.as_ref().filter(|menu| menu.focused) else {
             return false;
         };
         let point = Position::new(mouse.column, mouse.row);
@@ -141,7 +141,7 @@ impl Host {
                 if let Overlay::Skills { selected, .. } = &mut self.state.overlay {
                     *selected = position;
                 }
-                menu.pointer.invalidate();
+                menu.invalidate();
             }
             ScrollUp => self.state.move_overlay_selection(-1),
             ScrollDown => self.state.move_overlay_selection(1),

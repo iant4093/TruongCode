@@ -5,6 +5,7 @@ pub(in crate::tui) mod saved;
 use super::{AppState, NoticeKind, Overlay, UserShell};
 use crate::cli::attachments::PendingFiles;
 use opencode_core::agent::UserAttachment;
+use ratatui::layout::Size;
 use std::{
     collections::VecDeque,
     fmt,
@@ -42,6 +43,28 @@ struct Draft {
 #[derive(Default)]
 pub(super) struct Stash {
     entries: VecDeque<Draft>,
+    paging: bool,
+    blurred: bool,
+    screen: Option<Size>,
+    painted: Option<MemoryRow>,
+}
+
+#[derive(PartialEq, Eq)]
+struct MemoryRow {
+    owner: uuid::Uuid,
+    epoch: u64,
+    position: usize,
+    id: uuid::Uuid,
+}
+
+// Count trailing blank lines too. Never display a later line, or scan
+// past a thousand breaks in a pasted draft just to draw its preview.
+pub(in crate::tui) fn line_badge(text: &str) -> String {
+    match text.matches('\n').take(1000).count() {
+        0 => String::new(),
+        1000 => " · 1000+ lines".into(),
+        n => format!(" · {} lines", n + 1),
+    }
 }
 
 impl fmt::Debug for Stash {
@@ -53,6 +76,90 @@ impl fmt::Debug for Stash {
 }
 
 impl AppState {
+    fn memory_row(&self) -> Option<MemoryRow> {
+        let Overlay::Stash {
+            selected,
+            deleting: false,
+        } = self.overlay
+        else {
+            return None;
+        };
+        Some(MemoryRow {
+            owner: self.session_id?,
+            epoch: self.transcript_epoch,
+            position: selected,
+            id: self.stash_id(selected)?,
+        })
+    }
+
+    pub(in crate::tui) fn paging_stash(&self) -> bool {
+        self.stash.paging
+            && matches!(
+                self.overlay,
+                Overlay::Stash {
+                    deleting: false,
+                    ..
+                }
+            )
+    }
+
+    pub(in crate::tui) fn paged_draft_waiting(&self) -> bool {
+        self.paging_stash()
+            && (self.stash.painted.is_none() || self.stash.painted != self.memory_row())
+    }
+
+    pub(in crate::tui) fn draft_picker_blurred(&self) -> bool {
+        self.stash.blurred
+            && matches!(
+                self.overlay,
+                Overlay::Stash { .. } | Overlay::SavedDrafts(_)
+            )
+    }
+
+    pub(in crate::tui) fn paint_drafts(&mut self, screen: Size, visible: bool) {
+        self.stash.painted = None;
+        self.stash.screen = None;
+        if self.draft_picker_blurred() || !self.stash_available() {
+            return;
+        }
+        if visible {
+            self.stash.painted = self.memory_row();
+            self.stash.screen = Some(screen);
+        } else if matches!(&self.overlay, Overlay::SavedDrafts(panel) if panel.visible) {
+            self.stash.screen = Some(screen);
+        }
+    }
+
+    pub(in crate::tui) fn check_draft_screen(&mut self, screen: Size) {
+        if self.stash.screen.is_some_and(|prior| prior != screen) {
+            self.interrupt_drafts(None);
+        }
+    }
+
+    pub(in crate::tui) fn interrupt_drafts(&mut self, focused: Option<bool>) {
+        if let Some(focused) = focused {
+            self.stash.blurred = !focused;
+        }
+        self.stash.painted = None;
+        self.stash.screen = None;
+        self.painted_delete = None;
+        if let Overlay::SavedDrafts(panel) = &mut self.overlay {
+            panel.disarm();
+        }
+    }
+
+    pub(in crate::tui) fn page_stash(&mut self, selected: usize) {
+        if self.stash_available() && self.stash_id(selected).is_some() {
+            self.stash.paging = true;
+            self.stash.painted = None;
+            self.painted_delete = None;
+            self.overlay = Overlay::Stash {
+                selected,
+                deleting: false,
+            };
+        }
+    }
+
     pub(super) fn stash_id(&self, index: usize) -> Option<uuid::Uuid> {
         Some(self.stash.entries.get(index)?.id)
     }
@@ -91,7 +198,8 @@ impl AppState {
             .filter(|ch| !ch.is_control())
             .take(120)
             .collect();
-        Some(format!("{age}{files}  {preview}"))
+        let lines = line_badge(&draft.text);
+        Some(format!("{age}{files}{lines}  {preview}"))
     }
 
     pub(in crate::tui) fn stash_stamp(&self) -> Stamp {
@@ -192,6 +300,10 @@ impl AppState {
             return;
         }
         // Even an empty terminal can open saved drafts from a prior launch.
+        self.stash.paging = false;
+        self.stash.painted = None;
+        self.stash.screen = None;
+        self.stash.blurred = false;
         self.painted_delete = None;
         self.overlay = Overlay::Stash {
             selected: 0,
@@ -289,6 +401,16 @@ mod tests {
         assert!(state.composer.is_empty());
         assert!(matches!(state.pending_files.iter().next(),
             Some(UserAttachment::Document(pdf)) if pdf.data == opencode_core::encode_base64(original)));
+    }
+
+    #[test]
+    fn stash_line_badges_count_empty_lines_without_exposing_later_text() {
+        assert_eq!(line_badge(""), "");
+        assert_eq!(line_badge("one"), "");
+        assert_eq!(line_badge("one\r\ntwo\n"), " · 3 lines");
+        assert_eq!(line_badge(&"\n".repeat(999)), " · 1000 lines");
+        assert_eq!(line_badge(&"\n".repeat(1000)), " · 1000+ lines");
+        assert_eq!(line_badge(&"\n".repeat(64 * 1024)), " · 1000+ lines");
     }
 
     #[test]

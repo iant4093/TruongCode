@@ -301,6 +301,7 @@ import {
 } from './lib/steerRecovery';
 import { PendingSteers } from './components/PendingSteers';
 import { UnsentMessages } from './components/UnsentMessages';
+import { ParkedAttachments } from './components/ParkedAttachments';
 import { SteerDelivery, type DeliveryAction, type QueueSteer } from './lib/queueSteer';
 import { GoalDialog, GoalIndicator, useGoalStatus } from './components/GoalDialog';
 import { goalIntent, goalTarget, sameGoalTarget, type GoalSession } from './lib/goal';
@@ -866,6 +867,9 @@ import {
   changedInputs, composerEmpty, hasUnsent, keepRejectedDraft, ownsRejectedDraft, rejectedDraft, recoveryFull, sameSubmission,
   type AttachmentRead, type RejectedDraft, type UnsentMessage,
 } from './lib/sendRecovery';
+import {
+  afterExternalEdit, currentParkedFiles, reconcileAttachments, stillSaved, type ParkedFiles,
+} from './lib/parkedAttachments';
 import type { WorkspaceContextRead } from './lib/workspaceContext';
 import { reviewMedia, stagedMedia } from './lib/inputMedia';
 import { recordingProofs } from './lib/recordings';
@@ -1085,7 +1089,8 @@ function restartChanged(prior: AppState, next: AppState): boolean {
     prior.composerOwner !== next.composerOwner || prior.preferences.activeTabId !== next.preferences.activeTabId ||
     prior.board.activeSession?.created_at !== next.board.activeSession?.created_at ||
     prior.historyDraft !== next.historyDraft || prior.sendingTurnId !== next.sendingTurnId ||
-    prior.rejected !== next.rejected || prior.sourceComments !== next.sourceComments ||
+    prior.rejected !== next.rejected || prior.parkedAttachments !== next.parkedAttachments ||
+    prior.sourceComments !== next.sourceComments ||
     prior.board.busy !== next.board.busy ||
     prior.board.streamingTurnId !== next.board.streamingTurnId ||
     before.length !== after.length || before.some((id, i) => after[i] !== id);
@@ -1170,6 +1175,8 @@ interface AppState {
    * rejects (mirroring the text draft).
    */
   pendingAttachments: PendingAttachment[];
+  /** Returning to a saved root can offer its unchanged files, never stage them automatically. */
+  parkedAttachments: readonly ParkedFiles[];
   attachmentRead: symbol | null;
   composerOwner: number;
   /** One native textarea per draft. A confirmed first send keeps its editor. */
@@ -1662,7 +1669,7 @@ function emptyKeepStateFor(state: AppState, drafts: DraftMap, queues: QueueStore
     hiddenIds: state.sessionUi.hidden,
     unreadIds: state.sessionUi.unread,
     mutedIds: state.sessionUi.muted,
-    draftSessionIds: draftSessionIdsFromDrafts(drafts),
+    draftSessionIds: [...draftSessionIdsFromDrafts(drafts), ...state.parkedAttachments.map(row => row.session)],
   };
 }
 
@@ -2146,6 +2153,7 @@ function initialAppState(): AppState {
     historyCursor: null,
     historyDraft: '',
     pendingAttachments: [],
+    parkedAttachments: [],
     attachmentRead: null,
     composerOwner: 0,
     composerEditor: 0,
@@ -2963,6 +2971,15 @@ export function App() {
         next.pendingAttachments.some((file) => file.mentions?.length)) {
       next = { ...next, pendingAttachments: plainAttachments(next.pendingAttachments) };
     }
+    if ((changedOwner && previous.pendingAttachments.length) || (next.parkedAttachments.length &&
+        (changedOwner || changedInputs(previous, next) || previous.historyCursor !== next.historyCursor ||
+          previous.historyDraft !== next.historyDraft || previous.sendingTurnId !== next.sendingTurnId ||
+          previous.retainedSubmission !== next.retainedSubmission || previous.rejected !== next.rejected ||
+          previous.pendingDelete !== next.pendingDelete || previous.sessionUi !== next.sessionUi ||
+          previous.board.sessions !== next.board.sessions || previous.board.activeSession !== next.board.activeSession))) {
+      const parkedAttachments = reconcileAttachments(previous, next, draftForSession, historyMarks.current);
+      if (parkedAttachments !== next.parkedAttachments) next = { ...next, parkedAttachments };
+    }
     if (next.historyCursor === null) {
       recallRows.current = null;
       historyMarks.current.clear();
@@ -3298,9 +3315,8 @@ export function App() {
     [currentKeymap],
   );
 
-  // T34: staged attachments belong to the thread they were attached to and live in
-  // memory only. Switching sessions/tabs clears them so an image staged for
-  // one thread can never be sent into another; a reload loses them by design.
+  // Switching chats clears the live tray. Only an explicit action in the
+  // original, unchanged draft can bring files back within this window.
   const attachFileRef = useRef<(() => Promise<void>) | null>(null);
   const attachReferenceRef = useRef<((anchor: HTMLElement | null) => boolean) | null>(null);
 
@@ -9111,6 +9127,25 @@ export function App() {
     persistDraftForSession(failed.activeSessionId, failed.draft);
     update(s => restoreDraft(s, failed));
     return true;
+  }
+
+  function resolveAttachments(row: ParkedFiles, restore: boolean) {
+    const cur = ref.current;
+    const field = composeInput.target.current?.field;
+    if (!ownsPrimaryPrompt() || cur.board.busy || cur.fast || editingQuoteComment(cur.quotes) ||
+        streamDocumentHidden() || !document.hasFocus() || getContextMenuRequest() ||
+        !field?.isConnected || field.disabled || field.readOnly || field.dataset.composing ||
+        field.closest('[hidden], [inert], [aria-hidden="true"]') || field.value !== row.draft ||
+        currentParkedFiles(cur) !== row) return;
+    const valid = draftForSession(row.session) === row.draft && stillSaved(row);
+    update(s => ({
+      ...s, parkedAttachments: s.parkedAttachments.filter(item => item !== row),
+      pendingAttachments: restore && valid ? [...row.files] : s.pendingAttachments,
+    }));
+    // The text didn't change. Return to this exact field without moving
+    // its caret to the end or scheduling focus into a later dialog.
+    field.focus({ preventScroll: true });
+    if (restore && !valid) pushToast('warning', 'The saved draft changed. Add the attachments again.');
   }
 
   function rejectSubmission(
@@ -20130,6 +20165,7 @@ export function App() {
       state.pendingSessionId,
       state.preferences.openTabs,
       state.sessionUi,
+      state.parkedAttachments,
       queues,
       draftsRevision,
     ],
@@ -20599,6 +20635,10 @@ export function App() {
   const sectionsBlocked = !!sectionActionBlocked(state) || !!state.tabSectionDialog;
   useEffect(() => {
     const receive = (event: StorageEvent) => {
+      if (ref.current.parkedAttachments.length) update(s => {
+        const parkedAttachments = afterExternalEdit(s.parkedAttachments, event);
+        return parkedAttachments === s.parkedAttachments ? s : { ...s, parkedAttachments };
+      });
       if (event.key === null || event.key === SESSION_STATE_STORAGE_KEY) {
         unseenCompletion.current = null;
         homeReadRevision.current++;
@@ -22716,6 +22756,8 @@ export function App() {
   const recoveries = useMemo(() => state.rejected.filter(row => ownsRejectedDraft(state, row)),
     [state.rejected, board.workspacePath, board.activeSessionId, board.activeSession?.created_at, state.composerOwner]);
   const recoveryAtLimit = !board.busy && recoveryFull(state.rejected, state);
+  const parkedFiles = primaryAvailable && !board.busy && !state.fast && !editingQuoteComment(state.quotes)
+    ? currentParkedFiles(state) : undefined;
   const directPending = withdrawalTarget && !state.navigating && !state.workspaceBusy
     ? withdrawals.filter((row) => row.kind === 'direct' && sameSteerTurn(withdrawalTarget, row.entry.target)) : [];
   const directReviews = state.shellMode || workerParent || state.workspaceBusy || state.navigating ||
@@ -22908,6 +22950,14 @@ export function App() {
                   }}
                 />
               )}
+            {parkedFiles && (
+              <ParkedAttachments
+                key={JSON.stringify([state.composerOwner, state.preferences.activeTabId,
+                  state.composerRevision, state.selectionRevision])}
+                count={parkedFiles.files.length}
+                resolve={restore => resolveAttachments(parkedFiles, restore)}
+              />
+            )}
             {queueActions && (
               <QueuedFollowUps
                 key={queueOwner}

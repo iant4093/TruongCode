@@ -3,10 +3,12 @@
 //! mode. Invalid replacements do not displace a working keymap.
 mod actions;
 mod bindings;
+mod diff;
 #[cfg(test)]
 mod edit_tests;
 pub(super) mod editor;
 mod help;
+mod hints;
 mod profile;
 #[cfg(test)]
 mod profile_tests;
@@ -27,7 +29,7 @@ const MAX_BYTES: u64 = 16 * 1024;
 macro_rules! actions {
     ($($action:ident => ($id:literal,$name:literal,$defaults:literal)),+ $(,)?) => {
         #[derive(Copy,Clone,Debug,PartialEq,Eq)]
-        enum Action { $($action),+ }
+        pub(super) enum Action { $($action),+ }
         impl Action {
             const ALL:&'static [Self]=&[$(Self::$action),+];
             fn id(self)->&'static str {match self {$(Self::$action => $id),+}}
@@ -134,6 +136,27 @@ actions! {
     Todos => ("todos.list","Show tasks","none"),
     Highlights => ("highlights.list","Show highlights","none"),
     Lineage => ("session.lineage","Browse session family","none"),
+    DiffClose => ("diff.close","Diff · Close","q"),
+    DiffDown => ("diff.down","Diff · Move down","j,down"),
+    DiffUp => ("diff.up","Diff · Move up","k,up"),
+    DiffPageDown => ("diff.page.down","Diff · Page down","pagedown,ctrl+f"),
+    DiffPageUp => ("diff.page.up","Diff · Page up","pageup,ctrl+b"),
+    DiffHalfDown => ("diff.half_page.down","Diff · Half page down","ctrl+d"),
+    DiffHalfUp => ("diff.half_page.up","Diff · Half page up","ctrl+u"),
+    DiffFirst => ("diff.first","Diff · First row","home"),
+    DiffLast => ("diff.last","Diff · Last row","shift+g,end"),
+    DiffNextHunk => ("diff.next_hunk","Diff · Next hunk","]"),
+    DiffPrevHunk => ("diff.previous_hunk","Diff · Previous hunk","["),
+    DiffNextFile => ("diff.next_file","Diff · Next file","n,alt+down"),
+    DiffPrevFile => ("diff.previous_file","Diff · Previous file","p,alt+up"),
+    DiffTree => ("diff.toggle_file_tree","Diff · Toggle file tree","b"),
+    DiffSingle => ("diff.single_patch","Diff · One file or all files","s"),
+    DiffChoose => ("diff.switch_source","Diff · Choose source","d"),
+    DiffView => ("diff.toggle_view","Diff · Split or unified","v"),
+    DiffFull => ("diff.toggle_fullscreen","Diff · Toggle chat pane","f"),
+    DiffMark => ("diff.mark_reviewed","Diff · Mark reviewed","m"),
+    DiffWrap => ("diff.toggle_wrap","Diff · Wrap long lines","w"),
+    DiffHelp => ("diff.help","Diff · Show keyboard help","?"),
     MoveLeft => ("input.move.left","Move left","left"),
     MoveRight => ("input.move.right","Move right","right"),
     MoveUp => ("input.move.up","Move up in draft","none"),
@@ -255,16 +278,20 @@ impl Keymap {
     }
 
     fn bound(&self, stroke: Stroke) -> Option<Action> {
+        self.bound_in(stroke, false)
+    }
+
+    fn bound_in(&self, stroke: Stroke, review: bool) -> Option<Action> {
         self.0
             .iter()
-            .find(|b| b.keys.iter().any(|key| key.matches(stroke)))
+            .find(|b| b.action.review() == review && b.keys.iter().any(|key| key.matches(stroke)))
             .map(|b| b.action)
     }
 
     fn replaced(&self, stroke: Stroke) -> bool {
         self.0
             .iter()
-            .any(|b| b.previous.iter().any(|key| key.matches(stroke)))
+            .any(|b| !b.action.review() && b.previous.iter().any(|key| key.matches(stroke)))
     }
 
     pub(super) fn editor_key(&self, key: KeyEvent, leader: bool) -> bool {
@@ -330,9 +357,10 @@ impl<'de> Deserialize<'de> for Keymap {
                             // modes always retain their leader help chord.
                             key.reserved()
                                 || map.0.iter().any(|b| {
-                                    (b.action == Action::Leader
-                                        || action == Action::Leader
-                                        || b.action.editor() == action.editor())
+                                    b.action.review() == action.review()
+                                        && (b.action == Action::Leader
+                                            || action == Action::Leader
+                                            || b.action.editor() == action.editor())
                                         && b.keys
                                             .iter()
                                             .any(|other| other.matches(*key) || key.matches(*other))

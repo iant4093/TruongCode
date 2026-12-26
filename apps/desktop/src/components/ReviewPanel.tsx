@@ -90,6 +90,7 @@ import {
   FilePen,
   FilePlus,
   FileText,
+  FolderTree,
   GitBranch,
   Maximize2,
   MessageSquare,
@@ -112,6 +113,7 @@ import {
   pickReviewPatchPath,
   prepareReviewExport,
   reviewChanges,
+  type ReviewFile,
   type ReviewFileStatus,
   type ReviewSource,
   type SessionReview,
@@ -189,6 +191,8 @@ import {
 import { useReviewDraftUndo, type ReviewComposerState } from '../lib/reviewDraftUndo';
 import { indexReviewRanges } from '../lib/reviewRanges';
 import { ReviewDraftTray } from './ReviewDraftTray';
+import { ReviewFolders, revealReviewTarget, type FolderFile } from './ReviewFolders';
+import { folderOrder } from '../lib/reviewFolders';
 import { forgetDraft, MAX_REVIEW_DRAFTS, useReviewDraftMemory, type ReviewDraftMemory } from '../lib/reviewDrafts';
 import { registerCommentPane } from '../lib/reviewSelectionComment';
 import { savedReviewTarget, useReviewCommentStorage } from '../lib/reviewCommentStorage';
@@ -490,12 +494,14 @@ export function ReviewPanel({
   const listRef = useRef<HTMLDivElement | null>(null);
   const pathInput = useRef<HTMLInputElement | null>(null);
   const [pathQuery, setPathQuery] = useState('');
+  const [folders, setFolders] = useState(false);
   const composingPath = useRef(false);
   const [pathComposition, setPathComposition] = useState<string | null>(null);
   useLayoutEffect(() => {
     composingPath.current = false;
     setPathQuery('');
     setPathComposition(null);
+    setFolders(false);
   }, [open, owner, source, base, fileRequest]);
   useLayoutEffect(() => {
     setComposer(null);
@@ -789,11 +795,18 @@ export function ReviewPanel({
 
   const files = review?.files ?? [];
   const flat = useMemo(() => flattenReviewFiles(files), [files]);
+  const incomplete = review?.totals.truncated || (review?.totals.files ?? 0) > flat.length ||
+    flat.some(file => file.truncated);
   const indices = useMemo(() => firstFileIndices(flat), [flat]);
   const activeIndex = selectedPath === null ? -1 : indices.get(selectedPath) ?? -1;
   const selected = flat[activeIndex] ?? null;
-  const paths = useMemo(() => reviewPaths(flat, selected, pathQuery), [flat, selected, pathQuery]);
-  const groups = useMemo(() => groupReviewFiles(paths.files), [paths.files]);
+  // The presentation order affects local browsing only. Search, export,
+  // comments and approvals keep the original loaded review and its order.
+  const ordered = useMemo(() => fileRequest ? null : folderOrder(flat), [flat, fileRequest]);
+  const byFolder = !!ordered && folders;
+  const browseFiles = byFolder ? ordered : flat;
+  const paths = useMemo(() => reviewPaths(browseFiles, selected, pathQuery), [browseFiles, selected, pathQuery]);
+  const groups = useMemo(() => byFolder ? [] : groupReviewFiles(paths.files), [byFolder, paths.files]);
   const inList = paths.index >= 0;
   const showFilter = !fileRequest && (flat.length > 1 || !!pathQuery);
   const fileTarget = useMemo(() => selected && navigation && workspace === navigation.workspace
@@ -1549,7 +1562,7 @@ export function ReviewPanel({
   // ancestors (including the sliding panel) while its entrance transform is
   // still running, nudging the whole workbench sideways at narrow widths.
   useEffect(() => {
-    if (!open) return;
+    if (!open || byFolder) return;
     const list = listRef.current;
     if (!inList) {
       if (list) list.scrollTop = 0;
@@ -1564,7 +1577,7 @@ export function ReviewPanel({
     } else if (rowRect.bottom > listRect.bottom) {
       list.scrollTop += rowRect.bottom - listRect.bottom;
     }
-  }, [open, activeIndex, paths.files, inList]);
+  }, [open, activeIndex, paths.files, inList, byFolder]);
 
   const refresh = useCallback(() => {
     setReloadKey((value) => value + 1);
@@ -1939,7 +1952,7 @@ export function ReviewPanel({
     if (target?.closest('.review-state-error')) return;
     // T77: arrow/Home/End/Enter inside the comment thread/composer are ordinary
     // control navigation, never changed-file selection.
-    if (target?.closest('[data-review-comment-ui], [data-review-overview]')) return;
+    if (target?.closest('[data-review-comment-ui], [data-review-overview], [data-review-folders]')) return;
     if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
     if (!paths.files.length || pinnedComment || target?.closest('.review-path-tools')) return;
     if (target === diffRef.current && !paneKeysEnabled) return;
@@ -2474,6 +2487,76 @@ export function ReviewPanel({
     </>
   );
 
+  function renderFileRow(file: ReviewFile, tree?: FolderFile) {
+    const index = indices.get(file.path) ?? -1;
+    const count = fileCommentCounts.get(file.path) ?? 0;
+    const mention = prepareMention && mentionReady && file.status !== 'deleted';
+    const active = file.path === selectedPath;
+    return (
+      <button
+        key={tree ? 'file:' + file.path : file.path}
+        id={`review-file-${index}`}
+        type="button"
+        role="option"
+        aria-selected={active}
+        aria-disabled={(pinnedComment && !active) || undefined}
+        data-review-index={index}
+        data-review-path={file.path}
+        className={`review-row${active ? ' is-active' : ''}`}
+        tabIndex={-1}
+        title={file.old_path ? `${file.old_path} → ${file.path}` : file.path}
+        onPointerDown={mention ? (event) => mentions.start(event, file.path) : undefined}
+        onKeyDown={mention ? (event) => { mentions.key(event, file.path); } : undefined}
+        onContextMenu={mention ? (event) => {
+          const item = mentions.item(event.currentTarget, file.path);
+          if (!item) return;
+          event.preventDefault();
+          event.stopPropagation();
+          showContextMenu({
+            x: event.clientX, y: event.clientY, anchor: listRef.current,
+            label: 'Changed file actions', header: { title: file.path },
+            sections: [{ id: 'prompt', items: [item] }],
+          });
+        } : undefined}
+        onClick={() => chooseFile(file.path)}
+        {...tree?.props}
+        aria-label={tree ? [reviewStatusLabel(file.status), file.path, file.old_path && 'from ' + file.old_path,
+          '+' + file.additions, '−' + file.deletions,
+          count && reviewCommentCountLabel(count)].filter(Boolean).join(', ') : undefined}
+      >
+        <span
+          className={`review-mark review-mark-${file.status}`}
+          aria-hidden="true"
+        >
+          {STATUS_MARK[file.status]}
+        </span>
+        <span className="review-row-path mono">
+          {tree?.label ?? file.path}
+          {(tree || paths.active) && file.old_path &&
+            <span className="review-path-prior muted">from {file.old_path}</span>}
+        </span>
+        {count > 0 && (
+          <span
+            className="review-row-comment-count tabular"
+            title={`${reviewCommentCountLabel(
+              fileCommentCounts.get(file.path) ?? 0,
+            )} on this file`}
+            data-review-file-comment-count={fileCommentCounts.get(file.path)}
+          >
+            <MessageSquare size={10} aria-hidden="true" />
+            <span aria-hidden="true">
+              {fileCommentCounts.get(file.path)}
+            </span>
+          </span>
+        )}
+        <span className="review-row-stats tabular">
+          <span className="diff-stat-add">+{file.additions}</span>
+          <span className="diff-stat-del">−{file.deletions}</span>
+        </span>
+      </button>
+    );
+  }
+
   return (
     <section
       ref={panelRef}
@@ -2954,10 +3037,10 @@ export function ReviewPanel({
           </div>
         ) : (
           <div className="review-body">
-            {review?.totals.truncated && (
+            {incomplete && (
               <div className="review-truncated" role="status">
                 <AlertTriangle size={13} aria-hidden="true" />
-                <span>Some changes aren’t shown.</span>
+                <span>Some changes aren’t shown.{byFolder && ' Folders include only loaded files.'}</span>
               </div>
             )}
             {showFilter && (
@@ -3009,8 +3092,18 @@ export function ReviewPanel({
                   )}
                   <span className="review-path-total muted tabular" role="status" aria-atomic="true" id="review-path-total">
                     {paths.files.length} of {flat.length}
-                    <span className="sr-only"> changed files{paths.outside ? '. Current file outside filter.' : ''}</span>
+                    <span className="sr-only"> loaded changed files{paths.outside ? '. Current file outside filter.' : ''}</span>
                   </span>
+                  {ordered && (
+                    <button type="button" className="icon-button review-folder-toggle"
+                      aria-label="Group changed files by folder" aria-pressed={byFolder}
+                      aria-controls="review-changed-files"
+                      title={byFolder ? 'Group by status' : 'Group by folder'}
+                      disabled={!canOpenFile || pinnedComment || patchBusy || savingComment || pathComposition !== null}
+                      onClick={() => setFolders(value => !value)}>
+                      <FolderTree size={14} aria-hidden="true" />
+                    </button>
+                  )}
                   <button type="button" className="icon-button" title="Previous changed file"
                     aria-label="Previous changed file" disabled={!canStep} onClick={() => stepFile(false)}>
                     <ChevronLeft size={15} aria-hidden="true" />
@@ -3023,116 +3116,80 @@ export function ReviewPanel({
                 {paths.active && (
                   <div className="review-path-scope muted" id="review-path-scope">
                     {paths.outside && <span>Current file outside filter. </span>}
-                    Find, Copy patch and Export patch include all {flat.length} files.
+                    {incomplete
+                      ? 'File filters apply only to the ' + flat.length + ' loaded files.'
+                      : 'Find, Copy patch and Export patch include all ' + flat.length + ' files.'}
                   </div>
                 )}
               </div>
             )}
-            <div
-              ref={listRef}
-              id="review-changed-files"
-              className="review-groups"
-              role={paths.files.length ? 'listbox' : 'status'}
-              tabIndex={paths.files.length ? 0 : -1}
-              aria-label={paths.files.length ? 'Changed files' : undefined}
-              aria-keyshortcuts={prepareMention && mentionReady && inList && selected && selected.status !== 'deleted'
-                ? 'Shift+Enter' : undefined}
-              aria-description={prepareMention && inList ? 'Shift+Enter adds an existing file path to the prompt.' : undefined}
-              onClickCapture={mentions.click}
-              onKeyDown={(event) => {
-                if (prepareMention && inList && event.target === event.currentTarget && selected && selected.status !== 'deleted') {
-                  mentions.key(event, selected.path);
-                }
-              }}
-              aria-activedescendant={inList ? `review-file-${activeIndex}` : undefined}
-            >
-              {!paths.files.length && <div className="review-path-empty muted">No matching files</div>}
-              {groups.map((group) => {
-                const GroupIcon = GROUP_ICONS[group.status];
-                return (
-                  <div
-                    className="review-group"
-                    key={group.status}
-                    role="group"
-                    aria-label={`${group.label} (${group.files.length})`}
-                  >
-                    <div className="review-group-head">
-                      <GroupIcon size={12} aria-hidden="true" />
-                      <span className="review-group-title">{group.label}</span>
-                      <span className="review-group-count tabular">{group.files.length}</span>
+            {byFolder && paths.files.length && review ? (
+              <ReviewFolders
+                key={pathQuery}
+                owner={review}
+                files={paths.files}
+                selected={inList ? selected : null}
+                match={match ?? undefined}
+                list={listRef}
+                pane={diffRef}
+                disabled={!canBrowse || savingComment}
+                reading={readingKeys}
+                shortcut={event => !!keymap && !!resolveKeymapAction(event, keymap)}
+                mention={prepareMention && mentionReady ? mentions.key : undefined}
+                onClickCapture={mentions.click}
+                choose={chooseFile}
+                render={renderFileRow}
+              />
+            ) : (
+              <div
+                ref={listRef}
+                id="review-changed-files"
+                className="review-groups"
+                role={paths.files.length ? 'listbox' : 'status'}
+                tabIndex={paths.files.length ? 0 : -1}
+                aria-label={paths.files.length ? 'Changed files' : undefined}
+                aria-keyshortcuts={prepareMention && mentionReady && inList && selected && selected.status !== 'deleted'
+                  ? 'Shift+Enter' : undefined}
+                aria-description={prepareMention && inList ? 'Shift+Enter adds an existing file path to the prompt.' : undefined}
+                onClickCapture={mentions.click}
+                onKeyDown={(event) => {
+                  if (prepareMention && inList && event.target === event.currentTarget && selected && selected.status !== 'deleted') {
+                    mentions.key(event, selected.path);
+                  }
+                }}
+                aria-activedescendant={inList ? `review-file-${activeIndex}` : undefined}
+              >
+                {!paths.files.length && <div className="review-path-empty muted">No matching files</div>}
+                {groups.map((group) => {
+                  const GroupIcon = GROUP_ICONS[group.status];
+                  return (
+                    <div
+                      className="review-group"
+                      key={group.status}
+                      role="group"
+                      aria-label={`${group.label} (${group.files.length})`}
+                    >
+                      <div className="review-group-head">
+                        <GroupIcon size={12} aria-hidden="true" />
+                        <span className="review-group-title">{group.label}</span>
+                        <span className="review-group-count tabular">{group.files.length}</span>
+                      </div>
+                      {group.files.map(file => renderFileRow(file))}
                     </div>
-                    {group.files.map((file) => {
-                      const index = indices.get(file.path) ?? -1;
-                      const mention = prepareMention && mentionReady && file.status !== 'deleted';
-                      const active = file.path === selectedPath;
-                      return (
-                        <button
-                          key={file.path}
-                          id={`review-file-${index}`}
-                          type="button"
-                          role="option"
-                          aria-selected={active}
-                          aria-disabled={(pinnedComment && !active) || undefined}
-                          data-review-index={index}
-                          data-review-path={file.path}
-                          className={`review-row${active ? ' is-active' : ''}`}
-                          tabIndex={-1}
-                          title={file.old_path ? `${file.old_path} → ${file.path}` : file.path}
-                          onPointerDown={mention ? (event) => mentions.start(event, file.path) : undefined}
-                          onKeyDown={mention ? (event) => { mentions.key(event, file.path); } : undefined}
-                          onContextMenu={mention ? (event) => {
-                            const item = mentions.item(event.currentTarget, file.path);
-                            if (!item) return;
-                            event.preventDefault();
-                            event.stopPropagation();
-                            showContextMenu({
-                              x: event.clientX, y: event.clientY, anchor: listRef.current,
-                              label: 'Changed file actions', header: { title: file.path },
-                              sections: [{ id: 'prompt', items: [item] }],
-                            });
-                          } : undefined}
-                          onClick={() => chooseFile(file.path)}
-                        >
-                          <span
-                            className={`review-mark review-mark-${file.status}`}
-                            aria-hidden="true"
-                          >
-                            {STATUS_MARK[file.status]}
-                          </span>
-                          <span className="review-row-path mono">
-                            {file.path}
-                            {paths.active && file.old_path && <span className="review-path-prior muted">from {file.old_path}</span>}
-                          </span>
-                          {(fileCommentCounts.get(file.path) ?? 0) > 0 && (
-                            <span
-                              className="review-row-comment-count tabular"
-                              title={`${reviewCommentCountLabel(
-                                fileCommentCounts.get(file.path) ?? 0,
-                              )} on this file`}
-                              data-review-file-comment-count={fileCommentCounts.get(file.path)}
-                            >
-                              <MessageSquare size={10} aria-hidden="true" />
-                              <span aria-hidden="true">
-                                {fileCommentCounts.get(file.path)}
-                              </span>
-                            </span>
-                          )}
-                          <span className="review-row-stats tabular">
-                            <span className="diff-stat-add">+{file.additions}</span>
-                            <span className="diff-stat-del">−{file.deletions}</span>
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                );
-              })}
-            </div>
+                  );
+                })}
+              </div>
+            )}
 
             <ReviewFindBar find={find} />
             <div
               ref={diffRef}
               className="review-diff-pane"
+              onFocus={event => {
+                if (!byFolder || event.target !== event.currentTarget) return;
+                const head = event.currentTarget.querySelector('.review-diff-head');
+                if (head) revealReviewTarget(head);
+              }}
               data-review-diff
               data-review-path={selected?.path ?? undefined}
               data-review-truncated={selected?.truncated || undefined}

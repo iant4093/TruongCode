@@ -61,7 +61,7 @@ use crate::stream_limits::{self, ReadError};
 use async_trait::async_trait;
 use eventsource_stream::{Event, EventStreamError, Eventsource};
 use futures::{Stream, StreamExt};
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -1171,6 +1171,9 @@ impl StreamState {
         self.invalid_tool = true;
         self.private = true;
         self.capture = None;
+        // No further content is accepted. A failed stop inside a hidden
+        // block must not mask a later accounting frame.
+        self.redacted_index = None;
     }
 
     fn invalid_redaction(&mut self) {
@@ -1305,24 +1308,53 @@ fn is_known_event(name: &str) -> bool {
     )
 }
 
+#[derive(Deserialize)]
+struct EventHeader {
+    #[serde(rename = "type")]
+    kind: Option<Value>,
+    error: Option<IgnoredAny>,
+}
+
 fn process_event(state: &mut StreamState, event: Event) {
-    let name = event.event.as_str();
-    if is_known_event(name) {
-        process_known_event(state, name, &event.data);
+    let name = event.event.trim();
+    let implicit = name.is_empty() || name == "message";
+    // Read only the envelope before trusting the event-specific payload.
+    // A conflicting stop must never confirm an earlier tool or expose the
+    // provider's private error body. Sparse named events may omit the type.
+    let header = match serde_json::from_str::<EventHeader>(&event.data) {
+        Ok(header) => header,
+        // Unknown extensions and keep-alive events need not contain JSON.
+        Err(_) if !is_known_event(name) || name == "ping" => return,
+        Err(error) => {
+            state.private = true;
+            fail_decode(state, name, &error);
+            return;
+        }
+    };
+    let declared = header.kind.as_ref().and_then(Value::as_str);
+    let kind = if implicit {
+        declared.unwrap_or_default()
+    } else {
+        name
+    };
+    if !is_known_event(kind) {
+        // An extension cannot authorize a tool, even if its payload looks
+        // like a stop. An explicit failure still invalidates the whole turn.
+        if header.error.is_some() || declared == Some("error") {
+            state.invalidate_tools();
+            process_known_event(state, "error", &event.data);
+        }
         return;
     }
-    // Frames without an explicit `event:` line arrive with the default name `message`; fall
-    // back to the `type` carried in the JSON payload. Every other event name is unknown and
-    // ignored without parsing so future event types cannot break the stream.
-    if name.is_empty() || name == "message" {
-        if let Ok(value) = serde_json::from_str::<Value>(&event.data) {
-            if let Some(kind) = value.get("type").and_then(Value::as_str) {
-                if is_known_event(kind) {
-                    process_known_event(state, kind, &event.data);
-                }
-            }
-        }
+    if header
+        .kind
+        .as_ref()
+        .is_some_and(|declared| declared != kind)
+        || (kind != "error" && header.error.is_some())
+    {
+        state.invalidate_tools();
     }
+    process_known_event(state, kind, &event.data);
 }
 
 fn process_known_event(state: &mut StreamState, kind: &str, data: &str) {
@@ -1344,8 +1376,13 @@ fn process_known_event(state: &mut StreamState, kind: &str, data: &str) {
         "ping" => {}
         "message_start" => {
             if let Some(event) = parse_event::<MessageStartEvent>(state, kind, data) {
-                if let Some(usage) = event.message.and_then(|message| message.usage) {
-                    state.usage.merge(usage);
+                if let Some(message) = event.message {
+                    if let Some(usage) = message.usage {
+                        state.usage.merge(usage);
+                    }
+                    if message.error.is_some() {
+                        state.invalidate_tools();
+                    }
                 }
             }
         }
@@ -1405,6 +1442,13 @@ fn process_known_event(state: &mut StreamState, kind: &str, data: &str) {
             };
             if let Some(usage) = event.usage {
                 state.usage.merge(usage);
+            }
+            if event
+                .delta
+                .as_ref()
+                .is_some_and(|delta| delta.error.is_some())
+            {
+                state.invalidate_tools();
             }
             for stop_reason in [
                 event.delta.and_then(|delta| delta.stop_reason),
@@ -1466,26 +1510,42 @@ fn process_known_event(state: &mut StreamState, kind: &str, data: &str) {
             state.finished = true;
         }
         "error" => {
-            if let Some(event) = parse_event::<ErrorEnvelope>(state, kind, data) {
-                let message = if state.private {
-                    "Anthropic returned a stream error.".to_owned()
-                } else {
-                    let detail = event
-                        .detail()
-                        .unwrap_or_else(|| "anthropic stream error".to_owned());
-                    redact_secret(&format!("anthropic stream error: {detail}"), &state.api_key)
-                };
-                if let Some(usage) = event.usage {
-                    state.usage.merge(usage);
-                    state.publish_usage();
-                } else if state.stop_reason.is_some() {
-                    state.publish_usage();
+            let (message, usage) = if state.private {
+                // Extension errors can have arbitrary payloads. Decode only
+                // the receipt and never echo their data in diagnostics.
+                #[derive(Deserialize)]
+                struct Receipt {
+                    usage: Option<WireUsage>,
                 }
-                state
-                    .pending
-                    .push_back(Err(ProviderError::Stream { message }));
-                state.finished = true;
+                let Some(receipt) = parse_event::<Receipt>(state, kind, data) else {
+                    return;
+                };
+                (
+                    "Anthropic returned a stream error.".to_owned(),
+                    receipt.usage,
+                )
+            } else {
+                let Some(event) = parse_event::<ErrorEnvelope>(state, kind, data) else {
+                    return;
+                };
+                let detail = event
+                    .detail()
+                    .unwrap_or_else(|| "anthropic stream error".to_owned());
+                (
+                    redact_secret(&format!("anthropic stream error: {detail}"), &state.api_key),
+                    event.usage,
+                )
+            };
+            if let Some(usage) = usage {
+                state.usage.merge(usage);
+                state.publish_usage();
+            } else if state.stop_reason.is_some() || state.invalid_tool {
+                state.publish_usage();
             }
+            state
+                .pending
+                .push_back(Err(ProviderError::Stream { message }));
+            state.finished = true;
         }
         // `is_known_event` gates this function, so this arm is unreachable in practice.
         _ => {}
@@ -1509,7 +1569,13 @@ fn fail_decode(state: &mut StreamState, kind: &str, error: &serde_json::Error) {
         {
             format!("malformed anthropic `{kind}` event")
         } else {
-            format!("malformed anthropic `{kind}` event: {error}")
+            // Serde may include an invalid wire value verbatim, even
+            // before the nested error or redaction marker is decoded.
+            format!(
+                "malformed anthropic `{kind}` event at line {}, column {}",
+                error.line(),
+                error.column()
+            )
         },
     }));
     state.finished = true;
@@ -1519,6 +1585,10 @@ fn handle_block_start(state: &mut StreamState, event: ContentBlockStartEvent) {
     let Some(block) = event.content_block else {
         return;
     };
+    if block.error.is_some() || block.block_type == "error" {
+        state.invalidate_tools();
+        return;
+    }
     if state
         .direct_blocks
         .as_mut()
@@ -1622,6 +1692,10 @@ fn handle_block_delta(state: &mut StreamState, event: ContentBlockDeltaEvent) {
     let Some(delta) = event.delta else {
         return;
     };
+    if delta.error.is_some() || delta.delta_type == "error" {
+        state.invalidate_tools();
+        return;
+    }
     match delta.delta_type.as_str() {
         "text_delta" => {
             if let Some(text) = delta.text.filter(|text| !text.is_empty()) {
@@ -1764,6 +1838,7 @@ struct MessageStartEvent {
 
 #[derive(Debug, Deserialize)]
 struct StartMessage {
+    error: Option<IgnoredAny>,
     #[serde(default)]
     usage: Option<WireUsage>,
 }
@@ -1778,6 +1853,7 @@ struct ContentBlockStartEvent {
 
 #[derive(Debug, Deserialize)]
 struct StartBlock {
+    error: Option<IgnoredAny>,
     #[serde(rename = "type")]
     block_type: String,
     #[serde(default)]
@@ -1806,6 +1882,7 @@ struct ContentBlockDeltaEvent {
 
 #[derive(Debug, Deserialize)]
 struct DeltaPayload {
+    error: Option<IgnoredAny>,
     #[serde(rename = "type")]
     delta_type: String,
     #[serde(default)]
@@ -1840,6 +1917,7 @@ struct MessageDeltaEvent {
 
 #[derive(Debug, Deserialize)]
 struct MessageDeltaPayload {
+    error: Option<IgnoredAny>,
     #[serde(default)]
     stop_reason: Option<String>,
 }

@@ -201,7 +201,7 @@ impl Host {
             .state
             .skill_menu
             .as_ref()
-            .filter(|m| m.ticket == ticket)
+            .filter(|m| m.ticket == ticket && m.focused)
         else {
             return;
         };

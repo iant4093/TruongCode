@@ -8,14 +8,14 @@ impl Keymap {
                 .keys
                 .iter()
                 .copied()
-                .filter(|s| self.bound(*s) == Some(action))
+                .filter(|s| self.bound_in(*s, action.review()) == Some(action))
                 .collect();
         }
         action
             .parse(action.defaults())
             .unwrap_or_default()
             .into_iter()
-            .filter(|key| self.bound(*key).is_none())
+            .filter(|key| self.bound_in(*key, action.review()).is_none())
             .collect()
     }
 
@@ -76,18 +76,19 @@ impl Keymap {
         }
     }
 
-    fn changed(&self, action: Action) -> bool {
+    pub(super) fn changed(&self, action: Action) -> bool {
         self.get(action).is_some()
-            || action
-                .parse(action.defaults())
-                .is_some_and(|keys| keys.iter().any(|s| self.bound(*s).is_some()))
+            || action.parse(action.defaults()).is_some_and(|keys| {
+                keys.iter()
+                    .any(|s| self.bound_in(*s, action.review()).is_some())
+            })
     }
 
     pub(in crate::tui) fn retain_help(&self, key: &str) -> bool {
         if self.0.is_empty() {
             return true;
         }
-        if Self::paired(key).iter().any(|a| self.changed(*a)) {
+        if self.split_group(key) || Self::paired(key).iter().any(|a| self.changed(*a)) {
             return false;
         }
         // Suppress an original single-action hint (for example F5 or
@@ -107,13 +108,11 @@ impl Keymap {
     ) -> (&'a str, &'static str) {
         if !self.0.is_empty() {
             match key {
+                "F3 then Ctrl+K" if self.changed(Action::Settings) => {
+                    return ("Settings · Ctrl+K", action)
+                }
                 "F9 / Shift+F9 / F10" if self.changed(Action::StashList) => {
                     return ("F9 / Shift+F9", "Stash or restore a draft")
-                }
-                "Ctrl+X P / W / R"
-                    if self.changed(Action::Open) || self.changed(Action::Worktrees) =>
-                {
-                    return ("Ctrl+X R", "Reload workspace")
                 }
                 "Ctrl+L / Ctrl+R"
                     if [
@@ -147,7 +146,7 @@ impl Keymap {
             return Vec::new();
         }
         let prefix = self.prefix(view);
-        Action::ALL
+        let mut rows: Vec<_> = Action::ALL
             .iter()
             .copied()
             .filter(|action| {
@@ -165,7 +164,9 @@ impl Keymap {
                         })
             })
             .map(|a| (self.label_for(a, &prefix), a.label()))
-            .collect()
+            .collect();
+        self.split_rows(&mut rows, view, &prefix, leader_only);
+        rows
     }
 
     pub(in crate::tui) fn prefix(&self, view: TranscriptDisplay) -> String {
@@ -231,12 +232,17 @@ impl AppState {
             return text.to_owned();
         }
         let prefix = self.leader_label();
-        let tabs = if self.keymap.changed(Action::Tabs) {
-            self.keymap.label_for(Action::Tabs, &prefix)
+        // Only static help descriptions and generated binding labels enter here.
+        // Never transform prompts, command bodies or provider output.
+        let text = if prefix == "Unbound" || !self.keymap.retain_help("Ctrl+X S") {
+            text.trim_end_matches(" · Ctrl+X S recover prompt")
         } else {
-            format!("{prefix} T")
+            text
         };
-        text.replace("Ctrl+X T", &tabs)
-            .replace("Ctrl+X ", &format!("{prefix} "))
+        if text.contains("Ctrl+X T") {
+            let tabs = self.short_hint("session.tab.list", "Ctrl+X T", "/tabs");
+            return text.replace("Ctrl+X T", &tabs);
+        }
+        text.replace("Ctrl+X ", &format!("{prefix} "))
     }
 }

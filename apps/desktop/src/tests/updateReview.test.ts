@@ -40,6 +40,29 @@ it('reviews transient inputs and recovery without putting prompt, path or termin
   expect(updateReducer(shown, { type: 'install-started' }).review).toBeUndefined();
 });
 
+it('counts parked attachments once, cancels stale offers and checks the refreshed count before restart', () => {
+  const inputs = pending();
+  const parked = { session: 'private session', files: [{ name: '猫.png' }, { data: 'sensitive data' }] };
+  const state = { ...editing(), parkedAttachments: [parked], pendingAttachments: [{}] };
+  const review = reviewUpdateWork(state, inputs);
+  expect(review.items).toEqual(['3 unsent attachments']);
+  expect(currentUpdateWork(review, state, inputs)).toBe(true);
+  expect(JSON.stringify(review)).not.toMatch(/private|sensitive|猫/);
+  const offer = { ...initialUpdateState(), phase: 'available' as const,
+    feed: { available: true, version: '9.9.8', notes: null } };
+  const shown = updateReducer(offer, { type: 'install-requested', review });
+  expect(currentUpdateWork(review, { ...state, parkedAttachments: [{ ...parked }] }, inputs)).toBe(false);
+  const returned = { ...editing(), parkedAttachments: [], pendingAttachments: parked.files };
+  expect(currentUpdateWork(review, returned, inputs)).toBe(false);
+  const stale = updateReducer(shown, { type: 'install-cancelled', changed: true });
+  expect(stale.reviewChanged).toBe(true);
+  const fresh = reviewUpdateWork(returned, inputs);
+  const renewed = updateReducer(stale, { type: 'install-requested', review: fresh });
+  expect(renewed.review?.items).toEqual(['2 unsent attachments']);
+  expect(currentUpdateWork(fresh, returned, inputs)).toBe(true);
+  expect(updateReducer(renewed, { type: 'install-started' }).review).toBeUndefined();
+});
+
 it('skips safely saved inactive text but detects storage loss and the parked history draft', () => {
   const state = editing();
   const inputs = pending();

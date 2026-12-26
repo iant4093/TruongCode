@@ -9,6 +9,7 @@ type RestartContext = {
   draft: string;
   historyDraft: string;
   pendingAttachments: readonly unknown[];
+  parkedAttachments?: readonly { files: readonly unknown[] }[];
   quotes: readonly unknown[];
   rejected: readonly unknown[];
   sourceComments: readonly { session: string | null }[];
@@ -42,8 +43,9 @@ export function liveTerminalPanes(): Element[] {
   ));
 }
 
-function sources(input: PendingInputs) {
-  return [input.queues, input.drafts, input.book, input.recoveries, ...input.terminals, ...(input.reviewDrafts ?? [])];
+function sources(input: PendingInputs, s: RestartContext) {
+  return [input.queues, input.drafts, input.book, input.recoveries, ...input.terminals, ...(input.reviewDrafts ?? []),
+    ...(s.parkedAttachments ? [s.parkedAttachments] : [])];
 }
 
 export function reviewUpdateWork(s: RestartContext, input: PendingInputs): UpdateReview {
@@ -63,7 +65,8 @@ export function reviewUpdateWork(s: RestartContext, input: PendingInputs): Updat
   }
   if (storageFailed && book.entries.some(entry => entry.text)) items.push('Project drafts may be unsaved');
   add(draftCount, 'draft to review', 'drafts to review');
-  add(s.pendingAttachments.length, 'unsent attachment', 'unsent attachments');
+  const parked = s.parkedAttachments?.reduce((sum, row) => sum + row.files.length, 0) ?? 0;
+  add(s.pendingAttachments.length + parked, 'unsent attachment', 'unsent attachments');
   add(s.quotes.length, 'unsent quote', 'unsent quotes');
   add(s.sourceComments.filter(note => note.session === null).length, 'draft file comment', 'draft file comments');
   add(input.reviewDrafts?.length ?? 0, 'unfinished review comment', 'unfinished review comments');
@@ -86,13 +89,13 @@ export function reviewUpdateWork(s: RestartContext, input: PendingInputs): Updat
   const running = runningSessionIdsOf(s.board);
   const active = s.board.busy && !running.includes(s.board.activeSessionId ?? '');
   add(running.length + Number(active), 'active turn', 'active turns');
-  return { items, sources: new WeakSet(sources(input)) };
+  return { items, sources: new WeakSet(sources(input, s)) };
 }
 
 /** Recheck on activation as well as during the review. A keyboard or pointer
  * event can race the next render after a background job or terminal exits. */
 export function currentUpdateWork(review: UpdateReview, s: RestartContext, input: PendingInputs): boolean {
-  if (!sources(input).every(source => review.sources.has(source))) return false;
+  if (!sources(input, s).every(source => review.sources.has(source))) return false;
   const { items } = reviewUpdateWork(s, input);
   return items.length === review.items.length && items.every((item, i) => item === review.items[i]);
 }

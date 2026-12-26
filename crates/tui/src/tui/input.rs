@@ -2324,6 +2324,13 @@ impl AppState {
 
     fn handle_overlay_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         self.reset_interrupt();
+        if self.draft_picker_blurred()
+            && key.code != KeyCode::Esc
+            && !(key.modifiers == KeyModifiers::CONTROL
+                && matches!(key.code, KeyCode::Char('c' | 'C')))
+        {
+            return Vec::new();
+        }
         if self.page_chat_picker(key) {
             return Vec::new();
         }
@@ -2528,7 +2535,16 @@ impl AppState {
                 }
                 Vec::new()
             }
-            Overlay::Stash { .. } if !alt => {
+            Overlay::Stash { selected, .. } if !alt => {
+                if let Some(next) = picker_jump(key, *selected, self.stash_len()) {
+                    self.page_stash(next);
+                    return Vec::new();
+                }
+                if self.paged_draft_waiting()
+                    && !matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Esc)
+                {
+                    return Vec::new();
+                }
                 match key.code {
                     KeyCode::Char('s' | 'S')
                         if (key.modifiers - KeyModifiers::SHIFT).is_empty()
@@ -2561,11 +2577,28 @@ impl AppState {
                 Vec::new()
             }
             Overlay::Skills { .. } | Overlay::Navigation { .. } if !ctrl && !alt => {
-                if matches!(self.overlay, Overlay::Skills { .. })
-                    && key.code == KeyCode::Enter
-                    && !key.modifiers.is_empty()
+                if let Overlay::Skills {
+                    selected, matches, ..
+                } = &self.overlay
                 {
-                    return Vec::new();
+                    if (key.code == KeyCode::Enter && !key.modifiers.is_empty())
+                        || (key.code != KeyCode::Esc
+                            && self.skill_menu.as_ref().is_none_or(|menu| !menu.focused))
+                    {
+                        return Vec::new();
+                    }
+                    if let Some(next) = picker_jump(key, *selected, matches.len()) {
+                        if self.worker_parent.is_none()
+                            && self
+                                .skill_menu
+                                .as_ref()
+                                .is_some_and(|menu| menu.current(self))
+                        {
+                            let current = (*selected).min(matches.len() - 1);
+                            self.move_overlay_selection(next as isize - current as isize);
+                        }
+                        return Vec::new();
+                    }
                 }
                 match key.code {
                     KeyCode::Esc => {

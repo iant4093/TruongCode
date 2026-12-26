@@ -236,6 +236,11 @@ impl AppState {
             return panel.issue(Action::Load);
         } else if plain && matches!(key.code, KeyCode::Up | KeyCode::Down) {
             panel.step(if key.code == KeyCode::Up { -1 } else { 1 });
+        } else if let Some(next) =
+            crate::tui::input::picker_jump(key, panel.selected, panel.rows.len())
+        {
+            panel.selected = next;
+            panel.disarm();
         } else if press && panel.visible && !panel.rows.is_empty() {
             self.suppress_repeat = true;
             if plain && key.code == KeyCode::Enter {

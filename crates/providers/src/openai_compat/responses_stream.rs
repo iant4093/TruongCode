@@ -77,14 +77,20 @@ impl Part {
     }
 }
 
-fn bind(slot: &mut String, field: &str) -> Result<(), String> {
+fn check_binding(slot: &str, field: &str) -> Result<(), &'static str> {
     if field.is_empty() || field.contains(char::is_whitespace) || field.contains(char::is_control) {
-        return Err(INVALID.into());
+        return Err(INVALID);
     }
+    if !slot.is_empty() && slot != field {
+        return Err(CONFLICT);
+    }
+    Ok(())
+}
+
+fn bind(slot: &mut String, field: &str) -> Result<(), String> {
+    check_binding(slot, field)?;
     if slot.is_empty() {
         slot.push_str(field);
-    } else if slot != field {
-        return Err(CONFLICT.into());
     }
     Ok(())
 }
@@ -240,6 +246,9 @@ impl Decoder {
         added: bool,
         out: &mut Output,
     ) -> Result<(), String> {
+        if !item["error"].is_null() {
+            return Err("Responses output item failed.".into());
+        }
         if item["type"] == "custom_tool_call" {
             let position = index.ok_or(INVALID)?;
             if !self.patches_enabled()
@@ -303,7 +312,29 @@ impl Decoder {
         result.map(|()| out.chunks)
     }
 
+    // Response ownership can arrive before the created event. Event IDs,
+    // item IDs and tool call IDs are independent. Check both response fields
+    // without mutating state so an error event can use the same billing guard.
+    fn checked_response_id<'a>(&self, event: &'a Value) -> Result<Option<&'a str>, &'static str> {
+        let outer = event.get("response_id");
+        let nested = event["response"].get("id");
+        if outer.zip(nested).is_some_and(|(left, right)| left != right) {
+            return Err(CONFLICT);
+        }
+        let Some(value) = outer.or(nested) else {
+            return Ok(None);
+        };
+        let id = value.as_str().ok_or(INVALID)?;
+        check_binding(&self.response_id, id)?;
+        Ok(Some(id))
+    }
+
     fn decode(&mut self, value: &Value, out: &mut Output) -> Result<(), String> {
+        if let Some(id) = self.checked_response_id(value)? {
+            if self.response_id.is_empty() {
+                self.response_id.push_str(id);
+            }
+        }
         if !value["error"].is_null() || !value["response"]["error"].is_null() {
             return Err("Responses request failed.".into());
         }
@@ -326,18 +357,9 @@ impl Decoder {
             "error" | "response.error" | "response.failed" | "response.cancelled" => {
                 return Err("Responses request failed or was cancelled.".into());
             }
-            "response.created"
-            | "response.in_progress"
-            | "response.completed"
-            | "response.incomplete" => {
-                let response = &value["response"];
-                if let Some(id) = response["id"].as_str() {
-                    bind(&mut self.response_id, id)?;
-                }
-                if matches!(kind, "response.completed" | "response.incomplete") {
-                    self.terminal = true;
-                    self.finish(value, kind == "response.incomplete", out)?;
-                }
+            "response.completed" | "response.incomplete" => {
+                self.terminal = true;
+                self.finish(value, kind == "response.incomplete", out)?;
             }
             "response.output_item.added" | "response.output_item.done" => {
                 let (index, id) = route()?;
@@ -436,6 +458,8 @@ impl Decoder {
         };
         // Some relays also carry Chat-style finish markers. No completed
         // envelope can override a failure, truncation or safety decision.
+        let mut paused = super::is_pause(&event["native_finish_reason"])
+            || super::is_pause(&response["native_finish_reason"]);
         for reason in [
             &event["finish_reason"],
             &event["stop_reason"],
@@ -445,6 +469,7 @@ impl Decoder {
         .into_iter()
         .filter(|value| !value.is_null())
         {
+            paused |= super::is_pause(reason);
             if let Some(marker) = crate::interruption(reason.as_str().ok_or(INVALID)?)? {
                 if stop != "stop" && stop != marker {
                     return Err(CONFLICT.into());
@@ -487,7 +512,8 @@ impl Decoder {
                 if !item.is_call() {
                     continue;
                 }
-                if item.name.is_empty()
+                if paused
+                    || item.name.is_empty()
                     || item.call_id.is_empty()
                     || !item.args.done
                     || !ids.insert(&item.call_id)
@@ -542,14 +568,19 @@ impl Decoder {
     /// A rejected terminal event can still report billed tokens. Extract
     /// accounting only, never staged calls or reasoning from the failed turn.
     pub(super) fn error_usage(&self, event: &Value) -> Vec<StreamChunk> {
-        let response = event.get("response").unwrap_or(event);
-        if !self.response_id.is_empty()
-            && response
-                .get("id")
-                .is_some_and(|id| id.as_str() != Some(self.response_id.as_str()))
+        // Some error events carry a bare response without the envelope.
+        // Its ID must still match before billing the active request.
+        let bare = event.get("response").is_none() && event.get("response_id").is_none();
+        if self.checked_response_id(event).is_err()
+            || (bare
+                && !self.response_id.is_empty()
+                && event
+                    .get("id")
+                    .is_some_and(|id| id.as_str() != Some(self.response_id.as_str())))
         {
             return Vec::new();
         }
+        let response = event.get("response").unwrap_or(event);
         let mut chunks = Vec::new();
         self.billing(response, &mut chunks);
         chunks
@@ -813,6 +844,130 @@ mod tests {
             call("second", "b", r#"{"extra":1}"#)
         ]);
         assert!(decoder.event(&completed(output)).is_err());
+    }
+
+    #[test]
+    fn responses_bind_explicit_ids_without_conflating_items_calls_and_events() {
+        let function = call("fc", "call", "{}");
+        for with_id in [false, true] {
+            let mut decoder = Decoder::default();
+            assert!(decoder
+                .event(&json!({"type":"response.output_item.done",
+                    "id":"event-1","item_id":"fc","response_id":"resp","item":function
+                }))
+                .unwrap()
+                .is_empty());
+            let mut terminal = completed(json!([function]));
+            terminal["id"] = json!("event-2");
+            assert!(decoder
+                .error_usage(&json!({"id":"foreign","usage":{"output_tokens":8}}))
+                .is_empty());
+            assert!(
+                matches!(decoder.error_usage(&json!({"id":"event-2","response_id":"resp","usage":{"output_tokens":8}})).as_slice(),
+                [Usage(u)] if u.output_tokens == 8)
+            );
+            if with_id {
+                terminal["response_id"] = json!("resp");
+                terminal["response"]["id"] = json!("resp");
+            }
+            assert!(matches!(decoder.event(&terminal).unwrap().as_slice(),
+                [ToolCallStart { call_id, .. }, ToolCallArgsDelta { .. }, Done { .. }] if call_id == "call"));
+        }
+    }
+
+    #[test]
+    fn responses_malformed_or_conflicting_ids_cannot_release_calls_or_bill_a_different_lane() {
+        let function = call("fc", "call", "{}");
+        for bad in [
+            json!("foreign"),
+            json!(""),
+            json!("PRIVATE id"),
+            json!(3),
+            json!({}),
+            Value::Null,
+        ] {
+            for outer in [false, true] {
+                let mut decoder = Decoder::default();
+                assert!(decoder
+                    .event(&json!({"type":"response.output_item.done",
+                        "response_id":"resp","item":function
+                    }))
+                    .unwrap()
+                    .is_empty());
+                let mut terminal = completed(json!([function]));
+                terminal["response"]["usage"] = json!({"input_tokens":123,"output_tokens":45});
+                if outer {
+                    terminal["response_id"] = bad.clone();
+                } else {
+                    terminal["response"]["id"] = bad.clone();
+                }
+                // A mismatched SSE name can enter the accounting path
+                // without first invoking the JSON decoder.
+                assert!(decoder.error_usage(&terminal).is_empty(), "{terminal}");
+                let error = decoder.event(&terminal).unwrap_err();
+                assert!(!error.contains("PRIVATE"));
+                assert!(decoder.error_usage(&terminal).is_empty());
+            }
+        }
+        let mut decoder = Decoder::default();
+        decoder
+            .event(&json!({"type":"response.created","response":{"id":"resp"}}))
+            .unwrap();
+        assert!(decoder
+            .event(
+                &json!({"type":"response.output_item.done","response_id":"foreign","item":function})
+            )
+            .is_err());
+
+        let mut decoder = Decoder::default();
+        let mut mixed = completed(json!([function]));
+        mixed["response_id"] = json!("one");
+        mixed["response"]["id"] = json!("two");
+        mixed["response"]["usage"] = json!({"output_tokens":5});
+        assert!(decoder.event(&mixed).is_err());
+        assert!(decoder.error_usage(&mixed).is_empty());
+    }
+
+    #[test]
+    fn responses_item_errors_never_release_staged_or_sibling_calls() {
+        let first = call("first", "one", "{}");
+        let mut failed = call("second", "two", "{}");
+        failed["error"] = json!({"message":"PRIVATE"});
+        for terminal in [
+            completed(json!([first, failed])),
+            json!({"type":"response.output_item.added","output_index":1,"item":failed}),
+            json!({"type":"response.output_item.done","output_index":1,"item":failed}),
+        ] {
+            let mut decoder = Decoder::default();
+            assert!(decoder
+                .event(&json!({"type":"response.output_item.done","output_index":0,"item":first}))
+                .unwrap()
+                .is_empty());
+            let error = decoder.event(&terminal).unwrap_err();
+            assert!(!error.contains("PRIVATE"));
+            assert!(decoder.event(&completed(json!([first]))).is_err());
+        }
+    }
+
+    #[test]
+    fn responses_pauses_block_tools_on_both_envelopes_and_keep_usage() {
+        for key in ["finish_reason", "stop_reason", "native_finish_reason"] {
+            for outer in [false, true] {
+                let mut decoder = Decoder::default();
+                let mut terminal = completed(json!([call("first", "one", "{}")]));
+                terminal["response"]["usage"] = json!({"input_tokens":3,"output_tokens":2});
+                terminal["response"]["finish_reason"] = json!("tool_calls");
+                if outer {
+                    terminal[key] = json!(" PAUSE_TURN ");
+                } else {
+                    terminal["response"][key] = json!("pause_turn");
+                }
+                assert!(decoder.event(&terminal).is_err(), "{terminal}");
+                assert!(
+                    matches!(decoder.error_usage(&terminal).as_slice(), [Usage(u)] if u.input_tokens == 3 && u.output_tokens == 2)
+                );
+            }
+        }
     }
 
     #[test]

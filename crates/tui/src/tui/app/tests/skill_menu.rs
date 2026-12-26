@@ -606,6 +606,182 @@ fn highlighted(host: &Host) -> &str {
     &rows[matches[*selected]].0
 }
 
+fn long_description(tail: &str) -> String {
+    format!(
+        "---\ndescription: Plan a release for 東京 and compare the candidate with the previous build before publishing {tail}\n---\nPRIVATE_BODY"
+    )
+}
+
+#[tokio::test]
+async fn skill_detail_pages_only_filtered_matches_and_never_acts_on_a_buffered_enter() {
+    use super::slash_pointer::{event, paint};
+    use crossterm::event::MouseEventKind::ScrollDown;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    for index in 0..=12 {
+        fixture.write_workspace_file(
+            &format!(".opencode/skills/part-{index:02}/SKILL.md"),
+            &long_description(&format!("TAIL_{index:02}")),
+        );
+        fixture.write_workspace_file(
+            &format!(".opencode/skills/part-{index:02}-other/SKILL.md"),
+            MANUAL,
+        );
+    }
+    for mini in [true, false] {
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(5);
+        host.state.composer.set_text("preserved");
+        press(&mut host, KeyCode::F(5)).await;
+        host.handle_terminal_event(Event::Paste("candidate".into()))
+            .await;
+        let screen = fork_picker::draw(&mut host, 54, 20);
+        assert!(screen.contains("Skills · 13 results"), "{screen}");
+        assert!(screen.contains("TAIL_00"), "{screen}");
+        assert!(!screen.contains("TAIL_01") && !screen.contains("PRIVATE_BODY"));
+        host_key(&mut host, KeyCode::End, KeyModifiers::SHIFT).await;
+        host_key(&mut host, KeyCode::PageDown, KeyModifiers::ALT).await;
+        assert_eq!(highlighted(&host), "part-00");
+        for (code, target) in [
+            (KeyCode::PageDown, 10),
+            (KeyCode::PageDown, 0),
+            (KeyCode::PageUp, 12),
+            (KeyCode::PageUp, 2),
+            (KeyCode::End, 12),
+            (KeyCode::Home, 0),
+        ] {
+            press(&mut host, code).await;
+            assert_eq!(highlighted(&host), format!("part-{target:02}"));
+            assert!(host.awaiting_confirmation_frame());
+            press(&mut host, KeyCode::Enter).await;
+            assert_eq!(host.state.composer.text(), "preserved");
+            let screen = fork_picker::draw(&mut host, 54, 20);
+            assert!(screen.contains(&format!("TAIL_{target:02}")), "{screen}");
+            assert!(!screen.contains("-other") && !screen.contains("PRIVATE_BODY"));
+        }
+        let point = skill_row(&paint(&mut host, 54, 20), "part-01");
+        host.handle_terminal_event(event(ScrollDown, point)).await;
+        assert_eq!(highlighted(&host), "part-01");
+        let screen = fork_picker::draw(&mut host, 54, 20);
+        assert!(
+            screen.contains("TAIL_01") && !screen.contains("TAIL_00"),
+            "{screen}"
+        );
+        press(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.composer.text(), "preserved @part-01 ");
+        unsubmitted(&host);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn skill_detail_never_reveals_an_unreadable_id_or_a_filtered_field() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    for (id, tail) in [
+        ("clear", "api_key=WITHHOLD_CREDENTIAL"),
+        ("hidden", "\u{202e}WITHHOLD_BIDI"),
+        ("wide-identifier-for-clipped-description", "VISIBLE_DETAIL"),
+    ] {
+        fixture.write_workspace_file(
+            &format!(".opencode/skills/{id}/SKILL.md"),
+            &long_description(tail),
+        );
+    }
+    let mut host = test_host(&fixture).await;
+    host.state.composer.set_text("unchanged");
+    press(&mut host, KeyCode::F(5)).await;
+    for id in ["clear", "hidden"] {
+        let screen = fork_picker::draw(&mut host, 55, 20);
+        assert_eq!(highlighted(&host), id);
+        assert!(screen.contains(&format!("@{id}")), "{screen}");
+        assert!(!screen.contains("WITHHOLD") && !screen.contains('\u{202e}'));
+        assert!(!screen.contains("PRIVATE_BODY") && !screen.contains("VISIBLE_DETAIL"));
+        press(&mut host, KeyCode::Down).await;
+    }
+    let wide = fork_picker::draw(&mut host, 92, 20);
+    assert!(wide.contains("VISIBLE_DETAIL"), "{wide}");
+    host.handle_terminal_event(Event::Resize(34, 20)).await;
+    let narrow = fork_picker::draw(&mut host, 34, 20);
+    assert!(narrow.contains("Widen to view ID"), "{narrow}");
+    assert!(!narrow.contains("VISIBLE_DETAIL") && !narrow.contains("@wide-"));
+    press(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.composer.text(), "unchanged");
+    host.handle_terminal_event(Event::Paste("unmatched".to_owned()))
+        .await;
+    for key in [
+        KeyCode::PageUp,
+        KeyCode::PageDown,
+        KeyCode::End,
+        KeyCode::Home,
+    ] {
+        press(&mut host, key).await;
+        let empty = fork_picker::draw(&mut host, 92, 20);
+        assert!(empty.contains("No matching skills") && !empty.contains("VISIBLE_DETAIL"));
+    }
+    press(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.composer.text(), "unchanged");
+    unsubmitted(&host);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn skill_detail_cannot_rearm_after_focus_loss_or_become_a_pointer_target() {
+    use super::slash_pointer::{click, event, paint, DOWN, UP};
+    use crossterm::event::MouseEventKind::ScrollDown;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_workspace_file(
+        ".opencode/skills/first/SKILL.md",
+        &long_description("@DETAIL_ONLY"),
+    );
+    fixture.write_workspace_file(".opencode/skills/second/SKILL.md", MANUAL);
+    let mut host = test_host(&fixture).await;
+    host.state.composer.set_text("keep");
+    press(&mut host, KeyCode::F(5)).await;
+    let second = skill_row(&paint(&mut host, 56, 20), "second");
+    let pending = host.state.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        Instant::now(),
+    );
+    assert_eq!(pending.len(), 1);
+    host.handle_terminal_event(event(DOWN, second)).await;
+    host.handle_terminal_event(Event::FocusLost).await;
+    let hidden = fork_picker::draw(&mut host, 56, 20);
+    assert!(!hidden.contains("DETAIL_ONLY") && !hidden.contains("@first"));
+    press(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.composer.text(), "keep");
+    press(&mut host, KeyCode::End).await;
+    click(&mut host, second).await;
+    assert_eq!(highlighted(&host), "first");
+    host.handle_terminal_event(Event::FocusGained).await;
+    press(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.composer.text(), "keep");
+    let detail = skill_row(&paint(&mut host, 56, 20), "DETAIL_ONLY");
+    for effect in pending {
+        host.execute_effect(effect).await;
+    }
+    assert_eq!(host.state.composer.text(), "keep");
+    host.handle_terminal_event(event(UP, second)).await;
+    paint(&mut host, 56, 20);
+    host.handle_terminal_event(event(ScrollDown, detail)).await;
+    assert_eq!(highlighted(&host), "first");
+    press(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.composer.text(), "keep");
+    paint(&mut host, 56, 20);
+    click(&mut host, second).await;
+    assert_eq!(highlighted(&host), "second");
+    let screen = fork_picker::draw(&mut host, 56, 20);
+    assert!(!screen.contains("DETAIL_ONLY") && !screen.contains("PRIVATE_BODY"));
+    press(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.composer.text(), "keep @second ");
+    unsubmitted(&host);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
 #[tokio::test]
 async fn skill_pointer_highlights_before_an_explicit_press_in_either_layout() {
     use super::slash_pointer::{event, paint, DOWN, UP};

@@ -1,0 +1,182 @@
+import {
+  isPendingContext, isPendingDocument, isPendingImage, isPendingRecording,
+  MAX_ATTACHMENT_COUNT, MAX_IMAGE_BYTES, MAX_IMAGE_COUNT, MAX_PDF_BYTES,
+  MAX_TOTAL_ATTACHMENT_BYTES, MAX_TOTAL_IMAGE_BYTES, sniffBase64ImageMime, sniffBase64Pdf,
+  type PendingAttachment,
+} from './attachments';
+import { restoreMarks, saveMarks, type SavedMarks } from './attachmentMentions';
+import { contextError, MAX_CONTEXT_BYTES } from './localContext';
+import { MAX_RECORDINGS, recordingBytes } from './recordings';
+import { isPrivateCommand, isPrivatePrefix } from './secretCommands';
+import { DRAFTS_STORAGE_KEY, MAX_DRAFT_LENGTH, replaceSavedDraft } from './drafts';
+import { normalizeSessionId } from './sessionMentions';
+import { readSessionState, SESSION_STATE_STORAGE_KEY, type SessionUiState } from './sessionState';
+import { validAccessWorkspace } from './workspaceAccess';
+import type { WorkbenchState } from './workbench';
+
+// This window only. A saved root owns one complete, ordered tray. Never
+// retain a session, editor, source path, permission, pending read or send.
+export interface ParkedFiles {
+  readonly workspace: string;
+  readonly session: string;
+  readonly created: number;
+  readonly draft: string;
+  readonly files: readonly PendingAttachment[];
+  readonly bytes: number;
+}
+type Visibility = Pick<SessionUiState, 'archived' | 'hidden'>;
+interface Display {
+  board: Pick<WorkbenchState, 'workspacePath' | 'activeSessionId' | 'activeSession' | 'sessions'>;
+  sessionUi: Visibility;
+  pendingDelete: { hiddenIds: string[] } | null;
+  phase: string;
+  draft: string;
+  historyCursor: number | null;
+  historyDraft: string;
+  pendingAttachments: PendingAttachment[];
+  attachmentRead: symbol | null;
+  pendingSessionId: string | null;
+  setupReconfigure: boolean;
+  shellMode: boolean;
+  sendingTurnId: string | null;
+  rejected: readonly { activeSessionId: string | null }[];
+  retainedSubmission?: object;
+  parkedAttachments: readonly ParkedFiles[];
+}
+
+const LIMIT = 6;
+const BUDGET = MAX_TOTAL_ATTACHMENT_BYTES;
+function visible(state: Visibility, id: string) {
+  const matches = (key: string) => normalizeSessionId(key) === id;
+  return !state.archived.some(matches) && !state.hidden.some(matches);
+}
+
+function owner(state: Display, id: string) {
+  const { board } = state;
+  if (state.phase !== 'ready' || !validAccessWorkspace(board.workspacePath) ||
+      normalizeSessionId(id) !== id || id === '00000000-0000-0000-0000-000000000000' ||
+      !visible(state.sessionUi, id) || state.pendingDelete?.hiddenIds.some(key => normalizeSessionId(key) === id) ||
+      state.rejected.some(row => row.activeSessionId === id)) return null;
+  const rows = board.sessions.filter(row => normalizeSessionId(row.id) === id);
+  const root = rows[0];
+  if (rows.length !== 1 || root.id !== id || root.parent_id !== null ||
+      !Number.isSafeInteger(root.created_at) || root.created_at <= 0) return null;
+  if (board.activeSessionId === id && (board.activeSession?.id !== id ||
+      board.activeSession.parent_id !== null || board.activeSession.created_at !== root.created_at)) return null;
+  return root.created_at;
+}
+
+function originalDraft(s: Display) {
+  return s.historyCursor === null ? s.draft : s.historyDraft;
+}
+
+/** Validate the already staged, inline payload once. Never reinterpret an
+ * untrusted filename as a path, a textarea substring as a file reference,
+ * or a display URL as the source of an attachment. */
+function snapshot(files: PendingAttachment[], text: string, marks: SavedMarks) {
+  if (!files.length || files.length > MAX_ATTACHMENT_COUNT) return null;
+  const seen = new Set<string>();
+  let media = 0, context = 0, images = 0, imageBytes = 0, recordings = 0;
+  for (const file of files) {
+    if (!file.id || file.id.length > 256 || seen.has(file.id) || !file.name || file.name.length > 400 ||
+        /[\\/\p{Cc}\p{Cs}\p{Bidi_Control}]/u.test(file.name) ||
+        !Number.isSafeInteger(file.size) || file.size <= 0) return null;
+    seen.add(file.id);
+    if (isPendingContext(file)) {
+      context += file.size;
+      if (context > MAX_CONTEXT_BYTES || contextError(file, file.media_type === 'text/x-directory-list')) return null;
+      continue;
+    }
+    media += file.size;
+    if (media > MAX_TOTAL_ATTACHMENT_BYTES || recordingBytes(file.data) !== file.size) return null;
+    if (isPendingDocument(file)) {
+      if (file.size > MAX_PDF_BYTES || !sniffBase64Pdf(file.data)) return null;
+    } else if (isPendingRecording(file)) {
+      if (++recordings > MAX_RECORDINGS) return null;
+    } else {
+      imageBytes += file.size;
+      const prefix = 'data:' + file.media_type + ';base64,';
+      if (++images > MAX_IMAGE_COUNT || imageBytes > MAX_TOTAL_IMAGE_BYTES || file.size > MAX_IMAGE_BYTES ||
+          sniffBase64ImageMime(file.data) !== file.media_type || file.previewUrl?.length !== prefix.length + file.data.length ||
+          !file.previewUrl.startsWith(prefix) || !file.previewUrl.endsWith(file.data)) return null;
+    }
+  }
+  // The bytes are immutable strings. Detach mutable metadata from the old
+  // tray and its undo stack, preserving only pre-existing, intact spans.
+  const saved = restoreMarks(files, text, marks).map(file => Object.freeze({
+    ...file,
+    ...(isPendingImage(file) && file.optimization && { optimization: Object.freeze({ ...file.optimization }) }),
+    ...(file.mentions && { mentions: Object.freeze(file.mentions.map(mark => Object.freeze({ ...mark }))) }),
+  }));
+  return { files: Object.freeze(saved), bytes: media + context };
+}
+
+/** Equal expected and replacement values make replaceSavedDraft a strictly
+ * read-only comparison, including for an empty draft with just an image. */
+export function stillSaved(row: ParkedFiles) {
+  const ui = readSessionState();
+  return !!ui && visible(ui, row.session) && !!replaceSavedDraft(row.session, row.draft, row.draft);
+}
+
+/** Check the event itself, even if an intervening edit or archive was
+ * already reversed in another window. No storage changes are made here. */
+export function afterExternalEdit(rows: readonly ParkedFiles[], event: StorageEvent) {
+  if (!rows.length || (event.key !== null && event.key !== DRAFTS_STORAGE_KEY &&
+      event.key !== SESSION_STATE_STORAGE_KEY)) return rows;
+  if (!event.newValue || !event.key) return [];
+  const source = { getItem: () => event.newValue, setItem() { throw new Error('Read only'); } };
+  const ui = event.key === SESSION_STATE_STORAGE_KEY && readSessionState(source);
+  const kept = rows.filter(row => ui === false
+    ? !!replaceSavedDraft(row.session, row.draft, row.draft, source)
+    : ui && visible(ui, row.session));
+  return kept.length === rows.length ? rows : kept;
+}
+
+function capture(from: Display, to: Display, marks: SavedMarks): ParkedFiles | undefined {
+  const session = from.board.activeSessionId;
+  const destination = to.board.activeSessionId;
+  const workspace = from.board.workspacePath;
+  if (!session || !destination || session === destination || from.pendingSessionId !== destination ||
+      workspace !== to.board.workspacePath || !from.pendingAttachments.length || from.attachmentRead ||
+      from.sendingTurnId || from.retainedSubmission || from.setupReconfigure || from.shellMode ||
+      !owner(to, destination)) return;
+  const created = owner(from, session);
+  const draft = originalDraft(from);
+  if (!created || draft.length > MAX_DRAFT_LENGTH || isPrivateCommand(draft) || isPrivatePrefix(draft)) return;
+  const saved = snapshot(from.pendingAttachments, draft,
+    from.historyCursor === null ? saveMarks(from.pendingAttachments) : marks);
+  if (!saved) return;
+  const row = Object.freeze({ session, workspace, created, draft, ...saved });
+  if (stillSaved(row)) return row;
+}
+
+export function reconcileAttachments(
+  previous: Display, next: Display, savedDraft: (id: string) => string, marks: SavedMarks,
+): readonly ParkedFiles[] {
+  const added = capture(previous, next, marks);
+  const rows = next.parkedAttachments;
+  if (!added && !rows.length) return rows;
+  const result: ParkedFiles[] = [];
+  let bytes = 0;
+  for (const row of added ? [added, ...rows] : rows) {
+    if (result.length >= LIMIT) break;
+    if (row.workspace !== next.board.workspacePath || owner(next, row.session) !== row.created ||
+        savedDraft(row.session) !== row.draft || (row !== added && row.session === added?.session) ||
+        (next.board.activeSessionId === row.session && (next.pendingAttachments.length ||
+          next.sendingTurnId || next.retainedSubmission || originalDraft(next) !== row.draft))) continue;
+    if (bytes + row.bytes > BUDGET) continue;
+    bytes += row.bytes;
+    result.push(row);
+  }
+  return result.length === rows.length && result.every((item, i) => item === rows[i]) ? rows : result;
+}
+
+export function currentParkedFiles(state: Display) {
+  const session = state.board.activeSessionId;
+  if (!session || !state.parkedAttachments.length || state.historyCursor !== null || state.shellMode ||
+      state.setupReconfigure || state.pendingSessionId || state.sendingTurnId || state.retainedSubmission ||
+      state.attachmentRead || state.pendingAttachments.length) return;
+  const row = state.parkedAttachments.find(item => item.session === session);
+  if (row && row.workspace === state.board.workspacePath && row.draft === state.draft &&
+      owner(state, session) === row.created) return row;
+}

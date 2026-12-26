@@ -5555,6 +5555,8 @@ impl AppState {
             Overlay::Stash { selected, deleting } => {
                 *selected = wrap_index(*selected, stashed, delta);
                 *deleting = false;
+                self.painted_delete = None;
+                self.interrupt_drafts(None);
             }
             Overlay::Slash {
                 selected, matches, ..
@@ -5646,7 +5648,7 @@ impl AppState {
                 selected, matches, ..
             } => {
                 if let Some(menu) = &mut self.skill_menu {
-                    menu.pointer.invalidate();
+                    menu.invalidate();
                 }
                 *selected = wrap_index(*selected, matches.len(), delta);
             }
@@ -5795,7 +5797,7 @@ impl AppState {
         let overlay = self.overlay.clone();
         match overlay {
             Overlay::Stash { selected, deleting } => {
-                if !deleting {
+                if !deleting && !self.paged_draft_waiting() && !self.draft_picker_blurred() {
                     self.restore_stash(selected);
                 }
                 Vec::new()

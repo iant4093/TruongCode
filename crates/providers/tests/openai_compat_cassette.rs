@@ -2029,6 +2029,88 @@ async fn explicit_responses_endpoint_retries_and_round_trips_function_items() {
 }
 
 #[tokio::test]
+async fn responses_http_requires_consistent_sse_and_json_before_releasing_a_sparse_call() {
+    let call = json!({
+        "type":"function_call","id":"fc","call_id":"call_1","name":"write",
+        "arguments":"{\"path\":\"PRIVATE\"}","status":"completed","error":null
+    });
+    let completed = json!({"type":"response.completed","response":{
+        "status":"completed","finish_reason":"function_call",
+        "usage":{"input_tokens":12,"output_tokens":6},"output":[call]
+    }});
+    for (prefix, confirmed) in [
+        ("", true),
+        ("event: message\r\n", true),
+        ("event: response.completed\r\n", true),
+        ("event: response.failed\r\n", false),
+        ("event:  response.cancelled\r\n", false),
+        ("event: response.incomplete\r\n", false),
+        ("event: response.output_item.done\r\n", false),
+    ] {
+        let mut turn = responses_turn(vec![
+            json!({"type":"response.output_item.done","item":call}),
+        ]);
+        turn.sse_frames
+            .push(format!("{prefix}data: {completed}\r\n\r\n"));
+        let server = MockServer::start(vec![turn]).await;
+        let chunks = collect_chunks(
+            &provider(&format!("{}/responses", server.base_url)),
+            base_request(),
+        )
+        .await;
+        assert_eq!(server.requests().len(), 1);
+        assert!(chunks
+            .iter()
+            .any(|chunk| matches!(chunk, Ok(StreamChunk::Usage(u))
+            if u.input_tokens == 12 && u.output_tokens == 6)));
+        if confirmed {
+            let chunks = ok_chunks(&chunks);
+            assert_eq!(chunks.iter().filter(|c| matches!(c, StreamChunk::ToolCallStart { call_id, .. } if call_id == "call_1")).count(), 1);
+            assert!(
+                matches!(chunks.last(), Some(StreamChunk::Done { stop_reason }) if stop_reason == "tool_calls")
+            );
+        } else {
+            assert!(
+                matches!(
+                    chunks.as_slice(),
+                    [Ok(StreamChunk::Usage(_)), Err(ProviderError::Stream { .. })]
+                ),
+                "{prefix} {chunks:?}"
+            );
+            assert!(!format!("{chunks:?}").contains("PRIVATE"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn responses_http_rejects_foreign_output_and_charges_before_or_during_decode() {
+    let call = json!({"type":"function_call","id":"fc","call_id":"call_1",
+        "name":"write","arguments":"{}","status":"completed"});
+    for event in ["response.failed", "response.completed"] {
+        let mut turn = responses_turn(vec![
+            json!({"type":"response.output_item.done","response_id":"original","item":call}),
+        ]);
+        let foreign = json!({"type":"response.completed","response":{
+            "id":"foreign","status":"completed","usage":{"input_tokens":12,"output_tokens":6},
+            "output":[call]
+        }});
+        turn.sse_frames
+            .push(format!("event: {event}\r\ndata: {foreign}\r\n\r\n"));
+        let server = MockServer::start(vec![turn]).await;
+        let chunks = collect_chunks(
+            &provider(&format!("{}/responses", server.base_url)),
+            base_request(),
+        )
+        .await;
+        assert!(
+            matches!(chunks.as_slice(), [Err(ProviderError::Stream { .. })]),
+            "{chunks:?}"
+        );
+        assert_eq!(server.requests().len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn responses_rejects_truncated_tool_turn_even_with_chat_done_sentinel() {
     for sentinel in [false, true] {
         let mut turn = responses_turn(vec![

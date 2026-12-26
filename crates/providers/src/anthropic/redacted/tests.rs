@@ -496,6 +496,212 @@ fn args(index: usize, delta: &str) -> Event {
 }
 
 #[tokio::test]
+async fn conflicting_event_types_and_embedded_errors_never_confirm_anthropic_tools() {
+    let req = request(MODEL);
+    for provider in [
+        client("anthropic", BASE, KEY),
+        client("alias", "https://example.invalid", KEY),
+    ] {
+        for bad in [
+            event(
+                "content_block_stop",
+                json!({"type":"error","index":1,"error":{"message":SECRET}}),
+            ),
+            event(
+                "content_block_stop",
+                json!({"type":"message_stop","index":1}),
+            ),
+            event(
+                "content_block_stop",
+                json!({"type":"content_block_stop","index":1,"error":{"message":SECRET}}),
+            ),
+            event(
+                "content_block_delta",
+                json!({"index":1,"delta":{"type":"input_json_delta","partial_json":SECRET,"error":true}}),
+            ),
+            event(
+                "content_block_start",
+                json!({"index":2,"content_block":{"type":"text","text":SECRET,"error":{"message":SECRET}}}),
+            ),
+            event("ping", json!({"type":"error","message":SECRET})),
+            event(
+                "message_delta",
+                json!({"type":"message_delta","delta":{"error":{"message":SECRET}}}),
+            ),
+            event("", json!({"type":"message_delta","delta":{"error":SECRET}})),
+        ] {
+            let mut frames = Vec::from(hidden(0, SECRET));
+            frames.push(tool(1, "call-1"));
+            let closes = bad.event == "content_block_stop";
+            frames.push(bad);
+            if !closes {
+                frames.push(end(1));
+            }
+            frames.extend(stop("tool_use"));
+            let chunks = decode(&provider, &req, frames).await;
+            assert_rejected_batch(&chunks);
+            assert!(!format!("{chunks:?}").contains(SECRET));
+        }
+    }
+}
+
+#[tokio::test]
+async fn conflicting_anthropic_terminals_keep_billing_private_and_drop_replay() {
+    let req = request(MODEL);
+    for provider in [
+        client("anthropic", BASE, KEY),
+        client("alias", "https://example.invalid", KEY),
+    ] {
+        for bad in [
+            event(
+                "message_stop",
+                json!({"type":"error","message":SECRET,"usage":{"output_tokens":12}}),
+            ),
+            event(
+                "message_stop",
+                json!({"type":"message_stop","delta":{"error":SECRET},"usage":{"output_tokens":12}}),
+            ),
+            event(
+                "error",
+                json!({"type":"message_stop","message":SECRET,"usage":{"output_tokens":12}}),
+            ),
+        ] {
+            let frames = vec![
+                event(
+                    "message_start",
+                    json!({"message":{"usage":{"input_tokens":9}}}),
+                ),
+                tool(1, "call-1"),
+                end(1),
+                event("message_delta", json!({"delta":{"stop_reason":"tool_use"}})),
+                bad,
+            ];
+            let chunks = decode(&provider, &req, frames).await;
+            assert_rejected_batch(&chunks);
+            assert!(matches!(&chunks[1], Ok(StreamChunk::Usage(u)) if u.input_tokens == 9));
+            assert!(!format!("{chunks:?}").contains(SECRET));
+        }
+    }
+}
+
+#[tokio::test]
+async fn anthropic_bare_errors_and_failed_hidden_stops_cannot_reopen_a_tool_batch() {
+    let provider = client("anthropic", BASE, KEY);
+    for failed in [
+        vec![event(
+            "message",
+            json!({"error":{"message":SECRET},"usage":{"output_tokens":12}}),
+        )],
+        vec![
+            start(2, json!({"type":"redacted_thinking","data":SECRET})),
+            event(
+                "content_block_stop",
+                json!({"type":"error","index":2,"error":{"message":SECRET}}),
+            ),
+        ],
+    ] {
+        let mut frames = vec![tool(1, "call-1"), end(1)];
+        frames.extend(failed);
+        frames.extend(stop("tool_use"));
+        let chunks = decode(&provider, &request(MODEL), frames).await;
+        assert_rejected_batch(&chunks);
+        assert!(!format!("{chunks:?}").contains(SECRET));
+    }
+}
+
+#[tokio::test]
+async fn anthropic_malformed_nested_errors_never_echo_bad_wire_values() {
+    let chunks = decode(
+        &client("alias", "https://example.invalid", KEY),
+        &request(MODEL),
+        vec![event(
+            "content_block_delta",
+            json!({
+                "index":SECRET,"delta":{"type":"input_json_delta","error":{"message":SECRET}}
+            }),
+        )],
+    )
+    .await;
+    assert!(
+        matches!(&chunks[..], [Err(ProviderError::Decode { message })]
+        if message.contains("content_block_delta") && !message.contains(SECRET))
+    );
+}
+
+#[tokio::test]
+async fn unknown_anthropic_events_cannot_hide_errors_and_release_a_staged_tool() {
+    let req = request(MODEL);
+    for provider in [
+        client("anthropic", BASE, KEY),
+        client("alias", "https://example.invalid", KEY),
+    ] {
+        for (name, payload) in [
+            ("future_event", json!({"type":"error","error":SECRET})),
+            ("future_event", json!({"type":"error","message":SECRET})),
+            ("future_event", json!({"error":{"message":SECRET}})),
+            (
+                "future_event",
+                json!({"type":"future_payload","error":SECRET}),
+            ),
+            ("future_event", json!({"type":17,"error":SECRET})),
+            ("message", json!({"type":"future_payload","error":SECRET})),
+            ("", json!({"type":"future_payload","error":SECRET})),
+        ] {
+            let mut frames = Vec::from(hidden(0, SECRET));
+            frames.extend([tool(1, "call-1"), end(1)]);
+            let [delta, stop] = stop("tool_use");
+            frames.extend([delta, event(name, payload), stop]);
+            let chunks = decode(&provider, &req, frames).await;
+            assert_rejected_batch(&chunks);
+            assert!(!format!("{chunks:?}").contains(SECRET));
+        }
+    }
+}
+
+#[tokio::test]
+async fn anthropic_data_only_events_and_sparse_named_events_still_complete() {
+    let provider = client("anthropic", BASE, KEY);
+    for unnamed in ["", "message"] {
+        let frames = vec![
+            event(
+                "future_event",
+                json!({"type":"future_payload","error":null,"note":SECRET}),
+            ),
+            event("future_event", json!({"type":"message_stop","note":SECRET})),
+            event(
+                unnamed,
+                json!({"type":"future_payload","info":{"error":SECRET}}),
+            ),
+            Event {
+                event: "future_event".into(),
+                data: "opaque extension".into(),
+                ..Default::default()
+            },
+            event(
+                unnamed,
+                json!({"type":"message_start","message":{"usage":{"input_tokens":9}}}),
+            ),
+            tool(1, "call-1"),
+            event(
+                unnamed,
+                json!({"type":"content_block_stop","index":1,"error":null}),
+            ),
+            event(
+                "message_delta",
+                json!({"delta":{"stop_reason":"tool_use","error":null},"usage":{"output_tokens":12}}),
+            ),
+            event(unnamed, json!({"type":"message_stop"})),
+        ];
+        let chunks = decode(&provider, &request(MODEL), frames).await;
+        assert!(matches!(&chunks[..], [
+            Ok(StreamChunk::ToolCallStart { call_id, .. }),
+            Ok(StreamChunk::Usage(u)),
+            Ok(StreamChunk::Done { stop_reason })
+        ] if call_id == "call-1" && u.input_tokens == 9 && u.output_tokens == 12 && stop_reason == "tool_use"));
+    }
+}
+
+#[tokio::test]
 async fn direct_tool_conflicts_and_late_fragments_never_authorize_preceding_calls() {
     let req = request(MODEL);
     let provider = client("anthropic", "https://api.anthropic.com/", KEY);

@@ -50,6 +50,169 @@ async fn browse(host: &mut Host) -> String {
     screen
 }
 
+async fn terminal_key(host: &mut Host, code: KeyCode) {
+    host.handle_terminal_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
+        .await;
+}
+
+#[tokio::test]
+async fn stash_pages_revoke_the_old_delete_and_wait_for_the_same_visible_draft() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    for mini in [true, false] {
+        let mut host = test_host(&f).await;
+        host.state.mini_replay = mini.then_some(5);
+        for i in (0..=12).rev() {
+            host.state
+                .composer
+                .set_text(&format!("Plan {i:02}\nPRIVATE_LATER_LINE\n"));
+            host.state.stash_draft();
+        }
+        terminal_key(&mut host, KeyCode::F(10)).await;
+        draw(&mut host);
+        terminal_key(&mut host, KeyCode::Delete).await;
+        draw(&mut host);
+        assert!(host.state.delete_frame_current());
+        host.state
+            .check_draft_screen(ratatui::layout::Size::new(24, 8));
+        terminal_key(&mut host, KeyCode::Delete).await;
+        assert_eq!(host.state.stash_len(), 13);
+        draw(&mut host);
+        assert!(host.state.delete_frame_current());
+        for (key, target) in [
+            (KeyCode::PageDown, 10),
+            (KeyCode::PageDown, 0),
+            (KeyCode::PageUp, 12),
+            (KeyCode::PageUp, 2),
+            (KeyCode::Home, 0),
+            (KeyCode::End, 12),
+        ] {
+            terminal_key(&mut host, key).await;
+            assert!(
+                matches!(host.state.overlay, Overlay::Stash { selected, deleting: false } if selected == target)
+            );
+            assert!(host.awaiting_confirmation_frame());
+            assert!(!host.state.delete_frame_current());
+            for buffered in [KeyCode::Enter, KeyCode::Delete, KeyCode::Char('s')] {
+                terminal_key(&mut host, buffered).await;
+                assert!(host.state.composer.is_empty());
+                assert!(
+                    matches!(host.state.overlay, Overlay::Stash { selected, deleting: false } if selected == target)
+                );
+            }
+            let screen = draw(&mut host);
+            assert!(
+                screen.contains("3 lines") && screen.contains(&format!("Plan {target:02}")),
+                "{screen}"
+            );
+            assert!(!screen.contains("PRIVATE_LATER_LINE"));
+            assert!(!host.awaiting_confirmation_frame());
+        }
+        host_key(&mut host, KeyCode::Home, KeyModifiers::SHIFT).await;
+        host_key(&mut host, KeyCode::PageUp, KeyModifiers::ALT).await;
+        assert!(matches!(
+            host.state.overlay,
+            Overlay::Stash {
+                selected: 12,
+                deleting: false
+            }
+        ));
+        host.handle_terminal_event(Event::Resize(15, 4)).await;
+        fork_picker::draw(&mut host, 15, 4);
+        terminal_key(&mut host, KeyCode::Enter).await;
+        assert!(host.state.composer.is_empty());
+        host.handle_terminal_event(Event::FocusLost).await;
+        draw(&mut host);
+        terminal_key(&mut host, KeyCode::Home).await;
+        terminal_key(&mut host, KeyCode::Enter).await;
+        host.handle_terminal_event(Event::FocusGained).await;
+        terminal_key(&mut host, KeyCode::Enter).await;
+        assert!(host.state.composer.is_empty());
+        draw(&mut host);
+        host.state.transcript_epoch += 1;
+        terminal_key(&mut host, KeyCode::Enter).await;
+        assert!(host.state.composer.is_empty());
+        assert_eq!(host.state.stash_len(), 13);
+        draw(&mut host);
+        terminal_key(&mut host, KeyCode::Enter).await;
+        assert_eq!(host.state.composer.text(), "Plan 12\nPRIVATE_LATER_LINE\n");
+        assert_eq!(host.state.stash_len(), 12);
+        assert!(host.state.composer.history().is_empty());
+        assert!(!store_path(&host).exists());
+        host.runtime.shutdown().await;
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn saved_draft_pages_revoke_old_tickets_and_cannot_move_a_confirmation() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    for i in (1..=12).rev() {
+        save(&mut host, &format!("Prompt {i:02}")).await;
+    }
+    memory(&mut host, "Prompt 00\nPRIVATE_LATER_LINE").await;
+    terminal_key(&mut host, KeyCode::Char('s')).await;
+    assert!(host.awaiting_confirmation_frame());
+    let review = draw(&mut host);
+    assert!(review.contains("Y Save copy"));
+    terminal_key(&mut host, KeyCode::End).await;
+    assert!(
+        matches!(&host.state.overlay, Overlay::SavedDrafts(panel) if panel.mode == Mode::Save && panel.selected == 0)
+    );
+    terminal_key(&mut host, KeyCode::Char('y')).await;
+    let initial = draw(&mut host);
+    assert!(
+        initial.contains("2 lines") && !initial.contains("PRIVATE_LATER_LINE"),
+        "{initial}"
+    );
+    let path = store_path(&host);
+    let bytes = std::fs::read(&path).unwrap();
+    let stale = press_key(&mut host.state, KeyCode::Enter).pop().unwrap();
+    for (key, target) in [
+        (KeyCode::PageDown, 10),
+        (KeyCode::PageDown, 0),
+        (KeyCode::PageUp, 12),
+        (KeyCode::PageUp, 2),
+        (KeyCode::Home, 0),
+        (KeyCode::End, 12),
+    ] {
+        terminal_key(&mut host, key).await;
+        assert!(host.awaiting_confirmation_frame());
+        assert!(matches!(&host.state.overlay, Overlay::SavedDrafts(panel)
+            if panel.mode == Mode::List && panel.selected == target && !panel.visible && panel.pending.is_none()));
+        terminal_key(&mut host, KeyCode::Enter).await;
+        terminal_key(&mut host, KeyCode::Delete).await;
+        assert!(draw(&mut host).contains(&format!("Prompt {target:02}")));
+        host.execute_effect(stale.clone()).await;
+        assert!(host.state.composer.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+    terminal_key(&mut host, KeyCode::Delete).await;
+    assert!(host.awaiting_confirmation_frame());
+    terminal_key(&mut host, KeyCode::Char('y')).await;
+    assert!(draw(&mut host).contains("Delete saved draft?"));
+    host.state
+        .check_draft_screen(ratatui::layout::Size::new(26, 8));
+    terminal_key(&mut host, KeyCode::Char('y')).await;
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert!(draw(&mut host).contains("Delete saved draft?"));
+    terminal_key(&mut host, KeyCode::Home).await;
+    assert!(matches!(&host.state.overlay, Overlay::SavedDrafts(panel)
+        if panel.mode == Mode::Delete && panel.selected == 12));
+    terminal_key(&mut host, KeyCode::Esc).await;
+    draw(&mut host);
+    terminal_key(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.state.composer.text(), "Prompt 12");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(host.state.stash_len(), 13);
+    assert!(provider.turn_requests().is_empty());
+    host.runtime.shutdown().await;
+    provider.shutdown();
+}
+
 #[tokio::test]
 async fn saved_drafts_cross_launch_restores_unicode_selection_as_a_copy_and_deletes_only_on_confirmation(
 ) {

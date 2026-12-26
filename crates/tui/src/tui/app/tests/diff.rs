@@ -1477,3 +1477,73 @@ async fn saved_change_requires_visible_call_and_current_permission_on_every_revi
     assert_eq!(provider.turn_requests().len(), 2);
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn diff_shortcuts_apply_only_to_the_loaded_view_and_keep_nested_reviews_in_control() {
+    use crossterm::event::KeyEventKind;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.keymap = serde_json::from_str(
+        r#"{"keybinds":{
+        "diff.next_hunk":"h","diff.mark_reviewed":"x","diff.next_file":"z",
+        "diff.help":"t","diff.close":"f5","session.new":"f5","diff.switch_source":"r"
+    }}"#,
+    )
+    .unwrap();
+    change(&mut host, "apply_patch", PATCH);
+    submit_draft(&mut host, "/diff").await;
+    assert!(screen(&mut host).contains("F1 Keys"));
+    key(&mut host, ']').await;
+    assert_eq!(panel(&host).cursor, 0);
+    key(&mut host, 'h').await;
+    assert_eq!(panel(&host).cursor, 5);
+    key(&mut host, 'm').await;
+    assert!(!panel(&host).files[0].reviewed);
+    key(&mut host, 'x').await;
+    assert!(panel(&host).files[0].reviewed);
+    host.handle_terminal_event(Event::Key(KeyEvent::new_with_kind(
+        KeyCode::Char('x'),
+        KeyModifiers::NONE,
+        KeyEventKind::Repeat,
+    )))
+    .await;
+    assert!(panel(&host).files[0].reviewed);
+    key(&mut host, 't').await;
+    let help = screen_at(&mut host, 102, 16);
+    assert!(
+        help.contains("keyboard shortcuts") && help.contains("Esc / F5"),
+        "{help}"
+    );
+    host_key_plain(&mut host, KeyCode::End).await;
+    let more = screen_at(&mut host, 102, 16);
+    assert!(
+        more.contains("Mark reviewed") && more.contains("F1 / t"),
+        "{more}"
+    );
+    key(&mut host, 'x').await;
+    assert!(panel(&host).files[0].reviewed);
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    key(&mut host, '/').await;
+    key(&mut host, 'x').await;
+    key(&mut host, 'z').await;
+    assert!(panel(&host).filter.is_some());
+    assert!(panel(&host).files[0].reviewed);
+    assert_eq!(panel(&host).selected, 0);
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    key(&mut host, 'r').await;
+    assert!(panel(&host).choice.is_some());
+    key(&mut host, 'z').await;
+    assert_eq!(panel(&host).selected, 0);
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    key(&mut host, 'z').await;
+    assert_eq!(panel(&host).selected, 1);
+    let id = host.session_id;
+    key(&mut host, 'q').await;
+    assert!(host.state.displayed_diff().is_some());
+    host_key_plain(&mut host, KeyCode::F(5)).await;
+    assert!(host.state.overlay.is_none());
+    assert_eq!(host.session_id, id);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

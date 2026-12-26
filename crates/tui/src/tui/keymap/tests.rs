@@ -497,3 +497,180 @@ fn palette_help_and_settings_aliases_follow_live_shortcuts_without_stale_default
         assert!(serde_json::from_str::<Keymap>(&format!(r#"{{"{key}":"f5"}}"#)).is_err());
     }
 }
+
+#[test]
+fn review_accelerators_cannot_steal_plain_typing_editing_or_global_shortcuts() {
+    let mut s = state(
+        r#"{"keybinds":{"diff.help":"x","diff.down":"f5","diff.up":"ctrl+b","input.buffer.end":"f5","session.new":"f5","diff.first":"ctrl+x"}}"#,
+    );
+    let map = &s.keymap;
+    for (key, mods, expected) in [
+        (KeyCode::Char('x'), NONE, Action::DiffHelp),
+        (KeyCode::Char('x'), CTRL, Action::DiffFirst),
+        (KeyCode::Char('b'), CTRL, Action::DiffUp),
+        (KeyCode::F(5), NONE, Action::DiffDown),
+        (KeyCode::Char('G'), NONE, Action::DiffLast),
+        (KeyCode::Char('g'), Mods::SHIFT, Action::DiffLast),
+    ] {
+        assert_eq!(map.review_key(KeyEvent::new(key, mods)), Some(expected));
+    }
+    assert_eq!(map.review_key(KeyEvent::new(KeyCode::Down, NONE)), None);
+    assert_eq!(
+        map.review_key(KeyEvent::new(KeyCode::Char('?'), Mods::SHIFT)),
+        None
+    );
+    for c in "jxb".chars() {
+        assert!(press(&mut s, KeyCode::Char(c), NONE).is_empty());
+    }
+    assert_eq!(s.composer.text(), "jxb");
+    assert!(press(&mut s, KeyCode::Home, NONE).is_empty());
+    assert_eq!(s.composer.cursor(), 0);
+    assert!(press(&mut s, KeyCode::F(5), NONE).is_empty());
+    assert_eq!(s.composer.cursor(), 3);
+    assert!(press(&mut s, KeyCode::Char('x'), CTRL).is_empty());
+    assert!(s.leader_pending());
+}
+
+#[test]
+fn review_overrides_keep_find_approval_and_text_keys_reserved() {
+    for name in [
+        "enter",
+        "shift+enter",
+        "ctrl+j",
+        "ctrl+c",
+        "f7",
+        "f12",
+        "/",
+        "shift+m",
+        "shift+f",
+        "shift+a",
+        "shift+d",
+        "shift+b",
+        "<leader>c",
+        "left",
+        "alt+pageup",
+    ] {
+        let text = format!(r#"{{"diff.mark_reviewed":"{name}"}}"#);
+        assert!(serde_json::from_str::<Keymap>(&text).is_err(), "{text}");
+    }
+    for name in ["j", "q", "down", "up", "ctrl+b", "shift+g", "?", "]"] {
+        for action in ["session.new", "input.buffer.end", "leader", "diff.open"] {
+            let text = format!(r#"{{"{action}":"{name}"}}"#);
+            assert!(serde_json::from_str::<Keymap>(&text).is_err(), "{text}");
+        }
+    }
+    assert!(serde_json::from_str::<Keymap>(r#"{"diff.help":"k","diff.down":"k"}"#).is_err());
+    let keys = Keymap::default();
+    for &action in Action::ALL.iter().filter(|a| a.review()) {
+        for key in keys.active(action) {
+            assert!(key.accepted_by(action));
+            assert_eq!(keys.bound(key), None);
+        }
+    }
+}
+
+fn visible_hint_frame(state: &mut AppState) -> String {
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(162, 100)).unwrap();
+    terminal
+        .draw(|frame| render::draw_interactive(frame, state))
+        .unwrap();
+    terminal
+        .backend()
+        .buffer()
+        .content()
+        .chunks(162)
+        .map(|line| line.iter().map(|c| c.symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn pending_prefix_only_offers_live_suffixes_and_does_not_edit_the_draft() {
+    let mut s = state(
+        r#"{"leader":"f11","session.list":"<leader>e","session.tab.list":"f3,<leader>z","model.list":"f4","session.queued_prompts":"none"}"#,
+    );
+    s.composer.set_text("literal Ctrl+X T with Ctrl+X Q");
+    assert!(press(&mut s, KeyCode::F(11), Mods::empty()).is_empty());
+    assert_eq!(s.leader_controls(), vec![("Z".to_owned(), "tabs")]);
+    let page = visible_hint_frame(&mut s);
+    assert!(page.contains("F11") && page.contains("Z  tabs") && page.contains("guide"));
+    for wrong in ["T  tabs", "M  models", "Q  queue", "E  editor", "F3  tabs"] {
+        assert!(!page.contains(wrong), "{wrong}");
+    }
+    assert_eq!(
+        s.short_hint("session.queued_prompts", "Ctrl+X Q", "/queue"),
+        "/queue"
+    );
+    assert_eq!(s.live_tab_key(11), "F3");
+    assert_eq!(s.composer.text(), "literal Ctrl+X T with Ctrl+X Q");
+    assert_eq!(
+        press(&mut s, KeyCode::Char('e'), Mods::empty()),
+        vec![Effect::OpenSessions]
+    );
+}
+
+#[test]
+fn changing_one_digit_or_group_member_never_keeps_a_phantom_range() {
+    let mut s = state(
+        r#"{"leader":"f11","session.list":"<leader>1","session.new":"<leader>r","prompt.skills":"<leader>h","session.tab.select.2":"f4","model.list":"f3"}"#,
+    );
+    assert_eq!(s.live_tab_key(1), "Ctrl+1");
+    assert_eq!(s.live_tab_key(2), "F11 2");
+    s.view.leader_pins = true;
+    assert_eq!(s.live_tab_key(2), "F4");
+    assert_eq!(s.live_tab_key(10), "F11 0");
+    assert_eq!(s.live_tab_key(11), "F11 T");
+    let rows = s.keymap.rows(s.view, true);
+    assert!(rows.contains(&("F11 P".into(), "Browse projects")));
+    assert!(rows.contains(&("F11 A".into(), "Review editor selection")));
+    assert!(!rows
+        .iter()
+        .any(|(_, label)| matches!(*label, "Reload workspace" | "Clear editor selection")));
+    assert!(!s.keymap.retain_help("Ctrl+X T / 1…0"));
+    assert_eq!(
+        s.keymap.help_group("F3 then Ctrl+K", "Edit keys").0,
+        "Settings · Ctrl+K"
+    );
+    s.open_help();
+    let page = visible_hint_frame(&mut s);
+    for wrong in [
+        "F3 then Ctrl+K",
+        "P / W / R",
+        "A / N / H",
+        "T / 1…0",
+        "Ctrl+1…0",
+    ] {
+        assert!(!page.contains(wrong), "{wrong}");
+    }
+    assert!(page.contains("F11 R") && page.contains("F11 H"));
+}
+
+#[test]
+fn disabled_leader_never_advertises_dead_chords_or_masks_alternates() {
+    let mut s = state(
+        r#"{"leader":"none","session.tab.select.1":"<leader>v,f3","session.tab.select.2":"none","session.media.view":"<leader>n","diagnostics.list":"f4","session.list":"none","session.new":"f6"}"#,
+    );
+    assert_eq!(s.live_tab_key(1), "F3");
+    assert_eq!(s.live_tab_key(2), "/tabs");
+    assert_eq!(s.live_tab_key(11), "/tabs");
+    assert_eq!(
+        s.short_hint("session.media.view", "Ctrl+X I", "/media"),
+        "/media"
+    );
+    assert_eq!(
+        s.short_hint("diagnostics.list", "Ctrl+X L", "/problems"),
+        "F4"
+    );
+    let screen = visible_hint_frame(&mut s);
+    assert!(screen.contains("F6  new"));
+    assert!(!screen.contains("Ctrl+N  new") && !screen.contains("Ctrl+L  sessions"));
+    s.open_help();
+    let page = visible_hint_frame(&mut s);
+    assert!(page.contains("Unbound") && page.contains("Shortcut prefix"));
+    assert!(
+        !page.contains("Unbound shortcuts")
+            && !page.contains("Unbound T")
+            && !page.contains("Unbound E")
+    );
+}

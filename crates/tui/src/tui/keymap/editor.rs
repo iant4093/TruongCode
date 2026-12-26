@@ -183,7 +183,11 @@ impl Editor {
                     }
                 }
                 if matches!(operation, Operation::Replace | Operation::Add) {
-                    lines.push("Takes priority over built-in prompt shortcuts.".to_owned());
+                    lines.push(if action.review() {
+                        "Only while reading changes. Find and review prompts keep their own keys."
+                    } else {
+                        "Takes priority over built-in prompt shortcuts."
+                    }.to_owned());
                 }
                 Page::Review {
                     operation: operation.title(),
@@ -225,7 +229,9 @@ impl Editor {
                 return;
             }
             if let Some(binding) = self.base.0.iter().find(|b| {
-                b.action != action && b.keys.iter().any(|k| k.matches(key) || key.matches(*k))
+                b.action != action
+                    && b.action.review() == action.review()
+                    && b.keys.iter().any(|k| k.matches(key) || key.matches(*k))
             }) {
                 self.note = Some(format!(
                     "Used by {}. Change it first.",
@@ -301,13 +307,22 @@ impl Editor {
         let picked = matches.get(self.selected).copied();
         if let Phase::Record { operation, chord } = self.phase {
             if let Some(action) = picked.filter(|_| painted) {
-                if action != Action::Leader && !chord && self.base.is_leader(self.view, key) {
+                if action != Action::Leader
+                    && !action.review()
+                    && !chord
+                    && self.base.is_leader(self.view, key)
+                {
                     self.phase = Phase::Record {
                         operation,
                         chord: true,
                     };
                 } else {
-                    self.stage(action, operation, Some(Stroke::pressed(key, chord)));
+                    let stroke = if action.review() {
+                        Stroke::review(key)
+                    } else {
+                        Stroke::pressed(key, chord)
+                    };
+                    self.stage(action, operation, Some(stroke));
                 }
             }
             return Decision::Stay;

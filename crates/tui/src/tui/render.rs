@@ -125,7 +125,7 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     } else if let Some(menu) = state.displayed_diff() {
         let theme = Theme::default();
         let (review, _) = review_chat::draw(frame, state, menu, &theme);
-        diff::draw(frame, review, menu, &theme, state.tab_idle());
+        diff::draw(frame, review, menu, &theme, state.tab_idle(), &state.keymap);
     } else if super::debug::draw(frame, state).is_none() && todos::draw(frame, state).is_none() {
         draw_frame(frame, state, false);
     }
@@ -496,9 +496,10 @@ fn draw_chat(
         }
     }
     let allow_chat = state.tab_idle() && state.worker_parent.is_none();
+    let draft_ready = allow_chat && state.stash_available() && !state.draft_picker_blurred();
     if let Overlay::SavedDrafts(panel) = &mut state.overlay {
         panel.visible =
-            allow_chat && state.session_id == Some(panel.session) && stash::fits(area, panel);
+            draft_ready && state.session_id == Some(panel.session) && stash::fits(area, panel);
     }
     let checkout_ready = state.can_create_checkout();
     if let Overlay::Workspaces(menu) = &mut state.overlay {
@@ -628,7 +629,7 @@ fn draw_chat(
         if let Overlay::Diff(menu) = &mut state.overlay {
             menu.chat = chat;
             diff::prepare(review, menu, idle);
-            menu.painted = diff::draw(frame, review, menu, &theme, idle);
+            menu.painted = diff::draw(frame, review, menu, &theme, idle, &state.keymap);
             return;
         }
     } else if let Overlay::Diff(menu) = &mut state.overlay {
@@ -704,6 +705,7 @@ fn draw_chat(
     if modals.delete_visible {
         state.mark_delete_frame();
     }
+    state.paint_drafts(frame.area().as_size(), modals.memory_visible);
     if let Some(panel) = &mut state.saved_search {
         if viewport
             .as_ref()
@@ -857,6 +859,7 @@ struct ModalLayout {
     steer_visible: bool,
     secret_visible: bool,
     delete_visible: bool,
+    memory_visible: bool,
     agent_page: Option<(usize, bool)>,
     painted_skill: Option<Box<super::app::skill_pointer::Frame>>,
     local_session: Option<uuid::Uuid>,
@@ -899,6 +902,7 @@ fn draw_frame(
                 steer_visible: false,
                 secret_visible: false,
                 delete_visible: false,
+                memory_visible: false,
                 agent_page: None,
                 painted_skill: None,
                 local_session: None,
@@ -1172,7 +1176,10 @@ fn render_status(
         if total > 0 {
             left.push(Span::styled(
                 if area.width >= 100 {
-                    format!("   ⚠ {total} · Ctrl+X L")
+                    format!(
+                        "   ⚠ {total} · {}",
+                        state.short_hint("diagnostics.list", "Ctrl+X L", "/problems")
+                    )
                 } else {
                     format!("   ⚠ {total}")
                 },
@@ -1194,7 +1201,15 @@ fn render_status(
     }
     if state.stash_len() != 0 && state.stash_available() {
         right.push(Span::styled(
-            format!("F10 · {} stashed  ", state.stash_len()),
+            {
+                let key = state.short_hint("prompt.stash.list", "F10", "");
+                let count = state.stash_len();
+                if key.is_empty() {
+                    format!("{count} stashed  ")
+                } else {
+                    format!("{key} · {count} stashed  ")
+                }
+            },
             Style::new().fg(theme.secondary).bg(theme.surface),
         ));
     }
@@ -2345,7 +2360,13 @@ fn render_tool_card(
     let errors = state.current_file_errors(entry, card);
     if !errors.is_empty() {
         out.push(Line::styled(
-            truncate_display("    Current file errors · Ctrl+X L", width),
+            truncate_display(
+                &format!(
+                    "    Current file errors · {}",
+                    state.short_hint("diagnostics.list", "Ctrl+X L", "/problems")
+                ),
+                width,
+            ),
             theme.muted_style(),
         ));
         for issue in errors {
@@ -2413,7 +2434,7 @@ fn render_tool_card(
                         .is_some_and(|id| state.paired_outputs.get(&entry) == Some(&id))
                     && card.name != "request_secret"
                 {
-                    let shortcut = format!("{} O inspect", state.leader_label());
+                    let shortcut = format!("{} inspect", state.short_hint("", "Ctrl+X O", "Click"));
                     let prefix = if width < 65 {
                         "  … ".into()
                     } else {
@@ -2643,8 +2664,9 @@ fn render_composer(
         " Fast · estimated 2× token cost · Enter to review ".to_owned()
     } else if state.has_files() {
         format!(
-            " {} staged · Ctrl+X I view · /detach N ",
-            state.pending_files.iter().len()
+            " {} staged · {} view · /detach N ",
+            state.pending_files.iter().len(),
+            state.short_hint("session.media.view", "Ctrl+X I", "/media")
         )
     } else if state.overlay.is_completion() {
         " prompt · completion open ".to_owned()
@@ -2708,12 +2730,19 @@ fn render_composer(
             } else if inner.width < 48 {
                 format!("{} {status} · ", queue.len())
             } else if inner.width < 68 {
-                format!("{} {status} · Ctrl+X Q edit · ", queue.len())
-            } else {
                 format!(
-                    "{} {status} · Ctrl+X Q edit · Ctrl+K restore · ",
-                    queue.len()
+                    "{} {status} · {} edit · ",
+                    queue.len(),
+                    state.short_hint("session.queued_prompts", "Ctrl+X Q", "/queue")
                 )
+            } else {
+                let edit = state.short_hint("session.queued_prompts", "Ctrl+X Q", "/queue");
+                let restore = if state.keymap.retain_help("Ctrl+K") {
+                    "Ctrl+K restore · "
+                } else {
+                    ""
+                };
+                format!("{} {status} · {edit} edit · {restore}", queue.len())
             };
             let width = usize::from(inner.width);
             let preview = draft
@@ -2942,15 +2971,10 @@ fn footer_with_hint(
             format!(" {} ", state.leader_label()),
             theme.keycap(),
         ));
-        for (key, label) in [
-            ("?", "guide"),
-            ("Esc", "cancel"),
-            ("T", "tabs"),
-            ("M", "models"),
-            ("Q", "queue"),
-            ("E", "editor"),
-        ] {
-            add_key_hint(&mut spans, key, label, theme);
+        add_key_hint(&mut spans, "?", "guide", theme);
+        add_key_hint(&mut spans, "Esc", "cancel", theme);
+        for (key, label) in state.leader_controls() {
+            add_key_hint(&mut spans, &key, label, theme);
         }
         return Line::from(spans);
     }
@@ -3251,6 +3275,10 @@ fn footer_with_hint(
                         if !panel.rows.is_empty() {
                             add_key_hint(&mut spans, "Enter", "copy to prompt", theme);
                             add_key_hint(&mut spans, "Del / Ctrl+D", "review removal", theme);
+                            if panel.rows.len() > 1 {
+                                add_key_hint(&mut spans, "PgUp/Dn", "page", theme);
+                                add_key_hint(&mut spans, "Home/End", "first/last", theme);
+                            }
                         }
                     }
                     Mode::Save => add_key_hint(&mut spans, "Y", "save local copy", theme),
@@ -3269,6 +3297,10 @@ fn footer_with_hint(
                     add_key_hint(&mut spans, "Enter", "restore", theme);
                     add_key_hint(&mut spans, "↑↓", "choose", theme);
                     add_key_hint(&mut spans, "Del / Ctrl+D", "remove", theme);
+                    if state.stash_len() > 1 {
+                        add_key_hint(&mut spans, "PgUp/Dn", "page", theme);
+                        add_key_hint(&mut spans, "Home/End", "first/last", theme);
+                    }
                 }
             }
             add_key_hint(&mut spans, "Esc", "close", theme);
@@ -3606,6 +3638,10 @@ fn footer_with_hint(
             if matches!(state.overlay, Overlay::Skills { .. }) && state.view.mouse_capture {
                 add_key_hint(&mut spans, "Click / wheel", "highlight", theme);
             }
+            if matches!(&state.overlay, Overlay::Skills { matches, .. } if matches.len() > 1) {
+                add_key_hint(&mut spans, "PgUp/Dn", "page", theme);
+                add_key_hint(&mut spans, "Home/End", "first/last", theme);
+            }
         }
         Overlay::Transcript { .. } => {
             add_key_hint(&mut spans, "/", "search", theme);
@@ -3647,6 +3683,13 @@ fn footer_with_hint(
             }
         }
         Overlay::None => {
+            let add_binding =
+                |spans: &mut Vec<Span<'static>>, id: &str, default: &'static str, label: &str| {
+                    let key = state.short_hint(id, default, "");
+                    if !key.is_empty() {
+                        add_key_hint(spans, &key, label, theme);
+                    }
+                };
             if state.user_shell == UserShell::Editing {
                 add_key_hint(&mut spans, "Enter", "run locally", theme);
                 add_key_hint(&mut spans, "Esc", "discard command", theme);
@@ -3657,11 +3700,21 @@ fn footer_with_hint(
                 add_key_hint(&mut spans, "Esc / F12", "return to Mini", theme);
                 add_key_hint(&mut spans, "PgUp / PgDn", "scroll", theme);
             } else if state.worker_parent.is_some() {
-                add_key_hint(&mut spans, "Ctrl+X ↑", "parent", theme);
-                add_key_hint(&mut spans, "Ctrl+X ← →", "siblings", theme);
-                add_key_hint(&mut spans, "Ctrl+L", "sessions", theme);
-                add_key_hint(&mut spans, "Ctrl+N", "new chat", theme);
-                add_key_hint(&mut spans, "PgUp / PgDn", "scroll", theme);
+                add_binding(&mut spans, "session.parent", "Ctrl+X ↑", "parent");
+                if state.keymap.retain_help("Ctrl+X ← / →") {
+                    add_binding(&mut spans, "", "Ctrl+X ← →", "siblings");
+                } else {
+                    add_binding(&mut spans, "session.child.previous", "Ctrl+X ←", "previous");
+                    add_binding(&mut spans, "session.child.next", "Ctrl+X →", "next");
+                }
+                add_binding(&mut spans, "session.list", "Ctrl+L", "sessions");
+                add_binding(&mut spans, "session.new", "Ctrl+N", "new chat");
+                if state.keymap.retain_help("PgUp / PgDn") {
+                    add_key_hint(&mut spans, "PgUp / PgDn", "scroll", theme);
+                } else {
+                    add_binding(&mut spans, "session.page.up", "PgUp", "up");
+                    add_binding(&mut spans, "session.page.down", "PgDn", "down");
+                }
                 add_key_hint(&mut spans, "Esc ×2", "quit", theme);
             } else if state.busy {
                 add_key_hint(&mut spans, "Esc / Ctrl+C", "cancel turn", theme);
@@ -3694,30 +3747,35 @@ fn footer_with_hint(
                         add_key_hint(&mut spans, "Ctrl+Q / F8", "queue", theme);
                     }
                 }
-                add_key_hint(&mut spans, "PgUp / PgDn", "scroll", theme);
-                add_key_hint(&mut spans, "Ctrl+L", "sessions", theme);
-                add_key_hint(&mut spans, "Ctrl+N", "new session", theme);
+                if state.keymap.retain_help("PgUp / PgDn") {
+                    add_key_hint(&mut spans, "PgUp / PgDn", "scroll", theme);
+                } else {
+                    add_binding(&mut spans, "session.page.up", "PgUp", "up");
+                    add_binding(&mut spans, "session.page.down", "PgDn", "down");
+                }
+                add_binding(&mut spans, "session.list", "Ctrl+L", "sessions");
+                add_binding(&mut spans, "session.new", "Ctrl+N", "new session");
             } else if state.has_fast_prefix() {
                 add_key_hint(&mut spans, "Enter", "review Fast · est. 2×", theme);
                 add_key_hint(&mut spans, "Esc", "standard prompt", theme);
             } else if state.quit_armed {
                 add_key_hint(&mut spans, "Esc / Ctrl+C", "again to quit", theme);
-                add_key_hint(&mut spans, "Tab", "mode", theme);
+                add_binding(&mut spans, "mode.cycle", "Tab", "mode");
                 add_key_hint(&mut spans, "Enter", "send", theme);
-                add_key_hint(&mut spans, "Ctrl+N", "new", theme);
-                add_key_hint(&mut spans, "Ctrl+L", "sessions", theme);
-                add_key_hint(&mut spans, "Ctrl+U", "undo", theme);
+                add_binding(&mut spans, "session.new", "Ctrl+N", "new");
+                add_binding(&mut spans, "session.list", "Ctrl+L", "sessions");
+                add_binding(&mut spans, "", "Ctrl+U", "undo");
                 add_key_hint(&mut spans, "?", "help", theme);
             } else {
-                add_key_hint(&mut spans, "Tab", "mode", theme);
+                add_binding(&mut spans, "mode.cycle", "Tab", "mode");
                 add_key_hint(&mut spans, "Enter", "send", theme);
                 add_key_hint(&mut spans, "?", "help", theme);
                 add_key_hint(&mut spans, "Ctrl+P", "commands", theme);
                 add_key_hint(&mut spans, "Esc ×2", "quit", theme);
-                add_key_hint(&mut spans, "Shift+Enter", "newline", theme);
-                add_key_hint(&mut spans, "Ctrl+N", "new", theme);
-                add_key_hint(&mut spans, "Ctrl+L", "sessions", theme);
-                add_key_hint(&mut spans, "Ctrl+U", "undo", theme);
+                add_binding(&mut spans, "input.newline", "Shift+Enter", "newline");
+                add_binding(&mut spans, "session.new", "Ctrl+N", "new");
+                add_binding(&mut spans, "session.list", "Ctrl+L", "sessions");
+                add_binding(&mut spans, "", "Ctrl+U", "undo");
                 if state.composer.is_empty() && !state.has_files() && !state.mode.is_read_only() {
                     add_key_hint(&mut spans, "!", "shell", theme);
                 }
@@ -3726,7 +3784,7 @@ fn footer_with_hint(
                 } else {
                     add_key_hint(&mut spans, "↑ ↓", "history", theme);
                 }
-                add_key_hint(&mut spans, "F3", "view", theme);
+                add_binding(&mut spans, "settings.open", "F3", "view");
             }
         }
     }
@@ -4388,6 +4446,7 @@ fn render_modal_overlays(
     let mut local_session = None;
     let mut saved_ready = false;
     let mut delete_visible = false;
+    let mut memory_visible = false;
     match &state.overlay {
         Overlay::Model { selected } => models::render_picker(frame, area, state, *selected, theme),
         Overlay::Sessions { .. } => {
@@ -4456,7 +4515,9 @@ fn render_modal_overlays(
             stash::draw(frame, area, panel, theme);
         }
         Overlay::Stash { selected, deleting } if state.stash_available() => {
-            delete_visible = render_stash(frame, area, state, *selected, *deleting, theme);
+            let visible = render_stash(frame, area, state, *selected, *deleting, theme);
+            delete_visible = *deleting && visible;
+            memory_visible = visible;
         }
         Overlay::Variants {
             model,
@@ -4524,6 +4585,7 @@ fn render_modal_overlays(
         steer_visible: false,
         secret_visible,
         delete_visible,
+        memory_visible,
         agent_page,
         painted_skill,
         local_session,
@@ -5389,12 +5451,16 @@ fn render_stash(
         area.width.saturating_sub(2).min(92),
         (count as u16 + 3).clamp(4, 16),
     );
-    if deleting && (rect.width < 42 || rect.height < 4) {
+    if (deleting || state.paging_stash()) && (rect.width < 42 || rect.height < 4) {
         frame.render_widget(Clear, rect);
         frame.render_widget(
-            Paragraph::new("Enlarge to review removal · Esc cancel")
-                .wrap(ratatui::widgets::Wrap { trim: true })
-                .style(theme.muted_style()),
+            Paragraph::new(if deleting {
+                "Enlarge to review removal · Esc cancel"
+            } else {
+                "Enlarge to review draft · Esc close"
+            })
+            .wrap(ratatui::widgets::Wrap { trim: true })
+            .style(theme.muted_style()),
             rect,
         );
         return false;
@@ -5462,7 +5528,7 @@ fn render_stash(
         ));
     }
     frame.render_widget(Paragraph::new(lines), inner);
-    deleting && visible
+    visible && !state.draft_picker_blurred()
 }
 
 fn render_view(frame: &mut Frame, area: Rect, state: &AppState, selected: usize, theme: &Theme) {
@@ -5737,14 +5803,21 @@ fn render_tab_column(
         } else {
             format!("↓{below}  ")
         };
+        let browse = state.short_hint("session.tab.list", "Ctrl+X T", "/tabs");
         let footer = if compact && below != 0 {
             more
         } else if width < 10 {
-            "^X T".to_owned()
-        } else if map.is_some() && width >= more.chars().count() + 27 {
-            format!(" {more}Ctrl+X T all tabs · Wheel")
+            if browse == "Ctrl+X T" {
+                "^X T".to_owned()
+            } else if browse.len() <= width {
+                browse
+            } else {
+                "/tabs".to_owned()
+            }
+        } else if map.is_some() && width >= more.chars().count() + browse.len() + 19 {
+            format!(" {more}{browse} all tabs · Wheel")
         } else {
-            format!(" {more}Ctrl+X T all tabs")
+            format!(" {more}{browse} all tabs")
         };
         lines.push(Line::styled(footer, theme.muted_style()));
     }
@@ -6437,6 +6510,59 @@ fn render_find(frame: &mut Frame, area: Rect, find: &super::find::Preview<'_>, t
     );
 }
 
+// Leave the list in place when the highlight moves. The detail reuses
+// only the bounded, public label from the already authorized picker.
+fn skill_detail(
+    state: &AppState,
+    width: usize,
+    available: usize,
+    theme: &Theme,
+) -> (usize, Vec<Line<'static>>) {
+    let Overlay::Skills {
+        rows,
+        matches,
+        selected,
+        ..
+    } = &state.overlay
+    else {
+        return (available, Vec::new());
+    };
+    let Some(menu) = &state.skill_menu else {
+        return (available, Vec::new());
+    };
+    if width < 10 || menu.widest <= width || !menu.focused || !state.prompt_available() {
+        return (available, Vec::new());
+    }
+    // Keep at least half the viewport for matches when the list is long.
+    // A separator and at most six wrapped lines use the remaining rows.
+    let limit = available
+        .saturating_sub(matches.len().min(available.div_ceil(2)) + 1)
+        .min(6)
+        .min(menu.widest.div_ceil(width) + 1);
+    if limit == 0 {
+        return (available, Vec::new());
+    }
+    let list = available - limit - 1;
+    let Some((id, label)) = matches.get(*selected).and_then(|&i| rows.get(i)) else {
+        return (list, Vec::new());
+    };
+    if label.is_empty()
+        || id.len() + 3 > width
+        || id.len() + 5 + Span::raw(label.as_str()).width() <= width
+        || !menu.current(state)
+    {
+        return (list, Vec::new());
+    }
+    let (mut lines, hidden) =
+        markdown::preview_text_block(label, width - 1, theme.muted_style(), &[], limit);
+    if hidden != 0 {
+        if let Some(last) = lines.last_mut() {
+            last.push_span(Span::styled("…", theme.muted_style()));
+        }
+    }
+    (list, lines)
+}
+
 fn render_navigation(
     frame: &mut Frame,
     area: Rect,
@@ -6505,6 +6631,13 @@ fn render_navigation(
     let inner = block.inner(rect);
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);
+    if skills.is_some() && state.skill_menu.as_ref().is_some_and(|menu| !menu.focused) {
+        frame.render_widget(
+            Paragraph::new("Focus this terminal to continue").style(theme.muted_style()),
+            inner,
+        );
+        return None;
+    }
     let width = usize::from(inner.width);
     let mut lines = vec![Line::styled(
         format!("› {}▌", tail_display(query, width.saturating_sub(3))),
@@ -6518,7 +6651,12 @@ fn render_navigation(
         };
         lines.push(Line::styled(empty, theme.muted_style()));
     }
-    let rows = usize::from(inner.height.saturating_sub(1));
+    let (rows, detail) = skill_detail(
+        state,
+        width,
+        usize::from(inner.height.saturating_sub(1)),
+        theme,
+    );
     let start = visible_window(*selected, matches.len(), rows);
     if skills.is_some() && state.prompt_available() {
         *painted_skill = Some(Box::new(super::app::skill_pointer::Frame::new(
@@ -6576,6 +6714,11 @@ fn render_navigation(
             }
             lines.push(line);
         }
+    }
+    if !detail.is_empty() {
+        lines.resize(rows + 1, Line::default());
+        lines.push(Line::styled("─".repeat(width), theme.muted_style()));
+        lines.extend(detail);
     }
     frame.render_widget(Paragraph::new(Text::from(lines)), inner);
     if let Some(current) = &mut projection {
@@ -6777,7 +6920,8 @@ fn render_help(
                 .filter(include),
         );
     }
-    if filter.is_none() {
+    let has_prefix = state.leader_label() != "Unbound";
+    if filter.is_none() && has_prefix {
         content.push(Line::from(Span::styled(
             if leader {
                 format!("Press {}, then the key", state.leader_label())
@@ -6790,7 +6934,9 @@ fn render_help(
     if leader {
         append_help_rows(&mut content, inner_width, custom().filter(include));
     }
-    append_help_rows(&mut content, inner_width, keys(true).filter(include));
+    if has_prefix {
+        append_help_rows(&mut content, inner_width, keys(true).filter(include));
+    }
     if !leader {
         if filter.is_none() {
             content.push(Line::from(Span::styled(
