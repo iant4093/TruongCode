@@ -73,3 +73,50 @@ impl Drop for Keyboard {
         }
     }
 }
+
+pub(super) fn private_input() -> io::Result<(File, File)> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    // The keyboard is borrowed from stdout and the password prompt goes to
+    // stderr. Refuse to pair two different terminals, even if both are TTYs.
+    let identity = |file: File| -> io::Result<_> {
+        let meta = file.metadata()?;
+        Ok((meta.dev(), meta.ino(), meta.rdev()))
+    };
+    let output = identity(io::stdout().as_fd().try_clone_to_owned()?.into())?;
+    let prompt = identity(io::stderr().as_fd().try_clone_to_owned()?.into())?;
+    if output != prompt {
+        return Err(io::Error::other("different prompt terminal"));
+    }
+    let console = Keyboard::open()?;
+    let source = File::from(io::stdin().as_fd().try_clone_to_owned()?);
+    let kind = source.metadata()?.file_type();
+    if !kind.is_fifo() && !kind.is_file() {
+        return Err(io::Error::other("not a backup file or pipe"));
+    }
+    Ok((console, source))
+}
+
+pub(super) fn read_chunk(
+    source: &mut File,
+    bytes: &mut [u8],
+    wait: std::time::Duration,
+) -> io::Result<usize> {
+    use std::io::Read;
+    let mut descriptor = libc::pollfd {
+        fd: source.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let timeout = wait.as_millis().clamp(1, i32::MAX as u128) as i32;
+    // SAFETY: poll borrows one initialized entry while source owns its descriptor.
+    let ready = unsafe { libc::poll(&mut descriptor, 1, timeout) };
+    if ready < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if ready == 0 {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    // POLLHUP can accompany the final buffered bytes. Read through EOF.
+    source.read(bytes)
+}

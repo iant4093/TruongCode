@@ -55,6 +55,7 @@ fn shell_scripts_cover_nested_commands_and_visible_flags_without_setup() {
         for expected in [
             register,
             separator,
+            "/auth/import/",
             "/mcp/add/",
             "--header",
             "/mcp/skills/",

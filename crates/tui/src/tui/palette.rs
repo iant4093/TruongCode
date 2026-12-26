@@ -27,6 +27,7 @@ pub(super) const INVALID: &str = "Use one line of up to 128 characters.";
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
     Native(Builtin),
+    CycleVariant,
     Terminal(Control),
     GitDiff(ReviewSource),
     Custom(usize),
@@ -185,6 +186,7 @@ impl Row {
             Action::Native(Builtin::Model) => "model.list",
             Action::Native(Builtin::Agent) => "agent.list",
             Action::Native(Builtin::Variants) => "variant.list",
+            Action::CycleVariant => "variant.cycle",
             Action::Native(Builtin::Skills) => "prompt.skills",
             Action::Native(Builtin::Mcps) => "mcp.list",
             Action::Native(Builtin::Connect) => "provider.connect",
@@ -252,8 +254,21 @@ impl Row {
                 return Some(score);
             }
         }
-        // Match the action names people use in the prompt palette without
-        // implying these are executable slash commands.
+        // Palette search terms are not slash commands. Prefer an exact
+        // match, and start narrowing when the user types the second word.
+        let aliases: &[&str] = match self.action {
+            Action::Native(Model) => &["switch model"],
+            Action::Native(Agent) => &["switch agent"],
+            Action::Native(Workers) => &["view subagents"],
+            Action::CycleVariant => &["variant cycle", "cycle variant", "variant.cycle"],
+            _ => &[],
+        };
+        if aliases.contains(&query) {
+            return Some(9_000);
+        }
+        if query.contains(' ') && aliases.iter().any(|name| name.starts_with(query)) {
+            return Some(8_000);
+        }
         if matches!(
             (self.action, query),
             (Action::StashPrompt, "prompt.stash" | "stash save")
@@ -387,7 +402,13 @@ impl Row {
         {
             return Some("Available in a primary chat.");
         }
-        match self.action {
+        // A cycle is a second action on the same native picker. Do not
+        // keep a stale entry if a custom command now owns that name.
+        let owner = match self.action {
+            Action::CycleVariant => Action::Native(Variants),
+            other => other,
+        };
+        match owner {
             Action::UndoTurn if state.turn_redo.is_some() => {
                 return Some("Restore your last undo first or start a new turn.");
             }
@@ -474,6 +495,7 @@ impl Row {
             Action::Native(Builtin::Workers) => {
                 "Check worker status and recorded cost. Opening an idle worker needs an empty draft."
             }
+            Action::CycleVariant => "Use the next reasoning effort supported by this model.",
             Action::Native(Builtin::Jobs) => {
                 "Review this chat's background shells without sending the draft."
             }
@@ -635,6 +657,15 @@ impl AppState {
         };
         for (index, entry) in self.commands.iter().enumerate() {
             match entry.kind {
+                SlashCommandKind::Builtin(Builtin::Variants) => {
+                    add(Row::native(Builtin::Variants));
+                    add(Row::new(
+                        Action::CycleVariant,
+                        "Cycle reasoning effort",
+                        "Assistant",
+                        "Ctrl+T",
+                    ));
+                }
                 SlashCommandKind::Builtin(Builtin::Terminal) => {
                     add(Row::native(Builtin::Terminal));
                     for (control, title) in [
@@ -1191,6 +1222,7 @@ impl AppState {
         match row.action {
             Action::GitDiff(source) => return self.request_diff_source(false, source),
             Action::Native(native) => return self.run_native(native),
+            Action::CycleVariant => return self.cycle_primary_or_variant(false, true),
             Action::Terminal(control) => {
                 return self.request_terminal(TerminalRequest::Control(control))
             }

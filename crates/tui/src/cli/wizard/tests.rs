@@ -347,3 +347,137 @@ fn wizard_retains_an_explicit_level_for_the_reviewed_leaf() {
         Some(crate::cli::Command::Session(_))
     ));
 }
+
+#[test]
+fn wizard_wraps_only_selectable_lists_and_scrolls_by_the_visible_page_size() {
+    let root = root();
+    let mut wizard = Wizard::new(&root, &[]).unwrap();
+    let commands = wizard.choices();
+    let last = commands.len() - 1;
+    assert!(last > 10);
+    assert!(screen::paint(&mut wizard, 116, 36).contains("› Interactive terminal"));
+    assert_eq!(wizard.page_size, 10);
+    key(&mut wizard, KeyCode::PageDown);
+    assert_eq!(wizard.selected, 10);
+    assert!(
+        screen::paint(&mut wizard, 116, 36).contains(&format!("› {} ", commands[10].get_name()))
+    );
+    key(&mut wizard, KeyCode::Home);
+    key(&mut wizard, KeyCode::Up);
+    assert_eq!(wizard.selected, last);
+    assert!(
+        screen::paint(&mut wizard, 42, 12).contains(&format!("› {} ", commands[last].get_name()))
+    );
+    assert_eq!(wizard.page_size, 3);
+    key(&mut wizard, KeyCode::Down);
+    assert_eq!(wizard.selected, 0);
+    key(&mut wizard, KeyCode::PageDown);
+    assert_eq!(wizard.selected, 3);
+    key(&mut wizard, KeyCode::End);
+    key(&mut wizard, KeyCode::Down);
+    assert_eq!(wizard.selected, 0);
+
+    type_text(&mut wizard, "session");
+    let matches = wizard.choices();
+    assert_eq!(matches.len(), 2);
+    key(&mut wizard, KeyCode::Up);
+    assert_eq!(wizard.selected, 1);
+    key(&mut wizard, KeyCode::Down);
+    assert_eq!(wizard.selected, 0);
+    type_text(&mut wizard, "zzz");
+    for code in [KeyCode::Up, KeyCode::Down, KeyCode::Enter] {
+        assert!(matches!(key(&mut wizard, code), Step::Stay));
+        assert_eq!(wizard.selected, 0);
+        assert!(wizard.fields.is_none());
+    }
+    let empty = screen::paint(&mut wizard, 72, 14);
+    assert!(empty.contains("No matches") && !empty.contains("› No matches"));
+    key(&mut wizard, KeyCode::Esc);
+    assert!(wizard.query.is_empty());
+
+    let mut wizard = Wizard::new(&root, &words(&["run", &"a".repeat(1100)])).unwrap();
+    let count = wizard.fields.as_ref().unwrap().len();
+    key(&mut wizard, KeyCode::Up);
+    assert_eq!(wizard.selected, count);
+    assert!(screen::paint(&mut wizard, 42, 12).contains("› Review command"));
+    key(&mut wizard, KeyCode::Down);
+    assert_eq!(wizard.selected, 0);
+    key(&mut wizard, KeyCode::F(10));
+    assert!(screen::paint(&mut wizard, 42, 12).contains("PgDn"));
+    key(&mut wizard, KeyCode::Up);
+    assert_eq!(wizard.scroll, 0);
+    assert!(matches!(key(&mut wizard, KeyCode::Char('y')), Step::Stay));
+    assert!(wizard.error.as_ref().unwrap().contains("remaining lines"));
+}
+
+#[test]
+fn wizard_checks_max_count_in_the_editor_and_keeps_real_flag_conflicts_at_review() {
+    let root = root();
+    for value in ["0", "4294967296", "not-a-number"] {
+        let mut wizard = Wizard::new(&root, &words(&["session", "list", "-n", value])).unwrap();
+        key(&mut wizard, KeyCode::F(10));
+        assert!(wizard.approved.is_none());
+        assert_eq!(wizard.error.as_deref(), Some(form::COUNT_ERROR));
+        key(&mut wizard, KeyCode::Enter);
+        let edit = wizard.editor.as_ref().unwrap();
+        assert!(edit.max_count);
+        assert_eq!(edit.value, value);
+        key(&mut wizard, KeyCode::Enter);
+        assert!(wizard.editor.is_some());
+        assert_eq!(wizard.error.as_deref(), Some(form::COUNT_ERROR));
+        wizard.handle(Event::Key(KeyEvent::new(
+            KeyCode::Char('u'),
+            KeyModifiers::CONTROL,
+        )));
+        wizard.handle(Event::Paste("2x4".into()));
+        assert!(wizard.editor.as_ref().unwrap().value.is_empty());
+        assert_eq!(wizard.error.as_deref(), Some(form::COUNT_ERROR));
+        type_text(&mut wizard, "x4294967295");
+        assert_eq!(wizard.editor.as_ref().unwrap().value, "4294967295");
+        key(&mut wizard, KeyCode::Enter);
+        assert!(wizard.editor.is_none());
+        assert_eq!(
+            confirm(&mut wizard),
+            Cli::try_parse_from(["tc", "session", "list", "-n", "4294967295"]).unwrap()
+        );
+    }
+    let mut wizard = Wizard::new(
+        &root,
+        &words(&["session", "list", "-n", "1", "--limit", "2"]),
+    )
+    .unwrap();
+    key(&mut wizard, KeyCode::F(10));
+    assert!(wizard.approved.is_none());
+    assert!(wizard
+        .error
+        .as_ref()
+        .unwrap()
+        .contains("cannot be used together"));
+}
+
+#[test]
+fn wizard_cancel_feedback_respects_committed_machine_and_quiet_choices() {
+    let root = root();
+    for args in [
+        &["session", "list", "--json"][..],
+        &["session", "list", "--format", "json"],
+        &["run", "--format", "opencode", "sample"],
+        &["mini", "--quiet"],
+    ] {
+        let wizard = Wizard::new(&root, &words(args)).unwrap();
+        assert!(wizard.quiet_output());
+    }
+    let mut wizard = Wizard::new(&root, &words(&["session", "list"])).unwrap();
+    assert!(!wizard.quiet_output());
+    wizard.selected = wizard
+        .fields
+        .as_ref()
+        .unwrap()
+        .iter()
+        .position(|field| field.label == "--json")
+        .unwrap();
+    key(&mut wizard, KeyCode::Enter);
+    assert!(wizard.quiet_output());
+    key(&mut wizard, KeyCode::Enter);
+    assert!(!wizard.quiet_output());
+}

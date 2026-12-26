@@ -1615,3 +1615,119 @@ async fn connected_inventory_keeps_gateway_bindings_separate_and_format_flags_ex
         "custom provider conflict",
     );
 }
+
+#[tokio::test]
+async fn login_unsupported_method_exits_before_waiting_for_a_key_or_touching_saved_accounts() {
+    let env = TestEnv::new();
+    env.write_models();
+    let store = AuthStore::new(env.auth_path());
+    store.save_profile("openai", "Work", OPENAI_SECRET).unwrap();
+    let before = std::fs::read(env.auth_path()).unwrap();
+    for prefix in [&["auth", "login"][..], &["login"][..]] {
+        let mut child = env
+            .command(&[prefix, &["openai", "--method", "nope"]].concat())
+            .env("OPENAI_API_KEY", ENV_OPENAI_SECRET)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let writer = child.stdin.take().unwrap();
+        let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+            .await
+            .expect("unsupported login method must exit with stdin still open")
+            .unwrap();
+        drop(writer);
+        assert_exit(&output, 2, "unsupported login method");
+        assert!(output.stdout.is_empty());
+        assert_no_secret(&output, &[OPENAI_SECRET, ENV_OPENAI_SECRET], "method");
+        let error = stderr_of(&output);
+        assert!(error.contains("nope") && error.contains("--method"));
+        assert!(error.contains("possible values: api, api-key"));
+        assert!(!error.contains("API key for provider") && !error.contains("Work"));
+        assert!(std::fs::read(env.auth_path()).unwrap() == before);
+        assert!(!env.oauth_store_path().exists());
+        assert!(!env.state_home.join("opencode-rs").exists());
+    }
+}
+
+#[tokio::test]
+async fn login_shortcut_help_matches_auth_login_options_without_loading_private_configuration() {
+    let env = TestEnv::new();
+    env.write_global_config("private-config-sentinel [");
+    let mut descriptions = Vec::new();
+    for (args, usage) in [
+        (&["login", "--help"][..], " login [OPTIONS] [PROVIDER]"),
+        (
+            &["auth", "login", "--help"],
+            " auth login [OPTIONS] [PROVIDER]",
+        ),
+    ] {
+        let output = env
+            .run_cli(args, None, &[("OPENAI_API_KEY", ENV_OPENAI_SECRET)])
+            .await;
+        assert_exit(&output, 0, "login help");
+        assert!(output.stderr.is_empty());
+        assert_no_secret(
+            &output,
+            &[ENV_OPENAI_SECRET, "private-config-sentinel"],
+            "help",
+        );
+        let text = stdout_of(&output);
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("Usage: "))
+            .unwrap();
+        let path = line.strip_prefix("Usage: opencode-rs").unwrap();
+        assert_eq!(path.strip_prefix(".exe").unwrap_or(path), usage);
+        let (_, arguments) = text.split_once("Arguments:").unwrap();
+        for field in [
+            "[PROVIDER]",
+            "--profile <PROFILE>",
+            "--method <METHOD>",
+            "api, api-key",
+        ] {
+            assert!(arguments.contains(field), "absent from login help: {field}");
+        }
+        descriptions.push(arguments.to_owned());
+    }
+    assert_eq!(descriptions[0], descriptions[1]);
+    assert_eq!(
+        std::fs::read_to_string(env.config_home.join("opencode-rs/config.toml")).unwrap(),
+        "private-config-sentinel ["
+    );
+    assert!(!env.data_home.join("opencode-rs").exists());
+    assert!(!env.state_home.join("opencode-rs").exists());
+}
+
+#[tokio::test]
+async fn switching_a_provider_without_profiles_preserves_other_accounts_and_environment() {
+    let env = TestEnv::new();
+    env.write_models();
+    let store = AuthStore::new(env.auth_path());
+    store
+        .save_profile("anthropic", "private-neighbor", ANTHROPIC_SECRET)
+        .unwrap();
+    let saved = std::fs::read(env.auth_path()).unwrap();
+    let output = env
+        .run_cli(
+            &["auth", "switch", "openai", "private-neighbor"],
+            None,
+            &[("OPENAI_API_KEY", ENV_OPENAI_SECRET)],
+        )
+        .await;
+    assert_exit(&output, 1, "no profile for the selected provider");
+    assert!(output.stdout.is_empty());
+    assert_no_secret(
+        &output,
+        &[ANTHROPIC_SECRET, ENV_OPENAI_SECRET, "private-neighbor"],
+        "switch",
+    );
+    assert_eq!(
+        stderr_of(&output).trim(),
+        "error: No saved profiles for that provider."
+    );
+    assert!(std::fs::read(env.auth_path()).unwrap() == saved);
+    assert!(!env.oauth_store_path().exists());
+    assert!(!env.data_home.join("opencode-rs/opencode.db").exists());
+}

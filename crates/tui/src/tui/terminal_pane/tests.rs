@@ -213,7 +213,7 @@ fn key(code: KeyCode) -> Event {
     Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
 }
 
-fn paint_panel(panel: &mut Panel, window: Window) -> String {
+pub(super) fn paint_panel(panel: &mut Panel, window: Window) -> String {
     let mut terminal = Terminal::new(TestBackend::new(window.width, window.height)).unwrap();
     terminal.draw(|frame| panel.paint(frame, false)).unwrap();
     terminal

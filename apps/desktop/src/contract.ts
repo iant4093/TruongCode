@@ -30,6 +30,11 @@ export function endDictation(id: string, cancel: boolean): Promise<void> {
   return invoke('end_dictation', { id, cancel });
 }
 
+/** Restore the existing workbench only. There are no OS-supplied arguments. */
+export function revealNotifiedWorkbench(): Promise<void> {
+  return invoke('reveal_notified_workbench');
+}
+
 export interface ChatWindowTarget {
   sessionId: string;
   workspacePath: string;

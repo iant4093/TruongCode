@@ -87,6 +87,7 @@ import {
   closedChatOwners,
   openChatWindow,
   reopenChatWindow,
+  revealNotifiedWorkbench,
   listenChatWindowHistory,
   type ChatWindowTarget,
   getHomeOverview,
@@ -758,8 +759,10 @@ import {
   ensureNotificationPermission,
   sendDesktopNotification,
 } from './lib/nativeNotify';
+import { NotificationActivations } from './lib/notificationActivation';
 import {
   isErrorStopReason,
+  notificationToggle,
   shouldSendDesktopNotification,
   type DesktopNotificationKind,
   type NotificationContext,
@@ -1133,6 +1136,16 @@ function streamDocumentHidden(): boolean {
 
 type Phase = 'loading' | 'setup' | 'ready';
 type ToastKind = NoticeKind;
+
+interface NotificationTarget {
+  kind: DesktopNotificationKind;
+  workspace: string;
+  session: string;
+  createdAt: number;
+  source: string;
+  owner: number;
+  prompt?: WeakRef<PermissionRequest | PendingQuestion>;
+}
 
 interface ToastAction {
   terminalLink?: { anchor: HTMLElement; current: () => boolean };
@@ -2438,6 +2451,10 @@ export function App() {
   const [automaticProgress, setAutomaticProgress] = useState(new Map<string, ReplyProgress<PermissionRequest>>());
   const lastAllowed = useRef<string | null>(null);
   const replyMount = useRef(0);
+  const [notificationTaps] = useState(() => new NotificationActivations<NotificationTarget>(
+    (target, active) => { void actionsRef.current.activateNotification(target, active); },
+  ));
+  useEffect(() => () => notificationTaps.dispose(), [notificationTaps]);
   const chipMenuSequence = useRef(0);
   const questionLoad = useRef(0);
   useEffect(() => () => {
@@ -2812,6 +2829,10 @@ export function App() {
       ((previous.board.sessions !== next.board.sessions || previous.board.activeSession !== next.board.activeSession) &&
         workerParentId(previous.board) !== workerParentId(next.board)) ||
       next.phase !== previous.phase || next.setupReconfigure !== previous.setupReconfigure;
+    if (changedOwner || previous.preferences.activeTabId !== next.preferences.activeTabId ||
+        (next.board.streamingTurnId && next.board.streamingTurnId !== previous.board.streamingTurnId)) {
+      notificationTaps.retire();
+    }
     // Duplicate tabs share a chat. Invalidate a pending context read
     // even if the original tab becomes active again before it resolves.
     if (contextRead.current && (changedOwner || previous.preferences.activeTabId !== next.preferences.activeTabId ||
@@ -3965,6 +3986,7 @@ export function App() {
   const lastMoveRequest = useRef<string | null>(null);
   const handoffRevision = useRef(0);
   const resyncInFlightRef = useRef(false);
+  const focusRefresh = useRef<Promise<boolean> | null>(null);
   const resyncQueuedRef = useRef(false);
   /** T63: synchronous guard so a double-click/double-Enter cannot start two sends. */
   const sendInFlightRef = useRef(false);
@@ -4016,6 +4038,7 @@ export function App() {
   // Handlers registered once on mount read the latest closures through this
   // ref (same pattern as the template apps' store actions).
   const actionsRef = useRef({
+    activateNotification,
     loadInitial,
     refreshAppVersion,
     handleOpenHome,
@@ -6549,15 +6572,103 @@ export function App() {
     );
   }
 
+  function notificationTarget(
+    kind: DesktopNotificationKind, source: string | null | undefined, prompt?: PermissionRequest | PendingQuestion,
+  ): NotificationTarget | undefined {
+    if (!source || !isTauri() || !(nativeMacTitlebar || isWindowsPlatform())) return;
+    const s = ref.current;
+    const { activeSessionId: session, workspacePath: workspace } = s.board;
+    const owner = session && closedOwner(s, session);
+    if (!session || !owner || owner.workspace !== workspace || !currentPreferences() || !readSessionState() ||
+        s.board.activeSession?.id !== session || normalizeSessionId(session) !== session ||
+        session === '00000000-0000-0000-0000-000000000000' ||
+        (prompt ? prompt.session_id !== source : session !== source)) return;
+    if (prompt) {
+      const scope = permissionScope(s.board, source);
+      if (scope?.root !== session || scope.workspace !== workspace) return;
+    }
+    return { kind, source, session, workspace, createdAt: owner.createdAt, owner: s.composerOwner,
+      prompt: prompt && new WeakRef(prompt) };
+  }
+
+  // Recheck after the OS permission dialog, the plugin subscription and the
+  // user click. A queued request never gets authority over a different prompt.
+  function currentNotification(target: NotificationTarget): boolean {
+    const s = ref.current;
+    const { board, preferences, sessionUi } = s;
+    const { session, workspace, source, kind } = target;
+    const saved = currentPreferences();
+    if (s.phase !== 'ready' || s.setupReconfigure || s.composerOwner !== target.owner ||
+        board.activeSessionId !== session || board.activeSession?.id !== session ||
+        board.workspacePath !== workspace || closedOwner(s, session)?.createdAt !== target.createdAt ||
+        s.notificationsPermission === 'denied' || !notificationToggle(preferences, kind) ||
+        !saved || !notificationToggle(saved, kind) ||
+        previousHidden.current.includes(session) || s.pendingDelete?.hiddenIds.includes(session)) return false;
+    for (const ui of [sessionUi, readSessionState()]) {
+      if (!ui || isSessionHidden(ui, session) || isSessionArchived(ui, session) ||
+          isSessionHidden(ui, source) || isSessionArchived(ui, source) ||
+          isSessionSilenced(ui, source, board.sessions, board.activeSession, s.overview?.sessions)) return false;
+    }
+    if (!target.prompt) return kind === 'agent' || kind === 'errors';
+    const prompt = target.prompt.deref();
+    const scope = permissionScope(board, source);
+    if (!prompt || scope?.root !== session || scope.workspace !== workspace) return false;
+    return kind === 'permissions' ? board.permissions.some((item) => item === prompt)
+      : kind === 'questions' && s.questions.pending.some((item) => item === prompt);
+  }
+
+  async function activateNotification(target: NotificationTarget, active: () => boolean) {
+    const origin = ref.current.view;
+    const eligible = () => {
+      const s = ref.current;
+      if (!active() || !currentNotification(target) || origin !== s.view || chatSwitchBlocked(s) ||
+          s.navigating || s.workspaceBusy || s.pendingDelete || s.secretEditor || s.secretRequests.pending.length ||
+          s.permissionPending || s.questions.busyId || getContextMenuRequest()) return false;
+      if (target.prompt) {
+        if (origin !== 'workbench') return false;
+        const permission = currentPermission(s.board.permissions);
+        return target.kind === 'permissions' ? permission === target.prompt.deref()
+          : !permission && !questionObscured(s) && s.displayedQuestion === target.prompt.deref();
+      }
+      if (origin !== 'home' && origin !== 'workbench') return false;
+      if (document.querySelector('[aria-modal="true"], [role="menu"]') || s.board.busy ||
+          s.setupFromComposer || s.importing || s.terminalOpen || s.shellMode ||
+          !primaryComposerAvailable(origin === 'home' ? { ...s, view: 'workbench' } : s)) return false;
+      return origin === 'workbench' || (!historySwitchBlocked(s) &&
+        !document.querySelector<HTMLInputElement>('.home-search-input')?.value);
+    };
+    try {
+      // Bringing forward a native window can trigger its ordinary focus
+      // refresh either before or during the IPC. Never queue a tap for a
+      // later switch or start a separate refresh just to follow one.
+      if (focusRefresh.current && !(await focusRefresh.current)) return;
+      if (!eligible()) return;
+      await revealNotifiedWorkbench();
+      // Preserve the active editor, selection and prompt focus. Only return
+      // from Home when the same chat is still selected after restoration.
+      if (origin !== 'home') return;
+      if (focusRefresh.current && !(await focusRefresh.current)) return;
+      if (eligible()) {
+        await handleSelectSession(target.session, { localOnly: true, focusComposer: false });
+      }
+    } catch {
+      // The workbench may have closed while the OS was reporting the tap.
+    }
+  }
+
   async function notifyDesktop(
     kind: DesktopNotificationKind,
     context: NotificationContext,
+    target?: NotificationTarget,
   ): Promise<void> {
     // Once the OS/browser denied permission, stop trying (and never re-prompt)
     // on every event; Settings offers an explicit Retry, and enabling a
     // notification toggle asks again.
     if (ref.current.notificationsPermission === 'denied') return;
-    const result = await sendDesktopNotification(kind, context);
+    const result = target
+      ? await sendDesktopNotification(kind, context, notificationTaps.prepare(target, () =>
+        currentNotification(target) && (!windowFocusedRef.current || streamDocumentHidden())))
+      : await sendDesktopNotification(kind, context);
     if (result.status === 'sent') {
       update((s) =>
         s.notificationsPermission === 'granted' ? s : { ...s, notificationsPermission: 'granted' },
@@ -6582,6 +6693,7 @@ export function App() {
     kind: DesktopNotificationKind,
     context: NotificationContext,
     sessionId: string | null | undefined,
+    prompt?: PermissionRequest | PendingQuestion,
   ): void {
     const { board, overview, sessionUi, preferences: prefs } = ref.current;
     const chime = soundEnabled(prefs, kind);
@@ -6594,7 +6706,7 @@ export function App() {
     if (!chime && !desktop) return;
     if (isSessionSilenced(sessionUi, sessionId, board.sessions, board.activeSession, overview?.sessions)) return;
     if (chime) playSoundForPreferences(kind, prefs);
-    if (desktop) void notifyDesktop(kind, context);
+    if (desktop) void notifyDesktop(kind, context, notificationTarget(kind, sessionId, prompt));
   }
 
   function activeSessionTitle(): string {
@@ -7959,7 +8071,11 @@ export function App() {
       observeCompletion();
       return;
     }
-    void resync(!!unseenCompletion.current);
+    const refresh = syncWorkspace(!!unseenCompletion.current, false);
+    focusRefresh.current = refresh;
+    void refresh.finally(() => {
+      if (focusRefresh.current === refresh) focusRefresh.current = null;
+    });
   }
 
   // --- Streaming delta coalescer ------------------------------------------
@@ -8249,7 +8365,8 @@ export function App() {
     }));
     // Focused: in-app chime only. Away: the same chime plus a short OS
     // notification (never the question text — see formatNotification).
-    notifySessionEvent('questions', {}, payload.session_id);
+    notifySessionEvent('questions', {}, payload.session_id,
+      ref.current.questions.pending.find((item) => item.id === payload.id));
   }
 
   /** `question-resolved` event: clear the dock for that id (answered, skipped
@@ -8510,6 +8627,7 @@ export function App() {
       'permissions',
       { toolLabel: permissionActionLabel(request.action) },
       request.session_id,
+      request,
     );
     // One modal owns focus: close the workspace dialog, back out of an
     // unconfirmed update restart, dismiss the palette / rename dialog / project
@@ -22417,6 +22535,7 @@ export function App() {
   }, [state.phase, state.setupReconfigure, state.board.workspacePath]);
 
   actionsRef.current = {
+    activateNotification,
     loadInitial,
     refreshAppVersion,
     handleOpenHome,

@@ -797,8 +797,14 @@ pub enum AuthCommand {
     },
     /// Restore encrypted profiles in a terminal. Keeps existing profiles and active selections.
     Import {
-        /// A file created by auth export.
-        file: PathBuf,
+        /// File from auth export. Omit to read encrypted bytes from redirected stdin.
+        ///
+        /// For shell redirection, run opencode-rs auth import < profiles.bin
+        ///
+        /// Redirect only the encrypted backup (up to 1 MiB). Keep stdout and stderr on
+        /// the same terminal and enter the passphrase there only when prompted.
+        /// Input must finish within one minute with no pause longer than five seconds.
+        file: Option<PathBuf>,
     },
     /// Connect a catalog provider using a hidden prompt or a key on stdin.
     Login(LoginArgs),
@@ -3358,7 +3364,7 @@ async fn auth_command(args: AuthArgs) -> Result<i32, CliError> {
             all,
             output,
         } => auth_backup::export(provider.as_deref(), all, &output),
-        AuthCommand::Import { file } => auth_backup::import(&file),
+        AuthCommand::Import { file } => auth_backup::import(file.as_deref()),
         AuthCommand::Login(args) => login_command(args).await,
         AuthCommand::Switch { provider, profile } => auth::switch_command(provider, profile),
         AuthCommand::Logout {

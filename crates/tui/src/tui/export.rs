@@ -13,6 +13,8 @@ use super::{
 };
 
 pub(super) mod file;
+pub(super) mod location;
+pub(super) use location::Location;
 
 const MAX_BYTES: usize = 1024 * 1024;
 const MAX_ENTRIES: usize = 10_000;
@@ -25,6 +27,7 @@ pub(super) const STALE: &str = "The chat or folder changed. Reopen export to rev
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Open { slash: bool },
+    ChangeLocation(Uuid, bool),
     Review(Uuid),
     Save(Uuid),
 }
@@ -345,6 +348,7 @@ pub(super) enum Phase {
 pub struct Dialog {
     pub(super) session: Uuid,
     pub(super) destination: file::Destination,
+    pub(super) location_row: bool,
     pub(super) format: Format,
     pub(super) stem: String,
     pub(super) replace: bool,
@@ -373,6 +377,7 @@ impl Dialog {
         Self {
             session,
             destination,
+            location_row: false,
             command,
             format: Format::Markdown,
             stem: suggested(),
@@ -486,10 +491,36 @@ impl AppState {
         }
         match menu.phase {
             Phase::Options => {
+                if plain && matches!(key.code, KeyCode::Down | KeyCode::Up) {
+                    menu.location_row = key.code == KeyCode::Down;
+                    menu.screen = None;
+                    menu.armed = None;
+                    return Vec::new();
+                }
+                if menu.location_row
+                    && plain
+                    && matches!(
+                        key.code,
+                        KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right
+                    )
+                {
+                    if menu.screen.is_some() {
+                        let action =
+                            Action::ChangeLocation(Uuid::new_v4(), key.code == KeyCode::Left);
+                        menu.armed = Some(action);
+                        menu.screen = None;
+                        return vec![Effect::Export {
+                            session: menu.session,
+                            action,
+                        }];
+                    }
+                    return Vec::new();
+                }
                 let reverse = (plain && key.code == KeyCode::Left)
                     || (key.modifiers == KeyModifiers::SHIFT
                         && matches!(key.code, KeyCode::BackTab | KeyCode::Tab));
                 if reverse || plain && matches!(key.code, KeyCode::Tab | KeyCode::Right) {
+                    menu.location_row = false;
                     menu.format = menu.format.cycle(reverse);
                     menu.reset(None);
                 } else if ctrl && matches!(key.code, KeyCode::Char('u' | 'U')) {

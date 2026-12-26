@@ -1,5 +1,5 @@
-//! Only Mini with interactive output accepts a redirected initial prompt.
-//! Keep terminal setup separate from reading data and keyboard events.
+//! Keep redirected Mini text and encrypted profiles separate from keyboard input.
+//! Validate a terminal before consuming data and always restore the original stdin.
 use super::CliError;
 use crate::cli::stdin::{is_blank, MAX_BYTES};
 use std::io::{self, IsTerminal, Read};
@@ -27,6 +27,74 @@ pub(super) fn take(flag: Option<String>) -> Result<(Keyboard, Option<String>, us
         return Err(unavailable(io::Error::other("console input unavailable")));
     }
     Ok((keys, text, bytes))
+}
+
+/// Only a completed stream may be followed by a password prompt. Keep the
+/// ciphertext reader separate from Rust's process-wide buffered stdin.
+pub(in crate::cli) fn with_backup_input<T>(
+    limit: usize,
+    restore: impl FnOnce(&[u8]) -> Result<T, CliError>,
+) -> Result<T, CliError> {
+    use std::time::{Duration, Instant};
+    #[cfg(unix)]
+    use unix::{private_input, read_chunk};
+    #[cfg(windows)]
+    use windows::{private_input, read_chunk};
+    use zeroize::Zeroizing;
+
+    let terminal = || {
+        CliError::Message(
+            "Redirect an encrypted backup on stdin and keep stdout and stderr on the same interactive terminal for passphrase entry.".into(),
+        )
+    };
+    if io::stdin().is_terminal() || !io::stdout().is_terminal() || !io::stderr().is_terminal() {
+        return Err(terminal());
+    }
+    let (console, mut source) = private_input().map_err(|_| terminal())?;
+    let mut bytes = Zeroizing::new(Vec::with_capacity(limit));
+    let mut chunk = Zeroizing::new([0; 8192]);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let timeout = || {
+        CliError::Message(
+            "Timed out waiting for the encrypted backup. Finish writing it and close stdin.".into(),
+        )
+    };
+    loop {
+        let wait = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_secs(5));
+        if wait.is_zero() {
+            return Err(timeout());
+        }
+        let capacity = (limit - bytes.len() + 1).min(chunk.len());
+        let count = read_chunk(&mut source, &mut chunk[..capacity], wait).map_err(|error| {
+            match error.kind() {
+                io::ErrorKind::TimedOut => timeout(),
+                io::ErrorKind::Interrupted => {
+                    CliError::Message("Backup input was interrupted.".into())
+                }
+                _ => CliError::Message("Could not read the encrypted backup from stdin.".into()),
+            }
+        })?;
+        if count == 0 {
+            break;
+        }
+        if bytes.len() + count > limit {
+            return Err(CliError::Message("Backup exceeds 1 MiB.".into()));
+        }
+        bytes.extend_from_slice(&chunk[..count]);
+    }
+    if bytes.is_empty() {
+        return Err(CliError::Message(
+            "No encrypted backup received on stdin.".into(),
+        ));
+    }
+    drop(source);
+    let _keys = Keyboard::install(console).map_err(|_| terminal())?;
+    if !io::stdin().is_terminal() {
+        return Err(terminal());
+    }
+    restore(&bytes)
 }
 
 fn merge(reader: impl Read, flag: Option<String>) -> Result<(Option<String>, usize), CliError> {

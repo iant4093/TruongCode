@@ -2,7 +2,7 @@ use super::{
     centered_rect, modal_block, render_text_block, Clear, Frame, Line, Modifier, Paragraph, Rect,
     Style, Text, Theme,
 };
-use crate::tui::export::{Dialog, Phase};
+use crate::tui::export::{Dialog, Location, Phase};
 
 fn layout(area: Rect, menu: &Dialog, theme: &Theme) -> (Rect, Vec<Line<'static>>, bool) {
     let rect = centered_rect(
@@ -23,10 +23,15 @@ fn layout(area: Rect, menu: &Dialog, theme: &Theme) -> (Rect, Vec<Line<'static>>
     let mut rows = Vec::new();
     match &menu.phase {
         Phase::Options => {
-            rows.push(Line::styled(
-                format!("Format    ‹ {} ›", menu.format.label()),
-                primary,
-            ));
+            let location = menu.destination.location.label();
+            let format = menu.format.label();
+            if menu.location_row {
+                rows.push(Line::styled(format!("Format    {format}"), muted));
+                rows.push(Line::styled(format!("Location  ‹ {location} ›"), primary));
+            } else {
+                rows.push(Line::styled(format!("Format    ‹ {format} ›"), primary));
+                rows.push(Line::styled(format!("Location  {location}"), muted));
+            }
             rows.extend(render_text_block(
                 if menu.replace {
                     "Type a new name to replace the suggestion. The extension is automatic."
@@ -89,6 +94,16 @@ fn layout(area: Rect, menu: &Dialog, theme: &Theme) -> (Rect, Vec<Line<'static>>
             muted,
             &[],
         ));
+        let warning = match menu.destination.location {
+            Location::Project => {
+                Some("This file will be in your project and could be committed to Git.")
+            }
+            Location::Temporary(_) => Some("Your system may remove temporary files."),
+            Location::App => None,
+        };
+        if let Some(warning) = warning {
+            rows.extend(render_text_block(warning, width, alert, &[]));
+        }
         rows.push(Line::default());
     }
     match &menu.phase {
@@ -97,7 +112,11 @@ fn layout(area: Rect, menu: &Dialog, theme: &Theme) -> (Rect, Vec<Line<'static>>
                 rows.extend(render_text_block(error, width, alert, &[]));
             }
             rows.extend(render_text_block(
-                "←/→ format   Enter review   Esc cancel",
+                if menu.location_row {
+                    "↑ format   Space or ←/→ location   Enter review   Esc cancel"
+                } else {
+                    "←/→ format   ↓ location   Enter review   Esc cancel"
+                },
                 width,
                 primary,
                 &[],

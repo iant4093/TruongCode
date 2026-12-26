@@ -37,8 +37,8 @@ pub(super) fn body(area: Rect) -> Rect {
     )
 }
 
-fn phase(session: &Session) -> String {
-    match session.phase() {
+fn phase(session: &Session, status: Phase) -> String {
+    match status {
         Phase::Live => {
             if session.offset() == 0 {
                 "Running".to_owned()
@@ -97,7 +97,12 @@ impl Panel {
         }
     }
 
-    fn lines(&self, t: Theme, width: usize) -> Option<(&'static str, Vec<Line<'static>>)> {
+    fn lines(
+        &self,
+        t: Theme,
+        width: usize,
+        phases: Option<&[Option<Phase>; super::LIMIT]>,
+    ) -> Option<(&'static str, Vec<Line<'static>>)> {
         let mut lines = Vec::new();
         let title = match self.mode {
             Mode::Open => {
@@ -150,7 +155,7 @@ impl Panel {
                             index + 1,
                             if index == self.active { "*" } else { " " },
                             session.shell(),
-                            phase(session)
+                            phase(session, phases?[index]?)
                         )
                     } else {
                         format!("{marker} + New terminal")
@@ -203,7 +208,7 @@ impl Panel {
         }
         let inner = width - 4;
         let phases = (self.mode == Mode::Menu).then(|| self.menu_phases());
-        let Some((title, lines)) = self.lines(t, usize::from(inner)) else {
+        let Some((title, lines)) = self.lines(t, usize::from(inner), phases.as_ref()) else {
             return false;
         };
         if lines.len() + 4 > usize::from(area.height)
@@ -259,11 +264,15 @@ impl Panel {
             return false;
         };
         session.resize(size);
+        // The reader may have finished attaching since poll() drained
+        // typeahead. A fresh Live phase here would show a prompt before
+        // input is armed. Paint the same phase used for key admission.
+        let status = self.phase.unwrap_or(Phase::Starting);
         let heading = format!(
             " Terminal {} · {} · {} ",
             self.active + 1,
             session.shell(),
-            phase(session)
+            phase(session, status)
         );
         let hint = if focused {
             if split(area) {
@@ -292,7 +301,7 @@ impl Panel {
             ));
         frame.render_widget(Clear, rect);
         frame.render_widget(shell, rect);
-        match session.phase() {
+        match status {
             Phase::Starting => frame.render_widget(
                 Paragraph::new("Starting terminal…").style(t.muted_style()),
                 grid,

@@ -1,8 +1,8 @@
 //! Project a selected source range onto visible rows. No text enters the
 //! transcript or terminal scrollback from this renderer.
 use super::{
-    AppState, ComposerTargets, Frame, Line, Paragraph, Position, Rect, Span, Style, Theme,
-    MAX_COMPOSER_ROWS,
+    composer_row_limit, AppState, ComposerTargets, Frame, Line, Paragraph, Position, Rect, Span,
+    Style, Theme,
 };
 use crate::tui::app::{composer_pointer::Grid, paste_pointer::Labels as PasteLabels};
 
@@ -15,7 +15,7 @@ pub(super) fn draw(
 ) -> Option<Box<ComposerTargets>> {
     let width = usize::from(area.width);
     let layout = state.editor_layout(width);
-    let visible = usize::from(area.height).clamp(1, MAX_COMPOSER_ROWS);
+    let visible = usize::from(area.height).clamp(1, composer_row_limit(state));
     let top = layout.row.saturating_sub(visible - 1);
     let plain = Style::new().fg(theme.text).bg(theme.ink);
     let selected = plain.bg(theme.selection_bg);

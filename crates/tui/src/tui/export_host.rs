@@ -1,13 +1,21 @@
-//! Exports never load chat history, invoke an editor or cross a workspace.
+//! Export only the displayed conversation to a reviewed local location.
 //! The final save must correspond to the exact text the user reviewed.
+use crate::runtime::{canonicalize_workspace, strip_verbatim_prefix};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use opencode_core::PermissionAction;
+use opencode_tools::path_guard::{guard_workspace_path, protected_component, DenyFilter};
+use std::path::PathBuf;
 use uuid::Uuid;
 
 use super::{Guard, Host, NoticeKind, Overlay};
 use crate::tui::{
     editor,
-    export::{document, file::Destination, Action, Dialog, Phase, STALE},
+    export::{document, file::Destination, Action, Dialog, Location, Phase, STALE},
+    file_search::workspace_context,
 };
+
+const UNAVAILABLE: &str =
+    "That location is unavailable for this chat or filename. Review the active location.";
 
 impl Host {
     fn safe_export_path(&self, dialog: &Dialog) -> Option<String> {
@@ -30,12 +38,9 @@ impl Host {
             return None;
         }
         let path = self.safe_export_path(dialog)?;
+        let root = self.export_root(dialog.destination.location, &dialog.filename().ok()?)?;
         saved
-            .current(
-                &self.runtime.loaded.paths.data_dir,
-                &dialog.destination,
-                std::path::Path::new(&path),
-            )
+            .current(&root, &dialog.destination, std::path::Path::new(&path))
             .then_some(path)
     }
 
@@ -121,14 +126,142 @@ impl Host {
             return;
         }
         if let Err(error) = self.apply_export(&mut dialog, action) {
+            if dialog.destination.location != Location::App {
+                let Ok(private) = Destination::capture(&self.runtime.loaded.paths.data_dir) else {
+                    self.state.close_overlay();
+                    self.state.push_notice(NoticeKind::Warning, STALE);
+                    return;
+                };
+                dialog.destination = private;
+            }
             dialog.reset(Some(error));
         }
         self.state.overlay = Overlay::Export(dialog);
     }
 
-    fn apply_export(&mut self, dialog: &mut Dialog, action: Action) -> Result<(), &'static str> {
-        let directory = &self.runtime.loaded.paths.data_dir;
+    fn cycle_export_location(
+        &self,
+        dialog: &mut Dialog,
+        reverse: bool,
+    ) -> Result<(), &'static str> {
+        let next = dialog.destination.location.next(reverse);
+        // An unavailable project must never strand the user at Temporary.
+        // A failed change clears every authorization and only offers the
+        // original, private location for a new review.
+        dialog.reset(None);
+        dialog.destination = Destination::capture(&self.runtime.loaded.paths.data_dir)?;
+        if next == Location::App {
+            return Ok(());
+        }
         let name = dialog.filename()?;
+        let root = self.export_root(next, &name).ok_or(UNAVAILABLE)?;
+        let candidate = Destination::capture_in(&root, next).map_err(|_| UNAVAILABLE)?;
+        if matches!(next, Location::Temporary(_)) && !candidate.unclaimed() {
+            return Err(UNAVAILABLE);
+        }
+        dialog.destination = candidate;
+        Ok(())
+    }
+
+    fn export_root(&self, location: Location, name: &str) -> Option<PathBuf> {
+        if location == Location::App {
+            return Some(self.runtime.loaded.paths.data_dir.clone());
+        }
+        if !self.directory_owner()
+            || !self.directory_policy_current()
+            || !self.workspace_identity_matches()
+            || protected_component(name)
+        {
+            return None;
+        }
+        if let Some(agent) = self.active_agent.as_deref() {
+            let loaded = &self.runtime.loaded;
+            let original = loaded.custom_agent(agent)?;
+            let fresh = opencode_integrations::config::load_custom_agents(&loaded.paths).ok()?;
+            if fresh.agents.get(agent) != Some(original) {
+                return None;
+            }
+        }
+        let project = location == Location::Project;
+        let root = if project {
+            if self.state.mode.is_read_only()
+                || !self.runner.config().tools.iter().any(|tool| {
+                    tool.name() == "write"
+                        && !tool.is_read_only()
+                        && tool.permission_action() == Some(PermissionAction::Edit)
+                })
+                || matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "agents.md" | "claude.md" | "gemini.md" | "package.json" | "opencode.json"
+                )
+            {
+                return None;
+            }
+            self.runtime.workspace_root.clone()
+        } else {
+            let temp = std::env::temp_dir();
+            if !temp.is_absolute() {
+                return None;
+            }
+            let temp = canonicalize_workspace(&temp).ok()?;
+            if temp.starts_with(&self.runtime.workspace_root) {
+                return None;
+            }
+            temp
+        };
+        let relative = format!("{}/{}", location.folder(), name);
+        let path = root.join(&relative);
+        if !Guard::new(&self.runtime, &self.secret_store)
+            .ok()?
+            .automatic(path.to_str()?)
+        {
+            return None;
+        }
+        let mut ctx = workspace_context(&self.runner, "export".into());
+        let mut filters = Vec::new();
+        for owner in [
+            ctx.permission_requester.clone(),
+            self.runtime.permission_engine.clone(),
+        ] {
+            ctx.permission_requester = owner;
+            for action in [
+                PermissionAction::Read,
+                PermissionAction::Glob,
+                PermissionAction::Edit,
+            ] {
+                let filter = DenyFilter::new(&ctx, action).ok()?;
+                if filter.selection_blocked(&path, &path) {
+                    return None;
+                }
+                filters.push(filter);
+            }
+        }
+        if project {
+            // Resolve only after checking relative names and ancestors for
+            // both saved project rules and the current agent. An alias is
+            // not an alternative way to pick a different destination.
+            let target = guard_workspace_path(&ctx, &relative).ok()?;
+            if strip_verbatim_prefix(target.canonical.clone()) != path
+                || filters.iter().any(|filter| filter.blocked(&target))
+            {
+                return None;
+            }
+        }
+        Some(root)
+    }
+
+    fn apply_export(&mut self, dialog: &mut Dialog, action: Action) -> Result<(), &'static str> {
+        if let Action::ChangeLocation(_, reverse) = action {
+            if !matches!(dialog.phase, Phase::Options) || !dialog.location_row {
+                return Err(STALE);
+            }
+            return self.cycle_export_location(dialog, reverse);
+        }
+        let name = dialog.filename()?;
+        let root = self
+            .export_root(dialog.destination.location, &name)
+            .ok_or(UNAVAILABLE)?;
+        let directory = root.as_path();
         dialog.destination.check(directory, &name)?;
         let stored = self
             .secret_store

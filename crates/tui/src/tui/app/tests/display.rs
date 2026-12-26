@@ -736,6 +736,94 @@ async fn mini_startup_preferences_only_apply_to_future_launches() {
 }
 
 #[test]
+fn mini_typing_clips_to_six_rows_and_keeps_the_caret_through_reflow() {
+    use ratatui::{backend::TestBackend, layout::Position, Terminal};
+    let draw = |state: &mut AppState, width, height, x, y| {
+        let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+        term.draw(|frame| render::draw_interactive(frame, state))
+            .unwrap();
+        let backend = term.backend();
+        assert!(backend.cursor_visible());
+        assert_eq!(backend.cursor_position(), Position::new(x, y));
+        backend
+            .buffer()
+            .content()
+            .chunks_exact(usize::from(width))
+            .map(|line| {
+                line.iter()
+                    .map(|cell| cell.symbol())
+                    .collect::<String>()
+                    .trim()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut state = AppState::new(".");
+    state.session_id = Some(Uuid::new_v4());
+    state.mini_replay = Some(10);
+    let draft = "ROW1\nROW2\nROW3\nROW4\nROW5\nROW6\nROW7";
+    state.composer.set_text(draft);
+    let full = draw(&mut state, 60, 20, 6, 18);
+    assert_eq!(
+        &full[13..19],
+        ["› ROW2", "ROW3", "ROW4", "ROW5", "ROW6", "ROW7"]
+    );
+    assert!(!full.iter().any(|line| line.contains("ROW1")));
+    let short = draw(&mut state, 60, 5, 6, 3);
+    assert_eq!(&short[1..4], ["› ROW5", "ROW6", "ROW7"]);
+    assert_eq!(draw(&mut state, 60, 20, 6, 18)[13..19], full[13..19]);
+    state.mini_replay = None;
+    let regular = draw(&mut state, 60, 20, 5, 17);
+    assert!(!regular.iter().any(|line| line.contains("ROW2")));
+    for (i, line) in regular[13..18].iter().enumerate() {
+        assert!(line.contains(&format!("ROW{}", i + 3)));
+    }
+    assert_eq!(state.composer.text(), draft);
+    assert_eq!(state.composer.cursor(), draft.len());
+
+    state.mini_replay = Some(10);
+    let wrapped = format!("{}Z", "x".repeat(58 * 6));
+    state.composer.set_text(&wrapped);
+    let rows = draw(&mut state, 60, 20, 3, 18);
+    assert_eq!(rows[13], format!("› {}", "x".repeat(58)));
+    assert!(rows[14..18].iter().all(|row| row == &"x".repeat(58)));
+    assert_eq!(rows[18], "Z");
+    let wide = draw(&mut state, 118, 20, 3, 18);
+    assert_eq!(wide[15], format!("› {}", "x".repeat(116)));
+    assert_eq!(wide[18], "Z");
+    assert_eq!(state.composer.text(), wrapped);
+    assert_eq!(state.composer.cursor(), wrapped.len());
+}
+
+#[tokio::test]
+async fn mini_typing_drag_across_six_rows_selects_only_the_painted_range() {
+    use super::slash_pointer::{event, paint, DOWN, UP};
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let mut host = test_host(&fixture).await;
+    host.state.mini_replay = Some(10);
+    let text = "offscreen\nfirst\nsecond\nthird\nfourth\nfifth\nsixth";
+    host.state.composer.insert_str(text);
+    let drag = MouseEventKind::Drag(MouseButton::Left);
+    for (kind, point) in [(DOWN, (2, 13)), (drag, (6, 18)), (UP, (6, 18))] {
+        let frame = paint(&mut host, 60, 20);
+        host.paint_paste_labels(frame.area.as_size());
+        assert_eq!(frame[(2, 13)].symbol(), "f");
+        assert_eq!(frame[(6, 18)].symbol(), "h");
+        host.handle_terminal_event(event(kind, point)).await;
+    }
+    assert_eq!(
+        host.state.composer.selection(),
+        Some("offscreen\n".len()..text.len())
+    );
+    host_type(&mut host, "Z").await;
+    assert_eq!(host.state.composer.text(), "offscreen\nZ");
+    host_key(&mut host, KeyCode::Char('-'), KeyModifiers::CONTROL).await;
+    assert_eq!(host.state.composer.text(), text);
+    assert!(!host.state.busy);
+}
+
+#[test]
 fn ttfd_starts_after_host_paint_and_stays_out_of_transcript_views() {
     use crate::tui::{find, theme::Theme};
     let draw = |state: &mut AppState, width, height| {
@@ -1200,4 +1288,60 @@ fn reasoning_markdown_keeps_a_stream_cursor_on_full_rows_and_across_fence_redraw
             .count(),
         1
     );
+}
+
+#[test]
+fn only_typed_shell_input_gets_the_secondary_prompt_color_and_local_marker() {
+    use crate::tui::theme::Theme;
+    use ratatui::{backend::TestBackend, Terminal};
+    let theme = Theme::default();
+    let draw = |state: &mut AppState, width, height| {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| render::draw_interactive(frame, state))
+            .unwrap();
+        terminal.backend().buffer().clone()
+    };
+    for mini in [false, true] {
+        let mut state = AppState::new(".");
+        state.session_id = Some(Uuid::new_v4());
+        state.mini_replay = mini.then_some(4);
+        let bang = KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE);
+        let _ = state.handle_key(bang, Instant::now());
+        assert_eq!(state.user_shell, UserShell::Editing);
+        state.composer.set_text("pwd");
+        let painted = draw(&mut state, 90, 24);
+        let marker = painted
+            .content()
+            .iter()
+            .position(|cell| cell.symbol() == "!" && cell.fg == theme.secondary)
+            .unwrap();
+        if mini {
+            assert_eq!(painted.content()[marker + 2].symbol(), "p");
+        } else {
+            let cells = painted.content();
+            let label = cells[marker..marker + 20]
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>();
+            assert!(label.starts_with("! shell · local only"), "{label}");
+            assert_eq!(cells[marker + 2].fg, theme.secondary);
+            assert_eq!(cells[marker - marker % 90].fg, theme.secondary);
+        }
+        let _ = state.handle_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            Instant::now(),
+        );
+        assert_eq!(state.user_shell, UserShell::Off);
+        state.handle_paste("!pwd");
+        let chat = draw(&mut state, 90, 24);
+        let cells = chat.content();
+        assert_eq!(state.user_shell, UserShell::Off);
+        assert!(cells
+            .iter()
+            .any(|c| c.symbol() == if mini { "›" } else { "◆" } && c.fg == theme.accent));
+        assert!(!cells
+            .iter()
+            .any(|c| c.symbol() == "!" && c.fg == theme.secondary));
+    }
 }

@@ -2728,6 +2728,15 @@ fn compact_prompt(state: &AppState) -> bool {
     state.mini_replay.is_some() && !state.has_files() && state.queued().is_none()
 }
 
+// Size the private Mini editor and its painted selection grid together.
+fn composer_row_limit(state: &AppState) -> usize {
+    if state.mini_replay.is_some() {
+        6
+    } else {
+        MAX_COMPOSER_ROWS
+    }
+}
+
 fn composer_height(state: &AppState, width: u16) -> u16 {
     if width < 4 {
         return 1;
@@ -2737,7 +2746,7 @@ fn composer_height(state: &AppState, width: u16) -> u16 {
         .editor_layout(inner)
         .rows
         .len()
-        .clamp(1, MAX_COMPOSER_ROWS);
+        .clamp(1, composer_row_limit(state));
     if compact_prompt(state) {
         return visible as u16;
     }
@@ -2784,7 +2793,27 @@ fn render_composer(
         && state.pending_permission.is_none()
         && state.pending_question.is_none()
         && state.pending_secret.is_none();
+    // A typed bang owns an actual local shell editor. Do not infer
+    // this from draft text, which can also come from paste or recall.
+    let shell = matches!(state.user_shell, UserShell::Editing | UserShell::Running);
+    let accent = if shell { theme.secondary } else { theme.accent };
     if (!compact && area.height < 3) || area.width < 4 {
+        if shell {
+            frame.render_widget(
+                Span::styled("!", Style::new().fg(accent).add_modifier(Modifier::BOLD)),
+                area,
+            );
+            if area.width < 2 {
+                return None;
+            }
+            return composer::draw(
+                frame,
+                Rect::new(area.x + 1, area.y, area.width - 1, area.height),
+                state,
+                theme,
+                focused,
+            );
+        }
         if !state.composer.is_empty() {
             return composer::draw(frame, area, state, theme, focused);
         }
@@ -2804,7 +2833,9 @@ fn render_composer(
         return None;
     }
     let border_style = if focused {
-        Style::new().fg(theme.border_focus).bg(theme.ink)
+        Style::new()
+            .fg(if shell { accent } else { theme.border_focus })
+            .bg(theme.ink)
     } else {
         Style::new().fg(theme.border).bg(theme.ink)
     };
@@ -2846,11 +2877,11 @@ fn render_composer(
         .border_style(border_style)
         .style(Style::new().bg(theme.ink))
         .title(Line::from(vec![
+            Span::styled("◆", Style::new().fg(accent).add_modifier(Modifier::BOLD)),
             Span::styled(
-                "◆",
-                Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+                title,
+                Style::new().fg(if shell { accent } else { theme.accent_soft }),
             ),
-            Span::styled(title, Style::new().fg(theme.accent_soft)),
         ]));
     let block = if let Some(label) = state.context_hint() {
         block.title_bottom(Line::styled(
@@ -2868,10 +2899,7 @@ fn render_composer(
         };
         frame.render_widget(Block::new().style(Style::new().bg(theme.ink)), area);
         frame.render_widget(
-            Span::styled(
-                glyph,
-                Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
-            ),
+            Span::styled(glyph, Style::new().fg(accent).add_modifier(Modifier::BOLD)),
             area,
         );
         Rect::new(area.x + 2, area.y, area.width - 2, area.height)

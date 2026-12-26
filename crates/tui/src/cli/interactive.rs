@@ -2,6 +2,7 @@
 //! Never create a temporary conversation when opening or forking an existing one.
 
 mod piped;
+pub(super) use piped::with_backup_input;
 
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;

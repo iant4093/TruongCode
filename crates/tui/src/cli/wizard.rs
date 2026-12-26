@@ -9,7 +9,7 @@ use clap::{Command, CommandFactory, Parser};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use form::{children, Field};
 use std::ffi::OsString;
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
 
 /// Parse the native CLI, opening the builder only when --wizard is a flag.
 /// The terminal is restored before control reaches the selected command.
@@ -26,8 +26,13 @@ pub fn parse() -> Result<Option<Cli>, &'static str> {
     let mut root = Cli::command();
     root.build();
     let mut wizard = Wizard::new(&root, &args[1..])?;
-    screen::run(&mut wizard)
-        .map_err(|_| "The terminal wizard could not continue. No command was run.")
+    let result = screen::run(&mut wizard)
+        .map_err(|_| "The terminal wizard could not continue. No command was run.")?;
+    if result.is_none() && !wizard.quiet_output() {
+        // The private screen is already gone. Leave only the outcome behind.
+        let _ = writeln!(io::stderr(), "Wizard cancelled.");
+    }
+    Ok(result)
 }
 
 fn requested(args: &mut Vec<OsString>) -> Result<bool, &'static str> {
@@ -76,13 +81,17 @@ struct Editor {
     field: usize,
     index: usize,
     value: String,
+    max_count: bool,
     /// A UTF-8 byte offset, always on a character boundary.
     cursor: usize,
 }
 
 impl Editor {
     fn insert(&mut self, text: &str) -> bool {
-        if self.value.len().saturating_add(text.len()) > form::INPUT_MAX || !form::supported(text) {
+        if self.value.len().saturating_add(text.len()) > form::INPUT_MAX
+            || !form::supported(text)
+            || self.max_count && !text.bytes().all(|byte| byte.is_ascii_digit())
+        {
             return false;
         }
         self.value.insert_str(self.cursor, text);
@@ -229,10 +238,35 @@ impl<'a> Wizard<'a> {
         Step::Stay
     }
 
+    fn quiet_output(&self) -> bool {
+        self.fields
+            .iter()
+            .flatten()
+            .any(|field| match field.arg.get_long() {
+                Some("json" | "quiet") => !field.values.is_empty(),
+                Some("format") => field
+                    .values
+                    .iter()
+                    .any(|value| matches!(value.as_str(), "json" | "opencode" | "opencode-json")),
+                _ => false,
+            })
+    }
+
     fn review(&mut self) {
         let Some(fields) = &self.fields else { return };
         match form::review(&self.path, fields) {
-            Err(message) => self.error = Some(message),
+            Err(message) => {
+                // A prefilled value was parsed leniently to allow corrections.
+                // Point at it only after the real CLI has refused the command.
+                if let Some(index) = fields.iter().position(|field| {
+                    field.max_count() && field.values.iter().any(|value| !form::valid_count(value))
+                }) {
+                    self.selected = index;
+                    self.error = Some(form::COUNT_ERROR.into());
+                } else {
+                    self.error = Some(message);
+                }
+            }
             Ok(cli) => {
                 self.approved = Some(Box::new(cli));
                 self.scroll = 0;
@@ -269,6 +303,7 @@ impl<'a> Wizard<'a> {
             field: self.selected,
             index,
             cursor: value.len(),
+            max_count: field.max_count(),
             value,
         });
     }
@@ -284,6 +319,10 @@ impl<'a> Wizard<'a> {
         };
         match key.code {
             KeyCode::Enter => {
+                if edit.max_count && !form::valid_count(&edit.value) {
+                    self.error = Some(form::COUNT_ERROR.into());
+                    return;
+                }
                 if edit.value.is_empty() && !field.optional_value() {
                     self.error =
                         Some("Enter a value, or press Esc and Delete to clear the field.".into());
@@ -344,7 +383,12 @@ impl<'a> Wizard<'a> {
     }
 
     fn input_error(&mut self) {
-        self.error = Some("Input rejected. Use plain text up to 16 KiB per value.".into());
+        let message = if self.editor.as_ref().is_some_and(|edit| edit.max_count) {
+            form::COUNT_ERROR
+        } else {
+            "Input rejected. Use plain text up to 16 KiB per value."
+        };
+        self.error = Some(message.into());
     }
 
     fn handle(&mut self, event: Event) -> Step {
@@ -414,7 +458,7 @@ impl<'a> Wizard<'a> {
                         };
                     }
                 }
-                _ => navigate(key, &mut self.selected, fields.len(), self.page_size),
+                _ => select_row(key, &mut self.selected, fields.len(), self.page_size),
             }
         } else {
             let last = self.choices().len().saturating_sub(1);
@@ -430,7 +474,7 @@ impl<'a> Wizard<'a> {
                     self.query.push(ch);
                     self.selected = 0;
                 }
-                _ => navigate(key, &mut self.selected, last, self.page_size),
+                _ => select_row(key, &mut self.selected, last, self.page_size),
             }
         }
         Step::Stay
@@ -440,6 +484,16 @@ impl<'a> Wizard<'a> {
 fn printable(key: KeyEvent) -> bool {
     !key.modifiers
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+}
+
+// Only selectable lists wrap. A review is a document, so Up on its
+// first line cannot jump to the end and enable confirmation.
+fn select_row(key: KeyEvent, at: &mut usize, last: usize, page: usize) {
+    match key.code {
+        KeyCode::Up if *at == 0 => *at = last,
+        KeyCode::Down if *at == last => *at = 0,
+        _ => navigate(key, at, last, page),
+    }
 }
 
 fn navigate(key: KeyEvent, at: &mut usize, last: usize, page: usize) {

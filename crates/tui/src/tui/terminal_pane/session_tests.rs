@@ -211,3 +211,50 @@ async fn queue_limits_multibyte_bursts_and_stop_discards_unwritten_text() {
     session.close();
     assert!(matches!(queue.next(), Some(Command::Stop)));
 }
+
+#[tokio::test]
+async fn attached_prompt_waits_for_the_same_phase_as_keyboard_input() {
+    use super::super::{tests::paint_panel, Panel, Window};
+    use crossterm::event::Event;
+    let w = Window::new(42, 10);
+    for index in 0..=1 {
+        let mut panel = Panel::default();
+        let (first, _keep_alive) = Session::fixture();
+        if index != 0 {
+            panel.sessions.push(first);
+        }
+        let (session, receive) = setup(8);
+        let sink = Arc::clone(&session.sink);
+        panel.sessions.push(session);
+        panel.focus(index);
+        assert!(panel.poll());
+        assert_eq!(panel.phase, Some(Phase::Starting));
+
+        // Make the PTY ready exactly between the host's poll and draw.
+        sink.bytes("owned", b"PROMPT_READY> ");
+        sink.activate();
+        let starting = paint_panel(&mut panel, w);
+        assert!(starting.contains("Starting terminal"));
+        assert!(!starting.contains("Running"));
+        assert!(!starting.contains("PROMPT_READY"));
+        panel.input(&Event::Key(enter()), w);
+        assert!(panel.waiting());
+        assert!(receive.try_recv().is_err());
+
+        let ready = paint_panel(&mut panel, w);
+        assert!(ready.contains("Running"));
+        assert!(ready.contains("PROMPT_READY>"));
+        for ch in ['g', 'o'] {
+            panel.input(
+                &Event::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)),
+                w,
+            );
+            assert!(
+                matches!(receive.try_recv(), Ok(Command::Typed(_, text)) if text.as_str() == ch.to_string())
+            );
+        }
+        panel.input(&Event::Key(enter()), w);
+        assert!(matches!(receive.try_recv(), Ok(Command::Write(_, text)) if text.as_str() == "\r"));
+        assert!(receive.try_recv().is_err());
+    }
+}

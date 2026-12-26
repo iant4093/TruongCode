@@ -105,12 +105,9 @@ fn backup_cli_unknown_provider_missing_input_and_existing_destination_have_no_si
     let path = lab.path();
     let missing = finish(lab.import(&path), 1);
     assert!(!missing.contains(RESTORE));
-    let mut unknown = lab.export("unknown");
-    unknown.wait(BEGIN);
-    enter(&mut unknown);
-    unknown.wait(AGAIN);
-    enter(&mut unknown);
-    assert!(finish(unknown, 1).contains("No saved profiles for that selection"));
+    let unknown = finish(lab.export("unknown"), 1);
+    assert!(unknown.contains("No saved profiles for that selection"));
+    assert!(!unknown.contains(BEGIN) && !unknown.contains(AGAIN));
     assert!(!path.exists());
 
     fs::write(&path, b"prior contents").unwrap();
@@ -360,4 +357,316 @@ fn backup_cli_keeps_later_account_changes_and_refuses_a_replaced_input_file() {
             assert!(fs::read(&target.paths.auth_file).ok() == before);
         }
     }
+}
+
+#[test]
+fn backup_cli_unknown_export_target_never_falls_back_to_a_saved_provider_or_all() {
+    let lab = Lab::new();
+    lab.seed();
+    let before = fs::read(&lab.paths.auth_file).unwrap();
+    let text = finish(lab.export("synthetic-unknown"), 1);
+    assert!(!text.contains(BEGIN) && !text.contains(AGAIN));
+    assert!(text.contains(
+        "No saved profiles for that selection. Use auth list to see available profiles."
+    ));
+    assert!(!text.contains("Encrypted backup saved") && !text.contains(RESTORE));
+    assert!(!lab.path().exists());
+    assert!(fs::read(&lab.paths.auth_file).unwrap() == before);
+    assert_eq!(fs::read_to_string(&lab.catalog).unwrap(), CATALOG);
+}
+
+#[test]
+fn backup_cli_missing_import_fails_privately_before_reading_password_or_account_catalog() {
+    let lab = Lab::new();
+    lab.seed();
+    let before = fs::read(&lab.paths.auth_file).unwrap();
+    fs::write(&lab.catalog, "synthetic-invalid-catalog [").unwrap();
+    let absent = lab.root.path().join("synthetic-secret-path.bin");
+    let text = finish(lab.import(&absent), 1);
+    let missing = fs::symlink_metadata(&absent).unwrap_err();
+    assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(text.trim(), format!("error: i/o error: {missing}"));
+    assert!(!text.contains(RESTORE) && !text.contains(BEGIN) && !text.contains(AGAIN));
+    assert!(fs::read(&lab.paths.auth_file).unwrap() == before);
+    assert_eq!(
+        fs::read_to_string(&lab.catalog).unwrap(),
+        "synthetic-invalid-catalog ["
+    );
+}
+
+#[test]
+fn backup_cli_empty_selection_skips_both_prompts_but_valid_all_still_requires_confirmation() {
+    let lab = Lab::new();
+    let output = lab.path();
+    let all = || lab.start(&["auth", "export", "--all", "-o"], &output);
+    let empty = |term| {
+        let text = finish(term, 1);
+        assert!(text.contains("No saved profiles for that selection. Use auth list"));
+        assert!(!text.contains(BEGIN) && !text.contains(AGAIN));
+        assert!(!output.exists());
+    };
+    empty(all());
+    empty(lab.export("alpha"));
+    assert!(!lab.paths.auth_file.exists());
+
+    lab.store().save_api_key("beta", "synthetic-beta").unwrap();
+    let before = fs::read(&lab.paths.auth_file).unwrap();
+    empty(lab.export("alpha"));
+    assert!(fs::read(&lab.paths.auth_file).unwrap() == before);
+    let mut valid = all();
+    valid.wait(BEGIN);
+    enter(&mut valid);
+    valid.wait(AGAIN);
+    assert!(!output.exists());
+    enter(&mut valid);
+    assert!(finish(valid, 0).contains("Encrypted backup saved"));
+    assert!(output.is_file());
+    assert!(fs::read(&lab.paths.auth_file).unwrap() == before);
+}
+
+fn pipe_import(lab: &Lab) -> Pty {
+    let mut command = export_command(
+        lab.root.path(),
+        &lab.paths.workspace_root,
+        &["auth", "import"],
+    );
+    command.env("OPENCODE_RS_MODELS", &lab.catalog);
+    Pty::attach_input(command, false, geometry(24, 100), true)
+}
+
+fn finish_pipe(mut term: Pty, expected: i32) -> String {
+    wait_for_export_exit(&mut term, expected);
+    let text = String::from_utf8(term.bytes.clone()).unwrap();
+    for hidden in [
+        "synthetic-",
+        PASS,
+        KEY,
+        "127.0.0.1",
+        "TEST_ACCOUNT_",
+        "TruongCode profiles",
+    ] {
+        assert!(!text.contains(hidden));
+    }
+    assert!(!text.contains(BEGIN) && !text.contains(AGAIN));
+    text
+}
+
+#[test]
+fn backup_cli_redirected_ciphertext_uses_a_private_keyboard_and_preserves_local_choices() {
+    let lab = Lab::new();
+    lab.seed();
+    let bytes = fs::read(lab.fixture()).unwrap();
+    let target = Lab::new();
+    let store = target.store();
+    store
+        .save_profile("alpha", "home", "synthetic-local")
+        .unwrap();
+    store.save_api_key("beta", "synthetic-existing").unwrap();
+    let before = fs::read(&target.paths.auth_file).unwrap();
+    let mut term = pipe_import(&target);
+    let mut pipe = term.child.stdin.take().unwrap();
+    pipe.write_all(&bytes[..4]).unwrap();
+    pipe.write_all(&bytes[4..]).unwrap();
+    drop(pipe);
+    term.wait(RESTORE);
+    assert_ne!(flags(&term.slave), term.initial);
+    assert_eq!(flags(&term.slave) & libc::ECHO, 0);
+    assert!(fs::read(&target.paths.auth_file).unwrap() == before);
+    enter(&mut term);
+    let text = finish_pipe(term, 0);
+    assert!(text.contains("Restored 1 profiles. Kept 1 existing profiles."));
+    let saved = store.load().unwrap();
+    let alpha = &saved.providers["alpha"];
+    assert_eq!(alpha.active_profile(), "home");
+    assert_eq!(alpha.profile_names(), ["home", "work"]);
+    assert!(alpha.api_key == "synthetic-local");
+    assert!(saved.providers["beta"].api_key == "synthetic-existing");
+}
+
+#[test]
+fn backup_cli_redirected_cancel_or_changed_route_and_account_cannot_commit() {
+    let source = Lab::new();
+    source.seed();
+    let bytes = fs::read(source.fixture()).unwrap();
+    for action in [
+        "cancel",
+        "wrong",
+        "replace",
+        "route",
+        "malformed",
+        "appended",
+    ] {
+        let target = Lab::new();
+        target
+            .store()
+            .save_profile("alpha", "work", "synthetic-first")
+            .unwrap();
+        let mut term = pipe_import(&target);
+        let mut pipe = term.child.stdin.take().unwrap();
+        if action == "malformed" {
+            pipe.write_all(b"synthetic-input\0\xff").unwrap();
+        } else {
+            pipe.write_all(&bytes).unwrap();
+            if action == "appended" {
+                writeln!(pipe, "{PASS}").unwrap();
+            }
+        }
+        drop(pipe);
+        term.wait(RESTORE);
+        assert_ne!(flags(&term.slave), term.initial);
+        assert_eq!(flags(&term.slave) & libc::ECHO, 0);
+        if action == "route" {
+            fs::write(&target.catalog, CATALOG.replace(":9", ":8")).unwrap();
+        } else if action == "replace" {
+            target
+                .store()
+                .save_profile("alpha", "work", "synthetic-newer")
+                .unwrap();
+        }
+        let before = fs::read(&target.paths.auth_file).unwrap();
+        match action {
+            "cancel" => term.send(b"synthetic-partial\x1b"),
+            "wrong" => term.send(b"synthetic-wrong\r"),
+            _ => enter(&mut term),
+        }
+        let error = finish_pipe(term, 1);
+        let reason = match action {
+            "cancel" => "cancelled",
+            "replace" | "route" => "changed",
+            _ => "Cannot open profile backup",
+        };
+        assert!(error.contains(reason), "{action}");
+        assert!(!error.contains("Restored"));
+        assert!(fs::read(&target.paths.auth_file).unwrap() == before);
+    }
+}
+
+#[test]
+fn backup_cli_redirected_stream_requires_eof_and_enforces_its_exact_size_boundary() {
+    for action in ["empty", "held", "excess", "limit"] {
+        let lab = Lab::new();
+        let mut term = pipe_import(&lab);
+        let mut writer = term.child.stdin.take().unwrap();
+        let length = match action {
+            "empty" => 0,
+            "held" => 12,
+            "excess" => AuthStore::BACKUP_MAX_BYTES + 1,
+            _ => AuthStore::BACKUP_MAX_BYTES,
+        };
+        let send = std::thread::spawn(move || {
+            writer.write_all(&vec![0xff; length]).unwrap();
+            (action == "held").then_some(writer)
+        });
+        if action == "limit" {
+            term.wait(RESTORE);
+            term.send(b"\x1b");
+        }
+        let output = finish_pipe(term, 1);
+        drop(send.join().unwrap());
+        let message = match action {
+            "empty" => "No encrypted backup received",
+            "held" => "Timed out waiting",
+            "excess" => "Backup exceeds 1 MiB",
+            _ => "cancelled",
+        };
+        assert!(output.contains(message), "{action}");
+        assert_eq!(output.contains(RESTORE), action == "limit");
+        assert!(!lab.paths.auth_file.exists());
+    }
+}
+
+#[test]
+fn backup_cli_redirected_import_requires_data_and_a_shared_prompt_terminal() {
+    for piped in [false, true] {
+        let lab = Lab::new();
+        let mut command = export_command(
+            lab.root.path(),
+            &lab.paths.workspace_root,
+            &["auth", "import"],
+        );
+        command.env("OPENCODE_RS_MODELS", &lab.catalog);
+        let mut term = Pty::attach_input(command, piped, geometry(24, 100), piped);
+        let held = term.child.stdin.take();
+        let text = if piped {
+            finish(term, 1)
+        } else {
+            finish_pipe(term, 1)
+        };
+        drop(held);
+        assert!(text.contains("same interactive terminal"));
+        assert!(!text.contains(RESTORE));
+        assert!(!lab.paths.auth_file.exists());
+    }
+}
+
+#[test]
+fn backup_cli_redirected_regular_file_restores_without_modifying_the_source() {
+    let origin = Lab::new();
+    origin.seed();
+    let file = origin.fixture();
+    let bytes = fs::read(&file).unwrap();
+    let source = File::open(&file).unwrap();
+    let lab = Lab::new();
+    let mut command = export_command(
+        lab.root.path(),
+        &lab.paths.workspace_root,
+        &["auth", "import"],
+    );
+    command.env("OPENCODE_RS_MODELS", &lab.catalog);
+    // SAFETY: reproduce shell input redirection after the PTY fixture sets
+    // the standard handles. The owned file survives this async-safe dup2.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::dup2(source.as_raw_fd(), libc::STDIN_FILENO) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut term = Pty::attach(command, false);
+    term.wait(RESTORE);
+    assert!(!lab.paths.auth_file.exists());
+    enter(&mut term);
+    assert!(finish_pipe(term, 0).contains("Restored 2 profiles."));
+    let saved = lab.store().load().unwrap();
+    assert_eq!(saved.providers.len(), 1);
+    assert_eq!(saved.providers["alpha"].active_profile(), "work");
+    assert!(fs::read(file).unwrap() == bytes);
+}
+
+#[test]
+fn backup_cli_mismatched_terminals_are_rejected_before_consuming_redirected_bytes() {
+    use std::io::Seek;
+
+    let lab = Lab::new();
+    let command = |args: &[&str]| {
+        let mut command = export_command(lab.root.path(), &lab.paths.workspace_root, args);
+        command.env("OPENCODE_RS_MODELS", &lab.catalog);
+        command
+    };
+    // Keep a second open terminal with no other reader after --help exits.
+    let mut other = Pty::attach(command(&["auth", "import", "--help"]), false);
+    wait_for_export_exit(&mut other, 0);
+    let keyboard = other.slave.try_clone().unwrap();
+    fs::write(lab.path(), b"synthetic-unread").unwrap();
+    let source = File::open(lab.path()).unwrap();
+    let mut observed = source.try_clone().unwrap();
+    let mut command = command(&["auth", "import"]);
+    // SAFETY: both owned descriptors remain open for these async-safe dup2
+    // calls. The child gets stdin from the file and stdout on the other PTY.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::dup2(source.as_raw_fd(), libc::STDIN_FILENO) < 0
+                || libc::dup2(keyboard.as_raw_fd(), libc::STDOUT_FILENO) < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let error = finish_pipe(Pty::attach(command, false), 1);
+    assert!(error.contains("same interactive terminal") && !error.contains(RESTORE));
+    assert_eq!(observed.stream_position().unwrap(), 0);
+    assert!(!lab.paths.auth_file.exists());
+    assert_eq!(flags(&other.slave), other.initial);
 }

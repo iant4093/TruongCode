@@ -3484,3 +3484,33 @@ async fn session_literal_project_lookup_only_opens_after_a_fresh_authorized_choi
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn local_session_list_opens_on_the_first_result_even_from_an_older_chat() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let current = host.session_id;
+    let repo = host.runtime.repository.clone();
+    let older = repo.get_session(current).unwrap().unwrap();
+    // Establish order independently of the UUID tie-break on fast hosts.
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while opencode_core::now_millis() <= older.updated_at {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let latest = saved_session(&host, "Newest active chat", None);
+    assert!(latest.updated_at > older.updated_at);
+    host_key(&mut host, KeyCode::Char('l'), KeyModifiers::CONTROL).await;
+    let shown = frame(&mut host, 110, 26);
+    assert!(shown.contains("Newest active chat"), "{shown}");
+    assert_eq!(local(&host), ("", Some(latest.id)));
+    assert_eq!(host.session_id, current);
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, latest.id);
+    assert!(repo.get_session(current).unwrap().is_some());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

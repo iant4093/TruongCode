@@ -429,6 +429,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             settings_window::settings_window_action,
             settings_window::settings_window_control,
             system_tray::set_close_to_tray,
+            commands::reveal_notified_workbench,
             bootstrap,
             reload_workspace,
             send_prompt,

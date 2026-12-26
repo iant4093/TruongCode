@@ -14,6 +14,12 @@ const UNSUPPORTED: &str = "The command line could not be loaded. Check its optio
 pub(super) const INPUT_MAX: usize = 16 * 1024;
 const ARGV_MAX: usize = 128 * 1024;
 
+pub(super) const COUNT_ERROR: &str = "--max-count must be 1 to 4294967295. Use digits only.";
+
+pub(super) fn valid_count(value: &str) -> bool {
+    value.parse::<u32>().is_ok_and(|count| count > 0)
+}
+
 pub(super) fn supported(value: &str) -> bool {
     value.len() <= INPUT_MAX && !value.chars().any(|c| {
         (c.is_control() && c != '\n') || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
@@ -35,6 +41,10 @@ pub(super) struct Field<'a> {
 }
 
 impl Field<'_> {
+    pub fn max_count(&self) -> bool {
+        self.arg.get_long() == Some("max-count")
+    }
+
     pub fn switch(&self) -> bool {
         !self.arg.get_action().takes_values()
     }

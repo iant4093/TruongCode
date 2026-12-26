@@ -37500,6 +37500,7 @@ mod mcp_skills;
 mod model_choice;
 mod model_setup;
 mod move_review;
+mod notification_activation;
 mod open_in;
 mod opencode_settings;
 mod permission_settings;

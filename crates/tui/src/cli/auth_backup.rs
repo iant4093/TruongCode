@@ -8,7 +8,9 @@ use std::{
 };
 
 use opencode_core::ModelCatalog;
-use opencode_integrations::config::{catalog_for, AuthRevision, AuthStore, ConfigPaths};
+use opencode_integrations::config::{
+    catalog_for, AuthRevision, AuthStore, ConfigError, ConfigPaths,
+};
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
@@ -143,6 +145,17 @@ pub(super) fn export(provider: Option<&str>, all: bool, output: &Path) -> Result
     let paths = runtime::config_paths(&runtime::current_workspace_root()?)?;
     let destination = Destination::capture(output)?;
     let review = Review::capture(&paths)?;
+    // Only prompt for a selection that existed at review time. The store and
+    // catalog are still checked again after confirmation.
+    if review.accounts.is_empty() || provider.is_some_and(|id| !review.accounts.contains_key(id)) {
+        return Err(ConfigError::Invalid {
+            path: paths.auth_file,
+            message:
+                "No saved profiles for that selection. Use auth list to see available profiles."
+                    .into(),
+        }
+        .into());
+    }
     let password = passphrase("New backup passphrase (at least 12 characters)")?;
     if password.as_str() != passphrase("Repeat passphrase")?.as_str() {
         return Err(CliError::Message("Passphrases did not match.".into()));
@@ -188,22 +201,33 @@ fn read_backup(path: &Path) -> Result<Vec<u8>, CliError> {
     Ok(bytes)
 }
 
-pub(super) fn import(path: &Path) -> Result<i32, CliError> {
+pub(super) fn import(path: Option<&Path>) -> Result<i32, CliError> {
+    let Some(path) = path else {
+        return super::interactive::with_backup_input(AuthStore::BACKUP_MAX_BYTES, |bytes| {
+            restore(bytes, None)
+        });
+    };
     require_terminal()?;
     let bytes = read_backup(path)?;
     let source = file::stamp(path, false).map_err(|_| changed())?;
+    restore(&bytes, Some((path, source)))
+}
+
+fn restore(bytes: &[u8], source: Option<(&Path, file::Stamp)>) -> Result<i32, CliError> {
     let paths = runtime::config_paths(&runtime::current_workspace_root()?)?;
     let destination = Destination::capture(&paths.auth_file)?;
     let review = Review::capture(&paths)?;
     let password = passphrase("Backup passphrase")?;
     let catalog = review.checked(&paths, false, None)?;
-    if file::stamp(path, false).ok() != Some(source) {
-        return Err(changed());
+    if let Some((path, stamp)) = source {
+        if file::stamp(path, false).ok() != Some(stamp) {
+            return Err(changed());
+        }
     }
     destination.verify(&paths.auth_file)?;
     let (added, skipped) = paths
         .auth_store()
-        .restore_backup(&catalog, &bytes, &password)?;
+        .restore_backup(&catalog, bytes, &password)?;
     eprintln!("Restored {added} profiles. Kept {skipped} existing profiles.");
     Ok(EXIT_SUCCESS)
 }

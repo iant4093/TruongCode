@@ -2,6 +2,9 @@
 //! provider account, saved prompts or user clipboard are involved.
 #![cfg(unix)]
 
+#[path = "mini_terminal/assistant_palette.rs"]
+mod assistant_palette;
+
 #[path = "mini_terminal/auth_backup.rs"]
 mod auth_backup;
 
@@ -17,6 +20,9 @@ mod connect_draft;
 #[path = "mini_terminal/secret_entry.rs"]
 mod secret_entry;
 
+#[path = "mini_terminal/export_location.rs"]
+mod export_location;
+
 #[path = "mini_terminal/failure.rs"]
 mod failure;
 #[path = "mini_terminal/fence.rs"]
@@ -25,6 +31,8 @@ mod fence;
 mod launch_chat;
 #[path = "mini_terminal/launch_session.rs"]
 mod launch_session;
+#[path = "mini_terminal/leader_editor.rs"]
+mod leader_editor;
 #[path = "mini_terminal/link_references.rs"]
 mod link_references;
 #[path = "mini_terminal/mcp_auth.rs"]
@@ -45,6 +53,8 @@ mod piped;
 mod program_status;
 #[path = "mini_terminal/settings_keys.rs"]
 mod settings_keys;
+#[path = "mini_terminal/shell_rows.rs"]
+mod shell_rows;
 #[path = "support/silent_video.rs"]
 mod silent_video;
 #[path = "mini_terminal/split_input.rs"]
@@ -58,6 +68,8 @@ mod tab_activity;
 mod table_gap;
 #[path = "mini_terminal/ttfd.rs"]
 mod ttfd;
+#[path = "mini_terminal/typing.rs"]
+mod typing;
 #[path = "mini_terminal/usage.rs"]
 mod usage;
 #[path = "mini_terminal/version.rs"]

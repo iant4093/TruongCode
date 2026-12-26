@@ -17,10 +17,11 @@ import {
   type NotificationContent,
   type NotificationContext,
 } from './notifications';
+import type { NotificationDelivery } from './notificationActivation';
 
 export type NotificationPermissionResult = 'granted' | 'denied' | 'unsupported';
 export type NotificationSendResult = {
-  status: 'sent' | 'denied' | 'unsupported' | 'error';
+  status: 'sent' | 'denied' | 'unsupported' | 'error' | 'stale';
   content: NotificationContent;
 };
 
@@ -42,16 +43,23 @@ export async function ensureNotificationPermission(): Promise<NotificationPermis
 export async function sendDesktopNotification(
   kind: DesktopNotificationKind,
   context: NotificationContext = {},
+  activation?: NotificationDelivery,
 ): Promise<NotificationSendResult> {
   const content = formatNotification(kind, context);
   const permission = await ensureNotificationPermission();
   if (permission !== 'granted') {
     return { status: permission === 'denied' ? 'denied' : 'unsupported', content };
   }
+  let revoke: (() => void) | undefined;
   try {
-    sendNotification({ title: content.title, body: content.body });
+    await activation?.ready();
+    const receipt = activation?.issue();
+    if (receipt === false) return { status: 'stale', content };
+    revoke = receipt?.revoke;
+    sendNotification(receipt ? { ...content, id: receipt.id, extra: receipt.extra } : content);
     return { status: 'sent', content };
   } catch {
+    revoke?.();
     return { status: 'error', content };
   }
 }

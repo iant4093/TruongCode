@@ -133,7 +133,11 @@ fn draw(frame: &mut Frame, wizard: &mut Wizard<'_>, mono: bool) {
     let accent = base.fg(theme.accent).add_modifier(Modifier::BOLD);
     let muted = theme.muted_style();
     let w = viewport.width.min(100);
-    let h = viewport.height.min(30);
+    // Nine rows belong to borders, heading, details and keyboard hints.
+    // Keep a ten-row list and use the full review height for long commands.
+    let h = viewport
+        .height
+        .min(if wizard.approved.is_some() { 30 } else { 19 });
     let frame_area = Rect::new((viewport.width - w) / 2, (viewport.height - h) / 2, w, h);
     let border = Block::default()
         .borders(Borders::ALL)
@@ -225,7 +229,13 @@ fn draw(frame: &mut Frame, wizard: &mut Wizard<'_>, mono: bool) {
             Span::styled(visible(after), base),
         ]);
         frame.render_widget(Paragraph::new(line), row(body, 0, 1));
-        if !field.choices.is_empty() {
+        if field.max_count() {
+            details = if edit.value.is_empty() || super::form::valid_count(&edit.value) {
+                "Enter a positive whole number. Ctrl+U clears the value.".into()
+            } else {
+                super::form::COUNT_ERROR.into()
+            };
+        } else if !field.choices.is_empty() {
             details = format!("↑↓ Choose · {}", field.choices.join(" · "));
         } else if field.sensitive {
             details = "Masked value. Do not enter a provider key here.".into();
@@ -313,7 +323,10 @@ fn draw(frame: &mut Frame, wizard: &mut Wizard<'_>, mono: bool) {
                 }
             }
             if list.is_empty() {
-                list.push("No matches. Backspace edits your search.".into());
+                frame.render_widget(
+                    Paragraph::new("No matches. Backspace edits your search.").style(muted),
+                    row(body, 0, 1),
+                );
             }
             hint = "Type to filter   ↑↓ Move   Enter Choose   Esc Back   Ctrl+C Cancel";
         }

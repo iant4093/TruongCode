@@ -1,5 +1,6 @@
-//! Only app-managed storage is eligible. A chat, workspace file or pasted
-//! string cannot select a directory or cause an overwrite.
+//! Only three fixed roots are eligible. A chat or pasted string cannot
+//! choose a folder or overwrite an existing file. Folder and file identities
+//! are checked again for the final write and for copying the resulting path.
 use std::{
     fs,
     io::{ErrorKind, Write},
@@ -13,15 +14,16 @@ use crate::{
     tui::{app::workspace_host::directory_id, workspace::DirectoryId},
 };
 
-use super::{unsafe_character, valid_name, STALE};
+use super::{unsafe_character, valid_name, Location, STALE};
 
-const FOLDER: &str = "The app data folder is unavailable or contains a link.";
+const FOLDER: &str = "The export folder is unavailable or contains a link.";
 const WRITE: &str = "Could not save in the exports folder. Check free space and permissions.";
 const EXISTS: &str = "That file already exists. Choose a new name or press Ctrl+U.";
 
 #[derive(Clone, PartialEq, Eq)]
 pub(in crate::tui) struct Destination {
     data: PathBuf,
+    pub(in crate::tui) location: Location,
     identity: DirectoryId,
     folder_id: Option<DirectoryId>,
 }
@@ -51,7 +53,7 @@ impl Saved {
         shown: &Path,
     ) -> bool {
         shown == self.path
-            && Destination::capture(configured).as_ref() == Ok(destination)
+            && Destination::capture_in(configured, destination.location).as_ref() == Ok(destination)
             && identity::verify(shown, &self.file, self.stamp).is_ok()
     }
 }
@@ -82,6 +84,13 @@ fn conflict(error: ErrorKind) -> &'static str {
 
 impl Destination {
     pub(in crate::tui) fn capture(configured: &Path) -> Result<Self, &'static str> {
+        Self::capture_in(configured, Location::App)
+    }
+
+    pub(in crate::tui) fn capture_in(
+        configured: &Path,
+        location: Location,
+    ) -> Result<Self, &'static str> {
         check_directory(configured)?;
         let data = canonicalize_workspace(configured).map_err(|_| FOLDER)?;
         if data
@@ -91,7 +100,7 @@ impl Destination {
             return Err(FOLDER);
         }
         let identity = directory_id(&data).map_err(|_| FOLDER)?;
-        let folder = data.join("exports");
+        let folder = data.join(location.folder());
         let folder_id = match folder.symlink_metadata() {
             Ok(_) => {
                 check_directory(&folder)?;
@@ -102,13 +111,18 @@ impl Destination {
         };
         Ok(Self {
             data,
+            location,
             identity,
             folder_id,
         })
     }
 
     pub(in crate::tui) fn folder(&self) -> PathBuf {
-        self.data.join("exports")
+        self.data.join(self.location.folder())
+    }
+
+    pub(in crate::tui) fn unclaimed(&self) -> bool {
+        self.folder_id.is_none()
     }
 
     pub(in crate::tui) fn check(
@@ -121,7 +135,7 @@ impl Destination {
         };
         if !matches!(extension, "md" | "txt" | "json")
             || !valid_name(stem)
-            || *self != Self::capture(configured)?
+            || *self != Self::capture_in(configured, self.location)?
         {
             return Err(STALE);
         }

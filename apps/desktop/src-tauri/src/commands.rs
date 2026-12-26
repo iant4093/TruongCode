@@ -42,6 +42,24 @@ use crate::workspace_files::{
 use crate::workspace_watch::WorkspaceWatchStatus;
 use crate::worktrees::{WorktreeCreateResult, WorktreeList, WorktreeSettings};
 
+/// Restore the existing workbench after a live notification tap. Routing is
+/// guarded by the same in-memory owner as the originating notification. This
+/// command accepts no session, destination, or permission decision.
+#[tauri::command]
+pub fn reveal_notified_workbench<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+) -> Result<(), String> {
+    if webview.label() != "main" || webview.window().label() != "main" {
+        return Err("Only the workbench can restore this window.".into());
+    }
+    #[cfg(any(target_os = "macos", windows, test))]
+    {
+        crate::window_placement::reveal(webview.app_handle())
+    }
+    #[cfg(not(any(target_os = "macos", windows, test)))]
+    Err("Notification activation is unavailable.".into())
+}
+
 /// Runtime snapshot for initial load and for recovering from a startup error.
 #[tauri::command]
 pub async fn bootstrap(state: State<'_, Arc<AppRuntime>>) -> Result<WorkspaceSnapshot, String> {

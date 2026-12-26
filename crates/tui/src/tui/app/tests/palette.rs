@@ -19,6 +19,125 @@ async fn search(host: &mut Host, query: &str) {
 }
 
 #[test]
+fn palette_assistant_aliases_rank_first_without_replacing_native_commands() {
+    for (query, title, command) in [
+        ("switch mo", "Choose a model", "model"),
+        ("Switch Model", "Choose a model", "model"),
+        ("switch a", "Choose an agent", "agent"),
+        ("switch agent", "Choose an agent", "agent"),
+        ("view subagents", "Browse worker activity", "workers"),
+        ("variant cycle", "Cycle reasoning effort", ""),
+        ("variant.cycle", "Cycle reasoning effort", ""),
+        ("cycle variant", "Cycle reasoning effort", ""),
+        ("variants", "Choose reasoning effort", "variants"),
+        ("switch session", "Switch session", "sessions"),
+    ] {
+        let mut state = AppState::new(".");
+        state.session_id = Some(Uuid::new_v4());
+        state.composer.set_text("untouched");
+        state.open_palette();
+        state.handle_paste(query);
+        let Overlay::Palette(menu) = &state.overlay else {
+            panic!("lost {query}")
+        };
+        assert_eq!(menu.selected, 0);
+        let row = menu
+            .rows
+            .first()
+            .unwrap_or_else(|| panic!("no {query} action"));
+        assert_eq!(
+            (row.title.as_str(), row.command.as_str()),
+            (title, command),
+            "{query}"
+        );
+        assert!(!row.prepare());
+        assert_eq!(state.composer.text(), "untouched");
+    }
+}
+
+#[test]
+fn palette_assistant_cycle_requires_the_current_primary_session_and_native_variants() {
+    for changes in ["busy", "worker", "stale", "shadowed", "cancel"] {
+        let mut state = AppState::new(".");
+        state.session_id = Some(Uuid::new_v4());
+        state.composer.set_text("keep draft");
+        state.open_palette();
+        state.handle_paste("variant cycle");
+        let Overlay::Palette(menu) = &state.overlay else {
+            panic!("missing palette")
+        };
+        assert_eq!(menu.rows[0].title, "Cycle reasoning effort");
+        match changes {
+            "busy" => state.busy = true,
+            "worker" => state.worker_parent = Some(Uuid::new_v4()),
+            "stale" => state.session_id = Some(Uuid::new_v4()),
+            "shadowed" => {
+                let native = SlashCommandKind::Builtin(BuiltinCommand::Variants);
+                let entry = state
+                    .commands
+                    .iter_mut()
+                    .find(|item| item.kind == native)
+                    .unwrap();
+                entry.kind = SlashCommandKind::Custom;
+                entry.template = Some("private".into());
+            }
+            _ => state.cancelling = true,
+        }
+        assert!(state.accept_overlay_selection().is_empty(), "{changes}");
+        assert_eq!(state.take_variant(&Effect::CycleVariant), None);
+        assert_eq!(state.composer.text(), "keep draft");
+        if changes == "shadowed" {
+            state.close_overlay();
+            state.open_palette();
+            state.handle_paste("variant cycle");
+            assert!(
+                matches!(&state.overlay, Overlay::Palette(m) if !m.rows.iter().any(|row| row.title == "Cycle reasoning effort"))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn palette_assistant_cycle_uses_the_active_binding_and_saved_effort_with_the_draft_intact() {
+    use opencode_core::ReasoningEffort::{High, Low, Medium, XHigh};
+    let fixture = variant_fixture("http://127.0.0.1:1");
+    for mini in [false, true] {
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(4);
+        host.state.composer.set_text("draft Ω");
+        host.state.composer.move_left();
+        let cursor = host.state.composer.cursor();
+        assert_eq!(host.runner.config().reasoning_effort, Some(Low));
+        for (binding, label, next) in [
+            ("{}", "Ctrl+T", Medium),
+            (r#"{"variant.cycle":"f7"}"#, "F7", High),
+            (r#"{"variant.cycle":"none"}"#, "", XHigh),
+        ] {
+            host.state.keymap = serde_json::from_str(binding).unwrap();
+            search(&mut host, "variant cycle").await;
+            let row = &menu(&host).rows[0];
+            assert_eq!(row.title, "Cycle reasoning effort");
+            assert_eq!(row.shortcut_hint(&host.state), label);
+            assert!(row.blocked(&host.state).is_none());
+            host_key_plain(&mut host, KeyCode::Enter).await;
+            assert!(host.state.overlay.is_none());
+            assert_eq!(host.runner.config().reasoning_effort, Some(next));
+            let status = format!("Reasoning effort · {}", next.label());
+            assert!(rendered_screen(&host.state).contains(&status));
+            assert_eq!(host.state.composer.text(), "draft Ω");
+            assert_eq!(host.state.composer.cursor(), cursor);
+            assert!(!host.state.busy && host.active_job.is_none());
+        }
+    }
+    let no_variants = TuiFixture::new("http://127.0.0.1:1");
+    let mut host = test_host(&no_variants).await;
+    search(&mut host, "variant cycle").await;
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert!(rendered_screen(&host.state).contains("no adjustable reasoning effort"));
+    assert!(host.runner.config().reasoning_effort.is_none());
+}
+
+#[test]
 fn palette_caret_moves_in_long_queries_without_touching_the_original_draft() {
     use crossterm::event::{KeyCode::*, KeyModifiers as Mods};
     for mini in [false, true] {
