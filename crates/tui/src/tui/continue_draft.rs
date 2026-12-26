@@ -1,9 +1,9 @@
 //! Review the startup text when there is no eligible chat to continue.
 //! There is no session, runner, saved tab or command dispatcher here.
-use std::{io, pin::Pin, task::Poll, time::Instant};
+use std::{io, time::Instant};
 
-use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use futures::StreamExt;
+use super::terminal::input::Input;
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
     layout::Rect,
     widgets::{Clear, Paragraph},
@@ -64,13 +64,11 @@ pub(crate) async fn review(
     }
     let mut colors = ColorOverride::default();
     colors.apply(state.colors, state.view.colors);
-    let mut input = EventStream::new().peekable();
+    let mut input = Input::new()?;
     loop {
         // A queued Enter must not authorize unseen startup text, a paste or a
         // resize. Drain ordinary editing and cancellation before arming.
-        let buffered =
-            std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut input).poll_peek(cx).is_ready()))
-                .await;
+        let buffered = input.buffered().await?;
         let mut painted = false;
         if !buffered {
             terminal.draw(|frame| painted = draw(frame, &mut state))?;

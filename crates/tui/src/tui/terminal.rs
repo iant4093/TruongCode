@@ -24,6 +24,7 @@
 pub(super) mod attention;
 pub(super) mod cursor;
 pub(super) mod inline;
+pub(super) mod input;
 pub(super) mod title;
 
 use std::io::{self, Stdout, Write};
@@ -230,7 +231,7 @@ fn leave_screen() -> io::Result<()> {
     } else {
         execute!(stdout, DisableBracketedPaste, LeaveAlternateScreen, Show)
     };
-    let cooked = disable_raw_mode();
+    let cooked = restore_input();
     cursor.and(mouse).and(screen).and(cooked)
 }
 
@@ -270,8 +271,48 @@ pub fn enter_terminal() -> io::Result<(TerminalGuard, TuiTerminal)> {
     Ok((guard, terminal))
 }
 
+pub(crate) fn restore_input() -> io::Result<()> {
+    disable_raw_mode()?;
+    #[cfg(target_os = "macos")]
+    {
+        // Darwin marks input for canonical processing when returning to
+        // cooked mode. Ask the line discipline to finish that transition
+        // before the shell or an editor inherits it. Never read or flush it.
+        let mut available: libc::c_int = 0;
+        // SAFETY: FIONREAD writes just one int and leaves stdin open.
+        unsafe {
+            libc::ioctl(libc::STDIN_FILENO, libc::FIONREAD, &mut available);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn nonblocking_sequences() -> io::Result<()> {
+    // The raw-mode parser reads again when a UTF-8 or paste sequence
+    // spans multiple writes. Let that read return to poll on an empty
+    // tty so even a cut-off paste cannot hold shutdown or handoff open.
+    // File status flags are shared with the shell, so leave them alone.
+    let mut attrs = std::mem::MaybeUninit::<libc::termios>::uninit();
+    // SAFETY: tcgetattr initializes the attributes on success.
+    if unsafe { libc::tcgetattr(libc::STDIN_FILENO, attrs.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: tcgetattr succeeded. Crossterm retains the pre-raw state.
+    let mut attrs = unsafe { attrs.assume_init() };
+    attrs.c_cc[libc::VMIN] = 0;
+    attrs.c_cc[libc::VTIME] = 0;
+    // SAFETY: apply these attributes to the same terminal.
+    if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &attrs) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn enter_screen() -> io::Result<()> {
     enable_raw_mode()?;
+    #[cfg(unix)]
+    nonblocking_sequences()?;
     let mut stdout = io::stdout();
     execute!(
         stdout,

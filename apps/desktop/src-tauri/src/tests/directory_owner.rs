@@ -111,7 +111,15 @@ async fn pending_navigation_reserves_the_chat_and_cannot_retarget_a_replaced_fol
             } else {
                 assert!(reply.unwrap_err().contains("chat changed"), "{case}");
             }
+            assert!(
+                !host
+                    .check_permission_pending(&approval.id.to_string())
+                    .await
+                    .unwrap(),
+                "{case}"
+            );
         }
+        assert!(host.pending_permissions().await.is_empty(), "{case}");
         let result = tokio::time::timeout(EVENT_TIMEOUT, worker)
             .await
             .unwrap()

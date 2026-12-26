@@ -3,8 +3,8 @@
 use super::credentials::catalog::user_destination;
 use std::{collections::HashMap, fs, path::PathBuf};
 
-use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers};
-use futures::StreamExt;
+use super::terminal::input::Input;
+use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use opencode_integrations::config::{ConfigError, ConfigPaths, LoadedConfig};
 use ratatui::Frame;
 use uuid::Uuid;
@@ -325,7 +325,7 @@ pub(crate) async fn prepare(
     let (guard, mut terminal) = enter_terminal()?;
     let mut colors = super::theme::colors::ColorOverride::default();
     colors.apply(setup.launch.colors, setup.saved_color);
-    let mut input = EventStream::new();
+    let mut input = Input::new()?;
     loop {
         terminal.draw(|frame| setup.draw(frame))?;
         let Some(event) = input.next().await else {

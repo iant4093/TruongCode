@@ -3,7 +3,7 @@
 //!
 //! The loop owns three event sources:
 //!
-//! * **terminal input** — `crossterm::event::EventStream` (keys, mouse wheel,
+//! * **terminal input** — a foreground Crossterm reader (keys, mouse wheel,
 //!   resize — raw mode means Ctrl+C arrives as a key event, not a signal);
 //! * **runtime events** — the `AgentEvent` broadcast receiver subscribed
 //!   before the session is created (streaming deltas, tool cards, permission
@@ -34,8 +34,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{Event, EventStream};
-use futures::StreamExt;
+use super::terminal::input::Input;
+use crossterm::event::Event;
 use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
 
@@ -1251,7 +1251,8 @@ impl Host {
         let port = launch_port();
         let start_root = self.runtime.workspace_root.clone();
         let mut client = None;
-        let mut input = EventStream::new().peekable();
+        let mut input = Input::new()?;
+        let mut tool_screen = None;
         let mut preferences = super::display::live::Watch::new();
         let mut live = tokio::time::interval(TICK_INTERVAL);
         live.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1303,10 +1304,7 @@ impl Host {
             let buffered = if dirty
                 && (self.awaiting_confirmation_frame() || self.state.question_page.is_some())
             {
-                std::future::poll_fn(|cx| {
-                    std::task::Poll::Ready(std::pin::Pin::new(&mut input).poll_peek(cx).is_ready())
-                })
-                .await
+                input.buffered().await?
             } else {
                 false
             };
@@ -1388,6 +1386,7 @@ impl Host {
                             render::draw_interactive(frame, &mut self.state);
                         })
                         .map_err(TuiError::Io)?;
+                    tool_screen = self.state.painted_tool.map(|_| completed.area.as_size());
                     self.paint_background_hint(completed.area.as_size());
                     self.paint_queue_labels(completed.area.as_size());
                     self.paint_completions(completed.area.as_size());
@@ -1519,6 +1518,11 @@ impl Host {
                             if self.question_screen.drawn.is_some() {
                                 self.question_screen.verify(terminal.size()?, &mut self.state);
                             }
+                            // A key and resize can become ready together in either order.
+                            if self.state.painted_tool.is_some() && tool_screen!=Some(terminal.size()?) {
+                                self.state.invalidate_permission_frame();
+                                tool_screen=None;
+                            }
                             if let Some(review) = self.state.timeline_menu_mut().and_then(|menu| menu.review.as_mut()) {
                                 if review.screen.is_some() && review.screen != Some(terminal.size()?) {
                                     review.reset();
@@ -1615,16 +1619,12 @@ impl Host {
                                 // The editor and job-control handoffs re-enter
                                 // the screen with Crossterm defaults.
                                 mouse_capture = true;
-                                input = EventStream::new().peekable();
+                                input = Input::new()?;
                                 // Dropping the old stream may leave a wake token
                                 // queued in Crossterm's shared poller. Process it
                                 // before the repaint invites more typing. Peek
                                 // once without waiting or losing an actual key.
-                                std::future::poll_fn(|cx| {
-                                    let _ = std::pin::Pin::new(&mut input).poll_peek(cx);
-                                    std::task::Poll::Ready(())
-                                })
-                                .await;
+                                input.buffered().await?;
                             }
                         }
                         Some(Err(error)) => return Err(TuiError::Io(error)),
@@ -6263,6 +6263,8 @@ pub(crate) fn report_mcp_outcomes(runtime: &Runtime) {
 
 #[cfg(test)]
 mod tests {
+    use futures::StreamExt;
+
     mod agent_picker;
     mod altgr;
     mod approvals;

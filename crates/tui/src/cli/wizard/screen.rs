@@ -65,7 +65,7 @@ pub(in crate::cli) fn interact<S, T>(
             DisableBracketedPaste,
             LeaveAlternateScreen
         );
-        let _ = terminal::disable_raw_mode();
+        let _ = crate::tui::terminal::restore_input();
     });
     execute!(
         io::stderr(),

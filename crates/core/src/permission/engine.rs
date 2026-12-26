@@ -588,6 +588,24 @@ impl PermissionEngine {
         }
     }
 
+    /// Whether this exact prompt is still presented and can accept a reply.
+    /// Queued prompts and a response already claimed by another caller do
+    /// not count. This is a snapshot, never authorization to answer later.
+    pub fn is_prompt_pending(&self, id: Uuid) -> bool {
+        self.state
+            .lock_queue()
+            .active
+            .as_ref()
+            .is_some_and(|active| {
+                active.request.id == id
+                    && !active.claimed
+                    && active
+                        .sender
+                        .as_ref()
+                        .is_some_and(|sender| !sender.is_closed())
+            })
+    }
+
     /// Answer the currently presented prompt.
     ///
     /// Returns `true` when `request_id` names the presented request and
@@ -1002,4 +1020,44 @@ fn escape_glob_literal(target: &str) -> String {
         }
     }
     escaped
+}
+
+#[cfg(test)]
+mod pending_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_the_presented_unclaimed_prompt_is_pending() {
+        let engine =
+            PermissionEngine::new(EventBus::new(8), [], PermissionMode::Interactive).unwrap();
+        let request = |id| PermissionRequest {
+            id,
+            session_id: Uuid::new_v4(),
+            action: PermissionAction::Read,
+            target: "src/main.rs".to_owned(),
+            description: None,
+        };
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let mut waiting = Box::pin(engine.prompt(request(first)));
+        let mut queued = Box::pin(engine.prompt(request(second)));
+        assert!(!engine.is_prompt_pending(first));
+        // Poll each future once, in order, and hold both pending.
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("unanswered first prompt"),
+            _ = &mut queued => panic!("unanswered second prompt"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(engine.is_prompt_pending(first));
+        assert!(!engine.is_prompt_pending(second));
+        assert!(!engine.respond(second, PermissionDecision::Allow).await);
+        assert!(engine.is_prompt_pending(first));
+        assert!(engine.respond(first, PermissionDecision::Deny).await);
+        assert!(!engine.is_prompt_pending(first));
+        assert!(engine.is_prompt_pending(second));
+        assert_eq!(waiting.await.unwrap(), PermissionDecision::Deny);
+        drop(queued);
+        assert!(!engine.is_prompt_pending(second));
+    }
 }

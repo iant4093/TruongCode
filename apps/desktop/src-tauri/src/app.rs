@@ -866,6 +866,17 @@ struct Inner {
 }
 
 impl Inner {
+    // Match the same engines as manual replies, by request ID. A nested
+    // agent may prompt under its own session ID on its parent's engine.
+    fn prompt_pending(&self, id: Uuid) -> bool {
+        !self.retired
+            && self
+                .runtime
+                .iter()
+                .chain(self.running.values().map(|turn| &turn.runtime))
+                .any(|runtime| runtime.permission_engine.is_prompt_pending(id))
+    }
+
     /// Remember the physical directory at installation, before the first
     /// menu opens. Replacing a directory need not change its path.
     fn replace_runtime(&mut self, runtime: Arc<Runtime>) -> Option<Arc<Runtime>> {
@@ -2606,10 +2617,18 @@ impl AppRuntime {
     /// Permission prompts currently awaiting an answer (host-side mirror used
     /// by the remote control API). Ordered by arrival; empty on a fresh host.
     pub async fn pending_permissions(&self) -> Vec<PermissionRequest> {
-        match self.pending_permissions.lock() {
+        let mut visible = match self.pending_permissions.lock() {
             Ok(pending) => pending.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        // The requester can resume before its resolution crosses the
+        // asynchronous bridge. Keep the arrival order but report only
+        // answerable requests. Never hold the registry across a wait.
+        if !visible.is_empty() {
+            let state = self.inner.lock().await;
+            visible.retain(|request| state.prompt_pending(request.id));
         }
+        visible
     }
 
     /// Check just a request already displayed by the main webview. The
@@ -2623,11 +2642,13 @@ impl AppRuntime {
         if state.retired {
             return Err("The runtime has been shut down.".to_owned());
         }
-        let pending = self
+        let captured = self
             .pending_permissions
             .lock()
-            .map_err(|_| "Could not verify the permission request.".to_owned())?;
-        Ok(pending.iter().any(|request| request.id == id))
+            .map_err(|_| "Could not verify the permission request.".to_owned())?
+            .iter()
+            .any(|request| request.id == id);
+        Ok(captured && state.prompt_pending(id))
     }
 
     /// T43: questions currently awaiting a user answer, oldest first. This is
@@ -9744,6 +9765,12 @@ impl AppRuntime {
         for turn in turns {
             turn.runtime.shutdown().await;
         }
+        // A cancelled prompt can publish its resolution after its bridge
+        // stopped. No runtime can own a prompt once shutdown has completed.
+        self.pending_permissions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
     }
 
     /// Build the JSON snapshot of the current state (runtime must exist).

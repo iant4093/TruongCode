@@ -550,6 +550,21 @@ fn terminal_exit_signals_restore_the_private_screen_and_cancel_unanswered_comman
 }
 
 #[test]
+fn partial_paste_never_holds_the_tty_after_shutdown_or_exposes_a_private_draft() {
+    let root = tempfile::tempdir().unwrap();
+    let mut term = signal_terminal(root.path(), "tui", false);
+    term.wait("\x1b[?25h");
+    term.send(b"\x1b[200~PRIVATE_DRAFT");
+    // The parser is waiting for the end marker. A fresh resize draw
+    // demonstrates that the incomplete sequence didn't block the reader.
+    term.resize(33, 110);
+    term.wait("\x1b[2J");
+    term.wait("\x1b[?25h");
+    finish_signal_terminal(&mut term, libc::SIGTERM);
+    assert!(!String::from_utf8_lossy(&term.bytes).contains("PRIVATE_DRAFT"));
+}
+
+#[test]
 fn terminal_exit_signal_honors_an_inherited_ignored_hangup() {
     let root = tempfile::tempdir().unwrap();
     let mut term = signal_terminal(root.path(), "tui", true);
