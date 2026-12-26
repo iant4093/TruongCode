@@ -2,14 +2,29 @@
 //! provider account, saved prompts or user clipboard are involved.
 #![cfg(unix)]
 
+#[path = "mini_terminal/auth_backup.rs"]
+mod auth_backup;
+
+#[path = "mini_terminal/auth_picker.rs"]
+mod auth_picker;
+
+#[path = "mini_terminal/secret_entry.rs"]
+mod secret_entry;
+
 #[path = "mini_terminal/failure.rs"]
 mod failure;
+#[path = "mini_terminal/fence.rs"]
+mod fence;
 #[path = "mini_terminal/mcp_auth.rs"]
 mod mcp_auth;
 #[path = "support/mcp_form.rs"]
 mod mcp_form;
+#[path = "mini_terminal/mcp_list.rs"]
+mod mcp_list;
 #[path = "support/mention_skills.rs"]
 mod mention_skills;
+#[path = "mini_terminal/picker_signals.rs"]
+mod picker_signals;
 #[path = "mini_terminal/program_status.rs"]
 mod program_status;
 #[path = "mini_terminal/settings_keys.rs"]
@@ -19,6 +34,10 @@ mod silent_video;
 mod support;
 #[path = "mini_terminal/tab_activity.rs"]
 mod tab_activity;
+#[path = "mini_terminal/usage.rs"]
+mod usage;
+#[path = "mini_terminal/version.rs"]
+mod version;
 
 use opencode_core::{normalize_path, Message, Role};
 use opencode_integrations::config::ConfigPaths;
@@ -211,7 +230,15 @@ impl Pty {
         cmd
     }
 
-    fn attach(mut cmd: Command, capture_stdout: bool) -> Self {
+    fn attach(cmd: Command, capture_stdout: bool) -> Self {
+        Self::attach_at_width(cmd, capture_stdout, 120)
+    }
+
+    fn attach_at_width(cmd: Command, capture_stdout: bool, columns: u16) -> Self {
+        Self::attach_with_size(cmd, capture_stdout, geometry(30, columns))
+    }
+
+    fn attach_with_size(mut cmd: Command, capture_stdout: bool, mut size: libc::winsize) -> Self {
         let (mut a, mut b) = (-1, -1);
         // SAFETY: valid descriptor outputs, no name buffer, default modes
         // and a live winsize. Each returned fd is transferred exactly once.
@@ -222,7 +249,7 @@ impl Pty {
                     &mut b,
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
-                    std::ptr::from_mut(&mut geometry(30, 120))
+                    std::ptr::from_mut(&mut size)
                 ),
                 0
             );
@@ -1277,6 +1304,64 @@ fn terminal_context_completion_requires_distinct_choice_review_and_permission() 
             "Read this file?",
         ] {
             assert!(!public.contains(secret), "{secret}");
+        }
+    }
+}
+
+#[test]
+fn selected_file_mention_erases_as_one_token_and_wraps_in_both_layouts() {
+    for mode in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let cmd = Pty::fixture_command(
+            root.path(),
+            "http://127.0.0.1:1",
+            &[mode],
+            None,
+            None,
+            None,
+            None,
+        );
+        let spaced = "atomic item.rs";
+        let wrapped = format!("longchip-{}tail.rs", "wrap-".repeat(10));
+        for file in [spaced, wrapped.as_str()] {
+            fs::write(root.path().join("project").join(file), "PRIVATE_FILE_BYTES").unwrap();
+        }
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"read @atomic");
+        screen.check(
+            &mut term,
+            &["read @atomic", "▸ atomic item.rs"],
+            &["Searching workspace"],
+        );
+        term.send(b"\t");
+        screen.check(&mut term, &["read atomic item.rs"], &["▸ atomic"]);
+        term.send(b"\x7f\x7f");
+        screen.check(&mut term, &["read "], &["atomic item"]);
+        term.send(b"@longchip");
+        screen.check(
+            &mut term,
+            &["read @longchip", "▸ longchip-"],
+            &["Searching workspace"],
+        );
+        term.send(b"\r");
+        screen.check(&mut term, &[&format!("read {wrapped}")], &["▸ longchip-"]);
+        // Reflow the selected name onto three rows. Left crosses the
+        // separator, Up crosses the marked file, and Q goes before it.
+        let mut narrow = WorkbenchScreen {
+            parser: vt100::Parser::new(30.try_into().unwrap(), 30.try_into().unwrap(), 0),
+            parsed: term.bytes.len(),
+        };
+        term.resize(30, 30);
+        narrow.wait(&mut term, &["read longchip-", "tail.rs"]);
+        term.send(b"\x1b[D\x1b[AQ");
+        narrow.wait(&mut term, &["read Qlongchip-", "tail.rs"]);
+        term.shutdown();
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("PRIVATE_FILE_BYTES"));
+        let public = Pty::primary(&term.bytes);
+        for private in [spaced, "longchip-", "tail.rs"] {
+            assert!(!public.contains(private), "released {private}");
         }
     }
 }
@@ -3682,6 +3767,100 @@ fn mcp_mention_picker_fills_only_the_reviewed_token_in_both_private_layouts() {
 }
 
 #[test]
+fn palette_caret_tracks_a_clipped_query_and_escape_restores_the_draft_in_both_layouts() {
+    for mode in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let mut term = Pty::launch_mode(root.path(), "http://127.0.0.1:1", &[mode], None, None);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"hello world");
+        screen.wait(&mut term, &["hello world"]);
+        term.send("\x1b[D".repeat(5).as_bytes());
+        term.send(b"\x10");
+        screen.wait(&mut term, &["Search commands"]);
+        term.send(format!("HEAD{}TAIL", "abcdefghij".repeat(9)).as_bytes());
+        screen.check(&mut term, &["TAIL▌"], &["HEAD"]);
+        term.send(b"\x01");
+        screen.check(&mut term, &["▌HEAD"], &["TAIL"]);
+        term.send(b"\x1beX");
+        screen.check(&mut term, &["TAILX▌"], &["HEAD"]);
+        term.send(b"\x1baZ");
+        screen.check(&mut term, &["Z▌HEAD"], &["TAIL"]);
+        term.send(b"\x1b[3~");
+        screen.wait(&mut term, &["Z▌EAD"]);
+        term.send(b"\x05");
+        screen.wait(&mut term, &["TAILX▌"]);
+        term.send(b"\x1b");
+        screen.check(&mut term, &["hello world"], &["Commands ·", "TAILX▌"]);
+        term.send(b"Q");
+        screen.wait(&mut term, &["hello Qworld"]);
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for private in ["HEAD", "TAILX", "hello world", "hello Qworld"] {
+            assert!(!public.contains(private), "released {private}");
+        }
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let rows = db.list_sessions().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(db.load_messages(rows[0].id).unwrap().len(), 4);
+    }
+}
+
+#[test]
+fn composer_wheel_moves_the_caret_inside_one_long_private_paragraph_in_both_layouts() {
+    for mode in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let mut term = Pty::launch_mode(root.path(), "http://127.0.0.1:1", &[mode], None, None);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        // The 120-column terminal paints 118 content cells in either layout.
+        // No newlines, each small paste is shorter than the folding threshold.
+        for i in 0..7 {
+            let row = format!("wrap-{i}-start-{}", "x".repeat(105));
+            assert_eq!(row.len(), 118);
+            term.send(format!("\x1b[200~{row}\x1b[201~").as_bytes());
+        }
+        term.send(b"ENDNOW");
+        screen.check(&mut term, &["wrap-6-start-", "ENDNOW"], &["wrap-0-start-"]);
+        let y = screen
+            .parser
+            .screen()
+            .contents()
+            .lines()
+            .position(|line| line.contains("wrap-6-start-"))
+            .unwrap()
+            + 1;
+        term.send(format!("\x1b[<64;30;{y}M").repeat(3).as_bytes());
+        screen.check(&mut term, &["wrap-0-start-", "wrap-4-start-"], &["ENDNOW"]);
+        term.send(b"Q");
+        screen.check(&mut term, &["wrap-4Q-start-"], &["ENDNOW"]);
+        term.send(format!("\x1b[<65;30;{y}M").repeat(3).as_bytes());
+        screen.wait(&mut term, &["wrap-4Q-start-", "ENDNOW"]);
+        term.send(b"Z");
+        screen.wait(&mut term, &["ENDNOWZ"]);
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for private in ["wrap-0-start-", "wrap-4Q-start-", "ENDNOW"] {
+            assert!(!public.contains(private), "released {private}");
+        }
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let rows = db.list_sessions().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(db.load_messages(rows[0].id).unwrap().len(), 4);
+    }
+}
+
+#[test]
 fn paste_pointer_reveals_only_the_clicked_fold_in_both_private_composers() {
     for mode in ["tui", "mini"] {
         let root = tempfile::tempdir().unwrap();
@@ -3728,6 +3907,20 @@ fn paste_pointer_reveals_only_the_clicked_fold_in_both_private_composers() {
             assert!(!public.contains(private), "released {private}");
         }
         assert!(!String::from_utf8_lossy(&term.bytes).contains("\x1b]52;"));
+    }
+}
+
+#[test]
+fn short_ansi_paste_edits_only_plain_text_on_both_private_screens() {
+    for mode in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let mut term = Pty::launch_mode(root.path(), "http://127.0.0.1:1", &[mode], None, None);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"\x1b[200~short \x1b[31mred\x1b[0m paste\x1b[201~");
+        screen.check(&mut term, &["short red paste"], &["[31m", "[0m"]);
+        term.shutdown();
+        assert!(!Pty::primary(&term.bytes).contains("short red paste"));
     }
 }
 

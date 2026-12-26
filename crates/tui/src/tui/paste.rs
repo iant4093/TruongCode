@@ -8,6 +8,36 @@ use crate::questions::MAX_CUSTOM_ANSWER_CHARS;
 pub(super) const MAX_PASTE_BYTES: usize = 64 * 1024;
 const MAX_PASTE_LINES: usize = 1000;
 
+/// Strip complete numeric SGR spans only. Plain brackets, quoted escape
+/// sequences and other terminal protocols are not color formatting. Native
+/// clipboard callers still reject any remaining control characters.
+pub(super) fn without_colors(text: &str) -> Option<zeroize::Zeroizing<String>> {
+    if text.len() > MAX_PASTE_BYTES || !text.contains(['\x1b', '\u{9b}']) {
+        return None;
+    }
+    let mut out = zeroize::Zeroizing::new(String::with_capacity(text.len()));
+    let mut rest = text;
+    while let Some(start) = rest.find(['\x1b', '\u{9b}']) {
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        let params = tail
+            .strip_prefix("\x1b[")
+            .or_else(|| tail.strip_prefix('\u{9b}'))?;
+        // Extended RGB parameters accept both semicolon and colon forms.
+        let len = params
+            .bytes()
+            .take(97)
+            .take_while(|b| b.is_ascii_digit() || matches!(b, b';' | b':'))
+            .count();
+        if len > 96 {
+            return None;
+        }
+        rest = params[len..].strip_prefix('m')?;
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
 // Share tab, newline and size semantics with an explicit Ctrl+V. Bound both
 // the raw data and the expanded text, without ever returning a partial paste.
 pub(super) fn normalize(text: &str) -> Option<zeroize::Zeroizing<String>> {
@@ -38,6 +68,24 @@ pub(super) fn normalize(text: &str) -> Option<zeroize::Zeroizing<String>> {
 }
 
 impl AppState {
+    // Color removal must not create a command or rewrite its arguments.
+    // Include both sides of the selection, including a partially typed verb.
+    pub(super) fn formatted_command(&self, text: &str) -> bool {
+        let draft = self.composer.chars();
+        let cursor = self.composer.cursor();
+        let span = self.composer.selection().unwrap_or(cursor..cursor);
+        let command = |ch: Option<char>| matches!(ch, Some('/' | '!'));
+        command(draft.iter().copied().find(|c| !c.is_whitespace()))
+            || command(
+                draft[..span.start]
+                    .iter()
+                    .copied()
+                    .chain(text.chars())
+                    .chain(draft[span.end..].iter().copied())
+                    .find(|c| !c.is_whitespace()),
+            )
+    }
+
     /// Insert pasted text into the focused editor. A paste cannot confirm a
     /// request, invoke a shortcut, or submit a turn.
     pub fn handle_paste(&mut self, text: &str) {
@@ -295,13 +343,32 @@ impl AppState {
         if self.pending_permission.is_some() || self.overlay.is_modal() {
             return;
         }
-        let Some(text) = normalize(text) else {
+        // Keep the shell and the private input widgets on their existing
+        // paths. Only ordinary prompt text understands copied colors.
+        let plain = if self.user_shell == super::state::UserShell::Off {
+            without_colors(text)
+        } else {
+            None
+        };
+        let Some(text) = normalize(plain.as_ref().map_or(text, |s| s.as_str())) else {
             self.push_notice(
                 NoticeKind::Error,
                 "Paste exceeds 64 KiB or 1,000 lines. Paste a smaller selection.",
             );
             return;
         };
+        if plain.is_some() {
+            if text.is_empty() {
+                return;
+            }
+            if self.formatted_command(&text) {
+                self.push_notice(
+                    NoticeKind::Warning,
+                    "Paste the command as plain text. Draft unchanged.",
+                );
+                return;
+            }
+        }
         self.close_overlay();
         if self.user_shell == super::state::UserShell::Off {
             if !self.composer.rejected_setup {
@@ -319,6 +386,72 @@ impl AppState {
             }
         } else {
             self.composer.insert_str(&text);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_prompt_color_is_removed_before_the_edit_and_fold_comparison() {
+        let mut state = AppState::new(".");
+        state.composer.set_text("before ");
+        let block = "💬 red\t界\ncafé\nline 3";
+        let styled = "\x1b[1;38;2;9;2;1m💬 red\x1b[m\t界\r\n\u{9b}4:2mcafé\x1b[0m\nline 3";
+        let expected = "before 💬 red    界\ncafé\nline 3";
+        state.handle_paste(styled);
+        assert_eq!(state.composer.text(), expected);
+        state.handle_paste(block);
+        assert_eq!(state.composer.text(), expected);
+        state.composer.undo_edit(false);
+        assert_eq!(state.composer.text(), "before ");
+        state.composer.undo_edit(true);
+        assert_eq!(state.composer.text(), expected);
+        state.handle_paste("\x1b[0m");
+        assert_eq!(state.composer.text(), expected);
+    }
+
+    #[test]
+    fn sgr_requires_whole_numeric_spans_and_remains_bounded() {
+        for sample in [
+            "\x1b[31",
+            "\x1b]52;c;hidden\x07",
+            "\x1b[2J",
+            "\u{9b}?25h",
+            "[31mred[0m",
+            "literal \\x1b[31m",
+            "\x1b[31mfoo\x1b[",
+            &format!("\x1b[{}m", "1".repeat(97)),
+            &format!("\x1b[0m{}", "a".repeat(MAX_PASTE_BYTES)),
+        ] {
+            assert!(without_colors(sample).is_none());
+        }
+        let mut state = AppState::new(".");
+        state.composer.set_text("prior");
+        for bad in [
+            format!("\x1b[31m{}", "a".repeat(MAX_PASTE_BYTES)),
+            format!("\x1b[31m{}", "\t".repeat(MAX_PASTE_BYTES / 4 + 1)),
+            format!("\x1b[31m{}", "a\n".repeat(1000)),
+        ] {
+            state.handle_paste(&bad);
+            assert_eq!(state.composer.text(), "prior");
+        }
+    }
+
+    #[test]
+    fn stripping_sgr_never_rewrites_a_command_or_colored_path() {
+        for (draft, paste) in [
+            ("", "\x1b[31m/new\x1b[0m"),
+            ("  ", "\x1b[1m!test\x1b[m"),
+            (" /cd ", "\x1b[2mchild\x1b[0m"),
+            ("/co", "\x1b[31mnnect key"),
+        ] {
+            let mut state = AppState::new(".");
+            state.composer.set_text(draft);
+            state.handle_paste(paste);
+            assert_eq!(state.composer.text(), draft);
         }
     }
 }

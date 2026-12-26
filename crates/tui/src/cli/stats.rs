@@ -1,5 +1,5 @@
 //! Offline usage reports over retained session history.
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 
 use clap::Args;
 use opencode_core::{normalize_path, now_millis};
@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use super::{print_json_listing, print_listing, runtime, CliError};
 
+pub(super) mod layout;
 mod local;
 mod targets;
 
@@ -285,7 +286,7 @@ pub(super) fn command(args: StatsArgs) -> Result<i32, CliError> {
                 .collect(),
         })
     } else {
-        print_listing(|out| render(out, &args, &report))
+        print_listing(|out| render(out, &args, &report, layout::columns()))
     }
 }
 
@@ -317,10 +318,40 @@ pub(crate) fn outcome_text(counts: ToolCounts) -> String {
 }
 
 pub(crate) fn tool_line(name: &str, calls: u64, counts: ToolCounts) -> String {
+    format!("{name} · {}", tool_detail(calls, counts))
+}
+
+fn tool_detail(calls: u64, counts: ToolCounts) -> String {
     if calls == 0 || counts.calls() != calls {
-        return format!("{name} · {calls}");
+        return calls.to_string();
     }
-    format!("{name} · {calls} · {}", outcome_text(counts))
+    format!("{calls} · {}", outcome_text(counts))
+}
+
+// An unfinished or cancelled call is covered. Missing per-tool rows and
+// counters that do not match the call inventory cannot support a success rate.
+// Check the full inventory before applying the text-only row limit.
+fn tool_notice(stats: &Stats) -> Option<&'static str> {
+    if stats.tool_calls == 0 && stats.tools.is_empty() {
+        return Some("No tool calls recorded.");
+    }
+    let mut covered = 0_u128;
+    let mut incomplete = false;
+    for tool in &stats.tools {
+        match stats.tool_outcomes.by_tool.get(&tool.name) {
+            Some(counts) if tool.calls > 0 && counts.calls() == tool.calls => {
+                covered += u128::from(tool.calls);
+            }
+            _ => incomplete = true,
+        }
+    }
+    if covered == 0 {
+        Some("Tool details unavailable.")
+    } else if incomplete || covered != u128::from(stats.tool_calls) {
+        Some("Tool details incomplete.")
+    } else {
+        None
+    }
 }
 
 // A column is a Monday-first calendar week. Clip only the picture, never the
@@ -410,9 +441,13 @@ fn calendar(out: &mut impl Write, report: &Report, width: usize) -> io::Result<(
     writeln!(out, "    less ·░▒▓█ more")
 }
 
-fn render(out: &mut impl Write, args: &StatsArgs, report: &Report) -> io::Result<()> {
+fn summary(
+    out: &mut impl Write,
+    args: &StatsArgs,
+    report: &Report,
+    width: usize,
+) -> io::Result<()> {
     let stats = &report.stats;
-    let limit = usize::from(args.limit);
     let endpoint = |ms: i64| {
         if args.custom_window() {
             let timestamp = super::format_utc_millis(ms);
@@ -444,11 +479,6 @@ fn render(out: &mut impl Write, args: &StatsArgs, report: &Report) -> io::Result
         writeln!(out, "Usage · {} · {start} to {last} UTC", report.scope)?;
     }
     if !(args.models || args.tools || args.cost || args.full) {
-        let width = if io::stdout().is_terminal() {
-            crossterm::terminal::size().map_or(80, |(columns, _)| usize::from(columns))
-        } else {
-            80
-        };
         calendar(out, report, width)?;
     }
     writeln!(
@@ -470,11 +500,12 @@ fn render(out: &mut impl Write, args: &StatsArgs, report: &Report) -> io::Result
         stats.user_messages, stats.assistant_messages, stats.usage.steps, stats.tool_calls
     )?;
     if stats.tool_calls > 0 {
-        writeln!(
-            out,
-            "Tool outcomes · {}",
-            outcome_text(stats.tool_outcomes.totals)
-        )?;
+        let counts = stats.tool_outcomes.totals;
+        if counts.calls() == stats.tool_calls {
+            writeln!(out, "Tool outcomes · {}", outcome_text(counts))?;
+        } else {
+            writeln!(out, "Tool outcomes unavailable.")?;
+        }
     }
     if stats.usage.titles > 0
         || stats.usage.compactions > 0
@@ -505,54 +536,78 @@ fn render(out: &mut impl Write, args: &StatsArgs, report: &Report) -> io::Result
     } else {
         writeln!(out, "Recorded cost · ${:.6}", stats.usage.cost_usd)?;
     }
+    Ok(())
+}
+
+fn render(
+    out: &mut impl Write,
+    args: &StatsArgs,
+    report: &Report,
+    columns: Option<usize>,
+) -> io::Result<()> {
+    let stats = &report.stats;
+    let limit = usize::from(args.limit);
+    if let Some(width) = columns {
+        // Only the fixed-size summary is buffered. Stream detail rows even
+        // when --limit requests the entire inventory.
+        let mut head = Vec::new();
+        summary(&mut head, args, report, width)?;
+        for line in std::str::from_utf8(&head)
+            .map_err(io::Error::other)?
+            .lines()
+        {
+            layout::line(out, width, line)?;
+        }
+    } else {
+        summary(out, args, report, 80)?;
+    }
     if args.models || args.cost || args.full {
-        writeln!(
-            out,
-            "\nModels · showing {} of {}",
-            limit.min(stats.models.len()),
-            stats.models.len()
-        )?;
+        layout::section(out, columns, "Models", limit, stats.models.len())?;
         for model in stats.models.iter().take(limit) {
             let usage = &model.usage;
-            write!(out, "  {} · {} steps", model.model_id, usage.steps)?;
+            let mut detail = format!("{} steps", usage.steps);
             if usage.titles > 0
                 || usage.compactions > 0
                 || usage.asides > 0
                 || usage.goal_checks > 0
             {
-                write!(
-                    out,
+                detail.push_str(&format!(
                     " · Titles {} · Compactions {} · Side questions {} · Goal checks {}",
                     usage.titles, usage.compactions, usage.asides, usage.goal_checks
-                )?;
+                ));
             }
             if args.models || args.full {
-                write!(
-                    out,
+                detail.push_str(&format!(
                     " · {} in · {} out · {} cache read · {} cache write",
                     usage.input_tokens,
                     usage.output_tokens,
                     usage.cache_read_tokens,
                     usage.cache_write_tokens
-                )?;
+                ));
             }
             if args.cost || args.full {
-                if report.targets.is_some() {
-                    write!(out, " · {}", targets::amount(usage.cost_usd))?;
+                let amount = if report.targets.is_some() {
+                    targets::amount(usage.cost_usd)
                 } else {
-                    write!(out, " · ${:.6}", usage.cost_usd)?;
-                }
+                    format!("${:.6}", usage.cost_usd)
+                };
+                detail.push_str(" · ");
+                detail.push_str(&amount);
             }
-            writeln!(out)?;
+            layout::item(out, columns, &model.model_id, &detail)?;
         }
     }
     if args.tools || args.full {
-        writeln!(
-            out,
-            "\nTools · showing {} of {}",
-            limit.min(stats.tools.len()),
-            stats.tools.len()
-        )?;
+        let width = columns.unwrap_or(usize::MAX);
+        if stats.tools.is_empty() && stats.tool_calls > 0 {
+            writeln!(out)?;
+            layout::line(out, width, "Tools")?;
+        } else {
+            layout::section(out, columns, "Tools", limit, stats.tools.len())?;
+        }
+        if let Some(notice) = tool_notice(stats) {
+            layout::line(out, width, &format!("  {notice}"))?;
+        }
         for tool in stats.tools.iter().take(limit) {
             let counts = stats
                 .tool_outcomes
@@ -560,7 +615,7 @@ fn render(out: &mut impl Write, args: &StatsArgs, report: &Report) -> io::Result
                 .get(&tool.name)
                 .copied()
                 .unwrap_or_default();
-            writeln!(out, "  {}", tool_line(&tool.name, tool.calls, counts))?;
+            layout::item(out, columns, &tool.name, &tool_detail(tool.calls, counts))?;
         }
     }
     Ok(())
@@ -637,6 +692,128 @@ mod tests {
         }
     }
 
+    fn tool_report(stats: Stats, columns: Option<usize>, args: &[&str]) -> String {
+        use crate::cli::{Cli, Command};
+        use clap::Parser;
+        let cli =
+            Cli::try_parse_from(["tc", "stats"].into_iter().chain(args.iter().copied())).unwrap();
+        let Some(Command::Stats(args)) = cli.command else {
+            panic!("stats expected")
+        };
+        let report = Report {
+            scope: "project",
+            local: None,
+            targets: None,
+            from_ms: 0,
+            to_ms_exclusive: DAY,
+            stats,
+        };
+        let mut out = Vec::new();
+        render(&mut out, &args, &report, columns).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn tool_details_disclose_summary_only_counts_without_implying_zero_activity() {
+        use opencode_storage::stats::ToolUsage;
+        let mut stats = Stats {
+            tool_calls: 4,
+            ..Stats::default()
+        };
+        let text = tool_report(
+            Stats {
+                tool_calls: 4,
+                ..Stats::default()
+            },
+            None,
+            &["--tools"],
+        );
+        assert!(text.contains("Tool calls 4"));
+        assert!(text.contains("Tools\n  Tool details unavailable."));
+        for invalid in ["0 of 0", "No tool calls", "0 unfinished", "% success"] {
+            assert!(!text.contains(invalid));
+        }
+
+        stats.tools.push(ToolUsage {
+            name: "read".into(),
+            calls: 4,
+        });
+        // A stale result for another tool must not be substituted or disclosed.
+        stats.tool_outcomes.by_tool.insert(
+            "PRIVATE_TOOL".into(),
+            ToolCounts {
+                succeeded: 4,
+                ..ToolCounts::default()
+            },
+        );
+        stats.tool_outcomes.totals = ToolCounts {
+            failed: 1,
+            ..ToolCounts::default()
+        };
+        let text = tool_report(stats, Some(28), &["--full", "--cost"]);
+        assert!(text.contains("Tool outcomes unavailable."));
+        assert!(text.contains("Tool details unavailable."));
+        assert!(text.contains("  read · 4\n"));
+        assert!(!text.contains("PRIVATE_TOOL") && !text.contains("% success"));
+    }
+
+    #[test]
+    fn partial_tool_outcomes_preserve_verified_rows_and_never_invent_rates() {
+        use opencode_storage::stats::ToolUsage;
+        let partial = || {
+            let mut stats = Stats {
+                tool_calls: 6,
+                ..Stats::default()
+            };
+            for (name, calls) in [("read", 3), ("glob", 2), ("edit", 1)] {
+                stats.tools.push(ToolUsage {
+                    name: name.into(),
+                    calls,
+                });
+            }
+            stats.tool_outcomes.totals = ToolCounts {
+                succeeded: 4,
+                failed: 1,
+                unfinished: 1,
+                cancelled: 0,
+            };
+            stats.tool_outcomes.by_tool.insert(
+                "read".into(),
+                ToolCounts {
+                    succeeded: 2,
+                    failed: 1,
+                    ..ToolCounts::default()
+                },
+            );
+            stats.tool_outcomes.by_tool.insert(
+                "glob".into(),
+                ToolCounts {
+                    succeeded: 1,
+                    ..ToolCounts::default()
+                },
+            );
+            stats
+        };
+        for width in [None, Some(60), Some(20)] {
+            let text = tool_report(partial(), width, &["--tools"]);
+            let tools = text.split_once("\nTools").unwrap().1;
+            let normalized = tools.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(normalized.contains("Tool details incomplete."));
+            assert!(normalized.contains("66.7% success"));
+            assert!(normalized.contains("glob · 2 edit · 1"));
+            assert_eq!(tools.matches("% success").count(), 1);
+            if let Some(width) = width {
+                assert!(text
+                    .lines()
+                    .all(|line| ratatui::text::Span::raw(line).width() <= width));
+            }
+        }
+        let text = tool_report(partial(), None, &["--tools", "--limit", "1"]);
+        assert!(text.contains("Tools · showing 1 of 3\n  Tool details incomplete."));
+        assert!(!text.contains("glob") && !text.contains("edit"));
+        assert!(!tool_report(partial(), None, &["--cost"]).contains("Tool details"));
+    }
+
     #[test]
     fn cancelled_tools_count_as_calls_but_have_no_success_rate() {
         let mut counts = ToolCounts {
@@ -708,7 +885,7 @@ mod tests {
             },
         };
         let mut bytes = Vec::new();
-        render(&mut bytes, &args, &report).unwrap();
+        render(&mut bytes, &args, &report, None).unwrap();
         let text = String::from_utf8(bytes).unwrap();
         assert_eq!(text.matches("Titles 3 · Compactions 2").count(), 2);
         assert!(text.contains("Steps 1 · Tool calls 0"));

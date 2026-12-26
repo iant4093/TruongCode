@@ -422,6 +422,11 @@ fn agent_event_wire_tags_and_round_trips_cover_every_variant() {
             usage: TokenUsage::default(),
             cost_usd: 0.0,
         },
+        AgentEvent::BackgroundWait {
+            session_id,
+            shell_ids: vec!["sh_1234abcd".into()],
+            worker_ids: vec![Uuid::new_v4()],
+        },
         AgentEvent::TurnFinished {
             session_id,
             steps: 1,
@@ -467,6 +472,7 @@ fn agent_event_wire_tags_and_round_trips_cover_every_variant() {
             "provider_retry",
             "context_estimated",
             "step_finished",
+            "background_wait",
             "turn_finished",
             "error",
         ]

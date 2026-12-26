@@ -236,6 +236,7 @@ async fn callback(term: &mut Pty, base: &str) {
 async fn picked_sign_in_saves_only_the_reviewed_entry_and_preserves_later_changes() {
     for case in [
         "first",
+        "arrow",
         "replace",
         "added",
         "removed",
@@ -249,7 +250,7 @@ async fn picked_sign_in_saves_only_the_reviewed_entry_and_preserves_later_change
         let config = registrations(&base);
         let (paths, store) = setup(root.path(), &config);
         fs::write(&paths.project_config, "private-project-malformed [").unwrap();
-        let reconnect = !matches!(case, "first" | "added");
+        let reconnect = !matches!(case, "first" | "added" | "arrow");
         if reconnect {
             store
                 .write_server("zulu", &saved(&url, "synthetic-original"))
@@ -263,11 +264,20 @@ async fn picked_sign_in_saves_only_the_reviewed_entry_and_preserves_later_change
         let mut term = Pty::attach(command, false);
         term.wait("Choose a server number");
         assert!(!String::from_utf8_lossy(&term.bytes).contains("http://"));
-        term.send(b"2\r");
+        if case == "arrow" {
+            term.send(b"\x1b[B");
+            WorkbenchScreen::new().wait(&mut term, &[">   2. zulu (not signed in)"]);
+            term.send(b"\r");
+        } else {
+            term.send(b"2\r");
+        }
         if reconnect {
             term.wait("Re-authenticate? [y/N]");
             term.send(b"yes\r");
         }
+        // Drain the final picker frame before waiting for the HTTP request.
+        // The complete registration name must agree with the reviewed choice.
+        term.wait("Starting OAuth sign-in for MCP server `zulu`");
         reply(
             &listener,
             "GET /metadata ",
@@ -299,7 +309,7 @@ async fn picked_sign_in_saves_only_the_reviewed_entry_and_preserves_later_change
             json!({"access_token":"synthetic-replacement","token_type":"Bearer","expires_in":3600}),
         )
         .await;
-        let success = matches!(case, "first" | "replace");
+        let success = matches!(case, "first" | "replace" | "arrow");
         wait_for_export_exit(&mut term, i32::from(!success));
         let text = String::from_utf8_lossy(&term.bytes);
         assert!(!text.contains("synthetic-") && !text.contains("private-project"));
@@ -313,5 +323,84 @@ async fn picked_sign_in_saves_only_the_reviewed_entry_and_preserves_later_change
             assert!(text.contains("changed") && !text.contains("Signed in to MCP server"));
             assert_eq!(fs::read(store.path()).unwrap(), prior);
         }
+    }
+}
+
+#[test]
+fn mcp_search_and_arrows_only_select_a_visible_trusted_registration() {
+    let base = "http://127.0.0.1:9";
+    for action in ["search", "arrow", "empty", "escape", "rotate"] {
+        let root = tempfile::tempdir().unwrap();
+        // Even a configured name that repeats an existing credential must
+        // stay out of the result list and its filter.
+        let config = format!(
+            "{}\n[mcp.servers.zzzu-synthetic-current]\ntransport='streamable_http'\nurl='{base}/other'\n",
+            registrations(base)
+        );
+        let (paths, store) = setup(root.path(), &config);
+        let account = saved(&format!("{base}/mcp"), "synthetic-current");
+        store.write_server("zulu", &account).unwrap();
+        let command = export_command(
+            root.path(),
+            &paths.workspace_root,
+            &["mcp", "auth", "--no-browser"],
+        );
+        let mut term = Pty::attach(command, false);
+        term.set_geometry(17, 45);
+        let mut screen = WorkbenchScreen {
+            parser: vt100::Parser::new(17.try_into().unwrap(), 45.try_into().unwrap(), 0),
+            parsed: 0,
+        };
+        screen.wait(
+            &mut term,
+            &[
+                "Select MCP server",
+                "1. alpha (not signed in)",
+                "2. zulu (saved sign-in)",
+                "Choose a server number",
+            ],
+        );
+        let previous = fs::read(store.path()).unwrap();
+        match action {
+            "empty" => {
+                term.send(b"project-only\r");
+                screen.wait(&mut term, &["No MCP servers found", "Try another search"]);
+                term.send(b"\x03");
+            }
+            "escape" => term.send(b"\x1b"),
+            _ => {
+                if action == "arrow" {
+                    term.send(b"\x1b[B");
+                    screen.wait(&mut term, &[">   2. zulu"]);
+                } else {
+                    term.send(b"UL");
+                    screen.check(&mut term, &["2. zulu (saved sign-in)"], &["alpha"]);
+                }
+                if action == "rotate" {
+                    fs::write(&paths.global_config, config.replace("/mcp", "/changed")).unwrap();
+                }
+                term.send(b"\r");
+                term.wait("MCP server `zulu` has a saved sign-in. Re-authenticate? [y/N]");
+                term.send(if action == "rotate" { b"yes\r" } else { b"n\r" });
+            }
+        }
+        wait_for_export_exit(&mut term, i32::from(action == "rotate"));
+        let text = String::from_utf8_lossy(&term.bytes);
+        assert!(text.contains(if action == "rotate" {
+            "registration changed"
+        } else {
+            "Cancelled."
+        }));
+        for forbidden in [
+            "synthetic-",
+            "project-only",
+            "http://",
+            "Starting OAuth",
+            "never-start",
+        ] {
+            assert!(!text.contains(forbidden));
+        }
+        assert!(!Pty::primary(&term.bytes).contains("Select MCP server"));
+        assert!(fs::read(store.path()).unwrap() == previous);
     }
 }

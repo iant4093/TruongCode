@@ -1,11 +1,11 @@
 use super::{Cli, Step, Wizard};
-use crate::tui::{terminal::TerminalGuard, theme::Theme};
+use crate::tui::{terminal::Prompt, theme::Theme};
 use crossterm::{
     cursor::{Hide, Show},
     event::{self, DisableBracketedPaste, EnableBracketedPaste},
     execute,
     style::ResetColor,
-    terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
+    terminal::{EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{
     backend::CrosstermBackend,
@@ -45,7 +45,7 @@ fn stderr_area() -> io::Result<Rect> {
 
 #[cfg(not(unix))]
 fn stderr_area() -> io::Result<Rect> {
-    let (width, height) = terminal::size()?;
+    let (width, height) = crossterm::terminal::size()?;
     Ok(Rect::new(0, 0, width, height))
 }
 
@@ -54,57 +54,63 @@ pub(in crate::cli) fn interact<S, T>(
     draw: impl Fn(&mut Frame<'_>, &mut S, bool),
     handle: impl Fn(&mut S, event::Event) -> ControlFlow<T>,
 ) -> io::Result<T> {
-    use ratatui::{TerminalOptions, Viewport};
-
-    terminal::enable_raw_mode()?;
-    let _restore = TerminalGuard::new(|| {
-        let _ = execute!(
-            io::stderr(),
-            ResetColor,
-            Show,
-            DisableBracketedPaste,
-            LeaveAlternateScreen
-        );
-        let _ = crate::tui::terminal::restore_input();
-    });
-    execute!(
-        io::stderr(),
-        EnterAlternateScreen,
-        EnableBracketedPaste,
-        Hide
-    )?;
-    let measure = || {
-        let size = stderr_area()?;
-        // Keep absurd geometry from allocating unbounded terminal buffers.
-        Ok::<_, io::Error>(Rect::new(0, 0, size.width.min(1024), size.height.min(512)))
-    };
-    let mut area = measure()?;
-    let mut terminal = Terminal::with_options(
-        CrosstermBackend::new(io::stderr()),
-        TerminalOptions {
-            viewport: Viewport::Fixed(area),
+    Prompt::run(
+        || {
+            execute!(
+                io::stderr(),
+                ResetColor,
+                Show,
+                DisableBracketedPaste,
+                LeaveAlternateScreen
+            )
         },
-    )?;
-    let mono = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
-    loop {
-        terminal.draw(|frame| draw(frame, state, mono))?;
-        let event = event::read();
-        let actual = measure()?;
-        if actual != area {
-            area = actual;
-            terminal.resize(area)?;
-            // A queued confirmation can predate the new layout. Require a
-            // complete draw of the new geometry before acting on it.
-            let cancel = matches!(&event, Ok(event::Event::Key(key)) if key.code == event::KeyCode::Esc
-                || key.modifiers == event::KeyModifiers::CONTROL && matches!(key.code, event::KeyCode::Char('c' | 'C')));
-            if !cancel {
-                continue;
+        |input| {
+            use ratatui::{TerminalOptions, Viewport};
+            execute!(
+                io::stderr(),
+                EnterAlternateScreen,
+                EnableBracketedPaste,
+                Hide
+            )?;
+            let measure = || {
+                let size = stderr_area()?;
+                // Keep absurd geometry from allocating unbounded terminal buffers.
+                Ok::<_, io::Error>(Rect::new(0, 0, size.width.min(1024), size.height.min(512)))
+            };
+            let mut area = measure()?;
+            let mut terminal = Terminal::with_options(
+                CrosstermBackend::new(io::stderr()),
+                TerminalOptions {
+                    viewport: Viewport::Fixed(area),
+                },
+            )?;
+            let mono = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
+            loop {
+                terminal.draw(|frame| draw(frame, state, mono))?;
+                let event = input.read()?;
+                let actual = measure()?;
+                if actual != area {
+                    area = actual;
+                    terminal.resize(area)?;
+                    // A queued confirmation can predate the new layout. Require a
+                    // complete draw of the new geometry before acting on it.
+                    let cancel = matches!(
+                        &event,
+                        event::Event::Key(key)
+                            if key.code == event::KeyCode::Esc
+                                || key.modifiers == event::KeyModifiers::CONTROL
+                                    && matches!(key.code, event::KeyCode::Char('c' | 'C'))
+                    );
+                    if !cancel {
+                        continue;
+                    }
+                }
+                if let ControlFlow::Break(result) = handle(state, event) {
+                    return Ok(result);
+                }
             }
-        }
-        if let ControlFlow::Break(result) = handle(state, event?) {
-            return Ok(result);
-        }
-    }
+        },
+    )
 }
 
 fn row(area: Rect, y: u16, height: u16) -> Rect {

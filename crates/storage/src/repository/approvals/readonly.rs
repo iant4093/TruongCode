@@ -40,6 +40,24 @@ impl ReadOnlyApprovals {
     }
 
     fn load(path: &Path, workspace: &str) -> Result<(Self, Vec<ApprovalRecord>), StorageError> {
+        let source = Self::source(path, workspace)?;
+        let rows = source.read(|repo| {
+            // Check only this table, including the indexes used to match
+            // grants. An invalid index must not hide a saved denial.
+            let check: String = repo.lock()?.query_row(
+                "PRAGMA integrity_check('permission_approvals')",
+                [],
+                |row| row.get(0),
+            )?;
+            if check != "ok" {
+                return Err(unavailable());
+            }
+            repo.list_approvals(workspace)
+        })?;
+        Ok((source, rows))
+    }
+
+    fn source(path: &Path, workspace: &str) -> Result<Self, StorageError> {
         if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
             return Err(unavailable());
         }
@@ -62,25 +80,61 @@ impl ReadOnlyApprovals {
         {
             return Err(unavailable());
         }
-        let source = Self {
+        Ok(Self {
             path: path.to_owned(),
             workspace: workspace.to_owned(),
             owner: pin(path)?,
+        })
+    }
+
+    /// Check a proposed global replacement across all local workspaces.
+    /// No workspace, rule, or database diagnostic crosses this boundary.
+    pub fn has_mcp_allow(path: &Path, name: &str) -> Result<bool, StorageError> {
+        if name.is_empty()
+            || name.len() > 64
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(unavailable());
+        }
+        Self::source(path, "")
+            .and_then(|source| {
+                source.read(|repo| {
+                    let db = repo.lock()?;
+                    scan_mcp(&db, name)
+                })
+            })
+            .map_err(|_| unavailable())
+    }
+
+    /// A literal mismatch before the first glob operator proves a grant
+    /// cannot apply. Any uncertainty requires choosing a new server name.
+    pub fn mcp_allow_overlaps(name: &str, action: PermissionAction, pattern: &str) -> bool {
+        let prefix = pattern
+            .split(['*', '?', '[', '{', '\\'])
+            .next()
+            .unwrap_or_default();
+        let possible = |target: &str, more: bool| {
+            pattern == target
+                || (more && prefix.starts_with(target))
+                || (prefix != pattern && target.starts_with(prefix))
         };
-        let rows = source.read(|repo| {
-            // Check only this table, including the indexes used to match
-            // grants. An invalid index must not hide a saved denial.
-            let check: String = repo.lock()?.query_row(
-                "PRAGMA integrity_check('permission_approvals')",
-                [],
-                |row| row.get(0),
-            )?;
-            if check != "ok" {
-                return Err(unavailable());
+        match action {
+            PermissionAction::Mcp => {
+                possible(&format!("{name}_"), true)
+                    || possible(&format!("mcp header retry: {name}_"), true)
+                    || possible(&format!("mcp events: {name}"), false)
+                    || ["poll", "subscribe", "unsubscribe"]
+                        .iter()
+                        .any(|kind| possible(&format!("mcp {kind}: {name}:"), true))
             }
-            repo.list_approvals(workspace)
-        })?;
-        Ok((source, rows))
+            PermissionAction::Read => {
+                possible(&format!("mcp resources: {name}"), false)
+                    || possible(&format!("mcp resource: {name}:"), true)
+            }
+            _ => false,
+        }
     }
 
     /// Look up the exact escaped pattern just before a saved allow is used.
@@ -157,6 +211,63 @@ impl ReadOnlyApprovals {
         };
         Ok(State { db, wal })
     }
+}
+
+/// A full table walk avoids trusting a possibly incomplete secondary index.
+/// Bound both the walk and the text processed. Never enumerate projects.
+fn scan_mcp(db: &Connection, name: &str) -> Result<bool, StorageError> {
+    const MAX_ROWS: u32 = 16_384;
+    let version = || db.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0));
+    let before = version()?;
+    let mut statement = db.prepare(
+        "SELECT action, pattern, effect, id,
+                typeof(workspace_path) = 'text' AND length(CAST(workspace_path AS BLOB)) BETWEEN 1 AND 32768
+                AND typeof(created_at) = 'integer'
+         FROM permission_approvals NOT INDEXED LIMIT ?1",
+    )?;
+    let mut rows = statement.query([MAX_ROWS + 1])?;
+    let mut total = 0;
+    let mut remaining = MAX_ROWS;
+    while let Some(row) = rows.next()? {
+        remaining = remaining.checked_sub(1).ok_or_else(unavailable)?;
+        let field = |index| row.get_ref(index)?.as_str().map_err(|_| unavailable());
+        let action = PermissionAction::from_key(field(0)?).ok_or_else(unavailable)?;
+        let pattern = field(1)?;
+        let effect = field(2)?;
+        total += pattern.len();
+        if pattern.is_empty()
+            || pattern.len() > 8192
+            || total > 8 * 1024 * 1024
+            || !matches!(effect, "allow" | "ask" | "deny")
+            || uuid::Uuid::parse_str(field(3)?).is_err()
+            || !row.get::<_, bool>(4)?
+        {
+            return Err(unavailable());
+        }
+        if matches!(action, PermissionAction::Read | PermissionAction::Mcp)
+            && pattern.contains(['*', '?', '[', '{', '\\'])
+            && opencode_core::permission::engine::validate_permission_glob(pattern).is_err()
+        {
+            return Err(unavailable());
+        }
+        if effect == "allow" && ReadOnlyApprovals::mcp_allow_overlaps(name, action, pattern) {
+            return Ok(true);
+        }
+    }
+    // Only check indexes after bounding the table scan.
+    let check: String = db.query_row(
+        "PRAGMA integrity_check('permission_approvals')",
+        [],
+        |row| row.get(0),
+    )?;
+    if check != "ok" {
+        return Err(unavailable());
+    }
+    db.execute_batch("COMMIT")?;
+    if version()? != before {
+        return Err(unavailable());
+    }
+    Ok(false)
 }
 
 type Id = (u64, u64);

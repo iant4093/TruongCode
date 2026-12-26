@@ -247,6 +247,199 @@ fn folded_ranges_round_trip_source_indices_and_history_restores_draft_selection(
 }
 
 #[test]
+fn selected_file_mention_is_atomic_through_undo_redo_recall_and_selection() {
+    let mut state = AppState::new(".");
+    let path = "docs/界 文 @pair-beta";
+    state.composer.set_text("read @docs");
+    state.insert_workspace_file("docs", 0, 5, path);
+    assert_eq!(state.composer.text(), format!("read {path} "));
+    assert!(state.composer.backspace());
+    let marked = format!("read {path}");
+    assert_eq!(state.composer.text(), marked);
+    assert!(state.composer.backspace());
+    assert_eq!(state.composer.text(), "read ");
+    state.composer.undo_edit(false);
+    assert_eq!(state.composer.text(), marked);
+    let delivery = state.composer.clone().take_submission().unwrap();
+    assert_eq!(delivery.text, marked);
+    assert_eq!(delivery.occupied.len(), 1);
+    assert_eq!(delivery.occupied[0], 5..marked.len());
+    state.composer.undo_edit(true);
+    assert_eq!(state.composer.text(), "read ");
+    state.composer.undo_edit(false);
+    assert_eq!(
+        state.composer.take_prompt().as_deref(),
+        Some(marked.as_str())
+    );
+    assert!(state.composer.history_prev());
+    state.composer.horizontal(false, false, true);
+    assert_eq!(state.composer.selection(), Some(5..marked.chars().count()));
+    state.composer.insert_char('Q');
+    assert_eq!(state.composer.text(), "read Q");
+    state.composer.undo_edit(false);
+    state.composer.move_left();
+    assert_eq!(state.composer.cursor(), 5);
+    state.composer.move_right();
+    assert_eq!(state.composer.cursor(), marked.chars().count());
+    state.composer.move_left();
+    assert!(state.composer.delete());
+    assert_eq!(state.composer.text(), "read ");
+}
+
+#[test]
+fn selected_file_mention_requires_a_complete_live_path_and_leaves_literal_text_alone() {
+    for case in [
+        "literal",
+        "pasted",
+        "excerpt",
+        "wrong label",
+        "joined",
+        "command",
+        "replaced",
+    ] {
+        let mut state = AppState::new(".");
+        let path = "@pair-alpha";
+        state.composer.set_text("see ");
+        match case {
+            "literal" => state.composer.insert_str(path),
+            "pasted" => state.handle_paste(path),
+            "excerpt" => {
+                state.composer.insert_str(&format!("{path}  "));
+                state.composer.note_file(4, path, true);
+                state.composer.move_left();
+                state.composer.move_left();
+            }
+            "wrong label" => {
+                state.composer.insert_str(&format!("{path} "));
+                state.composer.note_file(4, "other", false);
+                state.composer.move_left();
+            }
+            _ => {
+                state.composer.insert_str("@pair");
+                state.insert_workspace_file("pair", 0, 4, path);
+                state.composer.move_left();
+                assert!(state.composer.at_file_end());
+                match case {
+                    "joined" => state.composer.replace_token(3, 4, "X"),
+                    "command" => state.composer.replace_token(0, 0, "/review "),
+                    "replaced" => state.composer.replace_token(4, 5, "@"),
+                    _ => unreachable!(),
+                }
+                state.composer.end();
+                state.composer.move_left();
+            }
+        }
+        assert!(!state.composer.at_file_end(), "{case}");
+        if matches!(case, "literal" | "pasted" | "replaced") {
+            state.refresh_completion_overlay();
+            assert!(
+                matches!(state.overlay, crate::tui::state::Overlay::Files { .. }),
+                "{case}"
+            );
+        }
+        let before = state.composer.cursor();
+        assert!(state.composer.backspace());
+        assert_eq!(state.composer.cursor(), before - 1, "{case}");
+        assert!(state.composer.text().contains("@pair-alph"), "{case}");
+    }
+}
+
+#[test]
+fn selected_file_mention_skips_soft_wraps_word_boundaries_and_wheel_rows() {
+    let mut state = AppState::new(".");
+    state.composer_width = 8;
+    // An invisible joiner is refused by the real path filter. Passing
+    // the same label here must not turn unverified text into a token.
+    let rejected = "src/one two e\u{301} three 👩‍💻.rs";
+    assert!(!crate::tui::excerpt::valid_relative(rejected));
+    state.composer.set_text("界 @one");
+    state.insert_workspace_file("one", 0, 2, rejected);
+    state.composer.move_left();
+    assert!(!state.composer.at_file_end());
+    assert!(state.composer.backspace());
+    assert_eq!(state.composer.text(), "界 src/one two e\u{301} three 👩‍💻.r ");
+    let path = "src/one two e\u{301} three 💻.rs";
+    assert!(crate::tui::excerpt::valid_relative(path));
+    state.composer.set_text("界 @one");
+    state.insert_workspace_file("one", 0, 2, path);
+    state.composer.move_left();
+    assert!(state.composer.at_file_end());
+    let end = state.composer.cursor();
+    state.wheel_prompt(false);
+    assert_eq!(state.composer.cursor(), 2);
+    state.wheel_prompt(true);
+    assert_eq!(state.composer.cursor(), end);
+    state.visual_edge(false, false);
+    assert_eq!(state.composer.cursor(), 2);
+    state.visual_edge(true, false);
+    assert_eq!(state.composer.cursor(), end);
+    state.composer.horizontal(false, true, false);
+    assert_eq!(state.composer.cursor(), 2);
+    state.composer.horizontal(true, true, false);
+    assert_eq!(state.composer.cursor(), end);
+    state.composer.delete_previous_word();
+    assert_eq!(state.composer.text(), "界  ");
+    state.composer.undo_edit(false);
+    state.composer.move_left();
+    state.composer.delete_word(true);
+    assert_eq!(state.composer.text(), "界  ");
+    state.composer.undo_edit(false);
+    state.composer.replace_token(6, 9, "new");
+    assert_eq!(
+        state.composer.text(),
+        "界 src/new two e\u{301} three 💻.rs "
+    );
+    assert!(!state.composer.at_file_end());
+    state.composer.undo_edit(false);
+    assert_eq!(state.composer.cursor(), 2);
+    assert!(state.composer.delete());
+    assert_eq!(state.composer.text(), "界  ");
+    // A leading accent attaches to the preceding separator. Never let
+    // deletion from the left consume the separator and the whole path.
+    state.composer.set_text("see @f");
+    state.insert_workspace_file("f", 0, 4, "\u{301}foo");
+    state.composer.home();
+    for _ in 0..3 {
+        state.composer.move_right();
+    }
+    assert!(state.composer.delete());
+    assert_eq!(state.composer.text(), "seefoo ");
+}
+
+#[test]
+fn composer_wheel_preserves_visual_columns_through_unicode_and_folded_rows() {
+    let mut state = AppState::new(".");
+    state.composer_width = 4;
+    let text = "a界ze\u{301}👩‍💻\n\nabc";
+    state.composer.set_text(text);
+    for (expected_row, expected_cursor) in [(2, 9), (1, 8), (0, 2), (0, 2)] {
+        state.wheel_prompt(false);
+        assert_eq!(state.editor_layout(4).row, expected_row);
+        assert_eq!(state.composer.cursor(), expected_cursor);
+        assert_eq!(state.composer.text(), text);
+        assert!(state.composer.selection().is_none());
+    }
+    for expected_cursor in [8, 9, 13, 13] {
+        state.wheel_prompt(true);
+        assert_eq!(state.composer.cursor(), expected_cursor);
+    }
+    state.composer.clear();
+    state.composer_width = 1;
+    state.handle_paste("a\nb\nc");
+    state.wheel_prompt(false);
+    assert_eq!(state.composer.cursor(), 0);
+    state.wheel_prompt(true);
+    assert_eq!(state.composer.cursor(), 5);
+    assert_eq!(
+        state.projected_draft().chars.iter().collect::<String>(),
+        "[Pasted 3 lines]"
+    );
+    state.composer.select_all();
+    state.wheel_prompt(false);
+    assert_eq!(state.composer.selection(), Some(0..5));
+}
+
+#[test]
 fn visual_rows_use_display_cells_and_remember_columns_across_short_rows() {
     let mut state = AppState::new(".");
     state.composer_width = 5;

@@ -188,6 +188,7 @@ impl Composer {
             self.history_pos = Some(position);
             self.edit = Default::default();
             self.marks = origin.map(|marks| Marks::clone(marks)).unwrap_or_default();
+            self.marks.invalidate_projection();
             self.chars = prompt.chars().collect();
             self.cursor = self.chars.len();
             return true;
@@ -201,6 +202,7 @@ impl Composer {
         self.history_pos = None;
         self.chars = saved.chars;
         self.marks = saved.marks;
+        self.marks.invalidate_projection();
         self.edit = saved.edit;
         self.cursor = saved.cursor;
         true

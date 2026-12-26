@@ -32,6 +32,7 @@ use opencode_integrations::mcp::{
     StoredServerAuth, MCP_OAUTH_FILE_NAME, REVOCATION_TIMEOUT,
 };
 
+use crate::cli::auth_picker::{choose, Choice, Labels};
 use crate::cli::{display, CliError, McpAuthArgs, McpLogoutArgs};
 use crate::runtime::{EXIT_CANCELLED, EXIT_SUCCESS};
 
@@ -125,30 +126,47 @@ fn pick_server<'a>(
         return Ok(None);
     }
     let mut saved = store.read_servers(choices.iter().map(|server| server.name.as_str()))?;
-    eprintln!("Select MCP server");
-    for (i, server) in choices.iter().enumerate() {
-        let hint = match saved.get(&server.name) {
-            Some(auth) if auth.authorized_for(server.url.as_deref().unwrap_or_default()) => {
-                "saved sign-in"
+    let rows: Vec<_> = choices
+        .iter()
+        .map(|server| {
+            let hint = match saved.get(&server.name) {
+                Some(auth) if auth.authorized_for(server.url.as_deref().unwrap_or_default()) => {
+                    " (saved sign-in)"
+                }
+                Some(_) => " (saved sign-in, needs authentication)",
+                None => " (not signed in)",
+            };
+            let private = saved.values().any(|account| {
+                [
+                    Some(account.tokens.access_token.as_str()),
+                    account.tokens.refresh_token.as_deref(),
+                    account
+                        .client
+                        .as_ref()
+                        .and_then(|client| client.client_secret.as_deref()),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|value| !value.is_empty() && server.name.contains(value))
+            });
+            Choice {
+                name: &server.name,
+                hint,
+                private,
             }
-            Some(_) => "saved sign-in, needs authentication",
-            None => "not signed in",
-        };
-        eprintln!("{:>3}. {} ({hint})", i + 1, server.name);
-    }
-    let answer = prompt("Choose a server number (blank to cancel) > ")?;
-    if answer.trim().is_empty() {
+        })
+        .collect();
+    let labels = Labels {
+        title: "Select MCP server",
+        prompt: "Choose a server number",
+        empty: "No MCP servers found",
+        invalid_number: "Choose a listed MCP server number.",
+    };
+    let Some(index) = choose(labels, &rows)? else {
         eprintln!("Cancelled.");
         return Ok(None);
-    }
-    let server = answer
-        .trim()
-        .parse::<usize>()
-        .ok()
-        .and_then(|index| index.checked_sub(1))
-        .and_then(|index| choices.get(index))
-        .copied()
-        .ok_or_else(|| CliError::Message("Choose a listed MCP server number.".into()))?;
+    };
+    let server = choices[index];
     Ok(Some(Selection {
         server,
         previous: saved.remove(&server.name),

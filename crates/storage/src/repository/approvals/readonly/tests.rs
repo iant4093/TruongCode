@@ -8,6 +8,74 @@ use tempfile::TempDir;
 const PROJECT: &str = "/project";
 const PATTERN: &str = r"list \[safe\]";
 
+#[test]
+fn mcp_replacement_detects_namespace_rules_in_other_projects_without_creating_files() {
+    use PermissionAction::{Mcp, Read};
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("approvals.db");
+    let check = || ReadOnlyApprovals::has_mcp_allow(&path, "reports").unwrap();
+    assert!(!check() && !path.exists());
+    let repo = seed(&path);
+    repo.upsert_approval(PROJECT, Mcp, "reports_*", Deny)
+        .unwrap();
+    repo.upsert_approval(PROJECT, Mcp, "reports2_*", Allow)
+        .unwrap();
+    assert!(!check());
+    for (action, pattern) in [
+        (Mcp, "reports_tool"),
+        (Mcp, "reports_*"),
+        (Mcp, "reports_2_call"),
+        (Mcp, "re?orts_*"),
+        (Mcp, "{reports,other}_show"),
+        (Mcp, "mcp events: reports"),
+        (Mcp, "mcp poll: reports:stream:*"),
+        (Mcp, "mcp subscribe: reports:*"),
+        (Mcp, "mcp unsubscribe: reports:doc"),
+        (Mcp, "mcp header retry: reports_row"),
+        (Read, "mcp resources: reports"),
+        (Read, "mcp resource: reports:doc"),
+        (Read, "*"),
+    ] {
+        repo.upsert_approval("/other", action, pattern, Allow)
+            .unwrap();
+        assert!(check(), "{pattern}");
+        repo.delete_approval("/other", action, pattern).unwrap();
+    }
+    assert!(!check());
+    drop(repo);
+    assert!(!check());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn mcp_replacement_refuses_invalid_or_partial_approval_data_with_a_generic_message() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("approvals.db");
+    let check = || {
+        let reason = ReadOnlyApprovals::has_mcp_allow(&path, "reports")
+            .unwrap_err()
+            .to_string();
+        assert!(!reason.contains("secret") && !reason.contains("approvals.db"));
+    };
+    fs::write(&path, "secret malformed").unwrap();
+    check();
+    fs::remove_file(&path).unwrap();
+    let repo = seed(&path);
+    repo.upsert_approval("/secret", PermissionAction::Mcp, "other_[", Allow)
+        .unwrap();
+    check();
+    assert!(repo
+        .delete_approval("/secret", PermissionAction::Mcp, "other_[")
+        .unwrap());
+    repo.upsert_approval("/secret", Shell, &"x".repeat(8193), Allow)
+        .unwrap();
+    check();
+    repo.lock().unwrap().execute_batch("DELETE FROM permission_approvals;
+        WITH RECURSIVE n(v) AS (VALUES(1) UNION ALL SELECT v+1 FROM n WHERE v<16385)
+        INSERT INTO permission_approvals SELECT printf('00000000-0000-4000-8000-%012d',v), '/secret', 'mcp', 'other_'||v, 'allow', v FROM n;").unwrap();
+    check();
+}
+
 fn open(path: &Path) -> (ReadOnlyApprovals, Vec<ApprovalRecord>) {
     ReadOnlyApprovals::open(path, PROJECT).unwrap()
 }

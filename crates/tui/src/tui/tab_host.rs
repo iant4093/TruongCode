@@ -319,8 +319,27 @@ impl Host {
         let (_, tab) = self.state.hovered_tab()?;
         self.check_tab_origin(self.session_id).ok()?;
         let guard = super::Guard::new(&self.runtime, &self.secret_store).ok()?;
-        self.current_tab_row(tab, &guard)?;
+        let source = self.current_tab_row(tab, &guard)?;
+        if self.state.tab_pointer.compact() && !guard.automatic(&source.title) {
+            return None;
+        }
         guard.automatic(&tab.title).then_some(())
+    }
+
+    // A compact title is otherwise absent from the screen. Retire it on
+    // the next paint if a concurrent write invalidated that exact review.
+    // The revision check is nonblocking and never loads another title.
+    pub(super) fn expire_compact_preview(&mut self) {
+        if let Some(revision) = self.state.tab_pointer.compact_revision() {
+            if self.state.hovered_tab().is_none()
+                || self.active_agent != self.state.active_agent
+                || self.state.session_id != Some(self.session_id)
+                || !self.workspace_identity_matches()
+                || self.runtime.repository.saved_search_revision().ok() != Some(revision)
+            {
+                self.state.tab_pointer.leave_title();
+            }
+        }
     }
 
     pub(super) fn finish_tab_hover(&mut self, size: ratatui::layout::Size) -> bool {
@@ -336,6 +355,15 @@ impl Host {
             self.state.tab_pointer.clear();
             return true;
         }
+        if self.state.tab_pointer.compact()
+            && self
+                .state
+                .tab_pointer
+                .hover_deadline()
+                .is_none_or(|due| now < due)
+        {
+            return false;
+        }
         if let Some(due) = self.state.tab_pointer.marquee_deadline() {
             if now < due {
                 return false;
@@ -345,8 +373,12 @@ impl Host {
             };
             return self.state.tab_pointer.advance_marquee(now, revision, cycle);
         }
-        let allowed = self.tab_title_allowed().is_some();
-        self.state.tab_pointer.resolve_hover(allowed)
+        let compact = self.state.tab_pointer.compact();
+        let repo = &self.runtime.repository;
+        let revision = compact.then(|| repo.saved_search_revision().ok()).flatten();
+        let allowed = self.tab_title_allowed().is_some()
+            && (!compact || revision.is_some() && revision == repo.saved_search_revision().ok());
+        self.state.tab_pointer.resolve_hover(allowed, revision)
     }
 
     // Recheck the visible source before beginning motion. A step must

@@ -16,6 +16,10 @@ use crate::snapshot::SnapshotError;
 /// self-heal on the next step.
 #[derive(Debug, thiserror::Error)]
 pub enum AgentError {
+    /// The explicitly requested foreground wait budget ran out.
+    #[error("Timed out waiting for this run's background jobs.")]
+    JobWaitTimeout,
+
     /// The provider rejected the completion request or failed while streaming.
     #[error("provider error: {0}")]
     Provider(#[from] ProviderError),

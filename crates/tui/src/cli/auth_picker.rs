@@ -1,0 +1,396 @@
+//! Credential pickers share the wizard's stderr-only terminal guard. A result
+//! is an index into the caller's snapshot, never permission to update a store.
+use std::ops::ControlFlow;
+
+use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+use ratatui::{
+    layout::Rect,
+    style::{Modifier, Style},
+    text::Span,
+    widgets::{Block, Borders, Paragraph, Wrap},
+    Frame,
+};
+use zeroize::Zeroizing;
+
+use super::{wizard, CliError};
+use crate::tui::theme::Theme;
+
+#[cfg(test)]
+mod tests;
+
+const LIMIT: usize = 128;
+
+pub(super) struct Labels {
+    pub title: &'static str,
+    pub prompt: &'static str,
+    pub empty: &'static str,
+    pub invalid_number: &'static str,
+}
+
+pub(super) struct Choice<'a> {
+    pub name: &'a str,
+    pub hint: &'static str,
+    pub private: bool,
+}
+
+fn unsafe_char(c: char) -> bool {
+    crate::reference::lines::unsafe_character(c)
+        || matches!(c, '\u{00ad}' | '\u{2060}'..='\u{206f}' | '\u{fffd}')
+}
+
+fn visible(choice: &Choice<'_>) -> bool {
+    let name = choice.name;
+    !choice.private
+        && !name.is_empty()
+        && name.len() <= LIMIT
+        && name.trim() == name
+        && !name.chars().any(unsafe_char)
+        && !crate::tui::sensitive_line(name)
+}
+
+/// Preserve exact case first. A mixed-case request can only resolve to one
+/// name. Never collapse padded keys in a hand-edited credential store.
+pub(super) fn unique<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    requested: &str,
+) -> Result<Option<&'a str>, CliError> {
+    let mut exact = None;
+    let mut folded = None;
+    let mut ambiguous = false;
+    for name in names {
+        if !name.trim().eq_ignore_ascii_case(requested) {
+            continue;
+        }
+        if name == requested {
+            if exact.replace(name).is_some() {
+                return Err(ambiguous_name());
+            }
+        } else if name.trim() == requested {
+            return Err(ambiguous_name());
+        } else if name.trim() != name || folded.replace(name).is_some() {
+            ambiguous = true;
+        }
+    }
+    if exact.is_none() && ambiguous {
+        return Err(ambiguous_name());
+    }
+    Ok(exact.or(folded))
+}
+
+fn ambiguous_name() -> CliError {
+    CliError::Message("Ambiguous saved name. Use its exact spelling or check auth.toml.".into())
+}
+
+pub(super) fn choose(labels: Labels, choices: &[Choice<'_>]) -> Result<Option<usize>, CliError> {
+    if choices.len() > 4096 {
+        return Err(CliError::Message(
+            "Too many choices. Supply the exact name on the command line.".into(),
+        ));
+    }
+    let mut menu = Menu::new(labels, choices);
+    if menu.matches.is_empty() {
+        return Err(CliError::Message(
+            "No public names available to select. Supply the exact name on the command line."
+                .into(),
+        ));
+    }
+    wizard::screen::interact(&mut menu, draw, Menu::handle).map_err(|_| {
+        CliError::Message(
+            "Cannot open this picker. Supply the exact name on the command line.".into(),
+        )
+    })?
+}
+
+struct Menu<'a> {
+    labels: Labels,
+    choices: &'a [Choice<'a>],
+    matches: Vec<usize>,
+    query: Zeroizing<String>,
+    cursor: usize,
+    page: usize,
+    painted: Option<usize>,
+    moved: bool,
+    invalid: bool,
+    ambiguous: bool,
+    retry: bool,
+}
+
+impl<'a> Menu<'a> {
+    fn new(labels: Labels, choices: &'a [Choice<'a>]) -> Self {
+        let mut menu = Self {
+            labels,
+            choices,
+            matches: Vec::new(),
+            query: Zeroizing::new(String::new()),
+            cursor: 0,
+            page: 1,
+            painted: None,
+            moved: false,
+            invalid: false,
+            ambiguous: false,
+            retry: false,
+        };
+        menu.filter();
+        menu
+    }
+
+    fn number(&self) -> bool {
+        !self.query.is_empty() && self.query.bytes().all(|b| b.is_ascii_digit())
+    }
+
+    fn filter(&mut self) {
+        self.matches.clear();
+        self.cursor = 0;
+        self.retry = false;
+        self.moved = false;
+        self.ambiguous = false;
+        let numeric = self.number();
+        let number = self.query.parse::<usize>().ok();
+        let needle = Zeroizing::new(self.query.to_ascii_lowercase());
+        let mut exact = None;
+        let mut folded = None;
+        let mut count = 0;
+        for (index, choice) in self.choices.iter().enumerate() {
+            if !visible(choice) {
+                continue;
+            }
+            let name = choice.name;
+            if numeric {
+                if number != Some(index + 1) && name != self.query.as_str() {
+                    continue;
+                }
+            } else if !name.to_ascii_lowercase().contains(needle.as_str()) {
+                continue;
+            }
+            if name.eq_ignore_ascii_case(self.query.as_str()) {
+                folded = Some(self.matches.len());
+                count += 1;
+                if name == self.query.as_str() {
+                    exact = Some(self.matches.len());
+                }
+            }
+            self.matches.push(index);
+        }
+        self.cursor = exact.or(folded).unwrap_or(0);
+        // Partial matches must be chosen deliberately. A number colliding
+        // with a name must never silently target a different account.
+        self.ambiguous = !self.query.is_empty()
+            && self.matches.len() > 1
+            && (numeric || exact.is_none() && count != 1);
+    }
+
+    fn clear(&mut self) {
+        self.query = Zeroizing::new(String::new());
+        self.invalid = false;
+        self.filter();
+    }
+
+    fn handle(&mut self, event: Event) -> ControlFlow<Result<Option<usize>, CliError>> {
+        let painted = self.painted.take();
+        if let Event::Paste(text) = event {
+            // A pasted secret must never be echoed or select a provider.
+            drop(Zeroizing::new(text));
+            self.invalid = true;
+            return ControlFlow::Continue(());
+        }
+        let Event::Key(key) = event else {
+            return ControlFlow::Continue(());
+        };
+        if key.kind == KeyEventKind::Release {
+            return ControlFlow::Continue(());
+        }
+        let ctrl = key.modifiers == KeyModifiers::CONTROL;
+        if key.code == KeyCode::Esc
+            || ctrl && matches!(key.code, KeyCode::Char('c' | 'C' | 'd' | 'D'))
+        {
+            return ControlFlow::Break(Ok(None));
+        }
+        if ctrl && matches!(key.code, KeyCode::Char('u' | 'U')) {
+            self.clear();
+        } else if !(key.modifiers - KeyModifiers::SHIFT).is_empty() {
+            return ControlFlow::Continue(());
+        } else if self.invalid {
+            if key.code == KeyCode::Backspace {
+                self.clear();
+            }
+        } else if key.code == KeyCode::Enter
+            && key.kind == KeyEventKind::Press
+            && key.modifiers.is_empty()
+        {
+            if self.query.is_empty() && !self.moved {
+                return ControlFlow::Break(Ok(None));
+            }
+            if self.number() && self.matches.is_empty() {
+                return ControlFlow::Break(Err(CliError::Message(
+                    self.labels.invalid_number.into(),
+                )));
+            }
+            if let Some(index) = painted.filter(|i| Some(i) == self.matches.get(self.cursor)) {
+                if !self.ambiguous || self.moved {
+                    return ControlFlow::Break(Ok(Some(index)));
+                }
+            }
+            self.retry = true;
+        } else {
+            let end = self.matches.len().saturating_sub(1);
+            match key.code {
+                KeyCode::Home => self.cursor = 0,
+                KeyCode::End => self.cursor = end,
+                KeyCode::Down => {
+                    self.cursor = if self.cursor < end {
+                        self.cursor + 1
+                    } else {
+                        0
+                    }
+                }
+                KeyCode::Up => self.cursor = self.cursor.checked_sub(1).unwrap_or(end),
+                KeyCode::PageUp => self.cursor = self.cursor.saturating_sub(self.page),
+                KeyCode::PageDown => self.cursor = (self.cursor + self.page).min(end),
+                KeyCode::Backspace => {
+                    self.query.pop();
+                    self.filter();
+                    return ControlFlow::Continue(());
+                }
+                KeyCode::Char(c) => {
+                    if unsafe_char(c) || self.query.len() + c.len_utf8() > LIMIT {
+                        self.invalid = true;
+                    } else {
+                        self.query.push(c);
+                        self.filter();
+                    }
+                    return ControlFlow::Continue(());
+                }
+                _ => return ControlFlow::Continue(()),
+            }
+            self.retry = false;
+            self.moved = true;
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+fn split_row(text: &str, width: usize) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for (i, c) in text.char_indices() {
+        if Span::raw(&text[start..i + c.len_utf8()]).width() > width {
+            lines.push(&text[start..i]);
+            start = i;
+        }
+    }
+    lines.push(&text[start..]);
+    lines
+}
+
+fn draw(frame: &mut Frame, menu: &mut Menu<'_>, mono: bool) {
+    menu.painted = None;
+    let screen = frame.area();
+    if screen.width < 34 || screen.height < 8 {
+        frame.render_widget(
+            Paragraph::new("Enlarge to 34 × 8. Esc cancels.").wrap(Wrap { trim: true }),
+            screen,
+        );
+        return;
+    }
+    let theme = Theme::default();
+    let (base, muted, selected) = if mono {
+        let plain = Style::default();
+        (plain, plain, plain.add_modifier(Modifier::REVERSED))
+    } else {
+        let base = theme.base();
+        (
+            base,
+            theme.muted_style(),
+            base.bg(theme.selection_bg).add_modifier(Modifier::BOLD),
+        )
+    };
+    let width = screen.width.min(104);
+    let height = screen.height.min(20);
+    let panel = Rect::new(
+        (screen.width - width) / 2,
+        (screen.height - height) / 2,
+        width,
+        height,
+    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .style(base)
+        .title(menu.labels.title);
+    let area = block.inner(panel);
+    frame.render_widget(block, panel);
+    let line = |index| Rect::new(area.x, area.y + index, area.width, 1);
+    let capacity = usize::from(area.height - 3);
+    let size = menu.matches.len();
+    let status = if menu.invalid {
+        "Filter rejected. Backspace resets".to_owned()
+    } else if size == 0 {
+        menu.labels.empty.to_owned()
+    } else if menu.ambiguous && !menu.moved {
+        "Ambiguous. Use arrows to choose".to_owned()
+    } else if menu.query.is_empty() {
+        format!("{} / {size}    Type to filter", menu.cursor + 1)
+    } else {
+        // Only show text matched against a public name or its row number.
+        format!(
+            "{} / {size}    Filter  {}",
+            menu.cursor + 1,
+            menu.query.as_str()
+        )
+    };
+    frame.render_widget(
+        Paragraph::new(status).style(base.add_modifier(Modifier::BOLD)),
+        line(0),
+    );
+
+    let text = |index: usize, active: bool| {
+        let marker = if active { ">" } else { " " };
+        let choice = &menu.choices[index];
+        format!("{marker} {:>3}. {}{}", index + 1, choice.name, choice.hint)
+    };
+    if let Some(&index) = menu.matches.get(menu.cursor) {
+        let selected_text = text(index, true);
+        let selected_lines = split_row(&selected_text, usize::from(area.width));
+        menu.page = capacity
+            .saturating_sub(selected_lines.len())
+            .saturating_add(1);
+        let start = menu
+            .cursor
+            .saturating_sub(menu.page / 2)
+            .min(size.saturating_sub(menu.page));
+        let mut y = 1;
+        for (i, &row) in menu.matches.iter().enumerate().skip(start).take(menu.page) {
+            if i == menu.cursor {
+                for content in selected_lines.iter().take(capacity) {
+                    frame.render_widget(Paragraph::new(*content).style(selected), line(y));
+                    y += 1;
+                }
+                if selected_lines.len() <= capacity && !menu.invalid {
+                    menu.painted = Some(index);
+                }
+            } else {
+                frame.render_widget(Paragraph::new(text(row, false)).style(base), line(y));
+                y += 1;
+            }
+        }
+    }
+    let prompt = if menu.invalid {
+        "Ctrl+U clears the filter"
+    } else if menu.retry && size == 0 {
+        "Try another search"
+    } else if size != 0 && menu.painted.is_none() {
+        "Enlarge to see the full name"
+    } else {
+        menu.labels.prompt
+    };
+    frame.render_widget(Paragraph::new(prompt).style(base), line(area.height - 2));
+    let help = if menu.query.is_empty() && !menu.moved {
+        if area.width >= 54 {
+            "↑↓ Move   Enter after moving   Blank or Esc cancels"
+        } else {
+            "↑↓ Move   Blank or Esc cancels"
+        }
+    } else {
+        "Enter Choose   ↑↓ Move   Esc Cancel"
+    };
+    frame.render_widget(Paragraph::new(help).style(muted), line(area.height - 1));
+}

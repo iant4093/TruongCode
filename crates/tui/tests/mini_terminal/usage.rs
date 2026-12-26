@@ -1,0 +1,191 @@
+use super::*;
+use opencode_core::MessagePart;
+use ratatui::text::Span;
+
+const MODEL: &str = "demo/the-coding-model-with-a-long-label";
+
+fn seed(paths: &ConfigPaths) {
+    let db = SqliteRepository::open(database_path(paths)).unwrap();
+    let row = db
+        .create_session(
+            &NewSession::new(normalize_path(&paths.workspace_root), "test")
+                .with_title("PRIVATE_TITLE"),
+        )
+        .unwrap();
+    let time = 946_684_800_000;
+    for (model, tool, price) in [
+        (MODEL, "read", 0.125),
+        ("BAD\x1b]2;DO_NOT_PRINT\x07", "evil\u{202e}hidden", 0.01),
+    ] {
+        db.append_message(&Message::new(
+            row.id,
+            Role::Assistant,
+            vec![
+                MessagePart::text("PRIVATE_REPLY"),
+                MessagePart::step_meta(model, u32::MAX, 30, 20, 4, price),
+                MessagePart::tool_call(tool, tool, serde_json::json!({"q":"PRIVATE_QUERY"})),
+            ],
+            time,
+        ))
+        .unwrap();
+        db.append_message(&Message::new(
+            row.id,
+            Role::Tool,
+            vec![MessagePart::tool_result(
+                tool,
+                tool,
+                "PRIVATE_RESULT",
+                false,
+                false,
+            )],
+            time,
+        ))
+        .unwrap();
+    }
+}
+
+fn run(root: &Path, paths: &ConfigPaths, columns: u16, args: &[&str], status: i32) -> String {
+    let cmd = export_command(root, &paths.workspace_root, args);
+    let mut term = Pty::attach_at_width(cmd, false, columns);
+    wait_for_export_exit(&mut term, status);
+    let text = String::from_utf8(term.bytes.clone())
+        .unwrap()
+        .replace("\r\n", "\n");
+    assert!(!text
+        .chars()
+        .any(|ch| (ch.is_control() && ch != '\n') || ch == '\u{202e}'));
+    for hidden in ["PRIVATE_", "DO_NOT_PRINT", "hidden"] {
+        assert!(!text.contains(hidden), "{text}");
+    }
+    text
+}
+
+fn assert_fits(text: &str, width: u16) {
+    for line in text.lines() {
+        assert!(
+            Span::raw(line).width() <= usize::from(width),
+            "{width} columns, got {line:?}"
+        );
+    }
+}
+
+#[test]
+fn stats_breakdowns_stack_metrics_only_when_they_cross_the_terminal_edge() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    seed(&paths);
+    for flag in ["--full", "--models", "--tools", "--cost"] {
+        let args = ["stats", "--year", "2000", flag];
+        let wide = run(root.path(), &paths, 120, &args, 0);
+        let narrow = run(root.path(), &paths, 60, &args, 0);
+        assert_fits(&wide, 120);
+        assert_fits(&narrow, 60);
+        for shown in [&wide, &narrow] {
+            assert!(shown.contains("[other]"));
+            assert!(shown.contains("8589934590 input"));
+            assert!(shown.contains("Recorded cost · $0.135000"));
+            assert_eq!(shown.contains("Models · showing 2 of 2"), flag != "--tools");
+            assert_eq!(
+                shown.contains("Tools · showing 2 of 2"),
+                matches!(flag, "--tools" | "--full")
+            );
+            assert_eq!(
+                shown.contains("4294967295 in"),
+                matches!(flag, "--models" | "--full")
+            );
+            assert_eq!(
+                shown.contains("$0.125000"),
+                matches!(flag, "--cost" | "--full")
+            );
+            assert_eq!(shown.contains(MODEL), flag != "--tools");
+        }
+        if matches!(flag, "--full" | "--models") {
+            assert!(
+                wide.contains(&format!("  {MODEL} · 1 steps · 4294967295 in")),
+                "{wide}"
+            );
+            assert!(
+                narrow.contains(&format!("  {MODEL} · 1 steps\n    4294967295 in")),
+                "{narrow}"
+            );
+        }
+        if matches!(flag, "--full" | "--tools") {
+            assert!(
+                narrow.contains("  read · 1\n    1 succeeded · 0 failed · 0 unfinished"),
+                "{narrow}"
+            );
+            assert!(wide
+                .contains("  read · 1 · 1 succeeded · 0 failed · 0 unfinished · 100.0% success"));
+        }
+    }
+}
+
+#[test]
+fn stats_targets_calendar_and_unknown_geometry_stay_readable_and_json_is_unwrapped() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    seed(&paths);
+    let args = [
+        "stats",
+        "--since",
+        "2000-01-01",
+        "--until",
+        "2000-12-31",
+        "--token-target",
+        "9999999999",
+        "--cost-target",
+        "0.135",
+    ];
+    for width in [0, 14, 50, 60, 120] {
+        let text = run(root.path(), &paths, width, &args, 0);
+        assert_fits(&text, if width == 0 { 80 } else { width });
+        if width == 50 {
+            assert!(text.contains("Replies by day · last 46 weeks"));
+            assert!(text.contains("9999999999"));
+            assert!(text.contains("$0.135000"));
+        }
+    }
+    let json_args = ["stats", "--year", "2000", "--full", "--json"];
+    let json = run(root.path(), &paths, 50, &json_args, 0);
+    let piped = export_command(root.path(), &paths.workspace_root, &json_args)
+        .output()
+        .unwrap();
+    assert!(piped.status.success());
+    assert_eq!(json.as_bytes(), piped.stdout);
+    assert_eq!(json.lines().count(), 1);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&json).unwrap()["tool_calls"],
+        2
+    );
+    let error = run(
+        root.path(),
+        &paths,
+        60,
+        &["stats", "--since", "2000-02-30", "--full"],
+        1,
+    );
+    assert!(!error.contains("Usage ·"));
+    assert!(
+        error.contains("date") || error.contains("--since"),
+        "{error}"
+    );
+}
+
+#[test]
+fn narrow_stats_identify_empty_tools_without_implying_missing_results() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = export_workspace(root.path());
+    for columns in [12, 20, 60] {
+        let text = run(
+            root.path(),
+            &paths,
+            columns,
+            &["stats", "--tools", "--year", "2000"],
+            0,
+        );
+        assert_fits(&text, columns);
+        let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(words.contains("No tool calls recorded."));
+        assert!(!words.contains("unavailable") && !words.contains("incomplete"));
+    }
+}

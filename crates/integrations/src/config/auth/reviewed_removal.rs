@@ -6,6 +6,58 @@ fn snapshot(store: &AuthStore) -> AuthRevision {
 }
 
 #[test]
+fn profile_presence_uses_exact_names_and_rejects_blank_active_or_inactive_keys() {
+    let mut account = super::AuthProvider::new("  ");
+    account
+        .inactive_profiles
+        .insert("Blank".into(), " \t".into());
+    account
+        .inactive_profiles
+        .insert("Team".into(), "synthetic-local".into());
+    let before = account.revision();
+    assert!(account.has_profile_key("Team"));
+    for name in ["team", "Blank", "default", "other"] {
+        assert!(!account.has_profile_key(name));
+    }
+    assert_eq!(account.revision(), before);
+    account.api_key = "synthetic-active".into();
+    assert!(account.has_profile_key("default"));
+    assert!(!format!("{account:?}").contains("synthetic-"));
+}
+
+#[test]
+fn reviewed_named_login_respects_additions_rotation_and_unrelated_writers() {
+    let root = tempdir().unwrap();
+    let store = AuthStore::new(root.path().join("auth.toml"));
+    let peer = AuthStore::new(store.path());
+    peer.save_profile("local", "one", "sample-one").unwrap();
+    let review = snapshot(&store);
+    for expected in [None, Some(&review)] {
+        if expected.is_some() {
+            peer.save_profile("local", "one", "sample-rotated").unwrap();
+        }
+        let disk = std::fs::read(store.path()).unwrap();
+        let error = store
+            .save_profile_if_current(" local ", "one", "sample-late", expected)
+            .unwrap_err();
+        assert!(error.to_string().contains("changed. Review it again."));
+        assert!(!error.to_string().contains("sample-"));
+        assert!(std::fs::read(store.path()).unwrap() == disk);
+    }
+    let review = snapshot(&store);
+    peer.save_profile_if_current("other", "team", "sample-other", None)
+        .unwrap();
+    store
+        .save_profile_if_current("local", "two", "sample-new", Some(&review))
+        .unwrap();
+    let saved = store.load().unwrap();
+    assert_eq!(saved.providers["local"].profile_names(), ["two", "one"]);
+    assert_eq!(saved.providers["other"].active_profile(), "team");
+    store.switch_profile("local", "one").unwrap();
+    assert!(store.stored_api_key("local").unwrap().as_deref() == Some("sample-rotated"));
+}
+
+#[test]
 fn stale_removals_and_switches_preserve_added_profiles_and_rotated_keys() {
     let root = tempdir().unwrap();
     let store = AuthStore::new(root.path().join("auth.toml"));

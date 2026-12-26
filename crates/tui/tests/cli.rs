@@ -558,6 +558,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             mode: Some(CliMode::Plan),
             agent: None,
             max_steps: None,
+            wait_for_jobs: None,
             yes: true,
             format: None,
             thinking: false,
@@ -589,6 +590,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             mode: None,
             agent: None,
             max_steps: None,
+            wait_for_jobs: None,
             yes: false,
             format: None,
             thinking: false,
@@ -629,6 +631,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             mode: None,
             agent: Some("coach".to_owned()),
             max_steps: None,
+            wait_for_jobs: None,
             yes: false,
             format: None,
             thinking: false,
@@ -659,6 +662,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             mode: None,
             agent: None,
             max_steps: None,
+            wait_for_jobs: None,
             yes: false,
             format: None,
             thinking: false,
@@ -699,6 +703,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
             mode: Some(CliMode::Build),
             agent: None,
             max_steps: None,
+            wait_for_jobs: None,
             yes: false,
             format: None,
             thinking: false,
@@ -794,6 +799,7 @@ fn clap_parses_every_subcommand_and_run_flags() {
         auth_list.command,
         Some(CliCommand::Auth(AuthArgs {
             command: AuthCommand::List(AuthListArgs {
+                connected: false,
                 json: true,
                 format: None
             })
@@ -4854,6 +4860,49 @@ async fn run_format_and_thinking_keep_parent_and_child_output_separate() {
     assert_eq!(server.request_count(), 9);
     assert_eq!(server.remaining_turns(), 0);
     server.shutdown().await;
+}
+
+#[test]
+fn run_wait_for_jobs_is_optional_bounded_and_does_not_swallow_a_prompt() {
+    for (option, expected) in [
+        ("--wait-for-jobs", 300),
+        ("--wait-for-jobs=1", 1),
+        ("--wait-for-jobs=86400", 86400),
+    ] {
+        let cli = Cli::try_parse_from([
+            "opencode-rs",
+            "run",
+            option,
+            "42",
+            "rows",
+            "--max-steps",
+            "3",
+        ])
+        .unwrap();
+        let Some(CliCommand::Run(args)) = cli.command else {
+            panic!("expected run")
+        };
+        assert_eq!(args.wait_for_jobs, Some(expected));
+        assert_eq!(args.max_steps.map(|count| count.get()), Some(3));
+        assert_eq!(args.prompt, ["42", "rows"]);
+    }
+    for invalid in ["", "0", "-1", "1.5", "86401", "4294967296", "none"] {
+        assert!(Cli::try_parse_from([
+            "opencode-rs",
+            "run",
+            &format!("--wait-for-jobs={invalid}"),
+            "inspect"
+        ])
+        .is_err());
+    }
+    assert!(Cli::try_parse_from([
+        "opencode-rs",
+        "run",
+        "--wait-for-jobs",
+        "--wait-for-jobs=2",
+        "inspect"
+    ])
+    .is_err());
 }
 
 #[test]

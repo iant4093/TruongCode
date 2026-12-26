@@ -314,6 +314,15 @@ impl Keymap {
             .is_some_and(Action::editor)
     }
 
+    /// A local filter may reuse an explicit editing binding, but may
+    /// never dispatch an action against the draft underneath the modal.
+    pub(super) fn editor_binding(&self, key: KeyEvent) -> Option<Action> {
+        use crossterm::event::KeyEventKind::{Press, Repeat};
+        self.bound(Stroke::pressed(key, false)).filter(|action| {
+            action.editor() && (key.kind == Press || key.kind == Repeat && action.repeatable())
+        })
+    }
+
     pub(super) fn is_leader(&self, view: TranscriptDisplay, key: KeyEvent) -> bool {
         let stroke = Stroke::pressed(key, false);
         match self.bound(stroke) {

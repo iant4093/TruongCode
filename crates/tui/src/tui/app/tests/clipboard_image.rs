@@ -736,3 +736,31 @@ async fn newlines_and_leader_keys_cannot_activate_a_pasted_command() {
     }
     assert!(provider.turn_requests().is_empty());
 }
+
+#[tokio::test]
+async fn native_colored_text_uses_the_same_private_value_and_command_checks_after_decoding() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.secret_store
+        .set(
+            &host.runtime.workspace_root,
+            "PASTE_TEST",
+            "NOLEAK-2345",
+            EnvSecretScope::Project,
+        )
+        .unwrap();
+    for (draft, label, after) in [
+        ("", "/new", ""),
+        ("NOLEAK-", "2345", "NOLEAK-"),
+        ("short ", "red paste", "short red paste"),
+    ] {
+        host.state.composer.set_text(draft);
+        let msg = requested(&mut host, Paste::Styled(Zeroizing::new(label.into()))).await;
+        host.handle_background(msg).await;
+        assert_eq!(host.state.composer.text(), after);
+        assert!(!reveal(&mut host).contains("NOLEAK-2345"));
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

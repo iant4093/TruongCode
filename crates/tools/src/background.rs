@@ -202,12 +202,13 @@ pub(crate) fn pipe_command(
 pub(crate) async fn spawn_background(
     command: &ShellCommand<'_>,
     workdir: &Path,
-    workspace_root: &Path,
-    session_id: Uuid,
+    ctx: &ToolContext,
     timeout_ms: Option<u64>,
     log_root: Option<&Path>,
     secrets: ShellSecrets<'_>,
 ) -> Result<(Arc<ShellEntry>, ToolOutput, CancellationToken), ToolError> {
+    let session_id = ctx.session_id;
+    let workspace_root = &ctx.workspace_root;
     let ShellSecrets { env, redactor } = secrets;
     let registry = BackgroundShells::global();
     registry
@@ -247,7 +248,8 @@ pub(crate) async fn spawn_background(
             redactor.redact(command.original),
             pid,
         )
-        .with_workdir(workdir),
+        .with_workdir(workdir)
+        .with_origin(ctx.message_id),
     );
     // T107: snapshot the redactor on the entry (tail, notices) before any
     // output can arrive. The same snapshot feeds the full-log stream below.

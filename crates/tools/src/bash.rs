@@ -471,8 +471,7 @@ impl Tool for BashTool {
             let (entry, spawned, exited) = crate::background::spawn_background(
                 &command,
                 &workdir,
-                &ctx.workspace_root,
-                ctx.session_id,
+                ctx,
                 background_timeout,
                 self.background_log_root(),
                 crate::background::ShellSecrets {

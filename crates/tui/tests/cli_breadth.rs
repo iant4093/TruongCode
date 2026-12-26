@@ -2511,6 +2511,25 @@ async fn inventory_pipe_exit_preserves_configuration_errors_and_warnings() {
 }
 
 #[tokio::test]
+async fn opencode_startup_failure_preserves_exit_one_after_a_closed_pipe() {
+    let env = CliEnv::new();
+    let result = output_without_reader(
+        &env,
+        &[
+            "run",
+            "--format=opencode",
+            "-f",
+            "private-missing.txt",
+            "review",
+        ],
+    )
+    .await;
+    assert_eq!(result.status.code(), Some(1));
+    assert!(result.stderr.is_empty());
+    assert!(!env.db_path().exists());
+}
+
+#[tokio::test]
 async fn session_listing_still_reports_storage_errors_to_a_pipeline() {
     let env = CliEnv::new();
     std::fs::create_dir_all(env.db_path()).unwrap();

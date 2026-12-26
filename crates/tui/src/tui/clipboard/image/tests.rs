@@ -362,3 +362,25 @@ async fn text_only_models_can_receive_text_while_image_only_actions_refuse_it() 
         Some(TIMEOUT_MESSAGE)
     );
 }
+
+#[test]
+fn only_complete_color_spans_survive_native_clipboard_validation_as_plain_text() {
+    let styled = "\x1b[31mred\x1b[0m and \u{9b}38:2::1:2:3m青\u{9b}m";
+    let wide = styled
+        .encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<_>>();
+    for item in [utf8(styled.as_bytes().to_vec()), utf16(wide)] {
+        assert!(matches!(item,Ok(Source::Styled(text)) if text.as_str()=="red and 青"));
+    }
+    for unsafe_text in [
+        "\x1b[0m \x1b]52;c;hidden\x07",
+        "\x1b[31m\u{9b}?",
+        "\x1b[1m\u{202e}x",
+        "\x1b[0m\0",
+    ] {
+        assert_eq!(text_source(unsafe_text).err(), Some(BAD_TEXT));
+    }
+    assert_eq!(text_source("\x1b[1m\x1b[0m").err(), Some(NO_PASTE));
+}

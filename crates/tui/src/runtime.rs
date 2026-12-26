@@ -343,6 +343,8 @@ pub struct RuntimeOptions {
     // Reserved for a single fresh headless run. Never inherit this from
     // project configuration, interactive hosts or shared runtime settings.
     pub(crate) ephemeral: bool,
+    // Only the foreground run command streams every event to a pipe.
+    pub(crate) headless_output: bool,
     /// Workspace root the runtime operates in. Canonicalized by the builder.
     pub workspace_root: PathBuf,
     /// Agent mode for new sessions (default [`AgentMode::Build`]).
@@ -388,6 +390,7 @@ impl RuntimeOptions {
     pub fn new(workspace_root: impl Into<PathBuf>) -> Self {
         Self {
             ephemeral: false,
+            headless_output: false,
             workspace_root: workspace_root.into(),
             mode: AgentMode::Build,
             model: None,
@@ -717,8 +720,8 @@ impl RuntimeDecisions {
         rules: Vec<PermissionRule>,
         mode: PermissionMode,
         temporary: Option<&ephemeral::Session>,
+        events: EventBus,
     ) -> Result<Self, RuntimeError> {
-        let events = EventBus::new(EventBus::DEFAULT_CAPACITY);
         let permission_tracker = PermissionTracker::new();
         let engine = PermissionEngine::new(events.clone(), rules, mode)?;
         let engine = if let Some(scope) = temporary {
@@ -785,6 +788,7 @@ impl Runtime {
             self.permission_engine.rules(),
             self.permission_engine.mode(),
             None,
+            EventBus::default(),
         )?;
         Ok(Self {
             temporary: None,
@@ -974,6 +978,13 @@ impl Runtime {
             rules,
             options.permission_mode,
             temporary.as_ref(),
+            if options.headless_output {
+                // A single step publishes all starts, then all saved receipts,
+                // in call order. Leave equal headroom for adjacent events.
+                EventBus::new(4 * opencode_core::agent::MAX_TOOL_CALLS_PER_STEP)
+            } else {
+                EventBus::default()
+            },
         )?;
 
         // --- system prompt: model-optimized prompt + skills + background shells

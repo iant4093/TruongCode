@@ -1438,3 +1438,82 @@ fn stats_never_rebuilds_missing_sidecars_or_reports_stale_totals() {
         }
     }
 }
+
+#[test]
+fn redirected_stats_keep_the_original_full_width_detail_rows() {
+    let lab = Lab::new();
+    lab.seed();
+    let output = lab.run(&["--full", "--year", "2000"]);
+    assert!(output.status.success() && output.stderr.is_empty());
+    let expected = concat!(
+        "Usage · current workspace · 2000-01-01 to 2000-12-31 UTC\n",
+        "Sessions 1 · Subagents 0 · Active days 1\n",
+        "Primary prompts 0 · Reply days 1 · Best streak 1 day\n",
+        "User messages 0 · Assistant messages 1 · Steps 1 · Tool calls 1\n",
+        "Tool outcomes · 1 succeeded · 0 failed · 0 unfinished · 100.0% success\n",
+        "Tokens · 4294967295 input · 30 output · 20 cache read · 4 cache write\n",
+        "Recorded cost · $0.125000\n",
+        "\nModels · showing 1 of 1\n",
+        "  historic · 1 steps · 4294967295 in · 30 out · 20 cache read · 4 cache write · $0.125000\n",
+        "\nTools · showing 1 of 1\n",
+        "  bash · 1 · 1 succeeded · 0 failed · 0 unfinished · 100.0% success\n",
+    );
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+}
+
+#[test]
+fn stats_tool_notices_distinguish_empty_history_from_unfinished_calls() {
+    let lab = Lab::new();
+    let report = |args: &[&str]| {
+        let output = lab.run(args);
+        assert!(output.status.success() && output.stderr.is_empty());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for flag in ["--tools", "--full"] {
+        let text = report(&[flag, "--year", "2000"]);
+        assert!(text.contains("No tool calls recorded."));
+        assert!(!text.contains("unavailable"));
+    }
+    assert!(!report(&["--cost", "--year", "2000"]).contains("No tool calls"));
+    let empty = lab.json(&["--tools", "--year", "2000"]);
+    assert_eq!(empty["tool_calls"], 0);
+    assert_eq!(empty["tools"], json!([]));
+    assert_eq!(empty, lab.json(&["--year", "2000"]));
+
+    lab.seed();
+    let db = SqliteRepository::open(database_path(&lab.paths)).unwrap();
+    let row = db
+        .create_session(&NewSession::new(
+            normalize_path(&lab.paths.workspace_root),
+            "test",
+        ))
+        .unwrap();
+    db.append_message(&Message::new(
+        row.id,
+        Role::Assistant,
+        vec![
+            MessagePart::step_meta("premium", 1, 2, 3, 4, 0.75),
+            MessagePart::tool_call(
+                "private-id",
+                "https://PRIVATE_TOOL",
+                json!({"text":"PRIVATE_ARGUMENT"}),
+            ),
+        ],
+        946_684_800_000,
+    ))
+    .unwrap();
+    drop(db);
+    let args = ["--cost", "--tools", "--year", "2000", "--limit", "1"];
+    let text = report(&args);
+    assert!(text.contains("Models · showing 1 of 2\n  premium · 1 steps · $0.750000"));
+    assert!(text.contains("Tools · showing 1 of 2"));
+    assert!(!text.contains("unavailable") && !text.contains("incomplete"));
+    let full = report(&["--tools", "--year", "2000"]);
+    assert!(full.contains("  [other] · 1 · 1 unfinished"));
+    let json = lab.json(&args);
+    assert_eq!(json["tools"].as_array().unwrap().len(), 2);
+    assert_eq!(json["tool_outcomes"]["by_tool"]["[other]"]["unfinished"], 1);
+    for shown in [full, text, json.to_string()] {
+        assert!(!shown.contains("PRIVATE_"));
+    }
+}

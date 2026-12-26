@@ -695,6 +695,43 @@ impl Delegation {
         Ok(())
     }
 
+    /// Only direct, live jobs already joined by this specific report.
+    /// User-supplied thread names and prompts must not enter telemetry.
+    pub(super) fn waiting(
+        &self,
+        parent: Uuid,
+        workspace: &std::path::Path,
+        report: Report,
+    ) -> Vec<Uuid> {
+        let launches = self.launches(parent, workspace);
+        let guard = self.lock();
+        let Some(turn) = guard
+            .as_ref()
+            .filter(|t| t.parent == parent && t.workspace == workspace)
+        else {
+            return Vec::new();
+        };
+        let mut ids = launches
+            .into_iter()
+            .filter_map(|(child, message, call)| {
+                turn.jobs
+                    .values()
+                    .any(|job| {
+                        job.session_id() == Some(child)
+                            && job
+                                .origin
+                                .as_ref()
+                                .is_some_and(|(m, c)| *m == message && c == &call)
+                            && (!matches!(report, Report::Deferred) || job.deferred)
+                            && job.completion().is_none()
+                    })
+                    .then_some(child)
+            })
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids
+    }
+
     /// Return unclaimed findings without waiting on a slow sibling when
     /// the parent still has time to act. Readiness never consumes a result.
     pub(super) async fn finish_pending(

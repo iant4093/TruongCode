@@ -6,12 +6,14 @@ use std::fmt;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use opencode_integrations::config::validate_command_name_format;
 use opencode_storage::review::ReviewSource;
+use ratatui::{style::Style, text::Span};
 use uuid::Uuid;
 
 use super::{
     completions::{fuzzy_match, BuiltinCommand as Builtin, SlashCommandKind},
     display::Setting,
     input::TranscriptMotion,
+    keymap::Action as Edit,
     queue::QueueAction,
     state::{AppState, Effect, Overlay, RelativeSession, TabAction},
     terminal_commands::{Control, Request as TerminalRequest},
@@ -497,6 +499,8 @@ pub struct Palette {
     session: Uuid,
     stash: super::state::stash::Stamp,
     pub(super) query: String,
+    // UTF-8 offset at a grapheme boundary, independent of the draft.
+    caret: usize,
     pub(super) rows: Vec<Row>,
     pub(super) selected: usize,
     pub(super) page: usize,
@@ -510,6 +514,46 @@ impl fmt::Debug for Palette {
         f.debug_struct("Palette")
             .field("rows", &self.rows.len())
             .finish_non_exhaustive()
+    }
+}
+
+impl Palette {
+    pub(super) fn query_sides(&self) -> (&str, &str) {
+        self.query.split_at(self.caret)
+    }
+
+    // Inserting or erasing text can join the clusters on either side.
+    // Segment the complete bounded field, including after each mutation.
+    fn boundary(&self, at: usize, forward: bool) -> usize {
+        let mut start = 0;
+        for cluster in Span::raw(&self.query).styled_graphemes(Style::new()) {
+            let end = start + cluster.symbol.len();
+            if at < end {
+                return if forward && at > start { end } else { start };
+            }
+            start = end;
+        }
+        self.query.len()
+    }
+
+    fn adjacent(&self, forward: bool) -> usize {
+        let byte = if forward {
+            self.caret + 1
+        } else {
+            self.caret.saturating_sub(1)
+        };
+        self.boundary(byte, forward)
+    }
+
+    fn erase(&mut self, forward: bool) -> bool {
+        let next = self.adjacent(forward);
+        if next == self.caret {
+            return false;
+        }
+        let start = self.caret.min(next);
+        self.query.replace_range(start..self.caret.max(next), "");
+        self.caret = self.boundary(start, true);
+        true
     }
 }
 
@@ -543,6 +587,7 @@ impl AppState {
             session,
             stash: self.stash_stamp(),
             query: String::new(),
+            caret: 0,
             rows: Vec::new(),
             selected: 0,
             page: 8,
@@ -846,9 +891,10 @@ impl AppState {
                 menu.invalid = true;
                 return;
             }
-            menu.query.push_str(text);
-        } else {
-            menu.query.pop();
+            menu.query.insert_str(menu.caret, text);
+            menu.caret = menu.boundary(menu.caret + text.len(), true);
+        } else if !menu.erase(false) {
+            return;
         }
         self.filter_palette();
     }
@@ -874,7 +920,29 @@ impl AppState {
         }
     }
 
+    fn palette_binding(&self, key: KeyEvent) -> Option<Edit> {
+        if !self.keymap.unassigned(key) {
+            return self.keymap.editor_binding(key);
+        }
+        use KeyCode::*;
+        use KeyModifiers as Mods;
+        match (key.code, key.modifiers) {
+            (Home, Mods::NONE) | (Char('a' | 'A'), Mods::CONTROL | Mods::ALT) => {
+                Some(Edit::LineStart)
+            }
+            (End, Mods::NONE) | (Char('e' | 'E'), Mods::CONTROL | Mods::ALT) => Some(Edit::LineEnd),
+            (Left, Mods::NONE) => Some(Edit::MoveLeft),
+            (Right, Mods::NONE) => Some(Edit::MoveRight),
+            (Backspace, Mods::NONE | Mods::SHIFT) => Some(Edit::Backspace),
+            (Delete, Mods::NONE | Mods::SHIFT) | (Char('d' | 'D'), Mods::CONTROL) => {
+                Some(Edit::Delete)
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn handle_palette_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let binding = self.palette_binding(key);
         let Overlay::Palette(menu) = &mut self.overlay else {
             return Vec::new();
         };
@@ -890,22 +958,52 @@ impl AppState {
         }
         if ctrl && matches!(key.code, KeyCode::Char('u' | 'U')) {
             menu.query.clear();
+            menu.caret = 0;
             self.filter_palette();
             return Vec::new();
         }
+        // Movement never refilters, changes the highlighted command or
+        // clears a rejected paste. Empty searches keep Home/End paging.
+        if !menu.query.is_empty() {
+            match binding {
+                Some(Edit::LineStart | Edit::VisualStart | Edit::BufferStart) => menu.caret = 0,
+                Some(Edit::LineEnd | Edit::VisualEnd | Edit::BufferEnd) => {
+                    menu.caret = menu.query.len()
+                }
+                Some(Edit::MoveLeft | Edit::MoveRight) => {
+                    menu.caret = menu.adjacent(binding == Some(Edit::MoveRight))
+                }
+                Some(Edit::Backspace) => self.edit_palette_query(None),
+                Some(Edit::Delete) => {
+                    if menu.erase(true) {
+                        self.filter_palette();
+                    }
+                }
+                _ => return self.palette_results_key(key),
+            }
+            return Vec::new();
+        }
+        self.palette_results_key(key)
+    }
+
+    fn palette_results_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let Overlay::Palette(menu) = &mut self.overlay else {
+            return Vec::new();
+        };
+        let plain = key.modifiers.is_empty();
+        let press = key.kind == KeyEventKind::Press;
         if plain {
             let last = menu.rows.len().saturating_sub(1);
             match key.code {
                 KeyCode::Up => self.move_overlay_selection(-1),
                 KeyCode::Down | KeyCode::Tab => self.move_overlay_selection(1),
-                KeyCode::Home => menu.selected = 0,
-                KeyCode::End => menu.selected = last,
+                KeyCode::Home if menu.query.is_empty() => menu.selected = 0,
+                KeyCode::End if menu.query.is_empty() => menu.selected = last,
                 KeyCode::PageUp => menu.selected = menu.selected.saturating_sub(menu.page),
                 KeyCode::PageDown => {
                     menu.selected = menu.selected.saturating_add(menu.page).min(last)
                 }
                 KeyCode::Enter if press => return self.accept_palette(),
-                KeyCode::Backspace => self.edit_palette_query(None),
                 KeyCode::Char(c) if !c.is_control() => {
                     self.edit_palette_query(Some(&c.to_string()))
                 }

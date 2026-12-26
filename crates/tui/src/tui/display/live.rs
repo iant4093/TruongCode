@@ -18,7 +18,7 @@ impl Setting {
         match self {
             Mouse | CopySelection | NewChatLocation | RememberTabs | Title | TerminalStatus
             | DesktopAlerts | FileContext | MiniReplay | MiniReplies | Bell | ImagePreviews
-            | SessionImages => false,
+            | SessionImages | CompactTabPreview => false,
             Verbosity | Scrollbar | Exploration | Summaries | Thinking | Tools | Markdown
             | Diffs | OnSend | Animations | Hints | Tabs | OutputRate | FoldPrompts | Speed
             | Acceleration | Leader | ExtraLeader | LeaderDigits | AltArrows | TabLayout
@@ -210,6 +210,7 @@ mod tests {
         state.viewport_entry = Some(4);
         let latest = TranscriptDisplay {
             vertical_tabs: true,
+            compact_tab_preview: true,
             leader_ms: 750,
             f11_leader: true,
             mouse_capture: true,

@@ -26,6 +26,7 @@ impl Lab {
         let result = Command::new(env!("CARGO_BIN_EXE_opencode-rs"))
             .args(["mcp", "add"])
             .args(args)
+            .env_clear()
             .env("XDG_CONFIG_HOME", root.join("cfg"))
             .env("APPDATA", root.join("cfg"))
             .env("XDG_DATA_HOME", root.join("data"))
@@ -46,6 +47,189 @@ impl Lab {
             assert!(result.stdout.is_empty());
         }
     }
+}
+
+#[test]
+fn replacing_an_exact_global_server_discards_old_configuration_without_touching_neighbors() {
+    let lab = Lab::new();
+    let project = "[mcp.servers.local]\ncommand='never run'\n";
+    fs::write(&lab.paths.project_config, project).unwrap();
+    let replace = [
+        "local",
+        "--global",
+        "--replace",
+        "--url",
+        "https://example.invalid/mcp",
+    ];
+    lab.invoke(&replace, false);
+    assert!(!lab.paths.global_config.exists());
+    assert!(!lab.paths.global_config_dir.exists());
+    lab.invoke(
+        &[
+            "local",
+            "--global",
+            "--skills",
+            "--share-cwd",
+            "--env",
+            "TEST=secret",
+            "--",
+            "absent",
+            "--secret",
+        ],
+        true,
+    );
+    lab.invoke(&["other", "--global", "--disabled", "--", "stays"], true);
+    let original = fs::read_to_string(&lab.paths.global_config).unwrap();
+    let previous = format!("# preserved\n{original}# trailing\n");
+    fs::write(&lab.paths.global_config, &previous).unwrap();
+    for args in [
+        vec!["local", "--replace", "--", "server"],
+        vec!["missing", "--global", "--replace", "--", "server"],
+        vec!["LOCAL", "--global", "--replace", "--", "server"],
+        vec!["local", "--global", "--url", "https://example.invalid/mcp"],
+        vec!["local", "--global", "--replace", "--url", "not a url"],
+    ] {
+        lab.invoke(&args, false);
+        assert_eq!(
+            fs::read_to_string(&lab.paths.global_config).unwrap(),
+            previous
+        );
+    }
+    lab.invoke(&replace, true);
+    let current = fs::read_to_string(&lab.paths.global_config).unwrap();
+    assert!(current.starts_with("# preserved\n") && current.ends_with("# trailing\n"));
+    assert!(!current.contains("secret"));
+    let loaded = load_config(&lab.paths).unwrap();
+    let updated = &loaded.mcp_servers["local"];
+    assert!(updated.enabled && !updated.skills && !updated.share_cwd);
+    assert!(updated.cwd.is_none() && updated.command.is_none());
+    assert!(updated.args.is_empty() && updated.env.is_empty());
+    assert_eq!(updated.url.as_deref(), Some("https://example.invalid/mcp"));
+    assert_eq!(
+        loaded.mcp_servers["other"].command.as_deref(),
+        Some("stays")
+    );
+    assert_eq!(
+        fs::read_to_string(&lab.paths.project_config).unwrap(),
+        project
+    );
+    assert!(!lab.paths.data_dir.exists());
+}
+
+#[test]
+fn replacement_preserves_inline_tables_and_requires_fresh_capabilities_and_headers() {
+    let lab = Lab::new();
+    fs::create_dir_all(&lab.paths.global_config_dir).unwrap();
+    let original = concat!(
+        "# preserved\r\n[mcp.servers]\r\n",
+        "local = { transport='streamable_http', url='https://example.invalid', headers={ OLD='secret' }, oauth=false } # selected\r\n",
+        "other = { transport='stdio', command='neighbor' } # neighbor\r\n"
+    );
+    fs::write(&lab.paths.global_config, original).unwrap();
+    lab.invoke(
+        &[
+            "local",
+            "--global",
+            "--replace",
+            "--header",
+            "NEW=fresh",
+            "--url",
+            "https://example.invalid/other",
+        ],
+        true,
+    );
+    let loaded = load_config(&lab.paths).unwrap();
+    let remote = &loaded.mcp_servers["local"];
+    assert_eq!(remote.headers.len(), 1);
+    assert_eq!(remote.headers["NEW"], "fresh");
+    assert!(remote.oauth.is_none());
+    lab.invoke(
+        &[
+            "local",
+            "--global",
+            "--replace",
+            "--skills",
+            "--disabled",
+            "--",
+            "absent",
+            "exact arg",
+        ],
+        true,
+    );
+    let loaded = load_config(&lab.paths).unwrap();
+    let local = &loaded.mcp_servers["local"];
+    assert!(local.skills && !local.enabled);
+    assert!(local.url.is_none() && local.headers.is_empty());
+    assert_eq!(local.command.as_deref(), Some("absent"));
+    assert_eq!(local.args, ["exact arg"]);
+    let current = fs::read_to_string(&lab.paths.global_config).unwrap();
+    assert!(current.starts_with("# preserved\r\n[mcp.servers]\r\nlocal = {"));
+    assert!(current.ends_with(
+        " # selected\r\nother = { transport='stdio', command='neighbor' } # neighbor\r\n"
+    ));
+    assert!(!current.contains("secret") && !current.contains("NEW"));
+}
+
+#[test]
+fn saved_accounts_and_overlapping_permissions_cannot_transfer_to_replacement_servers() {
+    use opencode_core::{PermissionAction, PermissionEffect};
+    use opencode_integrations::mcp::{OAuthTokenStore, MCP_OAUTH_FILE_NAME};
+    use opencode_storage::repository::SqliteRepository;
+    let lab = Lab::new();
+    let replace = ["local", "--global", "--replace", "--", "new"];
+    lab.invoke(
+        &["local", "--global", "--url", "https://example.invalid"],
+        true,
+    );
+    let original = fs::read_to_string(&lab.paths.global_config).unwrap();
+    for rule in [
+        "mcp = 'allow'",
+        "mcp = { 'local_*'='allow' }",
+        "read = { 'mcp resource: local:*'='allow' }",
+    ] {
+        let source = format!("[permissions]\n{rule}\n{original}");
+        fs::write(&lab.paths.global_config, &source).unwrap();
+        lab.invoke(&replace, false);
+        assert_eq!(
+            fs::read_to_string(&lab.paths.global_config).unwrap(),
+            source
+        );
+    }
+    let source =
+        format!("[permissions]\nmcp = {{ 'other_*'='allow', 'local_*'='ask' }}\n{original}");
+    fs::write(&lab.paths.global_config, &source).unwrap();
+    let account = serde_json::from_value(serde_json::json!({
+        "server_url":"https://example.invalid","tokens":{"access_token":"synthetic-secret"}
+    }))
+    .unwrap();
+    let auth = OAuthTokenStore::new(lab.paths.data_dir.join(MCP_OAUTH_FILE_NAME));
+    auth.write_server("local", &account).unwrap();
+    let before = fs::read(auth.path()).unwrap();
+    lab.invoke(&replace, false);
+    assert_eq!(fs::read(auth.path()).unwrap(), before);
+    assert_eq!(
+        fs::read_to_string(&lab.paths.global_config).unwrap(),
+        source
+    );
+    auth.remove_server("local").unwrap();
+    auth.write_server("other", &account).unwrap();
+    let db = SqliteRepository::open(opencode_tui::runtime::database_path(&lab.paths)).unwrap();
+    db.upsert_approval(
+        "/unrelated",
+        PermissionAction::Mcp,
+        "local_echo",
+        PermissionEffect::Allow,
+    )
+    .unwrap();
+    lab.invoke(&replace, false);
+    assert_eq!(
+        fs::read_to_string(&lab.paths.global_config).unwrap(),
+        source
+    );
+    db.delete_approval("/unrelated", PermissionAction::Mcp, "local_echo")
+        .unwrap();
+    lab.invoke(&replace, true);
+    assert_eq!(auth.read_server("other").unwrap(), Some(account));
 }
 
 #[test]
@@ -182,6 +366,7 @@ fn registers_local_and_remote_without_running_them_or_touching_project_config() 
 fn rejects_invalid_or_ambiguous_arguments_without_writing() {
     let lab = Lab::new();
     for args in [
+        vec!["test", "--global", "--url", "not a url"],
         vec!["test", "--", "secret"],
         vec!["test", "--global"],
         vec!["bad.name", "--global", "--", "secret"],

@@ -1,9 +1,10 @@
 //! Project a selected source range onto visible rows. No text enters the
 //! transcript or terminal scrollback from this renderer.
 use super::{
-    AppState, Frame, Line, Paragraph, PasteLabels, Position, Rect, Span, Style, Theme,
+    AppState, ComposerTargets, Frame, Line, Paragraph, Position, Rect, Span, Style, Theme,
     MAX_COMPOSER_ROWS,
 };
+use crate::tui::app::paste_pointer::Labels as PasteLabels;
 
 pub(super) fn draw(
     frame: &mut Frame,
@@ -11,7 +12,7 @@ pub(super) fn draw(
     state: &AppState,
     theme: &Theme,
     focused: bool,
-) -> Option<Box<PasteLabels>> {
+) -> Option<Box<ComposerTargets>> {
     let width = usize::from(area.width);
     let layout = state.editor_layout(width);
     let visible = usize::from(area.height).clamp(1, MAX_COMPOSER_ROWS);
@@ -63,12 +64,18 @@ pub(super) fn draw(
             area.y + (layout.row - top) as u16,
         ));
     }
-    if !focused || layout.preview.folds.is_empty() {
+    if !focused {
         return None;
     }
+    let multiline = layout.rows.len() > 1;
+    let Some(mut labels) = (!layout.preview.folds.is_empty())
+        .then(|| PasteLabels::new(state, area))
+        .flatten()
+    else {
+        return ComposerTargets::painted(state, area, multiline, None);
+    };
     // Only complete, single-row labels are actionable. Derive hits from
     // mark ranges and the exact same row layout, never by parsing text.
-    let mut labels = PasteLabels::new(state, area)?;
     for (line, row) in layout.rows.iter().skip(top).take(visible).enumerate() {
         let mut start = row.start;
         let mut x = 0;
@@ -108,5 +115,10 @@ pub(super) fn draw(
             x = end;
         }
     }
-    (!labels.rows.is_empty()).then(|| Box::new(labels))
+    ComposerTargets::painted(
+        state,
+        area,
+        multiline,
+        (!labels.rows.is_empty()).then_some(labels),
+    )
 }

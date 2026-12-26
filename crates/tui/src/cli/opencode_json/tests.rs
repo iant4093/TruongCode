@@ -216,3 +216,126 @@ fn out_of_order_receipts_keep_original_inputs_and_skip_private_payloads() {
     assert_eq!(events[3]["part"]["reason"], "tool-calls");
     assert!(!String::from_utf8(out).unwrap().contains("private-"));
 }
+
+#[test]
+fn waits_close_each_real_parent_step_once_even_if_another_consumer_claims_the_result() {
+    let session_id = Uuid::new_v4();
+    let worker = Uuid::new_v4();
+    let mut out = Vec::new();
+    let mut stream = Stream::new(session_id, false);
+    let wait = |id| AgentEvent::BackgroundWait {
+        session_id: id,
+        shell_ids: vec![],
+        worker_ids: vec![worker],
+    };
+    stream.handle(&mut out, &wait(worker)).unwrap();
+    assert!(out.is_empty());
+    let message_id = Uuid::new_v4();
+    stream
+        .handle(
+            &mut out,
+            &AgentEvent::StepFinished {
+                session_id,
+                message_id,
+                step: 1,
+                model_id: "m".into(),
+                usage: TokenUsage {
+                    input_tokens: 2,
+                    output_tokens: 4,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                },
+                cost_usd: 0.01,
+            },
+        )
+        .unwrap();
+    stream.handle(&mut out, &wait(session_id)).unwrap();
+    stream
+        .handle(
+            &mut out,
+            &AgentEvent::BackgroundWait {
+                session_id,
+                shell_ids: vec!["sh_01bac786".into()],
+                worker_ids: vec![],
+            },
+        )
+        .unwrap();
+    stream
+        .finish(&mut out, TurnStopReason::Completed, false)
+        .unwrap();
+    let events = records(&out);
+    assert_eq!(
+        events
+            .iter()
+            .map(|e| e["type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "step_start",
+            "step_finish",
+            "background_wait",
+            "background_wait"
+        ]
+    );
+    assert_eq!(events[1]["part"]["tokens"]["output"], 4);
+    assert_eq!(events[2]["jobs"], json!([{"kind":"subagent","id":worker}]));
+    assert_eq!(
+        events[3]["jobs"],
+        json!([{"kind":"shell","id":"sh_01bac786"}])
+    );
+    for event in &events {
+        assert_eq!(event["sessionID"], json!(session_id));
+    }
+    let mut bad = Stream::new(session_id, false);
+    let mut out = Vec::new();
+    assert!(bad.handle(&mut out, &wait(session_id)).is_err());
+    assert_eq!(records(&out)[0]["type"], "error");
+}
+
+#[test]
+fn pending_calls_respect_separate_runner_limits_and_never_publish_incomplete_inputs() {
+    let session_id = Uuid::new_v4();
+    let message_id = Uuid::new_v4();
+    let start = |id: String, name: String| AgentEvent::ToolCallStarted {
+        session_id,
+        message_id,
+        call_id: id,
+        name,
+        arguments: json!({}),
+    };
+    let mut stream = Stream::new(session_id, false);
+    let mut out = Vec::new();
+    for i in 0..MAX_TOOL_CALLS_PER_STEP {
+        stream
+            .handle(&mut out, &start(format!("private-{i}"), "read".into()))
+            .unwrap();
+    }
+    assert_eq!(stream.calls.len(), MAX_TOOL_CALLS_PER_STEP);
+    assert!(stream
+        .handle(&mut out, &start("extra".into(), "read".into()))
+        .is_err());
+    assert_eq!(records(&out).last().unwrap()["type"], "error");
+    assert!(!String::from_utf8(out).unwrap().contains("private-"));
+
+    let mut stream = Stream::new(session_id, false);
+    let mut out = Vec::new();
+    stream.input_bytes = MAX_TOOL_INPUT_BYTES - 2; // One empty object still fits.
+    let id = "x".repeat(MAX_TOOL_IDENTITY_BYTES);
+    stream
+        .handle(&mut out, &start(id.clone(), id.clone()))
+        .unwrap();
+    assert_eq!(stream.input_bytes, MAX_TOOL_INPUT_BYTES);
+    assert!(stream
+        .handle(&mut out, &start("extra".into(), "read".into()))
+        .is_err());
+    for event in [
+        start(format!("{id}x"), "read".into()),
+        start("id".into(), format!("{id}x")),
+    ] {
+        let mut out = Vec::new();
+        assert!(Stream::new(session_id, false)
+            .handle(&mut out, &event)
+            .is_err());
+        assert_eq!(records(&out).last().unwrap()["type"], "error");
+        assert!(!String::from_utf8(out).unwrap().contains(&id));
+    }
+}

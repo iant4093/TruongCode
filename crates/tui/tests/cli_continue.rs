@@ -25,6 +25,10 @@
 //!   `read`, then checks the live `tool_call_completed` image, the persisted
 //!   `ToolResult.images`, and the image block in the next Anthropic request.
 
+#[path = "cli_continue/foreground_wait.rs"]
+mod foreground_wait;
+#[path = "cli_continue/pressure.rs"]
+mod pressure;
 mod support;
 
 use std::path::{Path, PathBuf};
@@ -496,6 +500,7 @@ fn event_session_id(event: &AgentEvent) -> Option<Uuid> {
         | AgentEvent::ProviderRetry { session_id, .. }
         | AgentEvent::ContextEstimated { session_id, .. }
         | AgentEvent::StepFinished { session_id, .. }
+        | AgentEvent::BackgroundWait { session_id, .. }
         | AgentEvent::TurnFinished { session_id, .. } => Some(*session_id),
         AgentEvent::PermissionRequested { request } => Some(request.session_id),
         AgentEvent::PermissionResolved { .. } => None,
@@ -3468,6 +3473,154 @@ async fn run_model_rejects_missing_keys_unknown_routes_and_unsupported_variants_
     assert!(db.load_messages(source.id).unwrap().is_empty());
     assert_eq!(db.list_sessions().unwrap(), [source]);
     assert_eq!(server.request_count(), 0);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn opencode_startup_errors_are_single_sessionless_events_without_private_values() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let server = MockCassetteServer::start(one_text_cassette(&env, "unused", "Unexpected")).await;
+    env.write_models(server.base_url());
+    let missing = env.workspace.join("private-attachment.txt");
+    let id = Uuid::new_v4().to_string();
+    let spy = "private-marker\u{1b}[31m\n";
+    let assert_failure = |out: Output, reason: &str| {
+        assert_exit(&out, 1, reason);
+        assert!(out.stderr.is_empty(), "unexpected diagnostic for {reason}");
+        let text = stdout_of(&out);
+        assert_eq!(text.lines().count(), 1);
+        assert!(text.ends_with('\n'));
+        let line: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(line.as_object().unwrap().len(), 4);
+        assert_eq!(line["type"], "error");
+        assert_eq!(line["sessionID"], "");
+        assert!(line["timestamp"].as_i64().unwrap() > 0);
+        assert_eq!(line["error"]["type"], "unknown");
+        assert!(
+            line["error"]["message"].as_str().unwrap().contains(reason),
+            "{line}"
+        );
+        for private in [
+            "private-",
+            TEST_API_KEY,
+            id.as_str(),
+            env.root.path().to_str().unwrap(),
+            "\\u001b",
+        ] {
+            assert!(!text.contains(private), "private diagnostic for {reason}");
+        }
+    };
+    for (options, reason) in [
+        (vec!["\u{feff} "], "prompt"),
+        (vec![spy, "-f", missing.to_str().unwrap()], "attachment"),
+        (vec![spy, "-f", "private-missing.pdf"], "attachment"),
+        (vec![spy, "--agent", spy], "agent"),
+        (vec![spy, "--model", spy], "model"),
+        (vec![spy, "--session", &id], "session"),
+        (vec![spy, "--continue"], "session"),
+        (
+            vec![spy, "--output-schema", "private-invalid.json"],
+            "schema",
+        ),
+        (vec![spy, "--title", spy], "title"),
+    ] {
+        let args = [
+            &["run", "--format=opencode", "-o", "unused.txt"][..],
+            &options,
+        ]
+        .concat();
+        assert_failure(env.run_cli(&args, Some(TEST_API_KEY), None).await, reason);
+        assert!(!env.workspace.join("unused.txt").exists());
+    }
+    assert_failure(
+        env.run_cli(&["run", "--format", "opencode-json", spy], None, None)
+            .await,
+        "API key",
+    );
+    std::fs::write(&env.config_path, "default_model = 'private-marker").unwrap();
+    assert_failure(
+        env.run_cli(
+            &["run", "--format", "opencode", spy],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await,
+        "configuration",
+    );
+    assert!(env.repository().list_sessions().unwrap().is_empty());
+    assert_eq!(server.request_count(), 0);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn opencode_startup_reporting_does_not_replace_native_diagnostics_or_parser_errors() {
+    let env = TestEnv::new();
+    for flags in [
+        &[][..],
+        &["--json"],
+        &["--format=json"],
+        &["--format=default"],
+    ] {
+        let args = [&["run", "  "][..], flags].concat();
+        let out = env.run_cli(&args, None, None).await;
+        assert_exit(&out, 1, "native startup error");
+        assert!(out.stdout.is_empty());
+        assert!(stderr_of(&out).contains("requires a prompt or attachment"));
+    }
+    let out = env
+        .run_cli(&["run", "--format=opencode", "--fork", "x"], None, None)
+        .await;
+    assert_exit(&out, 2, "missing fork source");
+    assert!(out.stdout.is_empty() && !out.stderr.is_empty());
+    assert!(!env.db_path().exists());
+}
+
+#[tokio::test]
+async fn opencode_late_schema_failure_belongs_only_to_the_active_session() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let schema = json!({"type":"object","properties":{"n":{"type":"integer"}},
+                        "required":["n"],"additionalProperties":false});
+    env.write_workspace_file("shape.json", &schema.to_string());
+    let server =
+        MockCassetteServer::start(one_text_cassette(&env, "bad-shape", r#"{"n":"oops"}"#)).await;
+    env.write_models(server.base_url());
+    let out = env
+        .run_cli(
+            &[
+                "run",
+                "--format=opencode",
+                "--title",
+                "Check schema",
+                "--output-schema",
+                "shape.json",
+                "-o",
+                "unused.json",
+                "Check.",
+            ],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&out, 1, "late schema error");
+    let events: Vec<Value> = stdout_of(&out)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let session = env.repository().list_sessions().unwrap()[0].id;
+    assert!(events.iter().all(|row| row["sessionID"] == json!(session)));
+    assert_eq!(
+        events.iter().filter(|row| row["type"] == "error").count(),
+        1
+    );
+    assert_eq!(events.last().unwrap()["type"], "error");
+    assert!(events.last().unwrap()["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("structured answer"));
+    assert_eq!(server.request_count(), 1);
+    assert!(!env.workspace.join("unused.json").exists());
     server.shutdown().await;
 }
 

@@ -182,6 +182,7 @@ pub(super) struct TranscriptDisplay {
     pub vertical_tabs: bool,
     // Zero keeps the automatic layout. Explicit widths include the border.
     pub tab_width: u16,
+    pub compact_tab_preview: bool,
     pub mouse_capture: bool,
     wheel_quarters: u8,
     acceleration: bool,
@@ -233,6 +234,7 @@ impl Default for TranscriptDisplay {
             tab_strip: TabStrip::default(),
             vertical_tabs: false,
             tab_width: 0,
+            compact_tab_preview: false,
             mouse_capture: true,
             wheel_quarters: (super::state::MOUSE_SCROLL_LINES * 4) as u8,
             acceleration: false,
@@ -272,6 +274,7 @@ pub(super) enum Setting {
     AltArrows,
     TabLayout,
     TabWidth,
+    CompactTabPreview,
     CursorShape,
     CursorBlink,
     Title,
@@ -295,7 +298,7 @@ pub(super) enum Setting {
 }
 
 impl Setting {
-    pub const ALL: [Self; 46] = [
+    pub const ALL: [Self; 47] = [
         Self::Verbosity,
         Self::Scrollbar,
         Self::Exploration,
@@ -340,6 +343,7 @@ impl Setting {
         Self::MiniFooter,
         Self::TerminalStatus,
         Self::DesktopAlerts,
+        Self::CompactTabPreview,
         // Keep the original Mini controls anchored to End and End, Up.
         Self::TurnSummary,
         Self::Colors,
@@ -377,6 +381,7 @@ impl Setting {
             Self::AltArrows => "Alt+↑ / ↓",
             Self::TabLayout => "Tab layout",
             Self::TabWidth => "Tab width",
+            Self::CompactTabPreview => "Compact tab preview",
             Self::CursorShape => "Cursor shape",
             Self::CursorBlink => "Cursor blink",
             Self::Title => "Terminal title",
@@ -458,6 +463,7 @@ impl Setting {
             Self::AltArrows => "Move between sent prompts or open tabs. Alt+Shift+↑ / ↓ still visits unread tabs.",
             Self::TabLayout => "Vertical lists tabs on the left. Drag the right border or set Tab width. Ctrl+X T opens all tabs.",
             Self::TabWidth => "For vertical tabs, choose Auto or 5–72 columns. Below 12 shows numbers and activity. Chat keeps 64 columns.",
+            Self::CompactTabPreview => "Hover over a numbered vertical tab to show its chat title and activity. Off in Mini.",
         }
     }
 }
@@ -563,6 +569,7 @@ impl TranscriptDisplay {
                 "leader_pins",
                 "alt_arrow_tabs",
                 "vertical_tabs",
+                "compact_tab_preview",
             ] {
                 if values.get(key).and_then(|v| v.as_bool()) == Some(false) {
                     values.remove(key);
@@ -720,6 +727,7 @@ impl TranscriptDisplay {
             }
             Setting::Hints => toggle(self.prompt_hints),
             Setting::RememberTabs => toggle(self.remember_tabs),
+            Setting::CompactTabPreview => toggle(self.compact_tab_preview),
             Setting::Tabs => match self.tab_strip {
                 TabStrip::Auto => "Auto",
                 TabStrip::Always => "Always",
@@ -894,6 +902,7 @@ impl TranscriptDisplay {
             Setting::LeaderDigits => self.leader_pins = !self.leader_pins,
             Setting::AltArrows => self.alt_arrow_tabs = !self.alt_arrow_tabs,
             Setting::TabLayout => self.vertical_tabs = !self.vertical_tabs,
+            Setting::CompactTabPreview => self.compact_tab_preview = !self.compact_tab_preview,
             Setting::TabWidth => {
                 self.tab_width = match (self.tab_width, reverse) {
                     (0, true) => TAB_WIDTH_MAX,

@@ -45,7 +45,7 @@ use ratatui::Terminal;
 /// Concrete terminal type used by the interactive app.
 pub type TuiTerminal = Terminal<CrosstermBackend<Stdout>>;
 
-/// Observe terminal closure only for the duration of a running chat.
+/// Observe terminal closure only while a chat or raw prompt owns the tty.
 /// The event loop owns cancellation and normal terminal restoration.
 pub(super) struct ExitSignals {
     #[cfg(unix)]
@@ -167,6 +167,94 @@ mod exit_signals {
             }
             REQUEST.store(INACTIVE, Ordering::Release);
         }
+    }
+}
+
+tokio::task_local! {
+    static PROMPT_EXIT: std::cell::Cell<Option<i32>>;
+}
+
+/// Give one CLI invocation ownership of raw prompt signals. Merely parsing a
+/// command or reading a pipe never installs a signal handler. The binary maps
+/// the result to an exit code after the terminal and signal guards have dropped.
+pub async fn command_status<E>(
+    command: impl std::future::Future<Output = Result<i32, E>>,
+) -> Result<i32, E> {
+    PROMPT_EXIT
+        .scope(std::cell::Cell::new(None), async {
+            let result = command.await;
+            prompt_exit().map_or(result, Ok)
+        })
+        .await
+}
+
+pub(crate) fn prompt_exit() -> Option<i32> {
+    PROMPT_EXIT.try_with(std::cell::Cell::get).ok().flatten()
+}
+
+/// The same raw input lifetime for private forms and hidden credentials.
+/// The screen restoration callback only touches the descriptor it drew on.
+pub(crate) struct Prompt {
+    signals: Option<ExitSignals>,
+    restore: Option<fn() -> io::Result<()>>,
+}
+
+impl Prompt {
+    pub(crate) fn run<T>(
+        restore: fn() -> io::Result<()>,
+        operation: impl FnOnce(&Self) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let signals = PROMPT_EXIT
+            .try_with(|_| ExitSignals::listen())
+            .ok()
+            .transpose()?;
+        enable_raw_mode()?;
+        let mut prompt = Self {
+            signals,
+            restore: Some(restore),
+        };
+        #[cfg(unix)]
+        let result = nonblocking_sequences().and_then(|()| operation(&prompt));
+        #[cfg(not(unix))]
+        let result = operation(&prompt);
+        prompt.finish()?;
+        // Check after restoration too. A signal arriving during a redraw or
+        // while a key is ready must not turn that key into a confirmation.
+        if let Some(signal) = prompt.signals.as_ref().and_then(ExitSignals::received) {
+            PROMPT_EXIT.with(|code| code.set(Some(128 + signal)));
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        result
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        if let Some(restore) = self.restore.take() {
+            let screen = restore();
+            let input = restore_input();
+            screen.and(input)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read(&self) -> io::Result<crossterm::event::Event> {
+        #[cfg(unix)]
+        if let Some(signals) = &self.signals {
+            while signals.received().is_none() {
+                if crossterm::event::poll(std::time::Duration::from_millis(100))? {
+                    return crossterm::event::read();
+                }
+            }
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        crossterm::event::read()
+    }
+}
+
+impl Drop for Prompt {
+    fn drop(&mut self) {
+        // The normal path propagates both restoration errors. This fallback
+        // only runs the callback if the operation unwound.
+        let _ = self.finish();
     }
 }
 
@@ -402,6 +490,22 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn prompt_status_is_scoped_and_never_maps_an_unrelated_interrupt() {
+        assert!(PROMPT_EXIT.try_with(|_| ()).is_err());
+        let status = command_status(async {
+            assert_eq!(prompt_exit(), None);
+            PROMPT_EXIT.with(|code| code.set(Some(143)));
+            Err(io::ErrorKind::Interrupted)
+        })
+        .await;
+        assert_eq!(status, Ok(143));
+        assert_eq!(prompt_exit(), None);
+        let unrelated = command_status(async { Err(io::ErrorKind::Interrupted) }).await;
+        assert_eq!(unrelated, Err(io::ErrorKind::Interrupted));
+        assert!(PROMPT_EXIT.try_with(|_| ()).is_err());
+    }
 
     #[cfg(unix)]
     #[test]

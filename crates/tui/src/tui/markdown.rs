@@ -19,6 +19,7 @@
 mod diagram;
 #[cfg(test)]
 mod diagram_tests;
+mod fence;
 mod math;
 pub(super) mod table;
 
@@ -39,7 +40,7 @@ pub enum WrapMode {
     /// Break at whitespace when possible (`hello world` never splits a word
     /// unless that word alone is wider than the line).
     Word,
-    /// Break at the exact column; used for code and diff lines so the `+`/`-`
+    /// Break at the exact column; used for diff lines so the `+`/`-`
     /// column stays meaningful.
     Hard,
 }
@@ -650,7 +651,7 @@ pub fn highlight_code_lines(code: &str, lang: Option<&str>, theme: &Theme) -> Ve
 ///   ╰─
 /// ```
 ///
-/// Long lines hard-wrap inside the gutter. `diff` / `patch` fences are routed
+/// Long lines wrap between words inside the gutter, preserving spaces. `diff` / `patch` fences are routed
 /// to [`render_diff`] so unified diffs always get colored bars.
 pub fn render_code(
     code: &str,
@@ -675,20 +676,7 @@ fn render_code_with(
     if matches!(normalized.as_deref(), Some("diff") | Some("patch")) {
         return render_diff_with(&clean, width, theme, diff_wrap);
     }
-    let gutter = vec![Span::styled("  │ ", theme.muted_style())];
-    let header = Line::from(vec![
-        Span::styled("  ╭─ ", theme.border_style()),
-        Span::styled(
-            normalized.clone().unwrap_or_else(|| "code".to_owned()),
-            Style::new().fg(theme.secondary),
-        ),
-    ]);
-    let mut out = vec![header];
-    for line in highlight_code_lines(&clean, normalized.as_deref(), theme) {
-        out.extend(wrap_prefixed(line, width, WrapMode::Hard, &gutter, &gutter));
-    }
-    out.push(Line::from(Span::styled("  ╰─", theme.border_style())));
-    out
+    fence::render(&clean, normalized.as_deref(), width.max(1), theme)
 }
 
 fn diff_header(line: &str) -> bool {

@@ -2,6 +2,96 @@ use super::*;
 
 const FRAMES: &str = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
 
+#[test]
+fn compact_tab_preview_is_dismissed_by_focus_input_and_covered_mouse_events() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = ConfigPaths::from_roots(
+        root.path().join("config"),
+        root.path().join("data"),
+        root.path().join("project"),
+    );
+    let command = Pty::fixture_command(
+        root.path(),
+        "http://127.0.0.1:1",
+        &["tui"],
+        None,
+        None,
+        None,
+        None,
+    );
+    let db = SqliteRepository::open(database_path(&paths)).unwrap();
+    let chat = db.list_sessions().unwrap().pop().unwrap();
+    let title = "Investigate the compact rail hover tooltip truncation across narrow panes";
+    let short = "Investigate the compact rail hover tooltip truncati…";
+    db.update_session_title(chat.id, title).unwrap();
+    fs::write(
+        paths.data_dir.join("tui-view.json"),
+        serde_json::json!({
+            "tab_strip":"always","vertical_tabs":true,"tab_width":5,
+            "animations":false,"compact_tab_preview":true
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut term = Pty::attach(command, false);
+    let mut screen = WorkbenchScreen::new();
+    screen.wait(&mut term, &["RECENT_REPLY", "Tabs│"]);
+    term.send(b"\x1b[200~PARKED_PROMPT\x1b[201~\x0e\x1b[200~ACTIVE_PROMPT\x1b[201~");
+    screen.check(
+        &mut term,
+        &["ACTIVE_PROMPT", " 1* │", ">2* │"],
+        &["PARKED_PROMPT", "Investigate"],
+    );
+    let reveal = |term: &mut Pty, screen: &mut WorkbenchScreen| {
+        term.send(b"\x1b[<35;3;3M");
+        screen.check(
+            term,
+            &[short, "Tab 1 · open", "ACTIVE_PROMPT"],
+            &["PARKED_PROMPT", "narrow panes"],
+        );
+    };
+    reveal(&mut term, &mut screen);
+    term.send(b"\x1b[<0;14;3M\x1b[<0;14;3m");
+    screen.check(
+        &mut term,
+        &["ACTIVE_PROMPT", ">2* │"],
+        &["PARKED_PROMPT", "Investigate"],
+    );
+    reveal(&mut term, &mut screen);
+    term.send(b"\x1b[O");
+    screen.check(
+        &mut term,
+        &["ACTIVE_PROMPT"],
+        &["PARKED_PROMPT", "Investigate"],
+    );
+    term.send(b"\x1b[I");
+    reveal(&mut term, &mut screen);
+    term.send(b"X");
+    screen.check(
+        &mut term,
+        &["ACTIVE_PROMPTX"],
+        &["PARKED_PROMPT", "Investigate"],
+    );
+    term.send(b"\x1b[<0;3;3M\x1b[<0;3;3m");
+    screen.check(
+        &mut term,
+        &["PARKED_PROMPT", "RECENT_REPLY"],
+        &["ACTIVE_PROMPT"],
+    );
+    term.shutdown();
+    assert_eq!(db.list_sessions().unwrap().len(), 2);
+    assert_eq!(db.load_messages(chat.id).unwrap().len(), 4);
+    let primary = Pty::primary(&term.bytes);
+    for private in [
+        "Investigate",
+        "PARKED_PROMPT",
+        "ACTIVE_PROMPT",
+        "Tab 1 · open",
+    ] {
+        assert!(!primary.contains(private), "{private}");
+    }
+}
+
 async fn pending(
     dir: &Path,
     mode: &str,

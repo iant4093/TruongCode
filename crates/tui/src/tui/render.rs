@@ -30,7 +30,7 @@ use opencode_core::permission::engine::requires_one_time_consent;
 use opencode_core::permission::{PermissionAction, PermissionDecision, PermissionRequest};
 use opencode_core::todo::TodoStatus;
 
-use super::app::paste_pointer::Labels as PasteLabels;
+use super::app::paste_pointer::Targets as ComposerTargets;
 use super::app::slash_pointer::Labels as CompletionLabels;
 use crate::tui::clipboard::selection::Projection as TextProjection;
 use crate::tui::completions::{BuiltinCommand, FileMatch, MAX_COMPLETION_ITEMS};
@@ -141,12 +141,14 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     // Every private overlay, early return and hidden strip retires the
     // clock unless this draw actually paints a running tab.
     let prior_spinner = state.tabs.spinner.due.take();
+    state.tab_pointer.tooltip = None;
     if let Some(banner) = &mut state.failure {
         banner.painted = None;
     }
-    state.paste_labels = None;
+    state.composer_targets = None;
     state.check_pip(frame.area().as_size());
     if state.terminals.exclusive(frame.area()) {
+        state.tab_pointer.clear();
         state.terminals.paint(frame, state.monochrome());
         super::theme::colors::finish(frame, state.monochrome());
         state.debug.painted(start.elapsed());
@@ -833,8 +835,9 @@ fn draw_chat(
     }
     state.tabs.picker = modals.tab_picker;
     state.tab_pointer.paint_close(frame);
+    state.tab_pointer.tooltip = draw_compact_preview(frame, state);
     state.queue_labels = modals.queue_labels;
-    state.paste_labels = modals.paste_labels;
+    state.composer_targets = modals.composer_targets;
     state.completion_labels = modals.completion_labels;
     state.background_hint = modals.background_hint;
     state.permission_view = modals.permission;
@@ -938,7 +941,7 @@ struct ModalLayout {
     animated_tabs: bool,
     tab_picker: Option<Box<tab_picker::Frame>>,
     queue_labels: super::queue::Labels,
-    paste_labels: Option<Box<PasteLabels>>,
+    composer_targets: Option<Box<ComposerTargets>>,
     latest: Option<Rect>,
     background_hint: Option<Rect>,
     permission: Option<PermissionViewport>,
@@ -989,7 +992,7 @@ fn draw_frame(
                 animated_tabs: false,
                 tab_picker: None,
                 queue_labels: Default::default(),
-                paste_labels: None,
+                composer_targets: None,
                 latest: None,
                 background_hint: None,
                 navigation: None,
@@ -1116,7 +1119,7 @@ fn draw_frame(
         render_status(frame, status_area, state, &theme, away, hovered)
     };
     let mut queue_labels = Default::default();
-    let paste_labels = if let Some(find) = preview.as_ref() {
+    let composer_targets = if let Some(find) = preview.as_ref() {
         render_find(frame, composer_area, find, &theme);
         None
     } else {
@@ -1153,7 +1156,7 @@ fn draw_frame(
     modals.animated_tabs = animated_tabs;
     modals.latest = latest;
     modals.queue_labels = queue_labels;
-    modals.paste_labels = paste_labels;
+    modals.composer_targets = composer_targets;
     modals.background_hint = background_hint;
     modals.failure = failure;
     (offset, modals)
@@ -2768,7 +2771,7 @@ fn render_composer(
     images: Option<&super::thumbnail::PromptImages>,
     mut image_hits: Option<&mut Vec<super::thumbnail::session::Painted>>,
     mut labels: Option<&mut super::queue::Labels>,
-) -> Option<Box<PasteLabels>> {
+) -> Option<Box<ComposerTargets>> {
     if area.height == 0 || area.width == 0 {
         return None;
     }
@@ -4904,7 +4907,7 @@ fn render_modal_overlays(
         animated_tabs: false,
         tab_picker,
         queue_labels: Default::default(),
-        paste_labels: None,
+        composer_targets: None,
         latest: None,
         background_hint: None,
         permission: permission
@@ -6044,6 +6047,58 @@ fn tab_label(
         overflow,
         status.spinner.is_some(),
     )
+}
+
+// Use only the authorized title and generic activity already available in
+// the picker. No prompt, path, history or extra metadata lookup on draw.
+fn draw_compact_preview(frame: &mut Frame, state: &AppState) -> Option<Rect> {
+    let (index, mut area) = state.tab_pointer.compact_target(state)?;
+    let tab = state.tabs.open.get(index)?;
+    let theme = Theme::default();
+    let status = tab_status(state, tab, &theme);
+    let activity = if !status.label.is_empty() {
+        status.label.trim_matches([' ', '[', ']'])
+    } else if state.session_id == Some(tab.id) {
+        if state.busy {
+            "current · running"
+        } else {
+            "current"
+        }
+    } else {
+        "open"
+    };
+    let detail = format!("Tab {} · {activity}", index + 1);
+    let title = Span::raw(&tab.title);
+    let room = usize::from(area.width - 4);
+    let mut label = String::new();
+    if title.width() <= room {
+        label.push_str(&tab.title);
+    } else {
+        let mut remaining = room - 1;
+        for part in title.styled_graphemes(Style::new()) {
+            let Some(left) = remaining.checked_sub(Span::raw(part.symbol).width()) else {
+                break;
+            };
+            label.push_str(part.symbol);
+            remaining = left;
+        }
+        label.push('…');
+    }
+    let width = Span::raw(&label).width().max(Span::raw(&detail).width());
+    area.width = u16::try_from(width + 4).ok()?.min(area.width);
+    let block = Block::bordered()
+        .border_style(Style::new().fg(theme.accent))
+        .style(Style::new().bg(theme.surface));
+    let rows = vec![
+        Line::styled(
+            format!(" {label}"),
+            Style::new().fg(theme.text).add_modifier(Modifier::BOLD),
+        ),
+        Line::styled(format!(" {detail}"), Style::new().fg(status.color)),
+    ];
+    frame.render_widget(Clear, area);
+    frame.render_widget(Paragraph::new(rows).block(block), area);
+    Some(area)
 }
 
 const MARQUEE_GAP: &str = " · ";

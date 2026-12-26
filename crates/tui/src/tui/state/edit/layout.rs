@@ -34,6 +34,35 @@ fn clusters(line: &[char], mut visit: impl FnMut(Range<usize>, usize)) {
 }
 
 impl Composer {
+    /// Do not make an atomic range from a filename that joins the
+    /// adjacent separator, for example one starting with a combining mark.
+    pub(in crate::tui::state) fn whole_graphemes(&self, span: &Range<usize>) -> bool {
+        let start = span
+            .start
+            .checked_sub(1)
+            .filter(|&index| self.chars[index] != '\n')
+            .unwrap_or(span.start);
+        let end = span.end + usize::from(self.chars.get(span.end).is_some_and(|&c| c != '\n'));
+        let mut begins = false;
+        let mut ends = false;
+        clusters(&self.chars[start..end], |part, _| {
+            begins |= start + part.start == span.start;
+            ends |= start + part.end == span.end;
+        });
+        begins && ends
+    }
+
+    // A wrapped row boundary has two visually distinct positions at
+    // the same source offset. Preserve affinity and the intended column.
+    pub(in crate::tui) fn wheel_caret(&self) -> Option<(usize, bool, Option<usize>)> {
+        let selection = &self.edit.selection;
+        (selection.anchor.is_none() && !self.edit.private && !self.rejected_setup).then_some((
+            self.cursor,
+            selection.wrap_end,
+            selection.column,
+        ))
+    }
+
     pub(super) fn cluster_boundary(&self, forward: bool) -> usize {
         let edge = if forward {
             self.cursor
@@ -130,13 +159,27 @@ impl AppState {
         let offset = layout
             .preview
             .source_offset(if end { row.end } else { row.start }, end);
-        let wrap_end = end && !row.is_empty();
-        self.composer.place(offset, extend);
+        let target = self.composer.file_edge(offset, end);
+        let wrap_end = end && !row.is_empty() && target == offset;
+        self.composer.place(target, extend);
         self.composer.edit.selection.wrap_end = wrap_end;
     }
 
     /// An unmodified arrow can transfer to prompt history only at a boundary.
     pub(in crate::tui) fn vertical(&mut self, down: bool, extend: bool) -> bool {
+        self.move_row(down, extend, true)
+    }
+
+    /// One wheel notch steps one projected row, including soft wraps.
+    /// At the first or last row the column stays put. In particular,
+    /// this never falls through to prompt recall or command completion.
+    pub(in crate::tui) fn wheel_prompt(&mut self, down: bool) {
+        if self.composer.wheel_caret().is_some() {
+            self.move_row(down, false, false);
+        }
+    }
+
+    fn move_row(&mut self, down: bool, extend: bool, land_on_edge: bool) -> bool {
         let layout = self.visible_draft();
         let preferred = self.composer.edit.selection.column.unwrap_or(layout.column);
         let row = if down {
@@ -145,6 +188,9 @@ impl AppState {
             layout.row.checked_sub(1)
         };
         let Some(row) = row else {
+            if !land_on_edge {
+                return false;
+            }
             let edge = if down { self.composer.chars.len() } else { 0 };
             // Keep one-key history on single-line prompts. On wrapped or
             // multiline prompts, land on the buffer edge before switching.
@@ -158,8 +204,10 @@ impl AppState {
             return true;
         };
         let offset = layout.at_column(row, preferred);
-        let wrap_end = offset == layout.rows[row].end && offset != layout.rows[row].start;
-        let target = layout.preview.source_offset(offset, down);
+        let source = layout.preview.source_offset(offset, down);
+        let target = self.composer.file_edge(source, down);
+        let wrap_end =
+            target == source && offset == layout.rows[row].end && offset != layout.rows[row].start;
         self.composer.place(target, extend);
         self.composer.edit.selection.column = Some(preferred);
         self.composer.edit.selection.wrap_end = wrap_end;

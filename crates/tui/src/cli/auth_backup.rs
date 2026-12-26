@@ -1,17 +1,22 @@
 //! Local, interactive account transfer. We never send a plaintext backup
 //! to a terminal, pipeline or shell process.
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io::{self, IsTerminal, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
-use opencode_integrations::config::{catalog_for, AuthStore};
+use opencode_core::ModelCatalog;
+use opencode_integrations::config::{catalog_for, AuthRevision, AuthStore, ConfigPaths};
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
-use super::{read_secret_line, CliError};
-use crate::runtime::{self, EXIT_SUCCESS};
+use super::{read_secret_input, CliError};
+use crate::{
+    local_context::file,
+    runtime::{self, EXIT_SUCCESS},
+};
 
 fn require_terminal() -> Result<(), CliError> {
     if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
@@ -23,11 +28,106 @@ fn require_terminal() -> Result<(), CliError> {
 }
 
 fn passphrase(prompt: &str) -> Result<Zeroizing<String>, CliError> {
-    eprint!("{prompt}: ");
-    io::stderr().flush()?;
-    let result = read_secret_line().map(Zeroizing::new);
+    let result = read_secret_input(Some(&format!("{prompt}: "))).map(Zeroizing::new);
     eprintln!();
     Ok(result?)
+}
+
+fn changed() -> CliError {
+    CliError::Message("The backup location, account or provider changed. Review it again.".into())
+}
+
+// A new store may not have its own directory yet. Bind the nearest existing
+// folder by identity and the rest of the path by name without creating it.
+struct Destination {
+    folder: PathBuf,
+    identity: file::Stamp,
+    resolved: PathBuf,
+}
+
+impl Destination {
+    fn capture(path: &Path) -> Result<Self, CliError> {
+        let full = std::path::absolute(path).map_err(|_| changed())?;
+        let mut ancestor = full.parent().ok_or_else(changed)?;
+        loop {
+            match ancestor.symlink_metadata() {
+                Ok(_) => break,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    ancestor = ancestor.parent().ok_or_else(changed)?;
+                }
+                Err(_) => return Err(changed()),
+            }
+        }
+        let folder = ancestor.canonicalize().map_err(|_| changed())?;
+        let identity = file::stamp(&folder, true).map_err(|_| changed())?;
+        let resolved = folder.join(full.strip_prefix(ancestor).map_err(|_| changed())?);
+        Ok(Self {
+            folder,
+            identity,
+            resolved,
+        })
+    }
+
+    fn verify(&self, path: &Path) -> Result<(), CliError> {
+        let current = Self::capture(path)?;
+        if current.resolved != self.resolved
+            || !file::stamp(&self.folder, true).is_ok_and(|now| self.identity.same_object(now))
+        {
+            return Err(changed());
+        }
+        Ok(())
+    }
+}
+
+fn revisions(paths: &ConfigPaths) -> Result<BTreeMap<String, AuthRevision>, CliError> {
+    Ok(paths
+        .auth_store()
+        .load()?
+        .providers
+        .into_iter()
+        .map(|(id, account)| (id, account.revision()))
+        .collect())
+}
+
+// Only the backup reader knows the IDs inside the encrypted file. Give it
+// the routes that still match the original review. Its ordinary validation
+// rejects the whole restore if even one requested provider is missing.
+struct Review {
+    catalog: ModelCatalog,
+    accounts: BTreeMap<String, AuthRevision>,
+}
+
+impl Review {
+    fn capture(paths: &ConfigPaths) -> Result<Self, CliError> {
+        Ok(Self {
+            catalog: catalog_for(paths)?,
+            accounts: revisions(paths)?,
+        })
+    }
+
+    fn checked(
+        mut self,
+        paths: &ConfigPaths,
+        exporting: bool,
+        selected: Option<&str>,
+    ) -> Result<ModelCatalog, CliError> {
+        let latest = catalog_for(paths).map_err(|_| changed())?;
+        let current = revisions(paths).map_err(|_| changed())?;
+        let unchanged = |id: &str| self.accounts.get(id) == current.get(id);
+        if exporting
+            && self
+                .accounts
+                .keys()
+                .chain(current.keys())
+                .any(|id| selected.is_none_or(|name| name == id) && !unchanged(id))
+        {
+            return Err(changed());
+        }
+        self.catalog.providers.retain(|provider| {
+            unchanged(&provider.id) && latest.provider(&provider.id) == Some(provider)
+        });
+        Ok(self.catalog)
+    }
 }
 
 pub(super) fn export(provider: Option<&str>, all: bool, output: &Path) -> Result<i32, CliError> {
@@ -41,15 +141,18 @@ pub(super) fn export(provider: Option<&str>, all: bool, output: &Path) -> Result
         ));
     }
     let paths = runtime::config_paths(&runtime::current_workspace_root()?)?;
-    let catalog = catalog_for(&paths)?;
+    let destination = Destination::capture(output)?;
+    let review = Review::capture(&paths)?;
     let password = passphrase("New backup passphrase (at least 12 characters)")?;
     if password.as_str() != passphrase("Repeat passphrase")?.as_str() {
         return Err(CliError::Message("Passphrases did not match.".into()));
     }
+    let catalog = review.checked(&paths, true, provider)?;
     let bytes = paths
         .auth_store()
         .encrypted_backup(&catalog, provider, &password)?;
     drop(password);
+    destination.verify(output)?;
     write_new(output, &bytes)?;
     eprintln!("Encrypted backup saved. Keep the passphrase separately.");
     Ok(EXIT_SUCCESS)
@@ -88,9 +191,16 @@ fn read_backup(path: &Path) -> Result<Vec<u8>, CliError> {
 pub(super) fn import(path: &Path) -> Result<i32, CliError> {
     require_terminal()?;
     let bytes = read_backup(path)?;
+    let source = file::stamp(path, false).map_err(|_| changed())?;
     let paths = runtime::config_paths(&runtime::current_workspace_root()?)?;
-    let catalog = catalog_for(&paths)?;
+    let destination = Destination::capture(&paths.auth_file)?;
+    let review = Review::capture(&paths)?;
     let password = passphrase("Backup passphrase")?;
+    let catalog = review.checked(&paths, false, None)?;
+    if file::stamp(path, false).ok() != Some(source) {
+        return Err(changed());
+    }
+    destination.verify(&paths.auth_file)?;
     let (added, skipped) = paths
         .auth_store()
         .restore_backup(&catalog, &bytes, &password)?;

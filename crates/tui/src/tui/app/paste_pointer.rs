@@ -1,12 +1,12 @@
-//! A gesture may open one folded range in the private composer. Neither
-//! the gesture nor the rendered targets retain text or issue a command.
+//! A click may open one folded range in the private composer. A wheel
+//! moves its caret. Neither target retains text or issues a command.
 
 use super::{Guard, Host};
 use crate::tui::{state::AppState, tabs::Identity};
 use crossterm::event::{
     MouseButton::Left,
     MouseEvent,
-    MouseEventKind::{Down, Up},
+    MouseEventKind::{Down, ScrollDown, Up},
 };
 use ratatui::layout::{Rect, Size};
 use std::{
@@ -20,27 +20,30 @@ pub(in crate::tui) struct Labels {
     cursor: usize,
     area: Rect,
     pub(in crate::tui) rows: Vec<(Rect, Range<usize>)>,
+    pressed: Option<(u16, u16)>,
+}
+
+fn eligible(state: &AppState) -> bool {
+    state.view.mouse_capture
+        && state.overlay.is_none()
+        && state.prompt_available()
+        && !state.terminals.focused()
+        && state.worker_parent.is_none()
+        && !state.directory_blurred
+        && !state.leader_pending()
+        && !state.selection.active()
+        && state.status_location().is_none()
+        && state.restored_review().is_none()
+        && !state.quit_armed
+        && !state.debug.panel
+        && !state.clipboard_barrier
+        && !state.picker_barrier
+        && !state.history_barrier
 }
 
 impl Labels {
     fn revision(state: &AppState) -> Option<Weak<()>> {
-        if !state.view.mouse_capture
-            || !state.view.paste_summary
-            || !state.overlay.is_none()
-            || !state.prompt_available()
-            || state.terminals.focused()
-            || state.worker_parent.is_some()
-            || state.directory_blurred
-            || state.leader_pending()
-            || state.selection.active()
-            || state.status_location().is_some()
-            || state.restored_review().is_some()
-            || state.quit_armed
-            || state.debug.panel
-            || state.clipboard_barrier
-            || state.picker_barrier
-            || state.history_barrier
-        {
+        if !eligible(state) || !state.view.paste_summary {
             return None;
         }
         state.composer.paste_revision()
@@ -52,6 +55,7 @@ impl Labels {
             cursor: state.composer.cursor(),
             area,
             rows: Vec::new(),
+            pressed: None,
         })
     }
 
@@ -61,18 +65,83 @@ impl Labels {
     }
 }
 
-pub(super) struct Pointer {
+#[derive(Debug)]
+pub(in crate::tui) struct Targets {
+    paste: Option<Labels>,
+    wheel: Option<Wheel>,
+}
+
+impl Targets {
+    pub(in crate::tui) fn painted(
+        state: &AppState,
+        area: Rect,
+        multiline: bool,
+        paste: Option<Labels>,
+    ) -> Option<Box<Self>> {
+        let wheel =
+            if multiline && eligible(state) && state.composer_width == usize::from(area.width) {
+                state.composer.wheel_caret().map(|caret| Wheel {
+                    area,
+                    revision: state.composer.projection_revision(),
+                    caret,
+                    mini: state.mini_replay,
+                    quiet: state.mini_quiet,
+                    summary: state.view.paste_summary,
+                })
+            } else {
+                None
+            };
+        (paste.is_some() || wheel.is_some()).then(|| Box::new(Self { paste, wheel }))
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Wheel {
+    area: Rect,
+    revision: Weak<()>,
+    caret: (usize, bool, Option<usize>),
+    mini: Option<usize>,
+    quiet: bool,
+    summary: bool,
+}
+
+impl Wheel {
+    fn current(&self, state: &AppState) -> bool {
+        eligible(state)
+            && self.mini == state.mini_replay
+            && self.quiet == state.mini_quiet
+            && self.summary == state.view.paste_summary
+            && state.composer_width == usize::from(self.area.width)
+            && state.composer.wheel_caret() == Some(self.caret)
+            && self.revision.ptr_eq(&state.composer.projection_revision())
+    }
+}
+
+pub(super) struct Pointer<T = Labels> {
     pub(super) screen: Size,
-    labels: Labels,
+    labels: T,
     tab: Identity,
     owner: Weak<()>,
     sequence: u64,
     job: Option<u64>,
     epoch: u64,
-    pressed: Option<(u16, u16)>,
 }
 
-impl Pointer {
+impl<T> Pointer<T> {
+    fn bind(host: &Host, screen: Size, labels: T) -> Option<Box<Self>> {
+        let tab = host.state.tabs.find(host.session_id)?;
+        let pointer = Self {
+            screen,
+            labels,
+            tab: tab.identity(),
+            owner: Arc::downgrade(&host.checkout_owner),
+            sequence: host.job_seq,
+            job: host.active_job,
+            epoch: host.state.transcript_epoch,
+        };
+        pointer.current(host).then(|| Box::new(pointer))
+    }
+
     fn current(&self, host: &Host) -> bool {
         self.tab.id == host.session_id
             && host.state.session_id == Some(self.tab.id)
@@ -90,14 +159,20 @@ impl Pointer {
             && host.active_clipboard.is_none()
             && host.terminal_action.is_none()
             && host.subtask.is_none()
-            && self.labels.current(&host.state)
     }
 }
 
 impl Host {
     pub(super) fn paint_paste_labels(&mut self, screen: Size) {
         let prior = self.paste_pointer.take();
-        let Some(labels) = self.state.paste_labels.take() else {
+        self.prompt_wheel = None;
+        let Some(targets) = self.state.composer_targets.take() else {
+            return;
+        };
+        self.prompt_wheel = targets
+            .wheel
+            .and_then(|wheel| Pointer::bind(self, screen, wheel));
+        let Some(labels) = targets.paste else {
             return;
         };
         if let Some(prior) = prior.filter(|p| {
@@ -105,31 +180,74 @@ impl Host {
                 && p.labels.area == labels.area
                 && p.labels.rows == labels.rows
                 && p.current(self)
+                && p.labels.current(&self.state)
         }) {
             self.paste_pointer = Some(prior);
             return;
         }
-        let Some(tab) = self.state.tabs.find(self.session_id) else {
-            return;
-        };
-        let pointer = Pointer {
-            screen,
-            labels: *labels,
-            tab: tab.identity(),
-            owner: Arc::downgrade(&self.checkout_owner),
-            sequence: self.job_seq,
-            job: self.active_job,
-            epoch: self.state.transcript_epoch,
-            pressed: None,
-        };
-        if pointer.current(self) {
-            self.paste_pointer = Some(Box::new(pointer));
+        if labels.current(&self.state) {
+            self.paste_pointer = Pointer::bind(self, screen, labels);
         }
+    }
+
+    pub(super) fn scroll_prompt(
+        &mut self,
+        mut pointer: Box<Pointer<Wheel>>,
+        mouse: MouseEvent,
+    ) -> bool {
+        if !pointer
+            .labels
+            .area
+            .contains((mouse.column, mouse.row).into())
+        {
+            return false;
+        }
+        if !mouse.modifiers.is_empty()
+            || !pointer.current(self)
+            || !pointer.labels.current(&self.state)
+            || !self.wheel_owner(pointer.tab.id)
+        {
+            return true;
+        }
+        self.state.wheel_prompt(mouse.kind == ScrollDown);
+        // A trackpad can queue several notches before the next draw. Keep
+        // only our own caret motion, never a changed draft or a click target.
+        if let Some(caret) = self.state.composer.wheel_caret() {
+            pointer.labels.caret = caret;
+            self.prompt_wheel = Some(pointer);
+        }
+        true
+    }
+
+    fn wheel_owner(&self, id: uuid::Uuid) -> bool {
+        // Recheck the unarchived owner without waiting behind a concurrent
+        // write. This interaction never needs history or a model request.
+        self.active_agent == self.state.active_agent
+            && self.runner.config().session_id == id
+            && self.runner.config().workspace_root == self.runtime.workspace_root
+            && self.workspace_identity_matches()
+            && self.turn_runner.as_ref().is_none_or(|runner| {
+                !runner.is_cancelled()
+                    && runner.config().session_id == id
+                    && self.same_tab_route(runner)
+            })
+            && self
+                .runtime
+                .repository
+                .try_primary_chat_pair(id, self.active_agent.as_deref(), id)
+                .is_ok_and(|pair| {
+                    pair.is_some_and(|(row, _)| {
+                        row.workspace_path == self.runtime.workspace_key
+                            && row.mode == self.state.mode
+                            && row.model_id == self.state.model_id
+                            && self.state.tabs.find(id).is_some_and(|tab| tab.owns(&row))
+                    })
+                })
     }
 
     pub(super) fn paste_click(&mut self, mut pointer: Box<Pointer>, mouse: MouseEvent) -> bool {
         let point = (mouse.column, mouse.row);
-        let pressed = pointer.pressed.take();
+        let pressed = pointer.labels.pressed.take();
         let source = pointer
             .labels
             .rows
@@ -145,6 +263,7 @@ impl Host {
             return false;
         }
         if !pointer.current(self)
+            || !pointer.labels.current(&self.state)
             || !self.prompt_owner(pointer.tab.id).is_some_and(|row| {
                 self.visible_copy_owner(&row) && self.foreground_owner_matches(&row)
             })
@@ -156,7 +275,7 @@ impl Host {
             return true;
         }
         if mouse.kind == Down(Left) {
-            pointer.pressed = Some(point);
+            pointer.labels.pressed = Some(point);
             self.paste_pointer = Some(pointer);
         } else if let Some((_, span)) = source {
             if Guard::new(&self.runtime, &self.secret_store).is_ok_and(|guard| {

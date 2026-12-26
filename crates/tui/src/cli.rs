@@ -115,6 +115,7 @@ pub mod artifact;
 pub(crate) mod attachments;
 pub mod auth;
 mod auth_backup;
+mod auth_picker;
 pub mod config;
 mod context;
 pub mod debug;
@@ -129,6 +130,7 @@ mod interactive;
 mod logging;
 pub use logging::LogLevel;
 mod opencode_json;
+use opencode_json::RunStage;
 mod output_schema;
 mod references;
 mod session_pager;
@@ -138,6 +140,7 @@ pub mod history;
 pub mod inventory;
 pub mod mcp_add;
 pub mod mcp_auth;
+mod mcp_list;
 pub mod mcp_skills;
 mod mcp_timeout;
 mod model;
@@ -414,6 +417,15 @@ pub struct RunArgs {
     /// provider retries and auxiliary requests such as titles and summaries.
     #[arg(long, visible_alias = "steps", value_name = "N")]
     pub max_steps: Option<std::num::NonZeroU32>,
+    /// Keep this run open for its own background jobs.
+    ///
+    /// Allow follow-up model calls within --max-steps to use completed
+    /// results. The shared wait budget is 1–86400 seconds (default 300).
+    /// It excludes ordinary model and tool execution. Omit this option
+    /// to keep the normal one-shot shell lifetime.
+    #[arg(long, value_name="SECONDS",num_args=0..=1,require_equals=true,
+        default_missing_value="300",value_parser=clap::value_parser!(u32).range(1..=86400))]
+    pub wait_for_jobs: Option<u32>,
     /// Auto-approve eligible `ask` requests. Denials still apply. Separately billed
     /// classifications require an exact approval and one-time prompts stay blocked.
     #[arg(long, visible_alias = "auto", aliases = ["yolo", "dangerously-skip-permissions"])]
@@ -725,6 +737,9 @@ pub enum AuthListFormat {
 /// List connected providers without showing credentials.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct AuthListArgs {
+    /// Show just the saved accounts and environment keys in use.
+    #[arg(long)]
+    pub connected: bool,
     /// Print JSON without any credential values.
     #[arg(long, conflicts_with = "format")]
     pub json: bool,
@@ -966,6 +981,9 @@ pub async fn run(cli: Cli) -> i32 {
     match Box::pin(dispatch(command, auto)).await {
         Ok(code) => code,
         Err(error) => {
+            if let Some(code) = tui::terminal::prompt_exit() {
+                return code;
+            }
             eprintln!("error: {}", display::prose(&error.to_string()));
             if let CliError::Runtime(RuntimeError::Config(ConfigError::MissingApiKey(missing))) =
                 &error
@@ -982,7 +1000,20 @@ async fn dispatch(command: Command, auto: bool) -> Result<i32, CliError> {
         Command::Tui(args) => Box::pin(interactive::launch(args, auto)).await,
         Command::Mini(args) => Box::pin(interactive::launch_mini(args)).await,
         Command::Worktree(operation) => worktree::command(operation).await,
-        Command::Run(args) => Box::pin(run_command(args)).await,
+        Command::Run(args) => {
+            let compatible = args.format == Some(RunFormat::OpenCode);
+            let mut stage = RunStage::Options;
+            let result = Box::pin(run_command(args, &mut stage)).await;
+            if compatible && !matches!(stage, RunStage::Streaming) {
+                if let Err(error) = &result {
+                    // Startup failed even if the consumer has closed its pipe.
+                    // Never fall back to the original, potentially private diagnostic.
+                    print_listing(|out| stage.report(out, error))?;
+                    return Ok(EXIT_ERROR);
+                }
+            }
+            result
+        }
         Command::References { json } => references::list(json),
         Command::Sessions(args) => sessions_command(args, false).await,
         Command::Session(args) => session::command(args).await,
@@ -1024,12 +1055,13 @@ fn print_missing_key_hint(missing: &MissingApiKey) {
 // `run`
 // ---------------------------------------------------------------------------
 
-struct RunFiles {
+struct RunSetup<'a> {
+    stage: &'a mut RunStage,
     attachments: Vec<UserAttachment>,
     output: final_output::RunOutput,
 }
 
-async fn run_command(mut args: RunArgs) -> Result<i32, CliError> {
+async fn run_command(mut args: RunArgs, stage: &mut RunStage) -> Result<i32, CliError> {
     // Keep callers constructing RunArgs directly subject to the same
     // conflicts as Clap, before reading stdin or selecting local files.
     if args.ephemeral
@@ -1065,6 +1097,7 @@ async fn run_command(mut args: RunArgs) -> Result<i32, CliError> {
                 .map_err(|error| CliError::Message(format!("invalid --title: {error}")))?,
         );
     }
+    *stage = RunStage::Output;
     let output = final_output::RunOutput::load(&args)?;
     let explicit_text_count = args.context_files.len();
     args.files.retain(|path| {
@@ -1079,9 +1112,11 @@ async fn run_command(mut args: RunArgs) -> Result<i32, CliError> {
     if args.stdin || !args.context_files.is_empty() || !args.references.is_empty() {
         let mut text = (!args.prompt.is_empty()).then(|| args.prompt.join(" "));
         if args.stdin {
+            *stage = RunStage::Input;
             text = Some(stdin::read_prompt(text)?);
         }
         if !args.context_files.is_empty() || !args.references.is_empty() {
+            *stage = RunStage::Attachments;
             let (with_context, bytes) = context::append(
                 text,
                 &args.context_files,
@@ -1094,8 +1129,10 @@ async fn run_command(mut args: RunArgs) -> Result<i32, CliError> {
         }
         args.prompt = text.into_iter().collect();
     }
+    *stage = RunStage::Attachments;
     let attachments = attachments::load(&args.files, context_bytes)?;
     if attachments.is_empty() && args.prompt.iter().all(|text| stdin::is_blank(text)) {
+        *stage = RunStage::Input;
         let message = if args.ephemeral {
             "--ephemeral requires a prompt or attachment."
         } else if args.fast {
@@ -1107,10 +1144,12 @@ async fn run_command(mut args: RunArgs) -> Result<i32, CliError> {
         };
         return Err(CliError::Message(message.into()));
     }
+    *stage = RunStage::Workspace;
     let workspace_root = worktree::resolve(runtime::current_workspace_root()?, &args).await?;
     let workspace_key = normalize_path(&workspace_root);
     let paths = runtime::config_paths(&workspace_root)?;
     let mut options = RuntimeOptions::new(workspace_root);
+    options.headless_output = true;
     let existing = if args.ephemeral {
         if let Some(target) = &output.file {
             target.outside_profile(&paths)?;
@@ -1122,6 +1161,7 @@ async fn run_command(mut args: RunArgs) -> Result<i32, CliError> {
         );
         None
     } else {
+        *stage = RunStage::Session;
         // Resolve the session before starting MCP or creating a chat.
         let repository = SqliteRepository::open(runtime::database_path(&paths))?;
         let existing = resolve_continued_session(
@@ -1150,6 +1190,7 @@ async fn run_command(mut args: RunArgs) -> Result<i32, CliError> {
     let options = options
         .with_mode(mode)
         .with_permission_mode(permission_mode);
+    *stage = RunStage::Model;
     let (mut runtime, model_note, variant) = if let Some(requested) = &args.model {
         let loaded = ConfigLoader::new(paths).load()?;
         let (id, variant) = model::resolve(&loaded.catalog, requested)?;
@@ -1168,7 +1209,8 @@ async fn run_command(mut args: RunArgs) -> Result<i32, CliError> {
         mode,
         model_note,
         variant,
-        RunFiles {
+        RunSetup {
+            stage,
             attachments,
             output,
         },
@@ -1424,12 +1466,9 @@ async fn run_with_runtime(
     mode: AgentMode,
     model_note: Option<String>,
     variant: Option<model::Variant>,
-    files: RunFiles,
+    setup: RunSetup<'_>,
 ) -> Result<i32, CliError> {
-    let RunFiles {
-        attachments,
-        output,
-    } = files;
+    let attachments = &setup.attachments;
     for outcome in &runtime.mcp_outcomes {
         if let McpServerOutcome::Failed { name, error } = outcome {
             eprintln!("warning: MCP server `{name}` was skipped: {error}");
@@ -1440,6 +1479,7 @@ async fn run_with_runtime(
     }
 
     if args.fast || !attachments.is_empty() {
+        *setup.stage = RunStage::Agent;
         // Resolve exactly the same agent as select_session before changing
         // the session sidecar, creating a fork or falling back to a model.
         let candidate = match (args.agent.as_deref(), existing.as_ref()) {
@@ -1449,6 +1489,7 @@ async fn run_with_runtime(
         };
         let name = candidate.as_deref().unwrap_or("build");
         if !attachments.is_empty() {
+            *setup.stage = RunStage::Attachments;
             let model = runtime.effective_model_for_agent(name);
             if attachments
                 .iter()
@@ -1461,7 +1502,7 @@ async fn run_with_runtime(
             {
                 return Err(CliError::Message("Recording input requires the selected agent and model. Resolve model overrides or fallback first.".into()));
             }
-            opencode_core::agent::validate_model_attachments(&model, &attachments)
+            opencode_core::agent::validate_model_attachments(&model, attachments)
                 .map_err(|error| CliError::Message(error.to_string()))?;
             if model.input_media.as_ref().and_then(|rules| rules.pdf)
                 == Some(opencode_core::PdfInput::Gateway)
@@ -1473,6 +1514,7 @@ async fn run_with_runtime(
             }
         }
         if args.fast {
+            *setup.stage = RunStage::Model;
             let effective = runtime.exact_primary_model(name)
             .ok_or_else(|| CliError::Message("Fast mode requires the original agent and its model. Select --agent build or restore the missing configuration.".into()))?;
             if model_note.is_some() || (args.model.is_some() && effective.id != runtime.model.id) {
@@ -1484,6 +1526,7 @@ async fn run_with_runtime(
         }
     }
 
+    *setup.stage = RunStage::Agent;
     let (existing, agent) = select_session(
         runtime,
         existing,
@@ -1493,15 +1536,7 @@ async fn run_with_runtime(
         args.title.as_deref(),
     )?;
     model::apply_launch_variant(runtime, agent.as_deref(), args.model.as_deref(), variant);
-    Box::pin(execute_run(
-        runtime,
-        existing,
-        agent,
-        args,
-        attachments,
-        output,
-    ))
-    .await
+    Box::pin(execute_run(runtime, existing, agent, args, setup)).await
 }
 
 /// Run one turn, render its events, and return the exit code.
@@ -1515,9 +1550,14 @@ async fn execute_run(
     existing: Option<SessionRecord>,
     agent: Option<String>,
     args: &RunArgs,
-    attachments: Vec<UserAttachment>,
-    output: final_output::RunOutput,
+    setup: RunSetup<'_>,
 ) -> Result<i32, CliError> {
+    let RunSetup {
+        stage,
+        attachments,
+        output,
+    } = setup;
+    *stage = RunStage::Session;
     let opencode = args.format == Some(RunFormat::OpenCode);
     let json = opencode || args.json || args.format == Some(RunFormat::Json);
     let auto_approve = args.yes;
@@ -1578,6 +1618,9 @@ async fn execute_run(
     if let Some(limit) = args.max_steps {
         runner = runner.with_parent_step_limit(limit);
     }
+    if let Some(seconds) = args.wait_for_jobs {
+        runner = runner.with_job_wait(std::time::Duration::from_secs(u64::from(seconds)));
+    }
     if let Some(schema) = &output.schema {
         runner = runner.with_output_schema(schema.as_value().clone());
     }
@@ -1587,6 +1630,9 @@ async fn execute_run(
     let mut renderer = EventRenderer::new(json);
     renderer.thinking = args.thinking;
     if opencode {
+        // Once the parent renderer owns the stream, it also owns its only
+        // terminal error, including late failures during answer delivery.
+        *stage = RunStage::Streaming;
         renderer.opencode = Some(opencode_json::Stream::new(session.id, args.thinking));
     }
     renderer.structured = output.schema.is_some();
@@ -1641,7 +1687,20 @@ async fn execute_run(
         Err(e) if saving && e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         result => result,
     };
-    progress(print_result)?;
+    if let Err(error) = progress(print_result) {
+        // An incomplete progress stream must not end in a success record. An
+        // explicit file can still use the independently verified final answer.
+        if saving {
+            if let Ok(outcome) = &turn_result {
+                if runtime::exit_code_for(outcome, runtime.permission_tracker.is_denied())
+                    == EXIT_SUCCESS
+                {
+                    output.deliver(&runtime.repository, outcome, true)?;
+                }
+            }
+        }
+        return Err(error.into());
+    }
 
     let outcome = match turn_result {
         Ok(outcome) => outcome,
@@ -1699,50 +1758,66 @@ async fn render_events(
     // races with an event is never lost by dropping a freshly created waiter.
     let notified = turn_done.notified();
     tokio::pin!(notified);
-    'events: loop {
-        tokio::select! {
+    loop {
+        // Wait for a wakeup only when idle. Synchronous bursts such as a
+        // maximal tool batch must not spend one Tokio poll budget per event.
+        let received = tokio::select! {
             biased;
-            received = receiver.recv() => {
-                match received {
-                    Ok(event) => {
-                        if renderer.handle_for_turn(&event, parent_session_id)? {
-                            break 'events;
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        renderer.lagged(skipped)?;
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break 'events,
+            _ = notified.as_mut() => break,
+            received = receiver.recv() => received,
+        };
+        match received {
+            Ok(event) => {
+                if renderer.handle_for_turn(&event, parent_session_id)? {
+                    return Ok(());
                 }
             }
-            _ = notified.as_mut() => {
-                return drain_turn_events(receiver, renderer, parent_session_id);
-            }
+            Err(broadcast::error::RecvError::Lagged(skipped)) => renderer.lagged(skipped)?,
+            Err(broadcast::error::RecvError::Closed) => return Ok(()),
+        }
+        match drain_turn_events(receiver, renderer, parent_session_id)? {
+            Drained::Finished => return Ok(()),
+            Drained::Batch => tokio::task::yield_now().await,
+            Drained::Empty => {}
+        }
+    }
+    // Some startup failures have no TurnFinished. Limit the drain to the
+    // backlog at completion so a busy background task cannot keep us alive.
+    for _ in 0..receiver.len().div_ceil(RENDER_BATCH) {
+        match drain_turn_events(receiver, renderer, parent_session_id)? {
+            Drained::Empty | Drained::Finished => break,
+            Drained::Batch => tokio::task::yield_now().await,
         }
     }
     Ok(())
+}
+
+const RENDER_BATCH: usize = 256;
+
+enum Drained {
+    Finished,
+    Empty,
+    Batch,
 }
 
 fn drain_turn_events(
     receiver: &mut broadcast::Receiver<AgentEvent>,
     renderer: &mut EventRenderer,
     parent_session_id: Uuid,
-) -> io::Result<()> {
-    loop {
+) -> io::Result<Drained> {
+    for _ in 0..RENDER_BATCH {
         match receiver.try_recv() {
             Ok(event) => {
                 if renderer.handle_for_turn(&event, parent_session_id)? {
-                    return Ok(());
+                    return Ok(Drained::Finished);
                 }
             }
-            Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
-                renderer.lagged(skipped)?;
-            }
-            Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => {
-                return Ok(())
-            }
+            Err(broadcast::error::TryRecvError::Lagged(skipped)) => renderer.lagged(skipped)?,
+            Err(broadcast::error::TryRecvError::Empty) => return Ok(Drained::Empty),
+            Err(broadcast::error::TryRecvError::Closed) => return Ok(Drained::Finished),
         }
     }
+    Ok(Drained::Batch)
 }
 
 /// Renders `AgentEvent`s as either NDJSON (`--json`) or a human-readable stream.
@@ -1776,6 +1851,12 @@ impl EventRenderer {
     fn lagged(&mut self, skipped: u64) -> io::Result<()> {
         if let Some(stream) = &mut self.opencode {
             return stream.incomplete(&mut io::stdout().lock());
+        }
+        if self.json {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Incomplete JSON event stream. {skipped} events were dropped."),
+            ));
         }
         eprintln!("warning: event stream lagged; {skipped} events were dropped");
         Ok(())
@@ -1873,6 +1954,19 @@ impl EventRenderer {
                 } else {
                     eprintln!("tool {} ok", display::label(name));
                 }
+            }
+            AgentEvent::BackgroundWait {
+                shell_ids,
+                worker_ids,
+                ..
+            } => {
+                if self.streamed_text && !self.text_ends_with_newline {
+                    io::stdout().lock().write_all(b"\n")?;
+                    self.text_ends_with_newline = true;
+                }
+                let count = shell_ids.len() + worker_ids.len();
+                let plural = if count == 1 { "" } else { "s" };
+                eprintln!("waiting for {count} background job{plural}");
             }
             AgentEvent::ProviderRetry {
                 attempt,
@@ -2963,111 +3057,20 @@ async fn mcp_list_command(args: ListArgs) -> Result<i32, CliError> {
     if args.json {
         return print_json_listing(&list);
     }
+    let columns = stats::layout::columns();
     if list.servers.is_empty() {
         return print_listing(|out| {
-            writeln!(
+            stats::layout::line(
                 out,
-                "No MCP servers configured in the global config ({}).",
-                display::label(&paths.global_config.to_string_lossy())
+                columns.unwrap_or(usize::MAX),
+                &format!(
+                    "No MCP servers configured in the global config ({}).",
+                    display::label(&paths.global_config.to_string_lossy())
+                ),
             )
         });
     }
-    print_listing(|out| write_mcp_list(out, &list))
-}
-
-fn write_mcp_list(out: &mut impl Write, list: &mcp_timeout::Report) -> io::Result<()> {
-    let headers = [
-        "NAME",
-        "TRANSPORT",
-        "ENABLED",
-        "CONNECTED",
-        "STATUS",
-        "AUTH",
-        "TOOLS",
-        "PROMPTS",
-        "RESOURCES",
-        "TEMPLATES",
-    ];
-    let rows: Vec<Vec<String>> = list
-        .servers
-        .iter()
-        .map(|entry| {
-            let server = &entry.server;
-            vec![
-                server.name.clone(),
-                server.transport.clone(),
-                yes_no(server.enabled).to_owned(),
-                yes_no(server.connected).to_owned(),
-                server.status.clone(),
-                server.auth.state.clone(),
-                server.tools.to_string(),
-                server.prompts.to_string(),
-                server.resources.to_string(),
-                server.resource_templates.to_string(),
-            ]
-        })
-        .collect();
-    write!(out, "{}", render_table(&headers, &rows))?;
-    let limits: Vec<Vec<String>> = list
-        .servers
-        .iter()
-        .map(|entry| {
-            let time = &entry.timeout_ms;
-            vec![
-                entry.server.name.clone(),
-                time.startup.to_string(),
-                time.catalog.to_string(),
-                time.execution.to_string(),
-            ]
-        })
-        .collect();
-    writeln!(out, "\nTimeouts in milliseconds")?;
-    write!(
-        out,
-        "{}",
-        render_table(&["NAME", "STARTUP", "CATALOG", "EXECUTION"], &limits)
-    )?;
-    let errors: Vec<&inventory::McpServerRow> = list
-        .servers
-        .iter()
-        .map(|entry| &entry.server)
-        .filter(|server| server.error.is_some())
-        .collect();
-    if !errors.is_empty() {
-        writeln!(out, "\nErrors:")?;
-        for server in errors {
-            if let Some(error) = &server.error {
-                writeln!(
-                    out,
-                    "  {}: {}",
-                    display::label(&server.name),
-                    display::label(error)
-                )?;
-            }
-        }
-    }
-    let auth_notes: Vec<&inventory::McpServerRow> = list
-        .servers
-        .iter()
-        .map(|entry| &entry.server)
-        .filter(|server| server.auth.message.is_some())
-        .collect();
-    if !auth_notes.is_empty() {
-        writeln!(out, "\nAuth notes:")?;
-        for server in auth_notes {
-            if let Some(message) = &server.auth.message {
-                writeln!(
-                    out,
-                    "  {}: {}",
-                    display::label(&server.name),
-                    display::label(message)
-                )?;
-            }
-        }
-    }
-    writeln!(out,
-        "\n`mcp list` connects enabled servers to report live counts. Disabled servers remain stopped. Sign in to a remote HTTP server with `opencode-rs mcp auth <server>` or sign out with `opencode-rs mcp logout <server>`. Stored OAuth tokens refresh silently."
-    )
+    print_listing(|out| mcp_list::render(out, &list, columns))
 }
 
 async fn agents_command(args: AgentsArgs) -> Result<i32, CliError> {
@@ -3190,93 +3193,8 @@ async fn doctor_command(args: DoctorArgs) -> Result<i32, CliError> {
 // `auth set`
 // ---------------------------------------------------------------------------
 
-fn select_provider(
-    provider: Option<String>,
-    saved: Option<&opencode_integrations::config::AuthFile>,
-) -> Result<String, CliError> {
-    let selected = match provider {
-        Some(id) => id,
-        None => pick_provider(saved)?,
-    };
-    let id = selected.trim();
-    if id.is_empty() {
-        return Err(CliError::Message("provider id must not be empty".into()));
-    }
-    // Hand-edited files may have distinct keys that look identical when
-    // pasted into a terminal. Do not guess which account was intended.
-    if saved.is_some_and(|file| {
-        file.providers
-            .keys()
-            .any(|key| key != id && key.trim() == id)
-    }) {
-        return Err(CliError::Message(
-            "Ambiguous saved provider ID. Check auth.toml.".into(),
-        ));
-    }
-    Ok(id.to_owned())
-}
-
-fn pick_provider(
-    saved: Option<&opencode_integrations::config::AuthFile>,
-) -> Result<String, CliError> {
-    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
-        return Err(CliError::Message(
-            "Supply a provider ID when running without a terminal.".into(),
-        ));
-    }
-    let mut ids: Vec<String> = if let Some(saved) = saved {
-        saved.providers.keys().cloned().collect()
-    } else {
-        let paths = runtime::config_paths(&runtime::current_workspace_root()?)?;
-        catalog_for(&paths)?
-            .providers
-            .into_iter()
-            .map(|provider| provider.id)
-            .collect()
-    };
-    if ids.is_empty() {
-        return Err(CliError::Message("No eligible providers found.".into()));
-    }
-    ids.sort_unstable();
-    eprintln!(
-        "{}",
-        if saved.is_some() {
-            "Choose a provider with saved keys"
-        } else {
-            "Choose a provider"
-        }
-    );
-    for (index, id) in ids.iter().enumerate() {
-        eprintln!("{:>3}. {}", index + 1, display::label(id));
-    }
-    eprint!("Provider number or ID (blank to cancel) > ");
-    io::stderr().flush()?;
-    let mut line = String::new();
-    io::stdin().read_line(&mut line)?;
-    let selection = line.trim();
-    if selection.is_empty() {
-        return Err(CliError::Message("Cancelled.".into()));
-    }
-    let numbered = selection
-        .parse::<usize>()
-        .ok()
-        .and_then(|n| n.checked_sub(1))
-        .and_then(|i| ids.get(i));
-    let exact = ids.iter().find(|id| id.as_str() == selection);
-    if numbered.zip(exact).is_some_and(|(a, b)| a != b) {
-        return Err(CliError::Message(
-            "Ambiguous selection. Pass the provider ID on the command line.".into(),
-        ));
-    }
-    numbered
-        .or(exact)
-        .cloned()
-        .ok_or_else(|| CliError::Message("Choose a provider from the list.".into()))
-}
-
 async fn login_command(args: LoginArgs) -> Result<i32, CliError> {
-    let provider = select_provider(args.provider, None)?;
-    auth_set(&provider, args.profile.as_deref()).await
+    auth_set(args.provider.as_deref(), args.profile.as_deref(), true).await
 }
 
 async fn auth_command(args: AuthArgs) -> Result<i32, CliError> {
@@ -3301,136 +3219,167 @@ async fn auth_command(args: AuthArgs) -> Result<i32, CliError> {
             }
             auth::logout_command(provider, account.or(profile).as_deref())
         }
-        AuthCommand::Set { provider } => auth_set(&provider, None).await,
+        AuthCommand::Set { provider } => auth_set(Some(&provider), None, false).await,
         AuthCommand::List(list) => {
-            auth::list_command(ListArgs {
+            let args = ListArgs {
                 json: list.json || list.format == Some(AuthListFormat::Json),
-            })
-            .await
+            };
+            if list.connected {
+                auth::connected(args)
+            } else {
+                auth::list_command(args).await
+            }
         }
         AuthCommand::Remove { provider } => auth::remove_command(&provider).await,
     }
 }
 
-async fn auth_set(provider: &str, profile: Option<&str>) -> Result<i32, CliError> {
+async fn auth_set(
+    requested: Option<&str>,
+    profile: Option<&str>,
+    login: bool,
+) -> Result<i32, CliError> {
+    let stdin = io::stdin();
+    let interactive = stdin.is_terminal();
+    if requested.is_none() && !(interactive && io::stderr().is_terminal()) {
+        return Err(CliError::Message(
+            "Supply a provider ID when running without a terminal.".into(),
+        ));
+    }
     let workspace_root = runtime::current_workspace_root()?;
     let paths: ConfigPaths = runtime::config_paths(&workspace_root)?;
     let catalog = catalog_for(&paths)?;
-    if catalog.provider(provider).is_none() {
-        let mut available: Vec<&str> = catalog
+    let auth_store = paths.auth_store();
+    let auth = auth_store.load()?;
+    let provider = auth::provider_id(requested, &auth, Some(&catalog), auth::Target::Login)?;
+    let provider = provider.as_str();
+    if catalog.provider(provider).is_none() || !login && Some(provider) != requested {
+        let available = catalog
             .providers
             .iter()
-            .map(|spec| spec.id.as_str())
-            .collect();
-        available.sort_unstable();
-        let available = if available.is_empty() {
-            "none".to_owned()
-        } else {
-            available.join(", ")
-        };
+            .map(|spec| auth::label(&auth, &spec.id))
+            .collect::<Vec<_>>()
+            .join(", ");
         return Err(CliError::Message(format!(
-            "unknown provider `{provider}`: not present in the model catalog (available: {available})"
+            "unknown provider `{}`: not present in the model catalog (available: {available})",
+            auth::label(&auth, requested.unwrap_or_default())
         )));
     }
 
-    let auth_store = paths.auth_store();
     if let Some(name) = profile {
         auth_store.validate_profile(provider, name)?;
     }
-    let stdin = io::stdin();
-    let interactive = stdin.is_terminal();
-    if interactive {
-        eprint!("API key for provider `{provider}`: ");
-        io::stderr().flush()?;
+    let expected = auth.providers.get(provider).map(|entry| entry.revision());
+    let name = auth::label(&auth, provider).into_owned();
+    if requested.is_none() {
+        auth::reviewed_catalog(&paths, &catalog, requested, provider, auth::Target::Login)?;
+        if auth_store
+            .load()?
+            .providers
+            .get(provider)
+            .map(|entry| entry.revision())
+            != expected
+        {
+            return Err(CliError::Message(
+                "The saved provider profile changed. Review it again.".into(),
+            ));
+        }
     }
+    drop(auth);
     let raw = if interactive {
-        let key = read_secret_line()?;
-        eprintln!();
-        key
+        loop {
+            let prompt = format!("API key for provider `{name}`: ");
+            let key = zeroize::Zeroizing::new(read_secret_input(Some(&prompt))?);
+            eprintln!();
+            if !login || !key.trim().is_empty() {
+                break key;
+            }
+            eprintln!("API key required. Enter a key or press Esc to cancel.");
+        }
     } else {
-        let mut line = String::new();
+        let mut line = zeroize::Zeroizing::new(String::new());
         stdin.lock().read_line(&mut line)?;
         line
     };
     let key = raw.trim();
     if key.is_empty() {
         return Err(CliError::Message(format!(
-            "no API key provided for provider `{provider}`: input was empty"
+            "no API key provided for provider `{name}`: input was empty"
         )));
     }
 
-    if let Some(name) = profile {
-        auth_store.save_profile(provider, name, key)?;
+    auth::reviewed_catalog(&paths, &catalog, requested, provider, auth::Target::Login)?;
+    if let Some(profile) = profile {
+        auth_store.save_profile_if_current(provider, profile, key, expected.as_ref())?;
     } else {
-        auth_store.save_api_key(provider, key)?;
+        auth_store.save_api_key_if_current(provider, key, expected.as_ref())?;
     }
     // Never print the key itself: only where it was stored.
     println!(
-        "Saved API key for provider `{provider}` to {}",
+        "Saved API key for provider `{name}` to {}",
         auth_store.path().display()
     );
     Ok(EXIT_SUCCESS)
 }
 
-/// Read one line from an interactive terminal with echo disabled (raw mode),
-/// so the API key is never echoed to the screen. Restores cooked mode on drop.
-pub(crate) fn read_secret_line() -> io::Result<String> {
-    use crossterm::event::{read, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-    use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+/// Draw the prompt after disabling echo. Restore the original terminal on exit.
+fn read_secret_input(prompt: Option<&str>) -> io::Result<String> {
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-    struct RawModeGuard;
-    impl Drop for RawModeGuard {
-        fn drop(&mut self) {
-            let _ = disable_raw_mode();
-        }
-    }
-
-    enable_raw_mode()?;
-    let _guard = RawModeGuard;
-    let mut value = String::new();
-    loop {
-        match read()? {
-            Event::Key(KeyEvent {
-                code: KeyCode::Enter,
-                kind: KeyEventKind::Press | KeyEventKind::Repeat,
-                ..
-            }) => break,
-            Event::Key(KeyEvent {
-                code: KeyCode::Char(character),
-                kind: KeyEventKind::Press | KeyEventKind::Repeat,
-                modifiers,
-                ..
-            }) => {
-                if modifiers.contains(KeyModifiers::CONTROL) {
-                    if character == 'c' || character == 'd' {
+    tui::terminal::Prompt::run(
+        || Ok(()),
+        |input| {
+            // A fast paste after the visible prompt must never reach an echoing tty.
+            if let Some(prompt) = prompt {
+                write!(io::stderr(), "{prompt}")?;
+                io::stderr().flush()?;
+            }
+            let mut value = String::new();
+            loop {
+                match input.read()? {
+                    Event::Key(KeyEvent {
+                        code: KeyCode::Enter,
+                        kind: KeyEventKind::Press | KeyEventKind::Repeat,
+                        ..
+                    }) => break,
+                    Event::Key(KeyEvent {
+                        code: KeyCode::Char(character),
+                        kind: KeyEventKind::Press | KeyEventKind::Repeat,
+                        modifiers,
+                        ..
+                    }) => {
+                        if modifiers.contains(KeyModifiers::CONTROL) {
+                            if character == 'c' || character == 'd' {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::Interrupted,
+                                    "Secret entry cancelled",
+                                ));
+                            }
+                        } else {
+                            value.push(character);
+                        }
+                    }
+                    Event::Key(KeyEvent {
+                        code: KeyCode::Backspace,
+                        kind: KeyEventKind::Press | KeyEventKind::Repeat,
+                        ..
+                    }) => {
+                        value.pop();
+                    }
+                    Event::Key(KeyEvent {
+                        code: KeyCode::Esc, ..
+                    }) => {
                         return Err(io::Error::new(
                             io::ErrorKind::Interrupted,
                             "Secret entry cancelled",
                         ));
                     }
-                } else {
-                    value.push(character);
+                    _ => {}
                 }
             }
-            Event::Key(KeyEvent {
-                code: KeyCode::Backspace,
-                kind: KeyEventKind::Press | KeyEventKind::Repeat,
-                ..
-            }) => {
-                value.pop();
-            }
-            Event::Key(KeyEvent {
-                code: KeyCode::Esc, ..
-            }) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "Secret entry cancelled",
-                ));
-            }
-            _ => {}
-        }
-    }
-    Ok(value)
+            Ok(value)
+        },
+    )
 }
 
 #[cfg(test)]
@@ -3510,6 +3459,79 @@ mod event_tests {
         let table = render_table(&["TITLE"], &[vec!["one\nrow\u{1b}".into()]]);
         assert_eq!(table.lines().count(), 2);
         assert!(!table.contains('\u{1b}'));
+    }
+
+    #[tokio::test]
+    async fn bounded_turn_drain_yields_and_preserves_every_receipt_once() {
+        let parent = Uuid::new_v4();
+        let (tx, mut rx) = broadcast::channel(RENDER_BATCH * 4);
+        let step = AgentEvent::StepFinished {
+            session_id: parent,
+            message_id: Uuid::new_v4(),
+            step: 1,
+            model_id: "fixture".into(),
+            usage: opencode_core::TokenUsage {
+                input_tokens: 2,
+                output_tokens: 1,
+                ..Default::default()
+            },
+            cost_usd: 0.125,
+        };
+        let total = 3 * RENDER_BATCH + 7;
+        for _ in 0..total {
+            tx.send(step.clone()).unwrap();
+        }
+        for session_id in [Uuid::new_v4(), parent] {
+            tx.send(AgentEvent::TurnFinished {
+                session_id,
+                steps: 1,
+                reason: TurnStopReason::Completed,
+            })
+            .unwrap();
+        }
+        tx.send(step.clone()).unwrap();
+        let mut renderer = EventRenderer::new(false);
+        assert!(matches!(
+            drain_turn_events(&mut rx, &mut renderer, parent).unwrap(),
+            Drained::Batch
+        ));
+        assert_eq!(renderer.output_tokens as usize, RENDER_BATCH);
+        let done = Arc::new(Notify::new());
+        done.notify_one();
+        render_events(&mut rx, &mut renderer, done, parent)
+            .await
+            .unwrap();
+        assert_eq!(renderer.input_tokens as usize, 2 * total);
+        assert_eq!(renderer.output_tokens as usize, total);
+        assert_eq!(renderer.cost_usd, total as f64 * 0.125);
+        assert_eq!(rx.try_recv().unwrap(), step);
+    }
+
+    #[tokio::test]
+    async fn machine_stream_loss_is_an_error_before_reporting_a_completed_turn() {
+        let session_id = Uuid::new_v4();
+        for done in [false, true] {
+            let (tx, mut rx) = broadcast::channel(1);
+            let finished = AgentEvent::TurnFinished {
+                session_id,
+                steps: 1,
+                reason: TurnStopReason::Completed,
+            };
+            for _ in 0..2 {
+                tx.send(finished.clone()).unwrap();
+            }
+            let notify = Arc::new(Notify::new());
+            if done {
+                notify.notify_one();
+            }
+            let error = render_events(&mut rx, &mut EventRenderer::new(true), notify, session_id)
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains("Incomplete JSON event stream"));
+            assert_eq!(rx.try_recv().unwrap(), finished);
+        }
+        assert!(EventRenderer::new(false).lagged(1).is_ok());
     }
 
     #[test]

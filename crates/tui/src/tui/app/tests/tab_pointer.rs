@@ -1608,6 +1608,203 @@ async fn clipped(f: &TuiFixture) -> (Host, [Uuid; 3]) {
 }
 
 #[tokio::test]
+async fn compact_tab_preview_restores_the_original_frame_and_clamps_inside_the_transcript() {
+    use crate::tui::tabs::{Activity, RunState};
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let (mut host, ids) = clipped(&fixture).await;
+    for _ in 0..3 {
+        new_tab(&mut host).await;
+    }
+    let active = host.session_id;
+    changed_title(&mut host, active, "Last tab near the bottom");
+    host.state.composer.set_text("still editing");
+    host.state.view.vertical_tabs = true;
+    host.state.view.tab_width = 5;
+    host.state.tabs.running.insert(
+        ids[0],
+        Activity {
+            state: RunState::Question,
+            queued: 8,
+        },
+    );
+    let title = format!("{}e\u{301}界Private suffix", "x".repeat(50));
+    changed_title(&mut host, ids[0], &title);
+    for animations in [true, false] {
+        host.state.view.animations = animations;
+        host.state.view.compact_tab_preview = true;
+        let before = lines(&mut host, W, 12);
+        assert!(before[2].starts_with(" 1? │"), "{before:?}");
+        assert!(!before.concat().contains("xxx"));
+        assert!(!send(&mut host, Moved, 2, 2, KeyModifiers::NONE).await);
+        let due = host.state.tab_pointer.hover_deadline().unwrap();
+        assert!(!send(&mut host, Moved, 3, 2, KeyModifiers::NONE).await);
+        assert_eq!(host.state.tab_pointer.hover_deadline(), Some(due));
+        assert!(!host.finish_tab_hover_at((W, 12).into(), due - Duration::from_millis(1)));
+        assert_eq!(lines(&mut host, W, 12), before);
+        assert!(host.finish_tab_hover_at((W, 12).into(), due));
+        let shown = lines(&mut host, W, 12);
+        assert_eq!(shown[0], before[0]);
+        assert!(
+            shown[2].contains(&format!("{}e\u{301}…", "x".repeat(50))),
+            "{shown:?}"
+        );
+        assert!(shown[3].contains("Tab 1 · question"));
+        assert!(!shown.concat().contains("Private suffix"));
+        assert!(!shown.concat().contains("private alpha"));
+        assert!(!format!("{:?}", host.state.tab_pointer).contains("xxx"));
+        assert!(host.state.tab_pointer.marquee_deadline().is_none());
+        assert!(send(&mut host, Moved, 2, 7, KeyModifiers::NONE).await);
+        let due = host.state.tab_pointer.hover_deadline().unwrap();
+        assert!(host.finish_tab_hover_at((W, 12).into(), due));
+        let bottom = lines(&mut host, W, 12);
+        assert!(bottom[5].contains("Last tab near the bottom"), "{bottom:?}");
+        assert!(bottom[6].contains("Tab 6 · current"), "{bottom:?}");
+        assert_eq!(bottom[8..], before[8..]);
+        assert!(send(&mut host, Moved, 90, 5, KeyModifiers::NONE).await);
+        assert_eq!(lines(&mut host, W, 12), before);
+        assert_eq!(host.state.composer.text(), "still editing");
+        assert_eq!(host.session_id, active);
+    }
+}
+
+#[tokio::test]
+async fn compact_tab_preview_never_reuses_a_stale_hidden_or_unreviewed_title() {
+    for reason in [
+        "secret",
+        "redacted",
+        "worker",
+        "blurred",
+        "archived",
+        "renamed",
+        "policy",
+        "later-write",
+        "setting",
+        "modal",
+        "mini",
+        "resize",
+        "reordered",
+        "drag",
+        "input",
+    ] {
+        let f = TuiFixture::new("http://127.0.0.1:1");
+        let (mut host, ids) = clipped(&f).await;
+        let repo = host.runtime.repository.clone();
+        host.state.view.vertical_tabs = true;
+        host.state.view.tab_width = 5;
+        host.state.view.compact_tab_preview = true;
+        if reason == "secret" {
+            changed_title(&mut host, ids[0], "Review Unicode tui-test-key");
+        }
+        let frame = lines(&mut host, W, H);
+        assert!(!frame.concat().contains("Review Unicode"));
+        assert!(!send(&mut host, Moved, 2, 2, KeyModifiers::NONE).await);
+        let due = host.state.tab_pointer.hover_deadline().unwrap();
+        match reason {
+            "redacted" => host.state.tabs.redact_titles(|_| false),
+            "worker" => host.state.tabs.open[0].parent = Some(ids[2]),
+            "blurred" => host.state.directory_blurred = true,
+            "archived" => repo.set_session_archived(ids[0], true).unwrap(),
+            "renamed" => {
+                repo.update_session_title(ids[0], "Changed title").unwrap();
+            }
+            "policy" => f.write_global_config("[permissions.read]\n'history://search'='deny'\n"),
+            "later-write" => {
+                assert!(host.finish_tab_hover_at((W, H).into(), due));
+                assert!(lines(&mut host, W, H).concat().contains("Review Unicode"));
+                repo.set_session_archived(ids[0], true).unwrap();
+                host.expire_compact_preview();
+            }
+            "setting" => host.state.view.compact_tab_preview = false,
+            "modal" => host.state.open_help(),
+            "mini" => host.state.mini_replay = Some(0),
+            "resize" => {
+                assert!(host.finish_tab_hover_at((W - 1, H).into(), due));
+            }
+            "reordered" => host.state.tabs.open.swap(0, 1),
+            "drag" => {
+                send(&mut host, Down(Left), 2, 2, KeyModifiers::NONE).await;
+                send(&mut host, Drag(Left), 2, 3, KeyModifiers::NONE).await;
+            }
+            "input" => host_key_plain(&mut host, KeyCode::Char('!')).await,
+            _ => {}
+        }
+        assert!(!host.finish_tab_hover_at((W, H).into(), due), "{reason}");
+        let view = lines(&mut host, W, H).concat();
+        for private in [
+            "Review Unicode",
+            "tui-test-key",
+            "private alpha",
+            "Changed title",
+        ] {
+            assert!(!view.contains(private), "{reason}: {view}");
+        }
+        assert!(
+            host.state.tab_pointer.compact_revision().is_none(),
+            "{reason}"
+        );
+        assert!(
+            host.state.tab_pointer.hover_deadline().is_none(),
+            "{reason}"
+        );
+        assert_eq!(host.session_id, ids[2]);
+    }
+}
+
+#[tokio::test]
+async fn compact_tab_preview_consumes_covered_input_until_repaint_without_grabbing_tab_clicks() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let (mut host, ids) = clipped(&fixture).await;
+    host.state.view.vertical_tabs = true;
+    host.state.view.tab_width = 5;
+    host.state.view.compact_tab_preview = true;
+    for _ in 0..30 {
+        host.state
+            .push_notice(NoticeKind::Info, "Scroll underneath");
+    }
+    let baseline = lines(&mut host, W, H);
+    assert!(!send(&mut host, Moved, 2, 2, KeyModifiers::NONE).await);
+    let due = host.state.tab_pointer.hover_deadline().unwrap();
+    assert!(host.finish_tab_hover_at((W, H).into(), due));
+    assert!(lines(&mut host, W, H)[2].contains("Review Unicode"));
+    for kind in [
+        Down(Left),
+        Drag(Left),
+        Up(Left),
+        MouseEventKind::ScrollUp,
+        Down(Right),
+        Up(Right),
+    ] {
+        assert!(send(&mut host, kind, 12, 2, KeyModifiers::NONE).await);
+        assert!(!host.state.selection.active());
+        assert_eq!(host.state.scroll_back, 0);
+        assert!(host.state.overlay.is_none());
+        assert_eq!(host.session_id, ids[2]);
+    }
+    assert_eq!(lines(&mut host, W, H), baseline);
+    assert!(
+        send(
+            &mut host,
+            MouseEventKind::ScrollUp,
+            12,
+            2,
+            KeyModifiers::NONE
+        )
+        .await
+    );
+    assert!(host.state.scroll_back > 0);
+    lines(&mut host, W, H);
+    assert!(!send(&mut host, Moved, 2, 2, KeyModifiers::NONE).await);
+    let due = host.state.tab_pointer.hover_deadline().unwrap();
+    assert!(host.finish_tab_hover_at((W, H).into(), due));
+    assert!(lines(&mut host, W, H)[2].contains("Review Unicode"));
+    assert!(send(&mut host, Down(Left), 2, 2, KeyModifiers::NONE).await);
+    assert!(!lines(&mut host, W, H)[2].contains("Review Unicode"));
+    assert!(send(&mut host, Up(Left), 2, 2, KeyModifiers::NONE).await);
+    assert_eq!(host.session_id, ids[0]);
+    assert_eq!(host.state.composer.text(), "private alpha");
+}
+
+#[tokio::test]
 async fn tab_spinner_steps_in_one_cell_without_input_and_keeps_background_waits_static() {
     use crate::tui::tabs::{Activity, RunState};
     let fixture = TuiFixture::new("http://127.0.0.1:1");

@@ -151,6 +151,7 @@ pub use delegation::{contains_background_result, starts_with_background_result};
 mod dispatch;
 mod error;
 mod file_commit;
+mod foreground_wait;
 mod goal;
 mod input_limit;
 mod local_context;

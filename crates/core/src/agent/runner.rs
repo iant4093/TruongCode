@@ -866,6 +866,7 @@ pub struct AgentRunner {
     saved_message: Option<Arc<SavedMessage>>,
     skill_mentions: Option<Arc<SkillMentions>>,
     one_shot_titles: bool,
+    job_wait: Option<Duration>,
     output_schema: Option<serde_json::Value>,
     primary_mode_hint: bool,
     context_estimates: bool,
@@ -1066,6 +1067,16 @@ impl AgentRunner {
         self
     }
 
+    /// Keep a foreground run open to incorporate its background shell
+    /// completions. The time budget covers implicit waits for this prompt's
+    /// jobs, including workers, across all steps. It never adds model steps
+    /// or grants permissions. Child runners retain the default behavior.
+    #[must_use]
+    pub fn with_job_wait(mut self, budget: Duration) -> Self {
+        self.job_wait = Some(budget);
+        self
+    }
+
     /// Finish titling before a one-shot host exits. Automatic titles use
     /// the local prompt fallback. Only an explicit title model uses the network.
     pub fn with_one_shot_titles(mut self) -> Self {
@@ -1127,7 +1138,12 @@ impl AgentRunner {
         self.active_children.install(child, call, join)
     }
 
-    async fn collect_workers(&self, report: Report) -> Option<SteerMessage> {
+    pub(super) fn waiting_workers(&self, report: Report) -> Vec<Uuid> {
+        self.delegation
+            .waiting(self.session_id(), &self.config.workspace_root, report)
+    }
+
+    pub(super) async fn collect_workers(&self, report: Report) -> Option<SteerMessage> {
         self.active_children
             .joining(
                 self.session_id(),
@@ -1378,6 +1394,7 @@ impl AgentRunner {
             saved_message: None,
             skill_mentions: None,
             one_shot_titles: false,
+            job_wait: None,
             output_schema: None,
             primary_mode_hint: false,
             context_estimates: false,
@@ -1967,6 +1984,11 @@ impl AgentRunner {
             (Some(text), Some(resolve)) if text.contains('@') => resolve(text),
             _ => Vec::new(),
         };
+        let mut jobs = super::foreground_wait::Wait::new(if prompt.is_some() {
+            self.job_wait
+        } else {
+            None
+        });
         let mut steps: u32 = 0;
         let persistent_start =
             (config.reasoning_effort == Some(ReasoningEffort::Persistent)).then(now_millis);
@@ -2047,12 +2069,29 @@ impl AgentRunner {
             // If that consumed the penultimate step, preserve the last call
             // for the original siblings and opted-in worker notifications.
             if steps + 1 == max_steps {
-                if let Some(results) = self.collect_workers(Report::Deferred).await {
+                // A tool-only step may have launched more work without
+                // passing through a final answer. Collect those results
+                // before committing the last available provider call.
+                let group = if jobs.reserve_last_call() {
+                    Report::All
+                } else {
+                    Report::Deferred
+                };
+                if let Some(results) = jobs
+                    .workers(self, group)
+                    .await
+                    .map_err(|err| self.abort_turn(steps, err))?
+                {
                     if let Err(error) = self.persist_steers(&mut history, session_id, vec![results])
                     {
                         return Err(self.abort_turn(steps, error));
                     }
                     continuation.reset();
+                }
+                if jobs.reserve_last_call() {
+                    jobs.wait_for_shells(self, true)
+                        .await
+                        .map_err(|err| self.abort_turn(steps, err))?;
                 }
                 if config.cancel.is_cancelled() {
                     return Ok(self.finish_turn(
@@ -2067,7 +2106,7 @@ impl AgentRunner {
             // (including while the session was idle, or while the previous
             // step's provider stream was in flight) as synthetic user messages
             // so the model sees them before this step's request is built.
-            let notices = background_shells::global().take_pending_notices(session_id);
+            let notices = jobs.notices(self);
             let persisted_notices = notices.len();
             if let Err(error) = self.persist_background_notices(&mut history, session_id, notices) {
                 return Err(self.abort_turn(steps, error));
@@ -2142,6 +2181,7 @@ impl AgentRunner {
             self.steer.with(|state| state.set_steps_used(steps));
             let step_number = steps;
             let assistant_id = Uuid::new_v4();
+            jobs.expect_step(assistant_id);
             let mut request = build_completion_request(config, &tool_definitions, &history);
             super::request::describe_mode(&mut request, step_mode, self.primary_mode_hint);
             if let Some(active) = &mut goal {
@@ -2673,7 +2713,11 @@ impl AgentRunner {
                             } else {
                                 Report::Ready
                             };
-                            if let Some(results) = self.collect_workers(report).await {
+                            if let Some(results) = jobs
+                                .workers(self, report)
+                                .await
+                                .map_err(|err| self.abort_turn(steps, err))?
+                            {
                                 if let Err(error) =
                                     self.persist_steers(&mut history, session_id, vec![results])
                                 {
@@ -2697,9 +2741,28 @@ impl AgentRunner {
                         // still allows another call. When the budget is spent
                         // the notice is left pending for the next turn instead
                         // of being claimed and lost.
+                        if steps >= max_steps
+                            && !config.cancel.is_cancelled()
+                            && jobs.outstanding(self)
+                        {
+                            return Ok(self.finish_turn(
+                                steps,
+                                TurnStopReason::MaxSteps,
+                                last_assistant.as_ref(),
+                            ));
+                        }
                         if steps < max_steps && !config.cancel.is_cancelled() {
-                            let notices =
-                                background_shells::global().take_pending_notices(session_id);
+                            jobs.wait_for_shells(self, steps + 1 == max_steps)
+                                .await
+                                .map_err(|err| self.abort_turn(steps, err))?;
+                            if config.cancel.is_cancelled() {
+                                return Ok(self.finish_turn(
+                                    steps,
+                                    TurnStopReason::Cancelled,
+                                    last_assistant.as_ref(),
+                                ));
+                            }
+                            let notices = jobs.notices(self);
                             if !notices.is_empty() {
                                 if let Err(error) = self.persist_background_notices(
                                     &mut history,

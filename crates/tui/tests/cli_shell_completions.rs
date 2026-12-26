@@ -8,6 +8,10 @@ fn invoke(args: &[&str]) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_opencode-rs"))
         .current_dir(env.path())
         .args(args)
+        .env_clear()
+        .env("APPDATA", &config)
+        .env("LOCALAPPDATA", env.path().join("data"))
+        .env("OPENCODE_RS_MODELS", env.path().join("missing.toml"))
         .env("HOME", env.path())
         .env("USERPROFILE", env.path())
         .env("XDG_CONFIG_HOME", &config)
@@ -62,6 +66,7 @@ fn shell_scripts_cover_nested_commands_and_visible_flags_without_setup() {
             "--from-opencode",
             "--auto",
             "--no-session-persistence",
+            "--wait-for-jobs",
             "--steps",
             "--log-level=",
             "--log-level=debug",
@@ -666,4 +671,16 @@ complete -C 'opencode-rs run -- --format op'
         shell_lines(shell, &["--no-config", "-c"], &script, probes),
         ["table", "opencode", "plan", "--protocol=legacy", "db"]
     );
+}
+
+#[test]
+fn offline_root_version_is_one_plain_release_line_with_no_terminal_setup() {
+    let expected = format!(
+        "{} {}\n",
+        opencode_tui::cli::BIN_NAME,
+        opencode_tui::cli::CLI_VERSION
+    );
+    for flag in ["--version", "-V", "-v"] {
+        assert_eq!(invoke(&[flag]), expected);
+    }
 }

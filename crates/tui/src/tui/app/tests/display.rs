@@ -61,7 +61,7 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
     assert_eq!(preferences.value(Setting::Leader), "2250 ms");
     assert_eq!(preferences.value(Setting::Acceleration), "On");
     assert_eq!(preferences.value(Setting::Tabs), "Always");
-    assert_eq!(Setting::ALL.len(), 46);
+    assert_eq!(Setting::ALL.len(), 47);
     press(&mut host, KeyCode::Home).await;
     assert!(matches!(
         host.state.overlay,
@@ -70,16 +70,17 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
     press(&mut host, KeyCode::End).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 45 }
+        Overlay::Transcript { selected: 46 }
     ));
-    assert_eq!(Setting::ALL[45], Setting::Colors);
+    assert_eq!(Setting::ALL[46], Setting::Colors);
     press(&mut host, KeyCode::Up).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 44 }
+        Overlay::Transcript { selected: 45 }
     ));
-    assert_eq!(Setting::ALL[44], Setting::TurnSummary);
+    assert_eq!(Setting::ALL[45], Setting::TurnSummary);
     for (index, expected) in [
+        (44, Setting::CompactTabPreview),
         (43, Setting::DesktopAlerts),
         (42, Setting::TerminalStatus),
         (41, Setting::MiniFooter),
@@ -165,6 +166,12 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
             "Terminal status",
         ),
         (KeyCode::Down, 43, Setting::DesktopAlerts, "Desktop alerts"),
+        (
+            KeyCode::Down,
+            44,
+            Setting::CompactTabPreview,
+            "Compact tab preview",
+        ),
     ] {
         press(&mut host, key).await;
         let Overlay::Transcript { selected } = host.state.overlay else {
@@ -178,14 +185,14 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
     press(&mut host, KeyCode::Down).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 44 }
+        Overlay::Transcript { selected: 45 }
     ));
     press(&mut host, KeyCode::End).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 45 }
+        Overlay::Transcript { selected: 46 }
     ));
-    assert_eq!(Setting::ALL[45], Setting::Colors);
+    assert_eq!(Setting::ALL[46], Setting::Colors);
     press(&mut host, KeyCode::Esc).await;
     assert_eq!(host.state.composer.cursor(), cursor);
     assert_eq!(host.state.composer.text(), "private unsent text");
@@ -258,6 +265,7 @@ async fn palette_finds_display_toggles_without_editing_or_sending_drafts() {
         Setting::DiffContinuous,
         Setting::ReviewWrap,
         Setting::TabWidth,
+        Setting::CompactTabPreview,
         Setting::MiniFooter,
         Setting::CopySelection,
         Setting::OutputRate,
@@ -421,6 +429,42 @@ async fn settings_ctrl(host: &mut Host, ch: char) {
 
 fn settings_screen(host: &mut Host) -> String {
     fork_picker::draw(host, 104, 30)
+}
+
+#[tokio::test]
+async fn compact_tab_preview_is_local_consent_merged_only_on_an_explicit_change() {
+    use crate::tui::display::TranscriptDisplay;
+    let f = TuiFixture::new("http://127.0.0.1:1");
+    f.write_workspace_file("tui-view.json", r#"{"compact_tab_preview":true}"#);
+    let mut host = test_host(&f).await;
+    let original = host.state.view;
+    assert!(!original.compact_tab_preview);
+    host.state.composer.set_text("editable draft");
+    for enabled in [true, false] {
+        press(&mut host, KeyCode::F(3)).await;
+        press(&mut host, KeyCode::Char('/')).await;
+        host_type(&mut host, "tab hover").await;
+        assert!(settings_screen(&mut host).contains("Compact tab preview"));
+        press(&mut host, KeyCode::Enter).await;
+        let Overlay::Transcript { selected } = host.state.overlay else {
+            panic!("missing selection")
+        };
+        assert_eq!(Setting::ALL[selected], Setting::CompactTabPreview);
+        press(&mut host, KeyCode::Right).await;
+        press(&mut host, KeyCode::Esc).await;
+        assert_eq!(host.state.view.compact_tab_preview, enabled);
+        let mut concurrent = original;
+        concurrent.tab_width = 5;
+        concurrent.save(&f.paths.data_dir, Some(original)).unwrap();
+        let saved = TranscriptDisplay::load(&f.paths.data_dir);
+        assert_eq!(saved.compact_tab_preview, enabled);
+        assert_eq!(saved.tab_width, 5);
+        assert_eq!(test_host(&f).await.state.view.compact_tab_preview, enabled);
+        assert_eq!(host.state.composer.text(), "editable draft");
+        let raw = std::fs::read_to_string(f.paths.data_dir.join("tui-view.json")).unwrap();
+        assert_eq!(raw.contains("compact_tab_preview"), enabled);
+        assert!(!raw.contains("editable draft"));
+    }
 }
 
 #[tokio::test]

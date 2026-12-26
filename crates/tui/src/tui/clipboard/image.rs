@@ -55,6 +55,7 @@ const FILES: &str = "Use /attach for files. Clipboard files were not opened.";
 pub(in crate::tui) enum Paste {
     Image(ClipboardImage),
     Text(Zeroizing<String>),
+    Styled(Zeroizing<String>),
 }
 
 fn remote() -> bool {
@@ -78,6 +79,7 @@ async fn paste_with(
 ) -> Result<Paste> {
     receive(reads, timeout, fetch, move |source| match source {
         Source::Text(text) => Ok(Paste::Text(text)),
+        Source::Styled(text) => Ok(Paste::Styled(text)),
         image => prepare(image, limit?).map(Paste::Image),
     })
     .await
@@ -155,12 +157,22 @@ fn text_source(text: &str) -> Result<Source> {
     if text.len() > MAX_PASTE_BYTES {
         return Err(LARGE_TEXT);
     }
+    let plain = crate::tui::paste::without_colors(text);
+    let text = plain.as_ref().map_or(text, |s| s.as_str());
+    if text.is_empty() {
+        return Err(NO_PASTE);
+    }
     if text.chars().any(|ch| {
         !matches!(ch, '\r' | '\n' | '\t') && crate::questions::unsupported_answer_char(ch)
     }) {
         return Err(BAD_TEXT);
     }
-    normalize(text).map(Source::Text).ok_or(LARGE_TEXT)
+    let value = normalize(text).ok_or(LARGE_TEXT)?;
+    Ok(if plain.is_some() {
+        Source::Styled(value)
+    } else {
+        Source::Text(value)
+    })
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
@@ -197,6 +209,7 @@ fn utf16(bytes: Vec<u8>) -> Result<Source> {
 
 enum Source {
     Text(Zeroizing<String>),
+    Styled(Zeroizing<String>),
     Png(Vec<u8>),
     #[cfg(any(target_os = "macos", test))]
     Jpeg(Vec<u8>),
@@ -293,7 +306,7 @@ fn decode(bytes: &[u8], format: ImageFormat) -> Result<DynamicImage> {
 /// clipboard padding, file names and other pasteboard formats stay local.
 fn prepare(source: Source, limit: usize) -> Result<ClipboardImage> {
     let image = match source {
-        Source::Text(_) => return Err(EMPTY),
+        Source::Text(_) | Source::Styled(_) => return Err(EMPTY),
         Source::Png(bytes) => decode(&bytes, ImageFormat::Png)?,
         #[cfg(any(target_os = "macos", test))]
         Source::Jpeg(bytes) => decode(&bytes, ImageFormat::Jpeg)?,

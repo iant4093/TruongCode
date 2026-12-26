@@ -960,6 +960,7 @@ fn event_tag(event: &AgentEvent) -> &'static str {
         AgentEvent::ProviderRetry { .. } => "provider_retry",
         AgentEvent::ContextEstimated { .. } => "context_estimated",
         AgentEvent::StepFinished { .. } => "step_finished",
+        AgentEvent::BackgroundWait { .. } => "background_wait",
         AgentEvent::TurnFinished { .. } => "turn_finished",
         AgentEvent::Error { .. } => "error",
     }

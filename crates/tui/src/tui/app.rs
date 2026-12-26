@@ -538,6 +538,7 @@ pub(crate) struct Host {
     background_pointer: Option<Box<BackgroundPointer>>,
     queue_pointer: Option<Box<QueuePointer>>,
     paste_pointer: Option<Box<paste_pointer::Pointer>>,
+    prompt_wheel: Option<Box<paste_pointer::Pointer<paste_pointer::Wheel>>>,
     completion_pointer: slash_pointer::Pointer,
     /// T101: broker lifecycle events consumed by the event loop (asked /
     /// resolved) so the ask-user overlay follows the waiting tool exactly.
@@ -901,6 +902,7 @@ impl Host {
             background_pointer: None,
             queue_pointer: None,
             paste_pointer: None,
+            prompt_wheel: None,
             completion_pointer: Default::default(),
             question_rx,
             secrets,
@@ -1360,6 +1362,7 @@ impl Host {
                 colors.apply(self.state.colors, self.state.view.colors);
                 self.prepare_file_search(true);
                 self.refresh_worker_launches();
+                self.expire_compact_preview();
                 if !title_failed && super::terminal::title::update(&self.state).is_err() {
                     title_failed = true;
                     self.state.push_notice(
@@ -1391,7 +1394,8 @@ impl Host {
                     self.queue_pointer = None;
                     self.state.queue_labels = Default::default();
                     self.paste_pointer = None;
-                    self.state.paste_labels = None;
+                    self.prompt_wheel = None;
+                    self.state.composer_targets = None;
                     self.state.completion_labels = None;
                     self.completion_pointer = Default::default();
                     self.state.latest_pointer = None;
@@ -1702,6 +1706,7 @@ impl Host {
                                 // corresponding resize event reached this stream.
                                 use crossterm::event::MouseEventKind::{Down, Drag, Up, ScrollUp, ScrollDown, ScrollLeft, ScrollRight};
                                 if mouse_capture && (matches!(mouse.kind, Down(_) | Drag(_) | Up(_))
+                                    || (self.prompt_wheel.is_some() && matches!(mouse.kind, ScrollUp | ScrollDown))
                                     || ((self.state.tab_pointer.captures_tab_scroll() || self.state.tabs.picker.is_some())
                                         && matches!(mouse.kind, ScrollUp | ScrollDown | ScrollLeft | ScrollRight))) {
                                     let size=terminal.size()?;
@@ -1716,12 +1721,14 @@ impl Host {
                                         || self.background_pointer.as_ref().is_some_and(|target| target.screen!=size)
                                         || self.queue_pointer.as_ref().is_some_and(|target| target.screen!=size)
                                         || self.paste_pointer.as_ref().is_some_and(|target| target.screen!=size)
+                                        || self.prompt_wheel.as_ref().is_some_and(|target| target.screen!=size)
                                         || self.state.latest_pointer.as_ref().is_some_and(|target|target.screen!=size)
                                         || self.state.tool_pointer.as_ref().is_some_and(|target| target.screen!=size)
                                     {
                                         self.background_pointer=None;
                                         self.queue_pointer=None;
                                         self.paste_pointer=None;
+                                        self.prompt_wheel=None;
                                         self.state.latest_pointer=None;
                                 self.completion_pointer.invalidate();
                                         self.state.tool_pointer=None;
@@ -1738,6 +1745,7 @@ impl Host {
                                 self.background_pointer=None;
                                 self.queue_pointer=None;
                                 self.paste_pointer=None;
+                                self.prompt_wheel=None;
                                 self.state.latest_pointer=None;
                                 self.completion_pointer.invalidate();
                                 self.state.tool_pointer=None;
@@ -1754,6 +1762,7 @@ impl Host {
                                 self.background_pointer=None;
                                 self.queue_pointer=None;
                                 self.paste_pointer=None;
+                                self.prompt_wheel=None;
                                 self.state.latest_pointer=None;
                                 self.completion_pointer.invalidate();
                                 self.state.tool_pointer=None;
@@ -2351,6 +2360,7 @@ impl Host {
         let tab_picker = self.state.tabs.picker.take();
         let queue = self.queue_pointer.take();
         let paste = self.paste_pointer.take();
+        let prompt_wheel = self.prompt_wheel.take();
         let completion_press = self.completion_pointer.take_press();
         let skill_press = self
             .state
@@ -2375,6 +2385,12 @@ impl Host {
             self.state.latest_pointer = None;
         }
         let tools = self.state.tool_pointer.take();
+        if matches!(&event, Event::Mouse(mouse) if self.state.tab_pointer.covers_preview(*mouse)) {
+            self.state.tab_pointer.leave();
+            self.state.scrollbar_input = None;
+            self.state.selection.clear();
+            return true;
+        }
         if self.handle_failure(&event).await {
             return true;
         }
@@ -3021,6 +3037,16 @@ impl Host {
                     self.state.tab_pointer.clear();
                     self.state.scrollbar_input = None;
                     return true;
+                }
+                if let Some(target) = prompt_wheel.filter(|_| !blocked && !selected) {
+                    if !wheel {
+                        // Motion or a plain click can leave the frame unchanged.
+                        self.prompt_wheel = Some(target);
+                    } else if self.scroll_prompt(target, mouse) {
+                        self.state.tab_pointer.clear();
+                        self.state.scrollbar_input = None;
+                        return true;
+                    }
                 }
                 if !blocked && !wheel && !selected {
                     if paste.is_some_and(|target| self.paste_click(target, mouse)) {

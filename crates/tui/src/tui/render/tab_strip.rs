@@ -129,6 +129,11 @@ pub(super) struct Projection {
 }
 
 impl Projection {
+    fn compact(&self) -> bool {
+        self.width_limit > 0
+            && self.area.width.saturating_add(1) < crate::tui::display::TAB_WIDTH_NAMES
+    }
+
     // Reserve the current marker, complete tab number, one status
     // character and the border even with a three-digit tab index.
     pub(super) fn minimum(count: usize) -> u16 {
@@ -182,6 +187,9 @@ impl Projection {
             width as u16,
             1,
         );
+        // A numbered row has no visible title. Request its normal checked
+        // hover only when this terminal opted in to compact previews.
+        let clipped = clipped || (self.compact() && self.view.compact_tab_preview);
         self.hits.push(Hit {
             cells,
             index,
@@ -345,6 +353,7 @@ struct Hover {
     slot: usize,
     due: Option<Instant>,
     visible: bool,
+    compact_revision: Option<(i64, u64)>,
     motion: Option<Motion>,
 }
 
@@ -395,6 +404,9 @@ impl Window {
 
 #[derive(Debug, Default)]
 pub(in crate::tui) struct Pointer {
+    // Retain the painted area until redraw so an input burst cannot hit
+    // the transcript even after the first event dismisses the title.
+    pub(super) tooltip: Option<Rect>,
     window: Option<Window>,
     scroll_pending: bool,
     indicator_press: Option<(Position, Direction)>,
@@ -555,7 +567,43 @@ impl Pointer {
         self.hover.as_ref()?.due
     }
 
-    pub(in crate::tui) fn resolve_hover(&mut self, allowed: bool) -> bool {
+    pub(in crate::tui) fn compact(&self) -> bool {
+        self.map.as_ref().is_some_and(Projection::compact)
+    }
+
+    pub(in crate::tui) fn covers_preview(&self, event: MouseEvent) -> bool {
+        self.tooltip
+            .is_some_and(|area| area.contains(Position::new(event.column, event.row)))
+    }
+
+    // The rail shares exactly the transcript's height. Clamp above its
+    // last row to leave the status and composer uncovered.
+    pub(super) fn compact_target(&self, state: &AppState) -> Option<(usize, Rect)> {
+        let map = self.map.as_ref()?;
+        let hover = self.hover.as_ref()?;
+        if !hover.visible || !map.compact() || map.area.height < 4 {
+            return None;
+        }
+        let (index, _) = state.hovered_tab()?;
+        let row = map.hits.get(hover.slot)?.cells.y;
+        let x = map.area.right().saturating_add(1);
+        let y = row
+            .saturating_sub(1)
+            .clamp(map.area.top(), map.area.bottom() - 4);
+        // At most 52 title cells with one column of padding on each side.
+        let area = Rect::new(x, y, 56, 4);
+        (map.viewport.intersection(area) == area).then_some((index, area))
+    }
+
+    pub(in crate::tui) fn compact_revision(&self) -> Option<(i64, u64)> {
+        self.hover.as_ref()?.compact_revision
+    }
+
+    pub(in crate::tui) fn resolve_hover(
+        &mut self,
+        allowed: bool,
+        revision: Option<(i64, u64)>,
+    ) -> bool {
         let Some(hover) = self.hover.as_mut() else {
             return false;
         };
@@ -564,7 +612,7 @@ impl Pointer {
             && self
                 .map
                 .as_ref()
-                .is_some_and(|m| m.width_limit > 0 && m.view.animations)
+                .is_some_and(|m| m.width_limit > 0 && !m.compact() && m.view.animations)
         {
             hover.motion = due.map(|start| Motion {
                 due: start + (MARQUEE - PREVIEW),
@@ -573,6 +621,7 @@ impl Pointer {
             });
         }
         hover.visible = allowed;
+        hover.compact_revision = revision.filter(|_| allowed);
         allowed
     }
 
@@ -627,7 +676,10 @@ impl Pointer {
         projection: &Projection,
         state: &'a AppState,
     ) -> Option<(usize, &'a str)> {
-        if !self.hover.as_ref()?.visible || self.map.as_ref() != Some(projection) {
+        if projection.compact()
+            || !self.hover.as_ref()?.visible
+            || self.map.as_ref() != Some(projection)
+        {
             return None;
         }
         let hit = state.hovered_tab()?;
@@ -641,6 +693,16 @@ impl AppState {
         let map = pointer.map.as_ref()?;
         let hit = map.hits.get(pointer.hover.as_ref()?.slot)?;
         let tab = self.tabs.open.get(hit.index)?;
+        if map.compact()
+            && (!self.view.compact_tab_preview
+                || self.directory_blurred
+                || self.worker_parent.is_some()
+                || self.terminals.visible()
+                || self.pip.is_some()
+                || self.failure.is_some())
+        {
+            return None;
+        }
         (self.tab_pointer_ready()
             && !self.selection.active()
             && !self.debug.panel
@@ -697,6 +759,7 @@ impl AppState {
             slot,
             due: Some(Instant::now() + PREVIEW),
             visible: false,
+            compact_revision: None,
             motion: None,
         });
         Some(changed)

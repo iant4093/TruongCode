@@ -58,6 +58,48 @@ fn query(host: &mut Host, text: &str) -> Uuid {
 }
 
 #[tokio::test]
+async fn selected_file_mention_does_not_reopen_a_popup_or_split_across_wrapped_rows() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let long = format!("@long-{}file.rs", "atomic-".repeat(14));
+    let spaced = "docs/界 @ending";
+    for path in [long.as_str(), spaced] {
+        fixture.write_workspace_file(path, "PRIVATE_ATOMIC_BODY");
+    }
+    for mini in [false, true] {
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini.then_some(8);
+        for (needle, path) in [("long", long.as_str()), ("ending", spaced)] {
+            query(&mut host, &format!("read @{needle}"));
+            finish(&mut host).await;
+            assert_eq!(selected_path(&host), path);
+            let picker = draw(&mut host, 196, 24);
+            assert!(!picker.contains("PRIVATE_ATOMIC_BODY"));
+            key(&mut host, KeyCode::Tab).await;
+            assert_eq!(host.state.composer.text(), format!("read {path} "));
+            draw(&mut host, 38, 24);
+            key(&mut host, KeyCode::Left).await;
+            assert!(host.state.overlay.is_none(), "lookup reopened for {path}");
+            assert!(host.file_index.active().is_none());
+            assert_eq!(host.state.composer.cursor(), 5 + path.chars().count());
+            key(
+                &mut host,
+                if path == long {
+                    KeyCode::Up
+                } else {
+                    KeyCode::Left
+                },
+            )
+            .await;
+            assert_eq!(host.state.composer.cursor(), 5);
+            key(&mut host, KeyCode::Delete).await;
+            assert_eq!(host.state.composer.text(), "read  ");
+            assert!(!host.state.has_files() && host.state.pending_permission.is_none());
+            assert!(host.active_job.is_none() && host.state.composer.history().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
 async fn late_fuzzy_subsequences_pick_the_exact_original_file_without_reading_it() {
     let endpoint = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&endpoint.base_url);

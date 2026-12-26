@@ -4,7 +4,7 @@ use std::{
     borrow::Cow,
     fmt,
     ops::Range,
-    sync::{Arc, Weak},
+    sync::{Arc, OnceLock, Weak},
 };
 
 use super::{AppState, Composer, NoticeKind, SteerDraft, UserShell};
@@ -73,9 +73,9 @@ pub(super) struct Marks {
     pub(super) no_queue_merge: bool,
     entries: Vec<Mark>,
     expand_new_pastes: bool,
-    // A weak receipt tracks this projection without retaining draft text.
-    // An edit, new paste or fold change invalidates previous hit targets.
-    paste_revision: Option<Arc<()>>,
+    // Only painted folds and multiline prompts need an identity. Do not
+    // retain any draft characters in pointer targets or hash their contents.
+    projection: OnceLock<Arc<()>>,
 }
 
 impl fmt::Debug for Marks {
@@ -143,9 +143,7 @@ impl Marks {
         if self.entries.len() >= MAX_MARKS || span.is_empty() {
             return;
         }
-        if matches!(kind, Kind::Paste { .. }) {
-            self.paste_revision = Some(Arc::new(()));
-        }
+        self.invalidate_projection();
         let at = self.entries.partition_point(|m| m.span.start < span.start);
         self.entries.insert(at, Mark { span, kind });
     }
@@ -166,16 +164,12 @@ impl Marks {
         });
         if self.entries.is_empty() {
             self.expand_new_pastes = false;
-            self.paste_revision = None;
         }
-        self.invalidate_paste_labels();
+        self.invalidate_projection();
     }
 
-    fn invalidate_paste_labels(&mut self) {
-        if let Some(revision) = &mut self.paste_revision {
-            // Detach from a prior undo entry or painted weak handle.
-            Arc::make_mut(revision);
-        }
+    pub(super) fn invalidate_projection(&mut self) {
+        self.projection.take();
     }
 
     fn has_folded_paste(&self) -> bool {
@@ -185,7 +179,7 @@ impl Marks {
     }
 
     fn toggle_pastes(&mut self) {
-        self.invalidate_paste_labels();
+        self.invalidate_projection();
         self.expand_new_pastes = self.has_folded_paste();
         for mark in &mut self.entries {
             if let Kind::Paste { folded, .. } = &mut mark.kind {
@@ -269,13 +263,16 @@ impl Composer {
         self.local_origin() && !self.marks.no_queue_merge
     }
 
+    pub(in crate::tui) fn projection_revision(&self) -> Weak<()> {
+        Arc::downgrade(self.marks.projection.get_or_init(|| Arc::new(())))
+    }
+
     pub(in crate::tui) fn paste_revision(&self) -> Option<Weak<()>> {
-        let revision = self.marks.paste_revision.as_ref()?;
         (self.local_origin()
             && self.edit.selection.anchor.is_none()
             && !self.command_prefix()
             && self.marks.has_folded_paste())
-        .then(|| Arc::downgrade(revision))
+        .then(|| self.projection_revision())
     }
 
     /// A click changes presentation only. Preserve undo history, all
@@ -296,7 +293,7 @@ impl Composer {
             return false;
         }
         *folded = false;
-        self.marks.invalidate_paste_labels();
+        self.marks.invalidate_projection();
         true
     }
     pub(in crate::tui) fn plain_queue_input(&self) -> bool {
@@ -366,7 +363,7 @@ impl Composer {
             return false;
         }
         *folded = false;
-        self.marks.invalidate_paste_labels();
+        self.marks.invalidate_projection();
         true
     }
 
@@ -435,9 +432,55 @@ impl Composer {
             // Completing or editing a longer filename must not leave a
             // stale reference pointing into the middle of a token.
             matches!(m.kind, Kind::File { .. })
+                && m.span.start < m.span.end
+                && m.span.end <= self.chars.len()
                 && (m.span.start == 0 || self.chars[m.span.start - 1].is_whitespace())
                 && self.chars.get(m.span.end).is_none_or(|c| c.is_whitespace())
         })
+    }
+
+    /// The surrounding whitespace check is shared with the context hint.
+    /// A review excerpt also owns a file mark, but its body stays ordinary
+    /// editable text. Never guess from a typed or pasted path.
+    fn atomic_file(&self, offset: usize) -> Option<&Range<usize>> {
+        let mark = self
+            .files()
+            .find(|m| m.span.start < offset && offset <= m.span.end)?;
+        let Kind::File {
+            label,
+            included: false,
+        } = &mark.kind
+        else {
+            return None;
+        };
+        if self.command_prefix()
+            || !self.chars[mark.span.clone()]
+                .iter()
+                .copied()
+                .eq(label.chars())
+            || !label.is_ascii() && !self.whole_graphemes(&mark.span)
+        {
+            return None;
+        }
+        Some(&mark.span)
+    }
+
+    pub(super) fn at_file_end(&self) -> bool {
+        self.atomic_file(self.cursor)
+            .is_some_and(|span| self.cursor == span.end)
+    }
+
+    pub(super) fn file_edge(&self, offset: usize, forward: bool) -> usize {
+        match self.atomic_file(offset) {
+            Some(span) if offset < span.end => {
+                if forward {
+                    span.end
+                } else {
+                    span.start
+                }
+            }
+            _ => offset,
+        }
     }
 
     fn preview(&self, fold: bool) -> Preview<'_> {

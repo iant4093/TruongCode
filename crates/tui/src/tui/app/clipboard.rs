@@ -179,7 +179,16 @@ impl Host {
                     self.paste_native_text(&text)?;
                     return Ok(None);
                 }
-                Paste::Text(_) => return Err("Expected an image. Draft unchanged."),
+                Paste::Styled(text) if pending.slash.is_none() => {
+                    if self.state.formatted_command(&text) {
+                        return Err("Paste the command as plain text. Draft unchanged.");
+                    }
+                    self.paste_native_text(&text)?;
+                    return Ok(None);
+                }
+                Paste::Text(_) | Paste::Styled(_) => {
+                    return Err("Expected an image. Draft unchanged.")
+                }
                 Paste::Image(image) => image,
             };
             self.state.clipboard_image_limit()?;

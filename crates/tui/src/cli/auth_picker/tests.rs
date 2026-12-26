@@ -1,0 +1,154 @@
+use super::*;
+use crossterm::event::KeyEvent;
+use ratatui::{backend::TestBackend, Terminal};
+
+fn paint(menu: &mut Menu<'_>, width: u16, height: u16) -> String {
+    let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+    term.draw(|frame| draw(frame, menu, true)).unwrap();
+    let mut screen = String::new();
+    for row in term.backend().buffer().content().chunks(usize::from(width)) {
+        for cell in row {
+            screen.push_str(cell.symbol());
+        }
+        screen.push('\n');
+    }
+    screen
+}
+
+fn labels() -> Labels {
+    Labels {
+        title: "Pick",
+        prompt: "Choose a number",
+        empty: "No profiles found",
+        invalid_number: "No profile selected.",
+    }
+}
+
+fn choice(name: &str) -> Choice<'_> {
+    Choice {
+        name,
+        hint: "",
+        private: false,
+    }
+}
+
+fn key(code: KeyCode) -> Event {
+    Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+fn input(menu: &mut Menu<'_>, query: &str) {
+    for c in query.chars() {
+        assert!(menu.handle(key(KeyCode::Char(c))).is_continue());
+    }
+}
+
+#[test]
+fn exact_spelling_beats_unique_fallback_but_collisions_are_never_guessed() {
+    assert_eq!(unique(["openai"], "OpenAI").unwrap(), Some("openai"));
+    let names = ["OpenAI", "openai"];
+    assert_eq!(unique(names, "OpenAI").unwrap(), Some("OpenAI"));
+    assert!(unique(names, "OPENAI").is_err());
+    assert!(unique(["openai", " openai "], "openai").is_err());
+    assert!(unique(["work", "work"], "work").is_err());
+
+    let rows = [choice("2"), choice("work"), choice("Work")];
+    let mut menu = Menu::new(labels(), &rows);
+    for name in ["2", "WORK", "wo"] {
+        menu.clear();
+        input(&mut menu, name);
+        assert!(paint(&mut menu, 45, 17).contains("Ambiguous"));
+        assert!(menu.handle(key(KeyCode::Enter)).is_continue());
+    }
+    menu.clear();
+    input(&mut menu, "Work");
+    paint(&mut menu, 45, 17);
+    assert!(matches!(
+        menu.handle(key(KeyCode::Enter)),
+        ControlFlow::Break(Ok(Some(2)))
+    ));
+}
+
+#[test]
+fn search_never_echoes_unmatched_input_hidden_names_or_pasted_secrets() {
+    let rows = [
+        choice("real"),
+        Choice {
+            private: true,
+            ..choice("private-fixture")
+        },
+        choice("sk-fake"),
+        choice("a\u{202e}b"),
+        choice("escape\x1b[31m"),
+    ];
+    let mut menu = Menu::new(labels(), &rows);
+    let public = paint(&mut menu, 45, 17);
+    assert_eq!(menu.matches, [0]);
+    assert!(public.contains("real"));
+    for hidden in &rows[1..] {
+        assert!(!public.contains(hidden.name));
+    }
+    input(&mut menu, "synthetic-private");
+    let empty = paint(&mut menu, 45, 17);
+    assert!(empty.contains("No profiles found") && !empty.contains("synthetic-private"));
+    assert!(menu.handle(key(KeyCode::Enter)).is_continue());
+    assert!(paint(&mut menu, 45, 17).contains("Try another search"));
+    menu.clear();
+    input(&mut menu, "real");
+    assert!(menu
+        .handle(Event::Paste("synthetic-private".into()))
+        .is_continue());
+    let hidden = paint(&mut menu, 45, 17);
+    assert!(hidden.contains("Filter rejected") && !hidden.contains("synthetic-private"));
+    assert!(menu.handle(key(KeyCode::Enter)).is_continue());
+    assert!(menu.handle(key(KeyCode::Backspace)).is_continue());
+    input(&mut menu, &"x".repeat(LIMIT + 1));
+    assert!(menu.invalid);
+    assert!(menu
+        .handle(Event::Key(KeyEvent::new(
+            KeyCode::Char('u'),
+            KeyModifiers::CONTROL
+        )))
+        .is_continue());
+    assert!(menu.query.is_empty() && !menu.invalid);
+    assert_eq!(menu.matches, [0]);
+}
+
+#[test]
+fn selection_requires_a_complete_current_frame_and_deliberate_keypress() {
+    let names = (0..55).map(|n| format!("provider-{n}")).collect::<Vec<_>>();
+    let rows = names.iter().map(|s| choice(s)).collect::<Vec<_>>();
+    let mut menu = Menu::new(labels(), &rows);
+    paint(&mut menu, 45, 17);
+    assert!(menu.handle(key(KeyCode::PageDown)).is_continue());
+    assert!(menu.handle(key(KeyCode::Enter)).is_continue());
+    assert!(paint(&mut menu, 45, 17).contains("provider-12"));
+    assert_eq!(menu.painted, Some(12));
+    assert!(menu.handle(key(KeyCode::End)).is_continue());
+    assert!(paint(&mut menu, 25, 8).contains("Enlarge"));
+    assert!(menu.handle(key(KeyCode::Enter)).is_continue());
+    assert!(paint(&mut menu, 45, 17).contains("55. provider-54"));
+    for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+        let event = Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            kind,
+        ));
+        assert!(menu.handle(event).is_continue());
+        paint(&mut menu, 45, 17);
+    }
+    assert!(matches!(
+        menu.handle(key(KeyCode::Enter)),
+        ControlFlow::Break(Ok(Some(54)))
+    ));
+    let long = "社".repeat(24) + &"A".repeat(54);
+    let rows = [choice(&long)];
+    let mut menu = Menu::new(labels(), &rows);
+    input(&mut menu, "社");
+    assert!(paint(&mut menu, 34, 8).contains("Enlarge"));
+    assert!(menu.handle(key(KeyCode::Enter)).is_continue());
+    paint(&mut menu, 45, 17);
+    assert!(matches!(
+        menu.handle(key(KeyCode::Enter)),
+        ControlFlow::Break(Ok(Some(0)))
+    ));
+}

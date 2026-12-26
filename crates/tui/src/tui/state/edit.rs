@@ -194,6 +194,7 @@ impl Composer {
             cursor: std::mem::replace(&mut self.cursor, change.cursor),
             selection: std::mem::replace(&mut self.edit.selection, change.selection),
         };
+        self.marks.invalidate_projection();
         self.edit.typing = false;
         self.history_pos = None;
         if !redo && self.edit.undo.is_empty() {
@@ -294,7 +295,7 @@ impl Composer {
         } else {
             self.cluster_boundary(forward)
         };
-        self.place(next, extend);
+        self.place(self.file_edge(next, forward), extend);
     }
 
     /// Move one displayed character left or collapse a selection.
@@ -334,6 +335,9 @@ impl Composer {
         if span.is_empty() {
             return false;
         }
+        // Only user-directed erasure expands across a token. A caller
+        // replacing an explicit range still edits exactly the requested span.
+        let span = self.file_edge(span.start, false)..self.file_edge(span.end, true);
         self.replace(span, std::iter::empty(), false);
         true
     }

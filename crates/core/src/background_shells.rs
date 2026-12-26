@@ -338,6 +338,9 @@ enum RetainedLog {
 #[derive(Debug)]
 pub struct ShellEntry {
     id: String,
+    // Set only on launches from an actual tool context. Neither a session
+    // ID nor a matching creation time proves a shell belongs to this turn.
+    origin: Option<Uuid>,
     session_id: Uuid,
     workspace_root: PathBuf,
     // Launch location for local removal protection. The workspace remains
@@ -384,6 +387,7 @@ impl ShellEntry {
         let workspace_root = workspace_root.into();
         Self {
             id: new_shell_id(),
+            origin: None,
             session_id,
             workdir: directory_key(&workspace_root),
             workspace_root,
@@ -428,6 +432,17 @@ impl ShellEntry {
     /// Original command string.
     pub fn command(&self) -> &str {
         &self.command
+    }
+
+    /// Associate the supervised launch with the assistant step that called it.
+    #[must_use]
+    pub fn with_origin(mut self, message_id: Uuid) -> Self {
+        self.origin = Some(message_id);
+        self
+    }
+
+    pub(crate) fn origin(&self) -> Option<Uuid> {
+        self.origin
     }
 
     /// OS process id of the shell leader, when known.
@@ -1139,9 +1154,18 @@ impl BackgroundShells {
     /// `session_id`, oldest completion first. Each notice is claimed at most
     /// once; a shell still running never produces one.
     pub fn take_pending_notices(&self, session_id: Uuid) -> Vec<BackgroundNotice> {
+        self.take_matching_notices(session_id, |_| true)
+    }
+
+    pub(crate) fn take_matching_notices(
+        &self,
+        session_id: Uuid,
+        owns: impl Fn(&ShellEntry) -> bool,
+    ) -> Vec<BackgroundNotice> {
         let mut notices: Vec<_> = self
             .list(session_id)
             .iter()
+            .filter(|entry| owns(entry))
             .filter_map(|entry| entry.take_notice())
             .collect();
         notices.sort_by(|left, right| {

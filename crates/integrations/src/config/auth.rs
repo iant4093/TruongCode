@@ -138,6 +138,18 @@ impl AuthProvider {
             .collect()
     }
 
+    /// Check a saved account without returning the key or changing the selection.
+    /// Empty entries in a hand-edited file are not usable credentials.
+    pub fn has_profile_key(&self, name: &str) -> bool {
+        if name == self.active_profile() {
+            !self.api_key.trim().is_empty()
+        } else {
+            self.inactive_profiles
+                .get(name)
+                .is_some_and(|key| !key.trim().is_empty())
+        }
+    }
+
     fn activate(&mut self, name: &str, key: &str) {
         if name != self.active_profile() && !self.api_key.is_empty() {
             self.inactive_profiles.insert(
@@ -435,11 +447,34 @@ impl AuthStore {
 
     /// Save and select a named local API key in one atomic auth file replacement.
     pub fn save_profile(&self, provider: &str, name: &str, key: &str) -> Result<(), ConfigError> {
+        self.save_named(provider, name, key, Expected::Any)
+    }
+
+    /// Require the same provider account that was reviewed before secret entry.
+    /// A missing revision means the entire provider must still be absent.
+    pub fn save_profile_if_current(
+        &self,
+        provider: &str,
+        name: &str,
+        key: &str,
+        expected: Option<&AuthRevision>,
+    ) -> Result<(), ConfigError> {
+        self.save_named(provider, name, key, Expected::Reviewed(expected))
+    }
+
+    fn save_named(
+        &self,
+        provider: &str,
+        name: &str,
+        key: &str,
+        expected: Expected<'_>,
+    ) -> Result<(), ConfigError> {
         self.validate_profile(provider, name)?;
         if key.trim().is_empty() {
             return Err(self.invalid("API key must not be empty."));
         }
         let (writer, mut auth) = Writer::open(&self.path)?;
+        expected.check(&self.path, auth.providers.get(provider.trim()))?;
         auth.providers
             .entry(provider.trim().to_owned())
             .or_default()

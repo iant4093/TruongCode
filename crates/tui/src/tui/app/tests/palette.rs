@@ -19,6 +19,208 @@ async fn search(host: &mut Host, query: &str) {
 }
 
 #[test]
+fn palette_caret_moves_in_long_queries_without_touching_the_original_draft() {
+    use crossterm::event::{KeyCode::*, KeyModifiers as Mods};
+    for mini in [false, true] {
+        let mut state = AppState::new(".");
+        state.session_id = Some(Uuid::new_v4());
+        state.mini_replay = mini.then_some(5);
+        state.composer.set_text("hello world");
+        for _ in 0..5 {
+            state.composer.move_left();
+        }
+        state.open_palette();
+        let query = "abcdefghij".repeat(9);
+        state.handle_paste(&query);
+        let mut key = |code, mods| {
+            let key = KeyEvent::new(code, mods);
+            assert!(state.handle_key(key, Instant::now()).is_empty());
+        };
+        key(Char('a'), Mods::CONTROL);
+        key(Char('A'), Mods::SHIFT);
+        key(Char('e'), Mods::ALT);
+        key(Char('X'), Mods::SHIFT);
+        let Overlay::Palette(menu) = &state.overlay else {
+            panic!("command palette was dismissed");
+        };
+        assert_eq!(menu.query, format!("A{query}X"));
+        assert_eq!(state.composer.text(), "hello world");
+        assert_eq!(state.composer.cursor(), 6);
+        assert!(state
+            .handle_key(KeyEvent::new(Esc, Mods::NONE), Instant::now())
+            .is_empty());
+        assert!(state
+            .handle_key(KeyEvent::new(Char('X'), Mods::SHIFT), Instant::now())
+            .is_empty());
+        assert_eq!(state.composer.text(), "hello Xworld");
+        assert!(!state.busy && state.overlay.is_none());
+    }
+}
+
+#[test]
+fn palette_caret_edits_whole_graphemes_and_never_accepts_on_motion_or_repeat() {
+    use crossterm::event::{KeyCode::*, KeyEventKind::*, KeyModifiers as Mods};
+    let mut state = AppState::new(".");
+    state.session_id = Some(Uuid::new_v4());
+    state.composer.set_text("the draft");
+    state.open_palette();
+    let press = |state: &mut AppState, code, kind| {
+        let event = KeyEvent::new_with_kind(code, Mods::NONE, kind);
+        assert!(state.handle_key(event, Instant::now()).is_empty());
+    };
+    state.handle_paste("a👩‍💻e\u{301}界");
+    press(&mut state, Left, Press);
+    press(&mut state, Left, Repeat);
+    press(&mut state, Left, Release);
+    assert_eq!(query(&state).query_sides(), ("a👩‍💻", "e\u{301}界"));
+    press(&mut state, Delete, Press);
+    press(&mut state, Backspace, Press);
+    assert_eq!(query(&state).query_sides(), ("a", "界"));
+    state.handle_paste("👩💻");
+    press(&mut state, Left, Press);
+    state.handle_paste("\u{200d}");
+    assert_eq!(query(&state).query_sides(), ("a👩‍💻", "界"));
+    press(&mut state, Home, Press);
+    press(&mut state, Right, Press);
+    press(&mut state, Right, Repeat);
+    assert_eq!(query(&state).query_sides(), ("a👩‍💻", "界"));
+    press(&mut state, End, Press);
+    assert_eq!(query(&state).query_sides(), ("a👩‍💻界", ""));
+    assert!(state
+        .handle_key(KeyEvent::new(Char('u'), Mods::CONTROL), Instant::now())
+        .is_empty());
+    assert_eq!(query(&state).query_sides(), ("", ""));
+    press(&mut state, End, Press);
+    assert_eq!(query(&state).selected, query(&state).rows.len() - 1);
+    press(&mut state, Home, Press);
+    assert_eq!(query(&state).selected, 0);
+    state.handle_paste("set");
+    press(&mut state, Down, Press);
+    assert_eq!(query(&state).selected, 1);
+    let rows = query(&state).rows.clone();
+    for code in [Home, Right, Left, End] {
+        press(&mut state, code, Press);
+        assert_eq!(query(&state).selected, 1);
+        assert!(query(&state).rows == rows);
+    }
+    press(&mut state, Enter, Repeat);
+    assert_eq!(query(&state).query, "set");
+    for rejected in ["\n/quit", "\u{202e}", &"x".repeat(126)] {
+        state.handle_paste(rejected);
+        assert!(query(&state).invalid);
+        for code in [Home, Left, End, Delete, Enter] {
+            press(&mut state, code, Press);
+            assert_eq!(query(&state).query, "set");
+            assert!(query(&state).invalid);
+        }
+    }
+    press(&mut state, Backspace, Press);
+    assert!(!query(&state).invalid);
+    assert_eq!(query(&state).query_sides(), ("se", ""));
+    assert_eq!(state.composer.text(), "the draft");
+    assert!(!state.busy);
+}
+
+fn query(state: &AppState) -> &Palette {
+    let Overlay::Palette(menu) = &state.overlay else {
+        panic!("palette closed unexpectedly")
+    };
+    menu
+}
+
+#[test]
+fn palette_caret_obeys_remapped_and_disabled_editor_keys_without_global_effects() {
+    use crossterm::event::{KeyCode::*, KeyEventKind::*, KeyModifiers as Mods};
+    let mut state = AppState::new(".");
+    state.session_id = Some(Uuid::new_v4());
+    state.composer.set_text("private draft");
+    state.keymap = serde_json::from_str(
+        r#"{
+        "input.line.home": "f7", "input.line.end": "ctrl+end",
+        "input.visual.line.end": "none", "input.visual.line.home": "none",
+        "input.backspace": "none", "input.delete": "f6",
+        "input.move.left": "f10", "input.move.right": "none",
+        "session.list": "ctrl+a"
+    }"#,
+    )
+    .unwrap();
+    state.open_palette();
+    state.handle_paste("ABCD");
+    let key = |state: &mut AppState, code, mods, kind| {
+        let event = KeyEvent::new_with_kind(code, mods, kind);
+        assert!(state.handle_key(event, Instant::now()).is_empty());
+    };
+    for (code, mods) in [
+        (Home, Mods::NONE),
+        (Char('a'), Mods::CONTROL),
+        (Char('a'), Mods::ALT),
+        (Left, Mods::NONE),
+        (Backspace, Mods::NONE),
+    ] {
+        key(&mut state, code, mods, Press);
+        assert_eq!(query(&state).query_sides(), ("ABCD", ""));
+    }
+    key(&mut state, F(7), Mods::NONE, Press);
+    for (code, mods) in [
+        (End, Mods::NONE),
+        (Char('e'), Mods::CONTROL),
+        (Char('e'), Mods::ALT),
+        (Right, Mods::NONE),
+        (Delete, Mods::NONE),
+    ] {
+        key(&mut state, code, mods, Press);
+        assert_eq!(query(&state).query_sides(), ("", "ABCD"));
+    }
+    key(&mut state, End, Mods::CONTROL, Press);
+    key(&mut state, F(10), Mods::NONE, Press);
+    key(&mut state, F(10), Mods::NONE, Repeat);
+    assert_eq!(query(&state).query_sides(), ("AB", "CD"));
+    key(&mut state, F(6), Mods::NONE, Press);
+    key(&mut state, F(6), Mods::NONE, Repeat);
+    assert_eq!(query(&state).query_sides(), ("AB", "D"));
+    assert_eq!(state.composer.text(), "private draft");
+    assert!(!state.busy);
+}
+
+#[test]
+fn palette_caret_stays_painted_through_narrow_unicode_resizes() {
+    use ratatui::{backend::TestBackend, Terminal};
+    let mut state = AppState::new(".");
+    state.session_id = Some(Uuid::new_v4());
+    state.open_palette();
+    let half = "界👩‍💻e\u{301}".repeat(9);
+    state.handle_paste(&format!("{half}{half}"));
+    for _ in 0..27 {
+        assert!(state
+            .handle_key(
+                KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
+                Instant::now()
+            )
+            .is_empty());
+    }
+    assert_eq!(query(&state).query_sides(), (half.as_str(), half.as_str()));
+    for width in 7..=62 {
+        let mut terminal = Terminal::new(TestBackend::new(width, 15)).unwrap();
+        terminal
+            .draw(|frame| render::draw_interactive(frame, &mut state))
+            .unwrap();
+        let cells = terminal.backend().buffer().content();
+        assert_eq!(
+            cells.iter().filter(|c| c.symbol() == "▌").count(),
+            1,
+            "{width}"
+        );
+        for symbol in cells.iter().map(|c| c.symbol()) {
+            if symbol.contains(['👩', '💻']) {
+                assert_eq!(symbol, "👩‍💻", "width {width}");
+            }
+            assert!(!symbol.ends_with('\u{200d}'));
+        }
+    }
+    assert_eq!(query(&state).query_sides(), (half.as_str(), half.as_str()));
+}
+
+#[test]
 fn palette_transcript_motion_matches_shortcuts_and_respects_the_painted_height() {
     use crate::tui::state::TranscriptEntry;
 

@@ -1274,3 +1274,327 @@ async fn malformed_auth_file_never_echoes_a_line_containing_a_key() {
     );
     assert_eq!(std::fs::read_to_string(path).unwrap(), bad);
 }
+
+#[tokio::test]
+async fn login_alias_help_method_choices_and_empty_input_are_consistent() {
+    let env = TestEnv::new();
+    env.write_models();
+    for prefix in [&["login"][..], &["auth", "login"][..]] {
+        let help = env
+            .run_cli(&[prefix, &["--help"]].concat(), None, &[])
+            .await;
+        assert_exit(&help, 0, "login help");
+        let text = stdout_of(&help);
+        for flag in ["--profile", "--method", "api-key", "PROVIDER"] {
+            assert!(text.contains(flag), "{text}");
+        }
+        let unknown = env
+            .run_cli(
+                &[prefix, &["openai", "--method", "unexpected"]].concat(),
+                None,
+                &[],
+            )
+            .await;
+        assert_exit(&unknown, 2, "unknown login method");
+        let text = stderr_of(&unknown);
+        assert!(text.contains("unexpected") && text.contains("api-key") && text.contains("api,"));
+        let blank = env
+            .run_cli(
+                &[prefix, &["openai", "--method", "api"]].concat(),
+                Some(" \n"),
+                &[],
+            )
+            .await;
+        assert_exit(&blank, 1, "no piped key");
+        assert!(stderr_of(&blank).contains("input was empty"));
+        assert!(!env.auth_path().exists());
+    }
+    let missing = env
+        .run_cli(&["auth", "switch", "openai", "nobody"], None, &[])
+        .await;
+    assert_exit(&missing, 1, "provider has no saved credentials");
+    assert!(stderr_of(&missing).contains("No saved profiles"));
+    assert!(!env.auth_path().exists());
+}
+
+#[tokio::test]
+async fn exact_or_uniquely_folded_account_names_never_target_a_neighbor() {
+    let env = TestEnv::new();
+    env.write_models();
+    let store = AuthStore::new(env.auth_path());
+    let login = env
+        .run_cli(
+            &[
+                "login",
+                "OpenAI",
+                "--profile",
+                "Personal",
+                "--method",
+                "api",
+            ],
+            Some(OPENAI_SECRET),
+            &[],
+        )
+        .await;
+    assert_exit(&login, 0, "unique provider");
+    assert_no_secret(&login, &[OPENAI_SECRET], "login");
+    store.save_profile("openai", "Work", LEGACY_SECRET).unwrap();
+    let switched = env
+        .run_cli(&["auth", "switch", " OpenAI ", "personal"], None, &[])
+        .await;
+    assert_exit(&switched, 0, "unique profile");
+    assert_eq!(
+        store.load().unwrap().providers["openai"].active_profile(),
+        "Personal"
+    );
+    let removed = env
+        .run_cli(&["auth", "logout", "OPENAI", "wOrK"], None, &[])
+        .await;
+    assert_exit(&removed, 0, "unique profile removal");
+    assert_eq!(
+        store.load().unwrap().providers["openai"].profile_names(),
+        ["Personal"]
+    );
+    store
+        .save_profile("openai", "PERSONAL", LEGACY_SECRET)
+        .unwrap();
+    let disk = std::fs::read(env.auth_path()).unwrap();
+    for args in [
+        &["auth", "switch", "openai", "personal"][..],
+        &["auth", "logout", "OpenAI", "personal"],
+        &["auth", "remove", "OpenAI"],
+    ] {
+        let rejected = env.run_cli(args, None, &[]).await;
+        assert_exit(&rejected, 1, "ambiguous or destructive command");
+        assert_no_secret(
+            &rejected,
+            &[OPENAI_SECRET, LEGACY_SECRET],
+            "profile spelling",
+        );
+        assert!(std::fs::read(env.auth_path()).unwrap() == disk);
+    }
+    store
+        .save_profile("OpenAI", "work", ANTHROPIC_SECRET)
+        .unwrap();
+    let disk = std::fs::read(env.auth_path()).unwrap();
+    for args in [
+        ["auth", "switch", "OPENAI", "Personal"],
+        ["auth", "logout", "OPENAI", "work"],
+    ] {
+        let out = env.run_cli(&args, None, &[]).await;
+        assert_exit(&out, 1, "ambiguous provider");
+        assert!(stderr_of(&out).contains("Ambiguous saved"));
+        assert!(std::fs::read(env.auth_path()).unwrap() == disk);
+    }
+    let exact = env
+        .run_cli(&["auth", "switch", "openai", "Personal"], None, &[])
+        .await;
+    assert_exit(&exact, 0, "exact profile");
+    let saved = store.load().unwrap();
+    assert!(saved.providers["openai"].api_key == OPENAI_SECRET);
+    assert!(saved.providers["OpenAI"].api_key == ANTHROPIC_SECRET);
+}
+
+#[tokio::test]
+async fn connected_inventory_groups_saved_profiles_and_the_effective_environment_binding() {
+    let env = TestEnv::new();
+    env.write_models();
+    let store = AuthStore::new(env.auth_path());
+    store
+        .save_profile("openai", "Personal", LEGACY_SECRET)
+        .unwrap();
+    store.save_profile("openai", "Work", OPENAI_SECRET).unwrap();
+    store.save_api_key("legacy", ANTHROPIC_SECRET).unwrap();
+    let before = std::fs::read(env.auth_path()).unwrap();
+    let vars = [
+        ("OPENAI_API_KEY", ENV_OPENAI_SECRET),
+        ("META_API_KEY", "  "),
+        ("META_MODEL_API_KEY", ENV_META_ALIAS_SECRET),
+    ];
+    let keys = [
+        OPENAI_SECRET,
+        LEGACY_SECRET,
+        ANTHROPIC_SECRET,
+        ENV_OPENAI_SECRET,
+        ENV_META_ALIAS_SECRET,
+    ];
+    let output = env
+        .run_cli(
+            &["auth", "list", "--connected", "--format", "json"],
+            None,
+            &vars,
+        )
+        .await;
+    assert_exit(&output, 0, "connected format");
+    assert_no_secret(&output, &keys, "connected JSON");
+    assert!(output.stderr.is_empty());
+    let rows: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        rows,
+        serde_json::json!([
+            {"id":"openai","name":"openai","available":true,"connections":[
+                {"type":"credential","id":"Work","label":"Work","method":"key","selected":true,"active":false},
+                {"type":"credential","id":"Personal","label":"Personal","method":"key","selected":false,"active":false},
+                {"type":"env","name":"OPENAI_API_KEY","active":true}
+            ]},
+            {"id":"meta","name":"meta","available":true,"connections":[
+                {"type":"env","name":"META_MODEL_API_KEY","active":true}
+            ]},
+            {"id":"legacy","name":"legacy","available":false,"connections":[
+                {"type":"credential","id":"default","label":"default","method":"key","selected":true,"active":false}
+            ]}
+        ])
+    );
+    let alias = env
+        .run_cli(&["auth", "list", "--json", "--connected"], None, &vars)
+        .await;
+    assert_exit(&alias, 0, "connected json");
+    assert_eq!(alias.stdout, output.stdout);
+    let human = env
+        .run_cli(&["auth", "list", "--connected"], None, &vars)
+        .await;
+    assert_exit(&human, 0, "connected table");
+    assert_no_secret(&human, &keys, "connected table");
+    let table = stdout_of(&human);
+    let lines: Vec<_> = table
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "PROVIDER ACCOUNT SOURCE STATUS",
+            "openai Work stored selected, overridden",
+            "openai Personal stored inactive",
+            "openai OPENAI_API_KEY environment active",
+            "meta META_MODEL_API_KEY environment active",
+            "legacy default stored selected, unavailable",
+        ]
+    );
+    let active = env
+        .run_cli(
+            &["auth", "list", "--connected", "--format", "default"],
+            None,
+            &[
+                ("META_API_KEY", ENV_META_ALIAS_SECRET),
+                ("META_MODEL_API_KEY", LEGACY_SECRET),
+            ],
+        )
+        .await;
+    assert_exit(&active, 0, "active profile");
+    assert_no_secret(&active, &keys, "active profile");
+    let table = stdout_of(&active);
+    assert!(table.contains("selected, active") && table.contains("META_API_KEY"));
+    assert!(!table.contains("META_MODEL_API_KEY") && !table.contains("OPENAI_API_KEY"));
+    assert!(std::fs::read(env.auth_path()).unwrap() == before);
+}
+
+#[tokio::test]
+async fn connected_inventory_omits_empty_accounts_and_refuses_unsafe_identity_before_output() {
+    let env = TestEnv::new();
+    env.write_models();
+    let empty = env
+        .run_cli(&["auth", "list", "--connected"], None, &[])
+        .await;
+    assert_exit(&empty, 0, "empty inventory");
+    assert_eq!(stdout_of(&empty).trim(), "No authenticated providers.");
+    assert!(!env.auth_path().exists());
+    std::fs::create_dir_all(env.auth_path().parent().unwrap()).unwrap();
+    let blank =
+        "[providers.openai]\napi_key='  '\n[providers.openai.inactive_profiles]\nEmpty='  '\n";
+    std::fs::write(env.auth_path(), blank).unwrap();
+    let args = ["auth", "list", "--connected", "--json"];
+    let empty = env.run_cli(&args, None, &[("OPENAI_API_KEY", " ")]).await;
+    assert_exit(&empty, 0, "blank keys");
+    assert_eq!(stdout_of(&empty).trim(), "[]");
+    std::fs::write(env.auth_path(), format!("{blank}Team='synthetic-team'\n")).unwrap();
+    let inactive = env.run_cli(&args, None, &[]).await;
+    assert_exit(&inactive, 0, "inactive key");
+    assert_no_secret(&inactive, &["synthetic-team"], "inactive");
+    let rows: Value = serde_json::from_slice(&inactive.stdout).unwrap();
+    assert_eq!(
+        rows[0]["connections"],
+        serde_json::json!([
+            {"type":"credential","id":"Team","label":"Team","method":"key","active":false,"selected":false}
+        ])
+    );
+    for entry in [
+        "[providers.\"bad\\u202ename\"]\napi_key='synthetic-key'",
+        "[providers.\"bad\\nname\"]\napi_key='synthetic-key'",
+        "[providers.synthetic-env]\napi_key='synthetic-key'",
+        "[providers.synthetic-saved]\napi_key='synthetic-key'",
+        "[providers.\"sk-sensitive\"]\napi_key='synthetic-key'",
+    ] {
+        let source=format!("[providers.openai]\napi_key='synthetic-work'\n[providers.openai.inactive_profiles]\nOther='synthetic-saved'\n{entry}\n");
+        std::fs::write(env.auth_path(), &source).unwrap();
+        for flags in [&args[..], &args[..3]] {
+            let out = env
+                .run_cli(flags, None, &[("META_API_KEY", "synthetic-env")])
+                .await;
+            assert_exit(&out, 1, "unsafe identity");
+            assert!(out.stdout.is_empty());
+            assert!(stderr_of(&out).contains("Cannot display connections"));
+            assert_no_secret(
+                &out,
+                &["synthetic-", "sensitive", "bad"],
+                "private diagnostics",
+            );
+            assert!(std::fs::read_to_string(env.auth_path()).unwrap() == source);
+        }
+    }
+}
+
+#[tokio::test]
+async fn connected_inventory_keeps_gateway_bindings_separate_and_format_flags_exclusive() {
+    let env = TestEnv::new();
+    env.write_models();
+    let catalog = std::fs::read_to_string(&env.models_path)
+        .unwrap()
+        .replace("META_API_KEY", "TEST_PRIVATE_GATEWAY_KEY");
+    std::fs::write(&env.models_path, catalog).unwrap();
+    let overrides = [
+        ("META_MODEL_API_KEY", ENV_META_ALIAS_SECRET),
+        ("TEST_PRIVATE_GATEWAY_KEY", " "),
+    ];
+    let args = ["auth", "list", "--connected", "--json"];
+    let empty = env.run_cli(&args, None, &overrides).await;
+    assert_exit(&empty, 0, "custom provider with unrelated alias");
+    assert_eq!(stdout_of(&empty).trim(), "[]");
+    let store = AuthStore::new(env.auth_path());
+    store.save_api_key("meta", LEGACY_SECRET).unwrap();
+    let saved = env.run_cli(&args, None, &overrides).await;
+    assert_exit(&saved, 0, "gateway with stored account");
+    assert_no_secret(
+        &saved,
+        &[ENV_META_ALIAS_SECRET, LEGACY_SECRET],
+        "custom provider",
+    );
+    let rows: Value = serde_json::from_slice(&saved.stdout).unwrap();
+    assert_eq!(
+        rows[0]["connections"],
+        serde_json::json!([
+            {"type":"credential","id":"default","label":"default","method":"key","selected":true,"active":true}
+        ])
+    );
+    let mixed = env
+        .run_cli(
+            &[
+                "auth",
+                "list",
+                "--connected",
+                "--json",
+                "--format",
+                "default",
+            ],
+            None,
+            &overrides,
+        )
+        .await;
+    assert_exit(&mixed, 2, "format conflict");
+    assert!(mixed.stdout.is_empty());
+    assert_no_secret(
+        &mixed,
+        &[ENV_META_ALIAS_SECRET, LEGACY_SECRET],
+        "custom provider conflict",
+    );
+}

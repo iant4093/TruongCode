@@ -1698,6 +1698,7 @@ fn event_tag(event: &AgentEvent) -> &'static str {
         AgentEvent::ProviderRetry { .. } => "provider_retry",
         AgentEvent::ContextEstimated { .. } => "context_estimated",
         AgentEvent::StepFinished { .. } => "step_finished",
+        AgentEvent::BackgroundWait { .. } => "background_wait",
         AgentEvent::TurnFinished { .. } => "turn_finished",
         AgentEvent::Error { .. } => "error",
     }
@@ -8060,6 +8061,93 @@ mod background_explore {
         let tokens = gate.children.lock().unwrap();
         assert_eq!(tokens.len(), 4);
         assert!(tokens[0].is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn foreground_joins_only_direct_children_before_the_last_step() {
+        for limit in [3, 4] {
+            let gate = Arc::new(Gate::default());
+            let child = Arc::new(ScriptedProvider::new(vec![
+                call("hold", "gate", json!({})),
+                answer("private worker result"),
+            ]));
+            let mut script = vec![
+                start("private_label"),
+                call("independent", "gate", json!({})),
+            ];
+            if limit == 4 {
+                script.push(answer("Started."));
+            }
+            script.push(answer("parent answer"));
+            let mut h = harness(
+                Options::new(script)
+                    .with_tools(vec![gate.clone()])
+                    .with_subagent(SubagentConfig::new(child, cheap_model()))
+                    .with_max_steps(limit),
+            );
+            h.runner = h.runner.with_job_wait(Duration::from_secs(5));
+            let mut events = h.receiver.resubscribe();
+            let parent = h.session_id;
+            let (_, worker) = tokio::join!(finish(&mut h), async {
+                loop {
+                    let event = events.recv().await.unwrap();
+                    if let AgentEvent::BackgroundWait {
+                        session_id,
+                        shell_ids,
+                        worker_ids,
+                    } = &event
+                    {
+                        assert_eq!(*session_id, parent);
+                        assert_eq!(worker_ids.len(), 1);
+                        assert_ne!(worker_ids[0], parent);
+                        assert!(shell_ids.is_empty());
+                        assert!(!serde_json::to_string(&event).unwrap().contains("private"));
+                        gate.release.notify_one();
+                        break worker_ids[0];
+                    }
+                    assert!(
+                        !matches!(event,AgentEvent::TurnFinished{session_id,..} if session_id==parent),
+                        "{event:?}"
+                    );
+                }
+            });
+            assert_eq!(h.store.created_sessions()[0].id, worker);
+            let requests = h.requests();
+            assert_eq!(requests.len(), limit);
+            let body = serde_json::to_string(&requests.last().unwrap().messages).unwrap();
+            assert_eq!(body.matches("private worker result").count(), 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn foreground_timeout_closes_blocked_children_and_finishes_the_parent_once() {
+        let gate = Arc::new(Gate::default());
+        let child = Arc::new(ScriptedProvider::new(vec![call("hold", "gate", json!({}))]));
+        let mut h = harness(
+            Options::new(vec![
+                start("private_worker"),
+                call("independent", "gate", json!({})),
+                answer("waiting"),
+            ])
+            .with_tools(vec![gate.clone()])
+            .with_subagent(SubagentConfig::new(child, cheap_model()))
+            .with_max_steps(6),
+        );
+        h.runner = h.runner.with_job_wait(Duration::from_secs(3));
+        let result = tokio::time::timeout(Duration::from_secs(5), h.run("coordinate"))
+            .await
+            .unwrap();
+        assert!(matches!(result, Err(AgentError::JobWaitTimeout)));
+        assert_eq!(h.requests().len(), 3);
+        assert_eq!(
+            turn_finished_for(h.events(), h.session_id),
+            [(3, TurnStopReason::Error)]
+        );
+        assert_eq!(h.events().iter().filter(|event|matches!(event,AgentEvent::BackgroundWait{session_id,..} if *session_id==h.session_id)).count(),1);
+        let token = gate.children.lock().unwrap()[0].clone();
+        tokio::time::timeout(Duration::from_secs(1), token.cancelled())
+            .await
+            .expect("worker survived job timeout");
     }
 
     #[tokio::test]

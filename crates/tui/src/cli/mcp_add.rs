@@ -3,16 +3,21 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
+use opencode_core::PermissionEffect;
 use opencode_integrations::config::{
-    load_config, parse_opencode_mcp_import, ConfigPaths, McpServerConfig, McpTransport,
+    load_config, parse_opencode_mcp_import, replace_mcp_registration, ConfigPaths, McpServerConfig,
+    McpTransport,
 };
+use opencode_integrations::mcp::{OAuthTokenStore, MCP_OAUTH_FILE_NAME};
+use opencode_storage::repository::ReadOnlyApprovals;
 use serde_json::json;
 use uuid::Uuid;
 
 use super::{runtime, CliError, EXIT_SUCCESS};
+use crate::local_context::file::{stamp, verify, Stamp};
 
 /// Add either a local executable and arguments after -- or a remote endpoint.
 #[derive(Clone, PartialEq, Eq, clap::Args)]
@@ -26,6 +31,10 @@ pub struct McpAddArgs {
     /// Confirm registration in the trusted global config. Project MCP is disabled.
     #[arg(long, required = true)]
     global: bool,
+    /// Replace an existing registration in full. Supply all settings again.
+    /// A saved account or matching allow rule prevents replacement.
+    #[arg(long)]
+    replace: bool,
     /// Register without enabling the server.
     #[arg(long)]
     disabled: bool,
@@ -190,11 +199,22 @@ fn verify_directory(path: &Path) -> Result<(), CliError> {
     }
 }
 
-fn read_current(path: &Path) -> Result<Option<String>, CliError> {
+fn changed() -> CliError {
+    error("Global config.toml changed during registration. Retry the command.")
+}
+
+fn read_current(path: &Path) -> Result<Option<(Stamp, String)>, CliError> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if direct_entry(&metadata) && metadata.is_file() => fs::read_to_string(path)
-            .map(Some)
-            .map_err(|_| error("Could not read the global configuration.")),
+        Ok(metadata) if direct_entry(&metadata) && metadata.is_file() => {
+            let initial = stamp(path, false).map_err(|_| changed())?;
+            let mut file = fs::File::open(path).map_err(|_| changed())?;
+            verify(path, &file, initial).map_err(|_| changed())?;
+            let mut content = String::new();
+            file.read_to_string(&mut content)
+                .map_err(|_| error("Could not read the global configuration."))?;
+            verify(path, &file, initial).map_err(|_| changed())?;
+            Ok(Some((initial, content)))
+        }
         Ok(_) => Err(error(
             "Global config.toml must be a regular file, not a link.",
         )),
@@ -205,28 +225,88 @@ fn read_current(path: &Path) -> Result<Option<String>, CliError> {
 
 struct Pending {
     path: PathBuf,
+    file: fs::File,
     published: bool,
 }
+
+impl Pending {
+    fn owns(&self) -> bool {
+        stamp(&self.path, false)
+            .and_then(|current| verify(&self.path, &self.file, current))
+            .is_ok()
+    }
+
+    fn publish(
+        mut self,
+        destination: &Path,
+        original: Option<(Stamp, String)>,
+        expected: &str,
+    ) -> Result<(), CliError> {
+        if !self.owns()
+            || read_current(&self.path)?.is_none_or(|(_, content)| content != expected)
+            || read_current(destination)? != original
+        {
+            return Err(changed());
+        }
+        fs::rename(&self.path, destination)
+            .map_err(|_| error("Could not atomically replace global config.toml."))?;
+        self.published = true;
+        Ok(())
+    }
+}
+
 impl Drop for Pending {
     fn drop(&mut self) {
-        if !self.published {
+        if !self.published && self.owns() {
             let _ = fs::remove_file(&self.path);
         }
     }
 }
 
-fn register(mut paths: ConfigPaths, mut config: McpServerConfig) -> Result<(), CliError> {
-    let dir = &paths.global_config_dir;
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+fn check_bindings(paths: &ConfigPaths, name: &str) -> Result<(), CliError> {
+    if !paths.data_dir.is_absolute() {
+        return Err(error("The global data directory must be absolute."));
     }
-    builder
-        .create(dir)
-        .map_err(|_| error("Could not create the global config directory."))?;
+    let store = OAuthTokenStore::new(paths.data_dir.join(MCP_OAUTH_FILE_NAME));
+    if store
+        .read_server(name)
+        .map_err(|_| error("Could not verify saved MCP accounts."))?
+        .is_some()
+    {
+        return Err(error(
+            "Sign out of this MCP server before replacing it or use a new name.",
+        ));
+    }
+    if ReadOnlyApprovals::has_mcp_allow(&runtime::database_path(paths), name)
+        .map_err(|_| error("Could not verify saved project permissions."))?
+    {
+        return Err(error("A saved project permission could apply to this server. Review permissions or use a new name."));
+    }
+    Ok(())
+}
+
+fn register(
+    mut paths: ConfigPaths,
+    mut config: McpServerConfig,
+    replace: bool,
+) -> Result<(), CliError> {
+    let dir = &paths.global_config_dir;
+    if !replace {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(dir)
+            .map_err(|_| error("Could not create the global config directory."))?;
+    } else if matches!(fs::symlink_metadata(dir), Err(e) if e.kind() == ErrorKind::NotFound) {
+        return Err(error(
+            "No global registration exists. Omit --replace to add one.",
+        ));
+    }
     verify_directory(dir)?;
     let destination = paths.global_config.clone();
     let original = read_current(&destination)?;
@@ -242,12 +322,40 @@ fn register(mut paths: ConfigPaths, mut config: McpServerConfig) -> Result<(), C
             table.remove("args");
         }
     }
-    let servers = BTreeMap::from([(&config.name, table)]);
-    let addition = toml::to_string(&BTreeMap::from([(
-        "mcp",
-        BTreeMap::from([("servers", servers)]),
-    )]))
-    .map_err(|_| error("Could not encode the MCP settings."))?;
+    let existing = original.as_ref().map_or("", |(_, text)| text.as_str());
+    let parsed = toml::from_str::<toml::Table>(existing)
+        .map_err(|_| error("Invalid global config.toml."))?;
+    let exists = parsed
+        .get("mcp")
+        .and_then(|m| m.get("servers"))
+        .and_then(|s| s.get(&config.name))
+        .is_some();
+    let proposed = if replace {
+        if !exists {
+            return Err(error(
+                "No global registration with that exact name. Omit --replace to add one.",
+            ));
+        }
+        let loaded = load_config(&paths).map_err(|_| error("Invalid global MCP configuration."))?;
+        if loaded.mcp_server(&config.name).is_none() {
+            return Err(error("Could not verify the existing global registration."));
+        }
+        check_bindings(&paths, &config.name)?;
+        replace_mcp_registration(existing, &config.name, &table).ok_or_else(|| {
+            error("Could not replace this MCP server without changing other settings.")
+        })?
+    } else {
+        if exists {
+            return Err(error("This MCP server is already registered. Use --replace to supply all settings again."));
+        }
+        let servers = BTreeMap::from([(&config.name, table)]);
+        let addition = toml::to_string(&BTreeMap::from([(
+            "mcp",
+            BTreeMap::from([("servers", servers)]),
+        )]))
+        .map_err(|_| error("Could not encode the MCP settings."))?;
+        format!("{existing}\n{addition}\n")
+    };
 
     // A fixed sibling opened exclusively also serializes concurrent add calls.
     // Acquire ownership before installing our cleanup guard.
@@ -259,28 +367,19 @@ fn register(mut paths: ConfigPaths, mut config: McpServerConfig) -> Result<(), C
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(&temp).map_err(|_| {
+    let file = options.open(&temp).map_err(|_| {
         error("Could not create a private temporary file. Check directory permissions and concurrent registrations.")
     })?;
     let mut pending = Pending {
         path: temp,
+        file,
         published: false,
     };
-    let existing = original.as_deref().unwrap_or_default();
-    let parsed = toml::from_str::<toml::Table>(existing)
-        .map_err(|_| error("Invalid global config.toml."))?;
-    if parsed
-        .get("mcp")
-        .and_then(|m| m.get("servers"))
-        .and_then(|s| s.get(&config.name))
-        .is_some()
-    {
-        return Err(error("This MCP server is already registered."));
-    }
-    writeln!(file, "{existing}\n{addition}")
-        .and_then(|()| file.sync_all())
+    pending
+        .file
+        .write_all(proposed.as_bytes())
+        .and_then(|()| pending.file.sync_all())
         .map_err(|_| error("Could not save the proposed MCP configuration."))?;
-    drop(file);
     // Use the production settings loader on exactly the staged global file.
     paths.global_config = pending.path.clone();
     let loaded = load_config(&paths)
@@ -300,19 +399,17 @@ fn register(mut paths: ConfigPaths, mut config: McpServerConfig) -> Result<(), C
             "MCP registration did not round-trip through the settings loader.",
         ));
     }
-    verify_directory(dir)?;
-    if read_current(&destination)? != original
-        || !fs::symlink_metadata(&pending.path)
-            .is_ok_and(|meta| direct_entry(&meta) && meta.is_file())
-    {
-        return Err(error(
-            "Global config.toml changed during registration. Retry the command.",
-        ));
+    if replace {
+        if loaded.permission_rules().iter().any(|rule| {
+            rule.effect == PermissionEffect::Allow
+                && ReadOnlyApprovals::mcp_allow_overlaps(&config.name, rule.action, &rule.pattern)
+        }) {
+            return Err(error("A global permission could apply to this server. Review permissions or use a new name."));
+        }
+        check_bindings(&paths, &config.name)?;
     }
-    fs::rename(&pending.path, destination)
-        .map_err(|_| error("Could not atomically replace global config.toml."))?;
-    pending.published = true;
-    Ok(())
+    verify_directory(dir)?;
+    pending.publish(&destination, original, &proposed)
 }
 
 // Registering and listing global servers must not consult project settings.
@@ -333,10 +430,59 @@ pub(super) fn command(args: McpAddArgs) -> Result<i32, CliError> {
     let config = prepare(&args)?;
     let paths = global_paths()?;
     let enabled = config.enabled;
-    register(paths, config)?;
+    register(paths, config, args.replace)?;
     println!(
-        "Registered a {}global MCP server.",
+        "{} a {}global MCP server.",
+        if args.replace {
+            "Replaced"
+        } else {
+            "Registered"
+        },
         if enabled { "" } else { "disabled " }
     );
     Ok(EXIT_SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_config_changes_and_staging_replacements_cannot_publish_an_earlier_review() {
+        for race in ["destination", "same bytes", "stage", "substitute"] {
+            let dir = tempfile::tempdir().unwrap();
+            let destination = dir.path().join("config.toml");
+            fs::write(&destination, "original").unwrap();
+            let original = read_current(&destination).unwrap();
+            let path = dir.path().join("pending");
+            fs::write(&path, "proposal").unwrap();
+            let pending = Pending {
+                file: fs::File::open(&path).unwrap(),
+                path: path.clone(),
+                published: false,
+            };
+            match race {
+                "destination" => fs::write(&destination, "changed").unwrap(),
+                "same bytes" => {
+                    fs::rename(&destination, dir.path().join("old")).unwrap();
+                    fs::write(&destination, "original").unwrap();
+                }
+                "stage" => fs::write(&path, "changed").unwrap(),
+                _ => {
+                    fs::rename(&path, dir.path().join("old")).unwrap();
+                    fs::write(&path, "proposal").unwrap();
+                }
+            }
+            assert!(pending.publish(&destination, original, "proposal").is_err());
+            assert_eq!(
+                fs::read_to_string(destination).unwrap(),
+                if race == "destination" {
+                    "changed"
+                } else {
+                    "original"
+                }
+            );
+            assert_eq!(path.exists(), race == "substitute");
+        }
+    }
 }

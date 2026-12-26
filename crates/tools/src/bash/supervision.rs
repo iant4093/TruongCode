@@ -47,7 +47,8 @@ impl Foreground<'_> {
                     self.redactor.redact(self.command),
                     Some(pid),
                 )
-                .with_workdir(self.workdir),
+                .with_workdir(self.workdir)
+                .with_origin(self.ctx.message_id),
             );
             entry.set_redactor(self.redactor.clone());
             entry

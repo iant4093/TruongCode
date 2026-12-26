@@ -5,6 +5,9 @@
 //! The registry is process-global, so every test owns a fresh session id and
 //! removes its entries at the end.
 
+#[path = "agent_background/foreground_wait.rs"]
+mod foreground_wait;
+
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};

@@ -181,6 +181,14 @@ pub enum AgentEvent {
         usage: TokenUsage,
         cost_usd: f64,
     },
+    /// An explicitly waiting foreground run is still open. These are only
+    /// opaque registry IDs and child session IDs, never commands, user
+    /// labels, process IDs or job output. A wait does not end the turn.
+    BackgroundWait {
+        session_id: Uuid,
+        shell_ids: Vec<String>,
+        worker_ids: Vec<Uuid>,
+    },
     TurnFinished {
         session_id: Uuid,
         steps: u32,

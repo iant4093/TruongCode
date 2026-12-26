@@ -1,14 +1,19 @@
 //! Parent-only compatibility output. Native NDJSON remains a lossless view
 //! of the bus. Here a provider step closes *after* the corresponding tool
 //! receipts, even though its token totals arrive before dispatch.
+use opencode_core::agent::{
+    MAX_TOOL_CALLS_PER_STEP, MAX_TOOL_IDENTITY_BYTES, MAX_TOOL_INPUT_BYTES,
+};
 use opencode_core::{now_millis, AgentEvent, TokenUsage, TurnStopReason};
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::io::{self, Write};
 use uuid::Uuid;
 
 const TEXT_LIMIT: usize = 256 * 1024;
-const MAX_CALLS: usize = 256;
-const INPUT_LIMIT: usize = 4 * 1024 * 1024;
+// The runner bounds each call ID and name separately from the combined
+// argument budget. Preserve both limits when pairing receipts.
+const INPUT_LIMIT: usize = MAX_TOOL_INPUT_BYTES;
 
 struct Block {
     kind: &'static str,
@@ -28,14 +33,73 @@ pub(super) struct Stream {
     thinking: bool,
     message: Option<Uuid>,
     block: Option<Block>,
-    calls: Vec<Call>,
+    calls: VecDeque<Call>,
     input_bytes: usize,
     tools: bool,
     totals: Option<(TokenUsage, f64)>,
+    // A wait can end with no new call if someone else collected the
+    // result. Remember that we already closed this step with real usage.
+    closed_for_wait: bool,
 }
 
 fn part_id() -> String {
     format!("prt_{}", Uuid::new_v4().simple())
+}
+
+fn write_line(out: &mut impl Write, data: &Value) -> io::Result<()> {
+    out.write_all(&serde_json::to_vec(data)?)?;
+    out.write_all(b"\n")?;
+    out.flush()
+}
+
+/// Never interpolate a private path, untrusted argument, catalog or
+/// config diagnostic into the machine-readable startup failure.
+pub(super) enum RunStage {
+    Options,
+    Output,
+    Input,
+    Attachments,
+    Workspace,
+    Session,
+    Model,
+    Agent,
+    Streaming,
+}
+
+impl RunStage {
+    pub(super) fn report(&self, out: &mut impl Write, error: &super::CliError) -> io::Result<()> {
+        use super::{CliError, ConfigError, RuntimeError};
+
+        let message = match error {
+            CliError::Config(ConfigError::MissingApiKey(_))
+            | CliError::Runtime(RuntimeError::Config(ConfigError::MissingApiKey(_))) => {
+                "No API key is available for the selected provider."
+            }
+            CliError::Storage(_) | CliError::Runtime(RuntimeError::Storage(_)) => {
+                "The local session database is unavailable."
+            }
+            _ => match self {
+                Self::Options => "Check the run options and session title.",
+                Self::Output => "Check the requested output file or JSON schema.",
+                Self::Input => "Supply a nonempty prompt or attachment and valid UTF-8 input.",
+                Self::Attachments => "Check the attachment paths, formats and size limits.",
+                Self::Workspace => "The selected workspace or worktree is unavailable.",
+                Self::Session => "Could not open the requested session in this workspace.",
+                Self::Model => "Check the selected model, provider and local configuration.",
+                Self::Agent => "Check the requested primary agent and session settings.",
+                Self::Streaming => return Ok(()),
+            },
+        };
+        write_line(
+            out,
+            &json!({
+                "type": "error",
+                "timestamp": now_millis(),
+                "sessionID": "",
+                "error": {"type": "unknown", "message": message}
+            }),
+        )
+    }
 }
 
 impl Stream {
@@ -45,10 +109,11 @@ impl Stream {
             thinking,
             message: None,
             block: None,
-            calls: Vec::new(),
+            calls: VecDeque::new(),
             input_bytes: 0,
             tools: false,
             totals: None,
+            closed_for_wait: false,
         }
     }
 
@@ -60,10 +125,7 @@ impl Stream {
             part["sessionID"] = json!(self.parent);
             part["messageID"] = json!(self.message);
         }
-        let line = serde_json::to_vec(&data)?;
-        out.write_all(&line)?;
-        out.write_all(b"\n")?;
-        out.flush()
+        write_line(out, &data)
     }
 
     fn flush(&mut self, out: &mut impl Write, now: i64) -> io::Result<()> {
@@ -139,6 +201,30 @@ impl Stream {
     pub(super) fn handle(&mut self, out: &mut impl Write, event: &AgentEvent) -> io::Result<()> {
         use AgentEvent::*;
         let (session, message) = match event {
+            BackgroundWait {
+                session_id,
+                shell_ids,
+                worker_ids,
+            } if *session_id == self.parent => {
+                let now = now_millis();
+                if !self.closed_for_wait {
+                    if self.totals.is_none() {
+                        return self.incomplete(out);
+                    }
+                    self.close_step(out, "stop", now)?;
+                    self.closed_for_wait = true;
+                }
+                let jobs = shell_ids
+                    .iter()
+                    .map(|id| json!({"kind":"shell","id":id}))
+                    .chain(
+                        worker_ids
+                            .iter()
+                            .map(|id| json!({"kind":"subagent","id":id})),
+                    )
+                    .collect::<Vec<_>>();
+                return self.emit(out, "background_wait", now, json!({"jobs":jobs}));
+            }
             TextDelta {
                 session_id,
                 message_id,
@@ -192,6 +278,7 @@ impl Stream {
         let now = now_millis();
         if self.message != Some(message) {
             self.close_step(out, "other", now)?;
+            self.closed_for_wait = false;
             self.message = Some(message);
             self.emit(
                 out,
@@ -236,19 +323,20 @@ impl Stream {
                 ..
             } => {
                 self.flush(out, now)?;
-                // Retain only recorded inputs, with a single byte budget
-                // across the whole step. No raw tool input fragments.
+                if self.calls.len() >= MAX_TOOL_CALLS_PER_STEP
+                    || call_id.len() > MAX_TOOL_IDENTITY_BYTES
+                    || name.len() > MAX_TOOL_IDENTITY_BYTES
+                {
+                    return self.incomplete(out);
+                }
+                // Retain only recorded arguments, never raw input fragments.
                 let input = serde_json::to_vec(arguments)?;
-                self.input_bytes = self
-                    .input_bytes
-                    .saturating_add(input.len())
-                    .saturating_add(call_id.len())
-                    .saturating_add(name.len());
-                if self.calls.len() >= MAX_CALLS || self.input_bytes > INPUT_LIMIT {
+                self.input_bytes = self.input_bytes.saturating_add(input.len());
+                if self.input_bytes > INPUT_LIMIT {
                     return self.incomplete(out);
                 }
                 self.tools = true;
-                self.calls.push(Call {
+                self.calls.push_back(Call {
                     id: call_id.clone(),
                     tool: name.clone(),
                     input,
@@ -271,7 +359,11 @@ impl Stream {
                 else {
                     return self.incomplete(out);
                 };
-                let call = self.calls.remove(index);
+                // The runner completes calls in order. A deque keeps that
+                // common path constant-time even at the maximum batch size.
+                let Some(call) = self.calls.remove(index) else {
+                    return self.incomplete(out);
+                };
                 let input: Value = serde_json::from_slice(&call.input)?;
                 let mut state = json!({"input":input,"metadata":{},"time":{"start":call.start,"end":now.max(call.start)}});
                 if *truncated {
@@ -320,7 +412,7 @@ impl Stream {
             TurnStopReason::Cancelled => self.fail(out, "interrupted", "Run cancelled"),
             TurnStopReason::Error => self.fail(out, "unknown", "Run failed"),
             TurnStopReason::Completed | TurnStopReason::MaxSteps => {
-                if self.totals.is_none() || !self.calls.is_empty() {
+                if (!self.closed_for_wait && self.totals.is_none()) || !self.calls.is_empty() {
                     return self.incomplete(out);
                 }
                 self.close_step(

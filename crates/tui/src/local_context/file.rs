@@ -20,6 +20,14 @@ pub(crate) struct Stamp {
     change: (i64, i64),
 }
 
+impl Stamp {
+    /// Folder identity survives unrelated sibling writes. Ordinary file
+    /// verification still uses the complete stamp, including change times.
+    pub(crate) fn same_object(self, other: Self) -> bool {
+        self.directory == other.directory && self.device == other.device && self.file == other.file
+    }
+}
+
 #[cfg(unix)]
 fn identify(meta: &std::fs::Metadata, directory: bool) -> Result<Stamp, IdentityError> {
     use std::os::unix::fs::MetadataExt;
