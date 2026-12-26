@@ -84,6 +84,7 @@ async fn overview_and_copy_are_allowlisted_and_the_console_ignores_foreign_event
             name: "PRIVATE plugin".into(),
             output: "\x1b]52;PRIVATE payload".into(),
             is_error: true,
+            cancelled: false,
             truncated: false,
             diff: Some("PRIVATE diff".into()),
             images: vec![],

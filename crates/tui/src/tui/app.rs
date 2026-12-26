@@ -1133,7 +1133,7 @@ impl Host {
                 .is_some_and(|m| m.pointer.waiting())
             || self.state.history_barrier
             || self.state.picker_barrier
-            || self.state.tabs.add_barrier
+            || self.state.tabs.button_barrier
             || self.state.clipboard_barrier
             || self.state.current_saved_search().is_some_and(|menu| {
                 !menu.painted && !menu.detail && menu.pending.is_none() && !menu.query.is_empty()
@@ -1141,6 +1141,7 @@ impl Host {
             || self.state.awaiting_question_frame()
             || self.state.awaiting_tool_frame()
             || self.state.tab_pointer.awaiting_column()
+            || self.state.tab_pointer.awaiting_close()
             || (matches!(self.state.overlay, Overlay::Tabs { closed: false, .. })
                 && self.state.tabs.action_frame.is_none())
             || (self.state.remembering_setting() && self.state.tabs.memory_frame.is_none())
@@ -1990,7 +1991,7 @@ impl Host {
         // Any other input or earlier consumer (including a transcript
         // selection) breaks a background gesture, even between frames.
         let background = self.background_pointer.take();
-        let add_press = self.state.tab_pointer.add_press.take();
+        let button_press = self.state.tab_pointer.button_press.take();
         let queue = self.queue_pointer.take();
         let completion_press = self.completion_pointer.take_press();
         let skill_press = self
@@ -2187,7 +2188,7 @@ impl Host {
         }
         match event {
             Event::Key(mut key) => {
-                if self.state.tab_add_blocks(key, windows) || self.completion_key(&mut key) {
+                if self.state.tab_button_blocks(key, windows) || self.completion_key(&mut key) {
                     return true;
                 }
                 // The user can navigate before the first draw, but only a
@@ -2443,8 +2444,10 @@ impl Host {
             Event::Paste(text) => self.state.handle_paste(&zeroize::Zeroizing::new(text)),
             Event::Mouse(mouse) => {
                 let prior_view = self.state.view;
-                let dismissed =
-                    mouse.kind != MouseEventKind::Moved && self.state.tab_pointer.leave();
+                let button_target = self.state.tab_button_target(mouse);
+                let dismissed = mouse.kind != MouseEventKind::Moved
+                    && !button_target
+                    && self.state.tab_pointer.leave();
                 let wheel = matches!(
                     mouse.kind,
                     MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
@@ -2491,14 +2494,18 @@ impl Host {
                         return true;
                     }
                 }
-                if add_press.is_some() || self.state.tab_add_target(mouse) {
+                if button_press.is_some() || button_target {
                     self.state.scrollbar_input = None;
                     if blocked || selected || !self.state.tab_pointer_ready() {
+                        self.state.tab_pointer.clear();
                         return true;
                     }
-                    if let Some(effect) = self.tab_add_effect(mouse, add_press) {
+                    if let Some(effect) = self.tab_button_effect(mouse, button_press) {
                         self.execute_effect(effect).await;
-                        self.state.tabs.add_barrier = true;
+                        self.state.tabs.button_barrier = true;
+                    }
+                    if self.state.tab_pointer.button_press.is_none() {
+                        self.state.tab_pointer.leave();
                     }
                     return true;
                 }

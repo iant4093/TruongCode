@@ -391,8 +391,8 @@ impl AppState {
 
     // A queued shortcut cannot confirm the closed picker or create another
     // chat before the click result is visible. Keep normal typing and cancel.
-    pub(super) fn tab_add_blocks(&self, key: KeyEvent, windows: bool) -> bool {
-        if !self.tabs.add_barrier
+    pub(super) fn tab_button_blocks(&self, key: KeyEvent, windows: bool) -> bool {
+        if !self.tabs.button_barrier
             || !self.prompt_available()
             || (self.overlay.is_modal() && !matches!(self.overlay, Overlay::Tabs { .. }))
         {
@@ -413,8 +413,8 @@ impl AppState {
         windows: bool,
         protect: impl FnOnce() -> Result<super::editor::ProtectedValues, &'static str>,
     ) -> Vec<Effect> {
-        self.tab_pointer.add_press = None;
-        if key.kind == KeyEventKind::Release || self.tab_add_blocks(key, windows) {
+        self.tab_pointer.button_press = None;
+        if key.kind == KeyEventKind::Release || self.tab_button_blocks(key, windows) {
             return Vec::new();
         }
         if matches!(self.overlay, Overlay::Tabs { .. }) {

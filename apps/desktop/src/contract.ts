@@ -1835,6 +1835,8 @@ export interface RecordedUsage extends TokenUsage {
 export interface WorkspaceToolOutcomes {
   succeeded: number;
   failed: number;
+  /** Only present for an explicit cancellation. Legacy records lack this field. */
+  cancelled?: number;
   unfinished: number;
 }
 

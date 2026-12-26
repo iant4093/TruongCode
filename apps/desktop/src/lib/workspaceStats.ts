@@ -26,8 +26,10 @@ function checkedOutcomes(raw: WorkspaceToolOutcomes | undefined, calls: number):
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) ||
       !['succeeded', 'failed', 'unfinished'].every((key) => Object.hasOwn(raw, key))) throw new Error();
   const { succeeded, failed, unfinished } = raw;
-  if (![succeeded, failed, unfinished].every(count) || succeeded + failed + unfinished !== calls) throw new Error();
-  return { succeeded, failed, unfinished };
+  const cancelled = Object.hasOwn(raw, 'cancelled') ? raw.cancelled : 0;
+  if (cancelled === undefined || ![succeeded, failed, cancelled, unfinished].every(count) ||
+      succeeded + failed + cancelled + unfinished !== calls) throw new Error();
+  return { succeeded, failed, ...(cancelled ? { cancelled } : {}), unfinished };
 }
 
 function label(name: string, other: string) {
@@ -59,7 +61,7 @@ export function checkedStats(raw: WorkspaceStats, id: string, revision: number, 
     return { name, tokens, usage: checkedUsage(usage) };
   });
   const totals = Object.hasOwn(raw, 'tool_outcomes') ? checkedOutcomes(raw.tool_outcomes, tool_calls) : null;
-  const sums = { succeeded: 0, failed: 0, unfinished: 0 };
+  const sums = { succeeded: 0, failed: 0, cancelled: 0, unfinished: 0 };
   const tools = raw.tools.map((row, index) => {
     const { name, calls } = row;
     if (!label(name, 'Other tools') || !count(calls) ||
@@ -70,11 +72,12 @@ export function checkedStats(raw: WorkspaceStats, id: string, revision: number, 
     const outcomes = checkedOutcomes(row.outcomes, calls);
     sums.succeeded += outcomes.succeeded;
     sums.failed += outcomes.failed;
+    sums.cancelled += outcomes.cancelled ?? 0;
     sums.unfinished += outcomes.unfinished;
     return { name, calls, outcomes };
   });
   if (totals && (sums.succeeded !== totals.succeeded || sums.failed !== totals.failed ||
-      sums.unfinished !== totals.unfinished)) throw new Error();
+      sums.cancelled !== (totals.cancelled ?? 0) || sums.unfinished !== totals.unfinished)) throw new Error();
   if (new Set(models.map((m) => m.name)).size !== models.length ||
       new Set(tools.map((t) => t.name)).size !== tools.length ||
       tools.reduce((sum, row) => sum + row.calls, 0) !== tool_calls ||

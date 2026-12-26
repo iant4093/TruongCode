@@ -1,14 +1,16 @@
 import { readWorkspaceMedia, type WorkspaceMedia } from '../contract';
 import { MAX_IMAGE_BYTES } from './attachments';
-import { previewDestination } from './filePreview';
+import { previewDestination } from './previewLink';
 import { nativeBase64Decoder, staticImageSize } from './imageContainer';
 import { visibleWorkspacePath } from './visiblePath';
+import type { replyClipIndex } from './replyMedia';
 
 export interface ImageDocument {
   workspace: string;
   /** A reply has no parent document. Its relative paths start at the workspace. */
   path: string | null;
   budget?: ReturnType<typeof imageBudget>;
+  clips?: { index: ReturnType<typeof replyClipIndex>; order: number };
   current: (anchor?: HTMLElement) => boolean;
   open: (path: string, anchor: HTMLElement) => void;
 }

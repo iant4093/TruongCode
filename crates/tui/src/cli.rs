@@ -1702,10 +1702,13 @@ impl EventRenderer {
             AgentEvent::ToolCallCompleted {
                 name,
                 is_error,
+                cancelled,
                 output,
                 ..
             } => {
-                if *is_error {
+                if *cancelled && *is_error {
+                    eprintln!("tool {} cancelled", display::label(name));
+                } else if *is_error {
                     let first = output.lines().next().unwrap_or_default();
                     eprintln!(
                         "tool {} failed: {}",

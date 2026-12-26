@@ -15,7 +15,7 @@ pub(super) async fn wait_for_tab(host: &mut Host, id: Uuid, waiting: bool) {
             match host.live_tabs.get(&id) {
                 None if !waiting => return,
                 None => panic!("tab finished instead of waiting for input"),
-                Some(_) if waiting && host.state.tabs.running[&id].waiting => return,
+                Some(_) if waiting && host.state.tabs.running[&id].waiting() => return,
                 Some(_) => tokio::time::sleep(Duration::from_millis(5)).await,
             }
         }
@@ -32,6 +32,145 @@ async fn requested(provider: &MockAnthropic, count: usize) {
     })
     .await
     .expect("mock request reached the provider");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapping_input_kinds_keep_queue_gating_until_the_last_one_resolves() {
+    use crate::tui::tabs::RunState;
+    use opencode_core::permission::{PermissionAction, PermissionRequest};
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let session_id = host.session_id;
+    let waiting = |host: &Host, state| {
+        let activity = host.activity();
+        assert_eq!(activity.state, state);
+        assert_eq!(activity.waiting(), state != RunState::Running);
+        assert!(!format!("{activity:?}").contains("PRIVATE"));
+    };
+    waiting(&host, RunState::Running);
+    host.state.present_secret_request(PendingSecretRequest {
+        id: Uuid::new_v4(),
+        session_id,
+        call_id: "env".into(),
+        created_at: 1,
+        name: "PRIVATE_VALUE".into(),
+        reason: None,
+        scope: EnvSecretScope::Project,
+    });
+    waiting(&host, RunState::Input);
+    host.state.present_question(PendingQuestion {
+        mcp: None,
+        id: Uuid::new_v4(),
+        session_id,
+        call_id: "ask".into(),
+        created_at: 1,
+        questions: vec![crate::questions::QuestionPrompt {
+            question: "PRIVATE_QUESTION".into(),
+            header: None,
+            options: Vec::new(),
+            multiple: false,
+            custom: true,
+        }],
+    });
+    waiting(&host, RunState::Question);
+    let id = Uuid::new_v4();
+    host.state.present_permission(PermissionRequest {
+        id,
+        session_id,
+        action: PermissionAction::Read,
+        target: "PRIVATE_PATH".into(),
+        description: None,
+    });
+    waiting(&host, RunState::Permission);
+    host.state.apply_event(&AgentEvent::PermissionResolved {
+        request_id: id,
+        decision: PermissionDecision::Deny,
+    });
+    waiting(&host, RunState::Question);
+    host.state.clear_questions();
+    waiting(&host, RunState::Input);
+    host.state.clear_secret_requests();
+    waiting(&host, RunState::Running);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn simultaneous_tab_signals_survive_a_hidden_failure_and_only_clear_on_their_own_visit() {
+    use crate::tui::tabs::{RunState, Unread};
+    let provider = MockAnthropic::start_scripted(vec![
+        tool_use_sse("one","bash",&json!({"command":"echo PRIVATE_COMMAND","description":"PRIVATE_DETAIL"})),
+        tool_use_sse("two","question",&question_args_one()),
+        sse("error",json!({"type":"error","error":{"type":"invalid_request_error","message":"PRIVATE_FAILURE"}})),
+    ]).await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let permission = host.session_id;
+    host.rename_session(permission, "First".into());
+    submit_draft(&mut host, "request an action").await;
+    let question = new_tab(&mut host).await;
+    wait_for_tab(&mut host, permission, true).await;
+    host.rename_session(question, "Second".into());
+    submit_draft(&mut host, "ask a question").await;
+    let failed = new_tab(&mut host).await;
+    wait_for_tab(&mut host, question, true).await;
+    host.rename_session(failed, "Third".into());
+    submit_draft(&mut host, "return an error").await;
+    let current = new_tab(&mut host).await;
+    wait_for_tab(&mut host, failed, false).await;
+    host.state.composer.set_text("keep this draft");
+    assert_eq!(
+        host.state.tabs.running[&permission].state,
+        RunState::Permission
+    );
+    assert_eq!(host.state.tabs.running[&question].state, RunState::Question);
+    assert!(host.state.tabs.running[&permission].waiting());
+    assert!(host.state.tabs.running[&question].waiting());
+    assert!(!host.state.tabs.running.contains_key(&failed));
+    assert_eq!(
+        host.state.tabs.find(failed).unwrap().unread_kind,
+        Some(Unread::Failed)
+    );
+    for vertical in [false, true] {
+        host.state.view.vertical_tabs = vertical;
+        host.state.view.tab_width = if vertical { 5 } else { 0 };
+        let view = fork_picker::draw(&mut host, 112, 26);
+        let expected = if vertical {
+            [" 1!", " 2?", " 3×"]
+        } else {
+            [" 1 ! First", " 2 ? Second", " 3× Third"]
+        };
+        for marker in expected {
+            assert!(view.contains(marker), "{marker} missing in {view}");
+        }
+        assert!(!view.contains("PRIVATE_") && !view.contains("Which area"));
+    }
+    host.state.browse_tabs(String::new(), None, false);
+    let picker = fork_picker::draw(&mut host, 112, 26);
+    for label in [
+        "[permission]  First",
+        "[question]  Second",
+        "[failed]  Third",
+    ] {
+        assert!(picker.contains(label), "{label} missing in {picker}");
+    }
+    assert!(!picker.contains("PRIVATE_") && !picker.contains("Which area"));
+    host.state.close_overlay();
+    host.tab_action(current, TabAction::Select(failed)).await;
+    assert_eq!(host.session_id, failed);
+    assert!(!host.state.tabs.find(failed).unwrap().unread());
+    assert_eq!(
+        host.state.tabs.running[&permission].state,
+        RunState::Permission
+    );
+    assert_eq!(host.state.tabs.running[&question].state, RunState::Question);
+    host.tab_action(failed, TabAction::Select(current)).await;
+    assert_eq!(host.state.composer.text(), "keep this draft");
+    assert_eq!(provider.turn_requests().len(), 3);
+    host.execute_effect(Effect::Quit).await;
+    assert!(host.live_tabs.is_empty());
+    provider.shutdown();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -68,7 +207,7 @@ async fn question_can_wait_in_one_tab_while_another_finishes_first() {
         .unwrap()
         .question_id;
     assert!(host.state.pending_question.is_none());
-    assert!(host.state.tabs.find(left).unwrap().unread);
+    assert!(host.state.tabs.find(left).unwrap().unread());
     assert!(!rendered_screen(&host.state).contains("Which area"));
     host.execute_effect(Effect::SkipQuestion {
         question_id: left_question,
@@ -83,6 +222,9 @@ async fn question_can_wait_in_one_tab_while_another_finishes_first() {
     host_key(&mut host, KeyCode::Tab, KeyModifiers::CONTROL).await;
     assert_eq!(host.session_id, left);
     assert_eq!(host.active_job, Some(job));
+    assert!(!host.state.tabs.find(left).unwrap().unread());
+    assert!(!host.state.tabs.running.contains_key(&left));
+    assert!(host.activity().waiting());
     assert!(Arc::ptr_eq(&broker, &host.questions));
     assert!(Arc::ptr_eq(&engine, &host.runtime.permission_engine));
     assert_eq!(host.state.composer.text(), "private-left-draft");
@@ -94,6 +236,7 @@ async fn question_can_wait_in_one_tab_while_another_finishes_first() {
     assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
     assert!(host.live_tabs.is_empty());
     assert!(host.state.tabs.running.is_empty());
+    assert!(!host.activity().waiting());
     workspace_shortcut(&mut host, '2').await;
     assert_eq!(host.session_id, right);
     assert_eq!(host.state.composer.text(), "right-draft");
@@ -134,7 +277,7 @@ async fn hidden_completion_drains_only_its_queue_and_preserves_both_drafts() {
     host.state.composer.set_text("keep second");
     assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
     wait_for_tab(&mut host, first, false).await;
-    assert!(host.state.tabs.find(first).unwrap().unread);
+    assert!(host.state.tabs.find(first).unwrap().unread());
     assert_eq!(host.session_id, second);
     assert_eq!(host.state.composer.text(), "keep second");
     assert!(!host.state.busy);
@@ -149,7 +292,7 @@ async fn hidden_completion_drains_only_its_queue_and_preserves_both_drafts() {
     workspace_shortcut(&mut host, '1').await;
     assert_eq!(host.session_id, first);
     assert_eq!(host.state.composer.text(), "keep first");
-    assert!(!host.state.tabs.find(first).unwrap().unread);
+    assert!(!host.state.tabs.find(first).unwrap().unread());
     assert!(host.state.queued().is_none());
     provider.shutdown();
 }
@@ -177,6 +320,20 @@ async fn hidden_plan_turn_keeps_its_masked_prompt_and_cannot_be_closed_or_delete
     assert!(host.state.pending_secret.is_none());
     assert!(host.secrets.pending().is_empty());
     assert!(!rendered_screen(&host.state).contains("left-only-reason"));
+    assert!(host.state.tabs.running[&first].waiting());
+    host.state.browse_tabs(String::new(), None, false);
+    let screen = fork_picker::draw(&mut host, 110, 28);
+    assert!(screen.contains("[needs input]"));
+    for text in [
+        "left-only-reason",
+        "TAB_TEST_VALUE",
+        "[secret]",
+        "[question]",
+        "[permission]",
+    ] {
+        assert!(!screen.contains(text), "{text} leaked in {screen}");
+    }
+    host.state.close_overlay();
     host.execute_effect(Effect::Tab {
         session: second,
         action: TabAction::Close(first),
@@ -389,7 +546,7 @@ async fn simultaneous_live_streams_keep_partial_text_and_finish_in_reverse_order
     release_second.send(()).unwrap();
     wait_for_tab(&mut host, second, false).await;
     assert!(host.state.busy);
-    assert!(host.state.tabs.find(second).unwrap().unread);
+    assert!(host.state.tabs.find(second).unwrap().unread());
     release_first.send(()).unwrap();
     assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
     server.await.unwrap();

@@ -1,0 +1,316 @@
+// @vitest-environment jsdom
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { TurnCard } from '../components/TurnCard';
+import type { WorkspaceMedia } from '../contract';
+import type { FileNavigation } from '../lib/fileNavigation';
+import { buildTurnsFromMessages, type TurnStatus } from '../lib/ledger';
+import { imageBudget } from '../lib/markdownImage';
+import { MAX_RECORDING_BYTES } from '../lib/recordings';
+import {
+  clipBlob, clipMention, clipPlan, clipSession, replyClipIndex, replyMediaSlot, type ReplyClip,
+} from '../lib/replyMedia';
+import { assistantMessage, MESSAGE_ID, MESSAGE_ID_2, reasoningPart, SESSION_ID, textPart, userMessage } from './fixtures';
+
+const invoke = vi.hoisted(() => vi.fn());
+vi.mock('@tauri-apps/api/core', () => ({ invoke }));
+
+const source = [
+  'Listen to `clips/音.wav` or `./clips/音.wav`. Watch `demo.mp4`.',
+  '', 'Ordinary.mp3 [`link.webm`](target.md) ~~`old.mov`~~ `https://example.test/silent.wav`',
+  '', '~~~txt', '`inside.wav`', '~~~', '', '<code>hidden.mp4</code>',
+  '', '![caption](bad.wav) `../other.mp4` `./.hidden/test.mp3` `secret.key.mp4`',
+].join('\n');
+const [turn] = buildTurnsFromMessages([
+  userMessage(MESSAGE_ID, '`prompt.wav`'),
+  assistantMessage(MESSAGE_ID_2, [reasoningPart('`reasoning.mp4`'), textPart(source)]),
+]);
+const current = vi.fn(() => true);
+const navigation: FileNavigation = {
+  sessionId: SESSION_ID, workspace: '/project', open: vi.fn(),
+  pictures: { budget: imageBudget(), clips: replyMediaSlot(), current },
+};
+const data = btoa('RIFF0000WAVE');
+const audio: WorkspaceMedia = {
+  path: 'clips/音.wav', name: '音.wav', mime: 'audio/wav', bytes: 12, mtime_ms: 1, base64: data,
+};
+const create = vi.fn();
+const revoke = vi.fn();
+const copy = vi.fn();
+let root: Root;
+let host: HTMLDivElement;
+
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('navigator', { platform: 'Win32', clipboard: { writeText: copy } });
+  vi.stubGlobal('URL', class extends URL {
+    static createObjectURL = create;
+    static revokeObjectURL = revoke;
+  });
+  host = document.body.appendChild(document.createElement('div'));
+  root = createRoot(host);
+  current.mockReturnValue(true);
+  invoke.mockReset().mockResolvedValue(audio);
+  create.mockReset().mockReturnValue('blob:verified');
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+  vi.unstubAllGlobals();
+  vi.clearAllMocks();
+});
+
+const noop = () => {};
+function render(status: TurnStatus, options?: FileNavigation) {
+  act(() => root.render(createElement(TurnCard, {
+    turn: { ...turn, status }, selectedCallId: null, onSelectTool: noop, onForkHere: noop,
+    onRewindHere: noop, onQuote: noop, sessionLinks: new Map(), onOpenSessionLink: noop,
+    navigation: options,
+  })));
+}
+
+it('only accepts visible relative recordings with supported extensions and unambiguous spelling', () => {
+  for (const workspace of ['/project', 'C:/workspace']) {
+    for (const path of [
+      'clip.wav', 'dir/音.OGG', 'f.mp3', 'test.flac', 'test.M4A', 'a/video-2.mp4', 'x.MOV', '艺术/1.webm',
+    ]) expect(clipMention(workspace, './' + path)?.path).toBe(path);
+    for (const path of [
+      'clip.wav ', ' cat/c.wav', 'cat f.mp4', 'blob:test.mp4', 'data:audio/mp3,x.mp3', 'https://x/clip.mov',
+      '/project/test.wav', 'C:/workspace/clip.mp4', '\\src\\clip.wav', 'foo//bar.wav', '../x.mp4', 'a/../f.mp4',
+      'a/.hidden/f.mp4', '.env/foo.wav', 'node_modules/x.mp4', 'a/aux.mov', 'a/secret.ogg', 'b/CON.mp4',
+      'f.mp4:1', 'clip.mp4#x', 't.mp4?x', 'a%2fb.wav', 'test.wav\n', 'a\u202ed.mp4', 'a\u200bd.mp4',
+      'a.m3u8', 'a.mp4.svg', 'x.pdf', 'x.webp', '.wav', 'x'.repeat(512) + '.wav',
+    ]) expect(clipMention(workspace, path), path).toBeUndefined();
+  }
+  expect(clipMention('', 'foo.wav')).toBeUndefined();
+});
+
+it('retains source and copy, excludes non-prose, deduplicates and never trusts scripted gestures', async () => {
+  render('completed', navigation);
+  const buttons = [...host.querySelectorAll<HTMLButtonElement>('[data-clip-load]')];
+  expect(buttons.map(node => node.getAttribute('aria-label'))).toEqual([
+    'Load audio · clips/音.wav', 'Load video · demo.mp4',
+  ]);
+  expect(host.querySelector('.turn-bubble [data-reply-clip], a button, .md-body button button')).toBeNull();
+  expect(host.querySelector('audio,video')).toBeNull();
+  expect(host.querySelector('.turn-feed')?.textContent).not.toContain('Load audio');
+  expect(host.querySelector('[data-md-clip]')?.textContent).toBe('clips/音.wav');
+  buttons.forEach(button => button.click());
+  host.querySelector<HTMLButtonElement>('.reply-clip-path')!.click();
+  expect(navigation.open).not.toHaveBeenCalled();
+  expect(current).not.toHaveBeenCalled();
+  expect(create).not.toHaveBeenCalled();
+  expect(invoke).not.toHaveBeenCalled();
+  await act(async () => host.querySelector<HTMLButtonElement>('.turn-copy-button')!.click());
+  expect(copy).toHaveBeenCalledExactlyOnceWith(source);
+});
+
+it('skips incomplete, cancelled and detached responses', () => {
+  for (const status of ['streaming', 'error', 'max_steps', 'cancelled'] as const) {
+    render(status, navigation);
+    expect(host.querySelector('[data-md-clip],[data-reply-clip]')).toBeNull();
+  }
+  for (const options of [undefined, { ...navigation, pictures: undefined },
+    { ...navigation, sessionId: null }, { ...navigation, workspace: '' }]) {
+    render('completed', options);
+    expect(host.querySelector('[data-md-clip],[data-reply-clip]')).toBeNull();
+  }
+  expect(invoke).not.toHaveBeenCalled();
+});
+
+function clip(path = audio.path) {
+  const owner = { workspace: '/project', path: null, current, open: vi.fn() };
+  const source = host.appendChild(document.createElement('code'));
+  source.textContent = path;
+  const row = host.appendChild(document.createElement('div'));
+  const button = row.appendChild(document.createElement('button'));
+  const item: ReplyClip = { ...clipMention(owner.workspace, path)!, source, owner };
+  return { item, button, row };
+}
+
+it('orders and bounds visible mentions across blocks, apart from stale or forged markup', () => {
+  const index = replyClipIndex();
+  const { item } = clip();
+  const mount = (order: number, paths: string[]) => {
+    const section = host.appendChild(document.createElement('div'));
+    const plan = clipPlan('/project');
+    for (const path of paths) {
+      const marker = plan.add(path);
+      if (marker === null) continue;
+      const code = section.appendChild(document.createElement('code'));
+      code.dataset.mdClip = String(marker);
+      code.textContent = path;
+    }
+    return index.bind(order, item.owner, section, plan.entries);
+  };
+  const unmount = mount(1, ['clip.wav', 'two.mp4']);
+  mount(0, ['old.mov', './clip.wav']);
+  expect(index.snapshot().map(entry => entry.path)).toEqual(['old.mov', 'clip.wav', 'two.mp4']);
+  unmount?.();
+  expect(index.snapshot().map(entry => entry.path)).toEqual(['old.mov', 'clip.wav']);
+  mount(2, Array.from({ length: 100 }, (_, i) => i + '.mp3'));
+  expect(index.snapshot()).toHaveLength(8);
+  expect(host.querySelectorAll('[data-md-clip]')).toHaveLength(28);
+});
+
+it('rejects an unexpected IPC identity, name, payload, MIME or size before allocating a source', () => {
+  const { item } = clip();
+  expect(clipBlob(item, audio)?.type).toBe('audio/wav');
+  for (const change of [
+    { path: 'other.wav' }, { name: 'private.wav' }, { mime: 'audio/mpeg' }, { bytes: 0 },
+    { bytes: MAX_RECORDING_BYTES + 1 }, { bytes: 4 }, { base64: 'blob:unsafe' },
+    { base64: 'not-a-base64@@@@' }, { base64: 'AQJ=', bytes: 2 },
+  ]) expect(clipBlob(item, { ...audio, ...change })).toBeUndefined();
+  expect(create).not.toHaveBeenCalled();
+});
+
+function urlPlayer() {
+  const player = document.createElement('audio');
+  Object.defineProperty(player, 'srcObject', { get: () => null, set: () => { throw new TypeError('MediaStream only'); } });
+  vi.spyOn(player, 'load').mockImplementation(noop);
+  return player;
+}
+
+it('binds the exact path and workspace, stops the prior player and releases both fallback URLs', async () => {
+  const slot = replyMediaSlot();
+  const first = clip();
+  const second = clip('demo.mp4');
+  const a = clipSession(slot, first.item, noop);
+  const b = clipSession(slot, second.item, noop);
+  create.mockReturnValueOnce('blob:first').mockReturnValueOnce('blob:second');
+  await a.load(first.button, first.row);
+  const player = urlPlayer();
+  const earlier = a.blob!;
+  a.bind(player);
+  expect(a.url).toBe('blob:first');
+  expect(a.state).toBe('ready');
+  expect(player.src).toBe('blob:first');
+  Object.defineProperty(player, 'paused', { value: false });
+  const pause = vi.spyOn(player, 'pause').mockImplementation(noop);
+  invoke.mockResolvedValueOnce({ ...audio, path: 'demo.mp4', name: 'demo.mp4', mime: 'video/mp4',
+    base64: btoa('0000ftypisom') });
+  await b.load(second.button, second.row);
+  b.bind(urlPlayer());
+  expect(pause).toHaveBeenCalledTimes(1);
+  expect(player.load).toHaveBeenCalledTimes(1);
+  expect(player.hasAttribute('src')).toBe(false);
+  expect(a.url).toBeUndefined();
+  expect(a.state).toBe('idle');
+  expect(b.url).toBe('blob:second');
+  expect(revoke.mock.calls).toEqual([['blob:first']]);
+  a.dispose();
+  b.fail(earlier);
+  expect(b.url).toBe('blob:second');
+  current.mockReturnValue(false);
+  slot.verify();
+  b.dispose();
+  expect(b.url).toBeUndefined();
+  expect(revoke.mock.calls).toEqual([['blob:first'], ['blob:second']]);
+  expect(invoke.mock.calls).toEqual(['clips/音.wav', 'demo.mp4'].map(path =>
+    ['read_workspace_media', { path, expectedWorkspace: '/project' }]));
+});
+
+it('uses a verified local Blob directly when supported and clears it synchronously on retirement', async () => {
+  const { item, button, row } = clip();
+  const slot = replyMediaSlot();
+  const session = clipSession(slot, item, noop);
+  const player = document.createElement('audio');
+  Object.defineProperty(player, 'srcObject', { value: null, writable: true });
+  vi.spyOn(player, 'load').mockImplementation(noop);
+  await session.load(button, row);
+  const blob = session.blob!;
+  expect(blob.type).toBe('audio/wav');
+  session.bind(player);
+  expect(player.srcObject).toBe(blob);
+  expect(session.bound(player)).toBe(true);
+  expect(player.hasAttribute('src')).toBe(false);
+  expect(create).not.toHaveBeenCalled();
+  current.mockReturnValue(false);
+  slot.verify();
+  expect(player.srcObject).toBeNull();
+  expect(player.load).toHaveBeenCalledTimes(1);
+  expect(session.blob).toBeUndefined();
+  expect(session.state).toBe('idle');
+  expect(revoke).not.toHaveBeenCalled();
+});
+
+it('refuses another player or a replacement source even with the same display name', async () => {
+  const { item, button, row } = clip();
+  const slot = replyMediaSlot();
+  const session = clipSession(slot, item, noop);
+  const player = urlPlayer();
+  await session.load(button, row);
+  session.bind(player);
+  expect(session.bound(player)).toBe(true);
+  const other = urlPlayer();
+  other.src = player.src;
+  expect(session.bound(other)).toBe(false);
+  player.src = 'blob:unverified';
+  expect(session.bound(player)).toBe(false);
+  slot.verify();
+  expect(session.blob).toBeUndefined();
+  expect(player.hasAttribute('src')).toBe(false);
+  expect(revoke).toHaveBeenCalledExactlyOnceWith('blob:verified');
+});
+
+it('drops a stale reply or pending read and rejects unbound and hidden code before IPC', async () => {
+  const slot = replyMediaSlot();
+  const { item, button, row } = clip();
+  const session = clipSession(slot, item, noop);
+  item.source.textContent = 'replace.wav';
+  await session.load(button, row);
+  item.source.textContent = item.text;
+  item.source.hidden = true;
+  await session.load(button, row);
+  item.source.hidden = false;
+  await session.load(button, document.createElement('div'));
+  current.mockReturnValue(false);
+  await session.load(button, row);
+  expect(invoke).not.toHaveBeenCalled();
+  current.mockReturnValue(true);
+  let complete!: (value: WorkspaceMedia) => void;
+  invoke.mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
+  const pending = session.load(button, row);
+  expect(session.state).toBe('loading');
+  await session.load(button, row);
+  const other = clip();
+  const next = clipSession(slot, other.item, noop);
+  await next.load(other.button, other.row);
+  expect(next.state).toBe('error');
+  expect(invoke).toHaveBeenCalledTimes(1);
+  item.source.remove();
+  slot.verify();
+  expect(session.state).toBe('idle');
+  complete(audio);
+  await pending;
+  expect(create).not.toHaveBeenCalled();
+  await next.load(other.button, other.row);
+  expect(next.state).toBe('ready');
+  next.bind(urlPlayer());
+  next.close();
+  expect(revoke).toHaveBeenCalledExactlyOnceWith('blob:verified');
+});
+
+it('never discloses denial details or late blobs after a prompt intervenes', async () => {
+  const slot = replyMediaSlot();
+  const { item, button, row } = clip();
+  const session = clipSession(slot, item, noop);
+  invoke.mockRejectedValueOnce(new Error('private host error'));
+  await session.load(button, row);
+  expect(session.state).toBe('error');
+  expect(session.url).toBeUndefined();
+  const pending = session.load(button, row);
+  current.mockReturnValue(false);
+  await pending;
+  expect(create).not.toHaveBeenCalled();
+  current.mockReturnValue(true);
+  expect(session.state).toBe('idle');
+  await session.load(button, row);
+  session.bind(urlPlayer());
+  session.fail(session.blob!);
+  expect(session.state).toBe('error');
+  expect(revoke).toHaveBeenCalledExactlyOnceWith('blob:verified');
+  expect(invoke).toHaveBeenCalledTimes(3);
+});

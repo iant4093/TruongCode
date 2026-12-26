@@ -105,6 +105,11 @@ pub enum AgentEvent {
         name: String,
         output: String,
         is_error: bool,
+        /// Set only for a cancelled tool call. It remains an error for the
+        /// provider protocol. Older receipts omit this flag, so never infer
+        /// cancellation from a tool's (possibly untrusted) output text.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cancelled: bool,
         truncated: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         diff: Option<String>,

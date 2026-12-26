@@ -505,6 +505,92 @@ async fn tabs_filter_refresh_close_inactive_restore_slot_and_reject_stale_target
 }
 
 #[tokio::test]
+async fn failed_unread_stays_on_its_chat_until_visit_or_a_new_turn_settles() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        let failed = host.session_id;
+        host.rename_session(failed, "Review".into());
+        host.new_session();
+        let updated = host.session_id;
+        host.rename_session(updated, "Design".into());
+        host.new_session();
+        let current = host.session_id;
+        if mini {
+            host.state.mini_replay = Some(3);
+        }
+        host.state.composer.set_text("UNSENT");
+        let finish = |session_id, reason| AgentEvent::TurnFinished {
+            session_id,
+            steps: 1,
+            reason,
+        };
+        host.handle_agent_event(finish(failed, TurnStopReason::Error));
+        host.handle_agent_event(AgentEvent::Error {
+            session_id: Some(updated),
+            message: "PRIVATE_RETRY_DETAIL".into(),
+            fatal: false,
+        });
+        host.handle_agent_event(AgentEvent::TextDelta {
+            session_id: failed,
+            message_id: Uuid::new_v4(),
+            delta: "PRIVATE_DELTA".into(),
+        });
+        host.state.tabs.mark_unread(failed);
+        let rows = host.runtime.repository.list_sessions().unwrap();
+        host.state.tabs.refresh(&rows, current);
+        host.state.browse_tabs(String::new(), None, false);
+        let screen = tab_screen(&mut host);
+        assert!(screen.contains("[failed]  Review"), "{screen}");
+        assert!(screen.contains("[unread]  Design"), "{screen}");
+        assert!(!screen.contains("PRIVATE_"));
+        host.state.close_overlay();
+        host.handle_agent_event(finish(updated, TurnStopReason::Cancelled));
+        host.tab_action(current, TabAction::Select(updated)).await;
+        assert_eq!(host.session_id, updated);
+        host.state.browse_tabs(String::new(), None, false);
+        let screen = tab_screen(&mut host);
+        assert!(screen.contains("[failed]  Review"));
+        assert!(!screen.contains("[unread]"));
+        host.state.close_overlay();
+        host.handle_agent_event(finish(failed, TurnStopReason::Completed));
+        host.state.browse_tabs(String::new(), None, false);
+        let screen = tab_screen(&mut host);
+        assert!(screen.contains("[unread]  Review") && !screen.contains("[failed]"));
+        host.state.close_overlay();
+        host.handle_agent_event(AgentEvent::Error {
+            session_id: Some(failed),
+            message: "PRIVATE_FAILURE_DETAIL".into(),
+            fatal: true,
+        });
+        host.state.browse_tabs(String::new(), None, false);
+        let screen = tab_screen(&mut host);
+        assert!(screen.contains("[failed]  Review") && !screen.contains("PRIVATE_"));
+        host.state.close_overlay();
+        host.tab_action(
+            updated,
+            TabAction::Cycle {
+                reverse: false,
+                unread: true,
+            },
+        )
+        .await;
+        assert_eq!(host.session_id, failed);
+        host.tab_action(failed, TabAction::Select(current)).await;
+        assert_eq!(host.state.composer.text(), "UNSENT");
+        host.state.browse_tabs(String::new(), None, false);
+        let screen = tab_screen(&mut host);
+        assert!(
+            !screen.contains("[failed]") && !screen.contains("[unread]"),
+            "{screen}"
+        );
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn unread_navigation_observes_activity_without_mixing_text_or_claiming_jobs() {
     let provider = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&provider.base_url);
@@ -518,7 +604,7 @@ async fn unread_navigation_observes_activity_without_mixing_text_or_claiming_job
         message_id: Uuid::new_v4(),
         delta: "hidden inactive answer".into(),
     });
-    assert!(host.state.tabs.find(first).unwrap().unread);
+    assert!(host.state.tabs.find(first).unwrap().unread());
     assert!(!rendered_screen(&host.state).contains("hidden inactive answer"));
     host_key(
         &mut host,
@@ -527,13 +613,13 @@ async fn unread_navigation_observes_activity_without_mixing_text_or_claiming_job
     )
     .await;
     assert_eq!(host.session_id, first);
-    assert!(!host.state.tabs.find(first).unwrap().unread);
+    assert!(!host.state.tabs.find(first).unwrap().unread());
     let entry = finish_shell(&host, "job completed", false);
     workspace_shortcut(&mut host, '2').await;
     assert_eq!(host.session_id, second);
     host.handle_background(Background::ShellCompleted { session_id: first })
         .await;
-    assert!(host.state.tabs.find(first).unwrap().unread);
+    assert!(host.state.tabs.find(first).unwrap().unread());
     assert!(!host.state.busy && !entry.notice_claimed());
     submit_draft(&mut host, "/tabs unread").await;
     assert_eq!(host.session_id, first);

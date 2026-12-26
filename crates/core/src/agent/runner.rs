@@ -41,7 +41,7 @@
 //! cancellation persists the partial assistant message (plus `StepMeta` when
 //! any usage chunk was seen) and appends synthetic
 //! [`crate::MessagePart::ToolResult`] parts with output
-//! [`CANCELLED_BY_USER_OUTPUT`] for every tool call in that partial message.
+//! [`super::CANCELLED_BY_USER_OUTPUT`] for every tool call in that partial message.
 //! During tool execution, calls without a real result become the same
 //! synthetic `"Cancelled by user"` results. Cancellation is **not** an error:
 //! `run_turn` returns `Ok(TurnOutcome { reason: TurnStopReason::Cancelled, .. })`
@@ -190,7 +190,12 @@ use super::subagent::{
 use super::support::{DenyAllPermissionRequester, NoopFileTracker, NoopSnapshotManager};
 use super::title::{self, DEFAULT_TITLE_TIMEOUT};
 use super::view::latest_step_usage;
-use super::{AgentError, CANCELLED_BY_USER_OUTPUT};
+use super::AgentError;
+
+enum Interruption<'a> {
+    Cancelled,
+    ProviderFailure(&'a str),
+}
 
 /// Default maximum number of provider calls per user turn
 /// ([`AgentRunnerConfig::max_steps_per_turn`]).
@@ -2373,7 +2378,7 @@ impl AgentRunner {
                         assistant_id,
                         accumulator.parts,
                         &calls,
-                        CANCELLED_BY_USER_OUTPUT,
+                        Interruption::Cancelled,
                         billed,
                     );
                     match saved {
@@ -2412,7 +2417,7 @@ impl AgentRunner {
                         assistant_id,
                         parts,
                         &calls,
-                        &synthetic,
+                        Interruption::ProviderFailure(&synthetic),
                         billed,
                     );
                     self.emit(AgentEvent::TurnFinished {
@@ -2722,6 +2727,13 @@ impl AgentRunner {
                     tool_message.parts = outcomes
                         .iter()
                         .map(|outcome| {
+                            if outcome.cancelled {
+                                return MessagePart::cancelled_tool_result(
+                                    &outcome.call_id,
+                                    &outcome.name,
+                                    &outcome.output,
+                                );
+                            }
                             MessagePart::tool_result_with_images(
                                 outcome.call_id.clone(),
                                 outcome.name.clone(),
@@ -2745,6 +2757,7 @@ impl AgentRunner {
                             name: outcome.name.clone(),
                             output: outcome.output.clone(),
                             is_error: outcome.is_error,
+                            cancelled: outcome.cancelled,
                             truncated: outcome.truncated,
                             diff: outcome.diff.clone(),
                             images: outcome.images.clone(),
@@ -3061,13 +3074,13 @@ impl AgentRunner {
     /// Returns `Ok(None)` when neither content nor billing was observed.
     /// Even a failure before the first text delta can incur a charge.
     /// All tool results are synthetic with `is_error: true`,
-    /// `truncated: false` and `synthetic_output` as content.
+    /// `truncated: false`. Only explicit interruptions are marked cancelled.
     fn persist_interrupted_message(
         &self,
         assistant_id: Uuid,
         mut parts: Vec<MessagePart>,
         calls: &[ParsedCall],
-        synthetic_output: &str,
+        interruption: Interruption<'_>,
         billed: Option<(TokenUsage, f64)>,
     ) -> Result<Option<Message>, AgentError> {
         if parts.is_empty() && billed.is_none() {
@@ -3088,14 +3101,15 @@ impl AgentRunner {
         if !calls.is_empty() {
             let result_parts: Vec<MessagePart> = calls
                 .iter()
-                .map(|call| {
-                    MessagePart::tool_result(
-                        call.call_id.clone(),
-                        call.name.clone(),
-                        synthetic_output,
-                        true,
-                        false,
-                    )
+                .map(|call| match interruption {
+                    Interruption::Cancelled => MessagePart::cancelled_tool_result(
+                        &call.call_id,
+                        &call.name,
+                        super::CANCELLED_BY_USER_OUTPUT,
+                    ),
+                    Interruption::ProviderFailure(output) => {
+                        MessagePart::tool_result(&call.call_id, &call.name, output, true, false)
+                    }
                 })
                 .collect();
             let results = Message::new(session_id, Role::Tool, result_parts, now_millis());

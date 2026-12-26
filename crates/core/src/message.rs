@@ -123,6 +123,10 @@ pub enum MessagePart {
         output: String,
         #[serde(default)]
         is_error: bool,
+        /// A native cancellation is also an error for the provider protocol.
+        /// Absent on legacy receipts. Tool text is never a status signal.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cancelled: bool,
         #[serde(default)]
         truncated: bool,
         /// T75: image attachments returned by the tool. Additive and
@@ -245,7 +249,27 @@ impl MessagePart {
             name: name.into(),
             output: output.into(),
             is_error,
+            cancelled: false,
             truncated,
+            images: Vec::new(),
+            documents: Vec::new(),
+            recordings: Vec::new(),
+        }
+    }
+
+    /// A call interrupted before it could return an ordinary result.
+    pub fn cancelled_tool_result(
+        call_id: impl Into<String>,
+        name: impl Into<String>,
+        output: impl Into<String>,
+    ) -> Self {
+        MessagePart::ToolResult {
+            call_id: call_id.into(),
+            name: name.into(),
+            output: output.into(),
+            is_error: true,
+            cancelled: true,
+            truncated: false,
             images: Vec::new(),
             documents: Vec::new(),
             recordings: Vec::new(),
@@ -266,6 +290,7 @@ impl MessagePart {
             name: name.into(),
             output: output.into(),
             is_error,
+            cancelled: false,
             truncated,
             images,
             documents: Vec::new(),

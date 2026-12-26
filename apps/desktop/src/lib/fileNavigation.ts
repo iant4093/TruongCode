@@ -4,6 +4,7 @@ import type { ReviewFile } from '../contract';
 import type { ToolChangeTarget } from './toolChange';
 import type { TextBlock, ToolStepView, TurnView } from './ledger';
 import type { imageBudget } from './markdownImage';
+import type { ReplyMediaSlot } from './replyMedia';
 import { parseUnifiedDiff, type DiffFile } from './diff';
 import { validTabPath } from './fileTabs';
 import { filePoint } from './fileLocation';
@@ -14,9 +15,10 @@ export interface FileNavigation {
   workspace: string;
   /** Review jumps require an active session. Source links work without one. */
   sessionId?: string | null;
-  /** Only the live, primary transcript may request explicit local pictures. */
+  /** Only the live, primary transcript may request explicit local media. */
   pictures?: {
     budget: ReturnType<typeof imageBudget>;
+    clips?: ReplyMediaSlot;
     current: (turn: TurnView, block: TextBlock, anchor: HTMLElement) => boolean;
   };
   /** Tool sources must still belong to the exact displayed call when activated. */

@@ -42,6 +42,7 @@ async fn support_log_counts_outcomes_without_content_or_recordings() {
             name: "PRIVATE_NAME".into(),
             output: "PRIVATE_BODY".into(),
             is_error,
+            cancelled: false,
             truncated,
             diff: Some("PRIVATE_DIFF".into()),
             images: vec![],

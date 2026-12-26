@@ -1012,6 +1012,7 @@ struct CompletedView {
     name: String,
     output: String,
     is_error: bool,
+    cancelled: bool,
     truncated: bool,
     diff: Option<String>,
 }
@@ -1027,6 +1028,7 @@ fn tool_completed(events: &[AgentEvent]) -> Vec<CompletedView> {
                 name,
                 output,
                 is_error,
+                cancelled,
                 truncated,
                 diff,
                 ..
@@ -1037,6 +1039,7 @@ fn tool_completed(events: &[AgentEvent]) -> Vec<CompletedView> {
                 name: name.clone(),
                 output: output.clone(),
                 is_error: *is_error,
+                cancelled: *cancelled,
                 truncated: *truncated,
                 diff: diff.clone(),
             }),
@@ -1936,6 +1939,7 @@ async fn multi_step_tool_loop_dispatches_tools_pairs_results_and_builds_cache_br
             name: "read_a".to_owned(),
             output: "alpha content".to_owned(),
             is_error: false,
+            cancelled: false,
             truncated: false,
             diff: None,
         }
@@ -1949,6 +1953,7 @@ async fn multi_step_tool_loop_dispatches_tools_pairs_results_and_builds_cache_br
             name: "read_b".to_owned(),
             output: "beta content".to_owned(),
             is_error: false,
+            cancelled: false,
             truncated: false,
             diff: None,
         }
@@ -3021,13 +3026,17 @@ async fn cancelled_mid_stream_persists_partial_message_synthetic_result_and_keep
     );
     assert_eq!(
         messages[2].parts,
-        vec![MessagePart::tool_result(
-            "call_1",
-            "read_a",
-            "Cancelled by user",
-            true,
-            false
-        )]
+        vec![MessagePart::ToolResult {
+            call_id: "call_1".into(),
+            name: "read_a".into(),
+            output: "Cancelled by user".into(),
+            is_error: true,
+            cancelled: true,
+            truncated: false,
+            images: Vec::new(),
+            documents: Vec::new(),
+            recordings: Vec::new(),
+        }]
     );
     assert_tool_calls_paired(&messages);
 
@@ -3085,6 +3094,55 @@ async fn cancelled_mid_stream_persists_partial_message_synthetic_result_and_keep
 // 7. Cancellation during tool execution
 // ---------------------------------------------------------------------------
 
+#[test]
+fn tool_cancellation_is_an_explicit_backward_compatible_receipt() {
+    let spoof = MessagePart::tool_result("c", "remote", "Cancelled by user", true, false);
+    let mut payload = json!(spoof);
+    assert!(payload.get("cancelled").is_none());
+    assert_eq!(
+        serde_json::from_value::<MessagePart>(payload.clone()).unwrap(),
+        spoof
+    );
+    payload["cancelled"] = json!(true);
+    let cancelled = MessagePart::cancelled_tool_result("c", "remote", "Cancelled by user");
+    assert_ne!(cancelled, spoof);
+    assert_eq!(json!(cancelled), payload);
+    assert_eq!(
+        serde_json::from_value::<MessagePart>(payload).unwrap(),
+        cancelled
+    );
+    let event = AgentEvent::ToolCallCompleted {
+        session_id: Uuid::new_v4(),
+        message_id: Uuid::new_v4(),
+        call_id: "c".into(),
+        name: "remote".into(),
+        output: "Cancelled by user".into(),
+        is_error: true,
+        cancelled: true,
+        truncated: false,
+        diff: None,
+        images: Vec::new(),
+    };
+    let mut value = json!(event);
+    assert_eq!(value["cancelled"], true);
+    assert_eq!(
+        serde_json::from_value::<AgentEvent>(value.clone()).unwrap(),
+        event
+    );
+    value.as_object_mut().unwrap().remove("cancelled");
+    let legacy = serde_json::from_value::<AgentEvent>(value.clone()).unwrap();
+    assert_ne!(legacy, event);
+    assert!(matches!(
+        legacy,
+        AgentEvent::ToolCallCompleted {
+            cancelled: false,
+            is_error: true,
+            ..
+        }
+    ));
+    assert_eq!(json!(legacy), value);
+}
+
 #[tokio::test]
 async fn cancelled_during_tool_execution_synthesizes_result_and_ends_cancelled() {
     let started = Arc::new(Notify::new());
@@ -3135,13 +3193,17 @@ async fn cancelled_during_tool_execution_synthesizes_result_and_ends_cancelled()
     );
     assert_eq!(
         messages[2].parts,
-        vec![MessagePart::tool_result(
-            "call_1",
-            "slow_tool",
-            "Cancelled by user",
-            true,
-            false
-        )]
+        vec![MessagePart::ToolResult {
+            call_id: "call_1".into(),
+            name: "slow_tool".into(),
+            output: "Cancelled by user".into(),
+            is_error: true,
+            cancelled: true,
+            truncated: false,
+            images: Vec::new(),
+            documents: Vec::new(),
+            recordings: Vec::new(),
+        }]
     );
     assert_tool_calls_paired(&messages);
 
@@ -3160,6 +3222,7 @@ async fn cancelled_during_tool_execution_synthesizes_result_and_ends_cancelled()
     assert_eq!(completed[0].call_id, "call_1");
     assert_eq!(completed[0].name, "slow_tool");
     assert_eq!(completed[0].output, "Cancelled by user");
+    assert!(completed[0].cancelled);
     assert!(completed[0].is_error);
     assert!(!completed[0].truncated);
     assert_eq!(completed[0].diff, None);
@@ -4837,6 +4900,7 @@ fn tool_result_image_payloads_are_additive_and_backward_compatible() {
         name: "browser_screenshot".to_owned(),
         output: "shot".to_owned(),
         is_error: false,
+        cancelled: false,
         truncated: false,
         diff: None,
         images: vec![shot_image(Some("shot.png"))],
@@ -6173,6 +6237,23 @@ async fn cancellation_settles_file_commit_without_starting_waiters_or_losing_sib
             ["a", "b", "c", "d"]
         );
         assert_eq!(results[0].is_error, rollback_error);
+        assert_eq!(
+            results
+                .iter()
+                .map(|result| result.cancelled)
+                .collect::<Vec<_>>(),
+            [false, true, false, true]
+        );
+        let receipts: Vec<_> = h
+            .messages()
+            .iter()
+            .flat_map(|message| &message.parts)
+            .filter_map(|part| match part {
+                MessagePart::ToolResult { cancelled, .. } => Some(*cancelled),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(receipts, [false, true, false, true]);
         if rollback_error {
             assert!(results[0]
                 .output

@@ -6070,6 +6070,7 @@ async fn fork_session_copies_history_with_fresh_message_ids_and_leaves_the_sourc
                     name: "read".to_owned(),
                     output: "file body".to_owned(),
                     is_error: false,
+                    cancelled: false,
                     truncated: false,
                     documents: Vec::new(),
                     recordings: Vec::new(),
@@ -20636,6 +20637,7 @@ async fn fork_session_from_message_copies_the_turn_prefix_with_fresh_ids_and_lea
                 name: "write".to_owned(),
                 output: "ok".to_owned(),
                 is_error: false,
+                cancelled: false,
                 truncated: false,
                 documents: Vec::new(),
                 recordings: Vec::new(),
@@ -35855,6 +35857,54 @@ async fn command_worker_checks_plan_before_creation_and_undo_targets_parent_call
     assert!(repo.list_snapshots(child.id).unwrap().is_empty());
     runtime.undo_snapshot(None).await.unwrap();
     assert!(!fixture.workspace.join("nested/created.txt").exists());
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_a_subtask_keeps_a_typed_cancellation_in_the_parent_history() {
+    let provider = MockProvider::start(vec![ScriptedTurn::delayed(
+        text_turn("unseen child response"),
+        Duration::from_secs(10),
+    )])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let parent = runtime
+        .send_prompt_command(
+            "cancel this worker",
+            Vec::new(),
+            Some(t91_overrides(Some("build"), None, true)),
+        )
+        .await
+        .unwrap()
+        .session_id;
+    wait_for_requests(&provider, 1, EVENT_TIMEOUT).await;
+    let repo =
+        opencode_storage::repository::SqliteRepository::open(import_file_path(&fixture)).unwrap();
+    let child = repo
+        .list_sessions()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.parent_id == Some(parent))
+        .unwrap();
+    assert!(runtime
+        .cancel_session_turn(&child.id.to_string())
+        .await
+        .unwrap());
+    let snapshot = t91_wait_for_parent_messages(&runtime, 2, EVENT_TIMEOUT).await;
+    assert_eq!(snapshot.messages.len(), 2);
+    assert_eq!(snapshot.messages[0].id, child.id);
+    let history = repo.load_messages(parent).unwrap();
+    assert_eq!(
+        history[1].parts,
+        vec![MessagePart::cancelled_tool_result(
+            format!("subtask-{}", child.id),
+            "subtask",
+            "The subtask was cancelled.",
+        )]
+    );
+    assert_eq!(snapshot.messages[1].parts, history[1].parts);
     runtime.shutdown().await;
     provider.shutdown().await;
 }

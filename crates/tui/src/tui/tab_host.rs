@@ -240,13 +240,13 @@ impl Host {
 
     // Only explicit button presses and releases reach storage. The painted
     // label, profile, active session and history policy must all be current.
-    pub(super) fn tab_add_effect(
+    pub(super) fn tab_button_effect(
         &mut self,
         event: crossterm::event::MouseEvent,
-        press: Option<crate::tui::render::tab_strip::AddPress>,
+        press: Option<crate::tui::render::tab_strip::ButtonPress>,
     ) -> Option<super::Effect> {
-        use crate::tui::saved_search::scan::Access;
-        let gesture = self.state.tab_add_gesture(event, press)?;
+        use crate::tui::{render::tab_strip::Button, saved_search::scan::Access};
+        let gesture = self.state.tab_button_gesture(event, press)?;
         if !self.live_tabs.is_empty() {
             return None;
         }
@@ -259,13 +259,35 @@ impl Host {
         if !guard.safe(&row.title) || !self.foreground_owner_matches(&row) {
             return None;
         }
-        if gesture.closed() {
-            let access = Access {
-                base: self.runtime.permission_requester.clone(),
-                agent: self.runner.config().permission_requester.clone(),
-            };
-            if !self.state.tabs.closed().all(|tab| access.permits(tab.id)) {
-                return None;
+        let tabs = &self.state.tabs;
+        match gesture.button {
+            Button::New => {}
+            Button::Closed => {
+                let access = Access {
+                    base: self.runtime.permission_requester.clone(),
+                    agent: self.runner.config().permission_requester.clone(),
+                };
+                if !tabs.closed().all(|tab| access.permits(tab.id)) {
+                    return None;
+                }
+            }
+            Button::Close(id) => {
+                // Closing the foreground chat can restore another draft.
+                // Check that destination just as carefully as the target.
+                let other = if id == self.session_id {
+                    tabs.visits
+                        .step(id, false)
+                        .map(|(previous, _)| previous)
+                        .or_else(|| tabs.neighbor(id))
+                } else {
+                    Some(id)
+                };
+                if let Some(other) = other {
+                    let row = self.current_tab_row(tabs.find(other)?, &guard)?;
+                    if !guard.safe(&row.title) {
+                        return None;
+                    }
+                }
             }
         }
         if repo.saved_search_revision().ok()? != revision {

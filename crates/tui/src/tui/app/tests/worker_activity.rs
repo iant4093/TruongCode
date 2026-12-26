@@ -23,6 +23,7 @@ fn launch(state: &mut AppState, owner: Uuid, call: &str, name: &str) {
             name: name.into(),
             output: "FAKE worker running · private-child-id".into(),
             is_error: false,
+            cancelled: false,
             truncated: false,
             diff: None,
             images: Vec::new(),

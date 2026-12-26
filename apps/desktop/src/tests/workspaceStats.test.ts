@@ -23,6 +23,21 @@ describe('Workspace usage reports', () => {
     expect(() => checked(range(5))).toThrow();
   });
 
+  it('keeps explicit cancellations out of failures and checks their row and period totals', () => {
+    const totals = { succeeded: 3, failed: 1, cancelled: 3, unfinished: 1 };
+    const rows = [
+      { name: 'read', calls: 4, outcomes: { succeeded: 3, failed: 1, unfinished: 0 } },
+      { name: 'Other tools', calls: 4, outcomes: { succeeded: 0, failed: 0, cancelled: 3, unfinished: 1 } },
+    ];
+    const raw = { tool_outcomes: totals, tools: rows };
+    expect(checked(raw).tool_outcomes).toEqual(totals);
+    expect(checked(raw).tools).toEqual(rows);
+    expect(() => checked({ ...raw, tool_outcomes: { ...totals, cancelled: 2, failed: 2 } })).toThrow();
+    for (const cancelled of [1.5, -1, Number.NaN, Number.MAX_SAFE_INTEGER + 1, '3', true, null, undefined]) {
+      expect(() => checked({ ...raw, tool_outcomes: { ...totals, cancelled } as typeof totals })).toThrow();
+    }
+  });
+
   it('only projects complete tool outcomes matching the row and period totals', () => {
     const totals = { succeeded: 4, failed: 1, unfinished: 3 };
     const outcomes = { succeeded: 3, failed: 1, unfinished: 0 };

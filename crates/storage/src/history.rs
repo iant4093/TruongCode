@@ -1056,6 +1056,7 @@ mod tests {
                     name: "write".to_owned(),
                     output: "ok".to_owned(),
                     is_error: false,
+                    cancelled: false,
                     truncated: false,
                     documents: Vec::new(),
                     recordings: Vec::new(),

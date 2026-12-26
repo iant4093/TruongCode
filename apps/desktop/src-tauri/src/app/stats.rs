@@ -279,6 +279,7 @@ fn tool_rows(
         let n = counts
             .succeeded
             .checked_add(counts.failed)?
+            .checked_add(counts.cancelled)?
             .checked_add(counts.unfinished)?;
         if n == 0 || n != row.calls {
             return None;
@@ -495,6 +496,7 @@ mod tests {
         let counts = ToolCounts {
             succeeded,
             failed,
+            cancelled: 0,
             unfinished,
         };
         stats.tool_outcomes.by_tool.insert(name.to_owned(), counts);
@@ -603,6 +605,34 @@ mod tests {
         ] {
             assert!(!text.contains(hidden));
         }
+    }
+
+    #[test]
+    fn workspace_stats_cancelled_private_tools_stay_in_other_and_are_checked_separately() {
+        let build = |n| {
+            let mut source = Stats::default();
+            record_tool(&mut source, "mcp_secret", 1, 0, 0);
+            source
+                .tool_outcomes
+                .by_tool
+                .get_mut("mcp_secret")
+                .unwrap()
+                .cancelled = n;
+            source.tool_outcomes.totals.cancelled = 2;
+            source.tools[0].calls = 3;
+            tool_rows(&HashSet::new(), source.tools, source.tool_outcomes, 3)
+        };
+        let rows = build(2).unwrap();
+        let wire = serde_json::to_value(rows).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!([{
+                "name":"Other tools", "calls":3,
+                "outcomes":{"succeeded":1,"failed":0,"cancelled":2,"unfinished":0},
+            }])
+        );
+        assert!(build(1).is_none());
+        assert!(build(u64::MAX).is_none());
     }
 
     #[test]

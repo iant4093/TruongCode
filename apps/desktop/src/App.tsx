@@ -932,6 +932,7 @@ import { watchToastPlacement } from './lib/toastPlacement';
 import { isTauri, openExternalUrl } from './lib/tauri';
 import type { FileNavigation } from './lib/fileNavigation';
 import { imageBudget } from './lib/markdownImage';
+import { replyMediaSlot } from './lib/replyMedia';
 import { ChatImageContext, type ChatImageScope } from './lib/chatImage';
 import { referenceQuery } from './lib/referenceSearch';
 import { matchesTimelineFile, type ToolChangeRequest } from './lib/toolChange';
@@ -20322,6 +20323,7 @@ export function App() {
       sessionId: origin.activeSessionId,
       pictures: origin.activeSessionId && board.activeSession?.id === origin.activeSessionId && root && created !== undefined ? {
         budget: imageBudget(),
+        clips: replyMediaSlot(),
         current(turn, block, anchor) {
           const cur = ref.current;
           const chat = cur.board.activeSession;
@@ -20439,6 +20441,9 @@ export function App() {
     };
   }, [board.activeSessionId, board.activeSession?.id, board.activeSession?.created_at, board.workspacePath,
     state.composerOwner, state.preferences.activeTabId, openFiles.root]);
+  // Retire an active clip even if an incoming prompt did not take keyboard
+  // focus. The memoized reply may itself skip this render.
+  useLayoutEffect(() => { fileNavigation.pictures?.clips?.verify(); });
   // Only build a directory if the user opens @ or renders a real chip.
   // Keep the rendered owner while reading live navigation guards on click.
   const sessionLinkIndex = useMemo(() => sessionMentionDirectory({

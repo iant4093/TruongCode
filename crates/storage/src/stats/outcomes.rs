@@ -13,8 +13,15 @@ use std::collections::BTreeMap;
 pub struct ToolCounts {
     pub succeeded: u64,
     pub failed: u64,
+    /// An explicit cancellation is neither a failed call nor a missing result.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub cancelled: u64,
     /// No uniquely matched result with an explicit success or failure flag.
     pub unfinished: u64,
+}
+
+fn is_zero(count: &u64) -> bool {
+    *count == 0
 }
 
 impl ToolCounts {
@@ -22,6 +29,7 @@ impl ToolCounts {
     pub fn calls(self) -> u64 {
         self.succeeded
             .saturating_add(self.failed)
+            .saturating_add(self.cancelled)
             .saturating_add(self.unfinished)
     }
 
@@ -29,6 +37,7 @@ impl ToolCounts {
     pub fn include(&mut self, other: Self) {
         self.succeeded = self.succeeded.saturating_add(other.succeeded);
         self.failed = self.failed.saturating_add(other.failed);
+        self.cancelled = self.cancelled.saturating_add(other.cancelled);
         self.unfinished = self.unfinished.saturating_add(other.unfinished);
     }
 }
@@ -69,8 +78,17 @@ pub(super) fn read(
                      THEN json_extract(p.payload_json,'$.call_id') END AS token,
                 CASE WHEN json_valid(p.payload_json)
                      THEN json_extract(p.payload_json,'$.type')=p.kind END AS typed,
-                CASE WHEN b.is_call=0 AND json_valid(p.payload_json)
-                     THEN json_type(p.payload_json,'$.is_error') END AS error_kind
+                CASE WHEN b.is_call=0 AND json_valid(p.payload_json) THEN
+                   CASE coalesce(json_type(p.payload_json,'$.cancelled'),'false')
+                     WHEN 'false' THEN json_type(p.payload_json,'$.is_error')
+                     WHEN 'true' THEN
+                       CASE WHEN json_type(p.payload_json,'$.is_error')='true'
+                             AND coalesce(json_type(p.payload_json,'$.truncated'),'false')='false'
+                             AND coalesce(json_type(p.payload_json,'$.images'),'array')='array'
+                             AND coalesce(json_array_length(p.payload_json,'$.images'),0)=0
+                            THEN 'cancelled' END
+                   END
+                END AS error_kind
             FROM batch b JOIN message_parts p ON p.message_id=b.id
             WHERE p.kind=CASE b.is_call WHEN 1 THEN 'tool_call' ELSE 'tool_result' END
         ), matched AS (
@@ -82,18 +100,21 @@ pub(super) fn read(
             FROM parts WINDOW pair AS (PARTITION BY owner,token)
         )
         SELECT coalesce(tool,''),count(*),
-               count(*) FILTER(WHERE outcome='false'),count(*) FILTER(WHERE outcome='true')
+               count(*) FILTER(WHERE outcome='false'),count(*) FILTER(WHERE outcome='true'),
+               count(*) FILTER(WHERE outcome='cancelled')
         FROM matched WHERE is_call=1 GROUP BY tool"))?;
     let rows = query.query_map(window, |row| {
         let calls = count(row, 1)?;
         let succeeded = count(row, 2)?;
         let failed = count(row, 3)?;
+        let cancelled = count(row, 4)?;
         Ok((
             identifier(row.get(0)?),
             ToolCounts {
                 succeeded,
                 failed,
-                unfinished: calls - succeeded - failed,
+                cancelled,
+                unfinished: calls - succeeded - failed - cancelled,
             },
         ))
     })?;

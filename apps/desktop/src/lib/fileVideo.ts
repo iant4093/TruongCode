@@ -51,3 +51,13 @@ export function leaveNativeVideo(video: WebKitVideo) {
     }
   } catch { video.pause(); }
 }
+
+export function watchNativeVideo(video: HTMLVideoElement, signal: AbortSignal) {
+  const native = () => leaveNativeVideo(video);
+  const options = { signal };
+  video.ownerDocument.addEventListener('fullscreenchange', native, options);
+  video.ownerDocument.addEventListener('webkitfullscreenchange', native, options);
+  video.addEventListener('webkitbeginfullscreen', native, options);
+  video.addEventListener('webkitpresentationmodechanged', native, options);
+  video.addEventListener('enterpictureinpicture', native, options);
+}

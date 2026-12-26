@@ -5,7 +5,7 @@ use super::{
     local_commands::VariantDefaults, tab_host::load_checked_tab, AgentMode, Background, Effect,
     Host, NoticeKind, SessionRecord, Uuid,
 };
-use crate::tui::tabs::Activity;
+use crate::tui::tabs::{Activity, RunState};
 use std::{mem, sync::Arc};
 
 pub(super) const BLOCKED: &str =
@@ -356,10 +356,19 @@ impl Host {
     }
 
     pub(super) fn activity(&self) -> Activity {
+        // Permission takes precedence if multiple channels are pending.
+        // A private request exposes only the existing general input signal.
+        let state = if self.state.pending_permission.is_some() {
+            RunState::Permission
+        } else if self.state.pending_question.is_some() {
+            RunState::Question
+        } else if self.state.pending_secret.is_some() {
+            RunState::Input
+        } else {
+            RunState::Running
+        };
         Activity {
-            waiting: self.state.pending_permission.is_some()
-                || self.state.pending_secret.is_some()
-                || self.state.pending_question.is_some(),
+            state,
             queued: self.state.queued().map_or(0, |prompts| prompts.len()),
         }
     }
@@ -461,17 +470,21 @@ impl Host {
             let activity = peer.activity();
             // Answering a new question or permission requires visiting the
             // tab. Never leave the source waiting for itself during a switch.
-            if activity.waiting || activity.queued != 0 {
+            if activity.waiting() || activity.queued != 0 {
                 peer.handoff_wait = None;
             }
             let done = peer.active_job.is_none();
             let old = self.state.tabs.running.get(&id);
-            let needs_input = activity.waiting && !old.is_some_and(|old| old.waiting);
+            let needs_input = activity.waiting() && !old.is_some_and(|old| old.waiting());
             if !done && old == Some(&activity) {
                 continue;
             }
-            let failed = done && peer.state.last_exit_code != 0;
+            let stopped = done && peer.state.last_exit_code != 0;
             if done {
+                self.state.tabs.settle_hidden_turn(
+                    id,
+                    peer.state.last_exit_code == crate::runtime::EXIT_ERROR,
+                );
                 if peer.session_id == id
                     && peer.take_local_bell(self.state.view.bell != crate::tui::display::Bell::Off)
                 {
@@ -484,13 +497,15 @@ impl Host {
                 self.live_tabs.remove(&id);
             } else {
                 self.state.tabs.running.insert(id, activity);
+                if needs_input {
+                    self.state.tabs.mark_unread(id);
+                }
             }
             if done || needs_input {
-                self.state.tabs.mark_unread(id);
                 if let Some(position) = self.state.tabs.open.iter().position(|tab| tab.id == id) {
                     let number = position + 1;
                     let action = self.state.view.tab_hint(number);
-                    let message = if failed {
+                    let message = if stopped {
                         "stopped"
                     } else if done {
                         "finished"

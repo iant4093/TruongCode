@@ -263,7 +263,7 @@ async fn history_reenters_a_waiting_live_tab_without_restarting_or_acknowledging
     repo.set_session_archived(left, true).unwrap();
     history(&mut host, false).await;
     assert_eq!(host.session_id, right);
-    assert!(host.live_tabs.contains_key(&left) && host.state.tabs.running[&left].waiting);
+    assert!(host.live_tabs.contains_key(&left) && host.state.tabs.running[&left].waiting());
     assert_eq!(host.state.composer.text(), "right draft");
     repo.set_session_archived(left, false).unwrap();
 

@@ -42,6 +42,8 @@ import { ImageThumbnail } from './ImageThumbnail';
 import { formatImageSize } from '../lib/attachments';
 import { recordingKind, recordingLabel } from '../lib/recordings';
 import { ImageGallery } from './ImageLightbox';
+import { ReplyMedia } from './ReplyMedia';
+import { replyClipIndex } from '../lib/replyMedia';
 import { StoredPrompt } from './AttachmentContext';
 import { historyContext } from '../lib/localContextHistory';
 import { liveRun } from '../lib/liveText';
@@ -486,17 +488,22 @@ function TurnCardImpl({
     const scope = navigation?.pictures;
     if (!scope || !navigation?.sessionId || !navigation.workspace || !turn.request || turn.status !== 'completed') return;
     const documents = new Map<TextBlock, ImageDocument>();
+    const clips = scope.clips && turn.blocks.some(block => block.kind === 'text' && block.text.includes('`'))
+      ? replyClipIndex() : undefined;
     for (const block of turn.blocks) {
-      if (block.kind !== 'text' || !block.messageId || !block.text.includes('![')) continue;
+      if (block.kind !== 'text' || !block.messageId) continue;
+      const mentions = clips && block.text.includes('`');
+      if (!mentions && !block.text.includes('![')) continue;
       documents.set(block, {
         workspace: navigation.workspace, path: null, budget: scope.budget,
+        clips: mentions ? { index: clips, order: documents.size } : undefined,
         current: anchor => !!anchor && scope.current(turn, block, anchor),
         open(path, anchor) {
           if (scope.current(turn, block, anchor)) navigation.open({ kind: 'file', path }, anchor);
         },
       });
     }
-    return documents;
+    return { documents, clips };
   }, [turn, navigation]);
   // Response-level copy: assistant prose only (reasoning, compaction summaries
   // and tool output stay out). No text → the action is not rendered.
@@ -873,7 +880,7 @@ function TurnCardImpl({
                     <StreamingText
                       key={item.block.id}
                       streaming={item.block.id === streamingTailId}
-                      imageDocument={pictures?.get(item.block)}
+                      imageDocument={pictures?.documents.get(item.block)}
                       math={turn.status === 'completed'}
                       run={liveRun(item.block)}
                       findMessageId={revealPrompts ? item.block.messageId : undefined}
@@ -901,6 +908,8 @@ function TurnCardImpl({
                   />
                 ),
               )}
+              {pictures?.clips && navigation?.pictures?.clips &&
+                <ReplyMedia index={pictures.clips} slot={navigation.pictures.clips} onResize={onPromptResize} />}
             </div>
           </ImageGallery>
         )}

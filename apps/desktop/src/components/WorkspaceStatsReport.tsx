@@ -51,10 +51,11 @@ function Activity({ report }: { report: WorkspaceStats }) {
   </section>;
 }
 
-function OutcomeCells({ counts }: { counts: WorkspaceToolOutcomes }) {
+function OutcomeCells({ counts, showCancelled }: { counts: WorkspaceToolOutcomes; showCancelled: boolean }) {
   return <>
     <td>{exact.format(counts.succeeded)}</td>
     <td>{exact.format(counts.failed)}</td>
+    {showCancelled && <td>{exact.format(counts.cancelled ?? 0)}</td>}
     <td>{exact.format(counts.unfinished)}</td>
   </>;
 }
@@ -68,22 +69,25 @@ function Tools({ report }: { report: WorkspaceStats }) {
       {tools.map((item) => <div key={item.name}><dt className="mono">{item.name}</dt><dd>{exact.format(item.calls)}</dd></div>)}
     </dl>
   </>;
+  const showCancelled = (tool_outcomes.cancelled ?? 0) > 0;
   return <>
-    <table className="workspace-tool-outcomes">
+    <table className="workspace-tool-outcomes" data-cancelled={showCancelled || undefined}>
       <caption>Tool outcomes</caption>
       <thead><tr>
         <th scope="col">Tool</th><th scope="col">Calls</th><th scope="col">Succeeded</th>
-        <th scope="col">Failed</th><th scope="col">Unfinished</th>
+        <th scope="col">Failed</th>
+        {showCancelled && <th scope="col">Cancelled</th>}
+        <th scope="col">Unfinished</th>
       </tr></thead>
       <tbody>{tools.map(({ name, calls, outcomes }) => <tr key={name}>
         <th scope="row" className="mono">{name}</th>
         <td>{exact.format(calls)}</td>
-        {outcomes && <OutcomeCells counts={outcomes} />}
+        {outcomes && <OutcomeCells showCancelled={showCancelled} counts={outcomes} />}
       </tr>)}</tbody>
       <tfoot><tr>
         <th scope="row">All tools</th>
         <td>{exact.format(report.tool_calls)}</td>
-        <OutcomeCells counts={tool_outcomes} />
+        <OutcomeCells showCancelled={showCancelled} counts={tool_outcomes} />
       </tr></tfoot>
     </table>
     <p>Unfinished means the saved history has no clear result. Later results count toward the date of the call.</p>

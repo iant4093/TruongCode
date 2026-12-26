@@ -981,10 +981,18 @@ pub(super) fn validate_parts(
                 call_id,
                 name,
                 images,
+                cancelled,
+                is_error,
+                truncated,
                 ..
             } => {
                 validate_identifier(position, "tool call id", call_id)?;
                 validate_identifier(position, "tool name", name)?;
+                if *cancelled && (!*is_error || *truncated || !images.is_empty()) {
+                    return Err(invalid(format!(
+                        "message {position} has an invalid tool cancellation"
+                    )));
+                }
                 if !images.is_empty() {
                     validate_tool_result_images(images).map_err(|error| {
                         invalid(format!(
@@ -1182,6 +1190,35 @@ mod tests {
     use super::*;
     use opencode_core::document::MAX_DOCUMENT_BYTES;
     use opencode_core::image::encode_base64;
+
+    #[test]
+    fn cancelled_calls_round_trip_but_cannot_claim_success_or_carry_artifacts() {
+        use serde_json::json;
+        let mut payload = json!({
+            "session": {"created_at": 0, "updated_at": 1},
+            "messages": [
+                {"role":"user", "created_at":0, "parts":[{"type":"text","text":"run"}]},
+                {"role":"tool", "created_at":1, "parts":[{}]}
+            ]
+        });
+        let index = 0;
+        let part = MessagePart::cancelled_tool_result("call-1", "write", "Cancelled by user");
+        payload["messages"][1]["parts"][index] = json!(part);
+        let parsed = parse_session_import(&payload.to_string()).expect("valid cancelled receipt");
+        assert_eq!(parsed.messages[1].parts[index], part);
+        for (field, value) in [
+            ("is_error", json!(false)),
+            ("truncated", json!(true)),
+            ("images", json!([{"media_type":"image/png", "data":"AA=="}])),
+        ] {
+            let mut invalid = payload.clone();
+            invalid["messages"][1]["parts"][index][field] = value;
+            let error = parse_session_import(&invalid.to_string())
+                .expect_err("invalid receipt")
+                .to_string();
+            assert!(error.contains("invalid tool cancellation"), "{error}");
+        }
+    }
 
     #[test]
     fn portable_session_dates_stay_in_the_shared_date_range() {

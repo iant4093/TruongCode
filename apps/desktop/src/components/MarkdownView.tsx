@@ -45,6 +45,7 @@ import {
 import { MermaidDiagram } from './MermaidDiagram';
 import { MarkdownImages } from './MarkdownImage';
 import { markdownImagePlan, type ImageDocument } from '../lib/markdownImage';
+import { clipPlan } from '../lib/replyMedia';
 
 const MarkdownViewImpl: FC<{
   text: string;
@@ -120,7 +121,7 @@ const MarkdownViewImpl: FC<{
   // T104: with `mermaid` enabled, split fences before rendering so only the
   // non-Mermaid Markdown goes through marked → DOMPurify. With no fences the
   // output is the exact single-container HTML as before.
-  const { rendered, pending, hasSyntax, paged, chips, formulas, pictures } = useMemo(() => {
+  const { rendered, pending, hasSyntax, paged, chips, formulas, pictures, clips } = useMemo(() => {
     // Let the Markdown renderer identify actual code. Inline examples, raw
     // HTML, diagrams and unfenced prose must not start grammar downloads.
     const missing = new Set<string>();
@@ -134,6 +135,9 @@ const MarkdownViewImpl: FC<{
     };
     const inlineFiles = inlineFileBudget();
     const formulas = math ? formulaPlan() : undefined;
+    const clips = imageDocument?.clips && imageDocument.path === null && !renderOptions.previewLinks &&
+      navigation?.pictures?.clips && navigation.workspace === imageDocument.workspace
+      ? clipPlan(imageDocument.workspace) : undefined;
     const pictures = imageDocument && text.includes('![') && (imageDocument.path === null
       ? !renderOptions.previewLinks && navigation?.pictures && navigation.workspace === imageDocument.workspace
       : renderOptions.previewLinks) ? markdownImagePlan(imageDocument) : undefined;
@@ -142,6 +146,7 @@ const MarkdownViewImpl: FC<{
       previewCode,
       previewImage: renderOptions.previewLinks ? pictures?.add : undefined,
       replyImage: renderOptions.previewLinks ? undefined : pictures?.add,
+      replyClip: clips?.add,
       inlineFiles,
       formulas,
       uiPreviews,
@@ -175,7 +180,7 @@ const MarkdownViewImpl: FC<{
           ),
         }
       : { kind: 'single' as const, html: render(text) };
-    return { rendered, hasSyntax, paged, chips, formulas, pictures, pending: [...missing].sort().join(' ') };
+    return { rendered, hasSyntax, paged, chips, formulas, pictures, clips, pending: [...missing].sort().join(' ') };
   }, [text, renderOptions, mermaid, uiPreviews, appearanceTick, previewCode, math, imageDocument, navigation?.pictures]);
 
   useLayoutEffect(() => {
@@ -244,6 +249,13 @@ const MarkdownViewImpl: FC<{
     }).catch(() => { /* The escaped code remains selectable without this optional overlay. */ });
     return () => { cancelled = true; cleanup?.(); };
   }, [rendered, paged, pageTick]);
+
+  useLayoutEffect(() => {
+    const registration = imageDocument?.clips;
+    if (registration && imageDocument && clips?.entries.length && root.current) {
+      return registration.index.bind(registration.order, imageDocument, root.current, clips.entries);
+    }
+  }, [clips, imageDocument]);
 
   // A re-highlight of the same Markdown keeps local choices. Replacing the
   // text, Markdown mode or workspace starts with the applicable defaults.

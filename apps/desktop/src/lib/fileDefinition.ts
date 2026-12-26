@@ -3,7 +3,7 @@ import type {
 } from '../contract';
 import { validOutlineTicket } from './fileOutline';
 import { completeFileText, matchesFileLabel } from './filePathCopy';
-import { previewKindForFile } from './filePreview';
+import { previewKindByExtension } from './fileKind';
 import { splitFileLines } from './files';
 import { visibleWorkspacePath } from './visiblePath';
 
@@ -127,7 +127,7 @@ export function verifiedDefinition(
       (file.language !== null && (typeof file.language !== 'string' || file.language.length > 64 ||
         /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}\/\\]/u.test(file.language))) || file.extension !== extension ||
       (file.outline_ticket !== undefined && !validOutlineTicket(file.outline_ticket)) ||
-      !completeFileText(file, previewKindForFile(file)) || !validPoint(splitFileLines(file.content), row)) return null;
+      !completeFileText(file, previewKindByExtension(file)) || !validPoint(splitFileLines(file.content), row)) return null;
   if (source.path === row.path && (source.content !== file.content || source.size !== file.size ||
       source.mtime_ms !== file.mtime_ms)) return null;
   return { file, line: row.line, column: row.column };

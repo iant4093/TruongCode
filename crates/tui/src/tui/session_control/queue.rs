@@ -100,7 +100,7 @@ pub(super) fn prepare(
     {
         return Err(stale());
     }
-    if peer.activity().waiting
+    if peer.activity().waiting()
         || peer.state.queued().is_some()
         || peer
             .handoff_wait

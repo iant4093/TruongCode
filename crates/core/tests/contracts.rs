@@ -368,6 +368,7 @@ fn agent_event_wire_tags_and_round_trips_cover_every_variant() {
             name: "read".to_owned(),
             output: "1: hello".to_owned(),
             is_error: false,
+            cancelled: false,
             truncated: false,
             diff: None,
             images: Vec::new(),

@@ -1,6 +1,7 @@
 import type { LspDiagnostic, WorkspaceFileContent } from '../contract';
 import { validTabPath } from './fileTabs';
 import { splitFileLines } from './files';
+import { isMediaPreviewKind, previewKindByExtension } from './fileKind';
 
 type Reports = Record<string, LspDiagnostic[]>;
 export const DIAGNOSTIC_FILES = 32;
@@ -99,11 +100,8 @@ export function diagnosticLocation(workspace: string, reports: Reports, { report
 export async function diagnosticSource(
   file: WorkspaceFileContent, path: string, row?: LspDiagnostic,
 ): Promise<boolean> {
-  if (file.path !== path || file.binary || file.office) return false;
-  // Keep format-specific preview code out of the startup bundle. A source
-  // jump must never trigger an independent image, video or PDF request.
-  const { isMediaPreviewKind, previewKindForFile } = await import('./filePreview');
-  if (isMediaPreviewKind(previewKindForFile(file))) return false;
+  if (file.path !== path || file.binary || file.office !== undefined) return false;
+  if (isMediaPreviewKind(previewKindByExtension(file))) return false;
   if (!row) return true;
   const lines = splitFileLines(file.content);
   const line = lines[row.line - 1];

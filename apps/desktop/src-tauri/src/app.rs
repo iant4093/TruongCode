@@ -2216,6 +2216,7 @@ struct SubtaskResultRecord<'a> {
     prompt: &'a str,
     output: String,
     is_error: bool,
+    cancelled: bool,
 }
 
 /// T91: append the subtask outcome to the parent transcript as a synthetic
@@ -2231,6 +2232,7 @@ fn persist_subtask_result(repository: &SqliteRepository, record: SubtaskResultRe
         prompt,
         output,
         is_error,
+        cancelled,
     } = record;
     let (output, truncated) = truncate_subtask_result(output);
     let now = opencode_core::now_millis();
@@ -2251,9 +2253,11 @@ fn persist_subtask_result(repository: &SqliteRepository, record: SubtaskResultRe
     let result = Message::new(
         parent_id,
         Role::Tool,
-        vec![MessagePart::tool_result(
-            call_id, "subtask", output, is_error, truncated,
-        )],
+        vec![if cancelled {
+            MessagePart::cancelled_tool_result(call_id, "subtask", output)
+        } else {
+            MessagePart::tool_result(call_id, "subtask", output, is_error, truncated)
+        }],
         now.saturating_add(1),
     );
     if let Err(error) = repository.append_message(&call) {
@@ -3558,6 +3562,9 @@ impl AppRuntime {
                         .run_turn_with_attachments(&record_prompt, attachments)
                         .await
                 };
+                let cancelled = outcome
+                    .as_ref()
+                    .is_ok_and(|turn| turn.reason == TurnStopReason::Cancelled);
                 let (output, is_error) = match outcome {
                     Ok(outcome) => match outcome.reason {
                         TurnStopReason::Completed => match outcome.final_text {
@@ -3596,6 +3603,7 @@ impl AppRuntime {
                             prompt: &record_prompt,
                             output,
                             is_error,
+                            cancelled,
                         },
                     );
                 }

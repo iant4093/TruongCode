@@ -237,6 +237,86 @@ async fn replayed_compaction_cannot_duplicate_a_cutoff_or_stop_a_new_stream() {
 }
 
 #[tokio::test]
+async fn hidden_live_calls_keep_their_clock_until_the_owning_turn_ends() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    let session_id = host.session_id;
+    let saved = host
+        .runtime
+        .repository
+        .get_session(session_id)
+        .unwrap()
+        .unwrap();
+    let start = |message_id| AgentEvent::ToolCallStarted {
+        session_id,
+        message_id,
+        call_id: "shared".into(),
+        name: "bash".into(),
+        arguments: serde_json::json!({"command":"PRIVATE_COMMAND"}),
+    };
+    activate(&mut host, 1);
+    host.handle_agent_event(start(Uuid::new_v4()));
+    host.handle_agent_event(AgentEvent::ToolCallProgress {
+        session_id,
+        call_id: "shared".into(),
+        delta: "Running in foreground".into(),
+    });
+    let live = host.state.tool_card(0).unwrap().clone();
+    assert_eq!(live.status, ToolStatus::Running);
+    assert!(live.started_at.is_some());
+    assert!(rendered_screen(&host.state).contains(" · running"));
+    host.change_live_tab(None).unwrap();
+    assert_ne!(host.session_id, session_id);
+    assert_eq!(host.live_tabs[&session_id].state.tool_card(0), Some(&live));
+    assert!(host.state.tool_card(0).is_none());
+    host.change_live_tab(Some(&saved)).unwrap();
+    assert_eq!(host.state.tool_card(0), Some(&live));
+    host.handle_agent_event(AgentEvent::TurnFinished {
+        session_id,
+        steps: 1,
+        reason: TurnStopReason::Cancelled,
+    });
+    let row = host.state.tool_card(0).unwrap();
+    assert_eq!(row.status, ToolStatus::Unknown);
+    assert!(row.started_at.is_none() && row.progress.is_empty());
+    assert!(host.state.foreground_shells().next().is_none());
+    assert!(!host.state.can_inspect_output());
+    let screen = rendered_screen(&host.state);
+    assert!(screen.contains("Outcome unknown"), "{screen}");
+    assert!(screen.contains("? bash · Outcome unknown"), "{screen}");
+    assert!(!screen.contains(" · running") && !screen.contains("PRIVATE_COMMAND"));
+    host.state.mini_replay = Some(10);
+    host.state.mini_quiet = true;
+    assert!(!rendered_screen(&host.state).contains("Outcome unknown"));
+    host.state.selected_tool = Some(0);
+    assert!(rendered_screen(&host.state).contains("Outcome unknown"));
+    host.state.mini_quiet = false;
+    assert!(host.state.toggle_tool_card(0));
+    let expanded = rendered_screen(&host.state);
+    assert!(expanded.contains("Check the current state before retrying."));
+    assert!(!expanded.contains("Running in foreground") && !expanded.contains("PRIVATE_COMMAND"));
+    host.state.view.hide_tool_details = true;
+    let hidden = rendered_screen(&host.state);
+    assert!(hidden.contains("Outcome unknown") && !hidden.contains("Check the current state"));
+    host.state.view.hide_tool_details = false;
+    activate(&mut host, 2);
+    host.handle_agent_event(start(Uuid::new_v4()));
+    assert_eq!(host.state.tool_card(0).unwrap().status, ToolStatus::Unknown);
+    assert_eq!(host.state.tool_card(1).unwrap().status, ToolStatus::Running);
+    host.state.finish_turn_with_error("test error");
+    assert_eq!(host.state.tool_card(1).unwrap().status, ToolStatus::Unknown);
+    assert!(host
+        .runtime
+        .repository
+        .load_messages(session_id)
+        .unwrap()
+        .is_empty());
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
 async fn hidden_tab_uses_newest_persisted_title_even_when_events_arrive_late() {
     let endpoint = MockAnthropic::start().await;
     let fixture = TuiFixture::new(&endpoint.base_url);

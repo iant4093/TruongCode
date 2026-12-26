@@ -126,8 +126,16 @@ pub(super) fn command(args: StatsArgs) -> Result<i32, CliError> {
 
 pub(crate) fn outcome_text(counts: ToolCounts) -> String {
     let completed = counts.succeeded.saturating_add(counts.failed);
+    let pending = if counts.cancelled == 0 {
+        format!("{} unfinished", counts.unfinished)
+    } else {
+        format!(
+            "{} cancelled · {} unfinished",
+            counts.cancelled, counts.unfinished
+        )
+    };
     if completed == 0 {
-        return format!("{} unfinished", counts.unfinished);
+        return pending;
     }
     let percent = 100.0 * counts.succeeded as f64 / completed as f64;
     let rate = if counts.succeeded != 0 && percent < 0.1 {
@@ -138,8 +146,8 @@ pub(crate) fn outcome_text(counts: ToolCounts) -> String {
         format!("{percent:.1}")
     };
     format!(
-        "{} succeeded · {} failed · {} unfinished · {rate}% success",
-        counts.succeeded, counts.failed, counts.unfinished,
+        "{} succeeded · {} failed · {pending} · {rate}% success",
+        counts.succeeded, counts.failed,
     )
 }
 
@@ -255,11 +263,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cancelled_tools_count_as_calls_but_have_no_success_rate() {
+        let mut counts = ToolCounts {
+            cancelled: 2,
+            ..ToolCounts::default()
+        };
+        assert_eq!(
+            tool_line("bash", 2, counts),
+            "bash · 2 · 2 cancelled · 0 unfinished"
+        );
+        counts.succeeded = 1;
+        counts.failed = 1;
+        assert_eq!(
+            outcome_text(counts),
+            "1 succeeded · 1 failed · 2 cancelled · 0 unfinished · 50.0% success"
+        );
+    }
+
+    #[test]
     fn success_rates_exclude_unfinished_and_never_round_a_mixed_result_to_all_or_none() {
         let rate = |succeeded, failed| {
             outcome_text(ToolCounts {
                 succeeded,
                 failed,
+                cancelled: 0,
                 unfinished: 10,
             })
         };

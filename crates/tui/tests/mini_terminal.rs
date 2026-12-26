@@ -415,6 +415,57 @@ fn terminal_cursor_default_never_writes_a_style_or_a_reset() {
 }
 
 #[test]
+fn terminal_reopens_an_unreported_tool_without_claiming_it_is_still_running() {
+    let mut outcomes = Vec::new();
+    for mode in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let command = Pty::fixture_command(
+            root.path(),
+            "http://127.0.0.1:1",
+            &[mode],
+            None,
+            None,
+            None,
+            None,
+        );
+        let dir = root.path();
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let session = db.list_sessions().unwrap().pop().unwrap();
+        db.append_message(&Message::new(
+            session.id,
+            Role::Assistant,
+            vec![opencode_core::MessagePart::tool_call(
+                "interrupted",
+                "bash",
+                serde_json::json!({"command": "echo PRIVATE_COMMAND > never.txt"}),
+            )],
+            session.created_at + 4,
+        ))
+        .unwrap();
+        let before = db.load_messages(session.id).unwrap();
+        let mut term = Pty::attach(command, false);
+        term.wait(ENTER);
+        term.wait("RECENT_REPLY");
+        term.wait("bash");
+        term.shutdown();
+        let screen = String::from_utf8_lossy(&term.bytes);
+        outcomes.push((
+            mode,
+            screen.contains("Outcome unknown"),
+            screen.contains(" · running"),
+        ));
+        assert!(!screen.contains("PRIVATE_COMMAND"));
+        assert!(!screen.contains(" · failed"));
+        assert!(!Pty::primary(&term.bytes).contains("Outcome unknown"));
+        assert!(!paths.workspace_root.join("never.txt").exists());
+        assert_eq!(db.load_messages(session.id).unwrap(), before);
+    }
+    assert_eq!(outcomes, [("tui", true, false), ("mini", true, false)]);
+}
+
+#[test]
 fn terminal_exit_signals_restore_the_private_screen_and_cancel_unanswered_commands() {
     for mode in ["tui", "mini"] {
         for signal in [libc::SIGHUP, libc::SIGTERM] {
@@ -4712,6 +4763,73 @@ fn terminal_vertical_wheel_moves_the_real_tab_column_and_never_creates_one_in_mi
 }
 
 #[test]
+fn terminal_tab_hover_close_requires_the_visible_cell_and_preserves_unsent_text() {
+    for vertical in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let cmd = Pty::fixture_command(
+            root.path(),
+            "http://127.0.0.1:1",
+            &["tui"],
+            Some("1"),
+            None,
+            None,
+            None,
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let source = db.list_sessions().unwrap().pop().unwrap();
+        let messages = db.load_messages(source.id).unwrap();
+        fs::write(
+            paths.data_dir.join("tui-view.json"),
+            serde_json::json!({
+                "tab_strip":"always","vertical_tabs":vertical,"tab_width":24,"animations":false
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut term = Pty::attach(cmd, false);
+        term.wait_for_draft_frame("RECENT_REPLY");
+        term.send(b"\x1b[200~AAAAAAXXX\x1b[201~");
+        term.wait_for_draft_frame("AAAAAAXXX");
+        term.send(b"\x0e\x1b[200~BBBBBBYYY\x1b[201~");
+        term.wait_for_draft_frame("BBBBBBYYY");
+        assert!(!String::from_utf8_lossy(&term.bytes).contains('✕'));
+        let (x, y) = if vertical { (23, 3) } else { (32, 2) };
+        let hover = format!("\x1b[<35;{x};{y}M");
+        let click = format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m\r");
+        term.send(hover.as_bytes());
+        term.wait_for_draft_frame("✕");
+        term.send(format!("{click}\x1b[200~CCCCCCZZZ\x1b[201~").as_bytes());
+        term.wait_for_draft_frame("CCCCCCZZZ");
+        term.send(b"\x18t");
+        term.wait("Open tabs · 1");
+        term.wait("\x1b[?25l");
+        term.send(b"\x12");
+        term.wait_for_draft_frame("AAAAAAXXX");
+        // Reopening restores the original slot. A second explicit click
+        // can close the foreground tab, with the other draft still parked.
+        term.send(hover.as_bytes());
+        term.wait_for_draft_frame("✕");
+        term.send(click.as_bytes());
+        term.wait_for_draft_frame("BBBBBBYYYCCCCCCZZZ");
+        term.shutdown();
+        let sessions = db.list_sessions().unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(db.load_messages(source.id).unwrap(), messages);
+        let other = sessions.iter().find(|row| row.id != source.id).unwrap();
+        assert!(db.load_messages(other.id).unwrap().is_empty());
+        let public = Pty::primary(&term.bytes);
+        for text in ["✕", "AAAAAAXXX", "BBBBBBYYY", "CCCCCCZZZ", "private_title"] {
+            assert!(!public.contains(text));
+        }
+    }
+}
+
+#[test]
 fn terminal_tab_add_control_keeps_drafts_and_waits_for_a_visible_restore_choice() {
     for vertical in [false, true] {
         let root = tempfile::tempdir().unwrap();
@@ -4773,6 +4891,77 @@ fn terminal_tab_add_control_keeps_drafts_and_waits_for_a_visible_restore_choice(
         for text in ["AAAAAAXXX", "BBBBBBYYY", "CCCCCCZZZ", "RECENT_REPLY"] {
             assert!(!public.contains(text));
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_tab_status_shows_only_the_kind_of_hidden_attention_or_failure() {
+    use serde_json::json;
+    for (label, notice, turn) in [
+        (
+            "[permission]",
+            "needs input",
+            approval_cassette("read", json!({"path":"greeting.txt"})),
+        ),
+        (
+            "[question]",
+            "needs input",
+            approval_cassette(
+                "question",
+                json!({"questions":[{"question":"HIDDEN_NEVER_PRINT","options":[{"label":"FIRST_PRIVATE"},{"label":"SECOND_PRIVATE"}]}]}),
+            ),
+        ),
+        (
+            "[failed]",
+            "stopped",
+            json!({"status":400,"sse_frames":["HIDDEN_NEVER_PRINT"]}).to_string(),
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let cassette = root.path().join("hidden.jsonl");
+        fs::write(&cassette, turn).unwrap();
+        let (arrived, ready) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        let server = MockCassetteServer::start_with_gate(cassette, Some((arrived, held))).await;
+        let mut term = Pty::launch_mode(root.path(), server.base_url(), &["tui"], Some("1"), None);
+        term.wait_for_draft_frame("RECENT_REPLY");
+        term.send(b"work on this\r");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while server.request_count() == 0 {
+            term.pump();
+            assert!(Instant::now() < deadline && term.child.try_wait().unwrap().is_none());
+        }
+        tokio::time::timeout(Duration::from_secs(10), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        term.send(b"\x0e\x1b[200~UNSENT_FOREGROUND\x1b[201~");
+        term.wait_for_draft_frame("UNSENT_FOREGROUND");
+        // Release the first request only after its chat is definitely hidden.
+        release.send(()).unwrap();
+        term.wait_for_draft_frame(notice);
+        term.send(b"\x18t");
+        term.wait(label);
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b");
+        term.wait("\x1b[?25h");
+        term.resize(29, 110);
+        term.wait_for_draft_frame("UNSENT_FOREGROUND");
+        assert_eq!(server.request_count(), 1);
+        term.shutdown();
+        let private = String::from_utf8_lossy(&term.bytes);
+        for detail in [
+            "HIDDEN_NEVER_PRINT",
+            "FIRST_PRIVATE",
+            "SECOND_PRIVATE",
+            "greeting.txt",
+            "private tool payload",
+        ] {
+            assert!(!private.contains(detail), "{detail} leaked");
+        }
+        let public = Pty::primary(&term.bytes);
+        assert!(!public.contains(label) && !public.contains("UNSENT_FOREGROUND"));
+        server.shutdown().await;
     }
 }
 
@@ -9083,6 +9272,7 @@ fn tool_output_fixture(
                 name: "bash".into(),
                 output,
                 is_error: true,
+                cancelled: false,
                 truncated: true,
                 documents: Vec::new(),
                 recordings: Vec::new(),

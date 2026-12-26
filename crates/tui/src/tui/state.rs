@@ -527,6 +527,8 @@ pub enum NoticeKind {
 pub enum ToolStatus {
     /// Tool call started, waiting for completion.
     Running,
+    /// A saved call or finished turn has no matching result.
+    Unknown,
     /// Tool call completed without an error.
     Completed,
     /// Tool call completed with `is_error = true`.
@@ -2324,6 +2326,8 @@ pub struct AppState {
     // Transcript indices are append-only until reset. Inline results may
     // outlive a duplicate completion, but inspection needs an exact pair.
     pub(super) paired_outputs: HashMap<usize, Uuid>,
+    // Only the current turn's suffix can contain live, unfinished calls.
+    first_live_tool: Option<usize>,
     // Freshly matched transcript positions only. Neither the child ID,
     // worker title, prompt nor launch output belongs in a status hint.
     active_launches: Vec<usize>,
@@ -2623,6 +2627,7 @@ impl AppState {
             transcript: Vec::new(),
             restored_rows: HashSet::new(),
             paired_outputs: HashMap::new(),
+            first_live_tool: None,
             active_launches: Vec::new(),
             bookmark_rows_valid: true,
             rewind_window: Default::default(),
@@ -3025,6 +3030,7 @@ impl AppState {
         self.selection.clear();
         self.transcript.clear();
         self.paired_outputs.clear();
+        self.first_live_tool = None;
         self.active_launches.clear();
         self.output_target = None;
         self.close_activity();
@@ -3116,6 +3122,7 @@ impl AppState {
         // Keep references to IDs and transcript positions, not copies of
         // large outputs or images. A missing batch cannot consume a later one.
         let mut pending: HashMap<_, VecDeque<_>> = HashMap::new();
+        let mut previous_session = None;
         let keys = if self.worker_parent.is_none()
             && messages
                 .iter()
@@ -3137,16 +3144,25 @@ impl AppState {
                 self.prompt_times.remove(&message.id);
             }
             self.restore_usage(message);
-            let mut first_call = true;
-            if matches!(message.role, Role::System | Role::User)
-                && !message
-                    .parts
-                    .iter()
-                    .any(|p| matches!(p, MessagePart::ToolResult { .. }))
+            if previous_session.replace(message.session_id) != Some(message.session_id)
+                || message.role == Role::System
             {
                 pending.clear();
             }
+            // A legacy assistant or user row can close the preceding batch
+            // with leading results. Its first new prompt or reply ends it.
+            let mut leading = matches!(message.role, Role::User | Role::Assistant);
+            let mut has_result = false;
             for (ordinal, part) in message.parts.iter().enumerate() {
+                if leading
+                    && !matches!(
+                        part,
+                        MessagePart::ToolResult { .. } | MessagePart::StepMeta { .. }
+                    )
+                {
+                    pending.clear();
+                    leading = false;
+                }
                 match (message.role, part) {
                     (Role::User, MessagePart::Text { text }) if !text.is_empty() => {
                         if message.parts.len() != 1 || self.session_id != Some(message.session_id) {
@@ -3235,12 +3251,6 @@ impl AppState {
                             arguments,
                         },
                     ) => {
-                        if first_call {
-                            // A legacy assistant row can close the previous
-                            // batch inline before starting its next one.
-                            pending.clear();
-                            first_call = false;
-                        }
                         let (mut card, _) =
                             ToolCard::for_transcript(call_id, name, arguments, || {
                                 if owned && visible {
@@ -3250,6 +3260,9 @@ impl AppState {
                                 }
                             });
                         card.message_id = Some(message.id);
+                        // Persistence proves a request, never a running process.
+                        // A paired result below replaces this provisional state.
+                        card.status = ToolStatus::Unknown;
                         pending
                             .entry((message.session_id, call_id, name))
                             .or_default()
@@ -3268,6 +3281,7 @@ impl AppState {
                             ..
                         },
                     ) => {
+                        has_result = true;
                         let key = (message.session_id, call_id, name);
                         let slot = pending.get_mut(&key).and_then(VecDeque::pop_front);
                         let (index, elapsed) = if let Some((index, at, arguments)) = slot {
@@ -3320,6 +3334,11 @@ impl AppState {
                     // Provider replay and non-display metadata stay private.
                     _ => {}
                 }
+            }
+            // Only a pure legacy user result row can continue the prior
+            // batch across this boundary, like a normal tool result row.
+            if leading && (message.role == Role::Assistant || !has_result) {
+                pending.clear();
             }
         }
         self.rewind_through = self.transcript.len();
@@ -3562,6 +3581,7 @@ impl AppState {
                 card.started_at = Some(Instant::now());
                 card.diff_origin = diff::Origin::start(self, *session_id, name);
                 self.begin_file_report(&card, guard);
+                self.first_live_tool.get_or_insert(self.transcript.len());
                 self.transcript.push(TranscriptEntry::Tool(Box::new(card)));
             }
             AgentEvent::ToolCallProgress { call_id, delta, .. } => {
@@ -3591,7 +3611,10 @@ impl AppState {
                 } else {
                     self.finish_file_reports();
                 }
-                let index = self.completion_card(*message_id, call_id, name);
+                let Some(index) = self.completion_card(*session_id, *message_id, call_id, name)
+                else {
+                    return;
+                };
                 if let Some(TranscriptEntry::Tool(card)) = self.transcript.get_mut(index) {
                     if card.message_id != Some(*message_id)
                         || card.name != *name
@@ -3609,7 +3632,9 @@ impl AppState {
                     {
                         self.paired_outputs.insert(index, *message_id);
                     }
-                    if card.status == ToolStatus::Running {
+                    // A delayed completion may settle an exact unreported
+                    // call inline. It cannot authorize inspecting a replay.
+                    if matches!(card.status, ToolStatus::Running | ToolStatus::Unknown) {
                         let duration = card.elapsed_ms(Instant::now());
                         card.finish(
                             output,
@@ -3691,6 +3716,7 @@ impl AppState {
                     // from its authoritative task result after a lag.
                     return;
                 }
+                self.close_unreported_tools();
                 self.finish_file_reports();
                 if let Some(turn) = &mut self.mini_turn {
                     turn.finished(*steps, *reason);
@@ -3843,6 +3869,7 @@ impl AppState {
     /// Finish the active turn after a fatal `AgentError` that came back from
     /// the runner without a `TurnFinished` event.
     pub fn finish_turn_with_error(&mut self, message: &str) {
+        self.close_unreported_tools();
         self.finish_file_reports();
         self.usage.clear_estimate();
         self.usage.clear_rate();
@@ -3860,6 +3887,22 @@ impl AppState {
         self.last_stop = Some(TurnStopReason::Error);
         self.last_error = Some(message.to_owned());
         self.push_notice(NoticeKind::Error, format!("Turn failed: {message}"));
+    }
+
+    fn close_unreported_tools(&mut self) {
+        let Some(start) = self.first_live_tool.take() else {
+            return;
+        };
+        for entry in self.transcript.iter_mut().skip(start) {
+            if let TranscriptEntry::Tool(card) = entry {
+                if card.status == ToolStatus::Running && card.message_id.is_some() {
+                    card.status = ToolStatus::Unknown;
+                    card.started_at = None;
+                    card.progress.clear();
+                    card.diff_origin = None;
+                }
+            }
+        }
     }
 
     /// Enter the busy state for an explicit `/compact` run.
@@ -3953,7 +3996,13 @@ impl AppState {
 
     /// Prefer the exact assistant owner. A legacy event may have been
     /// rekeyed, but a bare ID is usable only for one unambiguous live card.
-    fn completion_card(&mut self, owner: Uuid, call_id: &str, name: &str) -> usize {
+    fn completion_card(
+        &mut self,
+        session: Uuid,
+        owner: Uuid,
+        call_id: &str,
+        name: &str,
+    ) -> Option<usize> {
         let mut unique = None;
         let mut seen = false;
         for (index, entry) in self.transcript.iter().enumerate().rev() {
@@ -3964,7 +4013,21 @@ impl AppState {
                 continue;
             }
             if card.message_id == Some(owner) {
-                return index;
+                // A duplicate receipt from one call must not settle a
+                // different unreported call in the same assistant batch.
+                if card.status == ToolStatus::Unknown
+                    && (self.session_id != Some(session)
+                        || owner.is_nil()
+                        || call_id.is_empty()
+                        || card.name != name
+                        || self.transcript[..index].iter().any(|earlier| {
+                            matches!(earlier, TranscriptEntry::Tool(prior)
+                                if prior.message_id == Some(owner) && prior.call_id == call_id)
+                        }))
+                {
+                    return None;
+                }
+                return Some(index);
             }
             unique = (!seen
                 && card.started_at.is_some()
@@ -3974,13 +4037,13 @@ impl AppState {
             seen = true;
         }
         if let Some(index) = unique {
-            return index;
+            return Some(index);
         }
         let index = self.transcript.len();
         let mut card = ToolCard::new(call_id, name, Value::Null);
         card.message_id = Some(owner);
         self.transcript.push(TranscriptEntry::Tool(Box::new(card)));
-        index
+        Some(index)
     }
 
     fn tool_card_mut(&mut self, call_id: &str) -> Option<&mut ToolCard> {
@@ -6569,6 +6632,7 @@ mod tests {
             name: "edit".to_owned(),
             output: "updated greeting.txt".to_owned(),
             is_error: false,
+            cancelled: false,
             truncated: false,
             diff: Some("@@ -1 +1 @@\n-old\n+new".to_owned()),
             images: Vec::new(),
@@ -6599,6 +6663,7 @@ mod tests {
             name: "bash".to_owned(),
             output: "exit status 1".to_owned(),
             is_error: true,
+            cancelled: false,
             truncated: false,
             diff: None,
             images: Vec::new(),
@@ -6819,6 +6884,146 @@ mod tests {
     }
 
     #[test]
+    fn replay_does_not_assign_an_orphan_result_across_an_assistant_boundary() {
+        let session = Uuid::new_v4();
+        let mut state = state_for(session);
+        let call = |at| {
+            Message::new(
+                session,
+                Role::Assistant,
+                vec![MessagePart::tool_call("reused", "bash", Value::Null)],
+                at,
+            )
+        };
+        let result = |role, text: &str, at| {
+            Message::new(
+                session,
+                role,
+                vec![MessagePart::tool_result(
+                    "reused", "bash", text, false, false,
+                )],
+                at,
+            )
+        };
+        let old = call(1);
+        let owner = old.id;
+        state.load_messages(&[
+            old,
+            Message::text(session, Role::Assistant, "next reply", 2),
+            result(Role::Tool, "unrelated", 3),
+            call(4),
+            result(Role::User, "fresh result", 5),
+            call(6),
+            result(Role::Assistant, "legacy result", 7),
+        ]);
+        assert_eq!(state.tool_count(), 3);
+        let unreported = state.tool_card(0).unwrap().clone();
+        assert_eq!(unreported.status, ToolStatus::Unknown);
+        assert_eq!(unreported.elapsed_ms(Instant::now()), None);
+        assert!(!unreported.is_error && unreported.output.is_empty());
+        assert_eq!(state.tool_card(1).unwrap().output, "fresh result");
+        assert_eq!(state.tool_card(2).unwrap().output, "legacy result");
+        let done = |session_id, name: &str, text: &str| AgentEvent::ToolCallCompleted {
+            session_id,
+            message_id: owner,
+            call_id: "reused".into(),
+            name: name.into(),
+            output: text.into(),
+            is_error: false,
+            cancelled: false,
+            truncated: false,
+            images: vec![],
+            diff: None,
+        };
+        state.apply_event(&done(Uuid::new_v4(), "bash", "foreign"));
+        state.apply_event(&done(session, "other", "wrong name"));
+        assert_eq!(state.tool_card(0), Some(&unreported));
+        state.apply_event(&done(session, "bash", "settled"));
+        state.apply_event(&done(session, "bash", "duplicate"));
+        let paired = state.tool_card(0).unwrap();
+        assert_eq!(paired.status, ToolStatus::Completed);
+        assert_eq!(paired.output, "settled");
+        assert_eq!(paired.elapsed_ms(Instant::now()), None);
+        assert!(!state.paired_outputs.contains_key(&0));
+        assert_eq!(state.tool_count(), 3);
+        assert_eq!(state.tool_card(1).unwrap().output, "fresh result");
+    }
+
+    #[test]
+    fn leading_legacy_results_stop_at_a_new_prompt_or_another_session() {
+        let session = Uuid::new_v4();
+        let mut state = state_for(session);
+        let call = |id| MessagePart::tool_call(id, "read", Value::Null);
+        let result = |id, text| MessagePart::tool_result(id, "read", text, false, false);
+        state.load_messages(&[
+            Message::new(session, Role::Assistant, vec![call("a"), call("b")], 1),
+            Message::new(
+                session,
+                Role::User,
+                vec![
+                    result("a", "first"),
+                    MessagePart::text("new prompt"),
+                    result("b", "stale"),
+                ],
+                2,
+            ),
+            Message::new(session, Role::Assistant, vec![call("b")], 3),
+            Message::new(Uuid::new_v4(), Role::Tool, vec![result("b", "foreign")], 4),
+            Message::new(session, Role::Tool, vec![result("b", "unrelated")], 5),
+        ]);
+        assert_eq!(state.tool_count(), 3);
+        assert_eq!(state.tool_card(0).unwrap().output, "first");
+        assert!(
+            matches!(&state.transcript[2], TranscriptEntry::User { text } if text == "new prompt")
+        );
+        for index in [1, 2] {
+            let card = state.tool_card(index).unwrap();
+            assert_eq!(card.status, ToolStatus::Unknown);
+            assert!(card.output.is_empty());
+        }
+    }
+
+    #[test]
+    fn duplicate_completion_cannot_settle_an_ambiguous_saved_call() {
+        let session_id = Uuid::new_v4();
+        let mut state = state_for(session_id);
+        let call = MessagePart::tool_call("shared", "bash", Value::Null);
+        let batch = Message::new(session_id, Role::Assistant, vec![call.clone(), call], 1);
+        let message_id = batch.id;
+        state.load_messages(&[
+            batch,
+            Message::new(
+                session_id,
+                Role::Tool,
+                vec![MessagePart::tool_result(
+                    "shared",
+                    "bash",
+                    "first only",
+                    false,
+                    false,
+                )],
+                2,
+            ),
+        ]);
+        state.apply_event(&AgentEvent::ToolCallCompleted {
+            session_id,
+            message_id,
+            call_id: "shared".into(),
+            name: "bash".into(),
+            output: "first only".into(),
+            is_error: false,
+            cancelled: false,
+            truncated: false,
+            images: vec![],
+            diff: None,
+        });
+        assert_eq!(state.tool_count(), 2);
+        assert_eq!(state.tool_card(0).unwrap().output, "first only");
+        assert_eq!(state.tool_card(1).unwrap().status, ToolStatus::Unknown);
+        assert!(state.tool_card(1).unwrap().output.is_empty());
+    }
+
+    #[test]
     fn late_tool_completions_only_update_the_owning_message_once() {
         let session_id = Uuid::new_v4();
         let mut state = state_for(session_id);
@@ -6840,6 +7045,7 @@ mod tests {
             name: "bash".into(),
             output: output.into(),
             is_error: false,
+            cancelled: false,
             truncated: false,
             images: vec![],
             diff: None,
@@ -7122,6 +7328,7 @@ mod tests {
                 name: name.to_owned(),
                 output: output.to_owned(),
                 is_error: false,
+                cancelled: false,
                 truncated: false,
                 diff: None,
                 images: Vec::new(),

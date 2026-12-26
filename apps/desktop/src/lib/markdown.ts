@@ -46,6 +46,8 @@ export interface MarkdownOptions {
   previewImage?: (href: string, alt: string) => number | null;
   /** The active workbench can offer named workspace files in complete replies. */
   replyImage?: (href: string, alt: string) => number | null;
+  /** Only complete visible replies register inline media, outside links. */
+  replyClip?: (text: string) => number | null;
   /** A split document shares one link budget across all diagram segments. */
   inlineFiles?: ReturnType<typeof inlineFileBudget>;
   /** Opt-in collection for complete prose or files. The sanitized HTML
@@ -376,7 +378,13 @@ export function renderMarkdown(source: string, options: MarkdownOptions = {}): s
           inlineFiles.remaining--;
           return '<a data-inline-file href="' + escapeHtml(href) + '"><code>' + escapeHtml(text) + '</code></a>';
         }
-        if (!options.workspace || !inlineFile(text, options.workspace)) return false;
+        if (!options.workspace) return false;
+        const clip = options.replyClip?.(text);
+        if (clip != null) {
+          inlineFiles.remaining--;
+          return '<code data-md-clip="' + clip + '">' + escapeHtml(text) + '</code>';
+        }
+        if (!inlineFile(text, options.workspace)) return false;
         inlineFiles.remaining--;
         return '<code data-inline-file>' + escapeHtml(text) + '</code>';
       },

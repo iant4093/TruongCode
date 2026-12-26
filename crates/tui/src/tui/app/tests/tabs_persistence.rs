@@ -99,7 +99,7 @@ async fn tab_memory_preserves_order_and_the_launch_choice_without_background_his
     assert_eq!(resumed.state.tabs.find(first).unwrap().title, "Renamed tab");
     assert!(!resumed.state.tab_has_draft(first));
     assert!(!fork_picker::draw(&mut resumed, 132, 32).contains("PRIVATE_BODY"));
-    assert!(!resumed.state.tabs.open.iter().any(|tab| tab.unread));
+    assert!(!resumed.state.tabs.open.iter().any(|tab| tab.unread()));
     assert!(resumed.state.tabs.closed().next().is_none());
     assert_eq!(resumed.state.composer.text(), "");
     assert!(resumed.active_job.is_none());

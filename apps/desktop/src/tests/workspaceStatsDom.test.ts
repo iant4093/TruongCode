@@ -115,6 +115,27 @@ async function show() {
   await settled();
 }
 
+it('separates cancelled tool calls with an aligned column even for rows without cancellations', async () => {
+  read.mockImplementationOnce((args: ReadArgs) => ({
+    ...report(args),
+    tool_outcomes: { succeeded: 1, failed: 1, cancelled: 2, unfinished: 0 },
+    tools: [
+      { name: 'read', calls: 2, outcomes: { succeeded: 1, failed: 1, unfinished: 0 } },
+      { name: 'Other tools', calls: 2, outcomes: { succeeded: 0, failed: 0, cancelled: 2, unfinished: 0 } },
+    ],
+  }));
+  await mount();
+  await show();
+  const table = get('.workspace-tool-outcomes');
+  expect([...table.querySelectorAll('tr')].map((row) => [...row.children].map((cell) => cell.textContent))).toEqual([
+    ['Tool', 'Calls', 'Succeeded', 'Failed', 'Cancelled', 'Unfinished'],
+    ['read', '2', '1', '1', '0', '0'],
+    ['Other tools', '2', '0', '0', '2', '0'],
+    ['All tools', '4', '1', '1', '2', '0'],
+  ]);
+  expect(table.querySelectorAll('th[scope=col]')).toHaveLength(6);
+});
+
 it('shows period and per-tool outcome counts, clears them on range changes and keeps legacy totals', async () => {
   read.mockImplementationOnce((args: ReadArgs) => ({
     ...report(args),

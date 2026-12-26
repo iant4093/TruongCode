@@ -29,6 +29,7 @@ fn events(session_id: Uuid, name: &str, diff: &str) -> (AgentEvent, AgentEvent) 
             name: name.into(),
             output: "private result".into(),
             is_error: false,
+            cancelled: false,
             truncated: false,
             diff: Some(diff.into()),
             images: vec![],

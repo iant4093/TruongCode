@@ -133,7 +133,7 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
 pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     let start = Instant::now();
     if frame.area().width >= 24 && frame.area().height >= 8 {
-        state.tabs.add_barrier = false;
+        state.tabs.button_barrier = false;
     }
     if state.picker_barrier
         && !state.overlay.is_modal()
@@ -720,6 +720,7 @@ fn draw_chat(
     }
     state.bind_scrollbar(viewport.as_ref().and_then(|view| view.track));
     state.tab_pointer.bind(modals.tabs);
+    state.tab_pointer.paint_close(frame);
     state.queue_labels = modals.queue_labels;
     state.completion_labels = modals.completion_labels;
     state.background_hint = modals.background_hint;
@@ -1977,7 +1978,9 @@ fn transcript_layout(
                         width,
                         theme,
                     );
-                    if card.status != ToolStatus::Running && !card.output.is_empty() {
+                    if matches!(card.status, ToolStatus::Completed | ToolStatus::Error)
+                        && !card.output.is_empty()
+                    {
                         outputs.cards.push(OutputRow {
                             entry: entry_index,
                             ordinal,
@@ -2154,6 +2157,7 @@ fn render_tool_card(
             activity_glyph(state).to_owned(),
             Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
         ),
+        ToolStatus::Unknown => ("?".to_owned(), theme.muted_style()),
         ToolStatus::Completed if worker => (
             activity_glyph(state).to_owned(),
             Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
@@ -2188,6 +2192,7 @@ fn render_tool_card(
             Some(ms) => format!(" · running {:.1}s", ms as f64 / 1000.0),
             None => " · running".to_owned(),
         },
+        ToolStatus::Unknown => " · Outcome unknown".to_owned(),
         ToolStatus::Completed if worker => " · Worker active".to_owned(),
         ToolStatus::Completed => match card.elapsed_ms(now) {
             Some(ms) => format!(" · {:.1}s", ms as f64 / 1000.0),
@@ -2253,6 +2258,16 @@ fn render_tool_card(
     }
     out.push(header);
     if !card.expanded || state.view.hide_tool_details {
+        return None;
+    }
+    if card.status == ToolStatus::Unknown {
+        out.push(Line::styled(
+            truncate_display(
+                "    No result is available. Check the current state before retrying.",
+                width,
+            ),
+            theme.muted_style(),
+        ));
         return None;
     }
 
@@ -5335,6 +5350,39 @@ fn vertical_tab_width(area: Rect, state: &AppState) -> (u16, u16) {
     (width, limit)
 }
 
+// One static status across the row, compact rail and picker. Pending work
+// takes priority over unread activity, with marks distinct even without color.
+struct TabStatus {
+    marker: &'static str,
+    compact: &'static str,
+    label: &'static str,
+    color: Color,
+}
+
+fn tab_status(state: &AppState, tab: &super::tabs::Tab, theme: &Theme) -> TabStatus {
+    use super::tabs::{RunState, Unread};
+    let running = state
+        .tabs
+        .running
+        .get(&tab.id)
+        .map(|activity| activity.state);
+    let (marker, compact, label, color) = match (running, tab.unread_kind) {
+        (Some(RunState::Permission), _) => (" !", "!", " [permission]", theme.warning),
+        (Some(RunState::Question), _) => (" ?", "?", " [question]", theme.warning),
+        (Some(RunState::Input), _) => (" ?", "?", " [needs input]", theme.warning),
+        (Some(RunState::Running), _) => (" …", "~", " [running]", theme.muted),
+        (None, Some(Unread::Failed)) => ("×", "×", " [failed]", theme.error),
+        (None, Some(Unread::Activity)) => ("●", "●", " [unread]", theme.secondary),
+        (None, None) => ("", "", "", theme.muted),
+    };
+    TabStatus {
+        marker,
+        compact,
+        label,
+        color,
+    }
+}
+
 fn tab_label(
     state: &AppState,
     theme: &Theme,
@@ -5345,23 +5393,13 @@ fn tab_label(
     compact: bool,
 ) -> (Span<'static>, bool) {
     let selected = Some(tab.id) == state.session_id;
-    let color = if selected {
-        theme.accent
-    } else if tab.unread {
-        theme.secondary
-    } else {
-        theme.muted
-    };
+    let status = tab_status(state, tab, theme);
+    let color = if selected { theme.accent } else { status.color };
     let mut style = Style::new().fg(color);
     if selected {
         style = style.bg(theme.selection_bg).add_modifier(Modifier::BOLD);
     }
-    let unread = match state.tabs.running.get(&tab.id) {
-        Some(activity) if activity.waiting => " ?",
-        Some(_) => " …",
-        None if tab.unread => "●",
-        None => "",
-    };
+    let unread = status.marker;
     let draft = if state.tab_has_draft(tab.id) { "*" } else { "" };
     let worker = if tab.parent.is_some() { "↳ " } else { "" };
     let mut overflow = false;
@@ -5369,13 +5407,10 @@ fn tab_label(
         // Preserve tab identity and the most urgent indicator in four
         // cells, even without color, mouse capture or enhanced key events.
         let marker = if selected { ">" } else { " " };
-        let activity = match state.tabs.running.get(&tab.id) {
-            Some(activity) if activity.waiting => "?",
-            Some(_) => "~",
-            None if tab.unread => "!",
-            None if !draft.is_empty() => "*",
-            None if tab.parent.is_some() => "^",
-            None => "",
+        let activity = match status.compact {
+            "" if !draft.is_empty() => "*",
+            "" if tab.parent.is_some() => "^",
+            marker => marker,
         };
         format!("{marker}{}{activity}", index + 1)
     } else {
@@ -5495,10 +5530,7 @@ fn render_tab_column(
         };
         lines.push(Line::styled(footer, theme.muted_style()));
     }
-    if let Some(text) = map
-        .as_mut()
-        .and_then(|map| map.add_button(state, 0, lines.len()))
-    {
+    if let Some(text) = map.as_mut().and_then(|map| map.add_button(0, lines.len())) {
         lines.push(Line::styled(text, theme.keycap()));
     }
     if let Some(proposed) = map.as_ref().and_then(|map| state.tab_pointer.preview(map)) {
@@ -5558,10 +5590,7 @@ fn render_tab_strip(
     let remaining = tabs.len().saturating_sub(start + count);
     if remaining > 0 {
         line.push(Span::styled(format!(" {remaining}›"), theme.muted_style()));
-    } else if let Some(text) = map
-        .as_mut()
-        .and_then(|map| map.add_button(state, column, 0))
-    {
+    } else if let Some(text) = map.as_mut().and_then(|map| map.add_button(column, 0)) {
         line.push(Span::styled(text, theme.keycap()));
     }
     frame.render_widget(Paragraph::new(Line::from(line)), area);
@@ -5860,7 +5889,7 @@ fn render_tab_picker(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         return;
     };
     let closed = *closed;
-    let unread_count = state.tabs.open.iter().filter(|t| t.unread).count();
+    let unread_count = state.tabs.open.iter().filter(|t| t.unread()).count();
     let rect = centered_rect(
         area,
         area.width.saturating_sub(2).min(92),
@@ -5958,12 +5987,7 @@ fn render_tab_picker(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         } else {
             ""
         };
-        let unread = match state.tabs.running.get(&id) {
-            Some(activity) if activity.waiting => " [needs input]",
-            Some(_) => " [running]",
-            None if tab.unread => " [unread]",
-            None => "",
-        };
+        let unread = tab_status(state, tab, theme).label;
         let draft = if state.tab_has_draft(id) {
             " [draft]"
         } else {

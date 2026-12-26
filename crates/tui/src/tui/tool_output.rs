@@ -68,7 +68,7 @@ impl Source {
             || message.is_nil()
             || card.call_id.is_empty()
             || card.name == "request_secret"
-            || card.status == ToolStatus::Running
+            || !matches!(card.status, ToolStatus::Completed | ToolStatus::Error)
             || card.output.is_empty()
         {
             return None;

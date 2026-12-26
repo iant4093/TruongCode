@@ -1,6 +1,6 @@
 import { useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type RefObject, type SyntheticEvent } from 'react';
 import { Maximize2, Minimize2 } from 'lucide-react';
-import { leaveNativeVideo, videoKey, videoRates, videoSeek } from '../lib/fileVideo';
+import { leaveNativeVideo, videoKey, videoRates, videoSeek, watchNativeVideo } from '../lib/fileVideo';
 import type { ExpandedVideo } from '../lib/fileViewerKeys';
 
 function blocked(surface: HTMLElement) {
@@ -46,18 +46,13 @@ export function VideoPlayer({ name, meta, src, suspended, expansion, onLoadedMet
     const visible = () => {
       if (suspended || blocked(video)) interrupt();
     };
-    const native = () => leaveNativeVideo(video);
     const events = new AbortController();
     const options = { signal: events.signal };
     document.addEventListener('visibilitychange', visible, options);
     document.addEventListener('focusin', visible, options);
     window.addEventListener('pagehide', interrupt, options);
     window.addEventListener('blur', interrupt, options);
-    document.addEventListener('fullscreenchange', native, options);
-    document.addEventListener('webkitfullscreenchange', native, options);
-    video.addEventListener('webkitbeginfullscreen', native, options);
-    video.addEventListener('webkitpresentationmodechanged', native, options);
-    video.addEventListener('enterpictureinpicture', native, options);
+    watchNativeVideo(video, events.signal);
     video.addEventListener('play', visible, options);
     visible();
     return () => {

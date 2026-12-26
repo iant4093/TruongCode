@@ -39,29 +39,40 @@ struct Hit {
     cells: Rect,
     index: usize,
     owner: Identity,
-    clipped: Option<LabelStamp>,
+    label: Option<LabelStamp>,
+    clipped: bool,
 }
 
-// The button lives in unused strip cells only. Never treat a tab, scroll
-// indicator or border which moved under a press as its release target.
-#[derive(Debug, PartialEq, Eq)]
-struct AddButton {
-    cells: Rect,
-    label: LabelStamp,
+// Both layouts reserve a trailing space. Keep ordinary title clicks,
+// compact rails, hidden tabs and the resize border outside this target.
+impl Hit {
+    fn close_cell(&self) -> Option<Position> {
+        (self.label.is_some() && self.cells.width >= 12)
+            .then(|| Position::new(self.cells.right() - 1, self.cells.y))
+    }
 }
 
 #[derive(Debug)]
-pub(in crate::tui) struct AddPress {
+struct CloseMark {
+    slot: usize,
+    painted: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tui) enum Button {
+    New,
+    Closed,
+    Close(Uuid),
+}
+
+#[derive(Debug)]
+pub(in crate::tui) struct ButtonPress {
     point: Position,
-    button: MouseButton,
+    pub(in crate::tui) button: Button,
     revision: Option<(i64, u64)>,
 }
 
-impl AddPress {
-    pub(in crate::tui) fn closed(&self) -> bool {
-        self.button == MouseButton::Right
-    }
-
+impl ButtonPress {
     pub(in crate::tui) fn reviewed(
         mut self,
         state: &mut AppState,
@@ -69,7 +80,7 @@ impl AddPress {
     ) -> Option<Effect> {
         let Some(start) = self.revision else {
             self.revision = Some(revision);
-            state.tab_pointer.add_press = Some(self);
+            state.tab_pointer.button_press = Some(self);
             return None;
         };
         if start != revision {
@@ -77,17 +88,18 @@ impl AddPress {
         }
         state.tab_pointer.clear();
         state.suppress_repeat = true;
-        if self.closed() {
-            Some(Effect::Tab {
-                session: state.session_id?,
-                action: TabAction::Closed {
-                    query: String::new(),
-                    focus: None,
-                },
-            })
-        } else {
-            Some(Effect::NewSession)
-        }
+        let action = match self.button {
+            Button::New => return Some(Effect::NewSession),
+            Button::Closed => TabAction::Closed {
+                query: String::new(),
+                focus: None,
+            },
+            Button::Close(id) => TabAction::Close(id),
+        };
+        Some(Effect::Tab {
+            session: state.session_id?,
+            action,
+        })
     }
 }
 
@@ -101,7 +113,8 @@ pub(super) struct Projection {
     count: usize,
     view: TranscriptDisplay,
     hits: Vec<Hit>,
-    add: Option<AddButton>,
+    button_owner: Option<LabelStamp>,
+    add: Option<Rect>,
 }
 
 impl Projection {
@@ -129,6 +142,7 @@ impl Projection {
             count: state.tabs.open.len(),
             view: state.view,
             hits: Vec::new(),
+            button_owner: state.tab_button_owner(),
             add: None,
         })
     }
@@ -158,7 +172,8 @@ impl Projection {
             cells,
             index,
             owner: tab.identity(),
-            clipped: if clipped {
+            clipped,
+            label: if clipped || (self.button_owner.is_some() && width >= 12) {
                 LabelStamp::capture(tab)
             } else {
                 None
@@ -166,12 +181,8 @@ impl Projection {
         });
     }
 
-    pub(super) fn add_button(
-        &mut self,
-        state: &AppState,
-        x: usize,
-        y: usize,
-    ) -> Option<&'static str> {
+    pub(super) fn add_button(&mut self, x: usize, y: usize) -> Option<&'static str> {
+        self.button_owner.as_ref()?;
         let room = usize::from(self.area.width).checked_sub(x)?;
         if room < 3 || y >= usize::from(self.area.height) || self.hits.len() != self.count {
             return None;
@@ -181,15 +192,12 @@ impl Projection {
         } else {
             " + "
         };
-        self.add = Some(AddButton {
-            cells: Rect::new(
-                self.area.x + x as u16,
-                self.area.y + y as u16,
-                text.len() as u16,
-                1,
-            ),
-            label: state.tab_add_owner()?,
-        });
+        self.add = Some(Rect::new(
+            self.area.x + x as u16,
+            self.area.y + y as u16,
+            text.len() as u16,
+            1,
+        ));
         Some(text)
     }
 
@@ -286,7 +294,8 @@ pub(in crate::tui) struct Pointer {
     column: Option<Column>,
     map: Option<Projection>,
     press: Option<Press>,
-    pub(in crate::tui) add_press: Option<AddPress>,
+    pub(in crate::tui) button_press: Option<ButtonPress>,
+    close: Option<CloseMark>,
     resize: Option<Resize>,
     hover: Option<Hover>,
 }
@@ -300,7 +309,8 @@ impl Pointer {
     pub(in crate::tui) fn invalidate_hits(&mut self) {
         self.map = None;
         self.press = None;
-        self.add_press = None;
+        self.button_press = None;
+        self.close = None;
         self.resize = None;
         self.hover = None;
     }
@@ -332,7 +342,8 @@ impl Pointer {
             .filter(|column| map.as_ref().is_some_and(|map| column.painted(map)));
         if self.map != map {
             self.press = None;
-            self.add_press = None;
+            self.button_press = None;
+            self.close = None;
             self.resize = None;
             self.hover = None;
         }
@@ -357,7 +368,36 @@ impl Pointer {
     }
 
     pub(in crate::tui) fn leave(&mut self) -> bool {
-        self.hover.take().is_some_and(|hover| hover.visible)
+        let close = self.close.take().is_some_and(|close| close.painted);
+        self.hover.take().is_some_and(|hover| hover.visible) || close
+    }
+
+    pub(in crate::tui) fn awaiting_close(&self) -> bool {
+        self.close.as_ref().is_some_and(|mark| !mark.painted)
+    }
+
+    pub(super) fn paint_close(&mut self, frame: &mut ratatui::Frame) {
+        use ratatui::style::{Modifier, Style};
+        let Some(mut mark) = self.close.take() else {
+            return;
+        };
+        let Some(point) = self
+            .map
+            .as_ref()
+            .and_then(|map| map.hits.get(mark.slot))
+            .and_then(Hit::close_cell)
+        else {
+            return;
+        };
+        let Some(cell) = frame.buffer_mut().cell_mut(point) else {
+            return;
+        };
+        if cell.symbol() == " " {
+            cell.set_symbol("✕")
+                .set_style(Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED));
+            mark.painted = true;
+            self.close = Some(mark);
+        }
     }
 
     pub(in crate::tui) fn hover_deadline(&self) -> Option<Instant> {
@@ -397,8 +437,9 @@ impl AppState {
             && !self.debug.panel
             && !pointer.awaiting_column()
             && map.current(self)
-            && hit.clipped.is_some()
-            && hit.clipped == LabelStamp::capture(tab))
+            && hit.clipped
+            && hit.label.is_some()
+            && hit.label == LabelStamp::capture(tab))
         .then_some((hit.index, tab))
     }
 
@@ -411,17 +452,34 @@ impl AppState {
         }
         let map = pointer.map.as_ref()?;
         let point = Position::new(event.column, event.row);
-        let slot = if event.modifiers.is_empty() && map.area.contains(point) {
+        let target = if event.modifiers.is_empty() && map.area.contains(point) {
             map.hits
                 .iter()
-                .position(|hit| hit.clipped.is_some() && hit.cells.contains(point))
+                .position(|hit| hit.label.is_some() && hit.cells.contains(point))
         } else {
             None
         };
-        if slot == pointer.hover.as_ref().map(|hover| hover.slot) {
-            return slot.map(|_| false);
+        // Hovering near the trailing space reveals the mark. Only the
+        // exact cell that was painted may close a tab. Moving elsewhere
+        // inside the title leaves the independent preview timer alone.
+        let close = target.filter(|&slot| {
+            map.button_owner.is_some()
+                && map.hits[slot]
+                    .close_cell()
+                    .is_some_and(|cell| point.x.saturating_add(2) >= cell.x)
+        });
+        let changed = close != pointer.close.as_ref().map(|mark| mark.slot);
+        if changed {
+            pointer.close = close.map(|slot| CloseMark {
+                slot,
+                painted: false,
+            });
         }
-        let changed = pointer.leave();
+        let slot = target.filter(|&slot| map.hits[slot].clipped);
+        if slot == pointer.hover.as_ref().map(|hover| hover.slot) {
+            return (changed || slot.is_some() || close.is_some()).then_some(changed);
+        }
+        let changed = pointer.hover.take().is_some_and(|hover| hover.visible) || changed;
         pointer.hover = slot.map(|slot| Hover {
             slot,
             due: Some(Instant::now() + Duration::from_millis(220)),
@@ -438,15 +496,16 @@ impl AppState {
             && self.tab_switch_ready()
     }
 
-    fn tab_add_owner(&self) -> Option<LabelStamp> {
+    fn tab_button_owner(&self) -> Option<LabelStamp> {
         let id = self.session_id?;
         if !self.workspace_idle(id)
             || !self.tab_pointer_ready()
             || !self.tabs.memory_ready
+            || self.debug.panel
             || self.selection.active()
             || self.tab_link.is_some()
             || !self.tabs.running.is_empty()
-            || self.tabs.add_barrier
+            || self.tabs.button_barrier
             || self.clipboard_barrier
             || self.history_barrier
             || self.picker_barrier
@@ -456,42 +515,72 @@ impl AppState {
         LabelStamp::capture(self.tabs.find(id)?)
     }
 
-    pub(in crate::tui) fn tab_add_target(&self, event: MouseEvent) -> bool {
+    pub(in crate::tui) fn tab_button_target(&self, event: MouseEvent) -> bool {
         let pointer = &self.tab_pointer;
         if pointer.resize.is_some() || pointer.press.is_some() || pointer.awaiting_column() {
             return false;
         }
-        matches!(event.kind, MouseEventKind::Down(_) | MouseEventKind::Up(_))
-            && pointer
-                .map
-                .as_ref()
-                .and_then(|map| map.add.as_ref())
-                .is_some_and(|add| add.cells.contains(Position::new(event.column, event.row)))
+        let Some(map) = &pointer.map else {
+            return false;
+        };
+        let button = match event.kind {
+            MouseEventKind::Down(button) | MouseEventKind::Up(button) => button,
+            _ => return false,
+        };
+        let point = Position::new(event.column, event.row);
+        map.add.is_some_and(|rect| rect.contains(point))
+            || (button == MouseButton::Left
+                && pointer
+                    .close
+                    .as_ref()
+                    .and_then(|mark| map.hits.get(mark.slot))
+                    .and_then(Hit::close_cell)
+                    == Some(point))
     }
 
-    pub(in crate::tui) fn tab_add_gesture(
+    pub(in crate::tui) fn tab_button_gesture(
         &self,
         event: MouseEvent,
-        prior: Option<AddPress>,
-    ) -> Option<AddPress> {
+        prior: Option<ButtonPress>,
+    ) -> Option<ButtonPress> {
         let map = self.tab_pointer.map.as_ref()?;
         if !event.modifiers.is_empty()
-            || !self.tab_add_target(event)
+            || !self.tab_button_target(event)
             || !map.current(self)
-            || map.add.as_ref()?.label != self.tab_add_owner()?
+            || map.button_owner.as_ref()? != &self.tab_button_owner()?
         {
             return None;
         }
         let point = Position::new(event.column, event.row);
-        match (event.kind, prior) {
-            (MouseEventKind::Down(button @ (MouseButton::Left | MouseButton::Right)), None) => {
-                Some(AddPress {
-                    point,
-                    button,
-                    revision: None,
-                })
+        let pointer = match event.kind {
+            MouseEventKind::Down(button) | MouseEventKind::Up(button) => button,
+            _ => return None,
+        };
+        let button = if map.add.is_some_and(|rect| rect.contains(point)) {
+            match pointer {
+                MouseButton::Left => Button::New,
+                MouseButton::Right => Button::Closed,
+                MouseButton::Middle => return None,
             }
-            (MouseEventKind::Up(button), Some(press))
+        } else {
+            let close = self
+                .tab_pointer
+                .close
+                .as_ref()
+                .filter(|mark| mark.painted)?;
+            let hit = map.hits.get(close.slot)?;
+            if hit.label.as_ref()? != &LabelStamp::capture(self.tabs.open.get(hit.index)?)? {
+                return None;
+            }
+            Button::Close(hit.owner.id)
+        };
+        match (event.kind, prior) {
+            (MouseEventKind::Down(_), None) => Some(ButtonPress {
+                point,
+                button,
+                revision: None,
+            }),
+            (MouseEventKind::Up(_), Some(press))
                 if button == press.button && point == press.point =>
             {
                 Some(press)

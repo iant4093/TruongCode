@@ -8,7 +8,7 @@ pub(super) mod persistence;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 
-use opencode_core::AgentEvent;
+use opencode_core::{AgentEvent, TurnStopReason};
 use opencode_storage::repository::SessionRecord;
 use uuid::Uuid;
 
@@ -85,7 +85,7 @@ pub(super) struct Tab {
     pub(super) id: Uuid,
     pub(super) parent: Option<Uuid>,
     pub(super) title: String,
-    pub(super) unread: bool,
+    pub(super) unread_kind: Option<Unread>,
     created: i64,
     updated: i64,
     seen: i64,
@@ -258,6 +258,24 @@ impl Mention {
 }
 
 impl Tab {
+    pub(super) fn unread(&self) -> bool {
+        self.unread_kind.is_some()
+    }
+
+    // A rename, background shell completion or late stream event must not
+    // bury a failed turn. Only a visit or a newer outcome replaces it.
+    fn notify(&mut self) {
+        self.unread_kind.get_or_insert(Unread::Activity);
+    }
+
+    fn settled(&mut self, failed: bool) {
+        self.unread_kind = Some(if failed {
+            Unread::Failed
+        } else {
+            Unread::Activity
+        });
+    }
+
     pub(super) fn identity(&self) -> Identity {
         Identity {
             id: self.id,
@@ -271,7 +289,7 @@ impl Tab {
             id: record.id,
             parent: record.parent_id,
             title: title_text(&record.title),
-            unread: false,
+            unread_kind: None,
             created: record.created_at,
             updated: record.updated_at,
             seen: opencode_core::now_millis(),
@@ -409,7 +427,7 @@ pub(super) struct Tabs {
     pub(super) memory: Option<persistence::Store>,
     pub(super) memory_ready: bool,
     pub(super) memory_frame: Option<SettingFrame>,
-    pub(super) add_barrier: bool,
+    pub(super) button_barrier: bool,
     pub(super) action_frame: Option<Box<ActionFrame>>,
     pub(super) rename: Option<Box<Rename>>,
     pub(super) open: Vec<Tab>,
@@ -426,9 +444,29 @@ pub(super) struct Tabs {
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(super) enum Unread {
+    Activity,
+    Failed,
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(super) enum RunState {
+    Running,
+    Permission,
+    Question,
+    Input,
+}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub(super) struct Activity {
-    pub(super) waiting: bool,
+    pub(super) state: RunState,
     pub(super) queued: usize,
+}
+
+impl Activity {
+    pub(super) fn waiting(self) -> bool {
+        self.state != RunState::Running
+    }
 }
 
 impl fmt::Debug for Tabs {
@@ -581,7 +619,8 @@ impl Tabs {
         let Some(index) = self.open.iter().position(|t| t.id == id) else {
             return;
         };
-        let tab = self.open.remove(index);
+        let mut tab = self.open.remove(index);
+        tab.unread_kind = None;
         self.recent.retain(|&other| other != id);
         self.visits.retain(|other| other != id);
         self.closed.retain(|(_, t)| t.id != id);
@@ -642,21 +681,22 @@ impl Tabs {
                 let delta = if reverse { len - step } else { step };
                 &self.open[(start + delta) % len]
             })
-            .find(|t| !unread || t.unread)
+            .find(|t| !unread || t.unread())
             .map(|t| t.id)
     }
 
     pub(super) fn refresh(&mut self, rows: &[SessionRecord], active: Uuid) {
         let index: HashMap<_, _> = rows.iter().map(|row| (row.id, row)).collect();
-        let update = |tab: &mut Tab| {
+        let update = |tab: &mut Tab, open: bool| {
             let Some(row) = index.get(&tab.id).filter(|row| tab.owns(row)) else {
                 return false;
             };
             // A global auto_resume = false suppresses wake-ups. The user can
             // still find finished jobs without claiming their output.
-            tab.unread = tab.id != active
-                && (tab.unread
-                    || tab.updated < row.updated_at
+            if !open || tab.id == active {
+                tab.unread_kind = None;
+            } else if !tab.unread()
+                && (tab.updated < row.updated_at
                     || opencode_core::background_shells::BackgroundShells::global()
                         .list(tab.id)
                         .iter()
@@ -667,13 +707,16 @@ impl Tabs {
                                 && job
                                     .completion()
                                     .is_some_and(|done| done.completed_at > tab.seen)
-                        }));
+                        }))
+            {
+                tab.notify();
+            }
             tab.title = title_text(&row.title);
             tab.updated = row.updated_at;
             true
         };
-        self.open.retain_mut(update);
-        self.closed.retain_mut(|(_, tab)| update(tab));
+        self.open.retain_mut(|tab| update(tab, true));
+        self.closed.retain_mut(|(_, tab)| update(tab, false));
         let available = |id| self.open.iter().any(|tab| tab.id == id);
         self.recent.retain(|&id| available(id));
         self.visits.retain(available);
@@ -688,7 +731,13 @@ impl Tabs {
 
     pub(super) fn mark_unread(&mut self, id: Uuid) {
         if let Some(tab) = self.open.iter_mut().find(|tab| tab.id == id) {
-            tab.unread = true;
+            tab.notify();
+        }
+    }
+
+    pub(super) fn settle_hidden_turn(&mut self, id: Uuid, failed: bool) {
+        if let Some(tab) = self.open.iter_mut().find(|tab| tab.id == id) {
+            tab.settled(failed);
         }
     }
 
@@ -707,16 +756,17 @@ impl Tabs {
                 tab.updated = *updated_at;
             }
         }
-        if id != current
-            && matches!(
-                event,
+        if id != current {
+            match event {
+                AgentEvent::TurnFinished { reason, .. } => {
+                    tab.settled(*reason == TurnStopReason::Error)
+                }
+                AgentEvent::Error { fatal: true, .. } => tab.settled(true),
                 AgentEvent::TextDelta { .. }
-                    | AgentEvent::ToolCallCompleted { .. }
-                    | AgentEvent::TurnFinished { .. }
-                    | AgentEvent::Error { .. }
-            )
-        {
-            tab.unread = true;
+                | AgentEvent::ToolCallCompleted { .. }
+                | AgentEvent::Error { .. } => tab.notify(),
+                _ => {}
+            }
         }
     }
 

@@ -353,10 +353,18 @@ fn validate_parts(
                 call_id,
                 name,
                 images,
+                cancelled,
+                is_error,
+                truncated,
                 ..
             } => {
                 validate_identifier(position, "tool call id", call_id)?;
                 validate_identifier(position, "tool name", name)?;
+                if *cancelled && (!*is_error || *truncated || !images.is_empty()) {
+                    return Err(format!(
+                        "Message {position} has an invalid tool cancellation"
+                    ));
+                }
                 // T75: tool-result images are untrusted like user attachments:
                 // same allowed MIME types, strict base64, magic-byte match and
                 // 4 images / 4 MiB each / 8 MiB total caps.
@@ -950,6 +958,29 @@ mod tests {
             json!([image, image.clone(), image.clone(), image.clone(), image]);
         let error = parse_session_import(&payload.to_string()).expect_err("too many images");
         assert!(error.contains("invalid image attachment"), "{error}");
+    }
+
+    #[test]
+    fn cancelled_calls_round_trip_but_cannot_claim_success_or_carry_artifacts() {
+        use serde_json::json;
+        let mut payload = export_json();
+        let index = 2;
+        let part = MessagePart::cancelled_tool_result("call-1", "write", "Cancelled by user");
+        payload["messages"][1]["parts"][index] = json!(part);
+        let parsed = parse_session_import(&payload.to_string()).expect("valid cancelled receipt");
+        assert_eq!(parsed.messages[1].parts[index], part);
+        for (field, value) in [
+            ("is_error", json!(false)),
+            ("truncated", json!(true)),
+            ("images", json!([{"media_type":"image/png", "data":"AA=="}])),
+        ] {
+            let mut invalid = payload.clone();
+            invalid["messages"][1]["parts"][index][field] = value;
+            let error = parse_session_import(&invalid.to_string())
+                .expect_err("invalid receipt")
+                .to_string();
+            assert!(error.contains("invalid tool cancellation"), "{error}");
+        }
     }
 
     #[test]

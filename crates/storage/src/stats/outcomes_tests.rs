@@ -32,8 +32,57 @@ fn counts(succeeded: u64, failed: u64, unfinished: u64) -> ToolCounts {
     ToolCounts {
         succeeded,
         failed,
+        cancelled: 0,
         unfinished,
     }
+}
+
+#[test]
+fn typed_cancellations_follow_the_call_without_reclassifying_tool_text_or_invalid_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stats.db");
+    let db = SqliteRepository::open(&path).unwrap();
+    let owner = db.create_session(&NewSession::new("/p", "m")).unwrap().id;
+    let raw = Connection::open(&path).unwrap();
+    for (id, error, changes) in [
+        ("native", true, json!({"cancelled":true})),
+        ("success", false, json!({"cancelled":false})),
+        ("spoof", true, json!({})),
+        ("wrong", false, json!({"cancelled":true})),
+        ("string", true, json!({"cancelled":"true"})),
+        ("partial", true, json!({"cancelled":true, "truncated":true})),
+        ("media", true, json!({"cancelled":true, "images":[{}]})),
+    ] {
+        append(&db, owner, Role::Assistant, vec![call(id, "bash")], 7);
+        let message = append(
+            &db,
+            owner,
+            Role::Tool,
+            vec![MessagePart::tool_result(
+                id,
+                "bash",
+                "Cancelled by user",
+                error,
+                false,
+            )],
+            9,
+        );
+        raw.execute(
+            "UPDATE message_parts SET payload_json=json_patch(payload_json,?1) WHERE message_id=?2",
+            [changes.to_string(), message.to_string()],
+        )
+        .unwrap();
+    }
+    let report = read_stats(&path, None, 7, 8).unwrap();
+    let expected = ToolCounts {
+        cancelled: 1,
+        ..counts(1, 1, 4)
+    };
+    assert_eq!(report.tool_calls, 7);
+    assert_eq!(report.tool_outcomes.totals, expected);
+    assert_eq!(report.tool_outcomes.by_tool["bash"], expected);
+    assert_eq!(json!(report.tool_outcomes.totals)["cancelled"], 1);
+    assert_eq!(read_stats(&path, None, 8, 10).unwrap().tool_calls, 0);
 }
 
 #[test]

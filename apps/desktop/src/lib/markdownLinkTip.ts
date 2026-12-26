@@ -1,5 +1,5 @@
 import { previewLinkCurrent, publicTerminalAddress, terminalBrowserDestination } from './browserTerminalLink';
-import { previewDestination } from './filePreview';
+import { previewDestination } from './previewLink';
 import { inlineFile } from './inlineFile';
 import { sanitizeNotificationText } from './notifications';
 import { visibleWorkspacePath } from './visiblePath';

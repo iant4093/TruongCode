@@ -328,6 +328,7 @@ async fn todos_keep_unfiltered_task_data_out_of_cards_and_clear_on_lag_or_switch
         name: name.into(),
         output: raw.into(),
         is_error: true,
+        cancelled: false,
         truncated: false,
         diff: Some(raw.into()),
         images: vec![],
