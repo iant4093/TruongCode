@@ -757,6 +757,8 @@ impl Host {
         let events = runtime.events.subscribe();
         let mcp_changes = runtime.mcp.subscribe_changes();
         let runner_mcp_generation = runtime.mcp.tool_generation();
+        let fresh_mini =
+            existing.is_none() && options.mini_replay.is_some() && !options.mini_scrollback;
         let (session, messages) = if let Some(session) = existing {
             let messages = load_replay(&runtime.repository, &session, options.mini_replay)
                 .map_err(crate::runtime::RuntimeError::from)?;
@@ -803,6 +805,9 @@ impl Host {
         state.begin_session_with(&session, &messages, || {
             excerpt_host::reference_protection(&runtime, &secret_store).ok()
         });
+        if fresh_mini {
+            state.debug.startup_started = super::terminal::take_startup();
+        }
         state.set_active_agent(agent.clone());
         // Reconstruct recents from a bounded sample of primary chats in
         // this workspace. Workers and unknown models must not become targets.
@@ -919,6 +924,10 @@ impl Host {
     /// prefixes. Interactive permission prompts still use the normal event loop.
     pub(crate) async fn submit_initial(&mut self, prompt: &str) {
         self.submit_launch(prompt, false).await;
+    }
+
+    pub(crate) fn launch_notice(&mut self, kind: NoticeKind, message: impl Into<String>) {
+        self.state.push_notice(kind, message);
     }
 
     /// Pipe contents are prompt data, never synthetic command keystrokes.
@@ -1117,14 +1126,38 @@ impl Host {
 
     /// Run the event loop until the user quits, then shut down MCP/LSP children
     /// and return the exit code derived from the last turn.
-    pub(crate) async fn run(mut self, mut terminal: TuiTerminal) -> Result<i32, TuiError> {
+    pub(crate) async fn run(self, terminal: TuiTerminal) -> Result<i32, TuiError> {
+        self.run_after_connect(terminal, None).await
+    }
+
+    pub(crate) async fn run_after_connect(
+        mut self,
+        mut terminal: TuiTerminal,
+        draft: Option<super::connect_draft::Draft>,
+    ) -> Result<i32, TuiError> {
+        if self.runtime.mcp_outcomes.iter().any(|outcome| {
+            matches!(
+                outcome,
+                opencode_integrations::mcp::McpServerOutcome::Failed { .. }
+            )
+        }) {
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "MCP server unavailable. Use /status mcp to review connections.",
+            );
+        }
         // Keep the listener alive through child shutdown. A hangup can
         // arrive alongside EOF or an I/O error on the private terminal.
-        let signals = super::terminal::ExitSignals::listen();
+        let (signals, input) = if let Some(draft) = draft {
+            let (signals, input) = draft.attach(&mut self.state);
+            (Ok(signals), Some(input))
+        } else {
+            (super::terminal::ExitSignals::listen(), None)
+        };
         let result = match signals {
             Ok(ref signals) => {
                 self.restore_open_tabs();
-                let result = self.event_loop(&mut terminal, signals).await;
+                let result = self.event_loop(&mut terminal, signals, input).await;
                 if let Some(signal) = signals.received() {
                     self.quitting = true;
                     self.cancel_active_work();
@@ -1310,12 +1343,16 @@ impl Host {
         &mut self,
         terminal: &mut TuiTerminal,
         signals: &super::terminal::ExitSignals,
+        startup_input: Option<Input>,
     ) -> Result<i32, TuiError> {
         use super::editor_context::connection::{launch_port, Client};
         let port = launch_port();
         let start_root = self.runtime.workspace_root.clone();
         let mut client = None;
-        let mut input = Input::new()?;
+        let mut input = match startup_input {
+            Some(existing) => existing,
+            None => Input::new()?,
+        };
         let mut tool_screen = None;
         let mut preferences = super::display::live::Watch::new();
         let mut terminals = tokio::time::interval(Duration::from_millis(33));
@@ -1409,6 +1446,7 @@ impl Host {
                 } else {
                     false
                 };
+                let mut startup_ready = false;
                 if native {
                     self.state.failure = None;
                     self.state.tabs.spinner.due = None;
@@ -1466,6 +1504,7 @@ impl Host {
                             render::draw_interactive(frame, &mut self.state);
                         })
                         .map_err(TuiError::Io)?;
+                    startup_ready = self.state.debug.finish_startup();
                     tool_screen = self.state.painted_tool.map(|_| completed.area.as_size());
                     self.paint_background_hint(completed.area.as_size());
                     self.paint_queue_labels(completed.area.as_size());
@@ -1509,6 +1548,9 @@ impl Host {
                         NoticeKind::Warning,
                         "Terminal status is unavailable for this run.",
                     );
+                }
+                if startup_ready && !self.quitting {
+                    continue;
                 }
                 dirty = false;
             }
@@ -6842,22 +6884,6 @@ pub(in crate::tui) fn load_replay(
     match limit {
         Some(limit) if session.parent_id.is_none() => repo.load_replay_messages(session.id, limit),
         _ => repo.load_messages(session.id),
-    }
-}
-
-/// Helper used by `run_tui` to report MCP startup outcomes on stderr before
-/// entering the alternate screen (never on stdout while the TUI is active).
-pub(crate) fn report_mcp_outcomes(runtime: &Runtime) {
-    for outcome in &runtime.mcp_outcomes {
-        match outcome {
-            opencode_integrations::mcp::McpServerOutcome::Failed { name, error } => {
-                eprintln!("warning: MCP server `{name}` was skipped: {error}");
-            }
-            opencode_integrations::mcp::McpServerOutcome::Disabled { name } => {
-                eprintln!("note: MCP server `{name}` is disabled");
-            }
-            opencode_integrations::mcp::McpServerOutcome::Connected(_) => {}
-        }
     }
 }
 

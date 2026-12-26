@@ -192,6 +192,8 @@ import { useReviewDraftUndo, type ReviewComposerState } from '../lib/reviewDraft
 import { indexReviewRanges } from '../lib/reviewRanges';
 import { ReviewDraftTray } from './ReviewDraftTray';
 import { ReviewFolders, revealReviewTarget, type FolderFile } from './ReviewFolders';
+import { ReviewUntrackedFolder, UntrackedChooser } from './ReviewUntrackedFolder';
+import { untrackedChoices } from '../lib/reviewUntracked';
 import { folderOrder } from '../lib/reviewFolders';
 import { forgetDraft, MAX_REVIEW_DRAFTS, useReviewDraftMemory, type ReviewDraftMemory } from '../lib/reviewDrafts';
 import { registerCommentPane } from '../lib/reviewSelectionComment';
@@ -339,7 +341,7 @@ function horizontallyScrollable(pane: HTMLElement): boolean {
 }
 
 export function ReviewPanel({
-  open,
+  open: displayed,
   commentProject,
   sessionId,
   sessionCreatedAt,
@@ -373,6 +375,16 @@ export function ReviewPanel({
   const workspace = workspacePath ?? '';
   const owner = useMemo(() => ({ sessionId, workspace, createdAt: sessionCreatedAt }),
     [sessionId, workspace, sessionCreatedAt]);
+  const [folderScope, setFolderScope] = useState<{
+    owner: typeof owner; change: typeof change; choices: string[]; initial: { folder: string; revision: number };
+  } | null>(null);
+  const scoped = displayed && !fileRequest && folderScope?.owner === owner &&
+    (!change || folderScope.change === change) ? folderScope : null;
+  const open = displayed && !scoped;
+  const backFromFolder = useRef(false);
+  useLayoutEffect(() => {
+    if (!scoped && folderScope) setFolderScope(null);
+  }, [scoped, folderScope]);
   // An approval scoped to one Files row cannot be reused for a full read.
   const quoteScope = useMemo(() => ({}), [owner, fileRequest, native]);
   const preparedComment = useRef<{ request: ReviewCommentRequest; result: SessionReview } | null>(null);
@@ -383,6 +395,8 @@ export function ReviewPanel({
   } | null>(null);
   const review = payload && payload.owner === owner && payload.native === native &&
     payload.file === fileRequest ? payload.review : null;
+  const folderChoices = useMemo(() => native && !fileRequest && review?.source === 'uncommitted'
+    ? untrackedChoices(review.files) : [], [native, fileRequest, review]);
   const [error, setError] = useState('');
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   // T68: source + explicit base are per-open-drawer state; reset on close,
@@ -455,6 +469,13 @@ export function ReviewPanel({
     | null
   >(null);
   const panelRef = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    if (!backFromFolder.current || !open) return;
+    backFromFolder.current = false;
+    if (document.activeElement === document.body && !document.querySelector('[aria-modal=true], dialog[open]')) {
+      panelRef.current?.querySelector<HTMLElement>('[data-review-source="uncommitted"]')?.focus({ preventScroll: true });
+    }
+  }, [open]);
   const recoveryToggle = useRef<HTMLButtonElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const cancelDeleteRef = useRef<HTMLButtonElement | null>(null);
@@ -539,7 +560,7 @@ export function ReviewPanel({
 
   // Closing drops the displayed selection, source, base and expansion.
   useEffect(() => {
-    if (!open) {
+    if (!displayed) {
       setSelectedPath(null);
       changeExpanded(false);
       setSource('session');
@@ -552,7 +573,7 @@ export function ReviewPanel({
       setIgnoreWhitespace(false);
       setInlineChanges(true);
     }
-  }, [open, changeExpanded]);
+  }, [displayed, changeExpanded]);
 
   // Switching source or base clears the previous view's selection.
   useEffect(() => {
@@ -589,7 +610,7 @@ export function ReviewPanel({
   // request sequence.
   useEffect(() => {
     if (!open) {
-      consumedChange.current = undefined;
+      if (!scoped) consumedChange.current = undefined;
       setDestination(null);
       return;
     }
@@ -1674,6 +1695,7 @@ export function ReviewPanel({
     const request = revealComment;
     const target = request.target;
     if (!request.valid()) return request.finish();
+    if (scoped) return request.finish('Return to the original Review source first.');
     if (pinnedComment || savingComment || patchBusyRef.current || context.pending || find.open ||
         composingPath.current || hasCodeSelection(diffRef.current)) {
       return request.finish('Finish the current Review action first.');
@@ -2565,6 +2587,16 @@ export function ReviewPanel({
     );
   }
 
+  if (scoped) return (
+    <ReviewUntrackedFolder initial={scoped.initial} choices={scoped.choices}
+      workspace={workspace} sessionId={sessionId} refreshKey={refreshKey} reviewWatch={reviewWatch}
+      expanded={expanded} onExpandedChange={changeExpanded} keymap={keymap} readingKeys={readingKeys}
+      back={() => {
+        backFromFolder.current = true;
+        setFolderScope(null);
+      }} />
+  );
+
   return (
     <section
       ref={panelRef}
@@ -2626,6 +2658,22 @@ export function ReviewPanel({
               );
             })}
           </div>
+          {open && native && source === 'uncommitted' && workspace &&
+            (phase === 'error' || (phase === 'ready' && review?.source === source && review.is_git)) && (
+            <UntrackedChooser choices={phase === 'ready' ? folderChoices : []}
+              disabled={pinnedComment || savingComment || patchBusy || context.pending || find.open}
+              submit={folder => {
+                if (!isTauri() || pinnedComment || savingComment || patchBusyRef.current ||
+                    context.pending || find.open || keepDraft()) return;
+                requestRef.current++;
+                loadedFor.current = null;
+                setPayload(null);
+                setPhase('idle');
+                setSelectedPath(null);
+                setFolderScope({ owner, change, choices: phase === 'ready' ? folderChoices : [],
+                  initial: { folder, revision: refreshKey } });
+              }} />
+          )}
           {source === 'branch' && baseOptions.length > 0 && (
             <label
               className="review-base-picker"

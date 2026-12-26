@@ -168,6 +168,7 @@ fn only_fully_interactive_global_oauth_servers_are_offered_and_cancellation_is_l
             "public",
             "never-start",
             "Starting OAuth",
+            "Waiting for sign-in",
             "\u{202e}",
         ] {
             assert!(!text.contains(omitted), "{case}: {text}");
@@ -206,7 +207,7 @@ async fn reply(listener: &TcpListener, expected: &str, response: serde_json::Val
     }).await.unwrap();
 }
 
-async fn callback(term: &mut Pty, base: &str) {
+fn callback_url(term: &mut Pty, base: &str) -> reqwest::Url {
     term.wait(&format!("{base}/authorize?"));
     term.wait("\n");
     let text = String::from_utf8_lossy(&term.bytes);
@@ -221,8 +222,24 @@ async fn callback(term: &mut Pty, base: &str) {
     assert_eq!(callback.path(), "/callback");
     callback
         .query_pairs_mut()
-        .append_pair("state", &query["state"])
-        .append_pair("code", "synthetic-code");
+        .append_pair("state", &query["state"]);
+    callback
+}
+
+async fn callback(term: &mut Pty, base: &str) {
+    submit_callback(callback_url(term, base), false).await;
+}
+
+async fn submit_callback(mut callback: reqwest::Url, declined: bool) {
+    if declined {
+        callback
+            .query_pairs_mut()
+            .append_pair("error", "access_denied");
+    } else {
+        callback
+            .query_pairs_mut()
+            .append_pair("code", "synthetic-code");
+    }
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -396,11 +413,173 @@ fn mcp_search_and_arrows_only_select_a_visible_trusted_registration() {
             "project-only",
             "http://",
             "Starting OAuth",
+            "Waiting for sign-in",
             "never-start",
         ] {
             assert!(!text.contains(forbidden));
         }
         assert!(!Pty::primary(&term.bytes).contains("Select MCP server"));
         assert!(fs::read(store.path()).unwrap() == previous);
+    }
+}
+
+async fn manual_sign_in(
+    root: &Path,
+    case: &str,
+) -> (Pty, TcpListener, OAuthTokenStore, reqwest::Url) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (paths, store) = setup(root, &registrations(&base));
+    let timeout = if matches!(
+        case,
+        "success" | "decline" | "failure" | "interrupt" | "resize"
+    ) {
+        "15"
+    } else {
+        "1"
+    };
+    let mut cmd = export_command(
+        root,
+        &paths.workspace_root,
+        &["mcp", "auth", "zulu", "--no-browser", "--timeout", timeout],
+    );
+    match case {
+        "dumb" => {
+            cmd.env("TERM", "dumb");
+        }
+        "color" => {
+            cmd.env("NO_COLOR", "1");
+        }
+        "motion" => {
+            cmd.env("REDUCE_MOTION", "1");
+        }
+        "saved" | "invalid" => {
+            fs::create_dir_all(&paths.data_dir).unwrap();
+            let value = if case == "saved" {
+                r#"{"animations":false}"#
+            } else {
+                "bad preferences"
+            };
+            fs::write(paths.data_dir.join("tui-view.json"), value).unwrap();
+        }
+        _ => {}
+    }
+    let mut term =
+        Pty::attach_at_width(cmd, case == "pipe", if case == "narrow" { 26 } else { 90 });
+    term.wait("Starting OAuth sign-in for MCP server");
+    reply(
+        &listener,
+        "GET /metadata ",
+        json!({
+            "issuer":base,
+            "authorization_endpoint":format!("{base}/authorize"),
+            "token_endpoint":format!("{base}/token"),
+            "token_endpoint_auth_methods_supported":["none"]
+        }),
+    )
+    .await;
+    let callback = callback_url(&mut term, &base);
+    let printed = String::from_utf8_lossy(&term.bytes[..term.mark]);
+    assert_eq!(printed.matches("/authorize?").count(), 1);
+    assert!(!printed.contains("Waiting for sign-in") && !printed.contains('\x1b'));
+    (term, listener, store, callback)
+}
+
+#[tokio::test]
+async fn delayed_sign_in_progress_leaves_the_url_intact_and_clears_before_each_outcome() {
+    for case in [
+        "success",
+        "decline",
+        "failure",
+        "timeout",
+        "interrupt",
+        "resize",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut term, listener, store, url) = manual_sign_in(root.path(), case).await;
+        term.wait("Waiting for sign-in .");
+        if case == "success" {
+            term.wait("\rWaiting for sign-in ..");
+        }
+        let code = match case {
+            "interrupt" => {
+                signal_owned_terminal(&mut term, libc::SIGINT);
+                130
+            }
+            "timeout" => 1,
+            "resize" | "decline" => {
+                if case == "resize" {
+                    term.resize(16, 22);
+                    term.wait("\n");
+                }
+                submit_callback(url, true).await;
+                1
+            }
+            _ => {
+                submit_callback(url, false).await;
+                let response = if case == "success" {
+                    json!({"access_token":"synthetic-private-token","token_type":"Bearer","expires_in":3600})
+                } else {
+                    json!({"error":"invalid_grant"})
+                };
+                reply(&listener, "POST /token ", response).await;
+                i32::from(case != "success")
+            }
+        };
+        wait_for_export_exit(&mut term, code);
+        let output = String::from_utf8_lossy(&term.bytes);
+        assert!(!output.contains('\x1b') && !output.contains("synthetic-"));
+        assert_eq!(output.matches("/authorize?").count(), 1);
+        let last = if case == "resize" {
+            output
+                .rsplit_once("Waiting for sign-in")
+                .unwrap()
+                .1
+                .split_once('\n')
+                .unwrap()
+                .1
+        } else {
+            let clear = format!("\r{}\r", " ".repeat("Waiting for sign-in ...".len()));
+            output
+                .rsplit_once(clear.as_str())
+                .expect("clear before exit")
+                .1
+        };
+        assert!(!last.contains("Waiting for sign-in"));
+        let expected = match case {
+            "success" => "Signed in to MCP server",
+            "interrupt" => "OAuth sign-in cancelled",
+            "timeout" => "sign-in timed out",
+            "decline" | "resize" => "access_denied",
+            _ => "error:",
+        };
+        assert!(last.contains(expected), "{case}: {last}");
+        assert_eq!(
+            store.read_server("zulu").unwrap().is_some(),
+            case == "success"
+        );
+    }
+}
+
+#[tokio::test]
+async fn noninteractive_narrow_plain_and_reduced_motion_sign_ins_stay_static() {
+    // Let the synthetic callback waits expire together.
+    let mut running = Vec::new();
+    for case in [
+        "pipe", "narrow", "dumb", "color", "motion", "saved", "invalid",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (term, _, store, _) = manual_sign_in(root.path(), case).await;
+        running.push((root, case, term, store));
+    }
+    for (_root, case, mut term, store) in running {
+        wait_for_export_exit(&mut term, 1);
+        let output = String::from_utf8_lossy(&term.bytes).replace("\r\n", "\n");
+        assert!(output.contains("sign-in timed out"), "{case}");
+        assert!(
+            !output.contains("Waiting for sign-in") && !output.contains(['\r', '\x1b']),
+            "{case}"
+        );
+        assert!(!store.path().exists());
     }
 }

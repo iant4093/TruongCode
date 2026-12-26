@@ -30502,6 +30502,40 @@ html[data-resolved-scheme='light'] .inbox-row-wrap .inbox-row-draft.is-active {
   margin-left: 0;
 }
 
+.review-toolbar .untracked-toggle,
+.untracked-chooser,
+.untracked-files {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 5px;
+}
+
+.untracked-chooser {
+  order: 2;
+  flex: 1 0 100%;
+  flex-wrap: wrap;
+  padding: 3px 0;
+  font-size: 11px;
+}
+
+.untracked-chooser .review-path-field { flex: 1 1 130px; }
+.untracked-chooser .muted { flex: 1 0 100%; }
+.untracked-chooser .review-base-select { max-width: min(135px, 100%); }
+.untracked-files .review-base-select { flex: 1; max-width: none; }
+.untracked-files { padding: 2px 8px 6px; border-bottom: 1px solid var(--border); }
+.untracked-scope,
+.untracked-stats {
+  padding: 5px 12px 2px;
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+.untracked-scope { max-height: 20%; overflow: auto; }
+.untracked-stats { padding-top: 0; }
+.review-untracked .review-diff-pane { min-height: 86px; }
+.review-untracked { overflow: auto; }
+.review-untracked .review-diff-path { overflow-wrap: anywhere; }
+
 .review-toolbar-end {
   flex: none;
   display: flex;

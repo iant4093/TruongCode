@@ -1,7 +1,7 @@
 use super::*;
 
 // The status service intentionally refuses overlapping work rather than queueing.
-static STATUS_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(super) static STATUS_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn workspace_files_git_status_requires_the_displayed_listing_and_current_policy() {

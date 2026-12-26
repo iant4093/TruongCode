@@ -172,6 +172,7 @@ mod exit_signals {
 
 tokio::task_local! {
     static PROMPT_EXIT: std::cell::Cell<Option<i32>>;
+    static STARTUP: std::cell::Cell<Option<std::time::Instant>>;
 }
 
 /// Give one CLI invocation ownership of raw prompt signals. Merely parsing a
@@ -180,12 +181,26 @@ tokio::task_local! {
 pub async fn command_status<E>(
     command: impl std::future::Future<Output = Result<i32, E>>,
 ) -> Result<i32, E> {
-    PROMPT_EXIT
-        .scope(std::cell::Cell::new(None), async {
-            let result = command.await;
-            prompt_exit().map_or(result, Ok)
-        })
-        .await
+    let command = PROMPT_EXIT.scope(std::cell::Cell::new(None), async {
+        let result = command.await;
+        prompt_exit().map_or(result, Ok)
+    });
+    if std::env::var_os("OPENCODE_SHOW_TTFD").is_some_and(|value| value == "1") {
+        STARTUP
+            .scope(
+                std::cell::Cell::new(Some(std::time::Instant::now())),
+                command,
+            )
+            .await
+    } else {
+        command.await
+    }
+}
+
+/// Baseline for one CLI invocation, before parsing and loading the workspace.
+/// An onboarding or pre-session draft frame never consumes this timestamp.
+pub(super) fn take_startup() -> Option<std::time::Instant> {
+    STARTUP.try_with(std::cell::Cell::take).ok().flatten()
 }
 
 pub(crate) fn prompt_exit() -> Option<i32> {

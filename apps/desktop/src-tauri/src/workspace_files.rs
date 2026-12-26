@@ -384,7 +384,9 @@ impl TreeOwner {
         })
     }
 
-    fn with_access<T>(
+    /// Share the same checkout pins, policy refresh and per-file denials
+    /// with Review's explicit untracked-folder reader.
+    pub(crate) fn with_access<T>(
         &self,
         runtime: &Arc<Runtime>,
         agent: Option<Arc<dyn PermissionRequester>>,

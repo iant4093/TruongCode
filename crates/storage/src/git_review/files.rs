@@ -16,7 +16,7 @@ const MAX_FILES: usize = 2000;
 // Leave room for quoting, the executable path and Git's fixed options on Windows.
 const BATCH_BYTES: usize = 12 * 1024;
 const MAX_BATCHES: usize = 8;
-const STATUS_ARGS: &[&str] = &[
+pub(super) const STATUS_ARGS: &[&str] = &[
     "status",
     "--porcelain=v1",
     "--ignore-submodules=all",
@@ -39,7 +39,7 @@ fn unavailable() -> SnapshotError {
     SnapshotError::Git("Git status is unavailable for these files.".into())
 }
 
-fn direct(path: &Path, directory: bool) -> bool {
+pub(super) fn direct(path: &Path, directory: bool) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| {
         #[cfg(windows)]
         {
@@ -54,7 +54,7 @@ fn direct(path: &Path, directory: bool) -> bool {
 
 // File status has no authority to discover a parent checkout, linked
 // worktree metadata or alternate object databases outside the project.
-fn local_metadata(root: &Path, allow: &impl Fn(&str) -> bool) -> bool {
+pub(super) fn local_metadata(root: &Path, allow: &impl Fn(&str) -> bool) -> bool {
     if !allow(".") {
         return false;
     }
@@ -90,7 +90,7 @@ fn local_metadata(root: &Path, allow: &impl Fn(&str) -> bool) -> bool {
     .all(|path| allow(path) && absent(&root.join(path)))
 }
 
-fn absent(path: &Path) -> bool {
+pub(super) fn absent(path: &Path) -> bool {
     path.symlink_metadata()
         .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
@@ -122,6 +122,19 @@ pub fn listed_git_status(
     read_status(workspace, None, listed, allow, shell)
 }
 
+pub(super) fn status_allowed(shell: &impl Fn(&str) -> bool) -> bool {
+    [
+        "git",
+        "git config",
+        "git config --local --no-includes --null --name-only --list",
+        &super::isolation::text_command(),
+        "git status",
+        "git status --porcelain=v1",
+    ]
+    .into_iter()
+    .all(shell)
+}
+
 fn read_status(
     workspace: &Path,
     managed: Option<&managed::Link>,
@@ -134,19 +147,7 @@ fn read_status(
         Some(link) => link.verify(workspace, &allow),
         None => local_metadata(workspace, &allow),
     };
-    if listed.len() > MAX_FILES
-        || ![
-            "git",
-            "git config",
-            "git config --local --no-includes --null --name-only --list",
-            &super::isolation::text_command(),
-            "git status",
-            "git status --porcelain=v1",
-        ]
-        .into_iter()
-        .all(&shell)
-        || !direct(workspace, true)
-        || !trusted()
+    if listed.len() > MAX_FILES || !status_allowed(&shell) || !direct(workspace, true) || !trusted()
     {
         return Err(unavailable());
     }

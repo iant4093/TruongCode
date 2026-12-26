@@ -4852,6 +4852,49 @@ async fn opencode_parent_failure_is_one_terminal_error_without_a_saved_answer() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn text_format_keeps_worker_prose_signatures_and_prompts_out_of_the_answer() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let path = env.root.path().join("text-thinking.jsonl");
+    std::fs::write(&path, format!("{}\n", parent_worker_dialogue()).repeat(2)).unwrap();
+    let server = MockCassetteServer::start(path).await;
+    env.write_models(server.base_url());
+    for thinking in [true, false] {
+        let mut args = vec!["run", "--format=text", "--yes", "private-prompt"];
+        if thinking {
+            args.push("--thinking");
+        }
+        let output = env.run_cli(&args, Some(TEST_API_KEY), None).await;
+        assert_exit(&output, 0, "parent text stream");
+        assert_eq!(output.stdout, b"parent-answer\n");
+        let stderr = stderr_of(&output);
+        assert_eq!(
+            stderr.matches("parent-reasoning").count(),
+            usize::from(thinking)
+        );
+        for private in [
+            "worker-answer",
+            "worker-reasoning",
+            "opaque-",
+            "private-prompt",
+            "inspect",
+            "parent-answer",
+        ] {
+            assert!(!stderr.contains(private), "{stderr}");
+        }
+        assert!(stderr.contains("tool subagent started") && stderr.contains("tool subagent ok"));
+        let summaries: Vec<_> = stderr
+            .lines()
+            .filter(|line| line.contains(" | completed | "))
+            .collect();
+        assert_eq!(summaries.len(), 1, "{stderr}");
+        assert!(summaries[0].starts_with("session ") && summaries[0].contains("out tokens | $"));
+    }
+    assert_eq!(server.request_count(), 6);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_format_and_thinking_keep_parent_and_child_output_separate() {
     let env = TestEnv::new();
     env.write_project_config("ask");

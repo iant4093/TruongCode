@@ -42,6 +42,8 @@
 
 mod files;
 pub use files::{listed_git_status, listed_worktree_status, ListedGitStatus};
+mod folder;
+pub use folder::UntrackedFolder;
 mod guarded;
 pub use guarded::{
     git_base_commands_allowed, review_git_bases_guarded, review_git_changes_guarded, GitReviewBase,
@@ -2516,6 +2518,134 @@ mod tests {
         )
         .expect("explicit base works even without an auto base");
         assert_eq!(explicit.base.as_deref(), Some("wip"));
+    }
+
+    #[test]
+    fn untracked_folder_scopes_before_the_caps_and_never_includes_tracked_changes() {
+        let fixture = RepoFixture::new();
+        fixture.write(".gitignore", "ignored.txt\n");
+        fixture.write("z book[1]/tracked", "baseline\n");
+        fixture.commit("baseline");
+        fixture.write("z book[1]/tracked", "modified\n");
+        fixture.write("z book[1]/staged", "index only\n");
+        fixture.git(&["add", "--", "z book[1]/staged"]);
+        fixture.write("z book[1]/ignored.txt", "ignored\n");
+        fixture.write("z book[1]/再見.txt", "visible\n");
+        fixture.write("z book1/decoy", "literal only\n");
+        fixture.write("z book[1]-other/decoy", "sibling\n");
+        for n in 0..MAX_REVIEW_FILES + 2 {
+            fixture.write(&format!("a-build/bin/{n:03}.txt"), "generated\n");
+        }
+        fixture.write("a-build/src/later", "nested sibling\n");
+        let ordinary = fixture.review(ReviewSource::Uncommitted, None);
+        assert!(ordinary.totals.truncated);
+        assert!(!paths(&ordinary).contains(&"z book[1]/再見.txt"));
+        let index = fixture.workspace.join(".git/index");
+        let saved = std::fs::read(&index).unwrap();
+        let session = Uuid::new_v4();
+        let read = |name| {
+            UntrackedFolder::open(&fixture.workspace, name, |_| true)
+                .unwrap()
+                .review(session, |_| true, |_| true)
+                .unwrap()
+        };
+        let whole = read("a-build");
+        assert_eq!(whole.files.len(), MAX_REVIEW_FILES);
+        assert!(whole.totals.truncated);
+        let sibling = read("a-build/src");
+        assert_eq!(paths(&sibling), ["a-build/src/later"]);
+        let review = read("z book[1]");
+        assert_eq!(review.session_id, session);
+        assert_eq!(review.source, ReviewSource::Uncommitted);
+        assert_eq!(paths(&review), ["z book[1]/再見.txt"]);
+        assert!(review.files[0].diff.contains("+visible"));
+        assert_eq!(review.totals.additions, 1);
+        assert!(!review.totals.truncated);
+        assert_eq!(std::fs::read(&index).unwrap(), saved);
+        assert!(!fixture.workspace.join(".git/index.lock").exists());
+    }
+
+    #[test]
+    fn untracked_folder_excludes_denied_rows_before_counting_and_checks_each_command() {
+        let fixture = RepoFixture::new();
+        fixture.write("folder/private", "unpublished\n");
+        fixture.write("folder/open", "visible\n");
+        fixture.write("folder/staged", "staged\n");
+        fixture.git(&["add", "--", "folder/staged"]);
+        let target = UntrackedFolder::open(&fixture.workspace, "folder", |_| true).unwrap();
+        let allowed = |path: &str| !path.contains("private");
+        let review = target.review(Uuid::nil(), allowed, |_| true).unwrap();
+        assert_eq!(paths(&review), ["folder/open"]);
+        assert_eq!(review.totals.files, 1);
+        assert!(!review.totals.truncated);
+        let text = serde_json::to_string(&review).unwrap();
+        assert!(!text.contains("private") && !text.contains("unpublished"));
+        for denied in ["git config", "git status", "git status -- folder"] {
+            let error = target
+                .review(Uuid::nil(), |_| true, |cmd| cmd != denied)
+                .unwrap_err();
+            assert!(!error.to_string().contains("folder"));
+        }
+        assert!(target
+            .review(Uuid::nil(), |path| path != "folder", |_| true)
+            .is_err());
+        assert!(!fixture.workspace.join(".git/index.lock").exists());
+    }
+
+    #[test]
+    fn untracked_folder_rejects_ambiguous_names_replaced_directories_and_nested_checkouts() {
+        let fixture = RepoFixture::new();
+        fixture.write("folder/file", "visible\n");
+        fixture.write("sub/repo/inventory", "nested\n");
+        git_in(&fixture.workspace.join("sub/repo"), &["init", "-q"]);
+        fixture.write("sub/linked/.git", "gitdir: ../outside\n");
+        let open = |name| UntrackedFolder::open(&fixture.workspace, name, |_| true);
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "../folder",
+            "/folder",
+            "folder/",
+            "folder//file",
+            "folder/file",
+            ".git",
+            "sub/repo",
+            "sub/linked",
+            ":(glob)*",
+            "folder*",
+            "folder?",
+            "C:folder",
+            "C:/folder",
+            "folder:stream",
+            "aux.txt",
+            "folder\n",
+        ] {
+            assert!(open(invalid).is_err(), "{invalid:?}");
+        }
+        assert!(
+            UntrackedFolder::open(&fixture.workspace.join("folder"), "file", |_| true).is_err()
+        );
+        let target = open("folder").unwrap();
+        fixture.write("folder/.git", "gitdir: ../elsewhere\n");
+        assert!(target.review(Uuid::nil(), |_| true, |_| true).is_err());
+        #[cfg(unix)]
+        {
+            let other = fixture.root.join("outside");
+            std::fs::create_dir(&other).unwrap();
+            std::fs::write(other.join("private"), "outside").unwrap();
+            std::os::unix::fs::symlink(&other, fixture.workspace.join("link")).unwrap();
+            assert!(open("link").is_err());
+            fixture.write("safe/file", "shown");
+            std::os::unix::fs::symlink(other.join("private"), fixture.workspace.join("safe/link"))
+                .unwrap();
+            let review = open("safe")
+                .unwrap()
+                .review(Uuid::nil(), |_| true, |_| true)
+                .unwrap();
+            assert_eq!(paths(&review), ["safe/file"]);
+            assert!(!serde_json::to_string(&review).unwrap().contains("outside"));
+        }
     }
 
     #[test]

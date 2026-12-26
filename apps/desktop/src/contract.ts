@@ -8,6 +8,7 @@ import type { DisplayPrefs, SettingsWindowAction, SettingsWindowTab } from './li
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { getVersion } from '@tauri-apps/api/app';
 import { isTauri } from './lib/tauri';
+import { exactUntracked, unavailableUntracked, untrackedPath } from './lib/reviewUntracked';
 import type { ImageMime } from './lib/attachments';
 import { RECORDING_EXTENSIONS, type RecordingMime } from './lib/recordings';
 import { captureJson, checkedCapture, type DiagnosticCapture } from './lib/diagnostics';
@@ -4372,6 +4373,16 @@ export function reviewChanges(
 }
 
 const reviewChanged = 'The review changed. Refresh Review and try again.';
+
+/** An explicit, read-only view without an export or context ticket. */
+export async function reviewUntrackedFolder(
+  expectedWorkspace: string, sessionId: string | null, folder: string,
+): Promise<SessionReview> {
+  if (!isTauri() || !expectedWorkspace || !untrackedPath(folder)) throw new Error(unavailableUntracked);
+  const result = await invoke<SessionReview>('review_untracked_folder', { expectedWorkspace, sessionId, folder });
+  if (!exactUntracked(result, sessionId, folder)) throw new Error(unavailableUntracked);
+  return result;
+}
 
 export function validNativeTicket(ticket: unknown): ticket is string {
   return typeof ticket === 'string' &&

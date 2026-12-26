@@ -240,3 +240,20 @@ async fn fast_human_report_keeps_both_steps_and_an_early_pipe_exit_keeps_the_fil
     let (stdout, _, _) = run(&["--json", "--ephemeral"], false, true).await;
     assert!(stdout.is_empty());
 }
+
+#[tokio::test]
+async fn text_format_preserves_both_parent_steps_under_pressure_with_one_stderr_summary() {
+    let (stdout, stderr, text) = run(&["--format=text", "--ephemeral"], true, false).await;
+    assert_eq!(stdout, format!("{text}DONE\n"));
+    assert_eq!(
+        stderr
+            .matches("2 steps | 48 in / 14 out tokens | $0.000076")
+            .count(),
+        1
+    );
+    assert_eq!(stderr.matches("tool glob ok").count(), 1);
+    assert_eq!(
+        stderr.matches("tool fixture_unavailable failed").count(),
+        CALLS - 1
+    );
+}

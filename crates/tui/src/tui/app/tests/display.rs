@@ -736,6 +736,71 @@ async fn mini_startup_preferences_only_apply_to_future_launches() {
 }
 
 #[test]
+fn ttfd_starts_after_host_paint_and_stays_out_of_transcript_views() {
+    use crate::tui::{find, theme::Theme};
+    let draw = |state: &mut AppState, width, height| {
+        let mut term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        term.draw(|frame| render::draw_interactive(frame, state))
+            .unwrap();
+        term.backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>()
+    };
+    let mut state = AppState::new(".");
+    state.session_id = Some(Uuid::new_v4());
+    state.mini_replay = Some(10);
+    state.composer.set_text("private prefilled draft");
+    let cursor = state.composer.cursor();
+    assert!(!state.debug.finish_startup());
+    state.debug.startup_started = Some(Instant::now());
+    let first = draw(&mut state, 60, 10);
+    assert!(first.contains("private prefilled draft") && !first.contains("startup "));
+    assert!(state.debug.startup_elapsed.is_none());
+    assert!(state.debug.finish_startup());
+    let elapsed = state.debug.startup_elapsed.unwrap();
+    let label = format!("startup {}ms", elapsed.as_millis());
+    let visible = draw(&mut state, 60, 10);
+    assert_eq!(visible.matches(&label).count(), 1, "{visible}");
+    assert_eq!(state.composer.cursor(), cursor);
+    assert!(!state.debug.finish_startup());
+    assert_eq!(state.debug.startup_elapsed, Some(elapsed));
+    for (width, height) in [(1, 1), (8, 10), (60, 4)] {
+        assert!(!draw(&mut state, width, height).contains("startup "));
+    }
+    assert!(draw(&mut state, 120, 30).contains(&label));
+    assert!(state.transcript.is_empty());
+    assert!(find::search(&state, false, &label, 60).is_empty());
+    let (lines, cards) = render::transcript_lines(&state, 60, &Theme::default());
+    assert!(cards.is_empty() && !lines.iter().any(|line| line.to_string().contains(&label)));
+    assert!(!rendered_screen(&state).contains(&label));
+    state.push_notice(NoticeKind::Warning, "MCP server unavailable");
+    let warning = draw(&mut state, 60, 10);
+    assert!(warning.contains(&label) && warning.contains("MCP server unavailable"));
+    let short = draw(&mut state, 60, 4);
+    assert!(
+        !short.contains(&label) && short.contains("MCP server unavailable"),
+        "{short}"
+    );
+    state.transcript.push(TranscriptEntry::Assistant {
+        message_id: Uuid::new_v4(),
+        text: "actual answer".into(),
+    });
+    assert!(!draw(&mut state, 60, 10).contains(&label));
+    state.transcript.clear();
+    state.debug.reset_session();
+    assert!(!state.debug.finish_startup());
+    assert!(!draw(&mut state, 60, 10).contains(&label));
+    state.debug.startup_started = Some(Instant::now());
+    state.debug.start();
+    assert!(!state.debug.finish_startup());
+    assert!(state.debug.startup_elapsed.is_none());
+}
+
+#[test]
 fn reference_links_follow_the_current_reply_in_tables_find_and_source_mode() {
     use crate::tui::{find, theme::Theme};
     use ratatui::style::Modifier;
@@ -789,6 +854,164 @@ fn reference_links_follow_the_current_reply_in_tables_find_and_source_mode() {
         assert_eq!(find::search(&state, false, "[cafes]", 120)[0].count, 3);
         assert!(
             matches!(&state.transcript[0],TranscriptEntry::Assistant {text,..} if text==&answer)
+        );
+    }
+}
+
+#[test]
+fn table_gap_and_paragraph_spacing_are_stable_across_every_stream_cut_and_reflow() {
+    use crate::tui::theme::Theme;
+    let theme = Theme::default();
+    for mini in [true, false] {
+        for text in [
+            "Packing list:\n\n| Item | Qty |\n| --- | --- |\n| Tent | 1 |\n| Stove | 2 |\n\nDone.",
+            "One.\n\nTwo.\n\nThree.",
+        ] {
+            let table = text.contains('|');
+            let id = Uuid::new_v4();
+            let message_id = Uuid::new_v4();
+            let fresh = || {
+                let mut state = AppState::new(".");
+                state.mini_replay = mini.then_some(4);
+                state.session_id = Some(id);
+                state
+            };
+            let mut replay = fresh();
+            replay.transcript.push(TranscriptEntry::Assistant {
+                message_id,
+                text: text.into(),
+            });
+            let paint = |state: &AppState, width| render::transcript_lines(state, width, &theme).0;
+            let widths = [120, 22, 60];
+            let expected = widths.map(|width| paint(&replay, width));
+            for rows in &expected {
+                let body = rows
+                    .iter()
+                    .skip(usize::from(!mini))
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>();
+                assert_eq!(body.iter().filter(|row| row.trim().is_empty()).count(), 2);
+                assert!(body[1].trim().is_empty());
+                assert!(body[body.len() - 2].trim().is_empty());
+                if table {
+                    assert!(body[0].contains("Packing list:"));
+                    assert!(body[2].trim_start().starts_with('┌'));
+                    assert!(body[body.len() - 3].trim_start().starts_with('└'));
+                    assert_eq!(body.last().unwrap().trim(), "Done.");
+                } else {
+                    assert_eq!(body.len(), 5);
+                    assert!(body[0].contains("One."));
+                    assert_eq!(body[2].trim(), "Two.");
+                    assert_eq!(body[4].trim(), "Three.");
+                }
+            }
+            // Exercise the same reducer the stream uses. Include cuts in
+            // the delimiter row, after single line breaks and in cells.
+            for cut in 1..text.len() {
+                let mut state = fresh();
+                state.busy = true;
+                for part in [&text[..cut], &text[cut..]] {
+                    state.apply_event(&AgentEvent::TextDelta {
+                        session_id: id,
+                        message_id,
+                        delta: part.into(),
+                    });
+                    let interim = paint(&state, 22);
+                    assert!(interim.last().unwrap().to_string().ends_with('▌'));
+                }
+                state.busy = false;
+                state.stream_assistant = None;
+                for (width, want) in widths.into_iter().zip(&expected) {
+                    assert_eq!(
+                        &paint(&state, width),
+                        want,
+                        "mini {mini}, cut {cut}, width {width}"
+                    );
+                }
+                assert!(
+                    matches!(state.transcript.as_slice(),[TranscriptEntry::Assistant {text:source,..}] if source==text)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn strikethrough_mutes_nested_answer_content_keeps_reasoning_and_tracks_source_mode() {
+    use crate::tui::{find, theme::Theme};
+    use ratatui::style::Modifier;
+    let theme = Theme::default();
+    let answer =
+        "Answer a ~~gone~~ b.\n~~**bold** and `code` with [label](https://example.com)~~ tail";
+    for mini in [false, true] {
+        let mut state = AppState::new(".");
+        state.session_id = Some(Uuid::new_v4());
+        state.mini_replay = mini.then_some(10);
+        let id = Uuid::new_v4();
+        state.transcript.extend([
+            TranscriptEntry::Reasoning {
+                message_id: id,
+                text: "Thinking a ~~gone~~ thought.".into(),
+            },
+            TranscriptEntry::Assistant {
+                message_id: id,
+                text: answer.into(),
+            },
+        ]);
+        let view = rendered_screen(&state);
+        assert!(view.contains("Answer a gone b.") && view.contains("Thinking a gone thought."));
+        assert!(!view.contains("~~"));
+        let (rows, cards) = render::transcript_lines(&state, 120, &theme);
+        assert!(cards.is_empty());
+        let spans = rows.iter().flat_map(|row| &row.spans).collect::<Vec<_>>();
+        let gone = spans
+            .iter()
+            .filter(|s| s.content == "gone")
+            .collect::<Vec<_>>();
+        assert_eq!(gone.len(), 2);
+        assert_eq!(gone[0].style.fg, Some(theme.reasoning));
+        assert!(gone[0]
+            .style
+            .add_modifier
+            .contains(Modifier::ITALIC | Modifier::CROSSED_OUT));
+        assert_eq!(gone[1].style.fg, Some(theme.muted));
+        for (label, extra) in [
+            ("gone", Modifier::empty()),
+            ("bold", Modifier::BOLD),
+            ("code", Modifier::BOLD),
+            ("label", Modifier::UNDERLINED),
+            ("example.com", Modifier::ITALIC),
+        ] {
+            let span = spans
+                .iter()
+                .rev()
+                .find(|s| s.content.contains(label))
+                .unwrap();
+            assert!(
+                span.style
+                    .add_modifier
+                    .contains(extra | Modifier::CROSSED_OUT),
+                "{label}"
+            );
+            assert_eq!(span.style.fg, Some(theme.muted), "{label}");
+        }
+        for label in ["Answer a", "tail"] {
+            let span = spans.iter().find(|s| s.content.contains(label)).unwrap();
+            assert!(!span.style.add_modifier.contains(Modifier::CROSSED_OUT));
+        }
+        let hits = find::search(&state, false, "gone", 120);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].count, 1);
+        assert!(find::search(&state, false, "~~", 120).is_empty());
+        state.view.markdown_source = true;
+        let source = rendered_screen(&state);
+        assert!(
+            source.contains("Answer a ~~gone~~ b.")
+                && source.contains("Thinking a ~~gone~~ thought.")
+        );
+        assert_eq!(find::search(&state, false, "~~gone~~", 120).len(), 1);
+        assert!(
+            matches!(&state.transcript[1],TranscriptEntry::Assistant {text,..} if text==answer)
         );
     }
 }

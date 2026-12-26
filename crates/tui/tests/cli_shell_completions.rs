@@ -452,6 +452,7 @@ fn static_values_only_include_visible_clap_choices_on_every_shell() {
         let script = invoke(&["--completions", name]);
         for value in [
             "--format=opencode",
+            "--format=text",
             "--format=table",
             "--mode=plan",
             "--protocol=2026-07-28",
@@ -501,7 +502,7 @@ probe run --mode plan --format op
 test ! -e bad
 "#;
     let expected = [
-        "[default json opencode]",
+        "[default json opencode text]",
         "[--format=opencode]",
         "[table json]",
         "[default json]",
@@ -556,7 +557,7 @@ probe session list --format = table -- --sort re
         ),
         [
             "[opencode]",
-            "[default json opencode]",
+            "[default json opencode text]",
             "[auto always]",
             "[relevance]",
             "[]"
@@ -626,7 +627,7 @@ test ! -e bad
         assert_eq!(
             actual,
             [
-                "[default json opencode ]",
+                "[default json opencode text ]",
                 "[json ]",
                 "[--format=default --format=json ]",
                 "[home data config cache state tmp bin log repos db ]",
@@ -638,7 +639,7 @@ test ! -e bad
                 "[]",
                 "[]",
                 "[]",
-                "[default json opencode ]"
+                "[default json opencode text ]"
             ],
             "{shell}"
         );

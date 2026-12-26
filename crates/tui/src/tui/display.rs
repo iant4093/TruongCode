@@ -468,6 +468,12 @@ impl Setting {
     }
 }
 
+/// Read the user's motion preference without opening a workbench.
+/// A missing file uses the usual defaults. Unreadable preferences stay still.
+pub(crate) fn animations_enabled(directory: &Path) -> bool {
+    TranscriptDisplay::read(directory).is_ok_and(|view| view.animations)
+}
+
 /// Resolve only trusted local defaults. A damaged or linked settings
 /// file cannot opt old messages into a persistent terminal buffer.
 pub(crate) fn mini_defaults(directory: &Path, scrollback: bool) -> (usize, bool) {

@@ -11,6 +11,9 @@ mod auth_picker;
 #[path = "mini_terminal/composer_drag.rs"]
 mod composer_drag;
 
+#[path = "mini_terminal/connect_draft.rs"]
+mod connect_draft;
+
 #[path = "mini_terminal/secret_entry.rs"]
 mod secret_entry;
 
@@ -20,6 +23,8 @@ mod failure;
 mod fence;
 #[path = "mini_terminal/launch_chat.rs"]
 mod launch_chat;
+#[path = "mini_terminal/launch_session.rs"]
+mod launch_session;
 #[path = "mini_terminal/link_references.rs"]
 mod link_references;
 #[path = "mini_terminal/mcp_auth.rs"]
@@ -42,9 +47,17 @@ mod program_status;
 mod settings_keys;
 #[path = "support/silent_video.rs"]
 mod silent_video;
+#[path = "mini_terminal/split_input.rs"]
+mod split_input;
+#[path = "mini_terminal/strike.rs"]
+mod strike;
 mod support;
 #[path = "mini_terminal/tab_activity.rs"]
 mod tab_activity;
+#[path = "mini_terminal/table_gap.rs"]
+mod table_gap;
+#[path = "mini_terminal/ttfd.rs"]
+mod ttfd;
 #[path = "mini_terminal/usage.rs"]
 mod usage;
 #[path = "mini_terminal/version.rs"]

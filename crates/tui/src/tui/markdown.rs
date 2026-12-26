@@ -464,6 +464,35 @@ fn find_pair(chars: &[char], from: usize, target: char) -> Option<usize> {
     None
 }
 
+fn strike_end(chars: &[char], start: usize) -> Option<usize> {
+    if chars[start..].get(1) != Some(&'~')
+        || chars[start..].get(2) == Some(&'~')
+        || chars[..start].last() == Some(&'~')
+        || chars[..start]
+            .iter()
+            .rev()
+            .take_while(|&&ch| ch == '\\')
+            .count()
+            % 2
+            != 0
+    {
+        return None;
+    }
+    let mut at = start + 2;
+    while let Some(&ch) = chars.get(at) {
+        match ch {
+            // An inline sample can itself describe Markdown delimiters.
+            '`' => at = find_char(chars, at + 1, '`')? + 1,
+            '\\' => at += 2,
+            '~' if chars.get(at + 1) == Some(&'~') => {
+                return (chars.get(at + 2) != Some(&'~')).then_some(at);
+            }
+            _ => at += 1,
+        }
+    }
+    None
+}
+
 fn flush_plain(spans: &mut Vec<Span<'static>>, plain: &mut String, base: Style) {
     if !plain.is_empty() {
         spans.push(Span::styled(std::mem::take(plain), base));
@@ -527,15 +556,23 @@ pub fn inline_spans(text: &str, base: Style, theme: &Theme) -> Vec<Span<'static>
                     continue;
                 }
             }
-        } else if ch == '~' && index + 1 < chars.len() && chars[index + 1] == '~' {
-            if let Some(close) = find_pair(&chars, index + 2, '~') {
+        } else if ch == '~' {
+            if let Some(close) = strike_end(&chars, index) {
                 flush_plain(&mut spans, &mut plain, base);
                 let inner: String = chars[index + 2..close].iter().collect();
-                spans.extend(inline_spans(
-                    &inner,
-                    base.add_modifier(Modifier::CROSSED_OUT),
-                    theme,
-                ));
+                // Apply the outer deletion last. Code and links choose
+                // their own colors and can replace inherited modifiers.
+                spans.extend(
+                    inline_spans(&inner, base, theme)
+                        .into_iter()
+                        .map(|mut span| {
+                            span.style = span
+                                .style
+                                .fg(theme.muted)
+                                .add_modifier(Modifier::CROSSED_OUT);
+                            span
+                        }),
+                );
                 index = close + 2;
                 continue;
             }
@@ -1246,6 +1283,58 @@ mod tests {
         assert!(lines.len() >= 4);
         assert!(lines.iter().all(|line| line.width() <= 12));
         assert_eq!(lines.iter().map(plain).collect::<String>(), token);
+    }
+
+    #[test]
+    fn strikethrough_does_not_capture_code_delimiters_or_partially_streamed_text() {
+        let theme = Theme::default();
+        for source in [
+            r"\~~escaped~~",
+            "Answer ~~streaming~",
+            "Use ~~~here~~~",
+            "open ~~`literal~~",
+        ] {
+            let spans = inline_spans(source, theme.base(), &theme);
+            assert_eq!(Line::from(spans.clone()).to_string(), source);
+            assert!(spans
+                .iter()
+                .all(|s| !s.style.add_modifier.contains(Modifier::CROSSED_OUT)));
+        }
+        let literal = inline_spans("`~~gone~~`", theme.base(), &theme);
+        assert_eq!(literal[0].content, "~~gone~~");
+        assert!(!literal[0]
+            .style
+            .add_modifier
+            .contains(Modifier::CROSSED_OUT));
+        let mixed = inline_spans("~~Use `~~` for *these*~~ safely", theme.base(), &theme);
+        assert_eq!(
+            Line::from(mixed.clone()).to_string(),
+            "Use ~~ for these safely"
+        );
+        assert!(mixed
+            .iter()
+            .any(|s| s.content == "~~" && s.style.bg == Some(theme.inline_code_bg)));
+        assert!(mixed
+            .iter()
+            .any(|s| s.content == "these" && s.style.add_modifier.contains(Modifier::ITALIC)));
+        for span in &mixed[..mixed.len() - 1] {
+            assert_eq!(span.style.fg, Some(theme.muted));
+            assert!(span.style.add_modifier.contains(Modifier::CROSSED_OUT));
+        }
+        assert_eq!(mixed.last().unwrap().content, " safely");
+        assert!(!mixed
+            .last()
+            .unwrap()
+            .style
+            .add_modifier
+            .contains(Modifier::CROSSED_OUT));
+        let table = render_markdown("| Status |\n| --- |\n| ~~gone~~ |", 24, &theme);
+        assert!(table
+            .iter()
+            .flat_map(|row| &row.spans)
+            .any(|s| s.content == "gone"
+                && s.style.fg == Some(theme.muted)
+                && s.style.add_modifier.contains(Modifier::CROSSED_OUT)));
     }
 
     #[test]

@@ -37,6 +37,8 @@ struct Entry {
 #[derive(Debug, Default)]
 pub(super) struct Monitor {
     pub(super) panel: bool,
+    pub(super) startup_started: Option<Instant>,
+    pub(super) startup_elapsed: Option<Duration>,
     frames: u64,
     paint: Option<Duration>,
     started: Option<Instant>,
@@ -64,7 +66,19 @@ impl Monitor {
         self.paint = Some(elapsed);
     }
 
+    /// Freeze elapsed time through the first successful private host paint.
+    /// Exactly one follow-up draw can publish it, with no timer while idle.
+    pub(super) fn finish_startup(&mut self) -> bool {
+        let Some(start) = self.startup_started.take() else {
+            return false;
+        };
+        self.startup_elapsed = Some(start.elapsed());
+        true
+    }
+
     pub(super) fn start(&mut self) {
+        self.startup_started = None;
+        self.startup_elapsed = None;
         self.started = Some(Instant::now());
         self.duration = None;
         self.first_response = None;

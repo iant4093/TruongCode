@@ -431,6 +431,70 @@ fn empty_state_renders_welcome_workspace_model_and_hints() {
 }
 
 #[test]
+fn empty_home_stacks_the_wordmark_below_44_cells_and_shows_the_release_when_wide() {
+    let mut state = AppState::new("/tmp/workbench").with_model("test-model");
+    state.session_id = Some(Uuid::new_v4());
+    let version = format!("opencode-rs {}", opencode_tui::cli::CLI_VERSION);
+    let theme = Theme::default();
+    for width in [43, 44, 100] {
+        let lines = render::transcript_lines(&state, width, &theme).0;
+        if width < 44 {
+            assert_eq!(lines[0].to_string(), " Truong");
+            assert_eq!(lines[1].to_string(), " Code");
+            assert!(!lines.iter().any(|l| l.to_string().contains(&version)));
+        } else {
+            assert_eq!(lines[0].to_string(), "  TruongCode");
+            assert_eq!(lines.last().unwrap().to_string().trim(), version);
+        }
+        assert!(lines
+            .iter()
+            .any(|l| l.to_string().contains("Start with a prompt")));
+    }
+    let wide = buffer_text(&render_at(&state, 120, 32));
+    assert_contains(
+        &wide,
+        &["TruongCode", &version, "Start with a prompt", "test-model"],
+        "wide home",
+    );
+    let short = buffer_text(&render_at(&state, 85, 12));
+    assert!(short.contains("TruongCode"), "{short}");
+    let compact = buffer_text(&render_at(&state, 40, 20));
+    assert!(compact.lines().any(|l| l.trim() == "Truong"), "{compact}");
+    assert!(compact.lines().any(|l| l.trim() == "Code"), "{compact}");
+    assert!(!compact.contains(&version), "{compact}");
+}
+
+#[test]
+fn empty_home_fits_every_row_and_never_emits_controls_from_long_unicode_labels() {
+    let state = AppState::new(format!("/tmp/{}-suffix", "👩‍💻橋".repeat(20))).with_model(format!(
+        "unsafe\u{1b}]0;bad\u{7}\n\u{202e}{}-model",
+        "界".repeat(128)
+    ));
+    let complete = format!("  workspace  {}", state.workspace_root.display());
+    let natural = ratatui::text::Span::raw(complete.as_str()).width();
+    assert!(natural > 44 && natural < 132);
+    for width in 1..=132 {
+        let lines = render::transcript_lines(&state, width, &Theme::default()).0;
+        for line in lines {
+            assert!(line.width() <= width, "over {width} cells: {line}");
+            let visible = line.to_string();
+            assert!(!visible.chars().any(|c| c.is_control() || c == '\u{202e}'));
+            if width >= 44 && visible.contains("workspace") {
+                assert!(visible.ends_with("-suffix"), "{visible}");
+                if width < natural {
+                    assert!(
+                        visible.contains('…'),
+                        "missing truncation at {width}: {visible}"
+                    );
+                } else {
+                    assert_eq!(visible, complete, "unnecessary truncation at {width}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn very_small_terminals_do_not_panic_in_any_overlay_state() {
     let mut typed = dashboard_state();
     type_text(&mut typed, "hello world\nsecond line", Instant::now());

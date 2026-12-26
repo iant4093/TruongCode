@@ -1117,7 +1117,14 @@ fn draw_frame(
     let content = transcript_content(transcript_area, state);
     let width = usize::from(content.width).max(1);
     let preview = super::find::Preview::new(state, width);
-    let mut offset = render_transcript(frame, transcript_area, state, &theme, preview.as_ref());
+    let mut offset = render_transcript(
+        frame,
+        transcript_area,
+        state,
+        &theme,
+        preview.as_ref(),
+        interactive,
+    );
     // Only this frame knows whether the visible lines still overflow
     // after a fold, filter, resize or tool selection.
     let status = if state.debug.panel && state.prompt_available() {
@@ -1667,15 +1674,15 @@ fn render_transcript(
     state: &AppState,
     theme: &Theme,
     preview: Option<&super::find::Preview<'_>>,
+    interactive: bool,
 ) -> Option<Viewport> {
     use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
     if area.width == 0 || area.height == 0 {
         return None;
     }
-    let content = transcript_content(area, state);
+    let mut content = transcript_content(area, state);
     let scrollbar = content.width != area.width;
     let width = usize::from(content.width);
-    let height = usize::from(area.height);
     let mut starts = Vec::with_capacity(state.transcript.len());
     let mut images = session_images::Layout::default();
     let mut outputs = OutputRows {
@@ -1686,6 +1693,25 @@ fn render_transcript(
     let (mut lines, card_ranges) =
         transcript_layout(state, width, theme, &mut starts, &mut images, &mut outputs);
     let total = lines.len();
+    // Reserve only a spare row, leaving room for any startup warnings.
+    // Keep it outside the transcript, search, selection and scrollback.
+    if let Some(elapsed) = state.debug.startup_elapsed.filter(|_| {
+        interactive
+            && state.mini_replay.is_some()
+            && total < usize::from(content.height)
+            && state
+                .transcript
+                .iter()
+                .all(|entry| matches!(entry, TranscriptEntry::Notice { .. }))
+    }) {
+        let label = format!("startup {}ms", elapsed.as_millis());
+        if label.len() <= width {
+            frame.render_widget(Span::styled(label, theme.muted_style()), content);
+            content.y += 1;
+            content.height -= 1;
+        }
+    }
+    let height = usize::from(content.height);
     let focused = if preview.is_none() {
         state
             .find_focus
@@ -2045,7 +2071,7 @@ fn transcript_layout(
     if state.transcript.is_empty() {
         if let Some(limit) = state.mini_replay {
             let hint = if limit == 0 {
-                "Replay off · Ctrl+L sessions"
+                "Replay off · Ctrl+R sessions"
             } else {
                 "/ commands · @ files · ! shell"
             };
@@ -2054,7 +2080,10 @@ fn transcript_layout(
                 Vec::new(),
             );
         }
-        return (welcome_lines(state, theme), Vec::new());
+        return (
+            welcome::lines(state, theme, width, usize::from(outputs.content.height)),
+            Vec::new(),
+        );
     }
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut card_ranges: Vec<(usize, usize)> = Vec::new();
@@ -2681,78 +2710,7 @@ fn render_tool_card(
     inspect
 }
 
-fn welcome_lines(state: &AppState, theme: &Theme) -> Vec<Line<'static>> {
-    let pad = "  ";
-    let label = Style::new().fg(theme.muted);
-    let value = Style::new().fg(theme.text);
-    let accent = Style::new().fg(theme.accent).add_modifier(Modifier::BOLD);
-    let mut out = Vec::new();
-    out.push(Line::from(Span::styled(
-        format!("{pad}◆ opencode-rs"),
-        accent,
-    )));
-    out.push(Line::from(Span::styled(
-        format!("{pad}local coding workbench"),
-        theme.muted_style(),
-    )));
-    out.push(Line::default());
-    out.push(Line::from(vec![
-        Span::styled(format!("{pad}workspace  "), label),
-        Span::styled(
-            if matches!(state.overlay, Overlay::Mcp(_) | Overlay::McpPrompt(_))
-                || (state.file_menu.directory && matches!(state.overlay, Overlay::Files { .. }))
-            {
-                // The welcome screen can remain visible above a short
-                // picker. Keep the path off the MCP diagnostic surface
-                // and out of the relative /cd picker.
-                "workspace root".to_owned()
-            } else {
-                state.workspace_root.display().to_string()
-            },
-            value,
-        ),
-    ]));
-    let model = if state.model_id.is_empty() {
-        "—".to_owned()
-    } else {
-        state.model_id.clone()
-    };
-    out.push(Line::from(vec![
-        Span::styled(format!("{pad}model      "), label),
-        Span::styled(
-            model,
-            Style::new()
-                .fg(theme.accent_soft)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ]));
-    out.push(Line::from(vec![
-        Span::styled(format!("{pad}mode       "), label),
-        Span::styled(
-            state.mode.as_str().to_uppercase(),
-            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
-        ),
-    ]));
-    out.push(Line::default());
-    out.push(Line::from(Span::styled(
-        format!("{pad}Start with a prompt, or try a command:"),
-        value,
-    )));
-    for (name, description) in [
-        ("/plan", "switch to read-only PLAN mode"),
-        ("/model", "choose a model"),
-        ("/sessions", "filter, rename or delete saved sessions"),
-        ("/view", "adjust transcript display · F3"),
-        ("@file", "insert path · add #2-8 to preview lines"),
-        ("?", "show the full keymap"),
-    ] {
-        out.push(Line::from(vec![
-            Span::styled(format!("{pad}  {name:<9} "), accent),
-            Span::styled(description.to_owned(), theme.muted_style()),
-        ]));
-    }
-    out
-}
+mod welcome;
 
 // ---------------------------------------------------------------------------
 // Composer

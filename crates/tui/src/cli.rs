@@ -39,7 +39,8 @@
 //! `run` drives the shared [`crate::runtime::Runtime`] and prints the
 //! turn's [`AgentEvent`] stream. With `--json` or `--format json` it emits one
 //! compact JSON object per line on stdout. Human-readable output streams the
-//! parent answer and a summary to stdout. Tool progress and optional parent
+//! parent answer to stdout. The summary goes to stdout by default or stderr
+//! with `--format text`. Tool progress and optional parent
 //! reasoning (`--thinking`) go to stderr. Errors are
 //! always written to stderr. Tracing logs go to
 //! `${XDG_STATE_HOME:-~/.local/state}/opencode-rs/debug.log`, never stdout.
@@ -297,6 +298,8 @@ pub enum RunFormat {
     /// OpenCode-compatible JSON lines for parent steps, tool receipts and answers.
     #[value(name = "opencode", alias = "opencode-json")]
     OpenCode,
+    /// Stream only the parent answer to stdout. Progress and costs go to stderr.
+    Text,
 }
 
 /// One headless turn with a prompt, attachments or both.
@@ -432,10 +435,10 @@ pub struct RunArgs {
     /// classifications require an exact approval and one-time prompts stay blocked.
     #[arg(long, visible_alias = "auto", aliases = ["yolo", "dangerously-skip-permissions"])]
     pub yes: bool,
-    /// Select human-readable output (default), native or OpenCode-compatible JSON lines.
+    /// Select human-readable output, answer text, native JSON or OpenCode-compatible JSON lines.
     #[arg(long, value_enum, conflicts_with = "json")]
     pub format: Option<RunFormat>,
-    /// Include parent reasoning on stderr in default mode or as reasoning events
+    /// Include parent reasoning on stderr in default or text mode, or as reasoning events
     /// in opencode mode. The native JSON event stream always includes reasoning.
     #[arg(long)]
     pub thinking: bool,
@@ -1383,6 +1386,22 @@ pub(crate) fn run_fork_title(source: &str) -> String {
     format!("{}{SUFFIX}", title.trim_end())
 }
 
+/// Interactive startup keeps these on the private screen. A headless run
+/// keeps its existing diagnostic stream separate from the answer.
+enum LaunchNotice {
+    Warning(String),
+    Forked { source: Uuid, target: Uuid },
+}
+
+impl LaunchNotice {
+    fn stderr(self) {
+        match self {
+            Self::Warning(message) => eprintln!("warning: {message}"),
+            Self::Forked { source, target } => eprintln!("Forked session {source} into {target}"),
+        }
+    }
+}
+
 /// Apply the same agent selection and session changes in both CLI modes.
 /// A new session is left to the caller so its event subscriber is ready.
 fn select_session(
@@ -1392,6 +1411,7 @@ fn select_session(
     requested_agent: Option<&str>,
     fork: bool,
     title: Option<&str>,
+    mut report: impl FnMut(LaunchNotice),
 ) -> Result<(Option<SessionRecord>, Option<String>), CliError> {
     // Validate `--agent` before any session mutation: an invalid name must
     // never clear or rewrite the persisted sidecar.
@@ -1410,10 +1430,10 @@ fn select_session(
                         Some(name.clone())
                     }
                     Some(stale) => {
-                        eprintln!(
-                            "warning: session `{}` was using agent `{stale}`, which is no longer loaded; continuing with the build agent",
-                            session.id
-                        );
+                        report(LaunchNotice::Warning(format!(
+                            "session `{}` was using agent `{}`, which is no longer loaded; continuing with the build agent",
+                            session.id,display::label(stale)
+                        )));
                         None
                     }
                     None => None,
@@ -1438,7 +1458,10 @@ fn select_session(
                         CliError::Message(format!("cannot fork session `{source_id}`: {error}"))
                     })?
                     .session;
-                eprintln!("Forked session {source_id} into {}", session.id);
+                report(LaunchNotice::Forked {
+                    source: source_id,
+                    target: session.id,
+                });
             } else {
                 if explicit_agent.is_some() {
                     runtime
@@ -1542,8 +1565,15 @@ async fn run_with_runtime(
         args.agent.as_deref(),
         args.fork,
         args.title.as_deref(),
+        LaunchNotice::stderr,
     )?;
-    model::apply_launch_variant(runtime, agent.as_deref(), args.model.as_deref(), variant);
+    model::apply_launch_variant(
+        runtime,
+        agent.as_deref(),
+        args.model.as_deref(),
+        variant,
+        LaunchNotice::stderr,
+    );
     Box::pin(execute_run(runtime, existing, agent, args, setup)).await
 }
 
@@ -1639,6 +1669,9 @@ async fn execute_run(
     let turn_done = Arc::new(Notify::new());
     let mut renderer = EventRenderer::new(json);
     renderer.thinking = args.thinking;
+    if args.format == Some(RunFormat::Text) {
+        renderer.text = Some(TextStream::default());
+    }
     if opencode {
         // Once the parent renderer owns the stream, it also owns its only
         // terminal error, including late failures during answer delivery.
@@ -1742,6 +1775,11 @@ async fn execute_run(
             return Err(error);
         }
     }
+    if renderer.text.is_some() {
+        // A schema answer is validated and delivered above, without a
+        // second copy of its contents in the live progress stream.
+        renderer.summary(io::stderr().lock(), &outcome, denied, input_failed)?;
+    }
     if let Some(stream) = &mut renderer.opencode {
         progress(stream.finish(&mut io::stdout().lock(), outcome.reason, denied))?;
     }
@@ -1841,12 +1879,45 @@ fn drain_turn_events(
     Ok(Drained::Batch)
 }
 
-/// Renders `AgentEvent`s as either NDJSON (`--json`) or a human-readable stream.
+/// A reader such as head may close stdout early. Continue draining the
+/// run so cancellation, recorded usage and any requested file are intact.
+#[derive(Default)]
+struct TextStream {
+    closed: bool,
+    reasoning_open: bool,
+}
+
+impl TextStream {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        let mut out = io::stdout().lock();
+        match out.write_all(bytes).and_then(|()| out.flush()) {
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+                self.closed = true;
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
+    fn end_reasoning(&mut self) -> io::Result<()> {
+        if self.reasoning_open {
+            writeln!(io::stderr().lock())?;
+            self.reasoning_open = false;
+        }
+        Ok(())
+    }
+}
+
+/// Renders agent events as a human-readable stream or JSON lines.
 struct EventRenderer {
     json: bool,
     opencode: Option<opencode_json::Stream>,
     thinking: bool,
     structured: bool,
+    text: Option<TextStream>,
     streamed_text: bool,
     text_ends_with_newline: bool,
     input_tokens: u32,
@@ -1861,6 +1932,7 @@ impl EventRenderer {
             opencode: None,
             thinking: false,
             structured: false,
+            text: None,
             streamed_text: false,
             text_ends_with_newline: false,
             input_tokens: 0,
@@ -1873,10 +1945,11 @@ impl EventRenderer {
         if let Some(stream) = &mut self.opencode {
             return stream.incomplete(&mut io::stdout().lock());
         }
-        if self.json {
+        if self.json || self.text.is_some() {
+            let stream = if self.json { "JSON event" } else { "answer" };
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("Incomplete JSON event stream. {skipped} events were dropped."),
+                format!("Incomplete {stream} stream. {skipped} events were dropped."),
             ));
         }
         eprintln!("warning: event stream lagged; {skipped} events were dropped");
@@ -1918,6 +1991,11 @@ impl EventRenderer {
     }
 
     fn render_human(&mut self, event: &AgentEvent) -> io::Result<()> {
+        if let Some(text) = &mut self.text {
+            if !matches!(event, AgentEvent::ReasoningDelta { .. }) {
+                text.end_reasoning()?;
+            }
+        }
         match event {
             AgentEvent::SessionCreated {
                 session_id,
@@ -1932,8 +2010,14 @@ impl EventRenderer {
             }
             AgentEvent::ReasoningDelta { delta, .. } if self.thinking => {
                 let mut stderr = io::stderr().lock();
-                stderr.write_all(display::prose(delta).as_bytes())?;
+                let delta = display::prose(delta);
+                stderr.write_all(delta.as_bytes())?;
                 stderr.flush()?;
+                if let Some(text) = &mut self.text {
+                    if !delta.is_empty() {
+                        text.reasoning_open = !delta.ends_with('\n');
+                    }
+                }
             }
             AgentEvent::TextDelta { .. } if self.structured => {}
             AgentEvent::TextDelta { delta, .. } => {
@@ -1941,17 +2025,21 @@ impl EventRenderer {
                 if delta.is_empty() {
                     return Ok(());
                 }
-                let mut stdout = io::stdout().lock();
-                stdout.write_all(delta.as_bytes())?;
-                stdout.flush()?;
+                if let Some(text) = &mut self.text {
+                    text.write(delta.as_bytes())?;
+                } else {
+                    let mut stdout = io::stdout().lock();
+                    stdout.write_all(delta.as_bytes())?;
+                    stdout.flush()?;
+                }
                 self.streamed_text = true;
                 self.text_ends_with_newline = delta.ends_with('\n');
             }
             AgentEvent::ToolCallStarted {
                 name, arguments, ..
             } => {
-                if name == "bash" {
-                    eprintln!("tool bash started");
+                if self.text.is_some() || name == "bash" {
+                    eprintln!("tool {} started", display::label(name));
                 } else {
                     eprintln!(
                         "tool {} {}",
@@ -1978,7 +2066,11 @@ impl EventRenderer {
                 ..
             } => {
                 if self.streamed_text && !self.text_ends_with_newline {
-                    io::stdout().lock().write_all(b"\n")?;
+                    if let Some(text) = &mut self.text {
+                        text.write(b"\n")?;
+                    } else {
+                        io::stdout().lock().write_all(b"\n")?;
+                    }
                     self.text_ends_with_newline = true;
                 }
                 let count = shell_ids.len() + worker_ids.len();
@@ -2022,6 +2114,13 @@ impl EventRenderer {
         denied: bool,
         input_failed: bool,
     ) -> io::Result<()> {
+        if let Some(text) = &mut self.text {
+            text.end_reasoning()?;
+            if self.streamed_text && !self.text_ends_with_newline {
+                text.write(b"\n")?;
+            }
+            return Ok(());
+        }
         if self.json || self.structured {
             return Ok(());
         }
@@ -2032,6 +2131,16 @@ impl EventRenderer {
         if self.streamed_text {
             stdout.write_all(b"\n")?;
         }
+        self.summary(stdout, outcome, denied, input_failed)
+    }
+
+    fn summary(
+        &self,
+        mut out: impl Write,
+        outcome: &TurnOutcome,
+        denied: bool,
+        input_failed: bool,
+    ) -> io::Result<()> {
         let reason = if input_failed {
             "input required"
         } else {
@@ -2039,11 +2148,11 @@ impl EventRenderer {
         };
         let permission = if denied { " | permission denied" } else { "" };
         writeln!(
-            stdout,
+            out,
             "session {} | {reason} | {} steps | {} in / {} out tokens | ${:.6}{permission}",
             outcome.session_id, outcome.steps, self.input_tokens, self.output_tokens, self.cost_usd
         )?;
-        stdout.flush()
+        out.flush()
     }
 }
 
@@ -3577,6 +3686,11 @@ mod event_tests {
             assert_eq!(rx.try_recv().unwrap(), finished);
         }
         assert!(EventRenderer::new(false).lagged(1).is_ok());
+        let mut answer = EventRenderer::new(false);
+        answer.text = Some(TextStream::default());
+        let error = answer.lagged(1).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("Incomplete answer stream"));
     }
 
     #[test]

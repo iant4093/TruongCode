@@ -1891,6 +1891,24 @@ pub async fn review_changes(
         .await
 }
 
+/// Only untracked entries below the selected, current project folder.
+#[tauri::command]
+pub(crate) async fn review_untracked_folder<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    expected_workspace: String,
+    session_id: Option<String>,
+    folder: String,
+) -> Result<opencode_storage::review::SessionReview, String> {
+    if webview.label() != "main" || webview.window().label() != "main" {
+        return Err(crate::app::review_export::FOLDER_CHANGED.into());
+    }
+    state
+        .inner()
+        .review_untracked_folder(&expected_workspace, session_id.as_deref(), folder)
+        .await
+}
+
 /// Expand one file in an exact, already displayed review. This does not
 /// reserve or change the patch selected for export.
 #[tauri::command]

@@ -32,6 +32,8 @@ mod mcp_input;
 #[path = "cli_continue/pressure.rs"]
 mod pressure;
 mod support;
+#[path = "cli_continue/text.rs"]
+mod text;
 #[path = "cli_continue/tool_progress.rs"]
 mod tool_progress;
 

@@ -1786,6 +1786,9 @@ async fn mcp_auth_no_browser_times_out_cleanly_closes_loopback_and_stores_nothin
         stderr.contains("sign-in timed out after 1 second"),
         "stderr reports the clean timeout: {stderr}"
     );
+    assert!(!stderr.contains("Waiting for sign-in"));
+    assert!(!stderr.contains('\x1b') && !stderr.replace("\r\n", "\n").contains('\r'));
+    assert_eq!(stderr.matches(&url).count(), 1);
     assert!(!stderr.contains("panicked"), "stderr: {stderr}");
     assert!(
         !env.auth_store_path().exists(),

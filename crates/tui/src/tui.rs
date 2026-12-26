@@ -30,8 +30,8 @@
 //!    `PermissionMode::Interactive` by default (same workspace/mode/model, optional
 //!    explicit config paths and snapshot state root for tests/embeds).
 //! 2. `Runtime::build` wires providers, tools, permissions, SQLite, snapshots,
-//!    LSP and MCP; MCP `Failed`/`Disabled` outcomes are printed as short stderr
-//!    warnings **before** the alternate screen is entered.
+//!    LSP and MCP. Failed servers produce a single private status hint.
+//!    The explicit MCP status view has details, including disabled servers.
 //! 3. The event receiver subscribes to `runtime.events` **before**
 //!    `create_session`, then the host listens to crossterm input, runtime
 //!    events and background turn/compaction results in one Tokio `select!`.
@@ -79,12 +79,13 @@ mod aside;
 mod attachments;
 mod checkout;
 mod clipboard;
+pub(crate) mod connect_draft;
 pub(crate) mod continue_draft;
 mod credentials;
 mod debug;
 mod diagnostics;
 mod display;
-pub(crate) use display::{mini_defaults, DEFAULT_MINI_REPLAY};
+pub(crate) use display::{animations_enabled, mini_defaults, DEFAULT_MINI_REPLAY};
 mod docs;
 mod editor;
 pub(crate) use editor::sensitive_line;
@@ -367,8 +368,7 @@ fn map_history_error(error: opencode_storage::snapshot_history::SnapshotHistoryE
 
 /// Entry point for the interactive terminal UI.
 ///
-/// Installs the terminal-restoring panic hook, builds the shared runtime
-/// (reporting MCP startup warnings on stderr before the alt screen), opens the
+/// Installs the terminal-restoring panic hook, builds the shared runtime, opens the
 /// real Crossterm-backed Ratatui terminal and runs the event loop until the
 /// user quits (idle double-tap `Esc` / `Ctrl+C`).
 ///
@@ -380,7 +380,6 @@ fn map_history_error(error: opencode_storage::snapshot_history::SnapshotHistoryE
 pub async fn run_tui(options: TuiOptions) -> Result<i32, TuiError> {
     terminal::install_panic_hook();
     let runtime = Runtime::build(options.runtime_options()).await?;
-    app::report_mcp_outcomes(&runtime);
     let host = app::Host::new(runtime, options)?;
     let (guard, terminal) = terminal::enter_terminal()?;
     let result = host.run(terminal).await;

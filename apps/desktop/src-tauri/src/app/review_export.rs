@@ -22,6 +22,8 @@ pub(super) mod context;
 pub(crate) use context::ContextReply;
 
 const CHANGED: &str = "The review changed. Refresh Review and try again.";
+pub(crate) const FOLDER_CHANGED: &str =
+    "This folder is unavailable. Refresh Review and choose an untracked folder in this project.";
 
 #[derive(serde::Serialize)]
 pub struct Reply {
@@ -402,6 +404,78 @@ impl AppRuntime {
             review,
             review_ticket,
         })
+    }
+
+    /// This view supersedes any prior export or context ticket and never
+    /// issues one. Its result is an untracked subset, not a project patch.
+    pub(crate) async fn review_untracked_folder(
+        self: &Arc<Self>,
+        workspace: &str,
+        session_id: Option<&str>,
+        folder: String,
+    ) -> Result<SessionReview, String> {
+        use crate::workspace_files::TreeOwner;
+        use opencode_storage::git_review::UntrackedFolder;
+
+        let plan = Plan::capture(
+            self,
+            "uncommitted",
+            None,
+            session_id,
+            false,
+            Some(workspace),
+        )
+        .await
+        .map_err(|_| FOLDER_CHANGED)?;
+        let runtime = plan.runtime.upgrade().ok_or(FOLDER_CHANGED)?;
+        let app = Arc::clone(self);
+        let owner = plan.clone();
+        #[cfg(test)]
+        let hook = self.inner.lock().await.review_read_hook.take();
+        let (review, pin) = tokio::task::spawn_blocking(move || {
+            let display = owner.runtime.upgrade()?;
+            let tree = TreeOwner::capture(&display)?;
+            let current = || {
+                let state = app.inner.blocking_lock();
+                owner.valid_display(&app, &state).is_ok()
+            };
+            let agent = owner
+                .runner
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .map(|runner| runner.config().permission_requester.clone());
+            let session = owner.target.map_or_else(Uuid::nil, |chat| chat.0);
+            owner.valid_source(&display).ok()?;
+            tree.with_access(&display, agent, None, current, |allowed, shell| {
+                let target =
+                    UntrackedFolder::open(&display.workspace_root, &folder, allowed).ok()?;
+                // WorkspaceDirectory uses conventional Windows drive and
+                // UNC roots. Storage keeps its verbatim paths private.
+                let pin = WorkspaceDirectory::open(&display.workspace_root.join(&folder)).ok()?;
+                let review = target
+                    .review(
+                        session,
+                        |path| allowed(path) && (path != "." || pin.is_current()),
+                        shell,
+                    )
+                    .ok()?;
+                #[cfg(test)]
+                if let Some(hook) = hook {
+                    hook();
+                }
+                target.is_direct().then_some((review, pin))
+            })
+        })
+        .await
+        .map_err(|_| FOLDER_CHANGED)?
+        .ok_or(FOLDER_CHANGED)?;
+        plan.valid_source(&runtime).map_err(|_| FOLDER_CHANGED)?;
+        if !pin.is_current() {
+            return Err(FOLDER_CHANGED.into());
+        }
+        plan.valid_display(self, &*self.inner.lock().await)
+            .map_err(|_| FOLDER_CHANGED)?;
+        Ok(review)
     }
 
     pub(crate) async fn prepare_review_export(

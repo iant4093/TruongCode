@@ -28,7 +28,7 @@ pub(super) fn run(wizard: &mut Wizard<'_>) -> io::Result<Option<Cli>> {
 // A caller can pipe stdout to another process without a controlling tty.
 // Measure the actual UI descriptor rather than assuming stdout is a tty.
 #[cfg(unix)]
-fn stderr_area() -> io::Result<Rect> {
+pub(in crate::cli) fn stderr_area() -> io::Result<Rect> {
     let mut size = libc::winsize {
         ws_row: 0,
         ws_col: 0,
@@ -44,7 +44,7 @@ fn stderr_area() -> io::Result<Rect> {
 }
 
 #[cfg(not(unix))]
-fn stderr_area() -> io::Result<Rect> {
+pub(in crate::cli) fn stderr_area() -> io::Result<Rect> {
     let (width, height) = crossterm::terminal::size()?;
     Ok(Rect::new(0, 0, width, height))
 }

@@ -5,7 +5,7 @@ use super::*;
 
 pub(super) type Policy<'a> = Option<&'a dyn Fn(&str) -> bool>;
 
-fn unavailable() -> SnapshotError {
+pub(super) fn unavailable() -> SnapshotError {
     SnapshotError::Other("Cannot verify the selected Git changes.".to_owned())
 }
 
@@ -45,7 +45,10 @@ pub fn review_git_changes_guarded(
     finish(result, policy)
 }
 
-fn finish(mut result: SessionReview, policy: Policy<'_>) -> Result<SessionReview, SnapshotError> {
+pub(super) fn finish(
+    mut result: SessionReview,
+    policy: Policy<'_>,
+) -> Result<SessionReview, SnapshotError> {
     root(policy)?;
     result.label = None;
     result.base = None;

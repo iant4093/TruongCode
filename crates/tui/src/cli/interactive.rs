@@ -11,8 +11,8 @@ use uuid::Uuid;
 
 use super::{
     display, latest_continuation, model, normalize_path, resolve_continued_session, runtime,
-    select_session, tui, CliError, CliMode, ConfigError, ConfigLoader, Continuation, Runtime,
-    SqliteRepository, TuiOptions,
+    select_session, tui, CliError, CliMode, ConfigError, ConfigLoader, Continuation, LaunchNotice,
+    Runtime, SqliteRepository, TuiOptions,
 };
 
 /// Options accepted by both the root command and the explicit TUI subcommand.
@@ -236,6 +236,7 @@ async fn launch_with_layout(
     // Resolve the explicit variant, continued chat or mode default once.
     // The same immutable snapshot owns both key setup and the live runtime.
     let loaded = ConfigLoader::new(paths).load()?;
+    let mut notices = Vec::new();
     let (id, variant) = if let Some(model) = &args.model {
         let (id, variant) = model::resolve(&loaded.catalog, model)?;
         (Some(id), variant)
@@ -245,7 +246,10 @@ async fn launch_with_layout(
             match loaded.resolve_model(&session.model_id) {
                 Ok(found) => id = Some(found.model.id.clone()),
                 Err(ConfigError::UnknownModel { .. } | ConfigError::UnknownProvider { .. }) => {
-                    eprintln!("warning: session `{}` was recorded with model `{}`, which is no longer in the model catalog; using the configured mode model instead", session.id, display::prose(&session.model_id));
+                    notices.push(LaunchNotice::Warning(format!(
+                        "The saved model {} is no longer available. Using the configured mode model.",
+                        display::label(&session.model_id)
+                    )));
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -268,12 +272,32 @@ async fn launch_with_layout(
         automatic: auto,
         prompt: args.prompt.is_some() && !review_draft,
     };
-    let Some(ready) = Box::pin(tui::onboarding::prepare(&loaded, id, launch)).await? else {
+    let Some(mut ready) = Box::pin(tui::onboarding::prepare(&loaded, id, launch)).await? else {
         return Ok(runtime::EXIT_CANCELLED);
     };
-    let mut runtime =
-        Runtime::build_loaded(runtime_options.with_model(ready.model), loaded).await?;
-    tui::app::report_mcp_outcomes(&runtime);
+    // Offer an unsent editor only on an ordinary new chat. Never queue
+    // keys for a saved chat, a setup form or an automatic launch prompt.
+    let compose = ready.terminal.is_none()
+        && args.prompt.is_none()
+        && args.agent.is_none()
+        && !args.resume
+        && args.session.is_none()
+        && !args.fork
+        && !options.mini_scrollback
+        && loaded.config.enabled_mcp_servers().next().is_some();
+    let building = Runtime::build_loaded(runtime_options.with_model(ready.model), loaded);
+    let mut startup = None;
+    let mut runtime = if compose {
+        let mut draft = tui::connect_draft::Draft::new(&options)?;
+        let pair = ready.terminal.insert(tui::terminal::enter_terminal()?);
+        let Some(runtime) = Box::pin(draft.wait(&mut pair.1, building)).await? else {
+            return Ok(draft.exit_code());
+        };
+        startup = Some(draft);
+        runtime
+    } else {
+        building.await?
+    };
     let selected = select_session(
         &runtime,
         existing,
@@ -281,6 +305,7 @@ async fn launch_with_layout(
         args.agent.as_deref(),
         args.fork,
         None,
+        |notice| notices.push(notice),
     );
     let (session, agent) = match selected {
         Ok(row) => row,
@@ -294,6 +319,7 @@ async fn launch_with_layout(
         agent.as_deref(),
         args.model.as_deref(),
         variant,
+        |notice| notices.push(notice),
     );
     let (guard, mut terminal) = match ready
         .terminal
@@ -328,6 +354,16 @@ async fn launch_with_layout(
         None
     };
     let mut host = tui::app::Host::open(runtime, options, session, agent)?;
+    for notice in notices {
+        use tui::state::NoticeKind;
+        match notice {
+            LaunchNotice::Warning(message) => host.launch_notice(NoticeKind::Warning, message),
+            LaunchNotice::Forked { .. } => host.launch_notice(
+                NoticeKind::Info,
+                "Fork created. This chat has its own history.",
+            ),
+        }
+    }
     if let Some((effort, config)) = variant_defaults {
         host.remember_launch_variant(effort, config);
     }
@@ -350,7 +386,7 @@ async fn launch_with_layout(
     } else if let Some(text) = args.prompt {
         Box::pin(host.submit_initial(&text)).await;
     }
-    let result = Box::pin(host.run(terminal)).await;
+    let result = Box::pin(host.run_after_connect(terminal, startup)).await;
     drop(guard);
     Ok(result?)
 }

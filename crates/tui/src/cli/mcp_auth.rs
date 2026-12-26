@@ -21,6 +21,8 @@
 //! when revocation is unavailable, rejected or times out. A newer sign-in
 //! survives. Output never contains tokens or client secrets.
 
+mod progress;
+
 use std::collections::BTreeMap;
 use std::io::{self, IsTerminal, Write};
 use std::sync::Arc;
@@ -262,11 +264,17 @@ pub async fn auth_command(args: McpAuthArgs) -> Result<i32, CliError> {
     )
     .with_protocol(server.protocol)
     .with_timeout(Duration::from_secs(args.timeout));
-    if args.no_browser {
+    // On a manual sign-in the URL must occupy a complete, stationary
+    // line. Only start the delayed progress line after the URL is printed.
+    let printed = args
+        .no_browser
+        .then(|| Arc::new(tokio::sync::Notify::new()));
+    if let Some(ready) = printed.clone() {
         let label = label.to_string();
         let opener: OAuthBrowserOpener = Arc::new(move |url: &str| {
             eprintln!("Open this URL in your browser to sign in to MCP server `{label}`:");
             eprintln!("{url}");
+            ready.notify_one();
             Ok(())
         });
         flow = flow.with_opener(opener);
@@ -276,13 +284,17 @@ pub async fn auth_command(args: McpAuthArgs) -> Result<i32, CliError> {
         "Starting OAuth sign-in for MCP server `{label}` (waiting up to {}s for the callback; Ctrl-C cancels)...",
         args.timeout
     );
-    let auth = tokio::select! {
-        result = flow.run() => result?,
-        Ok(()) = crate::runtime::interrupt::wait() => {
-            eprintln!("OAuth sign-in cancelled; no tokens were stored.");
-            return Ok(EXIT_CANCELLED);
+    let sign_in = async {
+        tokio::select! {
+            result = flow.run() => Some(result),
+            Ok(()) = crate::runtime::interrupt::wait() => None,
         }
     };
+    let Some(auth) = progress::during(sign_in, printed, interactive, &paths.data_dir).await else {
+        eprintln!("OAuth sign-in cancelled; no tokens were stored.");
+        return Ok(EXIT_CANCELLED);
+    };
+    let auth = auth?;
     verify_registration(&paths, server)?;
     store.write_server_if_current(name, previous.as_ref(), &auth)?;
     println!(

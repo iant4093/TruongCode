@@ -97,6 +97,27 @@ pub(crate) async fn review(
 }
 
 fn draw(frame: &mut Frame, state: &mut AppState) -> bool {
+    draw_with_hint(
+        frame,
+        state,
+        " Enter  Start chat   Alt+Enter  New line   Ctrl+C twice  Quit",
+    )
+}
+
+pub(super) fn draw_connecting(frame: &mut Frame, state: &mut AppState) {
+    draw_with_hint(
+        frame,
+        state,
+        " Connecting MCP · Type now, send when ready   Ctrl+C twice  Quit",
+    );
+}
+
+/// Loading has no submission path, even for a painted prompt.
+pub(super) fn edit_connecting(state: &mut AppState, event: Event) -> bool {
+    matches!(step(state, event, false, Instant::now()), Step::Quit)
+}
+
+fn draw_with_hint(frame: &mut Frame, state: &mut AppState, default_hint: &str) -> bool {
     let area = frame.area();
     if area.width < 32 || area.height < 6 {
         frame.render_widget(Paragraph::new("Resize to review the draft"), area);
@@ -110,10 +131,7 @@ fn draw(frame: &mut Frame, state: &mut AppState) -> bool {
         let (hint, style) = if state.leader_pending() {
             (" V  Fold paste   Esc  Cancel shortcut", theme.keycap())
         } else {
-            (
-                " Enter  Start chat   Alt+Enter  New line   Ctrl+C twice  Quit",
-                theme.muted_style(),
-            )
+            (default_hint, theme.muted_style())
         };
         let footer = Rect::new(area.x, area.bottom() - 1, area.width, 1);
         frame.render_widget(Clear, footer);
