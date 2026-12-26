@@ -1695,6 +1695,9 @@ async fn login_shortcut_help_matches_auth_login_options_without_loading_private_
             "--profile <PROFILE>",
             "--method <METHOD>",
             "api, api-key",
+            "api, api-key, env",
+            "offline",
+            "takes precedence",
         ] {
             assert!(arguments.contains(field), "absent from login help: {field}");
         }
@@ -1986,4 +1989,307 @@ async fn login_answers_never_upsert_or_target_ambiguous_private_or_stale_names()
         "Ambiguous saved name",
     )
     .await;
+}
+
+const ENV_PRESENT: &str = "An environment key is set. No provider request was made.";
+const ENV_ABSENT: &str = "error: No nonblank environment key is set for this provider.";
+const ENV_PROVIDER: &str = "error: Supply an exact, unique catalog provider ID with --method env.";
+const ENV_CATALOG: &str =
+    "error: The local model catalog or key variable is invalid or unavailable.";
+
+async fn offline_login(command: &mut TokioCommand, expected: &str) {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let open = child.stdin.take().unwrap();
+    let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+        .await
+        .expect("offline login must exit with the input writer held open")
+        .unwrap();
+    drop(open);
+    let success = expected == ENV_PRESENT;
+    assert_exit(&output, if success { 0 } else { 1 }, "offline login");
+    assert_no_secret(
+        &output,
+        &[
+            OPENAI_SECRET,
+            ENV_OPENAI_SECRET,
+            ENV_META_ALIAS_SECRET,
+            LEGACY_SECRET,
+            "HIDDEN",
+        ],
+        "offline login",
+    );
+    let answer = format!("{expected}\n");
+    if success {
+        assert_eq!(stdout_of(&output), answer);
+        assert!(output.stderr.is_empty());
+    } else {
+        assert!(output.stdout.is_empty());
+        assert_eq!(stderr_of(&output), answer);
+    }
+}
+
+#[tokio::test]
+async fn login_environment_is_offline_and_uses_no_input_or_persistent_roots() {
+    let env = TestEnv::new();
+    env.write_models();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let models = std::fs::read_to_string(&env.models_path)
+        .unwrap()
+        .replace("127.0.0.1:9", &listener.local_addr().unwrap().to_string());
+    std::fs::write(&env.models_path, &models).unwrap();
+    std::fs::write(env.workspace.join("opencode.toml"), "malformed HIDDEN [").unwrap();
+    let absent = env._root.path().join("no-settings");
+    for prefix in [&["login"][..], &["auth", "login"][..]] {
+        let mut command = env.command(
+            &[
+                prefix,
+                &["openai", "--method", "env", "--log-level", "debug"],
+            ]
+            .concat(),
+        );
+        for key in [
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "HOME",
+            "USERPROFILE",
+        ] {
+            command.env(key, &absent);
+        }
+        offline_login(
+            command.env("OPENAI_API_KEY", format!("  {ENV_OPENAI_SECRET}  ")),
+            ENV_PRESENT,
+        )
+        .await;
+        offline_login(command.env("OPENAI_API_KEY", "\t \n"), ENV_ABSENT).await;
+        offline_login(command.env_remove("OPENAI_API_KEY"), ENV_ABSENT).await;
+        assert!(!absent.exists());
+    }
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert_eq!(std::fs::read_to_string(env.models_path).unwrap(), models);
+    assert!(!env.data_home.join("opencode-rs").exists());
+    assert!(!env.state_home.join("opencode-rs").exists());
+}
+
+#[tokio::test]
+async fn login_environment_requires_one_exact_provider_and_never_uses_profile_answers_or_keys() {
+    let env = TestEnv::new();
+    env.write_models();
+    let store = AuthStore::new(env.auth_path());
+    store
+        .save_profile("openai", "HIDDEN", OPENAI_SECRET)
+        .unwrap();
+    let before = std::fs::read(env.auth_path()).unwrap();
+    let incompatible = "error: Omit --profile and --answer with --method env.";
+    for (args, expected) in [
+        (&["login", "--method", "env"][..], ENV_PROVIDER),
+        (
+            &["auth", "login", "--method", "env", "OpenAI"],
+            ENV_PROVIDER,
+        ),
+        (&["login", " openai", "--method", "env"], ENV_PROVIDER),
+        (&["login", "HIDDEN", "--method=env"], ENV_PROVIDER),
+        (
+            &[
+                "auth",
+                "login",
+                "openai",
+                "--method=env",
+                "--profile",
+                "HIDDEN",
+            ],
+            incompatible,
+        ),
+        (
+            &[
+                "login",
+                "openai",
+                "--answer=action=current",
+                "--method",
+                "env",
+            ],
+            incompatible,
+        ),
+        (
+            &[
+                "auth",
+                "login",
+                "openai",
+                "--method=env",
+                "--answer=region=HIDDEN",
+            ],
+            incompatible,
+        ),
+    ] {
+        offline_login(
+            env.command(args).env("OPENAI_API_KEY", ENV_OPENAI_SECRET),
+            expected,
+        )
+        .await;
+    }
+    let args = ["login", "openai", "--method=env"];
+    offline_login(&mut env.command(&args), ENV_ABSENT).await;
+    assert_eq!(std::fs::read(env.auth_path()).unwrap(), before);
+    std::fs::write(env.auth_path(), "HIDDEN [").unwrap();
+    env.write_global_config("HIDDEN [");
+    offline_login(
+        env.command(&args).env("OPENAI_API_KEY", ENV_OPENAI_SECRET),
+        ENV_PRESENT,
+    )
+    .await;
+    offline_login(&mut env.command(&args), ENV_ABSENT).await;
+    assert_eq!(
+        std::fs::read_to_string(env.auth_path()).unwrap(),
+        "HIDDEN ["
+    );
+    assert!(!env.state_home.join("opencode-rs").exists());
+    let models = std::fs::read_to_string(&env.models_path).unwrap();
+    std::fs::write(&env.models_path, format!("{models}\n[[providers]]\nid='openai'\nkind='openai_compat'\nbase_url='HIDDEN'\napi_key_env='HIDDEN'\n")).unwrap();
+    offline_login(
+        env.command(&args).env("OPENAI_API_KEY", ENV_OPENAI_SECRET),
+        ENV_PROVIDER,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn login_environment_obeys_only_the_effective_adapter_and_variable_aliases() {
+    let env = TestEnv::new();
+    let mut google = env.command(&["auth", "login", "google", "--method=env"]);
+    google
+        .env_remove("OPENCODE_RS_MODELS")
+        .env("GOOGLE_API_KEY", ENV_META_ALIAS_SECRET)
+        .env("GEMINI_API_KEY", " ");
+    offline_login(&mut google, ENV_PRESENT).await;
+    let mut meta = env.command(&["login", "meta", "--method=env"]);
+    meta.env_remove("OPENCODE_RS_MODELS")
+        .env("META_MODEL_API_KEY", ENV_META_ALIAS_SECRET)
+        .env_remove("TEST_GATEWAY_KEY");
+    offline_login(&mut meta, ENV_PRESENT).await;
+    assert!(!env.config_home.join("opencode-rs").exists());
+    env.write_models();
+    let models = std::fs::read_to_string(&env.models_path).unwrap();
+    let overlay = env.config_home.join("opencode-rs/models.toml");
+    std::fs::create_dir_all(overlay.parent().unwrap()).unwrap();
+    std::fs::write(&overlay, models.replace("META_API_KEY", "TEST_GATEWAY_KEY")).unwrap();
+    offline_login(&mut meta, ENV_ABSENT).await;
+    offline_login(meta.env("TEST_GATEWAY_KEY", ENV_OPENAI_SECRET), ENV_PRESENT).await;
+    std::fs::write(&overlay, models.replace("openai_compat", "anthropic")).unwrap();
+    offline_login(&mut meta, ENV_ABSENT).await;
+    offline_login(
+        meta.env("OPENCODE_RS_MODELS", &env.models_path),
+        ENV_PRESENT,
+    )
+    .await;
+    assert!(!env.data_home.join("opencode-rs").exists());
+    assert!(!env.state_home.join("opencode-rs").exists());
+}
+
+#[tokio::test]
+async fn login_environment_refuses_invalid_bindings_and_unsafe_catalog_input_without_echoing_it() {
+    let env = TestEnv::new();
+    env.write_models();
+    let text = std::fs::read_to_string(&env.models_path).unwrap();
+    let mut command = env.command(&["login", "openai", "--method", "env"]);
+    command.env("OPENAI_API_KEY", ENV_OPENAI_SECRET);
+    for value in ["", "1KEY", "HIDDEN NAME", "HIDDEN=KEY", "HIDDEN\\u0000KEY"] {
+        std::fs::write(&env.models_path, text.replace("OPENAI_API_KEY", value)).unwrap();
+        offline_login(&mut command, ENV_CATALOG).await;
+    }
+    std::fs::write(&env.models_path, "HIDDEN invalid [").unwrap();
+    offline_login(&mut command, ENV_CATALOG).await;
+    std::fs::create_dir_all(env.auth_path().parent().unwrap()).unwrap();
+    std::fs::write(env.auth_path(), &text).unwrap();
+    offline_login(
+        command.env("OPENCODE_RS_MODELS", env.auth_path()),
+        ENV_CATALOG,
+    )
+    .await;
+    assert_eq!(std::fs::read_to_string(env.auth_path()).unwrap(), text);
+    let alias = env._root.path().join("linked-models.toml");
+    std::fs::hard_link(env.auth_path(), &alias).unwrap();
+    offline_login(command.env("OPENCODE_RS_MODELS", alias), ENV_CATALOG).await;
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        offline_login(command.env("OPENCODE_RS_MODELS", "/dev/stdin"), ENV_CATALOG).await;
+        std::fs::write(&env.models_path, &text).unwrap();
+        offline_login(
+            command
+                .env("OPENCODE_RS_MODELS", &env.models_path)
+                .env("OPENAI_API_KEY", std::ffi::OsString::from_vec(vec![0x80])),
+            ENV_ABSENT,
+        )
+        .await;
+    }
+    assert!(!env.state_home.join("opencode-rs").exists());
+}
+
+#[tokio::test]
+async fn login_environment_handles_a_closed_consumer_and_keeps_api_saves_as_fallbacks() {
+    let env = TestEnv::new();
+    env.write_models();
+    for present in [true, false] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = env
+            .command(&["auth", "login", "openai", "--method=env"])
+            .env(
+                "OPENAI_API_KEY",
+                if present { ENV_OPENAI_SECRET } else { "" },
+            )
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+            .wait_with_output()
+            .await
+            .unwrap();
+        assert_exit(&output, if present { 0 } else { 1 }, "closed consumer");
+        assert_eq!(
+            stderr_of(&output).trim(),
+            if present { "" } else { ENV_ABSENT }
+        );
+    }
+    assert!(!env.auth_path().exists());
+    assert!(!env.state_home.join("opencode-rs").exists());
+    let vars = [("OPENAI_API_KEY", ENV_OPENAI_SECRET)];
+    let written = env
+        .run_cli(
+            &["login", "openai", "--method=api-key"],
+            Some(OPENAI_SECRET),
+            &vars,
+        )
+        .await;
+    assert_exit(&written, 0, "save fallback");
+    assert_no_secret(
+        &written,
+        &[OPENAI_SECRET, ENV_OPENAI_SECRET],
+        "save fallback",
+    );
+    assert!(written.stderr.is_empty());
+    assert_eq!(
+        load_auth_file(&env.auth_path()).unwrap().providers["openai"].api_key,
+        OPENAI_SECRET
+    );
+    for (bindings, expected) in [(&vars[..], "env"), (&[][..], "auth.toml")] {
+        let output = env
+            .run_cli(&["auth", "list", "--json"], None, bindings)
+            .await;
+        assert_exit(&output, 0, "stored fallback");
+        let payload: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(auth_row(&payload, "openai")["source"], expected);
+    }
 }

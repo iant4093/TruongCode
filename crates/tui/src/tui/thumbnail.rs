@@ -123,6 +123,16 @@ pub(super) fn decode_image(
     encoded: &str,
     detail: Option<blake3::Hash>,
 ) -> Option<Thumbnail> {
+    if encoded.len() > MAX_ENCODED {
+        return None;
+    }
+    let bytes = decode_base64(encoded).ok()?;
+    raster(mime, &bytes, detail)
+}
+
+/// Already authorized local bytes. A thumbnail is always bounded and
+/// animations contribute only their first frame.
+pub(super) fn raster(mime: &str, bytes: &[u8], detail: Option<blake3::Hash>) -> Option<Thumbnail> {
     let format = match mime {
         "image/png" => ImageFormat::Png,
         "image/jpeg" => ImageFormat::Jpeg,
@@ -130,15 +140,11 @@ pub(super) fn decode_image(
         "image/webp" => ImageFormat::WebP,
         _ => return None,
     };
-    if encoded.len() > MAX_ENCODED {
+    if bytes.len() > MAX_MESSAGE_IMAGE_BYTES || image_mime_for_bytes(bytes) != Some(mime) {
         return None;
     }
-    let bytes = decode_base64(encoded).ok()?;
-    if bytes.len() > MAX_MESSAGE_IMAGE_BYTES || image_mime_for_bytes(&bytes) != Some(mime) {
-        return None;
-    }
-    let animation = animation::identity(mime, &bytes);
-    let still = animation.is_none().then(|| blake3::hash(&bytes));
+    let animation = animation::identity(mime, bytes);
+    let still = animation.is_none().then(|| blake3::hash(bytes));
     if detail.is_some() && still != detail {
         return None;
     }

@@ -50,6 +50,7 @@ pub(crate) fn managed_location(runtime: &Runtime) -> bool {
 }
 
 mod office;
+pub(crate) mod review_image;
 pub use office::{OfficeBlock, OfficeKind, OfficePreview, OfficeSection};
 
 /// Maximum rows returned by a Quick Open query (backend clamp).

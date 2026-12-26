@@ -119,6 +119,44 @@ pub(super) fn mention_at(text: &str) -> Option<Uuid> {
     Uuid::parse_str(id).ok()
 }
 
+/// An assistant cannot create a destination by formatting part of a
+/// link, code span, filename or similarly shaped identifier. Only one
+/// literal in a short, unambiguous line of prose is eligible.
+pub(super) fn reply_mention(text: &str) -> Option<Uuid> {
+    if text.len() > 4096
+        || text.trim() != text
+        || text.starts_with("- ")
+        || text.split_once(". ").is_some_and(|(prefix, _)| {
+            !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_digit())
+        })
+        || text
+            .as_bytes()
+            .windows(4)
+            .any(|w| w.eq_ignore_ascii_case(b"www."))
+        || text
+            .as_bytes()
+            .windows(7)
+            .any(|w| w.eq_ignore_ascii_case(b"mailto:"))
+    {
+        return None;
+    }
+    let (before, _) = text.split_once(PREFIX)?;
+    let token = &text[before.len()..];
+    let id = mention_at(token)?;
+    let tail = token.get(MENTION_LEN..)?;
+    let after = tail.strip_prefix(['.', ',', ';', '?', '!']).unwrap_or(tail);
+    if id.is_nil()
+        || (!before.is_empty() && !before.ends_with(' '))
+        || (!after.is_empty() && !after.starts_with(' '))
+        || !before.chars().chain(after.chars()).all(|c| {
+            c.is_alphanumeric() || matches!(c, ' ' | '.' | ',' | ';' | '?' | '!' | ':' | '\'' | '-')
+        })
+    {
+        return None;
+    }
+    Some(id)
+}
+
 /// An open, idle, distinct primary chat. No title or transcript is held.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) struct Destination {
@@ -164,6 +202,7 @@ pub(super) struct Link {
     pub index: usize,
     pub message: Uuid,
     pub created: i64,
+    pub reply: bool,
     pub revision: Uuid,
     pub epoch: u64,
     pub screen: Option<ratatui::layout::Size>,

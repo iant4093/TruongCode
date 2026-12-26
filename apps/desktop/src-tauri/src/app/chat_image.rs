@@ -69,7 +69,15 @@ fn checked_image(media_type: &str, data: &str, cap: usize) -> Option<(Vec<u8>, &
         return None;
     }
     let bytes = decode_base64(data).ok()?;
-    if bytes.len() > cap || image_mime_for_bytes(&bytes)? != media_type {
+    if bytes.len() > cap {
+        return None;
+    }
+    let extension = checked_raster(media_type, &bytes)?;
+    Some((bytes, extension))
+}
+
+pub(super) fn checked_raster(media_type: &str, bytes: &[u8]) -> Option<&'static str> {
+    if image_mime_for_bytes(bytes)? != media_type {
         return None;
     }
     let (format, extension) = match media_type {
@@ -83,7 +91,7 @@ fn checked_image(media_type: &str, data: &str, cap: usize) -> Option<(Vec<u8>, &
     limits.max_image_width = Some(MAX_SIDE);
     limits.max_image_height = Some(MAX_SIDE);
     limits.max_alloc = Some(MAX_ALLOC);
-    let mut reader = ImageReader::with_format(Cursor::new(bytes.as_slice()), format);
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     reader.limits(limits);
     let decoder = reader.into_decoder().ok()?;
     let (w, h) = decoder.dimensions();
@@ -97,7 +105,7 @@ fn checked_image(media_type: &str, data: &str, cap: usize) -> Option<(Vec<u8>, &
         return None;
     }
     DynamicImage::from_decoder(decoder).ok()?;
-    Some((bytes, extension))
+    Some(extension)
 }
 
 impl AppRuntime {

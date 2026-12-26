@@ -1,6 +1,7 @@
 //! A Git review never carries raw patch text, branch names or command
 //! output back to the terminal. Reuse the live viewer’s strict hunk parser.
 use super::{hunk, safe_path, sensitive_line, File, Menu, ProtectedValues, BYTES, LINES, SECTIONS};
+use crate::tui::state::diff::image::Raster;
 use opencode_core::secret_redaction::Redactor;
 use opencode_storage::review::{ReviewFile, ReviewFileStatus, SessionReview};
 
@@ -48,6 +49,7 @@ impl GitChanges {
         review: SessionReview,
         protected: &ProtectedValues,
         redactor: &Redactor,
+        raster: impl Fn(&ReviewFile) -> Option<Raster>,
     ) -> Self {
         let mut result = Self {
             changes: Vec::new(),
@@ -58,6 +60,31 @@ impl GitChanges {
         let mut lines = LINES;
         for item in review.files {
             if item.binary || item.truncated {
+                if !item.truncated && !review.totals.truncated && result.changes.len() < SECTIONS {
+                    if let Some(raster) = raster(&item) {
+                        result.changes.push(Change {
+                            file: File {
+                                path: item.path,
+                                operation: if item.status == ReviewFileStatus::Added {
+                                    "created"
+                                } else {
+                                    "modified"
+                                },
+                                source: "Git",
+                                reviewed: false,
+                                raster: Some(raster),
+                                added: 0,
+                                removed: 0,
+                                hidden: 0,
+                                longest: 0,
+                                rows: Vec::new(),
+                                pairs: Vec::new(),
+                            },
+                            old: None,
+                        });
+                        continue;
+                    }
+                }
                 result.omitted += 1;
                 continue;
             }
@@ -87,12 +114,20 @@ impl GitChanges {
         protected: &ProtectedValues,
         redactor: &Redactor,
         allowed: impl Fn(&str) -> bool,
+        current: impl Fn(&str, Raster) -> bool,
     ) {
         menu.loading = None;
         menu.limited = self.limited;
         menu.omitted = self.omitted;
         for Change { mut file, old } in self.changes {
             if !allowed(&file.path) || !old.as_deref().is_none_or(&allowed) {
+                continue;
+            }
+            if file
+                .raster
+                .is_some_and(|image| self.limited || !current(&file.path, image))
+            {
+                menu.omitted += 1;
                 continue;
             }
             // Stored credentials may have changed during the read.
@@ -201,6 +236,7 @@ fn parse_file(item: &ReviewFile, protected: &ProtectedValues) -> Option<File> {
         operation,
         source: "Git",
         reviewed: false,
+        raster: None,
         added: 0,
         removed: 0,
         hidden: 0,

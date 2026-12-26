@@ -27,6 +27,18 @@ use super::{
 
 const CAPACITY: usize = 80;
 
+// The local channel gets a passive readout, never the full rail override.
+// The latter is an explicit action that also changes pointer availability.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum StartupBar {
+    #[default]
+    Pending,
+    Off,
+    Local {
+        shown: bool,
+    },
+}
+
 #[derive(Debug)]
 struct Entry {
     sequence: u64,
@@ -37,6 +49,7 @@ struct Entry {
 #[derive(Debug, Default)]
 pub(super) struct Monitor {
     pub(super) panel: bool,
+    bar: StartupBar,
     pub(super) startup_started: Option<Instant>,
     pub(super) startup_elapsed: Option<Duration>,
     frames: u64,
@@ -54,11 +67,62 @@ pub(super) struct Monitor {
 }
 
 impl Monitor {
+    /// The interactive terminal supplies the inherited value once. Neither
+    /// configuration reloads nor opening a chat can re-enable a hidden bar.
+    pub(super) fn startup_bar(&mut self, channel: Option<&std::ffi::OsStr>) {
+        if self.bar == StartupBar::Pending {
+            self.bar = if !self.panel && channel == Some(std::ffi::OsStr::new("local")) {
+                StartupBar::Local { shown: false }
+            } else {
+                StartupBar::Off
+            };
+        }
+    }
+
+    fn toggle_panel(&mut self) {
+        // Only a visible automatic badge can be dismissed. On a narrow
+        // screen the first manual request must still open the full panel.
+        self.panel = !self.panel && !matches!(self.bar, StartupBar::Local { shown: true });
+        self.bar = StartupBar::Off;
+    }
+
+    pub(super) fn mark_local_bar(&mut self, visible: bool) {
+        if let StartupBar::Local { shown } = &mut self.bar {
+            *shown = visible;
+        }
+    }
+
+    pub(super) fn local_bar(&self) -> bool {
+        !self.panel && matches!(self.bar, StartupBar::Local { .. })
+    }
+
+    pub(super) fn local_label(&self, available: usize) -> Option<String> {
+        if !self.local_bar() || available < 8 {
+            return None;
+        }
+        // No placeholders or extra redraws while awaiting the first paint.
+        let mut label = if available >= 11 {
+            "  DEBUG UI"
+        } else {
+            "  DEBUG"
+        }
+        .to_owned();
+        if let Some(elapsed) = self.paint {
+            let sample = format!(" {}ms", elapsed.as_millis());
+            if label.len() + sample.len() < available {
+                label.push_str(&sample);
+            }
+        }
+        Some(label)
+    }
+
     pub(super) fn reset_session(&mut self) {
         *self = Self {
             panel: self.panel,
+            bar: self.bar,
             ..Self::default()
         };
+        self.mark_local_bar(false);
     }
 
     pub(super) fn painted(&mut self, elapsed: Duration) {
@@ -379,7 +443,7 @@ impl AppState {
             self.composer.clear();
         }
         if panel {
-            self.debug.panel = !self.debug.panel;
+            self.debug.toggle_panel();
             self.refresh_completion_overlay();
         } else {
             self.overlay = Overlay::Debug(Box::new(View {
@@ -476,7 +540,7 @@ impl AppState {
                 view.console = !view.console;
                 view.layout = Layout::default();
             }
-            KeyCode::Char('p') if pressed => self.debug.panel = !self.debug.panel,
+            KeyCode::Char('p') if pressed => self.debug.toggle_panel(),
             KeyCode::Delete if view.console && pressed => {
                 self.debug.history.clear();
                 view.layout = Layout::default();

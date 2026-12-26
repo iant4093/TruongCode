@@ -23054,6 +23054,104 @@ html[data-resolved-scheme='light'] .files-row.is-open .files-row-icon {
   font-size: 11.5px;
 }
 
+.dock-panel.review-turn {
+  overflow-y: auto;
+  font-size: 11.5px;
+}
+
+.review-turn .review-expand-action { margin-left: auto; }
+
+.review-turn-controls {
+  flex: none;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.review-turn-progress,
+.review-turn-progress label,
+.review-turn-picker,
+.review-turn-path {
+  display: flex;
+  gap: 6px;
+  min-width: 0;
+  align-items: center;
+}
+
+.review-turn-progress,
+.review-turn-path {
+  flex-wrap: wrap;
+  justify-content: space-between;
+}
+
+.review-turn-progress input { margin: 0; }
+/* WebKit otherwise includes the full option text in the dock scroll width. */
+.review-turn-picker .review-base-select { flex: 1 1 0; width: 0; max-width: 100%; overflow: hidden; }
+.review-turn-picker .icon-button { flex: none; width: 24px; height: 24px; }
+.review-turn-path { overflow-wrap: anywhere; margin-bottom: 8px; }
+.review-turn-path .mono { user-select: text; }
+
+.review-turn-body {
+  flex: 1;
+  min-height: min(160px, 34vh);
+  min-width: 0;
+  overflow: auto;
+  padding: 10px 12px;
+  user-select: text;
+}
+
+.review-turn-body:focus-visible {
+  outline: 1px solid var(--border-strong);
+  outline-offset: -1px;
+}
+
+.review-image {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  padding: 14px;
+  font-size: 12px;
+}
+
+.review-image > div,
+.review-image-thumbnail > span {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.review-image > div { justify-content: space-between; }
+.review-image > div > span { overflow-wrap: anywhere; }
+.review-image > div .button { min-height: 28px; padding: 4px 10px; font-size: 12px; }
+
+.review-image-thumbnail {
+  display: grid;
+  place-items: center;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  padding: 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: zoom-in;
+}
+
+.review-image-thumbnail:is(:hover, :focus-visible) {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.review-image-thumbnail img {
+  max-width: 100%;
+  max-height: min(48vh, 480px);
+  object-fit: contain;
+  pointer-events: none;
+}
+
 .review-state {
   display: flex;
   align-items: flex-start;

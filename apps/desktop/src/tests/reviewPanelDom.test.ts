@@ -20,12 +20,14 @@ import { ReviewPanel, type ReviewPanelProps } from '../components/ReviewPanel';
 import type { ReviewFile, SessionReview } from '../contract';
 import { effectiveKeymap } from '../lib/keymap';
 import { normalizeQuoteDetail, type QuoteDraft } from '../lib/messageQuotes';
+import { stateFromSnapshot } from '../lib/workbench';
+import { assistantMessage, snapshot, toolCallPart, toolMessage, toolResultPart, userMessage } from './fixtures';
 
 vi.mock('../contract', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../contract')>();
-  return { ...actual, reviewSession: vi.fn(), reviewChanges: vi.fn() };
+  return { ...actual, reviewSession: vi.fn(), reviewChanges: vi.fn(), readReviewImage: vi.fn() };
 });
-import { reviewChanges } from '../contract';
+import { readReviewImage, reviewChanges } from '../contract';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -937,7 +939,7 @@ function gitReview(overrides: Partial<SessionReview> = {}): SessionReview {
   };
 }
 
-function sourceTab(source: 'session' | 'uncommitted' | 'branch'): HTMLButtonElement {
+function sourceTab(source: 'session' | 'uncommitted' | 'branch' | 'turn'): HTMLButtonElement {
   const node = container.querySelector<HTMLButtonElement>(`[data-review-source="${source}"]`);
   if (node === null) throw new Error(`Missing review source tab ${source}`);
   return node;
@@ -965,7 +967,124 @@ function clickRetry(): void {
   act(() => retry.click());
 }
 
+describe('ReviewPanel — last turn', () => {
+  const workspace = '/work/app';
+  function data(suffix = 'latest') {
+    const turn = userMessage('aaaa0000-1111-4111-8111-111111111111', 'update');
+    const message_id = 'bbbb0000-1111-4111-8111-111111111111';
+    const result_id = 'cccc0000-1111-4111-8111-111111111111';
+    const call_id = 'operation';
+    const name = 'apply_patch';
+    const diff = ['one.txt', 'two.txt'].map(file =>
+      '--- a/' + file + '\n+++ b/' + file + '\n@@ -1 +1 @@\n-old\n+' + file + ' ' + suffix + '\n').join('');
+    return stateFromSnapshot(snapshot({ messages: [
+      turn, assistantMessage(message_id, [toolCallPart(call_id, name, { path: 'ignore.txt' })]),
+      { ...toolMessage(result_id, [toolResultPart(call_id, name, 'do not display')]),
+        tool_changes: [{ name, call_id, message_id, result_id, diff }] },
+    ] })).turns;
+  }
+  const last = () => container.querySelector('.review-turn');
+  const check = () => container.querySelector<HTMLInputElement>('[aria-label="Mark file reviewed"]')!;
+
+  beforeEach(async () => {
+    vi.stubGlobal('__TAURI_INTERNALS__', {});
+    await renderPanel({ lastTurns: data(), workspacePath: workspace, sessionCreatedAt: 17,
+      commentProject: { workspace, owner: {}, current: () => true } });
+    act(() => sourceTab('turn').click());
+    await settle();
+  });
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it('shows only the selected approved operation and returns directly to a chosen live source', async () => {
+    expect(last()?.textContent).toContain('one.txt latest');
+    expect(last()?.textContent).not.toContain('two.txt latest');
+    expect(last()?.textContent).not.toContain('ignore.txt');
+    expect(last()?.textContent).not.toContain('do not display');
+    expect(last()?.querySelector('[data-review-diff], [data-review-comment-ui], [data-testid="review-quote-action"]')).toBeNull();
+    act(() => check().click());
+    act(() => action('Next file').click());
+    expect(check().checked).toBe(false);
+    expect(last()?.textContent).toContain('two.txt latest');
+    expect(last()?.textContent).toContain('1 of 2 reviewed');
+    act(() => action('Previous file').click());
+    expect(check().checked).toBe(true);
+    expect(reviewChanges).toHaveBeenCalledTimes(1);
+    act(() => sourceTab('uncommitted').click());
+    await settle();
+    expect(reviewChanges).toHaveBeenCalledTimes(2);
+    expect(reviewChanges).toHaveBeenLastCalledWith('uncommitted', null, SESSION_ID, false, undefined, workspace);
+    expect(last()).toBeNull();
+    expect(document.activeElement).toBe(sourceTab('uncommitted'));
+  });
+
+  it('preserves known Git source restrictions across a visit to Last turn', async () => {
+    vi.mocked(reviewChanges).mockResolvedValue({ ...REVIEW, is_git: false });
+    act(() => sourceTab('session').click());
+    await settle();
+    expect(sourceTab('uncommitted').disabled).toBe(true);
+    act(() => sourceTab('turn').click());
+    await settle();
+    expect(sourceTab('branch').disabled).toBe(true);
+    expect(sourceTab('uncommitted').disabled).toBe(true);
+    expect(last()?.textContent).toContain('one.txt latest');
+    expect(reviewChanges).toHaveBeenCalledTimes(2);
+  });
+
+  it('retires marks and content on replacement, hidden edits and switched owners without a workspace read', async () => {
+    act(() => check().click());
+    await rerender({ lastTurns: data('replacement'), refreshKey: 2 });
+    expect(last()?.textContent).toContain('one.txt replacement');
+    expect(last()?.textContent).not.toContain('one.txt latest');
+    expect(check().checked).toBe(false);
+    act(() => check().click());
+    await rerender({ lastTurns: undefined });
+    expect(last()?.querySelector('.diff-view')).toBeNull();
+    expect(sourceTab('turn').disabled).toBe(true);
+    await rerender({ lastTurns: data() });
+    expect(check().checked).toBe(false);
+    await rerender({ sessionId: '44444444-1111-4111-8111-111111111111' });
+    expect(last()?.querySelector('.diff-view')).toBeNull();
+    expect(reviewChanges).toHaveBeenCalledTimes(1);
+    expect(readReviewImage).not.toHaveBeenCalled();
+  });
+});
+
 describe('ReviewPanel — review sources (T68)', () => {
+  it('offers explicit current image loading only for a live working tree review and ignores synthetic clicks', async () => {
+    const workspace = '/work/app';
+    vi.stubGlobal('__TAURI_INTERNALS__', {});
+    try {
+      vi.mocked(reviewChanges).mockImplementation(async (source = 'session', _base, _id, whitespace = false) =>
+        gitReview({
+          source, review_ticket: '22222222-2222-4222-8222-222222222222', ignore_whitespace: whitespace,
+          files: [{ ...reviewFile('asset.png', 'added', '', 0, 0), binary: true }],
+        }));
+      await renderPanel({
+        workspacePath: workspace, sessionCreatedAt: 17,
+        commentProject: { workspace, owner: {}, current: () => true }, imageCurrent: () => true,
+      });
+      const button = () => container.querySelector<HTMLButtonElement>('.review-image button');
+      expect(button()).toBeNull();
+      act(() => sourceTab('uncommitted').click());
+      await settle();
+      expect(button()?.textContent).toBe('Load current image');
+      act(() => button()!.click());
+      await settle();
+      expect(readReviewImage).not.toHaveBeenCalled();
+      await rerender({ imageCurrent: undefined });
+      expect(button()).toBeNull();
+      expect(container.textContent).toContain('Current image preview unavailable');
+      await rerender({ imageCurrent: () => true });
+      expect(button()?.textContent).toBe('Load current image');
+      act(() => container.querySelector<HTMLInputElement>('[data-testid="review-ignore-whitespace"]')!.click());
+      await settle();
+      expect(button()).toBeNull();
+      expect(readReviewImage).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('defaults to Session, switches to Uncommitted and Branch, and refreshes the selected source', async () => {
     vi.mocked(reviewChanges).mockImplementation((source = 'session', base = null) => {
       if (source === 'uncommitted') return Promise.resolve(gitReview());

@@ -4,11 +4,11 @@ use super::{
 };
 use crate::tui::state::diff::Menu;
 
-fn panel(host: &Host) -> &Menu {
+pub(super) fn panel(host: &Host) -> &Menu {
     host.state.displayed_diff().expect("current Git review")
 }
 
-async fn response(host: &mut Host) -> Background {
+pub(super) async fn response(host: &mut Host) -> Background {
     let message = tokio::time::timeout(Duration::from_secs(20), host.bg_rx.recv())
         .await
         .unwrap()
@@ -17,7 +17,7 @@ async fn response(host: &mut Host) -> Background {
     message
 }
 
-async fn open(host: &mut Host, command: &str) {
+pub(super) async fn open(host: &mut Host, command: &str) {
     submit_draft(host, command).await;
     assert!(fork_picker::draw(host, 110, 30).contains("Reading Git changes"));
     let message = response(host).await;

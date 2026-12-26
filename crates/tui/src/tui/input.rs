@@ -2522,6 +2522,9 @@ impl AppState {
             return self.handoff_key(key);
         }
         if matches!(self.overlay, Overlay::Diff(_)) {
+            if let Some(effects) = self.diff_image_key(key) {
+                return effects;
+            }
             if let Some(effects) = self.git_review_key(key) {
                 return effects;
             }

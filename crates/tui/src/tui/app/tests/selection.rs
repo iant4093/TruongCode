@@ -827,6 +827,328 @@ fn focused_session(host: &Host, target: Uuid) -> bool {
     matches!(&host.state.overlay,Overlay::Tabs{closed:false,matches,selected,..} if matches.get(*selected)==Some(&target))
 }
 
+async fn linked_reply_fixture(
+    provider: &MockAnthropic,
+    mini: bool,
+    reply: impl FnOnce(Uuid) -> String,
+) -> (TuiFixture, Host, Uuid, Message) {
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let target = host.session_id;
+    host.rename_session(target, "Mention target".into());
+    host.runtime
+        .repository
+        .append_message(&Message::text(
+            target,
+            Role::Assistant,
+            "UNOPENED_BODY",
+            opencode_core::now_millis(),
+        ))
+        .unwrap();
+    host.new_session();
+    assert_ne!(host.session_id, target);
+    host.state.mini_replay = mini.then_some(10);
+    let text = reply(target);
+    provider.queue(text_sse(&text));
+    submit_draft(&mut host, "Which open chat should I review?").await;
+    let outcome = next_turn(&mut host).await;
+    assert_eq!(outcome.reason, TurnStopReason::Completed);
+    let last = host
+        .runtime
+        .repository
+        .load_messages(host.session_id)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(outcome.final_message_id, Some(last.id));
+    assert!(
+        matches!(last.parts.as_slice(),[MessagePart::Text{text:answer},MessagePart::StepMeta{..}] if answer==&text)
+    );
+    host.state.composer.set_text("unsent reply draft");
+    (fixture, host, target, last)
+}
+
+#[tokio::test]
+async fn reply_session_link_opens_only_a_review_and_requires_a_fresh_enter() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let (_f, mut host, target, _) = linked_reply_fixture(&provider, mini, |id| {
+            format!("Review @session:{id}, please.")
+        })
+        .await;
+        let source = host.session_id;
+        let saved = host.runtime.repository.load_messages(source).unwrap();
+        prompt_click(&mut host, "@session:").await;
+        assert!(
+            focused_session(&host, target),
+            "expected the exact open tab for review"
+        );
+        assert_eq!(host.session_id, source);
+        assert_eq!(host.state.composer.text(), "unsent reply draft");
+        assert!(host.awaiting_confirmation_frame());
+        let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(host.handle_terminal_event(enter.clone()).await);
+        assert_eq!(host.session_id, source);
+        let frame = fork_picker::draw(&mut host, 105, 24);
+        assert!(frame.contains("Mention target") && frame.contains("Enter opens mentioned chat"));
+        assert!(!frame.contains("UNOPENED_BODY"));
+        assert!(host.handle_terminal_event(enter).await);
+        assert_eq!(host.session_id, target);
+        assert!(fork_picker::draw(&mut host, 105, 24).contains("UNOPENED_BODY"));
+        host.tab_action(target, crate::tui::state::TabAction::Select(source))
+            .await;
+        assert_eq!(host.state.composer.text(), "unsent reply draft");
+        assert_eq!(
+            host.runtime.repository.load_messages(source).unwrap(),
+            saved
+        );
+    }
+    assert_eq!(provider.turn_requests().len(), 2);
+    provider.shutdown();
+}
+
+#[test]
+fn reply_reference_requires_one_complete_unformatted_literal() {
+    use crate::tui::tabs::reply_mention;
+    let id = Uuid::new_v4();
+    let token = format!("@session:{id}");
+    for text in [
+        &token,
+        &format!("東京 {token}."),
+        &format!("For context: {token}, please."),
+    ] {
+        assert_eq!(reply_mention(text), Some(id));
+    }
+    for text in [
+        format!("{token} {token}"),
+        format!("{} {token}", "x".repeat(4096)),
+        format!("`{token}`"),
+        format!("[{token}](https://example.invalid)"),
+        format!("file/{token}"),
+        format!("mailto:{token}"),
+        format!("X{token}"),
+        format!("{token}a"),
+        format!("{token}/foo"),
+        format!("{token}\u{202e}"),
+        format!(" {token}"),
+        format!("review\n{token}"),
+        format!("1. {token}"),
+        format!("- {token}"),
+        format!("www.example.invalid {token}"),
+        format!("@session:{}", Uuid::nil()),
+        id.to_string(),
+        token[0..44].to_owned(),
+    ] {
+        assert_eq!(reply_mention(&text), None);
+    }
+}
+
+#[tokio::test]
+async fn reply_session_link_rejects_stale_owners_hidden_or_modified_responses_and_replay() {
+    let provider = MockAnthropic::start().await;
+    for case in [
+        "protected",
+        "archive",
+        "policy",
+        "owner",
+        "closed",
+        "edited",
+        "media",
+        "append",
+        "replay",
+        "no stamp",
+        "error",
+        "streaming",
+        "interrupted",
+        "duplicate",
+        "stale time",
+        "epoch",
+        "late archive",
+        "late edited",
+        "late policy",
+        "late protected",
+    ] {
+        let (fixture, mut host, target, mut answer) = linked_reply_fixture(&provider, true, |id| {
+            format!("linkedchatprose @session:{id}")
+        })
+        .await;
+        let source = host.session_id;
+        let repo = host.runtime.repository.clone();
+        assert_eq!(
+            host.state.completed_reply,
+            Some((answer.id, answer.created_at))
+        );
+        let late = case.starts_with("late ");
+        if late {
+            prompt_click(&mut host, "@session:").await;
+            assert!(focused_session(&host, target));
+            assert!(fork_picker::draw(&mut host, 105, 24).contains("Enter opens mentioned chat"));
+        }
+        match case.strip_prefix("late ").unwrap_or(case) {
+            "protected" => {
+                host.secret_store
+                    .set(
+                        &host.runtime.workspace_root,
+                        "EXTRA_API_KEY",
+                        "linkedchatprose",
+                        EnvSecretScope::Project,
+                    )
+                    .unwrap();
+            }
+            "archive" => {
+                repo.set_session_archived(target, true).unwrap();
+            }
+            "owner" => {
+                repo.set_session_archived(source, true).unwrap();
+            }
+            "policy" => fixture.write_global_config(&format!(
+                "[permissions.read]\n'history://{target}'='deny'\n"
+            )),
+            "closed" => host.state.tabs.open.retain(|tab| tab.id != target),
+            "edited" => {
+                answer.parts[0] = MessagePart::text("different");
+                repo.save_message(&answer).unwrap();
+            }
+            "media" => {
+                answer
+                    .parts
+                    .push(MessagePart::image("image/png", "opaque", None));
+                repo.save_message(&answer).unwrap();
+            }
+            "append" => {
+                repo.append_message(&Message::text(
+                    source,
+                    Role::User,
+                    "later",
+                    answer.created_at,
+                ))
+                .unwrap();
+            }
+            "replay" => {
+                let owner = repo.get_session(source).unwrap().unwrap();
+                host.state
+                    .begin_session(&owner, &repo.load_messages(source).unwrap());
+                assert!(host.state.completed_reply.is_none());
+                host.state.composer.set_text("unsent reply draft");
+            }
+            "no stamp" => host.state.completed_reply = None,
+            "stale time" => host.state.completed_reply = Some((answer.id, answer.created_at + 1)),
+            "error" => host.state.last_exit_code = 1,
+            "streaming" => host.state.stream_assistant = Some(answer.id),
+            "interrupted" => host.state.last_stop = Some(TurnStopReason::Cancelled),
+            "duplicate" => {
+                let row=host.state.transcript.iter().find(|entry| matches!(entry, TranscriptEntry::Assistant {message_id,..} if *message_id==answer.id)).unwrap().clone();
+                host.state.transcript.push(row);
+            }
+            "epoch" => {
+                let point = at(&paint(&mut host, 98), "@session:");
+                event(&mut host, mouse(Down(Left), point)).await;
+                paint(&mut host, 98);
+                host.state.transcript_epoch += 1;
+                event(&mut host, mouse(Up(Left), point)).await;
+            }
+            _ => unreachable!(),
+        }
+        if late {
+            // State-only dispatch cannot release this host-owned guard.
+            assert!(host.state.accept_overlay_selection().is_empty());
+            assert!(
+                host.handle_terminal_event(Event::Key(KeyEvent::new(
+                    KeyCode::Enter,
+                    KeyModifiers::NONE
+                )))
+                .await
+            );
+            assert!(host.state.clipboard_barrier, "{case}");
+        } else if case != "epoch" {
+            let point = at(&paint(&mut host, 98), "@session:");
+            assert!(event(&mut host, mouse(Down(Left), point)).await.is_none());
+            paint(&mut host, 98);
+            assert!(event(&mut host, mouse(Up(Left), point)).await.is_none());
+        }
+        assert!(
+            host.state.overlay.is_none() && host.state.tab_link.is_none(),
+            "{case}"
+        );
+        assert_eq!(host.session_id, source, "{case}");
+        assert_eq!(host.state.composer.text(), "unsent reply draft", "{case}");
+    }
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn reply_session_link_preserves_drag_and_checks_all_wrapped_cells() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let (_fixture, mut host, target, _) =
+            linked_reply_fixture(&provider, mini, |id| format!("東京 @session:{id}, please."))
+                .await;
+        host.state.view.copy_on_select = true;
+        let frame = paint(&mut host, 98);
+        let start = at(&frame, "@session:");
+        let end = (start.0 + 7, start.1);
+        drag(&mut host, 98, start, end).await;
+        assert_eq!(
+            event(&mut host, mouse(Up(Left), end)).await.as_deref(),
+            Some("@session")
+        );
+        assert!(host.state.overlay.is_none() && host.state.tab_link.is_none());
+        let frame = paint(&mut host, 35);
+        let start = at(&frame, "@session:");
+        let end = at(&frame, &target.to_string()[30..]);
+        assert!(end.1 > start.1);
+        assert!(event(&mut host, mouse(Down(Left), end)).await.is_none());
+        paint(&mut host, 35);
+        assert!(event(&mut host, mouse(Up(Left), end)).await.is_none());
+        assert!(focused_session(&host, target));
+    }
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn reply_session_link_needs_the_entire_wrapped_id_in_the_viewport() {
+    let provider = MockAnthropic::start().await;
+    for hide_start in [false, true] {
+        let (_fixture, mut host, target, _) = linked_reply_fixture(&provider, true, |id| {
+            if hide_start {
+                format!("@session:{id} {}end", "after ".repeat(175))
+            } else {
+                format!("{}@session:{id}", "before ".repeat(175))
+            }
+        })
+        .await;
+        let id = target.to_string();
+        let (visible, hidden) = if hide_start {
+            (&id[30..], "@session:")
+        } else {
+            ("@session:", &id[30..])
+        };
+        assert!(host.state.completed_reply.is_some());
+        let mut clicked = false;
+        for _ in 0..80 {
+            host.state.scroll_up(1);
+            let frame = paint(&mut host, 35);
+            let Some(point) = locate(&frame, visible) else {
+                continue;
+            };
+            if locate(&frame, hidden).is_some() {
+                continue;
+            }
+            assert!(event(&mut host, mouse(Down(Left), point)).await.is_none());
+            paint(&mut host, 35);
+            assert!(event(&mut host, mouse(Up(Left), point)).await.is_none());
+            assert!(host.state.overlay.is_none() && host.state.tab_link.is_none());
+            clicked = true;
+            break;
+        }
+        assert!(
+            clicked,
+            "missing clipped reference for hide_start={hide_start}"
+        );
+    }
+    provider.shutdown();
+}
+
 #[tokio::test]
 async fn prompt_session_link_focuses_the_distinct_open_target_without_reading_or_switching() {
     let provider = MockAnthropic::start().await;

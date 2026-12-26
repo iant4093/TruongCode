@@ -22635,6 +22635,7 @@ export function App() {
   // and the dock itself. The lower Inspector shares the primary panel's owner.
   const filesDockActive = dockTabOpen(state.workspaceDock, 'files');
   const reviewDockActive = dockTabOpen(state.workspaceDock, 'review');
+  const reviewProject = reviewDockActive ? commentProject('review') : undefined;
   const browserDockActive = dockTabOpen(state.workspaceDock, 'browser');
   const inspectorDockActive = inspectorVisible(state.workspaceDock);
   const panelScope = workspacePanelOwner(state);
@@ -24626,7 +24627,17 @@ export function App() {
 
         <ReviewPanel
           key={dockScope && 'review-' + dockScope}
-          commentProject={reviewDockActive ? commentProject('review') : undefined}
+          commentProject={reviewProject}
+          lastTurns={reviewProject && primaryTranscript && fileNavigation.currentTurn &&
+            transcriptDetail.timelineEdits !== 'hidden' && !state.reviewFile && !board.busy && !board.cancelling &&
+            !state.pendingDelete && !selectionTransition(state) && workbenchInputAvailable(state)
+              ? board.turns : undefined}
+          imageCurrent={reviewProject && !board.busy && !board.cancelling && !state.reviewFile &&
+            !state.pendingDelete && workbenchInputAvailable(state) ? () => {
+              const cur = ref.current;
+              return !cur.board.busy && !cur.board.cancelling && !cur.pendingDelete &&
+                !cur.reviewFile && canUseWorkbenchOverlay() && reviewProject.current();
+            } : undefined}
           open={reviewDockActive}
           fileMemory={reviewFiles}
           draftMemory={reviewDrafts}

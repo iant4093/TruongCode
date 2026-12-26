@@ -18,7 +18,7 @@ use crate::{
                 Menu, Review, Source,
             },
         },
-        state::{CopyTarget, Overlay, TabAction},
+        state::{CopyTarget, Overlay, TabAction, TranscriptEntry},
         tabs::{Destination, Link},
         workspace::{DirectoryId, WorkspaceAction, WorkspaceList},
     },
@@ -421,6 +421,7 @@ impl Host {
                 index: source.index,
                 message: id,
                 created,
+                reply: false,
                 revision,
                 epoch: self.state.transcript_epoch,
                 screen: None,
@@ -493,6 +494,41 @@ impl Host {
         true
     }
 
+    fn reply_access(&self) -> bool {
+        let access = crate::tui::saved_search::scan::Access {
+            base: self.runtime.permission_requester.clone(),
+            agent: self.runner.config().permission_requester.clone(),
+        };
+        access.permits(self.session_id)
+    }
+
+    fn verified_reply_row(&self, link: &Link) -> bool {
+        let state = &self.state;
+        // An ID split across two assistant rows cannot vouch for either
+        // projection, even if both rows show the same text.
+        let mut rows =
+            state
+                .transcript
+                .iter()
+                .enumerate()
+                .filter_map(|(index, entry)| match entry {
+                    TranscriptEntry::Assistant { message_id, .. }
+                        if *message_id == link.message =>
+                    {
+                        Some(index)
+                    }
+                    _ => None,
+                });
+        state.completed_reply == Some((link.message, link.created))
+            && state.stream_assistant.is_none()
+            && state.last_exit_code == 0
+            && state.turn_finished_seen
+            && state.last_stop == Some(opencode_core::TurnStopReason::Completed)
+            && rows.next() == Some(link.index)
+            && rows.next().is_none()
+            && self.reply_access()
+    }
+
     fn link_current(&self, link: &Link) -> bool {
         let state = &self.state;
         if link.epoch != state.transcript_epoch
@@ -502,30 +538,70 @@ impl Host {
             || state.prompt_folded(link.index)
             || state.partial_prompts.contains(&link.index)
             || state.media_history.contains(link.index)
-            || state.prompt_rows.get(&link.index) != Some(&link.message)
-            || state.prompt_times.get(&link.message) != Some(&(link.index, link.created))
             || !self.directory_owner()
             || !self.destination_current(link.destination)
         {
             return false;
         }
-        let Some(("user", text)) = VisibleText::new(state).part(link.index) else {
+        let Some((role, text)) = VisibleText::new(state).part(link.index) else {
             return false;
         };
+        if link.reply {
+            if role != "assistant"
+                || !self.verified_reply_row(link)
+                || crate::tui::tabs::reply_mention(text) != Some(link.destination.target.id)
+            {
+                return false;
+            }
+        } else if role != "user"
+            || state.prompt_rows.get(&link.index) != Some(&link.message)
+            || state.prompt_times.get(&link.message) != Some(&(link.index, link.created))
+        {
+            return false;
+        }
         let Some(owner) = self.prompt_owner(self.session_id) else {
             return false;
         };
-        Guard::new(&self.runtime, &self.secret_store).is_ok_and(|guard| guard.automatic(text))
-            && self
-                .runtime
-                .repository
-                .matches_saved_prompt(&owner, link.message, link.created, text)
-                .unwrap_or(false)
+        if !Guard::new(&self.runtime, &self.secret_store).is_ok_and(|guard| guard.automatic(text)) {
+            return false;
+        }
+        let repo = &self.runtime.repository;
+        let verified = if link.reply {
+            repo.matches_saved_reply(&owner, link.message, link.created, text)
+        } else {
+            repo.matches_saved_prompt(&owner, link.message, link.created, text)
+        };
+        verified.unwrap_or(false)
             && self
                 .runtime
                 .repository
                 .chat_window_review_matches(self.session_id, link.revision)
                 .unwrap_or(false)
+    }
+
+    async fn inspect_link(&mut self, link: Box<Link>) {
+        let id = link.destination.target.id;
+        let verified = if link.reply {
+            self.link_current(&link)
+        } else {
+            self.destination_current(link.destination)
+        };
+        if verified {
+            Box::pin(self.tab_action(self.session_id, TabAction::Inspect(id))).await;
+            if matches!(&self.state.overlay, Overlay::Tabs{matches,selected,closed:false,..}
+                if matches.get(*selected)==Some(&id))
+            {
+                self.state.tab_link = Some(link);
+                self.state.suppress_repeat = true;
+                return;
+            }
+        }
+        self.state.close_overlay();
+        self.state.clipboard_barrier = true;
+        self.state.push_notice(
+            NoticeKind::Warning,
+            "Mention unavailable. Your draft was kept.",
+        );
     }
 
     pub(super) async fn selection_event(
@@ -539,22 +615,43 @@ impl Host {
             Action::Prompt(source, created, mention) => {
                 self.state.selection.clear();
                 if let Some(link) = self.review_clicked_prompt(source, created, mention) {
-                    let id = link.destination.target.id;
-                    if self.destination_current(link.destination) {
-                        Box::pin(self.tab_action(self.session_id, TabAction::Inspect(id))).await;
-                        if matches!(&self.state.overlay, Overlay::Tabs{matches,selected,closed:false,..}
-                            if matches.get(*selected)==Some(&id))
-                        {
-                            self.state.tab_link = Some(link);
-                            return true;
-                        }
+                    self.inspect_link(link).await;
+                }
+                return true;
+            }
+            Action::ReplyLink {
+                index,
+                message,
+                created,
+                target,
+            } => {
+                self.state.selection.clear();
+                let Some(("assistant", text)) = VisibleText::new(&self.state).part(index) else {
+                    return true;
+                };
+                if !self.state.selectable_chat()
+                    || !self.reply_access()
+                    || !Guard::new(&self.runtime, &self.secret_store)
+                        .is_ok_and(|guard| guard.automatic(text))
+                {
+                    return true;
+                }
+                if let Some(destination) = Destination::capture(&self.state, target)
+                    .filter(|&destination| self.destination_current(destination))
+                {
+                    if let Some(revision) = self.timeline_revision() {
+                        self.inspect_link(Box::new(Link {
+                            destination,
+                            index,
+                            message,
+                            created,
+                            reply: true,
+                            revision,
+                            epoch: self.state.transcript_epoch,
+                            screen: None,
+                        }))
+                        .await;
                     }
-                    self.state.close_overlay();
-                    self.state.clipboard_barrier = true;
-                    self.state.push_notice(
-                        NoticeKind::Warning,
-                        "Mention unavailable. Your draft was kept.",
-                    );
                 }
                 return true;
             }

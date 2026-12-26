@@ -375,7 +375,7 @@ pub(super) fn render_thumbnail(
     render_view(frame, area, image, theme, ImageView::default())
 }
 
-fn render_view(
+pub(super) fn render_view(
     frame: &mut Frame,
     area: Rect,
     image: &Thumbnail,

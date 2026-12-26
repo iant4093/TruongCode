@@ -1,0 +1,97 @@
+use super::*;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn completed_reply_requires_a_fresh_choice_of_an_open_chat_in_full_and_private_mini() {
+    for mode in ["mini", "tui"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let placeholder = "http://127.0.0.1:1";
+        let (mut cmd, target) =
+            Pty::session_fixture(root, placeholder, &[mode], None, None, None, None);
+        let marker = format!("@session:{target}");
+        let reply = format!("Review {marker}, please.");
+        let path = root.join("reply.jsonl");
+        let turn = approval_cassette("read", serde_json::Value::Null)
+            .lines()
+            .nth(1)
+            .unwrap()
+            .replace("All done", &reply);
+        fs::write(&path, format!("{turn}\n")).unwrap();
+        let server = MockCassetteServer::start(path).await;
+        let models = root.join("models.toml");
+        let catalog = fs::read_to_string(&models)
+            .unwrap()
+            .replace(placeholder, server.base_url());
+        fs::write(&models, catalog).unwrap();
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let before = db.load_messages(target).unwrap();
+        let local = canonicalize_workspace(&paths.workspace_root).unwrap();
+        let source = db
+            .create_session(
+                &NewSession::new(normalize_path(&local), "fixture").with_title("ANSWER_SOURCE"),
+            )
+            .unwrap();
+        db.append_message(&Message::text(
+            source.id,
+            Role::User,
+            "STARTING_MESSAGE",
+            source.created_at,
+        ))
+        .unwrap();
+
+        cmd.args(["-s", &target.to_string()]);
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY", "fixture"]);
+        term.send(if mode == "mini" { b"\x12" } else { b"\x0c" });
+        screen.wait(&mut term, &["sessions ·"]);
+        term.send(b"\x1b[200~ANSWER_SOURCE\x1b[201~");
+        screen.wait(&mut term, &["ANSWER_SOURCE"]);
+        term.send(b"\r");
+        screen.check(&mut term, &["STARTING_MESSAGE", "ready"], &["RECENT_REPLY"]);
+        term.send(b"Which open chat should I review?\r");
+        let complete = if mode == "mini" {
+            "Done ·"
+        } else {
+            "Turn complete"
+        };
+        screen.wait(&mut term, &[&reply, "ready", complete]);
+        term.send(b"\x1b[200~private unsent edit\x1b[201~");
+        screen.wait(&mut term, &["private unsent edit", &marker]);
+        let (x, y) = tool_control(&mut term, 37, 118, &marker);
+        let start = term.mark;
+        term.send(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m\r").as_bytes());
+        term.wait("Enter opens mentioned chat");
+        term.wait("\x1b[?25l");
+        term.resize(36, 119);
+        term.wait("Enter opens mentioned chat");
+        term.wait("\x1b[?25l");
+        assert!(!String::from_utf8_lossy(&term.bytes[start..term.mark]).contains("RECENT_REPLY"));
+        term.send(b"\r");
+        term.wait_for_draft_frame("RECENT_REPLY");
+        term.shutdown();
+        assert_eq!(server.request_count(), 1);
+        assert_eq!(db.load_messages(target).unwrap(), before);
+        let rows = db.load_messages(source.id).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows.last().unwrap().parts[0],
+            opencode_core::MessagePart::text(&reply)
+        );
+        let all = String::from_utf8_lossy(&term.bytes);
+        assert!(!all.contains("\x1b]52;") && !all.contains("Copied to clipboard"));
+        let public = Pty::primary(&term.bytes);
+        for text in [
+            "ANSWER_SOURCE",
+            "private unsent edit",
+            &marker,
+            "Enter opens mentioned chat",
+            "RECENT_REPLY",
+        ] {
+            assert!(!public.contains(text));
+        }
+        server.shutdown().await;
+    }
+}

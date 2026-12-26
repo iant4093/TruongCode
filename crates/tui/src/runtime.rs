@@ -129,6 +129,7 @@ pub use interactive_terminal::TerminalAccess;
 pub(crate) mod interrupt;
 mod language_tools;
 mod live_provider;
+pub(crate) use live_provider::offline_catalog;
 pub(crate) mod model_choice;
 mod model_directory;
 pub use model_choice::NewChatModel;

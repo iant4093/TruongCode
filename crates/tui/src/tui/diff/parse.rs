@@ -227,6 +227,7 @@ fn parse(text: &str, source: &'static str, protected: &ProtectedValues) -> Optio
             source,
             operation,
             reviewed: false,
+            raster: None,
             added: 0,
             removed: 0,
             hidden: 0,

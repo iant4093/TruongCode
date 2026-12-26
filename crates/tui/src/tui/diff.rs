@@ -20,6 +20,8 @@ pub(in crate::tui) mod chat;
 pub(in crate::tui) mod files;
 #[path = "diff/find.rs"]
 pub(in crate::tui) mod find;
+#[path = "diff/image.rs"]
+pub(in crate::tui) mod image;
 #[path = "diff/parse.rs"]
 mod parse;
 #[path = "diff/review.rs"]
@@ -85,6 +87,7 @@ pub(in crate::tui) struct File {
     pub hidden: usize,
     longest: usize,
     pub reviewed: bool,
+    pub(in crate::tui) raster: Option<image::Raster>,
     pub rows: Vec<Row>,
     pub pairs: Vec<Pair>,
 }
@@ -116,6 +119,9 @@ pub struct Menu {
     pub(in crate::tui) choosing_turn: bool,
     turn_start: Option<usize>,
     draft: Option<review::Intent>,
+    owner: Option<std::sync::Arc<bases::Owner>>,
+    pub(in crate::tui) preview: Option<Box<image::Window>>,
+    image_press: Option<(ratatui::layout::Rect, usize)>,
     pub(in crate::tui) pending: Option<Uuid>,
     pub(in crate::tui) loading: Option<std::sync::Arc<Uuid>>,
     pub(in crate::tui) files: Vec<File>,
@@ -165,6 +171,10 @@ impl Menu {
     /// The file header is a physical row between files, never a cursor
     /// target. Empty changes such as a rename still have one selectable row.
     pub(in crate::tui) fn scroll(&mut self, down: bool, mut distance: usize) {
+        if self.preview.is_some() {
+            return;
+        }
+        self.image_press = None;
         if self.scroll_files(down, distance)
             || self.help
             || self.choice.is_some()
@@ -522,6 +532,9 @@ impl AppState {
             },
             pending: Some(id),
             draft: review::Intent::begin(self, source),
+            owner: None,
+            preview: None,
+            image_press: None,
             source,
             last_turn,
             choosing_turn: last_turn,

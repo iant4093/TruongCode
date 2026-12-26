@@ -20,6 +20,8 @@ use opencode_storage::review::ReviewSource;
 
 pub(super) mod context;
 pub(crate) use context::ContextReply;
+mod image;
+pub(crate) use image::{ImageReply, IMAGE_UNAVAILABLE};
 
 const CHANGED: &str = "The review changed. Refresh Review and try again.";
 pub(crate) const FOLDER_CHANGED: &str =
@@ -73,6 +75,7 @@ struct Approved {
     plan: Plan,
     digest: blake3::Hash,
     context_paths: std::collections::HashSet<blake3::Hash>,
+    images: image::Images,
 }
 
 fn digest(review: &SessionReview) -> Result<blake3::Hash, String> {
@@ -392,12 +395,18 @@ impl AppRuntime {
         if review_ticket.is_some() {
             let digest = digest(&review)?;
             let context_paths = context::approved_paths(&review, plan.ignore_whitespace);
+            let images = if source == "uncommitted" && base.is_none() && !ignore_whitespace {
+                image::approved_images(&plan, &review).await
+            } else {
+                Default::default()
+            };
             let mut state = self.inner.lock().await;
             plan.valid_display(self, &state)?;
             state.review_export.loaded = Some(Arc::new(Approved {
                 plan,
                 digest,
                 context_paths,
+                images,
             }));
         }
         Ok(Reply {

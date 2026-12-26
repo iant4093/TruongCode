@@ -1424,6 +1424,9 @@ impl Host {
             Some(existing) => existing,
             None => Input::new()?,
         };
+        self.state
+            .debug
+            .startup_bar(std::env::var_os("OPENCODE_CHANNEL").as_deref());
         let mut preferences = super::display::live::Watch::new();
         let mut terminals = tokio::time::interval(Duration::from_millis(33));
         terminals.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1525,6 +1528,7 @@ impl Host {
                 };
                 let mut startup_ready = false;
                 if native {
+                    self.state.debug.mark_local_bar(false);
                     self.state.failure = None;
                     self.state.tabs.spinner.due = None;
                     self.background_pointer = None;
@@ -3416,6 +3420,13 @@ impl Host {
                     }
                     if menu.find.is_some() {
                         return false;
+                    }
+                    if let Some(ticket) = menu.image_pointer(mouse) {
+                        self.open_diff(ticket);
+                        return true;
+                    }
+                    if menu.preview.is_some() {
+                        return wheel;
                     }
                     if wheel && menu.chat.enabled && menu.page == 0 {
                         return false;
@@ -7068,6 +7079,7 @@ mod tests {
     mod debug;
     mod diagnostics;
     mod diff;
+    mod diff_image;
     mod directory_owner;
     mod display;
     mod editor_context;

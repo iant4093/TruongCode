@@ -473,6 +473,7 @@ fn static_values_only_include_visible_clap_choices_on_every_shell() {
             "--protocol=2026-07-28",
             "--discover=litellm",
             "--method=api-key",
+            "--method=env",
             "--sort=relevance",
             "--completions=powershell",
             "--color=always",
@@ -514,6 +515,8 @@ probe session list --format=o
 probe tui --color=n
 probe session list --format json --max-c
 probe run --mode plan --format op
+probe auth login openai --method e
+probe login --method=e
 test ! -e bad
 "#;
     let expected = [
@@ -537,6 +540,8 @@ test ! -e bad
         "[--color=never]",
         "[--max-count]",
         "[opencode]",
+        "[env]",
+        "[--method=env]",
     ];
     let bash = invoke(&["--completions", "bash"]);
     let setup = r#"

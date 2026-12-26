@@ -8,6 +8,7 @@ import {
   diffFileKind,
   diffFileLabel,
   parseUnifiedDiff,
+  type DiffHunk,
   type DiffLineKind,
 } from '../lib/diff';
 import { diffFileHeading, diffLineLabel, numberedHunks } from '../lib/diffAccessibility';
@@ -72,36 +73,7 @@ export const DiffView = memo(function DiffView({
               </div>
             )}
             {file.hunks.map((hunk, hunkIndex) => (
-              <div className="diff-hunk" key={`${hunk.header}:${hunkIndex}`}>
-                <div className="diff-hunk-head mono">
-                  <span aria-hidden="true">{hunk.header}</span>
-                </div>
-                <div className="diff-lines" role="group" aria-label={hunk.header}>
-                  {hunk.lines.map((line, lineIndex) => (
-                    <Fragment key={lineIndex}>
-                      <div
-                        className={`diff-line diff-line-${line.kind}`}
-                        role="group"
-                        aria-label={diffLineLabel(line, numbered.has(hunk))}
-                      >
-                        <span className="diff-ln" aria-hidden="true">
-                          {line.oldLine ?? ''}
-                        </span>
-                        <span className="diff-ln" aria-hidden="true">
-                          {line.newLine ?? ''}
-                        </span>
-                        <span className="diff-sign" aria-hidden="true">
-                          {SIGN[line.kind]}
-                        </span>
-                        <span className="diff-text">{line.text.length > 0 ? line.text : ' '}</span>
-                      </div>
-                      {line.noNewline && (
-                        <div className="diff-nonl mono">\ No newline at end of file</div>
-                      )}
-                    </Fragment>
-                  ))}
-                </div>
-              </div>
+              <DiffHunkView key={`${hunk.header}:${hunkIndex}`} hunk={hunk} numbered={numbered.has(hunk)} />
             ))}
           </section>
         );
@@ -109,3 +81,38 @@ export const DiffView = memo(function DiffView({
     </div>
   );
 });
+
+export function DiffHunkView({ hunk, numbered }: { hunk: DiffHunk; numbered: boolean }) {
+  return (
+    <div className="diff-hunk">
+      <div className="diff-hunk-head mono">
+        <span aria-hidden="true">{hunk.header}</span>
+      </div>
+      <div className="diff-lines" role="group" aria-label={hunk.header}>
+        {hunk.lines.map((line, lineIndex) => (
+          <Fragment key={lineIndex}>
+            <div
+              className={`diff-line diff-line-${line.kind}`}
+              role="group"
+              aria-label={diffLineLabel(line, numbered)}
+            >
+              <span className="diff-ln" aria-hidden="true">
+                {line.oldLine ?? ''}
+              </span>
+              <span className="diff-ln" aria-hidden="true">
+                {line.newLine ?? ''}
+              </span>
+              <span className="diff-sign" aria-hidden="true">
+                {SIGN[line.kind]}
+              </span>
+              <span className="diff-text">{line.text.length > 0 ? line.text : ' '}</span>
+            </div>
+            {line.noNewline && (
+              <div className="diff-nonl mono">\ No newline at end of file</div>
+            )}
+          </Fragment>
+        ))}
+      </div>
+    </div>
+  );
+}

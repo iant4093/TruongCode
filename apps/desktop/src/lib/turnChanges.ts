@@ -74,7 +74,8 @@ export function recordedToolFiles(tool: ToolStepView, workspace: string) {
 /** Counts describe recorded editing operations, never a net working-tree
  * diff. The same line may be changed twice. Never guess a missing file or
  * repair a clipped patch from assistant text. */
-export function turnChanges(turn: TurnView, workspace: string, sessionId: string): TurnChangesSummary | null {
+export function turnChanges(turn: TurnView, workspace: string, sessionId: string,
+  options?: { savedOnly: boolean }): TurnChangesSummary | null {
   if (turn.status !== 'completed' || !turn.request || turn.steerPending || !uuid.test(sessionId) ||
       !validAccessWorkspace(workspace) || turn.tools.length > 1024 || !turn.tools.some(t => native.has(t.name))) return null;
   const files = new Map<string, ChangedPath>();
@@ -97,7 +98,8 @@ export function turnChanges(turn: TurnView, workspace: string, sessionId: string
       assistantIds.add(messageId);
     }
     if (!native.has(name)) continue;
-    if (!recorded(tool) || !messageId || !diff || typeof diff !== 'string' || diff.length > maxBytes) {
+    if ((options?.savedOnly && tool.changeChecked !== true) ||
+        !recorded(tool) || !messageId || !diff || typeof diff !== 'string' || diff.length > maxBytes) {
       partial = true;
       continue;
     }

@@ -214,6 +214,11 @@ import { ReviewDiff } from './ReviewDiff';
 import { ReviewOverview } from './ReviewOverview';
 import { MIN_REVIEW_OVERVIEW_ROWS } from '../lib/reviewOverview';
 import { useReviewContext } from '../lib/reviewContext';
+import { reviewImageMime, reviewImageTarget } from '../lib/reviewImage';
+import { ReviewImage } from './ReviewImage';
+import { ReviewTurn } from './ReviewTurn';
+import { reviewTurn } from '../lib/reviewTurn';
+import type { TurnView } from '../lib/ledger';
 import { MAX_REVIEW_PATH_QUERY, reviewPaths } from '../lib/reviewPaths';
 import { ReviewFindBar, ReviewFindButton, useReviewFind } from './ReviewFindBar';
 import { resolveKeymapAction, type EffectiveKeymap } from '../lib/keymap';
@@ -229,6 +234,10 @@ import type { CommentProject } from '../lib/commentFiles';
 
 export interface ReviewPanelProps {
   commentProject?: CommentProject;
+  /** Only supplied by the visible root chat with file edits enabled. */
+  lastTurns?: readonly TurnView[];
+  /** Main-window liveness only. Media requires a separate native receipt. */
+  imageCurrent?: () => boolean;
   /** Whether the Review tab is showing (kept mounted; hidden while inactive). */
   open: boolean;
   /** Active workspace session; `null` on a fresh draft thread. */
@@ -343,6 +352,8 @@ function horizontallyScrollable(pane: HTMLElement): boolean {
 export function ReviewPanel({
   open: displayed,
   commentProject,
+  lastTurns,
+  imageCurrent,
   sessionId,
   sessionCreatedAt,
   fileMemory,
@@ -380,7 +391,23 @@ export function ReviewPanel({
   } | null>(null);
   const scoped = displayed && !fileRequest && folderScope?.owner === owner &&
     (!change || folderScope.change === change) ? folderScope : null;
-  const open = displayed && !scoped;
+  const [turnScope, setTurnScope] = useState<{
+    owner: typeof owner | null; change?: typeof change; reveal?: typeof revealComment; blocked: ReviewSource[];
+  }>();
+  const turnOpen = !!turnScope && displayed && !fileRequest && !scoped &&
+    (!change || turnScope.change === change) && (!revealComment || turnScope.reveal === revealComment);
+  const canReadTurn = !!lastTurns && !!sessionId && native && Number.isSafeInteger(sessionCreatedAt) &&
+    commentProject?.workspace === workspace;
+  const sameTurnOwner = turnScope?.owner === owner;
+  const savedTurn = useMemo(() => turnOpen && sameTurnOwner && canReadTurn
+    ? reviewTurn(lastTurns, workspace, sessionId) : null, [turnOpen, sameTurnOwner, canReadTurn, lastTurns, owner]);
+  const open = displayed && !scoped && !turnOpen;
+  const returnToSource = useRef<ReviewSource | null>(null);
+  useLayoutEffect(() => {
+    if (!turnOpen && turnScope) setTurnScope(undefined);
+    else if (turnScope?.owner && !sameTurnOwner) setTurnScope({ owner: null, blocked: [] });
+    if (!displayed) returnToSource.current = null;
+  }, [displayed, turnOpen, turnScope, sameTurnOwner]);
   const backFromFolder = useRef(false);
   useLayoutEffect(() => {
     if (!scoped && folderScope) setFolderScope(null);
@@ -470,6 +497,14 @@ export function ReviewPanel({
   >(null);
   const panelRef = useRef<HTMLElement | null>(null);
   useLayoutEffect(() => {
+    if (!open || !returnToSource.current) return;
+    const target = returnToSource.current;
+    returnToSource.current = null;
+    if (document.activeElement === document.body && !document.querySelector('[aria-modal=true], dialog[open]')) {
+      panelRef.current?.querySelector<HTMLElement>('[data-review-source="' + target + '"]')?.focus({ preventScroll: true });
+    }
+  }, [open]);
+  useLayoutEffect(() => {
     if (!backFromFolder.current || !open) return;
     backFromFolder.current = false;
     if (document.activeElement === document.body && !document.querySelector('[aria-modal=true], dialog[open]')) {
@@ -500,7 +535,14 @@ export function ReviewPanel({
   useLayoutEffect(() => {
     if (errorDetails.current) errorDetails.current.open = false;
   }, [open, view, fileRequest, displayRefresh, reloadKey, error]);
-  const watched = useMemo(() => watchReviewFiles(workspace), [open, view, displayRefresh, reloadKey]);
+  const imageChanged = useRef<(() => void) | null>(null);
+  const watched = useMemo(() => {
+    const files = watchReviewFiles(workspace);
+    return { ...files, record(event: Parameters<typeof files.record>[0]) {
+      files.record(event);
+      imageChanged.current?.();
+    } };
+  }, [open, view, displayRefresh, reloadKey]);
   useLayoutEffect(() => {
     if (!reviewWatch || !open) return;
     reviewWatch.current = watched;
@@ -776,7 +818,8 @@ export function ReviewPanel({
 
   // T72: surface the changed-file count for the dock's Review tab badge. The
   // last known count stays while a refetch is in flight; zero hides the badge.
-  const changedFileCount = !fileRequest && review !== null ? review.files.length : null;
+  const changedFileCount = turnOpen ? savedTurn?.files.length ?? null :
+    !fileRequest && review !== null ? review.files.length : null;
   useEffect(() => {
     onCountChangeRef.current?.(changedFileCount);
   }, [changedFileCount]);
@@ -857,6 +900,12 @@ export function ReviewPanel({
     !!(composer || confirmDeleteId || patchBusy || selectionQuote),
   );
   const displayDiff = context.view?.diff ?? selected?.diff ?? '';
+  const imageReady = !!imageCurrent && native && canOpenFile && inList && !fileRequest && !patchBusy &&
+    !pinnedComment && !selectionQuote && loadedFor.current?.refreshKey === refreshKey &&
+    loadedFor.current?.reloadKey === reloadKey && commentProject?.workspace === workspace;
+  const imageTarget = useMemo(() =>
+    imageReady && review && selected?.binary ? reviewImageTarget(view, review, selected) : null,
+    [imageReady, view, review, selected, commentProject?.owner]);
 
   // --- T77: inline review comments -----------------------------------------
   // Anchors come from the selected file's real parsed diff; comments are
@@ -2041,6 +2090,7 @@ export function ReviewPanel({
     ? 'Couldn’t identify this change in the current session diff.' : null;
   const emptyMessage = missingChange ?? reviewEmptyMessage(source, review?.base ?? baseValue, whitespaceActive);
   const sourceDisabled = (option: ReviewSource): boolean => {
+    if (turnOpen && sameTurnOwner) return turnScope.blocked.includes(option);
     if (option === 'uncommitted') return !availability.uncommitted;
     if (option === 'branch') return !availability.branch;
     return false;
@@ -2587,6 +2637,58 @@ export function ReviewPanel({
     );
   }
 
+  const sourceTabs = (
+    <div className="review-source-tabs" role="group" aria-label="Review source">
+      {REVIEW_SOURCES.map((option) => {
+        const disabled = sourceDisabled(option);
+        const active = !turnOpen && source === option;
+        return (
+          <button
+            key={option}
+            type="button"
+            className={`review-source-tab${active ? ' is-active' : ''}`}
+            aria-pressed={active}
+            disabled={disabled}
+            title={sourceTitle(option)}
+            data-review-source={option}
+            onClick={() => {
+              if (disabled || active || keepDraft()) return;
+              if (turnOpen) {
+                returnToSource.current = option;
+                sourceOwner.current = owner;
+                setTurnScope(undefined);
+              }
+              consumedChange.current = change;
+              setSource(option);
+            }}
+          >
+            {REVIEW_SOURCE_LABELS[option]}
+          </button>
+        );
+      })}
+      {(canReadTurn || turnOpen) && (
+        <button type="button" data-review-source="turn" aria-pressed={turnOpen && sameTurnOwner}
+          className={`review-source-tab${turnOpen && sameTurnOwner ? ' is-active' : ''}`}
+          disabled={!canReadTurn || pinnedComment || savingComment || patchBusy || context.pending || find.open}
+          title="Review recorded file edits since the last prompt" onClick={() => {
+            if ((turnOpen && sameTurnOwner) || !canReadTurn || !commentProject.current() || keepDraft() ||
+                pinnedComment || savingComment || patchBusyRef.current || context.pending || find.open) return;
+            consumedChange.current = change;
+            requestRef.current++;
+            loadedFor.current = null;
+            setPayload(null);
+            setPhase('idle');
+            setSelectedPath(null);
+            setTurnScope({ owner, change, reveal: revealComment, blocked: REVIEW_SOURCES.filter(sourceDisabled) });
+          }}>Last turn</button>
+      )}
+    </div>
+  );
+  if (turnOpen) return (
+    <ReviewTurn review={savedTurn} workspace={workspace} expanded={expanded} expand={changeExpanded} close={onClose}>
+      {sourceTabs}
+    </ReviewTurn>
+  );
   if (scoped) return (
     <ReviewUntrackedFolder initial={scoped.initial} choices={scoped.choices}
       workspace={workspace} sessionId={sessionId} refreshKey={refreshKey} reviewWatch={reviewWatch}
@@ -2634,30 +2736,7 @@ export function ReviewPanel({
               </button>
             </div>
           ) : <>
-          <div className="review-source-tabs" role="group" aria-label="Review source">
-            {REVIEW_SOURCES.map((option) => {
-              const disabled = sourceDisabled(option);
-              const active = source === option;
-              return (
-                <button
-                  key={option}
-                  type="button"
-                  className={`review-source-tab${active ? ' is-active' : ''}`}
-                  aria-pressed={active}
-                  disabled={disabled}
-                  title={sourceTitle(option)}
-                  data-review-source={option}
-                  onClick={() => {
-                    if (disabled || active || keepDraft()) return;
-                    consumedChange.current = change;
-                    setSource(option);
-                  }}
-                >
-                  {REVIEW_SOURCE_LABELS[option]}
-                </button>
-              );
-            })}
-          </div>
+          {sourceTabs}
           {open && native && source === 'uncommitted' && workspace &&
             (phase === 'error' || (phase === 'ready' && review?.source === source && review.is_git)) && (
             <UntrackedChooser choices={phase === 'ready' ? folderChoices : []}
@@ -3481,7 +3560,24 @@ export function ReviewPanel({
                       </span>
                     </div>
                   ) : selected.binary ? (
-                    <div className="review-binary muted">Binary file — diff not shown</div>
+                    imageTarget && imageCurrent && review ? (
+                      <ReviewImage target={imageTarget} changed={imageChanged} current={() => {
+                        if (!imageCurrent() || getContextMenuRequest() || watched.changed(imageTarget.path, imageTarget.old)) {
+                          return false;
+                        }
+                        const live = reviewImageTarget(view, review, selected);
+                        return live?.ticket === imageTarget.ticket && live.path === imageTarget.path &&
+                          live.status === imageTarget.status && live.old === imageTarget.old;
+                      }} />
+                    ) : (
+                      <div className="review-binary muted">
+                        Binary file — diff not shown
+                        {reviewImageMime(selected.path) && <div>Current image preview unavailable for this review.</div>}
+                        {/\.(?:svg|bmp|tiff?|ico|avif|heic)$/i.test(selected.path) && (
+                          <div>Preview supports PNG, JPEG, GIF and WebP files.</div>
+                        )}
+                      </div>
+                    )
                   ) : selected.diff.length === 0 ? (
                     <div className="review-binary muted">
                       {selected.truncated

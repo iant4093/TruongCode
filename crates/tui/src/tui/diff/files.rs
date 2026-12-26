@@ -14,6 +14,8 @@ pub(in crate::tui) struct Painted {
     pub(in crate::tui) hit: bool,
     pub(in crate::tui) review: Option<usize>,
     pub(in crate::tui) draft: Option<uuid::Uuid>,
+    pub(in crate::tui) image: Option<(Rect, usize)>,
+    pub(in crate::tui) viewport: Option<Rect>,
     pub(in crate::tui) action: Option<(Rect, usize)>,
 }
 
@@ -96,6 +98,7 @@ impl Filter {
 
 impl Menu {
     pub(in crate::tui) fn invalidate_files(&mut self) {
+        self.image_press = None;
         self.painted = Painted::default();
         self.visible_choice = None;
         self.chat.invalidate();

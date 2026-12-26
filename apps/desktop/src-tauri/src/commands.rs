@@ -1941,6 +1941,26 @@ pub(crate) async fn read_review_context(
         .await
 }
 
+/// Inspect a working-tree raster on request. This command never attaches it
+/// to a chat or accepts a filesystem URL, image data or a destination.
+#[tauri::command]
+pub(crate) async fn read_review_image<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    review_ticket: String,
+    path: String,
+) -> Result<crate::app::review_export::ImageReply, String> {
+    use crate::app::review_export::IMAGE_UNAVAILABLE;
+    let ticket = uuid::Uuid::parse_str(&review_ticket).map_err(|_| IMAGE_UNAVAILABLE)?;
+    if ticket.to_string() != review_ticket {
+        return Err(IMAGE_UNAVAILABLE.into());
+    }
+    state
+        .inner()
+        .read_review_image(ticket, &path, move || visible_main_document(&webview))
+        .await
+}
+
 /// Revalidate the displayed review and bind the exact scope before the dialog.
 #[tauri::command]
 pub(crate) async fn prepare_review_export(
@@ -2164,7 +2184,7 @@ pub async fn list_worktrees<R: tauri::Runtime>(
     state.inner().reviewed_worktrees().await
 }
 
-fn visible_worktree_picker<R: tauri::Runtime>(webview: &tauri::Webview<R>) -> bool {
+fn visible_main_document<R: tauri::Runtime>(webview: &tauri::Webview<R>) -> bool {
     let window = webview.window();
     webview.label() == "main"
         && window.label() == "main"
@@ -2184,7 +2204,7 @@ pub(crate) async fn open_worktree<R: tauri::Runtime>(
     path: String,
     review_id: uuid::Uuid,
 ) -> Result<WorkspaceSnapshot, String> {
-    let visible = || visible_worktree_picker(&webview);
+    let visible = || visible_main_document(&webview);
     state
         .inner()
         .open_worktree(&expected_workspace, review_id, &path, visible)
@@ -2214,7 +2234,7 @@ pub async fn create_worktree<R: tauri::Runtime>(
             base.as_deref(),
             creation_id,
             &commit,
-            move || visible_worktree_picker(&webview),
+            move || visible_main_document(&webview),
         )
         .await
 }

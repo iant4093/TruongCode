@@ -284,7 +284,7 @@ pub enum Command {
     Models(ModelsArgs),
     /// Manage provider credentials (store, list or remove API keys).
     Auth(AuthArgs),
-    /// Connect a provider with an API key (same as auth login).
+    /// Save a provider key or check its environment setting offline (same as auth login).
     Login(LoginArgs),
     /// Manage write-only env secrets injected into shell commands (T107).
     Secrets(SecretsArgs),
@@ -768,7 +768,7 @@ pub struct AuthListArgs {
     pub format: Option<AuthListFormat>,
 }
 
-/// Connect using the local API key store. Never accept the key in argv.
+/// Save a local API key or check for an environment key. Never put a key in argv.
 #[derive(Clone, PartialEq, Eq, Args)]
 pub struct LoginArgs {
     /// Catalog provider ID. A terminal can also prompt for a provider.
@@ -790,9 +790,19 @@ pub struct LoginArgs {
         allow_hyphen_values = true
     )]
     pub answer: Vec<String>,
-    /// Authentication method for this local connection.
-    #[arg(long, value_parser = ["api", "api-key"])]
+    /// Use api or api-key to save a key. An environment key takes precedence.
+    ///
+    /// Use env with an exact provider ID to check for a nonblank environment
+    /// key offline. This never prompts, saves a key or verifies it with the
+    /// provider. Omit --profile and --answer for this check.
+    #[arg(long, value_parser = ["api", "api-key", "env"])]
     pub method: Option<String>,
+}
+
+impl LoginArgs {
+    fn checks_environment(&self) -> bool {
+        self.method.as_deref() == Some("env")
+    }
 }
 
 impl std::fmt::Debug for LoginArgs {
@@ -837,7 +847,7 @@ pub enum AuthCommand {
         /// Input must finish within one minute with no pause longer than five seconds.
         file: Option<PathBuf>,
     },
-    /// Connect a catalog provider using a hidden prompt or a key on stdin.
+    /// Save a provider key from a hidden prompt or stdin, or check the environment offline.
     Login(LoginArgs),
     /// Select a saved local API-key profile. Environment variables still take precedence.
     Switch {
@@ -1007,15 +1017,24 @@ pub async fn run(cli: Cli) -> i32 {
     // The root launch option never grants access to a subcommand.
     let auto = cli.auto && cli.command.is_none();
     let command = cli.command.unwrap_or(Command::Tui(cli.interactive));
-    if !matches!(
-        &command,
-        Command::Upgrade(_)
-            | Command::Uninstall(_)
-            | Command::Highlights { .. }
-            | Command::Mcp(McpArgs {
-                command: McpCommand::Skills(_)
-            })
-    ) {
+    let login = match &command {
+        Command::Login(args)
+        | Command::Auth(AuthArgs {
+            command: AuthCommand::Login(args),
+        }) => Some(args),
+        _ => None,
+    };
+    if !login.is_some_and(LoginArgs::checks_environment)
+        && !matches!(
+            &command,
+            Command::Upgrade(_)
+                | Command::Uninstall(_)
+                | Command::Highlights { .. }
+                | Command::Mcp(McpArgs {
+                    command: McpCommand::Skills(_)
+                })
+        )
+    {
         opencode_integrations::config::provider_roots::capture();
         // An explicit agent is checked against the launch snapshot before
         // creating either the diagnostic log or a new session database.
@@ -1030,11 +1049,7 @@ pub async fn run(cli: Cli) -> i32 {
         if !check_agent
             && !matches!(&command, Command::Run(args) if args.ephemeral)
             && !matches!(&command, Command::Session(args) if args.creates_session())
-            && !matches!(
-                &command,
-                Command::Login(args) | Command::Auth(AuthArgs { command: AuthCommand::Login(args) })
-                    if !args.answer.is_empty()
-            )
+            && login.is_none_or(|args| args.answer.is_empty())
             && (!explicit_log_only || cli.log_level.is_some())
         {
             logging::init(cli.log_level);
@@ -3591,6 +3606,9 @@ async fn doctor_command(args: DoctorArgs) -> Result<i32, CliError> {
 // ---------------------------------------------------------------------------
 
 async fn login_command(args: LoginArgs) -> Result<i32, CliError> {
+    if args.checks_environment() {
+        return auth::login::check_environment(&args);
+    }
     let form = auth::login::Form::parse(&args.answer)?;
     if form.is_some() && args.profile.is_some() {
         return Err(CliError::Message(

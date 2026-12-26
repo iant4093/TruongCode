@@ -155,7 +155,12 @@ impl ImageView {
         }
     }
 
-    pub(super) fn wheel(self, source: (u32, u32), point: (u16, u16), inward: bool) -> Option<Self> {
+    pub(in crate::tui) fn wheel(
+        self,
+        source: (u32, u32),
+        point: (u16, u16),
+        inward: bool,
+    ) -> Option<Self> {
         let area = self.painted?;
         let before = self.layout(area, source)?;
         let zoom = (before.zoom * if inward { 1.25 } else { 0.8 }).min(MAX_ZOOM.max(before.zoom));
@@ -192,7 +197,7 @@ impl ImageView {
         })
     }
 
-    pub(super) fn handle(&mut self, key: KeyEvent, preview: &Preview) -> bool {
+    pub(in crate::tui) fn handle(&mut self, key: KeyEvent, preview: &Preview) -> bool {
         let Preview::Ready(image) = preview else {
             return false;
         };

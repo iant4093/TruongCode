@@ -32,6 +32,7 @@ const STALE: &str = "Select text in the current chat again.";
 struct Row {
     entry: usize,
     reply: Option<Uuid>,
+    reply_time: Option<i64>,
     prompt: Option<(Uuid, i64)>,
     code: bool,
     line: usize,
@@ -214,6 +215,10 @@ impl Projection {
             rows.push(Row {
                 entry: index,
                 reply,
+                reply_time: state
+                    .completed_reply
+                    .filter(|(id, _)| Some(*id) == reply)
+                    .map(|(_, time)| time),
                 prompt: saved_prompt(state, index),
                 code,
                 line: body,
@@ -283,7 +288,7 @@ impl Projection {
         }
 
         // Wrapping never removes non-whitespace bytes. Once aligned, the
-        // 45 ASCII cells must fit on contiguous painted rows of this prompt.
+        // 45 ASCII cells must fit on contiguous painted rows of this message.
         let mut first = hit.row;
         let mut left = hit.from;
         while left < click.start.checked_sub(start)? {
@@ -300,6 +305,8 @@ impl Projection {
             let printed = Zeroizing::new(body.get(part.line)?.to_string());
             if part.entry != row.entry
                 || part.prompt != row.prompt
+                || part.reply != row.reply
+                || part.reply_time != row.reply_time
                 || part.code
                 || part.line != self.rows[first].line + n
                 || usize::from(part.y) != usize::from(self.rows[first].y) + n
@@ -364,6 +371,12 @@ pub(in crate::tui) enum Action {
     Changed,
     Copy,
     Prompt(Source, i64, Option<Uuid>),
+    ReplyLink {
+        index: usize,
+        message: Uuid,
+        created: i64,
+        target: Uuid,
+    },
     Image(media::Source, Arc<Thumbnail>),
 }
 
@@ -567,6 +580,27 @@ impl Selection {
                     g.moved = true;
                     g.painted = false;
                 } else {
+                    if !g.moved && g.painted && hit == g.start && row.reply.is_some() {
+                        if let (Some(message), Some(created), Some(target)) = (
+                            row.reply,
+                            row.reply_time,
+                            crate::tui::tabs::reply_mention(&g.raw),
+                        ) {
+                            if state.completed_reply == Some((message, created))
+                                && !row.code
+                                && source(state, row) == Some(g.raw.as_str())
+                                && !row.link(hit, &g.raw)
+                                && map.clicked_mention(hit, &g.raw) == Some(target)
+                            {
+                                return Action::ReplyLink {
+                                    index: row.entry,
+                                    message,
+                                    created,
+                                    target,
+                                };
+                            }
+                        }
+                    }
                     if !g.moved && g.painted && hit == g.start && row.reply.is_none() {
                         if let Some((message, created)) = row.prompt.filter(|&prompt| {
                             Some(prompt) == saved_prompt(state, row.entry)

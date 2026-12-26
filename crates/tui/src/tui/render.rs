@@ -672,6 +672,13 @@ fn draw_chat(
     if let Some(menu) = state.displayed_diff() {
         let idle = state.tab_idle();
         let theme = Theme::default();
+        if menu.preview.is_some() {
+            if let Overlay::Diff(menu) = &mut state.overlay {
+                menu.invalidate_files();
+                menu.painted = diff::image::draw(frame, menu, &theme);
+            }
+            return;
+        }
         let (review, chat) = review_chat::draw(frame, state, menu, &theme);
         if let Overlay::Diff(menu) = &mut state.overlay {
             menu.chat = chat;
@@ -755,6 +762,7 @@ fn draw_chat(
     }
     state.question_page = prior_question;
     let (viewport, modals) = draw_frame(frame, state, true);
+    state.debug.mark_local_bar(modals.status.local_debug);
     if let Some(banner) = &mut state.failure {
         banner.painted = modals.failure;
     }
@@ -1152,7 +1160,15 @@ fn draw_frame(
         let hovered = tabs
             .as_ref()
             .and_then(|map| state.tab_pointer.hovered_title(map, state));
-        render_status(frame, status_area, state, &theme, away, hovered)
+        render_status(
+            frame,
+            status_area,
+            state,
+            &theme,
+            away,
+            hovered,
+            interactive,
+        )
     };
     let mut queue_labels = Default::default();
     let composer_targets = if let Some(find) = preview.as_ref() {
@@ -1251,6 +1267,7 @@ fn workspace_label(name: &str) -> String {
 
 #[derive(Default)]
 struct StatusTargets {
+    local_debug: bool,
     latest: Option<Rect>,
     activity: super::display::ActivityLinks,
     directory: Option<Rect>,
@@ -1263,6 +1280,7 @@ fn render_status(
     theme: &Theme,
     away: bool,
     hovered: Option<(usize, &str)>,
+    interactive: bool,
 ) -> StatusTargets {
     if area.height == 0 || area.width == 0 {
         return StatusTargets::default();
@@ -1567,6 +1585,19 @@ fn render_status(
             directory = Some(Rect::new(area.x + start as u16, area.y, width as u16, 1));
         }
     }
+    // Preserve status controls, their hit rectangles and the entire existing
+    // header. Diagnostics only borrow cells that would otherwise be empty.
+    let mut local_debug = false;
+    if interactive && hovered.is_none() && state.prompt_available() && state.debug.local_bar() {
+        let occupied = left.iter().map(Span::width).sum::<usize>();
+        if let Some(label) = state
+            .debug
+            .local_label(usize::from(left_width).saturating_sub(occupied))
+        {
+            left.push(Span::styled(label, surface.fg(theme.accent)));
+            local_debug = true;
+        }
+    }
     if left_width > 0 {
         frame.render_widget(
             Paragraph::new(Line::from(left)),
@@ -1580,6 +1611,7 @@ fn render_status(
         );
     }
     StatusTargets {
+        local_debug,
         latest: hit,
         activity,
         directory,

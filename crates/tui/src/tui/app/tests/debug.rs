@@ -444,6 +444,105 @@ async fn overview_and_copy_are_allowlisted_and_the_console_ignores_foreign_event
 }
 
 #[tokio::test]
+async fn exact_local_channel_is_a_one_time_non_interactive_status_hint() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    for channel in [
+        None,
+        Some(""),
+        Some("local "),
+        Some("Local"),
+        Some("PRIVATE"),
+    ] {
+        let mut host = test_host(&fixture).await;
+        host.state
+            .debug
+            .startup_bar(channel.map(std::ffi::OsStr::new));
+        host.state.debug.startup_bar(Some("local".as_ref()));
+        assert!(!host.state.debug.local_bar());
+        assert!(!host.state.debug.panel);
+        assert!(!format!("{:?}", host.state.debug).contains("PRIVATE"));
+    }
+    let mut host = test_host(&fixture).await;
+    let view = host.state.view;
+    let compact = fork_picker::draw(&mut host, 44, 18);
+    let full = fork_picker::draw(&mut host, 180, 30);
+    host.state.debug.startup_bar(Some("local".as_ref()));
+    assert!(host.state.debug.local_bar());
+    assert!(!host.state.debug.panel);
+    assert!(host.state.selectable_chat());
+    assert!(host.state.debug.local_label(7).is_none());
+    assert_eq!(host.state.debug.local_label(8).as_deref(), Some("  DEBUG"));
+    assert_eq!(
+        host.state.debug.local_label(12).as_deref(),
+        Some("  DEBUG UI")
+    );
+    host.state.debug.painted(Duration::from_millis(12));
+    let label = host.state.debug.local_label(42).unwrap();
+    assert_eq!(label, "  DEBUG UI 12ms");
+    check_redacted(&host, &label);
+    let shown = fork_picker::draw(&mut host, 180, 30);
+    assert!(shown.contains(&label));
+    assert_eq!(shown.replace(&label, &" ".repeat(label.len())), full);
+    assert_eq!(fork_picker::draw(&mut host, 44, 18), compact);
+    host.state.present_permission(PermissionRequest {
+        id: Uuid::new_v4(),
+        session_id: host.session_id,
+        action: PermissionAction::Read,
+        target: "draft".into(),
+        description: None,
+    });
+    assert!(!fork_picker::draw(&mut host, 180, 30).contains("DEBUG"));
+    assert_eq!(host.state.view, view);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn developer_bar_respects_explicit_toggles_and_session_or_job_transitions() {
+    let provider = MockAnthropic::start_scripted(vec![text_sse("PRIVATE answer")]).await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.debug.startup_bar(Some("local".as_ref()));
+    host.new_session();
+    assert!(host.state.debug.local_bar());
+    submit_draft(&mut host, "PRIVATE request").await;
+    assert!(host.state.busy && host.state.debug.local_bar());
+    assert!(fork_picker::draw(&mut host, 180, 30).contains("DEBUG UI"));
+    choose(&mut host, "toggle debug panel").await;
+    assert!(!host.state.debug.panel && !host.state.debug.local_bar());
+    assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+    assert!(!draw(&mut host).contains("DEBUG"));
+    host.new_session();
+    host.state.debug.startup_bar(Some("local".as_ref()));
+    assert!(!host.state.debug.panel && !host.state.debug.local_bar());
+    submit_draft(&mut host, "/debug panel").await;
+    assert!(host.state.debug.panel && !host.state.debug.local_bar());
+    assert!(draw(&mut host).starts_with(" DEBUG"));
+    host.new_session();
+    assert!(host.state.debug.panel);
+    submit_draft(&mut host, "/debug").await;
+    host_key_plain(&mut host, KeyCode::Char('p')).await;
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert!(!host.state.debug.panel && !host.state.debug.local_bar());
+
+    let mut explicit = test_host(&fixture).await;
+    submit_draft(&mut explicit, "/debug panel").await;
+    submit_draft(&mut explicit, "/debug panel").await;
+    explicit.state.debug.startup_bar(Some("local".as_ref()));
+    assert!(!explicit.state.debug.panel && !explicit.state.debug.local_bar());
+
+    let mut narrow = test_host(&fixture).await;
+    narrow.state.debug.startup_bar(Some("local".as_ref()));
+    assert!(fork_picker::draw(&mut narrow, 180, 30).contains("DEBUG UI"));
+    assert!(!fork_picker::draw(&mut narrow, 44, 18).contains("DEBUG"));
+    submit_draft(&mut narrow, "/debug panel").await;
+    assert!(fork_picker::draw(&mut narrow, 44, 18).starts_with(" DEBUG"));
+    assert_eq!(provider.turn_requests().len(), 1);
+    provider.shutdown();
+}
+
+#[tokio::test]
 async fn palette_and_panel_preserve_the_active_turn_draft_cursor_and_pending_files() {
     let provider = MockAnthropic::start_scripted(vec![text_sse("PRIVATE answer")]).await;
     let fixture = TuiFixture::new(&provider.base_url);

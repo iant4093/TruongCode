@@ -231,9 +231,7 @@ pub(super) fn connected(args: ListArgs) -> Result<i32, CliError> {
 }
 
 fn env_present(name: &str) -> bool {
-    std::env::var(name)
-        .map(|value| !value.trim().is_empty())
-        .unwrap_or(false)
+    std::env::var(name).is_ok_and(|value| !zeroize::Zeroizing::new(value).trim().is_empty())
 }
 
 /// `opencode-rs auth list [--json]`.

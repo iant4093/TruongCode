@@ -11,6 +11,9 @@ mod auth_backup;
 #[path = "mini_terminal/auth_picker.rs"]
 mod auth_picker;
 
+#[path = "mini_terminal/debug_channel.rs"]
+mod debug_channel;
+
 #[path = "mini_terminal/composer_drag.rs"]
 mod composer_drag;
 
@@ -25,6 +28,8 @@ mod export_location;
 
 #[path = "mini_terminal/attachment_marks.rs"]
 mod attachment_marks;
+#[path = "mini_terminal/diff_image.rs"]
+mod diff_image;
 #[path = "mini_terminal/diff_scope.rs"]
 mod diff_scope;
 #[path = "mini_terminal/escapes.rs"]
@@ -65,6 +70,8 @@ mod piped;
 mod program_status;
 #[path = "mini_terminal/proposal.rs"]
 mod proposal;
+#[path = "mini_terminal/reply_link.rs"]
+mod reply_link;
 #[path = "mini_terminal/run_progress.rs"]
 mod run_progress;
 #[path = "mini_terminal/settings_keys.rs"]

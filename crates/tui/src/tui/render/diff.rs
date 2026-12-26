@@ -14,6 +14,9 @@ use crate::tui::{
 };
 use opencode_storage::review::ReviewSource;
 
+#[path = "diff/image.rs"]
+pub(super) mod image;
+
 fn layout(area: Rect, menu: &Menu) -> (bool, usize, usize) {
     let width = usize::from(area.width.saturating_sub(2));
     // Auto keeps the requested file list at intermediate widths. An
@@ -375,7 +378,37 @@ fn body(
             theme,
             fragment,
         };
-        if file.rows.is_empty() {
+        if let Some(image) = file.raster {
+            let size = image.size();
+            let label = format!("{size}  ·  Click to enlarge  ·  Enter");
+            let left = inner.x + tree as u16 + 2;
+            let label = if Span::raw(label.as_str()).width() <= content {
+                label
+            } else {
+                format!("{size} · Enter")
+            };
+            let width = Span::raw(label.as_str()).width();
+            let complete = Span::raw(&file.path).width() <= usize::from(inner.width);
+            if focus
+                && menu.find.is_none()
+                && menu.confirm.is_none()
+                && width <= content
+                && complete
+            {
+                painted.image = Some((Rect::new(left, y, width as u16, 1), section));
+            }
+            let label = if !complete || width > content {
+                "Widen to view image".to_owned()
+            } else if !focus {
+                size
+            } else {
+                label
+            };
+            spans.push(Span::styled(
+                window(&label, 0, content),
+                Style::new().fg(theme.accent_soft),
+            ));
+        } else if file.rows.is_empty() {
             spans.push(Span::styled(
                 if matches!(file.operation, "created" | "deleted") {
                     "Empty file"
@@ -909,7 +942,12 @@ pub(super) fn draw(
             file.source,
             file.path
         );
-        content.push(Line::styled(window(&name, 0, width), active));
+        let title = if file.raster.is_some() && Span::raw(&name).width() > width {
+            &file.path
+        } else {
+            &name
+        };
+        content.push(Line::styled(window(title, 0, width), active));
         let wrapping = if menu.wrap { "Wrap · " } else { "" };
         let pan = if !menu.wrap && menu.offset > 0 {
             format!(" · offset {}", menu.offset)

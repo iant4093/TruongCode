@@ -325,6 +325,7 @@ struct SavedRows {
     first: Option<(Uuid, i64, RewindWindow)>,
     steps: u32,
     last: Option<Uuid>,
+    reply_time: Option<i64>,
 }
 
 // A cancellation never grants a timeline or deletion boundary. Keep just
@@ -597,6 +598,10 @@ impl SavedRows {
         if message.role == Role::Assistant {
             self.steps = self.steps.saturating_add(1);
             self.last = Some(message.id);
+            self.reply_time = matches!(message.parts.as_slice(), [
+                MessagePart::Text{text}, MessagePart::StepMeta{..}
+            ] if crate::tui::tabs::reply_mention(text).is_some())
+            .then_some(message.created_at);
         }
         self.window.include(std::slice::from_ref(message));
     }
@@ -625,6 +630,7 @@ impl Host {
             first: None,
             steps: 0,
             last: None,
+            reply_time: None,
         }));
         self.live_prompt = Some(LivePrompt {
             job,
@@ -642,6 +648,7 @@ impl Host {
     }
 
     pub(super) fn settle_live_prompt(&mut self, job: u64, outcome: Option<&TurnOutcome>) {
+        self.state.completed_reply = None;
         let Some(receipt) = self.live_prompt.take() else {
             return;
         };
@@ -691,5 +698,21 @@ impl Host {
         }
         self.state
             .bind_live_prompt(receipt.index, id, time, saved.window);
+        if self.state.prompt_rows.get(&receipt.index) == Some(&id) {
+            if let (Some(created), Some(answer)) = (saved.reply_time, outcome.final_text.as_deref())
+            {
+                let mut replies = self.state.transcript[receipt.index + 1..]
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        TranscriptEntry::Assistant { message_id, text } if *message_id == last => {
+                            Some(text.as_str())
+                        }
+                        _ => None,
+                    });
+                if replies.next() == Some(answer) && replies.next().is_none() {
+                    self.state.completed_reply = Some((last, created));
+                }
+            }
+        }
     }
 }

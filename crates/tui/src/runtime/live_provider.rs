@@ -17,6 +17,15 @@ pub(super) enum KeyError {
 type Source = Option<Zeroizing<Vec<u8>>>;
 
 fn source(paths: &ConfigPaths) -> Result<Source, KeyError> {
+    source_with(paths, |file| {
+        crate::cli::attachments::read_bounded(file, MAX_CATALOG_BYTES).ok()
+    })
+}
+
+fn source_with(
+    paths: &ConfigPaths,
+    read: impl FnOnce(&std::path::Path) -> Option<Vec<u8>>,
+) -> Result<Source, KeyError> {
     let file = paths
         .model_catalog
         .clone()
@@ -35,9 +44,37 @@ fn source(paths: &ConfigPaths) -> Result<Source, KeyError> {
     if selected.len() == 0 && selected.is_file() && !crate::local_context::is_link(&selected) {
         return Ok(Some(Zeroizing::new(Vec::new())));
     }
-    crate::cli::attachments::read_bounded(&file, MAX_CATALOG_BYTES)
+    read(&file)
         .map(|bytes| Some(Zeroizing::new(bytes)))
-        .map_err(|_| KeyError::Stale)
+        .ok_or(KeyError::Stale)
+}
+
+/// A presence check needs the same catalog precedence and size bound as a
+/// live selection. Never let its override turn into a credential, linked
+/// file, device or pipe read. Report no source text or path to the caller.
+pub(crate) fn offline_catalog(paths: &ConfigPaths) -> Option<ModelCatalog> {
+    let source = source_with(paths, |file| {
+        let parent = file.parent()?.canonicalize().ok()?;
+        let name = file.file_name()?;
+        if name.eq_ignore_ascii_case(paths.auth_file.file_name()?)
+            && paths.auth_file.parent()?.canonicalize().ok()? == parent
+        {
+            return None;
+        }
+        opencode_storage::guarded_file::read_regular_prefix(
+            &parent,
+            std::path::Path::new(name),
+            MAX_CATALOG_BYTES + 1,
+        )
+        .filter(|bytes| !bytes.is_empty() && bytes.len() <= MAX_CATALOG_BYTES)
+    })
+    .ok()?;
+    let text = source
+        .as_ref()
+        .map(|bytes| std::str::from_utf8(bytes))
+        .transpose()
+        .ok()?;
+    catalog_from_source(paths, text).ok()
 }
 
 pub(super) fn key(

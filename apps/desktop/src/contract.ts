@@ -4448,6 +4448,18 @@ export async function readReviewContext(reviewTicket: string, path: string): Pro
   return result.diff;
 }
 
+/** One current raster from an already displayed, native uncommitted review.
+ * The host rechecks policy, owner, review and file identity. No viewer fallback. */
+export async function readReviewImage(reviewTicket: string, path: string): Promise<WorkspaceMedia> {
+  if (!isTauri() || !validNativeTicket(reviewTicket) || !untrackedPath(path, false) ||
+      !/\.(?:png|jpe?g|gif|webp)$/i.test(path)) throw new Error(reviewChanged);
+  const reply = await invoke<{ review_ticket: string; media: WorkspaceMedia }>(
+    'read_review_image', { reviewTicket, path },
+  );
+  if (reply?.review_ticket !== reviewTicket || reply.media?.path !== path) throw new Error(reviewChanged);
+  return reply.media;
+}
+
 /** The host binds this explicit choice to the displayed bytes before showing Save. */
 export async function prepareReviewExport(
   reviewTicket: string | undefined,

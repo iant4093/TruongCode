@@ -23,6 +23,10 @@ use opencode_tools::path_guard::{guard_workspace_path, DenyFilter, GuardedPath};
 use std::{path::Path, sync::Arc};
 use uuid::Uuid;
 
+#[path = "git_diff_host/image.rs"]
+mod image;
+use crate::tui::media::Preview;
+
 pub(super) struct Reply {
     ticket: Uuid,
     source: ReviewSource,
@@ -34,6 +38,7 @@ pub(super) struct Reply {
 
 enum Payload {
     Changes(GitChanges),
+    Image(Option<Arc<crate::tui::thumbnail::Thumbnail>>),
     Bases(Vec<GitReviewBase>),
 }
 
@@ -377,6 +382,14 @@ impl Host {
         let Overlay::Diff(menu) = &mut self.state.overlay else {
             return;
         };
+        let image = if menu.preview.is_some() {
+            let Some((path, raster)) = menu.requested_image(&session, &self.active_agent) else {
+                return self.git_unavailable();
+            };
+            Some((path.to_owned(), raster))
+        } else {
+            None
+        };
         let listing = menu.bases.is_some();
         let selected = if listing { None } else { menu.base.clone() };
         if (listing || selected.is_some())
@@ -393,6 +406,7 @@ impl Host {
         let cancel = Arc::downgrade(menu.loading.insert(Arc::new(ticket)));
         let sender = self.bg_tx.clone();
         let agent = self.active_agent.clone();
+        let policy = self.directory_policy();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let active = || cancel.strong_count() != 0 && !access.ctx.cancel.is_cancelled();
@@ -408,7 +422,28 @@ impl Host {
                     }
             };
             let workspace = &access.ctx.workspace_root;
-            let payload = if listing {
+            let payload = if let Some((path, raster)) = image {
+                let live = || active() && pin.is_current();
+                let thumbnail = (|| {
+                    if !live() || !policy() || !access.current_image(&path, raster) {
+                        return None;
+                    }
+                    // Re-check membership as well as identity. A commit
+                    // can remove a change without touching its file.
+                    let review =
+                        review_git_changes_guarded(workspace, session.id, source, None, allow_file)
+                            .ok()?;
+                    if !image::complete(&review) || review.session_id != session.id || !live() {
+                        return None;
+                    }
+                    let mut matches = review.files.iter().filter(|file| file.path == path);
+                    if access.image_card(matches.next()?)? != raster || matches.next().is_some() {
+                        return None;
+                    }
+                    access.load_image(&path, raster, live).map(Arc::new)
+                })();
+                Some(Payload::Image(thumbnail))
+            } else if listing {
                 review_git_bases_guarded(workspace, allow_ref)
                     .ok()
                     .map(Payload::Bases)
@@ -427,10 +462,18 @@ impl Host {
                         review.session_id == session.id && review.source == source && review.is_git
                     })
                     .map(|review| {
+                        let images = image::complete(&review);
                         Payload::Changes(GitChanges::read(
                             review,
                             &access.protected,
                             &access.redactor,
+                            |file| {
+                                if images && active() && pin.is_current() {
+                                    access.image_card(file)
+                                } else {
+                                    None
+                                }
+                            },
                         ))
                     })
             };
@@ -469,8 +512,26 @@ impl Host {
         else {
             return self.git_unavailable();
         };
+        if matches!(payload, Payload::Image(_)) && !self.directory_policy_current() {
+            return self.git_unavailable();
+        }
         if let Overlay::Diff(menu) = &mut self.state.overlay {
             match payload {
+                Payload::Image(thumbnail) => {
+                    let Some((path, raster)) = menu.requested_image(&reply.session, &reply.agent)
+                    else {
+                        return self.git_unavailable();
+                    };
+                    // The result can have waited in a queue. Do not paint stale
+                    // bytes, or redisplay a newly denied or protected filename.
+                    if !access.current_image(path, raster) {
+                        return self.git_unavailable();
+                    }
+                    if let Some(window) = &mut menu.preview {
+                        window.preview = thumbnail.map_or(Preview::Metadata, Preview::Ready);
+                    }
+                    menu.loading = None;
+                }
                 Payload::Bases(mut bases) if menu.bases.is_some() && access.allow_bases(None) => {
                     bases.retain(|value| {
                         value.permitted(|name| name == "." || access.reference(name))
@@ -486,9 +547,13 @@ impl Host {
                         }) =>
                 {
                     menu.bind_review(reply.session, reply.agent, reply.pin);
-                    changes.install(menu, &access.protected, &access.redactor, |path| {
-                        access.file(path)
-                    });
+                    changes.install(
+                        menu,
+                        &access.protected,
+                        &access.redactor,
+                        |path| access.file(path),
+                        |path, raster| access.current_image(path, raster),
+                    );
                 }
                 _ => self.git_unavailable(),
             }

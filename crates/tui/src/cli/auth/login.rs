@@ -1,12 +1,63 @@
-//! Optional local profile review. Only a profile label can reach the key
+//! Offline environment checks and optional local profile review. Only a profile label can reach the key
 //! store. The provider, endpoint and credential input stay out of the form.
 
 use super::{
     choose, interactive, pick_profile, profile_choices, AuthFile, Choice, CliError, Labels,
 };
 use opencode_integrations::config::AuthStore;
+use std::io::Write;
 
 const MAX_NAME: usize = 64;
+
+/// Check the configured binding only. Environment overrides and saved
+/// profiles are independent, and presence says nothing about server access.
+pub(in crate::cli) fn check_environment(args: &crate::cli::LoginArgs) -> Result<i32, CliError> {
+    if args.profile.is_some() || !args.answer.is_empty() {
+        return Err(error("Omit --profile and --answer with --method env."));
+    }
+    let exact = || error("Supply an exact, unique catalog provider ID with --method env.");
+    let id = args
+        .provider
+        .as_deref()
+        .filter(|id| {
+            !id.is_empty()
+                && id.trim() == *id
+                && !id.chars().any(crate::reference::lines::unsafe_character)
+        })
+        .ok_or_else(exact)?;
+    let unavailable =
+        || error("The local model catalog or key variable is invalid or unavailable.");
+    let root = crate::runtime::current_workspace_root().map_err(|_| unavailable())?;
+    let paths = crate::runtime::config_paths(&root).map_err(|_| unavailable())?;
+    let catalog = crate::runtime::offline_catalog(&paths).ok_or_else(unavailable)?;
+    let mut matches = catalog.providers.iter().filter(|spec| spec.id == id);
+    let provider = matches.next().ok_or_else(exact)?;
+    if matches.next().is_some() {
+        return Err(exact());
+    }
+    if !super::variables(provider).all(valid_binding) {
+        return Err(unavailable());
+    }
+    if !super::variables(provider).any(super::env_present) {
+        return Err(error(
+            "No nonblank environment key is set for this provider.",
+        ));
+    }
+    crate::cli::print_listing(|out| {
+        writeln!(
+            out,
+            "An environment key is set. No provider request was made."
+        )
+    })
+}
+
+fn valid_binding(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {

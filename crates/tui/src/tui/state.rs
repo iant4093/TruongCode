@@ -2544,6 +2544,9 @@ pub struct AppState {
     // Steer receipts and live sends do not carry persisted timestamps.
     // Never substitute their local arrival time.
     pub(super) prompt_times: HashMap<Uuid, (usize, i64)>,
+    // Only a settled foreground turn can prove a reply was complete.
+    // Stored partial answers can have the same part shape as a full one.
+    pub(super) completed_reply: Option<(Uuid, i64)>,
     pub(super) pending_files: crate::cli::attachments::PendingFiles,
     pub(super) prompt_images: Option<super::thumbnail::PromptImages>,
     pub(super) session_images: Option<super::thumbnail::session::SessionImages>,
@@ -2842,6 +2845,7 @@ impl AppState {
             partial_prompts: Default::default(),
             prompt_rows: Default::default(),
             prompt_times: Default::default(),
+            completed_reply: None,
             pending_files: Default::default(),
             prompt_images: None,
             session_images: None,
@@ -3223,6 +3227,7 @@ impl AppState {
         self.partial_prompts.clear();
         self.prompt_rows.clear();
         self.prompt_times.clear();
+        self.completed_reply = None;
         self.session_images = None;
         self.folded_summaries.clear();
         self.expanded_prompt = None;
@@ -3969,6 +3974,7 @@ impl AppState {
                 self.pending_secret = None;
                 self.secret_backlog.clear();
                 self.last_stop = Some(*reason);
+                self.completed_reply = None;
                 self.stream_assistant = None;
                 self.stream_reasoning = None;
                 match reason {
@@ -4119,6 +4125,7 @@ impl AppState {
         self.stream_assistant = None;
         self.stream_reasoning = None;
         self.last_stop = Some(TurnStopReason::Error);
+        self.completed_reply = None;
         self.last_error = Some(message.to_owned());
         self.push_notice(NoticeKind::Error, format!("Turn failed: {message}"));
     }
@@ -4157,6 +4164,7 @@ impl AppState {
         self.busy = true;
         self.cancelling = false;
         self.last_stop = None;
+        self.completed_reply = None;
         self.turn_finished_seen = false;
         self.push_notice(NoticeKind::Info, "Compacting context…");
         true
@@ -5413,6 +5421,7 @@ impl AppState {
         self.last_error = None;
         self.failure = None;
         self.last_stop = None;
+        self.completed_reply = None;
         self.turn_finished_seen = false;
         self.on_submission();
         self.stream_assistant = None;

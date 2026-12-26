@@ -25,7 +25,6 @@ pub(super) struct Intent {
     stamp: Stamp,
     source: ReviewSource,
     command: Option<Uuid>,
-    owner: Option<Arc<Owner>>,
     confirm: Option<(usize, Uuid)>,
 }
 
@@ -70,7 +69,6 @@ impl Intent {
             stamp: state.stash_stamp(),
             source,
             command,
-            owner: None,
             confirm: None,
         })
     }
@@ -91,18 +89,17 @@ impl Menu {
         agent: Option<String>,
         pin: WorkspaceDirectory,
     ) {
-        if let Some(draft) = &mut self.draft {
-            draft.owner = Some(Arc::new(Owner {
-                session,
-                agent,
-                pin,
-            }));
-        }
+        self.owner = Some(Arc::new(Owner {
+            session,
+            agent,
+            pin,
+        }));
     }
     pub(in crate::tui) fn review_file(&self) -> Option<&File> {
         let draft = self.draft.as_ref()?;
-        draft.owner.as_ref()?;
-        if self.source != draft.source
+        self.owner.as_ref()?;
+        if self.preview.is_some()
+            || self.source != draft.source
             || self.limited
             || self.omitted != 0
             || self.source == ReviewSource::Session
@@ -156,7 +153,7 @@ impl Menu {
     ) -> Option<&File> {
         let intent = self.draft.as_ref()?;
         (intent.current(state)
-            && intent.owner.as_ref()?.current(session, agent)
+            && self.owner.as_ref()?.current(session, agent)
             && self.review_confirmation() == Some(ticket)
             && self.painted.draft == Some(ticket))
         .then_some(())?;
