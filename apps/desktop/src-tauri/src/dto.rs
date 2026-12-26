@@ -562,6 +562,12 @@ pub struct McpServerSettingDto {
     pub summary: String,
     /// Whether the global config enables this server.
     pub enabled: bool,
+    /// Explicit metadata discovery only. Every skill read needs a fresh decision.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skills: bool,
+    /// Opaque review of this exact saved registration, never a digest of its secrets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills_revision: Option<String>,
     /// Exact stdio command (empty for HTTP servers) — same data as `summary`,
     /// needed to prefill the edit form.
     pub command: String,

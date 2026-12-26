@@ -3614,6 +3614,56 @@ fn worker_details_keep_exact_ancestry_and_history_private_in_both_layouts() {
 }
 
 #[test]
+fn paste_pointer_reveals_only_the_clicked_fold_in_both_private_composers() {
+    for mode in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let mut term = Pty::launch_mode(root.path(), "http://127.0.0.1:1", &[mode], None, None);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"a\x1b[200~ONE\nFIRST_INSIDE\nTHREE\x1b[201~b\x1b[200~four\nSECOND_INSIDE\nsix\x1b[201~c");
+        let folded = "a[Pasted 3 lines]b[Pasted 3 lines]c";
+        screen.check(&mut term, &[folded], &["FIRST_INSIDE", "SECOND_INSIDE"]);
+        let (x, y) = screen
+            .parser
+            .screen()
+            .contents()
+            .lines()
+            .enumerate()
+            .find_map(|(row, line)| {
+                let (before, _) = line.split_once(folded)?;
+                Some((before.chars().count() + 4, row + 1))
+            })
+            .unwrap();
+        term.send(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m").as_bytes());
+        screen.check(
+            &mut term,
+            &["aONE", "FIRST_INSIDE", "THREEb[Pasted 3 lines]c"],
+            &["SECOND_INSIDE"],
+        );
+        term.send(b"X");
+        screen.check(&mut term, &["THREEb[Pasted 3 lines]cX"], &["SECOND_INSIDE"]);
+        term.send(b"\x18v");
+        screen.check(
+            &mut term,
+            &["FIRST_INSIDE", "THREEbfour", "SECOND_INSIDE", "sixcX"],
+            &["[Pasted"],
+        );
+        term.send(b"\x18v");
+        screen.check(
+            &mut term,
+            &[&format!("{folded}X")],
+            &["FIRST_INSIDE", "SECOND_INSIDE"],
+        );
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for private in ["FIRST_INSIDE", "SECOND_INSIDE", "[Pasted 3 lines]"] {
+            assert!(!public.contains(private), "released {private}");
+        }
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("\x1b]52;"));
+    }
+}
+
+#[test]
 fn repeating_folded_paste_once_reveals_one_private_block_in_both_layouts() {
     for mini in [true, false] {
         let root = tempfile::tempdir().unwrap();
@@ -6677,6 +6727,83 @@ async fn terminal_tab_status_shows_only_the_kind_of_hidden_attention_or_failure(
         assert!(!public.contains(label) && !public.contains("UNSENT_FOREGROUND"));
         assert!(!public.contains("[running]") && !public.contains("sessions ·"));
         server.shutdown().await;
+    }
+}
+
+#[test]
+fn terminal_vertical_tab_marquee_wraps_then_restores_the_clipped_title_on_leave() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = ConfigPaths::from_roots(
+        root.path().join("config"),
+        root.path().join("data"),
+        root.path().join("project"),
+    );
+    let cmd = Pty::fixture_command(
+        root.path(),
+        "http://127.0.0.1:1",
+        &["tui"],
+        None,
+        None,
+        None,
+        None,
+    );
+    let db = SqliteRepository::open(database_path(&paths)).unwrap();
+    let source = db.list_sessions().unwrap().pop().unwrap();
+    let title = "Trace the flaky marquee across every terminal we ship";
+    db.update_session_title(source.id, title).unwrap();
+    fs::write(
+        paths.data_dir.join("tui-view.json"),
+        serde_json::json!({
+            "tab_strip":"always","vertical_tabs":true,"tab_width":24,"animations":true
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut term = Pty::attach(cmd, false);
+    let mut screen = WorkbenchScreen::new();
+    screen.wait(&mut term, &["RECENT_REPLY"]);
+    term.send(b"\x0e\x1b[200~MY_DRAFT\x1b[201~");
+    screen.wait(&mut term, &["MY_DRAFT", " 1 Trace the flaky"]);
+    let row = |s: &WorkbenchScreen| {
+        s.parser
+            .screen()
+            .contents()
+            .lines()
+            .nth(2)
+            .unwrap()
+            .chars()
+            .take(24)
+            .collect::<String>()
+    };
+    let original = row(&screen);
+    assert!(
+        original.contains('…') && !original.contains("ship"),
+        "{original}"
+    );
+    term.send(b"\x1b[<35;8;3M");
+    screen.wait(&mut term, &["Tab 1", "· Trace", "MY_DRAFT"]);
+    let moved = row(&screen);
+    assert!(
+        moved.contains("· Trace") && moved.starts_with(" 1 ") && moved.ends_with(" │"),
+        "{moved}"
+    );
+    term.send(b"\x1b[<35;80;15M");
+    screen.check(
+        &mut term,
+        &["opencode-rs", " 1 Trace the flaky", "MY_DRAFT"],
+        &["· Trace"],
+    );
+    assert_eq!(row(&screen), original);
+    term.send(b"X");
+    screen.check(&mut term, &["MY_DRAFTX"], &["· Trace"]);
+    assert_eq!(row(&screen), original);
+    term.shutdown();
+    assert_eq!(db.list_sessions().unwrap().len(), 2);
+    assert_eq!(db.get_session(source.id).unwrap().unwrap().title, title);
+    assert_eq!(db.load_messages(source.id).unwrap().len(), 4);
+    let public = Pty::primary(&term.bytes);
+    for text in ["Trace", "marquee", "MY_DRAFT", "RECENT_REPLY"] {
+        assert!(!public.contains(text));
     }
 }
 

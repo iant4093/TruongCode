@@ -14,16 +14,22 @@ use uuid::Uuid;
 pub(super) struct WorkspaceRead {
     repository: SqliteRepository,
     secrets: Arc<dyn EnvSecretProvider>,
+    skills: Option<Arc<crate::skills::LiveSkillTool>>,
     // Same-step reads finish before their combined result is persisted.
     claims: Mutex<VecDeque<(Uuid, Uuid, String)>>,
 }
 
 impl WorkspaceRead {
+    pub(super) fn with_skills(mut self, skills: Arc<crate::skills::LiveSkillTool>) -> Self {
+        self.skills = Some(skills);
+        self
+    }
     pub(super) fn new(repository: SqliteRepository, secrets: Arc<dyn EnvSecretProvider>) -> Self {
         Self {
             repository,
             secrets,
             claims: Mutex::default(),
+            skills: None,
         }
     }
 }
@@ -37,6 +43,9 @@ impl Tool for WorkspaceRead {
         let mut def = ReadTool::for_agent().definition();
         def.description.push_str(" When the user asks about previous work, history://search lists recent workspace sessions or ranks matches from recent visible text. Read history://<UUID> for visible entries, newest first, or add query to search that session. Both require approval. Use 1-based offset and limit 1–20. Prefer an anchor instead of offset to keep a stable position when the session changes.");
         def.description.push_str(" Read output://<UUID> to page a long tool result in this session using the suggested 1-based offset and column.");
+        if self.skills.is_some() {
+            def.description.push_str(" Read a skill:// path only from the skill tool in this request. Review is required. Use offset and column to continue.");
+        }
         def.parameters["properties"]["subagents"] = serde_json::json!({"type":"boolean","description":"Only for history:// search or reads. Set true when the user requests prior worker conversations. Requires separate approval."});
         def.parameters["properties"]["calls"] = serde_json::json!({"type":"boolean","description":"Only for history://<UUID> without query. When the user asks about tool usage, include one-line tool categories alongside text. No arguments or results. Requires separate consent on each read."});
         def.parameters["properties"]["anchor"] = serde_json::json!({"type":"string","description":"history://<UUID> only. Visible part UUID printed by history search or read. Use without offset."});
@@ -58,6 +67,16 @@ impl Tool for WorkspaceRead {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        if args["path"].as_str().is_some_and(|path| {
+            path.trim_start()
+                .get(..8)
+                .is_some_and(|prefix| prefix.replace('\\', "/").eq_ignore_ascii_case("skill://"))
+        }) {
+            let active = self.skills.as_ref().ok_or_else(|| {
+                ToolError::InvalidInput("No active MCP skill. Use the skill tool first.".into())
+            })?;
+            return active.read_remote(args, ctx).await;
+        }
         if args["path"]
             .as_str()
             .is_some_and(|p| p.starts_with("output://"))

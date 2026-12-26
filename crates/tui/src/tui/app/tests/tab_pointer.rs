@@ -1608,6 +1608,201 @@ async fn clipped(f: &TuiFixture) -> (Host, [Uuid; 3]) {
 }
 
 #[tokio::test]
+async fn tab_marquee_advances_whole_graphemes_once_and_leaves_the_header_and_draft_still() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let (mut host, ids) = clipped(&fixture).await;
+    let title = "e\u{301}界Read the complete label without cutting the last word";
+    changed_title(&mut host, ids[0], title);
+    host.state.view.vertical_tabs = true;
+    host.state.view.tab_width = 24;
+    host.state.view.animations = true;
+    let curs = host.state.composer.cursor();
+    let before = lines(&mut host, W, H);
+    let (prefix, _) = before[2].split_once("e\u{301}").unwrap();
+    assert!(prefix.contains('1'));
+    assert!(!send(&mut host, Moved, 7, 2, KeyModifiers::NONE).await);
+    let initial = host.state.tab_pointer.hover_deadline().unwrap();
+    assert!(host.finish_tab_hover_at((W, H).into(), initial));
+    let preview = lines(&mut host, W, H);
+    assert!(preview[0].contains("Tab 1"));
+    assert_eq!(preview[1..], before[1..]);
+    let mut frame = host.state.tab_pointer.marquee_deadline().unwrap();
+    assert_eq!(frame - initial, Duration::from_millis(380));
+    assert!(!host.finish_tab_hover_at((W, H).into(), frame - Duration::from_millis(1)));
+    assert!(!send(&mut host, Moved, 8, 2, KeyModifiers::NONE).await);
+    assert_eq!(host.state.tab_pointer.marquee_deadline(), Some(frame));
+    let mut wrapped = false;
+    let cycle = title.chars().count() - 1 + 3;
+    for step in 1..=cycle {
+        assert_eq!(host.state.tab_pointer.marquee_deadline(), Some(frame));
+        assert!(host.finish_tab_hover_at((W, H).into(), frame));
+        let current = lines(&mut host, W, H);
+        assert_eq!(current[0..2], preview[0..2]);
+        assert_eq!(current[3..], preview[3..]);
+        assert!(
+            current[2].starts_with(prefix) && current[2].contains(" │"),
+            "{}",
+            current[2]
+        );
+        if step == 1 {
+            assert!(current[2].starts_with(&format!("{prefix}界")));
+        } else if step == 2 {
+            assert!(current[2].starts_with(&format!("{prefix}Read the")));
+        }
+        wrapped |= current[2].contains("· e\u{301}");
+        frame += Duration::from_millis(80);
+    }
+    assert!(wrapped);
+    assert_eq!(lines(&mut host, W, H), preview);
+    assert!(!send(&mut host, Moved, 8, 2, KeyModifiers::NONE).await);
+    assert!(host.state.tab_pointer.marquee_deadline().is_none());
+    assert!(send(&mut host, Moved, 80, 12, KeyModifiers::NONE).await);
+    assert_eq!(lines(&mut host, W, H), before);
+    assert_eq!(host.state.composer.text(), "private gamma");
+    assert_eq!(host.state.composer.cursor(), curs);
+    assert_eq!(order(&host), ids);
+    assert_eq!(host.session_id, ids[2]);
+}
+
+#[tokio::test]
+async fn tab_marquee_only_starts_for_an_authorized_animated_vertical_label() {
+    for change in [
+        "horizontal",
+        "static",
+        "archive",
+        "policy",
+        "rename",
+        "owner",
+        "secret",
+    ] {
+        let fixture = TuiFixture::new("http://127.0.0.1:1");
+        let (mut host, ids) = clipped(&fixture).await;
+        let vertical = change != "horizontal";
+        host.state.view.vertical_tabs = vertical;
+        host.state.view.animations = change != "static";
+        if change == "secret" {
+            changed_title(&mut host, ids[0], &format!("{LONG} tui-test-key"));
+        }
+        lines(&mut host, W, H);
+        send(
+            &mut host,
+            Moved,
+            7,
+            if vertical { 2 } else { 1 },
+            KeyModifiers::NONE,
+        )
+        .await;
+        assert_eq!(host.finish_tab_hover((W, H).into()), change != "secret");
+        let screen = lines(&mut host, W, H);
+        if matches!(change, "horizontal" | "static" | "secret") {
+            assert_eq!(screen[0].contains("Tab 1"), change != "secret");
+            assert!(host.state.tab_pointer.marquee_deadline().is_none());
+            continue;
+        }
+        let due = host.state.tab_pointer.marquee_deadline().unwrap();
+        match change {
+            "archive" => host
+                .runtime
+                .repository
+                .set_session_archived(ids[0], true)
+                .unwrap(),
+            "policy" => {
+                fixture.write_global_config("[permissions.read]\n'history://search'='deny'\n")
+            }
+            "rename" => {
+                host.runtime
+                    .repository
+                    .update_session_title(ids[0], "elsewhere")
+                    .unwrap();
+            }
+            "owner" => host.state.session_id = Some(Uuid::new_v4()),
+            _ => unreachable!(),
+        }
+        assert!(host.finish_tab_hover_at((W, H).into(), due), "{change}");
+        assert!(
+            host.state.tab_pointer.marquee_deadline().is_none(),
+            "{change}"
+        );
+        assert!(!lines(&mut host, W, H)[0].contains("Tab 1"));
+    }
+}
+
+#[tokio::test]
+async fn tab_marquee_interrupts_on_input_reflow_or_stale_state_without_losing_close_targets() {
+    for change in [
+        "leave", "focus", "press", "close", "key", "resize", "redact", "archive", "setting",
+    ] {
+        let fixture = TuiFixture::new("http://127.0.0.1:1");
+        let (mut host, ids) = clipped(&fixture).await;
+        host.state.view.vertical_tabs = true;
+        host.state.view.animations = true;
+        host.state.view.tab_width = 24;
+        let before = lines(&mut host, W, H);
+        send(&mut host, Moved, 7, 2, KeyModifiers::NONE).await;
+        assert!(host.finish_tab_hover((W, H).into()));
+        let due = host.state.tab_pointer.marquee_deadline().unwrap();
+        assert!(host.finish_tab_hover_at((W, H).into(), due));
+        let scrolled = lines(&mut host, W, H);
+        assert!(scrolled[2].contains("eview Unicode") && !scrolled[2].contains("Review"));
+        let next = host.state.tab_pointer.marquee_deadline().unwrap();
+        match change {
+            "leave" => {
+                send(&mut host, Moved, 80, 10, KeyModifiers::NONE).await;
+            }
+            "focus" => {
+                host.handle_terminal_event(Event::FocusLost).await;
+            }
+            "press" => {
+                send(&mut host, Down(Left), 8, 2, KeyModifiers::NONE).await;
+                send(&mut host, Drag(Left), 8, 3, KeyModifiers::NONE).await;
+            }
+            "close" => {
+                send(&mut host, Moved, 22, 2, KeyModifiers::NONE).await;
+                let close = lines(&mut host, W, H);
+                assert!(close[2].contains("✕│"));
+                assert_eq!(close[2].replace('✕', " "), scrolled[2]);
+                assert!(send(&mut host, Down(Left), 22, 2, KeyModifiers::NONE).await);
+                assert!(host.state.tab_pointer.marquee_deadline().is_none());
+                assert!(lines(&mut host, W, H)[2].contains("✕│"));
+                assert!(send(&mut host, Up(Left), 22, 2, KeyModifiers::NONE).await);
+                assert_eq!(order(&host), ids[1..]);
+                assert_eq!(host.state.composer.text(), "private gamma");
+                continue;
+            }
+            "key" => host_key_plain(&mut host, KeyCode::Left).await,
+            "resize" => {
+                host.finish_tab_hover_at((W - 1, H).into(), next);
+            }
+            "redact" => {
+                host.state.tabs.redact_titles(|_| false);
+            }
+            "archive" => {
+                host.runtime
+                    .repository
+                    .set_session_archived(ids[0], true)
+                    .unwrap();
+            }
+            "setting" => host.state.view.animations = false,
+            _ => unreachable!(),
+        }
+        if host.state.tab_pointer.marquee_deadline().is_some() {
+            assert!(host.finish_tab_hover_at((W, H).into(), next));
+        }
+        assert!(
+            host.state.tab_pointer.marquee_deadline().is_none(),
+            "{change}"
+        );
+        let after = lines(&mut host, W, H);
+        assert!(!after[0].contains("Tab 1"), "{change}");
+        if !matches!(change, "press" | "redact") {
+            assert_eq!(after[2], before[2], "{change}");
+        }
+        assert_eq!(host.state.composer.text(), "private gamma");
+        assert_eq!(order(&host), ids);
+    }
+}
+
+#[tokio::test]
 async fn clipped_titles_use_only_left_status_cells_and_settle_once_per_hover() {
     let provider = MockAnthropic::start().await;
     for vertical in [false, true] {

@@ -251,6 +251,18 @@ pub(crate) fn reference_text_check(
     text_check(&provider, &provider.auth)
 }
 
+fn reviewed_resource_reader(manager: McpManager, repository: SqliteRepository) -> Arc<dyn Tool> {
+    Arc::new(
+        ReadMcpResourceTool::new(manager).with_skill_sources(move |session| {
+            repository.mcp_skill_sources(session).map_err(|_| {
+                opencode_core::ToolError::Other(
+                    "Could not check MCP skill origins for this chat.".into(),
+                )
+            })
+        }),
+    )
+}
+
 fn text_check(
     provider: &dyn EnvSecretProvider,
     auth: &opencode_integrations::config::AuthStore,
@@ -972,7 +984,22 @@ impl Runtime {
         // AGENTS.md). Connected MCP servers' `initialize` instructions (T57)
         // are appended after the MCP connect below, and the layered AGENTS.md
         // instructions always stay last.
-        let skills = LiveSkillTool::new(loaded.paths.clone(), &loaded.skills);
+        let mcp = McpManager::new()
+            .with_app_views(options.desktop_app_views && loaded.config.mcp_app_views);
+        let enabled_servers: Vec<McpServerConfig> =
+            loaded.config.enabled_mcp_servers().cloned().collect();
+        let mcp_outcomes = if enabled_servers.is_empty() {
+            Vec::new()
+        } else {
+            mcp.connect_all(&enabled_servers).await
+        };
+        let skills = Arc::new(
+            LiveSkillTool::new(loaded.paths.clone(), &loaded.skills).with_remote(
+                &loaded,
+                &mcp,
+                &repository,
+            ),
+        );
         let section = if model.supports_tools == Some(false) {
             None
         } else {
@@ -1000,11 +1027,13 @@ impl Runtime {
                 })
                 .collect(),
         );
+        let mut reader =
+            workspace_read::WorkspaceRead::new(repository.clone(), env_secret_provider.clone());
+        if skills.has_remote() && skills.available(permission_requester.as_ref()) {
+            reader = reader.with_skills(Arc::clone(&skills));
+        }
         let mut tools: Vec<Arc<dyn Tool>> = vec![
-            Arc::new(workspace_read::WorkspaceRead::new(
-                repository.clone(),
-                env_secret_provider.clone(),
-            )),
+            Arc::new(reader),
             cd::tool(repository.clone()),
             Arc::new(WriteTool::new().with_formatters(formatters.clone())),
             Arc::new(EditTool::new().with_formatters(formatters.clone())),
@@ -1056,17 +1085,8 @@ impl Runtime {
         // tool re-reads the skill files at call time, so a long-lived TUI
         // session picks up hand-edited/added/removed skills without a restart.
         if skills.available(permission_requester.as_ref()) {
-            tools.push(Arc::new(skills));
+            tools.push(skills);
         }
-        let mcp = McpManager::new()
-            .with_app_views(options.desktop_app_views && loaded.config.mcp_app_views);
-        let enabled_servers: Vec<McpServerConfig> =
-            loaded.config.enabled_mcp_servers().cloned().collect();
-        let mcp_outcomes = if enabled_servers.is_empty() {
-            Vec::new()
-        } else {
-            mcp.connect_all(&enabled_servers).await
-        };
         // Keep the list and its exclusion set on the same snapshot even
         // when a server replaces its tools during startup.
         let initial_mcp_tools = mcp.tools();
@@ -1088,7 +1108,7 @@ impl Runtime {
                 mcp_managed_tool_names.insert(POLL_MCP_EVENTS_TOOL.to_owned());
             }
             tools.push(Arc::new(ListMcpResourcesTool::new(mcp.clone())));
-            tools.push(Arc::new(ReadMcpResourceTool::new(mcp.clone())));
+            tools.push(reviewed_resource_reader(mcp.clone(), repository.clone()));
             tools.push(Arc::new(SubscribeMcpResourceTool::new(mcp.clone())));
             tools.push(Arc::new(UnsubscribeMcpResourceTool::new(mcp.clone())));
             for name in [
@@ -1279,11 +1299,37 @@ impl Runtime {
         self.tool_inventory(None, self.turn_skills(), self.permission_requester.as_ref())
     }
 
+    /// Current listed remote IDs and their host-assigned server names for
+    /// completion. Recheck both this view and the originating connections at
+    /// insertion. These labels have no effect on permission or loading.
+    pub fn mcp_skill_mentions(&self, agent: Option<&str>) -> Vec<(String, String)> {
+        let agent = agent.unwrap_or("build");
+        if self
+            .exact_primary_model(agent)
+            .is_none_or(|model| model.supports_tools == Some(false))
+            || self.mcp.skill_sources().is_empty()
+        {
+            return Vec::new();
+        }
+        let policy = if let Some(primary) = self.custom_primary_agent(agent) {
+            if !primary_tool_allowed(&primary.definition.tools, SKILL_TOOL_NAME) {
+                return Vec::new();
+            }
+            self.agent_permission_requester(&primary.definition)
+        } else {
+            Arc::clone(&self.permission_requester)
+        };
+        self.turn_skills().remote_ids(policy.as_ref())
+    }
+
     fn turn_skills(&self) -> Arc<LiveSkillTool> {
-        Arc::new(LiveSkillTool::refresh(
-            &self.loaded.paths,
-            &self.loaded.skills,
-        ))
+        Arc::new(
+            LiveSkillTool::refresh(&self.loaded.paths, &self.loaded.skills).with_remote(
+                &self.loaded,
+                &self.mcp,
+                &self.repository,
+            ),
+        )
     }
 
     // Reopened workers and command subtasks cannot become fresh delegation
@@ -1343,6 +1389,20 @@ impl Runtime {
         // The first addition and final removal also take effect on this turn.
         let previous = tools.iter().position(|tool| tool.name() == SKILL_TOOL_NAME);
         if skills.available(policy) {
+            if skills.has_remote() {
+                if let (Some(read), Some(secrets)) = (
+                    tools.iter_mut().find(|tool| tool.name() == "read"),
+                    &self.env_secret_provider,
+                ) {
+                    *read = Arc::new(
+                        workspace_read::WorkspaceRead::new(
+                            self.repository.clone(),
+                            Arc::clone(secrets),
+                        )
+                        .with_skills(Arc::clone(&skills)),
+                    );
+                }
+            }
             if let Some(index) = previous {
                 tools[index] = skills
             } else {
@@ -1361,7 +1421,10 @@ impl Runtime {
                 tools.push(Arc::new(PollMcpEventsTool::new(self.mcp.clone())));
             }
             tools.push(Arc::new(ListMcpResourcesTool::new(self.mcp.clone())));
-            tools.push(Arc::new(ReadMcpResourceTool::new(self.mcp.clone())));
+            tools.push(reviewed_resource_reader(
+                self.mcp.clone(),
+                self.repository.clone(),
+            ));
             tools.push(Arc::new(SubscribeMcpResourceTool::new(self.mcp.clone())));
             tools.push(Arc::new(UnsubscribeMcpResourceTool::new(self.mcp.clone())));
         }

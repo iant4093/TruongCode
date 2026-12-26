@@ -17,9 +17,8 @@ impl Setting {
         // terminal must never enable copying, editor access or extra output.
         match self {
             Mouse | CopySelection | NewChatLocation | RememberTabs | Title | TerminalStatus
-            | FileContext | MiniReplay | MiniReplies | Bell | ImagePreviews | SessionImages => {
-                false
-            }
+            | DesktopAlerts | FileContext | MiniReplay | MiniReplies | Bell | ImagePreviews
+            | SessionImages => false,
             Verbosity | Scrollbar | Exploration | Summaries | Thinking | Tools | Markdown
             | Diffs | OnSend | Animations | Hints | Tabs | OutputRate | FoldPrompts | Speed
             | Acceleration | Leader | ExtraLeader | LeaderDigits | AltArrows | TabLayout

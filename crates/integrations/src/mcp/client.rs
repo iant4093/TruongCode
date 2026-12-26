@@ -16,6 +16,19 @@ use super::transport::RpcTransport;
 use super::{modern, McpError, McpTransport, MCP_PROTOCOL_VERSION, MODERN_PROTOCOL_VERSION};
 
 const MAX_TOOL_PAGES: usize = 64;
+const SKILLS: &str = "io.modelcontextprotocol/skills";
+
+fn negotiated_skills(enabled: bool, capabilities: &serde_json::Map<String, Value>) -> bool {
+    enabled
+        && capabilities.get("resources").is_some_and(Value::is_object)
+        && capabilities
+            .get("extensions")
+            .and_then(|extensions| extensions.get(SKILLS))
+            .is_some_and(|extension| {
+                extension.is_object()
+                    && extension.get("directoryRead").is_none_or(Value::is_boolean)
+            })
+}
 
 /// Prompt/resource capabilities advertised by the server in its `initialize` result.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -24,6 +37,7 @@ pub(crate) struct ServerCapabilities {
     pub(crate) events: bool,
     pub(crate) prompts: bool,
     pub(crate) resources: bool,
+    pub(crate) skills: bool,
 }
 
 /// Parsed `initialize` outcome: negotiated protocol, optional instructions and capabilities.
@@ -53,11 +67,21 @@ pub(crate) struct McpClient {
     // The negotiated capability, not a nonempty resources/list, grants
     // access to private views, which need not appear in the public list.
     app_resources: std::sync::OnceLock<u64>,
+    skills: bool,
+    skill_generation: std::sync::OnceLock<u64>,
 }
 
 impl McpClient {
     pub(super) fn session_generation(&self) -> u64 {
         self.transport.session_generation()
+    }
+
+    pub(super) fn skills_enabled(&self) -> bool {
+        self.skills
+    }
+
+    pub(super) fn supports_skills(&self, generation: u64) -> bool {
+        self.skill_generation.get() == Some(&generation) && self.session_generation() == generation
     }
 
     pub(super) fn supports_app_view(&self, generation: u64) -> bool {
@@ -86,16 +110,29 @@ impl McpClient {
             modern,
             event_review_key: std::sync::OnceLock::new(),
             app_resources: std::sync::OnceLock::new(),
+            skills: config.skills,
+            skill_generation: std::sync::OnceLock::new(),
         }
     }
 
-    async fn request(
+    pub(super) async fn request(
         &self,
         method: &str,
         params: Value,
         schema: Option<&Value>,
     ) -> Result<Value, McpError> {
-        self.send(method, params, schema, false, None).await
+        let skill_request = matches!(method, "skills/list" | "skills/get");
+        let generation = self.session_generation();
+        if skill_request && !self.supports_skills(generation) {
+            return Err(McpError::Protocol(
+                "MCP Skills unavailable on this connection".into(),
+            ));
+        }
+        let result = self.send(method, params, schema, false, None, None).await?;
+        if skill_request && !self.supports_skills(generation) {
+            return Err(McpError::Protocol("MCP Skills session expired".into()));
+        }
+        Ok(result)
     }
 
     async fn send(
@@ -105,19 +142,26 @@ impl McpClient {
         schema: Option<&Value>,
         forms: bool,
         progress: Option<super::progress::Lease<'_>>,
+        resource_generation: Option<u64>,
     ) -> Result<Value, McpError> {
         let mut params = if self.modern {
             modern::params(params)
         } else {
             params
         };
-        if self.app_views.is_some() {
-            if self.modern {
-                super::app_views::advertise(
-                    &mut params["_meta"]["io.modelcontextprotocol/clientCapabilities"],
-                );
-            } else if method == "initialize" {
-                super::app_views::advertise(&mut params["capabilities"]);
+        let capabilities = if self.modern {
+            Some(&mut params["_meta"]["io.modelcontextprotocol/clientCapabilities"])
+        } else if method == "initialize" {
+            Some(&mut params["capabilities"])
+        } else {
+            None
+        };
+        if let Some(capabilities) = capabilities {
+            if self.app_views.is_some() {
+                super::app_views::advertise(capabilities);
+            }
+            if self.skills {
+                capabilities["extensions"][SKILLS] = json!({});
             }
         }
         let interactive = forms && self.modern && method == "tools/call";
@@ -128,7 +172,14 @@ impl McpClient {
         if let Some(lease) = &progress {
             params["_meta"]["progressToken"] = Value::String(lease.token());
         }
-        let result = self.transport.request(method, Some(params), schema).await?;
+        let result = match resource_generation {
+            Some(generation) => {
+                self.transport
+                    .read_resource_once(params, generation)
+                    .await?
+            }
+            None => self.transport.request(method, Some(params), schema).await?,
+        };
         drop(progress);
         // A legacy result may carry arbitrary extension fields. It must
         // never opt itself into an interactive, replayable tool call.
@@ -187,16 +238,26 @@ impl McpClient {
                         .is_some_and(Value::is_object),
                 prompts: capabilities.get("prompts").is_some_and(Value::is_object),
                 resources: capabilities.get("resources").is_some_and(Value::is_object),
+                skills: negotiated_skills(self.skills, capabilities),
             },
             None => ServerCapabilities {
                 tools: true,
                 ..ServerCapabilities::default()
             },
         };
+        let generation = self.session_generation();
         if !self.modern {
             self.transport
                 .notify("notifications/initialized", None)
                 .await?;
+        }
+        if capabilities.skills {
+            if generation != self.session_generation() {
+                return Err(McpError::Protocol(
+                    "MCP Skills session changed during initialization".into(),
+                ));
+            }
+            let _ = self.skill_generation.set(generation);
         }
         if capabilities.resources {
             let _ = self.app_resources.set(self.session_generation());
@@ -467,6 +528,22 @@ impl McpClient {
             .await
     }
 
+    pub(super) async fn read_resource_once(
+        &self,
+        uri: &str,
+        generation: u64,
+    ) -> Result<Value, McpError> {
+        self.send(
+            "resources/read",
+            json!({"uri":uri}),
+            None,
+            false,
+            None,
+            Some(generation),
+        )
+        .await
+    }
+
     /// Subscribe to change notifications for one resource URI (`resources/subscribe`, T87).
     ///
     /// The server acknowledges with an empty result; subsequent `notifications/resources/updated`
@@ -505,7 +582,7 @@ impl McpClient {
             response.attach(&mut params);
         }
         let lease = self.progress.bind(ctx, response_round);
-        self.send("tools/call", params, Some(schema), forms, Some(lease))
+        self.send("tools/call", params, Some(schema), forms, Some(lease), None)
             .await
     }
 
@@ -520,5 +597,41 @@ impl McpClient {
 
     pub(crate) fn close_sync(&self) {
         self.transport.close_sync();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skills_require_opt_in_resources_and_a_well_formed_server_extension() {
+        for extension in [
+            json!({}),
+            json!({"directoryRead":true}),
+            json!({"directoryRead":false}),
+        ] {
+            let caps = json!({"resources":{}, "extensions":{(SKILLS):extension}});
+            let caps = caps.as_object().unwrap();
+            assert!(negotiated_skills(true, caps));
+            assert!(!negotiated_skills(false, caps));
+        }
+        for caps in [
+            json!({}),
+            json!({"resources":{}}),
+            json!({"resources":{}, "extensions":{}}),
+            json!({"resources":{}, "extensions":{"skills":{}}}),
+            json!({"resources":false, "extensions":{(SKILLS):{}}}),
+            json!({"extensions":{(SKILLS):{}}}),
+            json!({"resources":{}, "extensions":{(SKILLS):true}}),
+            json!({"resources":{}, "extensions":{(SKILLS):[]}}),
+            json!({"resources":{}, "extensions":{(SKILLS):{"directoryRead":null}}}),
+            json!({"resources":{}, "extensions":{(SKILLS):{"directoryRead":"true"}}}),
+        ] {
+            assert!(
+                !negotiated_skills(true, caps.as_object().unwrap()),
+                "{caps}"
+            );
+        }
     }
 }

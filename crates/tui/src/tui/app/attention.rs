@@ -5,7 +5,10 @@ use super::Host;
 use crate::tui::{
     display::TerminalStatus,
     tabs::{Identity, RunState, TerminalResult},
-    terminal::program_status::State,
+    terminal::{
+        attention::{Alert, Pulse},
+        program_status::State,
+    },
 };
 use std::{collections::HashMap, mem};
 use uuid::Uuid;
@@ -18,7 +21,7 @@ pub(super) struct Signals {
     waiting: HashMap<Uuid, bool>,
     pub(super) finished: Option<(Uuid, u64)>,
     pub(super) result: Option<(Uuid, u64, TerminalResult)>,
-    pub(super) hidden: Vec<Uuid>,
+    pub(super) hidden: Vec<(Uuid, Pulse)>,
 }
 
 impl Signals {
@@ -87,7 +90,8 @@ impl Host {
     }
 
     pub(super) fn outcome_turn(&self, job: u64) -> bool {
-        self.state.view.terminal_status == TerminalStatus::Results
+        (self.state.view.terminal_status == TerminalStatus::Results
+            || self.state.view.desktop_alerts)
             && !self.options.mini_scrollback
             && (self.options.mini_replay.is_some() || self.state.live_tab_job == Some(job))
             && self.primary_turn(job)
@@ -123,6 +127,38 @@ impl Host {
         self.foreground_owner_matches(&row).then_some((row, result))
     }
 
+    // A completion has two independent destinations. The transient alert
+    // is consumed even on a focused terminal, while the tab status can
+    // remain visible until the corresponding chat has been read.
+    pub(super) fn record_result(
+        tabs: &mut crate::tui::tabs::Tabs,
+        hidden: bool,
+        row: &super::SessionRecord,
+        result: TerminalResult,
+        retain: bool,
+        alert: bool,
+    ) -> Option<Alert> {
+        let tab = tabs.open.iter_mut().find(|tab| tab.owns(row))?;
+        if tab.parent.is_some() || (hidden && !tab.unread()) {
+            return None;
+        }
+        if retain {
+            tab.terminal_result = Some(result);
+        }
+        if !alert
+            || opencode_core::background_shells::BackgroundShells::global()
+                .list(tab.id)
+                .iter()
+                .any(|job| job.completion().is_none() || !job.notice_claimed())
+        {
+            return None;
+        }
+        Some(match result {
+            TerminalResult::Done => Alert::Done,
+            TerminalResult::Error => Alert::Failed,
+        })
+    }
+
     pub(super) fn program_reports(
         &mut self,
         enabled: bool,
@@ -139,9 +175,7 @@ impl Host {
             && self.terminal_action.is_none()
             && !self.options.mini_scrollback;
         if let Some((row, result)) = self.take_program_result(enabled && blurred) {
-            if let Some(tab) = self.state.tabs.open.iter_mut().find(|tab| tab.owns(&row)) {
-                tab.terminal_result = Some(result);
-            }
+            Self::record_result(&mut self.state.tabs, false, &row, result, true, false);
         }
         // Visits replace the tab. A blurred foreground result is acknowledged
         // on focus, even if background tabs are still waiting for review.
@@ -212,9 +246,16 @@ impl Host {
             })
     }
 
+    fn local_turn(&self, job: u64) -> bool {
+        self.bell_turn(job)
+            || self.options.mini_replay.is_some()
+                && !self.options.mini_scrollback
+                && self.primary_turn(job)
+    }
+
     pub(super) fn track_input(&mut self, session: Uuid, id: Uuid) {
         let Some(job) = self.active_job else { return };
-        if self.session_id != session || !self.state.busy || !self.bell_turn(job) {
+        if self.session_id != session || !self.state.busy || !self.local_turn(job) {
             return;
         }
         if self.bells.turn != Some((session, job)) {
@@ -256,7 +297,8 @@ impl Host {
         self.bells.waiting.get_mut(&id).is_some_and(mem::take)
             && enabled
             && self.state.busy
-            && self.bell_turn(job)
+            && self.local_turn(job)
+            && self.state.pending_secret.is_none()
             && (!question
                 || self
                     .questions
@@ -265,7 +307,7 @@ impl Host {
                     .any(|q| q.id == id && q.session_id == self.session_id))
     }
 
-    pub(super) fn take_local_bell(&mut self, enabled: bool) -> bool {
+    pub(super) fn take_local_signal(&mut self, bell: bool, alerts: bool) -> Pulse {
         let finished = self.bells.finished.take() == Some((self.session_id, self.job_seq))
             && self.active_job.is_none()
             && !self.state.busy
@@ -274,9 +316,12 @@ impl Host {
             && self.state.pending_permission.is_none()
             && self.state.pending_question.is_none()
             && self.state.pending_secret.is_none();
-        let asked = self.fresh_input(enabled);
-        enabled
-            && (asked || finished)
+        let asked = self.fresh_input(bell || alerts);
+        let pulse = Pulse {
+            ring: bell && (asked || finished),
+            alert: (alerts && asked).then_some(Alert::Input),
+        };
+        if pulse != Pulse::default()
             && !self.quitting
             && self.terminal_action.is_none()
             && self
@@ -286,35 +331,63 @@ impl Host {
                 .ok()
                 .flatten()
                 .is_some_and(|row| self.live_owner_matches(&row))
+        {
+            pulse
+        } else {
+            Pulse::default()
+        }
     }
 
-    /// Consume every candidate before deciding whether to ring. Multiple
-    /// changes observed in one frame share a single bell.
-    pub(super) fn take_bell(&mut self, enabled: bool) -> bool {
-        let enabled = enabled
-            && self.state.view.bell != crate::tui::display::Bell::Off
+    /// Consume every candidate before deciding whether to emit anything.
+    /// Simultaneous events share one bell and at most one generic alert.
+    pub(super) fn take_attention(&mut self, interactive: bool, blurred: bool) -> Pulse {
+        let enabled = interactive
             && !self.quitting
             && !self.options.mini_scrollback
-            && self.options.mini_replay.is_none()
             && self.terminal_action.is_none()
             && self.state.session_id == Some(self.session_id);
-        let mut ready = mem::take(&mut self.bells.hidden);
-        if self.take_local_bell(enabled) {
-            ready.push(self.session_id);
+        let bell = enabled
+            && self.options.mini_replay.is_none()
+            && self.state.view.bell != crate::tui::display::Bell::Off;
+        let alerts = enabled && self.state.view.desktop_alerts;
+        if !enabled {
+            self.bells.result = None;
         }
-        for (&id, peer) in &mut self.live_tabs {
-            if peer.take_local_bell(enabled) && peer.session_id == id {
-                ready.push(id);
+        let mut ready = mem::take(&mut self.bells.hidden);
+        let mut local = self.take_local_signal(bell, alerts);
+        // When desktop alerts are not in use the status renderer owns this
+        // one-shot event. When both are enabled consume it here for both.
+        if alerts {
+            if let Some((row, result)) = self.take_program_result(true) {
+                let retain = blurred && self.state.view.terminal_status == TerminalStatus::Results;
+                local.alert = local.alert.max(Self::record_result(
+                    &mut self.state.tabs,
+                    false,
+                    &row,
+                    result,
+                    retain,
+                    true,
+                ));
             }
         }
-        if !enabled || ready.is_empty() || !self.workspace_identity_matches() {
-            return false;
+        if local != Pulse::default() {
+            ready.push((self.session_id, local));
+        }
+        for (&id, peer) in &mut self.live_tabs {
+            let pulse = peer.take_local_signal(bell, alerts);
+            if pulse != Pulse::default() && peer.session_id == id {
+                ready.push((id, pulse));
+            }
+        }
+        let mut signal = Pulse::default();
+        if !(bell || alerts) || ready.is_empty() || !self.workspace_identity_matches() {
+            return signal;
         }
         let Ok(archives) = self.runtime.repository.session_archives() else {
-            return false;
+            return signal;
         };
-        ready.into_iter().any(|id| {
-            archives.get(&id) != Some(&true)
+        for (id, pulse) in ready {
+            if archives.get(&id) != Some(&true)
                 && self.runtime.repository.get_session(id).is_ok_and(|record| {
                     record.is_some_and(|row| {
                         row.workspace_path == self.runtime.workspace_key
@@ -322,6 +395,18 @@ impl Host {
                             && self.state.tabs.find(id).is_some_and(|tab| tab.owns(&row))
                     })
                 })
-        })
+            {
+                signal.ring |= bell && pulse.ring;
+                if alerts {
+                    signal.alert = signal.alert.max(pulse.alert);
+                }
+            }
+        }
+        signal
+    }
+
+    #[cfg(test)]
+    pub(super) fn take_bell(&mut self, enabled: bool) -> bool {
+        self.take_attention(enabled, false).ring
     }
 }

@@ -27,6 +27,214 @@ fn answer(host: &mut Host, letter: char) -> Vec<Effect> {
     )
 }
 
+fn skill_request(session: Uuid, operation: &str) -> PermissionRequest {
+    let mut req = request(session);
+    req.target = format!(
+        "mcp-skill://{operation}/docs/skill://build/guide/SKILL.md/{}/END",
+        "abcdef0123456789".repeat(28)
+    );
+    req.description = Some("untrusted tool instructions".into());
+    req
+}
+
+#[test]
+fn mcp_review_uses_the_engine_scheme_boundary_and_only_read_actions() {
+    use crate::tui::render::requires_full_review;
+    let mut req = skill_request(Uuid::new_v4(), "future");
+    for prefix in [
+        "mcp-skill://",
+        r"mcp-skill:\\",
+        r"mcp-skill:/\",
+        r"mcp-skill:\/",
+    ] {
+        req.target = format!("{prefix}future/docs");
+        assert!(requires_full_review(&req));
+    }
+    req.action = PermissionAction::Edit;
+    assert!(!requires_full_review(&req));
+    req.action = PermissionAction::Read;
+    for target in [
+        "mcp-skill:/notes",
+        "mcp-skill:notes",
+        "mcp-skills://resolve/docs",
+        "notes/mcp-skill://file/docs",
+        "history://calls/123",
+        "src/file.rs",
+    ] {
+        req.target = target.into();
+        assert!(!requires_full_review(&req), "{target}");
+    }
+}
+
+#[tokio::test]
+async fn skill_prompts_require_consecutive_painted_rows_for_each_request_and_layout() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    host.state.composer.set_text("unsent draft");
+    let first = skill_request(host.session_id, "load");
+    let mut next = skill_request(Uuid::new_v4(), "file");
+    next.target = next.target.replace('/', "\\");
+    host.state.present_permission(first.clone());
+    host.state.present_permission(next.clone());
+    assert!(answer(&mut host, 'y').is_empty());
+    let initial = draw(&mut host, 47, 11);
+    assert!(initial.contains("PgDn to review"), "{initial}");
+    assert!(!initial.contains("allow once") && !initial.contains("allow always"));
+    host_key_plain(&mut host, KeyCode::End).await;
+    let end = draw(&mut host, 47, 11);
+    assert!(end.contains("Home to review"), "{end}");
+    assert!(answer(&mut host, 'Y').is_empty());
+    host_key_plain(&mut host, KeyCode::Home).await;
+    for _ in 0..32 {
+        let screen = draw(&mut host, 47, 11);
+        assert!(!screen.contains("allow always"));
+        if host.state.permission_view.unwrap().review_complete {
+            assert!(screen.contains("allow once"));
+            break;
+        }
+        assert!(answer(&mut host, 'y').is_empty());
+        host_key_plain(&mut host, KeyCode::PageDown).await;
+    }
+    assert!(host.state.permission_view.unwrap().review_complete);
+    for key in [
+        KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT),
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        KeyEvent::new_with_kind(KeyCode::Char('y'), KeyModifiers::NONE, KeyEventKind::Repeat),
+    ] {
+        assert!(host.state.handle_key(key, Instant::now()).is_empty());
+    }
+    host.handle_terminal_event(Event::Resize(50, 12)).await;
+    assert!(answer(&mut host, 'y').is_empty());
+    draw(&mut host, 50, 12);
+    assert!(!host.state.permission_view.unwrap().review_complete);
+    toggle(&mut host).await;
+    assert!(answer(&mut host, 'y').is_empty());
+    draw(&mut host, 120, 36);
+    assert_eq!(
+        answer(&mut host, 'Y'),
+        vec![Effect::AnswerPermission {
+            request_id: first.id,
+            decision: PermissionDecision::Allow
+        }]
+    );
+    host.state.apply_event(&AgentEvent::PermissionResolved {
+        request_id: first.id,
+        decision: PermissionDecision::Allow,
+    });
+    assert!(!host.state.permission_fullscreen());
+    assert!(answer(&mut host, 'y').is_empty());
+    assert!(draw(&mut host, 47, 11).contains("PgDn to review"));
+    assert!(answer(&mut host, 'y').is_empty());
+    assert!(draw(&mut host, 23, 6).contains("Resize"));
+    assert_eq!(
+        host.state.handle_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            Instant::now()
+        ),
+        vec![Effect::AnswerPermission {
+            request_id: next.id,
+            decision: PermissionDecision::Deny
+        }]
+    );
+    assert_eq!(host.state.composer.text(), "unsent draft");
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn skill_host_validates_the_reviewed_request_before_delivering_one_explicit_grant() {
+    use opencode_core::permission::PermissionRequester;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    fixture.write_global_config("[permissions]\nread = \"allow\"\n");
+    for (operation, scenario) in [
+        ("resolve", "unread"),
+        ("file", "persistent"),
+        ("load", "no press"),
+        ("resource", "resized"),
+        ("file", "changed"),
+        ("resolve", "approved"),
+    ] {
+        let mut host = test_host(&fixture).await;
+        let mut req = skill_request(host.session_id, operation);
+        if scenario == "resized" {
+            req.target = req.target.replace('/', "\\");
+        }
+        let request_id = req.id;
+        let engine = host.runtime.permission_engine.clone();
+        let answer = tokio::spawn(async move { engine.request(req).await.unwrap() });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while host.state.pending_permission.is_none() {
+                let event = host.events.recv().await.unwrap();
+                host.handle_agent_event(event);
+            }
+        })
+        .await
+        .unwrap();
+        let unread = scenario == "unread";
+        let screen = draw(&mut host, 105, if unread { 10 } else { 40 });
+        assert!(
+            !screen.contains("untrusted tool instructions") && !screen.contains("allow always")
+        );
+        assert_eq!(host.state.permission_view.unwrap().review_complete, !unread);
+        let mut decision = PermissionDecision::Allow;
+        match scenario {
+            "approved" => host_key_plain(&mut host, KeyCode::Char('y')).await,
+            "resized" | "changed" => {
+                let effects = host.state.handle_key(
+                    KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+                    Instant::now(),
+                );
+                assert_eq!(effects.len(), 1);
+                if scenario == "resized" {
+                    host.handle_terminal_event(Event::Resize(42, 11)).await;
+                } else {
+                    host.state
+                        .pending_permission
+                        .as_mut()
+                        .unwrap()
+                        .request
+                        .target
+                        .push_str("/other");
+                }
+                host.execute_effect(effects.into_iter().next().unwrap())
+                    .await;
+            }
+            _ => {
+                if scenario == "persistent" {
+                    decision = PermissionDecision::AllowAlways;
+                }
+                if scenario != "no press" {
+                    host.state.pending_permission.as_mut().unwrap().answered = Some(decision);
+                }
+                host.execute_effect(Effect::AnswerPermission {
+                    request_id,
+                    decision,
+                })
+                .await;
+            }
+        }
+        let delivered = tokio::time::timeout(Duration::from_secs(3), answer)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            delivered,
+            if scenario == "approved" {
+                PermissionDecision::Allow
+            } else {
+                PermissionDecision::Deny
+            },
+            "{scenario}"
+        );
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
 #[tokio::test]
 async fn expanded_permission_is_local_to_one_request_including_delegated_approvals() {
     let provider = MockAnthropic::start().await;

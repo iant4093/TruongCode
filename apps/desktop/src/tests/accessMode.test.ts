@@ -292,6 +292,26 @@ describe('auto-approval decision matrix (mode × action)', () => {
     expect(permissionAutoApproved('acceptAll', { action: 'subagent', target: 'general' })).toBe(true);
   });
 
+  it('always asks for an MCP skill read even in direct, inherited and legacy Accept all', () => {
+    for (const operation of ['resolve/docs/item', 'load/docs/item', 'file/docs/item/guide.txt', 'other', '']) {
+      const target = 'mcp-skill://' + operation;
+      for (const path of [target, target.replaceAll('/', '\\'), target.replace('/', '\\')]) {
+        const request = { action: 'read', target: path } as const;
+        expect(accessModeModule.requiresOneTimeConsent(request)).toBe(true);
+        for (const mode of [
+          effectiveAccessMode({}, 'root', true), effectiveAccessMode({ root: 'acceptAll' }, 'root', false),
+          'ask', 'acceptEdits', 'acceptAll',
+        ] as const) {
+          expect(permissionAutoApproved(mode, request)).toBe(false);
+        }
+      }
+    }
+    for (const target of ['mcp-skill.md', 'mcp-skills://load/x', 'src/mcp-skill://file/x', 'mcp-skill:/load/x']) {
+      expect(permissionAutoApproved('acceptAll', { action: 'read', target })).toBe(true);
+    }
+    expect(permissionAutoApproved('acceptAll', { action: 'mcp', target: 'mcp-skill://load/docs/item' })).toBe(true);
+  });
+
   it('keeps tool summaries out of direct, inherited and legacy Accept all', () => {
     const target = 'history://calls/22222222-2222-4222-8222-222222222222';
     for (const mode of [

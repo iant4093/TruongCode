@@ -365,6 +365,8 @@ pub fn mcp_server_settings(table: &toml::Table) -> Vec<McpServerSettingDto> {
                 .and_then(|value| value.clone().try_into().ok()),
             summary,
             enabled,
+            skills: entry.get("skills").and_then(toml::Value::as_bool) == Some(true),
+            skills_revision: None,
             command: if http { String::new() } else { command },
             args: if http { Vec::new() } else { args },
             cwd: if http {
@@ -562,9 +564,12 @@ pub fn set_mcp_server_enabled(
             "MCP server `{name}` in the global config is not a table; fix it in the config file first."
         ));
     };
+    // Disabling retires discovery. Never revive a stale opt-in when enabling
+    // a registration that was disabled by an older client or a config edit.
     let current = entry.get("enabled").and_then(toml::Value::as_bool);
+    let reset = (!enabled || current == Some(false)) && entry.remove("skills").is_some();
     if current == Some(enabled) {
-        return Ok(false);
+        return Ok(reset);
     }
     entry.insert("enabled".to_owned(), toml::Value::Boolean(enabled));
     Ok(true)

@@ -1886,7 +1886,7 @@ impl AppState {
             .as_mut()
             .filter(|v| v.id == modal.request.id);
         let hidden = hidden
-            || (super::render::session_action(&modal.request)
+            || (super::render::requires_full_review(&modal.request)
                 && visible.as_ref().is_none_or(|view| !view.review_complete))
             || (super::render::file_proposal(&modal.request) && visible.is_none())
             || (jobs && visible.as_ref().is_none_or(|view| view.max != 0));

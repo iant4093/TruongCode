@@ -118,6 +118,7 @@ pub use draft_picks::DraftSelection;
 pub(crate) mod local_context;
 pub(crate) mod mcp_apps;
 pub(crate) mod mcp_import;
+pub(crate) mod mcp_skills;
 pub(crate) mod mention_context;
 pub(crate) mod model_setup;
 mod move_review;
@@ -767,6 +768,7 @@ struct Inner {
     mcp_preview: Option<mcp_apps::Lease>,
     settings_import: opencode_settings::Slot,
     mcp_import_review: Option<mcp_import::Review>,
+    mcp_skill_reviews: BTreeMap<String, mcp_skills::Review>,
     permission_review: Option<permission_settings::Review>,
     project_approvals: project_approvals::Slot,
     pending_import: Option<session_imports::Review>,
@@ -881,6 +883,7 @@ impl Inner {
     /// Remember the physical directory at installation, before the first
     /// menu opens. Replacing a directory need not change its path.
     fn replace_runtime(&mut self, runtime: Arc<Runtime>) -> Option<Arc<Runtime>> {
+        self.mcp_skill_reviews.clear();
         self.open_in_root = crate::file_identity::stamp(&runtime.workspace_root, true, true);
         self.runtime.replace(runtime)
     }
@@ -918,6 +921,7 @@ impl Inner {
             mcp_preview: None,
             settings_import: Default::default(),
             mcp_import_review: None,
+            mcp_skill_reviews: BTreeMap::new(),
             permission_review: None,
             project_approvals: Default::default(),
             pending_import: None,
@@ -6625,6 +6629,13 @@ impl AppRuntime {
             overview.google_decisions_workspace = None;
             return;
         }
+        mcp_skills::issue(
+            &mut state.mcp_skill_reviews,
+            runtime,
+            self.review_window.load(Ordering::Acquire),
+            raw,
+            &mut overview.mcp_servers,
+        );
         overview.permission_revision = permission_settings::issue(
             &mut state.permission_review,
             runtime,

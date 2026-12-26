@@ -56,6 +56,8 @@ mod search_projection;
 mod session_delete;
 #[cfg(test)]
 mod session_delete_tests;
+pub(crate) mod skill_origins;
+pub use skill_origins::mcp_skill_header;
 mod steering;
 mod timeline_projection;
 mod tool_changes;
@@ -278,6 +280,7 @@ impl SqliteRepository {
         crate::closed_windows::ensure_table(&connection)?;
         crate::fork_origin::ensure_table(&connection)?;
         crate::output_cache::ensure_table(&connection)?;
+        skill_origins::ensure_table(&connection)?;
         tool_changes::ensure_table(&connection)?;
         crate::child_threads::ensure_table(&connection)?;
         crate::working_directory::ensure_table(&mut connection)?;
@@ -1476,6 +1479,7 @@ fn insert_parts(
             column: "message_parts.seq",
             value: index.to_string(),
         })?;
+        skill_origins::from_receipt(transaction, message_id, part)?;
         let payload_json = serde_json::to_string(part)?;
         statement.execute(params![
             Uuid::new_v4().to_string(),

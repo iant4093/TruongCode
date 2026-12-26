@@ -30,6 +30,7 @@ use opencode_core::permission::engine::requires_one_time_consent;
 use opencode_core::permission::{PermissionAction, PermissionDecision, PermissionRequest};
 use opencode_core::todo::TodoStatus;
 
+use super::app::paste_pointer::Labels as PasteLabels;
 use super::app::slash_pointer::Labels as CompletionLabels;
 use crate::tui::clipboard::selection::Projection as TextProjection;
 use crate::tui::completions::{BuiltinCommand, FileMatch, MAX_COMPLETION_ITEMS};
@@ -136,6 +137,7 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
 /// PageUp/PageDown can use ordinary scroll offsets regardless of wrapping.
 pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     let start = Instant::now();
+    state.paste_labels = None;
     state.check_pip(frame.area().as_size());
     if state.terminals.exclusive(frame.area()) {
         state.terminals.paint(frame, state.monochrome());
@@ -818,6 +820,7 @@ fn draw_chat(
     state.tabs.picker = modals.tab_picker;
     state.tab_pointer.paint_close(frame);
     state.queue_labels = modals.queue_labels;
+    state.paste_labels = modals.paste_labels;
     state.completion_labels = modals.completion_labels;
     state.background_hint = modals.background_hint;
     state.permission_view = modals.permission;
@@ -919,6 +922,7 @@ struct ModalLayout {
     tabs: Option<tab_strip::Projection>,
     tab_picker: Option<Box<tab_picker::Frame>>,
     queue_labels: super::queue::Labels,
+    paste_labels: Option<Box<PasteLabels>>,
     latest: Option<Rect>,
     background_hint: Option<Rect>,
     permission: Option<PermissionViewport>,
@@ -967,6 +971,7 @@ fn draw_frame(
                 tabs: None,
                 tab_picker: None,
                 queue_labels: Default::default(),
+                paste_labels: None,
                 latest: None,
                 background_hint: None,
                 navigation: None,
@@ -1072,8 +1077,9 @@ fn draw_frame(
         render_status(frame, status_area, state, &theme, away, hovered)
     };
     let mut queue_labels = Default::default();
-    if let Some(find) = preview.as_ref() {
+    let paste_labels = if let Some(find) = preview.as_ref() {
         render_find(frame, composer_area, find, &theme);
+        None
     } else {
         render_composer(
             frame,
@@ -1083,8 +1089,8 @@ fn draw_frame(
             images,
             offset.as_mut().map(|view| &mut view.image_hits),
             (interactive && state.queue_label_ready()).then_some(&mut queue_labels),
-        );
-    }
+        )
+    };
     let background_hint = render_footer(frame, footer_area, state, &theme);
     let (file_path, completion_labels) =
         render_completion_popups(frame, area, composer_area, state, &theme);
@@ -1107,6 +1113,7 @@ fn draw_frame(
     modals.tabs = tabs;
     modals.latest = latest;
     modals.queue_labels = queue_labels;
+    modals.paste_labels = paste_labels;
     modals.background_hint = background_hint;
     (offset, modals)
 }
@@ -2720,9 +2727,9 @@ fn render_composer(
     images: Option<&super::thumbnail::PromptImages>,
     mut image_hits: Option<&mut Vec<super::thumbnail::session::Painted>>,
     mut labels: Option<&mut super::queue::Labels>,
-) {
+) -> Option<Box<PasteLabels>> {
     if area.height == 0 || area.width == 0 {
-        return;
+        return None;
     }
     let compact = compact_prompt(state);
     let focused = (!state.busy || !state.composer.is_empty())
@@ -2733,8 +2740,7 @@ fn render_composer(
         && state.pending_secret.is_none();
     if (!compact && area.height < 3) || area.width < 4 {
         if !state.composer.is_empty() {
-            composer::draw(frame, area, state, theme, focused);
-            return;
+            return composer::draw(frame, area, state, theme, focused);
         }
         let placeholder = if state.busy {
             if state.cancelling {
@@ -2749,7 +2755,7 @@ fn render_composer(
         if focused {
             frame.set_cursor_position(area.as_position());
         }
-        return;
+        return None;
     }
     let border_style = if focused {
         Style::new().fg(theme.border_focus).bg(theme.ink)
@@ -2829,7 +2835,7 @@ fn render_composer(
         inner
     };
     if inner.height == 0 || inner.width == 0 {
-        return;
+        return None;
     }
     if let (Some(queue), Some(session)) = (state.queued(), state.session_id) {
         let status = if state.followups.running(session) {
@@ -2955,8 +2961,7 @@ fn render_composer(
         }
     }
     if !state.composer.is_empty() {
-        composer::draw(frame, inner, state, theme, focused);
-        return;
+        return composer::draw(frame, inner, state, theme, focused);
     }
     let input_style = theme.muted_style().add_modifier(Modifier::ITALIC);
     let placeholder = if state.worker_parent.is_some() {
@@ -2995,6 +3000,7 @@ fn render_composer(
     if focused {
         frame.set_cursor_position(inner.as_position());
     }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -3151,7 +3157,7 @@ fn footer_with_hint(
             add_key_hint(&mut spans, "Esc", "deny · enlarge to review", theme);
             return Line::from(spans);
         }
-        if session_action(&modal.request) {
+        if requires_full_review(&modal.request) {
             // The footer is drawn before any permission viewport. The modal
             // itself advertises Y only after the entire action has appeared.
             add_key_hint(&mut spans, "PgDn", "review", theme);
@@ -4855,6 +4861,7 @@ fn render_modal_overlays(
         tabs: None,
         tab_picker,
         queue_labels: Default::default(),
+        paste_labels: None,
         latest: None,
         background_hint: None,
         permission: permission
@@ -5931,6 +5938,12 @@ fn activity_status(
     }
 }
 
+fn tab_prefix(index: usize, tab: &super::tabs::Tab, draft: bool, status: &TabStatus) -> String {
+    let draft = if draft { "*" } else { "" };
+    let worker = if tab.parent.is_some() { "↳ " } else { "" };
+    format!(" {}{draft}{} {worker}", index + 1, status.marker)
+}
+
 fn tab_label(
     state: &AppState,
     theme: &Theme,
@@ -5947,22 +5960,21 @@ fn tab_label(
     if selected {
         style = style.bg(theme.selection_bg).add_modifier(Modifier::BOLD);
     }
-    let unread = status.marker;
-    let draft = if state.tab_has_draft(tab.id) { "*" } else { "" };
-    let worker = if tab.parent.is_some() { "↳ " } else { "" };
+    let draft = state.tab_has_draft(tab.id);
     let mut overflow = false;
     let clipped = if compact {
         // Preserve tab identity and the most urgent indicator in four
         // cells, even without color, mouse capture or enhanced key events.
         let marker = if selected { ">" } else { " " };
         let activity = match status.compact {
-            "" if !draft.is_empty() => "*",
+            "" if draft => "*",
             "" if tab.parent.is_some() => "^",
             marker => marker,
         };
         format!("{marker}{}{activity}", index + 1)
     } else {
-        let title = format!(" {}{draft}{unread} {worker}{}", index + 1, tab.title);
+        let mut title = tab_prefix(index, tab, draft, &status);
+        title.push_str(&tab.title);
         let label = truncate_display(&title, slot.saturating_sub(1));
         overflow = label != title;
         label
@@ -5976,6 +5988,37 @@ fn tab_label(
         style = style.add_modifier(Modifier::UNDERLINED);
     }
     (Span::styled(label, style), overflow)
+}
+
+const MARQUEE_GAP: &str = " · ";
+
+pub(super) fn tab_marquee_cycle(title: &str) -> usize {
+    Span::raw(title).styled_graphemes(Style::default()).count() + MARQUEE_GAP.chars().count()
+}
+
+// The number, status and trailing close cell never scroll. Skip whole
+// graphemes and pad a partial wide cell instead of splitting it.
+fn tab_marquee_label(mut label: String, title: &str, offset: usize, slot: usize) -> Option<String> {
+    let mut remaining = slot.checked_sub(1 + Span::raw(&label).width())?;
+    let title = Span::raw(title);
+    let gap = Span::raw(MARQUEE_GAP);
+    let parts = title
+        .styled_graphemes(Style::default())
+        .chain(gap.styled_graphemes(Style::default()))
+        .chain(title.styled_graphemes(Style::default()));
+    for part in parts.skip(offset) {
+        let width = Span::raw(part.symbol).width();
+        if width == 0 {
+            return None;
+        }
+        if width > remaining {
+            break;
+        }
+        label.push_str(part.symbol);
+        remaining -= width;
+    }
+    label.push_str(&" ".repeat(remaining + 1));
+    (Span::raw(&label).width() == slot).then_some(label)
 }
 
 // A title can exceed the entire terminal. Retain its distinguishing
@@ -6118,6 +6161,20 @@ fn render_tab_column(
         block = block.border_style(style);
     }
     if let Some(map) = &map {
+        // Only after completing the map can we match this frame to the
+        // reviewed source. Keep the original cells and styling for input.
+        if let Some((index, offset)) = state.tab_pointer.scrolling(map, state) {
+            let tab = &tabs[index];
+            let prefix = tab_prefix(
+                index,
+                tab,
+                state.tab_has_draft(tab.id),
+                &tab_status(state, tab, theme),
+            );
+            if let Some(label) = tab_marquee_label(prefix, &tab.title, offset, width) {
+                lines[1 + index - start].spans[0].content = label.into();
+            }
+        }
         state
             .tab_pointer
             .preview_order(map, &mut lines[1..1 + count]);
@@ -7517,12 +7574,12 @@ fn render_permission_modal(
     let split = content.len().saturating_sub(buttons);
     let max = split.saturating_sub(rows);
     let id = modal.request.id;
-    let session_action = session_action(&modal.request);
+    let full_review = requires_full_review(&modal.request);
     let previous = state
         .permission_view
-        .filter(|v| v.id == id && (!session_action || v.width == inner.width));
+        .filter(|v| v.id == id && (!full_review || v.width == inner.width));
     let anchor = previous.map(|v| (v.offset, v.max)).or_else(|| {
-        if session_action {
+        if full_review {
             None
         } else {
             state.permission_anchor()
@@ -7551,7 +7608,7 @@ fn render_permission_modal(
     if offset <= reviewed {
         reviewed = reviewed.max(offset.saturating_add(rows));
     }
-    let review_complete = !session_action || reviewed >= split;
+    let review_complete = !full_review || reviewed >= split;
     if !review_complete && modal.answered.is_none() {
         if let Some(allow) = controls.first_mut() {
             let hint = if offset > reviewed {
@@ -7582,8 +7639,17 @@ fn render_permission_modal(
     })
 }
 
-pub(super) fn session_action(request: &PermissionRequest) -> bool {
-    request.action == PermissionAction::Subagent && request.target.starts_with("session://")
+pub(super) fn requires_full_review(request: &PermissionRequest) -> bool {
+    match request.action {
+        PermissionAction::Subagent => request.target.starts_with("session://"),
+        // The engine checks the exact scheme and both separator forms.
+        // History reads are also one-time but keep their usual prompt.
+        PermissionAction::Read => {
+            request.target.starts_with("mcp-skill:")
+                && requires_one_time_consent(request.action, &request.target)
+        }
+        _ => false,
+    }
 }
 
 pub(super) fn file_proposal(request: &PermissionRequest) -> bool {

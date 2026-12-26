@@ -2327,6 +2327,18 @@ fn spawn_http_server(
     })
 }
 
+// A cancellation request only schedules the future for destruction.
+// Wait for the HTTP task to drop its listener before reporting stopped.
+async fn finish_http_server(mut task: tokio::task::JoinHandle<()>) {
+    if tokio::time::timeout(Duration::from_secs(2), &mut task)
+        .await
+        .is_err()
+    {
+        task.abort();
+        let _ = task.await;
+    }
+}
+
 /// Detect the LAN IPv4 and run the self-check against `port`.
 async fn probe_lan_status(port: u16) -> (Option<String>, RemoteLanStatus) {
     match detect_lan_ipv4().await {
@@ -2598,13 +2610,8 @@ impl RemoteControl {
                 .map_err(|_| "Remote control cleanup was interrupted.".to_owned())?;
             serve
         });
-        for mut task in running.tasks {
-            if tokio::time::timeout(Duration::from_secs(2), &mut task)
-                .await
-                .is_err()
-            {
-                task.abort();
-            }
+        for task in running.tasks {
+            finish_http_server(task).await;
         }
         match cleanup.await {
             Ok(Ok(())) => {}

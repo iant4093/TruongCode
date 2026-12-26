@@ -61,7 +61,7 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
     assert_eq!(preferences.value(Setting::Leader), "2250 ms");
     assert_eq!(preferences.value(Setting::Acceleration), "On");
     assert_eq!(preferences.value(Setting::Tabs), "Always");
-    assert_eq!(Setting::ALL.len(), 45);
+    assert_eq!(Setting::ALL.len(), 46);
     press(&mut host, KeyCode::Home).await;
     assert!(matches!(
         host.state.overlay,
@@ -70,16 +70,17 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
     press(&mut host, KeyCode::End).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 44 }
+        Overlay::Transcript { selected: 45 }
     ));
-    assert_eq!(Setting::ALL[44], Setting::Colors);
+    assert_eq!(Setting::ALL[45], Setting::Colors);
     press(&mut host, KeyCode::Up).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 43 }
+        Overlay::Transcript { selected: 44 }
     ));
-    assert_eq!(Setting::ALL[43], Setting::TurnSummary);
+    assert_eq!(Setting::ALL[44], Setting::TurnSummary);
     for (index, expected) in [
+        (43, Setting::DesktopAlerts),
         (42, Setting::TerminalStatus),
         (41, Setting::MiniFooter),
         (40, Setting::MiniReplies),
@@ -163,6 +164,7 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
             Setting::TerminalStatus,
             "Terminal status",
         ),
+        (KeyCode::Down, 43, Setting::DesktopAlerts, "Desktop alerts"),
     ] {
         press(&mut host, key).await;
         let Overlay::Transcript { selected } = host.state.overlay else {
@@ -176,14 +178,14 @@ async fn terminal_settings_persist_bounded_values_and_preserve_drafts_across_sho
     press(&mut host, KeyCode::Down).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 43 }
+        Overlay::Transcript { selected: 44 }
     ));
     press(&mut host, KeyCode::End).await;
     assert!(matches!(
         host.state.overlay,
-        Overlay::Transcript { selected: 44 }
+        Overlay::Transcript { selected: 45 }
     ));
-    assert_eq!(Setting::ALL[44], Setting::Colors);
+    assert_eq!(Setting::ALL[45], Setting::Colors);
     press(&mut host, KeyCode::Esc).await;
     assert_eq!(host.state.composer.cursor(), cursor);
     assert_eq!(host.state.composer.text(), "private unsent text");
@@ -248,6 +250,7 @@ async fn palette_finds_display_toggles_without_editing_or_sending_drafts() {
         Setting::Animations,
         Setting::Title,
         Setting::TerminalStatus,
+        Setting::DesktopAlerts,
         Setting::FileContext,
         Setting::PasteSummary,
         Setting::DiffLayout,

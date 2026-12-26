@@ -261,6 +261,24 @@ pub(super) fn route(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skill_lookup_keeps_the_uri_in_the_body_while_resource_reads_route_by_uri() {
+        let uri = "skill://example/private/SKILL.md";
+        let message = json!({"params":params(json!({"uri":uri}))});
+        let mut headers = HeaderMap::new();
+        headers.insert("mcp-name", HeaderValue::from_static("untrusted"));
+        headers.insert("mcp-param-uri", HeaderValue::from_static("untrusted"));
+        route(&mut headers, &message, "skills/get", None).unwrap();
+        assert_eq!(headers["mcp-method"], "skills/get");
+        assert!(!headers.contains_key("mcp-name"));
+        assert!(!headers.contains_key("mcp-param-uri"));
+        assert!(headers.values().all(|value| value != uri));
+        assert_eq!(message["params"]["uri"], uri);
+        route(&mut headers, &message, "resources/read", None).unwrap();
+        assert_eq!(headers["mcp-name"], uri);
+    }
+
     #[test]
     fn header_annotations_are_distinct_from_instance_keys_and_schema_names() {
         for (key, value) in [

@@ -1,10 +1,17 @@
 //! Project a selected source range onto visible rows. No text enters the
 //! transcript or terminal scrollback from this renderer.
 use super::{
-    AppState, Frame, Line, Paragraph, Position, Rect, Span, Style, Theme, MAX_COMPOSER_ROWS,
+    AppState, Frame, Line, Paragraph, PasteLabels, Position, Rect, Span, Style, Theme,
+    MAX_COMPOSER_ROWS,
 };
 
-pub(super) fn draw(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme, focused: bool) {
+pub(super) fn draw(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    theme: &Theme,
+    focused: bool,
+) -> Option<Box<PasteLabels>> {
     let width = usize::from(area.width);
     let layout = state.editor_layout(width);
     let visible = usize::from(area.height).clamp(1, MAX_COMPOSER_ROWS);
@@ -56,4 +63,50 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, state: &AppState, theme: &Them
             area.y + (layout.row - top) as u16,
         ));
     }
+    if !focused || layout.preview.folds.is_empty() {
+        return None;
+    }
+    // Only complete, single-row labels are actionable. Derive hits from
+    // mark ranges and the exact same row layout, never by parsing text.
+    let mut labels = PasteLabels::new(state, area)?;
+    for (line, row) in layout.rows.iter().skip(top).take(visible).enumerate() {
+        let mut start = row.start;
+        let mut x = 0;
+        for (label, source) in &layout.preview.folds {
+            if label.start < row.start || label.end > row.end {
+                continue;
+            }
+            let prefix = chars[start..label.start]
+                .iter()
+                .map(|&c| if c.is_control() { ' ' } else { c })
+                .collect::<String>();
+            x += Span::raw(prefix)
+                .styled_graphemes(Style::default())
+                .map(|cluster| Span::raw(cluster.symbol).width())
+                .sum::<usize>();
+            let end = x + label.len();
+            if end > width || line >= usize::from(area.height) {
+                break;
+            }
+            let rect = Rect::new(
+                area.x + x as u16,
+                area.y + line as u16,
+                label.len() as u16,
+                1,
+            );
+            // A combining mark or wide grapheme at the boundary can
+            // change the terminal's actual cell projection.
+            if chars[label.clone()].iter().enumerate().all(|(i, c)| {
+                frame
+                    .buffer_mut()
+                    .cell((rect.x + i as u16, rect.y))
+                    .is_some_and(|cell| cell.symbol().chars().eq([*c]))
+            }) {
+                labels.rows.push((rect, source.clone()));
+            }
+            start = label.end;
+            x = end;
+        }
+    }
+    (!labels.rows.is_empty()).then(|| Box::new(labels))
 }

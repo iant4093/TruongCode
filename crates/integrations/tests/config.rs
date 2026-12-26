@@ -1788,6 +1788,89 @@ command = "x"
 }
 
 #[test]
+fn mcp_skills_require_a_trusted_per_server_boolean() {
+    use opencode_integrations::config::parse_opencode_mcp_import;
+    use opencode_integrations::mcp::McpServerConfig;
+    let fixture = Fixture::new();
+    fixture.write_global(
+        r#"
+[mcp.servers.local]
+transport = "stdio"
+command = "local"
+skills = true
+[mcp.servers.remote]
+transport = "http"
+url = "https://example.invalid"
+skills = true
+[mcp.servers.docs]
+transport = "stdio"
+command = "docs"
+[mcp.servers.off]
+transport = "stdio"
+command = "off"
+skills = false
+"#,
+    );
+    fixture.write_project(
+        r#"
+[mcp.servers.local]
+skills = false
+command = "replacement"
+[mcp.servers.remote]
+url = "https://replacement.invalid"
+[mcp.servers.docs]
+skills = true
+[mcp.servers.off]
+skills = "bad type"
+[mcp.servers.extra]
+transport = "stdio"
+command = "extra"
+skills = true
+"#,
+    );
+    let loaded = fixture.load();
+    let local = loaded.config.mcp_server("local").unwrap();
+    let remote = loaded.config.mcp_server("remote").unwrap();
+    assert_eq!(local.command.as_deref(), Some("local"));
+    assert_eq!(remote.url.as_deref(), Some("https://example.invalid"));
+    for server in [local, remote] {
+        assert!(server.skills);
+        assert_eq!(serde_json::to_value(server).unwrap()["skills"], true);
+    }
+    assert!(loaded.config.mcp_server("extra").is_none());
+    let imported = parse_opencode_mcp_import(
+        r#"{"mcp":{"a":{"type":"local","command":["a"],"skills":true},"b":{"type":"remote","url":"https://example.invalid","skills":true}}}"#,
+    ).unwrap();
+    assert_eq!(imported.servers.len(), 2);
+    for server in [
+        loaded.config.mcp_server("docs").unwrap(),
+        loaded.config.mcp_server("off").unwrap(),
+        &McpServerConfig::stdio("docs", "docs"),
+        &McpServerConfig::streamable_http("remote", "https://example.invalid"),
+        &imported.servers[0].config,
+        &imported.servers[1].config,
+    ] {
+        assert!(!server.skills);
+        let value = serde_json::to_value(server).unwrap();
+        assert!(value.get("skills").is_none());
+        assert!(
+            !serde_json::from_value::<McpServerConfig>(value)
+                .unwrap()
+                .skills
+        );
+    }
+    fixture.write_global(
+        r#"[mcp.servers.docs]
+transport = "stdio"
+command = "docs"
+skills = "invalid-private-value""#,
+    );
+    let error = fixture.load_result().unwrap_err().to_string();
+    assert!(error.contains("Invalid MCP configuration"), "{error}");
+    assert!(!error.contains("invalid-private-value"));
+}
+
+#[test]
 fn project_mcp_entries_are_ignored_and_global_servers_are_not_overridden() {
     let fixture = Fixture::new();
     fixture.write_global(

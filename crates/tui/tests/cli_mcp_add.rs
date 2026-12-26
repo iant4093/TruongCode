@@ -49,6 +49,44 @@ impl Lab {
 }
 
 #[test]
+fn skills_are_only_enabled_by_an_explicit_global_registration() {
+    let lab = Lab::new();
+    lab.invoke(
+        &["remote", "--skills", "--url", "https://example.invalid"],
+        false,
+    );
+    assert!(!lab.paths.global_config.exists());
+    lab.invoke(&["local", "--global", "--skills", "--", "example"], true);
+    lab.invoke(
+        &[
+            "remote",
+            "--global",
+            "--disabled",
+            "--skills",
+            "--url",
+            "https://example.invalid",
+        ],
+        true,
+    );
+    lab.invoke(&["default", "--global", "--", "example", "--skills"], true);
+    let config = load_config(&lab.paths).unwrap();
+    assert!(config.mcp_server("local").unwrap().skills);
+    let remote = config.mcp_server("remote").unwrap();
+    assert!(remote.skills && !remote.enabled);
+    let default = config.mcp_server("default").unwrap();
+    assert!(!default.skills);
+    assert_eq!(default.args, ["--skills"]);
+    let original = fs::read_to_string(&lab.paths.global_config).unwrap();
+    assert_eq!(original.matches("skills = true").count(), 2);
+    assert!(!original.contains("skills = false"));
+    lab.invoke(&["default", "--global", "--skills", "--", "replace"], false);
+    assert_eq!(
+        fs::read_to_string(&lab.paths.global_config).unwrap(),
+        original
+    );
+}
+
+#[test]
 fn registers_local_and_remote_without_running_them_or_touching_project_config() {
     let lab = Lab::new();
     let project = "invalid secret project [";

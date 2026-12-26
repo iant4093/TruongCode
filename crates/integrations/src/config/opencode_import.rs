@@ -516,6 +516,8 @@ fn parse_server_entry(
         cwd: None,
         // Importing a command never opts into sharing a directory.
         share_cwd: false,
+        // Imported registrations cannot opt the user into remote instructions.
+        skills: false,
         url: None,
         headers: BTreeMap::new(),
         enabled,

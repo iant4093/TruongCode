@@ -561,6 +561,55 @@ export function mcpProtocolOption(protocol: McpProtocol | undefined) {
   };
 }
 
+export interface McpDiscoveryReview {
+  name: string;
+  revision: string;
+  /** The proposed setting, separate from the server's own enabled state. */
+  enabled: boolean;
+  origin: string;
+}
+
+/** Keep arguments, full paths, headers and account information out of the review. */
+export function mcpDiscoveryReview(server: McpServerSetting): McpDiscoveryReview | null {
+  const { name, skills_revision: revision } = server;
+  if (typeof revision !== 'string' || !/^[a-f0-9]{32}$/.test(revision) || typeof name !== 'string' ||
+      !/^[ -~]{1,256}$/.test(name) || name.trim() !== name ||
+      (server.skills !== undefined && typeof server.skills !== 'boolean')) return null;
+  const enabled = server.skills !== true;
+  if (enabled && (server.enabled !== true || name.length > MCP_NAME_MAX_CHARS || !/^[a-z0-9][a-z0-9_-]*$/.test(name))) return null;
+  let origin = 'Saved registration';
+  if (server.transport === 'http') {
+    try {
+      const url = new URL(server.url);
+      if (url.protocol === 'https:' || url.protocol === 'http:') origin = url.origin;
+      else if (enabled) return null;
+      if (enabled && (url.username || url.password)) return null;
+    } catch {
+      if (enabled) return null;
+    }
+  } else if (server.transport === 'stdio') {
+    const file = server.command?.split(/[\\/]/).pop() ?? '';
+    if (enabled && !file) return null;
+    origin = /^[a-zA-Z0-9._-]{1,80}$/.test(file) ? 'Local process · ' + file : 'Local process';
+  } else if (enabled) return null;
+  return { name, revision, enabled, origin };
+}
+
+export function currentMcpDiscovery(rows: McpServerSetting[], review: McpDiscoveryReview): boolean {
+  const matches = rows.filter((row) => row.name === review.name);
+  const current = matches.length === 1 ? mcpDiscoveryReview(matches[0]) : null;
+  return current?.revision === review.revision && current.enabled === review.enabled && current.origin === review.origin;
+}
+
+export function confirmsMcpDiscovery(rows: McpServerSetting[], review: McpDiscoveryReview): boolean {
+  const matches = rows.filter((row) => row.name === review.name);
+  if (matches.length !== 1 || matches[0].skills_revision === review.revision) return false;
+  const server = matches[0];
+  if (!review.enabled) return server.skills === undefined || server.skills === false;
+  const current = mcpDiscoveryReview(server);
+  return server.enabled && !!current && !current.enabled && current.origin === review.origin;
+}
+
 /** Limits mirrored from the Rust host validation (`settings.rs`). */
 export const MCP_NAME_MAX_CHARS = 64;
 export const MCP_ARGS_MAX = 64;

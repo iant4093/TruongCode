@@ -81,6 +81,8 @@ pub(crate) struct HttpTransport {
     auth_order: AtomicU64,
     session_id: StdMutex<Option<String>>,
     generation: AtomicU64,
+    skills: bool,
+    skill_generation: std::sync::OnceLock<u64>,
     renewed_app_resources: AtomicU64,
     protocol_version: StdMutex<Option<String>>,
     /// T87: handler for server notifications received on SSE/JSON payloads.
@@ -166,6 +168,8 @@ impl HttpTransport {
             auth_order: AtomicU64::new(0),
             session_id: StdMutex::new(None),
             generation: AtomicU64::new(0),
+            skills: config.skills,
+            skill_generation: std::sync::OnceLock::new(),
             renewed_app_resources: AtomicU64::new(0),
             protocol_version: StdMutex::new(None),
             notification_handler,
@@ -191,6 +195,37 @@ impl HttpTransport {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    fn skill_bound(&self, method: &str) -> bool {
+        // Skill files and ordinary resources use the same wire method.
+        self.skills && matches!(method, "skills/list" | "skills/get" | "resources/read")
+    }
+
+    fn check_skill_session(&self, method: &str, modern: bool) -> Result<(), McpError> {
+        if !modern
+            && self.skill_bound(method)
+            && self.skill_generation.get() != Some(&self.session_generation())
+        {
+            return Err(McpError::Protocol(
+                "MCP Skills session expired. Reconnect the server.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_session(
+        &self,
+        method: &str,
+        modern: bool,
+        reviewed: Option<u64>,
+    ) -> Result<(), McpError> {
+        if reviewed.is_some_and(|generation| self.session_generation() != generation) {
+            return Err(McpError::Protocol(
+                "MCP resource session changed. Review the destination again.".into(),
+            ));
+        }
+        self.check_skill_session(method, modern)
     }
 
     fn protocol_version(&self) -> Option<String> {
@@ -246,7 +281,8 @@ impl HttpTransport {
     /// `initialize` without the stale session id, remember the new `Mcp-Session-Id` and
     /// negotiated protocol version, then send `notifications/initialized`.
     ///
-    /// The caller retries the original request exactly once on success.
+    /// Only replayable requests retry on a replacement session. Skills require
+    /// a fresh connection, even if the server reuses its previous session ID.
     async fn reinitialize(&self) -> Result<(), McpError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let mut params = protocol::initialize_params();
@@ -254,7 +290,7 @@ impl HttpTransport {
             super::app_views::advertise(&mut params["capabilities"]);
         }
         let message = protocol::request_message(id, "initialize", Some(params));
-        let response = self.send_post(&message, "initialize", None).await?;
+        let response = self.send_post(&message, "initialize", None, None).await?;
         let status = response.status();
         if !status.is_success() {
             let body = Self::read_error_body(response).await;
@@ -356,7 +392,7 @@ impl HttpTransport {
     }
 
     /// POST one JSON-RPC message. For OAuth-enabled servers the bearer token is
-    /// attached; a `401` triggers exactly one refresh + retry of the original
+    /// attached; a `401` can trigger one refresh + retry of a replayable
     /// request. A second `401` (or a failed refresh) becomes
     /// [`McpError::AuthRequired`] and marks the server `needs_auth`.
     async fn send_post(
@@ -364,11 +400,15 @@ impl HttpTransport {
         message: &Value,
         method: &str,
         schema: Option<&Value>,
+        reviewed: Option<u64>,
     ) -> Result<reqwest::Response, McpError> {
         let body = serde_json::to_vec(message).map_err(|error| {
             McpError::Protocol(format!("failed to encode `{method}` request: {error}"))
         })?;
         let mut probe = startup::Probe::new(message, method);
+        let modern = super::modern::is_modern(message);
+        let single_attempt =
+            reviewed.is_some() || method == "events/poll" || self.skill_bound(method);
         let mut forced_token: Option<String> = None;
         let mut refreshed_once = false;
         loop {
@@ -383,7 +423,10 @@ impl HttpTransport {
                 },
             };
             let mut headers = self.base_headers();
-            if super::modern::is_modern(message) {
+            // OAuth may have yielded while another request renewed this
+            // session. Check again after capturing the actual session header.
+            self.check_session(method, modern, reviewed)?;
+            if modern {
                 super::modern::route(&mut headers, message, method, schema)?;
             }
             let sent = if let Some(token) = token.as_deref() {
@@ -410,7 +453,7 @@ impl HttpTransport {
             // response headers are still available. This never retries
             // an established session or a refreshed credential.
             let first = !refreshed_once && !headers.contains_key(SESSION_HEADER);
-            let payload = if method == "events/poll" {
+            let payload = if single_attempt {
                 // A stream body is not cloneable, disabling transparent HTTP
                 // retries for a manually approved, single-page request.
                 headers.remove(reqwest::header::TRANSFER_ENCODING);
@@ -462,12 +505,17 @@ impl HttpTransport {
                 // OAuth disabled: keep the pre-T67 plain HTTP error path.
                 return Ok(response);
             };
-            if method == "events/poll" {
+            if single_attempt {
                 // Expiry requires another user-initiated attempt. Never resend
-                // this cursor or its routing values after authentication.
-                let message =
+                // a private cursor or resource URI after authentication.
+                let message = if method == "events/poll" {
                     "MCP event polling requires authentication. Sign in again from Settings."
-                        .to_owned();
+                } else if reviewed.is_some() {
+                    "MCP resource access requires authentication. Sign in again from Settings."
+                } else {
+                    "MCP Skills requires authentication. Sign in again from Settings."
+                }
+                .to_owned();
                 oauth.mark_needs_auth(&message);
                 return Err(McpError::AuthRequired {
                     server: self.server.clone(),
@@ -803,22 +851,13 @@ impl HttpTransport {
     }
 }
 
-#[async_trait]
-impl RpcTransport for HttpTransport {
-    fn session_generation(&self) -> u64 {
-        self.generation.load(Ordering::SeqCst)
-    }
-
-    fn renewed_app_resources(&self) -> Option<u64> {
-        let generation = self.renewed_app_resources.load(Ordering::SeqCst);
-        (generation != 0).then_some(generation)
-    }
-
-    async fn request(
+impl HttpTransport {
+    async fn request_in_session(
         &self,
         method: &str,
         params: Option<Value>,
         schema: Option<&Value>,
+        reviewed: Option<u64>,
     ) -> Result<Value, McpError> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(McpError::TransportClosed {
@@ -831,7 +870,9 @@ impl RpcTransport for HttpTransport {
         let modern = super::modern::is_modern(&message);
         let mut reinitialized = false;
         loop {
-            let response = self.send_post(&message, method, schema).await?;
+            self.check_session(method, modern, reviewed)?;
+            let response = self.send_post(&message, method, schema, reviewed).await?;
+            self.check_session(method, modern, reviewed)?;
             let status = response.status();
             if status == StatusCode::NOT_FOUND
                 && !modern
@@ -840,7 +881,7 @@ impl RpcTransport for HttpTransport {
                 && self.session_id().is_some()
             {
                 // 2025-06-18 Streamable HTTP: a request after session expiry answers HTTP 404.
-                // Start a fresh session (without the stale session id) and retry exactly once.
+                // Start a fresh session and retry only replayable requests.
                 let _ = Self::read_error_body(response).await;
                 tracing::debug!(
                     target: "opencode_integrations::mcp",
@@ -850,6 +891,7 @@ impl RpcTransport for HttpTransport {
                 );
                 self.clear_session();
                 self.reinitialize().await?;
+                self.check_session(method, modern, reviewed)?;
                 // A view belongs to the original call. Never ask another
                 // session to resolve a private UI URI after a 404.
                 if method == "resources/read"
@@ -864,9 +906,10 @@ impl RpcTransport for HttpTransport {
             }
             if !modern {
                 self.remember_session(response.headers());
+                self.check_session(method, modern, reviewed)?;
             }
             if !status.is_success() {
-                if method == "events/poll" {
+                if reviewed.is_some() || method == "events/poll" || self.skill_bound(method) {
                     // A rejection can echo arguments, header values or a
                     // cursor. Do not read or return the error body.
                     return Err(self.status_error(method, status, ""));
@@ -911,7 +954,11 @@ impl RpcTransport for HttpTransport {
                 return Err(self.status_error(method, status, &body));
             }
             let result = self.read_response(response, id, method).await?;
+            self.check_session(method, modern, reviewed)?;
             if method == "initialize" {
+                if self.skills {
+                    let _ = self.skill_generation.set(self.session_generation());
+                }
                 self.remember_protocol_version(&result);
                 if advertised_notification_stream(&result) {
                     self.start_event_stream();
@@ -919,6 +966,32 @@ impl RpcTransport for HttpTransport {
             }
             return Ok(result);
         }
+    }
+}
+
+#[async_trait]
+impl RpcTransport for HttpTransport {
+    fn session_generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    fn renewed_app_resources(&self) -> Option<u64> {
+        let generation = self.renewed_app_resources.load(Ordering::SeqCst);
+        (generation != 0).then_some(generation)
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        schema: Option<&Value>,
+    ) -> Result<Value, McpError> {
+        self.request_in_session(method, params, schema, None).await
+    }
+
+    async fn read_resource_once(&self, params: Value, generation: u64) -> Result<Value, McpError> {
+        self.request_in_session("resources/read", Some(params), None, Some(generation))
+            .await
     }
 
     async fn notify(&self, method: &str, params: Option<Value>) -> Result<(), McpError> {
@@ -929,7 +1002,7 @@ impl RpcTransport for HttpTransport {
             });
         }
         let message = protocol::notification_message(method, params);
-        let response = self.send_post(&message, method, None).await?;
+        let response = self.send_post(&message, method, None, None).await?;
         self.remember_session(response.headers());
         let status = response.status();
         if !status.is_success() {
@@ -1026,4 +1099,36 @@ fn advertised_notification_stream(result: &Value) -> bool {
         .and_then(Value::as_bool)
         .unwrap_or(false);
     list_changed("tools") || list_changed("prompts") || list_changed("resources") || subscribe
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skill_operations_cannot_cross_legacy_renewal_even_with_a_reused_id() {
+        let mut config = McpServerConfig::streamable_http("remote", "http://127.0.0.1:1/mcp");
+        config.skills = true;
+        let client = HttpTransport::new("remote", &config, Arc::new(|_| {})).unwrap();
+        let methods = ["skills/list", "skills/get", "resources/read"];
+        for method in methods {
+            assert!(client.check_skill_session(method, false).is_err());
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(SESSION_HEADER, HeaderValue::from_static("reused"));
+        client.remember_session(&headers);
+        client
+            .skill_generation
+            .set(client.session_generation())
+            .unwrap();
+        for method in methods {
+            client.check_skill_session(method, false).unwrap();
+        }
+        client.clear_session();
+        client.remember_session(&headers);
+        for method in methods {
+            assert!(client.check_skill_session(method, false).is_err());
+        }
+        client.check_skill_session("resources/list", false).unwrap();
+    }
 }

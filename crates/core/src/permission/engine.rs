@@ -22,8 +22,9 @@
 //! 3. **No matching rule means `Ask`.**
 //! 4. Reading conversation history requires an exact allow for the requested
 //!    virtual path. A generic file read grant still prompts for consent.
-//! 5. Targets requiring [one-time consent](requires_one_time_consent) accept
-//!    only an exact global grant or a single interactive approval. Any deny
+//! 5. Chat control and MCP skill reads require an interactive approval for
+//!    each request. Tool history summaries may also use an exact global grant.
+//!    For all [one-time consent](requires_one_time_consent) targets, any deny
 //!    takes precedence. Neither project grants nor automatic modes suffice.
 //! 6. Separately billed classifications require an exact grant for that
 //!    provider and model. Any deny takes precedence. Interactive users can
@@ -892,6 +893,17 @@ fn one_time_consent_description(action: PermissionAction, target: &str) -> Optio
         PermissionAction::Subagent if target.starts_with("session://") => Some(
             "Control a different chat once. This can start a billed turn or stop running work.",
         ),
+        PermissionAction::Read if target.starts_with("mcp-skill://") => {
+            Some(if target.starts_with("mcp-skill://resolve/") {
+                "Send this skill URI to the MCP server once to look up its file list and version."
+            } else if target.starts_with("mcp-skill://resource/") {
+                "Read an MCP resource once while this chat contains remote instructions. Check the skill sources and the destination server before sharing the URI."
+            } else if target.starts_with("mcp-skill://file/") {
+                "Read this MCP skill file once and let it guide this chat, including local commands under your existing permissions."
+            } else {
+                "Load this MCP skill once and let its instructions guide this chat, including local commands under your existing permissions."
+            })
+        }
         PermissionAction::Read if target.starts_with("history://calls/") => {
             Some("Show tool categories from this session once. Arguments and results stay private.")
         }
@@ -959,9 +971,11 @@ fn evaluate_rules(
             last_allow_pattern = Some(&compiled.rule.pattern);
         }
     }
-    // The target never contains the prompt or turn identity. Even an
-    // exact saved rule cannot approve a different message or running job.
-    if once_only && action == PermissionAction::Subagent {
+    // A saved target does not identify the active turn or connection.
+    // It cannot authorize chat control or remote instructions in a new context.
+    if once_only
+        && (action == PermissionAction::Subagent || normalized_target.starts_with("mcp-skill://"))
+    {
         return PermissionEffect::Ask;
     }
     let requires_exact_allow = once_only

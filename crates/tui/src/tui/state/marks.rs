@@ -1,6 +1,11 @@
 //! Draft-local character ranges. The composer always owns the full input.
 //! Only the renderer gets abbreviated text, never the runner or editor.
-use std::{borrow::Cow, fmt, ops::Range};
+use std::{
+    borrow::Cow,
+    fmt,
+    ops::Range,
+    sync::{Arc, Weak},
+};
 
 use super::{AppState, Composer, NoticeKind, SteerDraft, UserShell};
 
@@ -68,6 +73,9 @@ pub(super) struct Marks {
     pub(super) no_queue_merge: bool,
     entries: Vec<Mark>,
     expand_new_pastes: bool,
+    // A weak receipt tracks this projection without retaining draft text.
+    // An edit, new paste or fold change invalidates previous hit targets.
+    paste_revision: Option<Arc<()>>,
 }
 
 impl fmt::Debug for Marks {
@@ -135,6 +143,9 @@ impl Marks {
         if self.entries.len() >= MAX_MARKS || span.is_empty() {
             return;
         }
+        if matches!(kind, Kind::Paste { .. }) {
+            self.paste_revision = Some(Arc::new(()));
+        }
         let at = self.entries.partition_point(|m| m.span.start < span.start);
         self.entries.insert(at, Mark { span, kind });
     }
@@ -155,6 +166,15 @@ impl Marks {
         });
         if self.entries.is_empty() {
             self.expand_new_pastes = false;
+            self.paste_revision = None;
+        }
+        self.invalidate_paste_labels();
+    }
+
+    fn invalidate_paste_labels(&mut self) {
+        if let Some(revision) = &mut self.paste_revision {
+            // Detach from a prior undo entry or painted weak handle.
+            Arc::make_mut(revision);
         }
     }
 
@@ -165,6 +185,7 @@ impl Marks {
     }
 
     fn toggle_pastes(&mut self) {
+        self.invalidate_paste_labels();
         self.expand_new_pastes = self.has_folded_paste();
         for mark in &mut self.entries {
             if let Kind::Paste { folded, .. } = &mut mark.kind {
@@ -186,7 +207,7 @@ pub(in crate::tui) struct Preview<'a> {
     pub(in crate::tui) chars: Cow<'a, [char]>,
     pub(super) cursor: usize,
     pub(in crate::tui) selected: Option<Range<usize>>,
-    folds: Vec<(Range<usize>, Range<usize>)>,
+    pub(in crate::tui) folds: Vec<(Range<usize>, Range<usize>)>,
 }
 
 impl Preview<'_> {
@@ -235,15 +256,48 @@ impl Composer {
         self.marks = marks;
     }
 
-    fn plain_origin(&self) -> bool {
+    fn local_origin(&self) -> bool {
         self.reference_origin()
             && !self.edit.private
             && !self.edit.external_input
             && self.restored_steer.is_none()
             && !self.marks.memory_only
             && !self.marks.native_command
-            && !self.marks.no_queue_merge
             && self.selection().is_none()
+    }
+    fn plain_origin(&self) -> bool {
+        self.local_origin() && !self.marks.no_queue_merge
+    }
+
+    pub(in crate::tui) fn paste_revision(&self) -> Option<Weak<()>> {
+        let revision = self.marks.paste_revision.as_ref()?;
+        (self.local_origin()
+            && self.edit.selection.anchor.is_none()
+            && !self.command_prefix()
+            && self.marks.has_folded_paste())
+        .then(|| Arc::downgrade(revision))
+    }
+
+    /// A click changes presentation only. Preserve undo history, all
+    /// restrictions and the user's global preference for later pastes.
+    pub(in crate::tui) fn open_paste(&mut self, source: &Range<usize>) -> bool {
+        let Some(Mark {
+            kind: Kind::Paste { folded, .. },
+            ..
+        }) = self
+            .marks
+            .entries
+            .iter_mut()
+            .find(|mark| &mark.span == source)
+        else {
+            return false;
+        };
+        if !*folded {
+            return false;
+        }
+        *folded = false;
+        self.marks.invalidate_paste_labels();
+        true
     }
     pub(in crate::tui) fn plain_queue_input(&self) -> bool {
         self.plain_origin() && self.marks.entries.is_empty()
@@ -312,6 +366,7 @@ impl Composer {
             return false;
         }
         *folded = false;
+        self.marks.invalidate_paste_labels();
         true
     }
 

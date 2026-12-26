@@ -1312,6 +1312,80 @@ async fn history_call_summaries_require_exact_global_consent_even_with_yes() {
 }
 
 #[tokio::test]
+async fn mcp_skill_discovery_and_reads_require_new_consent_even_with_exact_grants() {
+    use PermissionEffect::{Allow, Ask, Deny};
+    use PermissionScope::{Global, Project};
+    let action = PermissionAction::Read;
+    for (step, detail) in [
+        ("resolve", "skill URI"),
+        ("load", "instructions"),
+        ("resource", "destination server"),
+        ("file", "MCP skill file"),
+    ] {
+        let target = format!("mcp-skill://{step}/example/skill://demo/doc");
+        let grants = vec![
+            rule(action, "*", Allow, Global),
+            rule(action, &target, Allow, Global),
+            rule(action, &target, Allow, Project),
+        ];
+        for mode in [PermissionMode::AutoApprove, PermissionMode::NonInteractive] {
+            let engine = PermissionEngine::new(EventBus::default(), grants.clone(), mode).unwrap();
+            for path in [&target, &target.replace('/', "\\")] {
+                assert_eq!(engine.evaluate(action, path), Ask);
+                assert_eq!(
+                    engine.request(request(action, path)).await.unwrap(),
+                    PermissionDecision::Deny
+                );
+            }
+        }
+        for scope in [Global, Project] {
+            let mut rules = grants.clone();
+            rules.insert(0, rule(action, "mcp-skill://*", Deny, scope));
+            let (engine, _) = interactive(rules);
+            assert_eq!(engine.evaluate(action, &target), Deny);
+        }
+
+        let (engine, mut events) = interactive(grants.clone());
+        let engine = engine.with_approval_hook(Arc::new(|_, _| {
+            panic!("remote instructions cannot have a saved grant")
+        }));
+        for decision in [PermissionDecision::Allow, PermissionDecision::Deny] {
+            let mut req = request(action, &target);
+            req.description = Some("spoofed".into());
+            let mut answer = Box::pin(engine.request(req));
+            assert!(futures::poll!(answer.as_mut()).is_pending());
+            let AgentEvent::PermissionRequested { request: prompt } = next_event(&mut events).await
+            else {
+                panic!("expected remote skill approval");
+            };
+            assert_eq!(prompt.target, target);
+            let text = prompt.description.as_deref().unwrap();
+            assert!(text.contains(detail) && text.contains("once") && !text.contains("spoofed"));
+            assert!(
+                !engine
+                    .respond(prompt.id, PermissionDecision::AllowAlways)
+                    .await
+            );
+            assert!(futures::poll!(answer.as_mut()).is_pending());
+            assert!(engine.respond(prompt.id, decision).await);
+            assert_eq!(answer.await.unwrap(), decision);
+            assert!(
+                matches!(next_event(&mut events).await, AgentEvent::PermissionResolved{ decision: actual, .. } if actual == decision)
+            );
+            assert_eq!(engine.evaluate(action, &target), Ask);
+        }
+        assert_eq!(engine.rules().len(), grants.len());
+    }
+    let (engine, _) = interactive(vec![rule(action, "*", Allow, Global)]);
+    assert_eq!(engine.evaluate(action, "mcp-skill://unknown/server"), Ask);
+    assert_eq!(engine.evaluate(action, "mcp-skill/readme.md"), Allow);
+    assert_eq!(
+        engine.evaluate(action, "notes/mcp-skill://load/test"),
+        Allow
+    );
+}
+
+#[tokio::test]
 async fn history_call_consent_rejects_always_and_leaves_the_prompt_open() {
     let action = PermissionAction::Read;
     let target = format!("history://calls/{}", Uuid::new_v4());
@@ -1555,6 +1629,12 @@ async fn quiet_replies_cannot_consume_billing_or_one_time_prompts_or_save_a_rule
         .map(|(target, _)| request(PermissionAction::Subagent, target))
         .collect();
     requests.push(request(PermissionAction::Read, "history://calls/opaque"));
+    for step in ["resolve", "load", "file", "resource"] {
+        requests.push(request(
+            PermissionAction::Read,
+            &format!("mcp-skill://{step}/server/path"),
+        ));
+    }
     let mut handoff = request(PermissionAction::Subagent, "session://rename/opaque");
     handoff.description = Some("Review the title".into());
     requests.push(handoff);

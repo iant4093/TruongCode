@@ -41,6 +41,15 @@ pub(crate) trait RpcTransport: Send + Sync {
         schema: Option<&Value>,
     ) -> Result<Value, McpError>;
 
+    /// Send a reviewed URI only on its original session. Stdio has no
+    /// transparent renewal. Stateful HTTP additionally guards the dispatch.
+    async fn read_resource_once(&self, params: Value, generation: u64) -> Result<Value, McpError> {
+        if self.session_generation() != generation {
+            return Err(McpError::Protocol("MCP resource session changed".into()));
+        }
+        self.request("resources/read", Some(params), None).await
+    }
+
     /// Send a notification (no `id`, no response expected).
     async fn notify(&self, method: &str, params: Option<Value>) -> Result<(), McpError>;
 

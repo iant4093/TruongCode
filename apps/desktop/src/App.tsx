@@ -186,6 +186,7 @@ import {
   completeModelSetup,
   type ModelSetupReview,
   setMcpServerEnabled,
+  setMcpServerSkills,
   setPermission,
   setPermissionHere,
   previewProjectApprovals,
@@ -713,6 +714,9 @@ import {
   type ModelGroupReview,
   permissionEffectLabel,
   permissionWorkspaceMatches,
+  currentMcpDiscovery,
+  confirmsMcpDiscovery,
+  type McpDiscoveryReview,
   canChangePermission,
   confirmsPermission,
   hasPermissionRevision,
@@ -7370,6 +7374,37 @@ export function App() {
       pushToast('error', `Could not remove the MCP server: ${message}`);
       return message;
     }
+  }
+
+  async function handleSetMcpServerSkills(review: McpDiscoveryReview): Promise<boolean> {
+    const prior = state.settingsOverview;
+    const workspace = state.board.workspacePath;
+    function current() {
+      const s = ref.current;
+      return isTauri() && s.view === 'settings' && s.settingsTab === 'mcp' && !settingsChangeLocked(s) &&
+        s.composerOwner === state.composerOwner && s.selectionRevision === state.selectionRevision &&
+        sameSetupDraft(state, s.board) && s.settingsWorkspace === workspace &&
+        !s.settingsLoading && !s.settingsError && s.settingsOverview === prior &&
+        !s.board.busy && !runningSessionIdsOf(s.board).length && !s.paletteOpen;
+    }
+    if (!prior || !current() || !permissionWorkspaceMatches(prior, workspace) ||
+        !currentMcpDiscovery(prior.mcp_servers, review)) return false;
+    const sequence = ++settingsSeqRef.current;
+    const { name, revision, enabled } = review;
+    try {
+      const receipt = await setMcpServerSkills({ workspace_path: workspace, name, revision, enabled });
+      if (sequence !== settingsSeqRef.current || !current()) return false;
+      if (receipt?.config_path === prior.config_path && permissionWorkspaceMatches(receipt, workspace) &&
+          Array.isArray(receipt.mcp_servers) && confirmsMcpDiscovery(receipt.mcp_servers, review)) {
+        update((s) => ({ ...s, settingsOverview: receipt }));
+        pushToast('success', enabled ? 'MCP skill discovery enabled.' : 'MCP skill discovery turned off.');
+        return true;
+      }
+    } catch {
+      // Never surface a config parse error or repeat the write on a stale review.
+    }
+    if (sequence === settingsSeqRef.current && current()) void refreshSettingsOverview();
+    return false;
   }
 
   async function handleSetMcpServerEnabled(
@@ -23292,6 +23327,7 @@ export function App() {
         onUpsertMcpServer={handleUpsertMcpServer}
         onDeleteMcpServer={handleDeleteMcpServer}
         onSetMcpServerEnabled={handleSetMcpServerEnabled}
+        onSetMcpServerSkills={handleSetMcpServerSkills}
         onApplyOpencodeMcpImport={handleApplyOpencodeMcpImport}
         onStartMcpOAuth={handleStartMcpOAuth}
         onSignOutMcp={handleSignOutMcp}

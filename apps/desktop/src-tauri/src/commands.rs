@@ -1081,6 +1081,19 @@ pub async fn delete_mcp_server(
     state.inner().delete_mcp_server(&name).await
 }
 
+/// Change metadata discovery for one reviewed global MCP registration.
+#[tauri::command]
+pub(crate) async fn set_mcp_server_skills<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    edit: crate::app::mcp_skills::Edit,
+) -> Result<SettingsOverview, String> {
+    if webview.label() != "main" {
+        return Err(crate::app::mcp_skills::CHANGED.into());
+    }
+    state.set_mcp_server_skills(edit).await
+}
+
 /// Enable/disable one global MCP server (connection config preserved), reconnect
 /// live and resolve with the refreshed overview.
 #[tauri::command]

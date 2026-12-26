@@ -29,6 +29,9 @@ pub struct McpAddArgs {
     /// Register without enabling the server.
     #[arg(long)]
     disabled: bool,
+    /// Allow this trusted server to advertise skills for explicit inspection.
+    #[arg(long)]
+    skills: bool,
     /// Probe for stateless MCP, require that revision, or use legacy sessions.
     #[arg(long, value_parser = ["auto", "2026-07-28", "legacy"], default_value = "auto")]
     protocol: String,
@@ -131,6 +134,8 @@ fn prepare(args: &McpAddArgs) -> Result<McpServerConfig, CliError> {
             error("Invalid MCP server. Check the name, command or HTTP(S) URL and key/value pairs.")
         })?;
     let mut config = server.config;
+    // Imports cannot grant consent. Only this explicit global registration can.
+    config.skills = args.skills;
     // Only persist explicit per-server choices. The settings loader resolves
     // inherited phases when it loads the trusted global file.
     config.timeout = args.timeouts.overrides();

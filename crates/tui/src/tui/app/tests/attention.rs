@@ -1,6 +1,7 @@
 use super::*;
 use crate::tui::display::{Bell, Setting, TerminalStatus, TranscriptDisplay};
 use crate::tui::tabs::TerminalResult;
+use crate::tui::terminal::attention::{Alert, Pulse};
 use crate::tui::terminal::program_status::State as ProgramState;
 use opencode_core::{PermissionAction, PermissionRequest};
 
@@ -231,7 +232,16 @@ async fn terminal_bell_simultaneous_completions_ring_once_before_tab_changes() {
     assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
     super::live_turns::wait_for_tab(&mut host, left, false).await;
     assert_eq!(host.bells.finished, Some((right, host.job_seq)));
-    assert_eq!(host.bells.hidden, [left]);
+    assert_eq!(
+        host.bells.hidden,
+        [(
+            left,
+            Pulse {
+                ring: true,
+                alert: None
+            }
+        )]
+    );
     assert!(host.take_bell(true));
     assert!(!host.take_bell(true));
     workspace_shortcut(&mut host, '1').await;
@@ -518,6 +528,238 @@ async fn program_results_only_survive_while_hidden_and_unread_in_this_project() 
             .unwrap();
         host.state.tabs.mark_unread(left);
         assert!(host.program_reports(true, true).is_empty(), "{case}");
+    }
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn desktop_alerts_must_be_enabled_locally_and_can_be_disabled_without_touching_bell_or_status(
+) {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    f.write_workspace_file("tui-view.json", r#"{"desktop_alerts":true}"#);
+    let mut host = test_host(&f).await;
+    let path = f.paths.data_dir.join("tui-view.json");
+    assert!(!host.state.view.desktop_alerts);
+    submit_draft(&mut host, "/settings osc 9").await;
+    assert!(
+        matches!(&host.state.overlay,Overlay::Settings(menu) if menu.choice()==Some(Setting::DesktopAlerts))
+    );
+    assert!(!path.exists());
+    for enabled in [true, false] {
+        assert!(fork_picker::draw(&mut host, 104, 26).contains("Desktop alerts"));
+        super::display::press(&mut host, KeyCode::Right).await;
+        assert_eq!(host.state.view.desktop_alerts, enabled);
+        let saved = TranscriptDisplay::load(&f.paths.data_dir);
+        assert_eq!(saved.desktop_alerts, enabled);
+        assert_eq!(saved.bell, Bell::Off);
+        assert_eq!(saved.terminal_status, TerminalStatus::Activity(false));
+        assert_eq!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("desktop_alerts"),
+            enabled
+        );
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn desktop_permission_alerts_are_consumed_once_even_muted_and_never_cross_turns() {
+    let provider = MockAnthropic::start().await;
+    for mode in [
+        "full",
+        "mini",
+        "scrollback",
+        "muted",
+        "handoff",
+        "stale",
+        "worker",
+    ] {
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&f).await;
+        turn(&mut host);
+        let normal = matches!(mode, "full" | "mini");
+        host.state.view.bell = Bell::Off;
+        host.state.view.desktop_alerts = mode != "muted";
+        if matches!(mode, "mini" | "scrollback") {
+            host.options.mini_replay = Some(1);
+            host.options.mini_scrollback = mode == "scrollback";
+            host.state.live_tab_job = None;
+        }
+        let one = permission(&host);
+        let two = permission(&host);
+        ask(&mut host, &one);
+        ask(&mut host, &two);
+        if mode == "stale" {
+            host.job_seq += 1;
+        }
+        if mode == "worker" {
+            host.state.worker_parent = Some(Uuid::new_v4());
+        }
+        let got = host.take_attention(mode != "handoff", true);
+        assert_eq!(
+            got,
+            Pulse {
+                ring: false,
+                alert: normal.then_some(Alert::Input)
+            },
+            "{mode}"
+        );
+        host.state.view.desktop_alerts = true;
+        assert_eq!(host.take_attention(true, true), Pulse::default(), "{mode}");
+        if normal {
+            resolve(&mut host, &one);
+            assert_eq!(host.take_attention(true, true).alert, Some(Alert::Input));
+            assert_eq!(host.take_attention(true, true), Pulse::default());
+            resolve(&mut host, &two);
+            ask(&mut host, &one);
+            assert_eq!(host.take_attention(true, true), Pulse::default());
+        }
+    }
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn desktop_outcomes_are_one_shot_and_preserve_only_explicit_unseen_status() {
+    let provider = MockAnthropic::start().await;
+    for case in [
+        "success", "error", "failed", "both", "focused", "denied", "cancel", "stale", "archived",
+        "moved", "handoff", "worker", "mini",
+    ] {
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&f).await;
+        let owner = host.state.tabs.find(host.session_id).unwrap().identity();
+        turn(&mut host);
+        host.state.view.bell = Bell::Off;
+        host.state.view.desktop_alerts = true;
+        let both = matches!(case, "both" | "focused");
+        if both {
+            host.state.view.terminal_status = TerminalStatus::Results;
+        }
+        let mut event = synthetic_turn(&host, TurnStopReason::Completed);
+        let expected = match case {
+            "success" | "both" | "focused" => Some(Alert::Done),
+            "error" => {
+                event = synthetic_turn(&host, TurnStopReason::Error);
+                Some(Alert::Failed)
+            }
+            "failed" => {
+                event = Background::Turn {
+                    job_id: host.job_seq,
+                    result: Err(AgentError::Storage("PRIVATE".into())),
+                };
+                Some(Alert::Failed)
+            }
+            "mini" => {
+                host.options.mini_replay = Some(1);
+                host.state.live_tab_job = None;
+                Some(Alert::Done)
+            }
+            "worker" => {
+                host.state.worker_parent = Some(Uuid::new_v4());
+                None
+            }
+            "denied" => {
+                host.runtime.permission_tracker.record_denial();
+                None
+            }
+            "cancel" => {
+                event = synthetic_turn(&host, TurnStopReason::Cancelled);
+                None
+            }
+            "stale" | "archived" | "moved" | "handoff" => None,
+            _ => unreachable!(),
+        };
+        host.handle_background(event).await;
+        match case {
+            "archived" => {
+                host.runtime
+                    .repository
+                    .set_session_archived(host.session_id, true)
+                    .unwrap();
+            }
+            "moved" => host.state.workspace_root.push("changed"),
+            "stale" => host.job_seq += 1,
+            _ => {}
+        }
+        let blurred = case != "focused";
+        // The screen discards a focused pulse. The host must still consume it.
+        assert_eq!(
+            host.take_attention(case != "handoff", blurred),
+            Pulse {
+                ring: false,
+                alert: expected
+            },
+            "{case}"
+        );
+        assert_eq!(host.take_attention(true, true), Pulse::default(), "{case}");
+        let status = host.program_reports(both, blurred);
+        if case == "both" {
+            assert_eq!(
+                status,
+                [(owner, ProgramState::Unseen(TerminalResult::Done))]
+            );
+        } else {
+            assert!(status.is_empty(), "{case}");
+        }
+    }
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn parked_alerts_revalidate_owner_and_coalesce_with_more_urgent_visible_input() {
+    let provider = MockAnthropic::start().await;
+    for case in ["archived", "complete", "input", "disabled"] {
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&f).await;
+        host.state.view.desktop_alerts = true;
+        host.state.view.bell = Bell::Off;
+        let left = host.session_id;
+        submit_draft(&mut host, "PRIVATE").await;
+        let right = super::live_turns::new_tab(&mut host).await;
+        super::live_turns::wait_for_tab(&mut host, left, false).await;
+        assert_eq!(
+            host.bells.hidden,
+            [(
+                left,
+                Pulse {
+                    ring: false,
+                    alert: Some(Alert::Done)
+                }
+            )]
+        );
+        let expected = match case {
+            "archived" => {
+                host.runtime
+                    .repository
+                    .set_session_archived(left, true)
+                    .unwrap();
+                None
+            }
+            "disabled" => {
+                host.state.view.desktop_alerts = false;
+                None
+            }
+            "input" => {
+                turn(&mut host);
+                let req = permission(&host);
+                ask(&mut host, &req);
+                Some(Alert::Input)
+            }
+            _ => Some(Alert::Done),
+        };
+        assert_eq!(
+            host.take_attention(true, true),
+            Pulse {
+                ring: case == "input",
+                alert: expected
+            },
+            "{case}"
+        );
+        assert_eq!(host.take_attention(true, true), Pulse::default());
+        assert_eq!(host.session_id, right);
     }
     provider.shutdown();
 }

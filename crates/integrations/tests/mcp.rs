@@ -55,6 +55,12 @@ mod poll;
 mod progress;
 #[path = "mcp/roots.rs"]
 mod roots;
+#[path = "mcp/skill_catalog.rs"]
+mod skill_catalog;
+#[path = "mcp/skill_resources.rs"]
+mod skill_resources;
+#[path = "mcp/skills.rs"]
+mod skills;
 #[path = "mcp/timeouts.rs"]
 mod timeouts;
 

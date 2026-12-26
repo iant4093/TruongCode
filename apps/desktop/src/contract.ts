@@ -2279,6 +2279,10 @@ export interface McpServerSetting {
   /** `command args…` for stdio or the URL for HTTP servers. */
   summary: string;
   enabled: boolean;
+  /** Metadata discovery only. Skill content always requires a separate decision. */
+  skills?: boolean;
+  /** Opaque review of this exact saved registration, issued only by a supporting host. */
+  skills_revision?: string | null;
   /** Exact stdio command (empty for HTTP servers). */
   command: string;
   /** Fixed stdio launch directory, when configured. */
@@ -3255,6 +3259,15 @@ export function setMcpServerEnabled(
   enabled: boolean,
 ): Promise<SettingsOverview> {
   return invoke<SettingsOverview>('set_mcp_server_enabled', { name, enabled });
+}
+
+export function setMcpServerSkills(edit: {
+  workspace_path: string;
+  name: string;
+  revision: string;
+  enabled: boolean;
+}): Promise<SettingsOverview> {
+  return invoke<SettingsOverview>('set_mcp_server_skills', { edit });
 }
 
 /**

@@ -563,6 +563,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             upsert_mcp_server,
             delete_mcp_server,
             set_mcp_server_enabled,
+            commands::set_mcp_server_skills,
             mcp_auth_status,
             start_mcp_oauth,
             sign_out_mcp,

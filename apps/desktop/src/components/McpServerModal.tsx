@@ -230,6 +230,7 @@ export function McpServerModal({
             <h3 id="mcp-dialog-title">{editing ? 'Edit MCP server' : 'Add MCP server'}</h3>
             <p id="mcp-dialog-desc" className="muted">
               {editing ? 'Changes apply live.' : 'Connect a stdio process or HTTP endpoint.'}
+              {server?.skills && ' Saving turns off skill discovery. You can review it again after saving.'}
             </p>
           </div>
         </div>

@@ -206,6 +206,7 @@ struct ServerEntry {
     client: Arc<McpClient>,
     tools: Vec<Arc<McpTool>>,
     tool_revision: u64,
+    skills: Option<skills::Inventory>,
     prompts: Vec<McpPromptInfo>,
     resources: Vec<McpResourceInfo>,
     templates: Vec<McpResourceTemplateInfo>,
@@ -249,7 +250,10 @@ impl ServerEntry {
 }
 
 mod names;
+mod skills;
 mod views;
+
+pub use skills::{McpSkillBinding, McpSkillSource};
 
 #[derive(Default)]
 struct ManagerState {
@@ -1481,9 +1485,17 @@ impl McpManager {
         } else {
             Vec::new()
         };
-        let extras = self
-            .fetch_extras(&client, name, initialized.capabilities)
-            .await;
+        // Skill metadata is optional. A slow skill list must neither
+        // discard completed resource/prompt catalogs nor extend startup.
+        let skill_budget = client
+            .timeouts
+            .catalog
+            .or(client.timeouts.startup)
+            .map_or(self.inner.startup_timeout, |limit| limit.duration());
+        let (extras, skills) = tokio::join!(
+            self.fetch_extras(&client, name, initialized.capabilities),
+            skills::discover(&client, name, initialized.capabilities, skill_budget),
+        );
 
         if config.transport == McpTransport::Stdio && notification_rx.0.is_closed() {
             client.close().await;
@@ -1538,6 +1550,7 @@ impl McpManager {
             client,
             tools,
             tool_revision: 0,
+            skills,
             prompts: extras.prompts,
             resources: extras.resources,
             templates: extras.templates,
@@ -2222,7 +2235,13 @@ impl McpManager {
             client: Arc::clone(&target.client),
             capabilities: target.capabilities,
         };
-        let (resources, templates) = match self.fetch_catalog(&catalog_target).await {
+        // Skills use resources/list_changed, even when the server does
+        // not publish their files through the general resource listing.
+        let (catalog, skills_changed) = tokio::join!(
+            self.fetch_catalog(&catalog_target),
+            self.refresh_skills(server, target)
+        );
+        let (resources, templates) = match catalog {
             Ok(catalog) => catalog,
             Err(error) => {
                 tracing::debug!(
@@ -2231,6 +2250,9 @@ impl McpManager {
                     error = %short_error(&error),
                     "MCP resources/list_changed refresh failed; keeping the previous resources"
                 );
+                if skills_changed {
+                    self.publish_change(server, McpCatalogChangeKind::Resources, None, None);
+                }
                 return;
             }
         };

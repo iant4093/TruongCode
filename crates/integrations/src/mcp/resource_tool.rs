@@ -10,6 +10,8 @@
 //!   by `mcp resources` when listing all servers;
 //! * `read_mcp_resource` → `mcp resource: <server>:<uri>`, preceded by
 //!   `mcp resource: <uri>` when resolving the server automatically.
+//!   In chats with remote skills, also require a one-time Read review of
+//!   the skill sources, selected server and exact URI before these grants.
 //!
 //! That means the onboarding default `read = "allow"` lets the agent list/read resources like
 //! file reads, while `[permissions.read] "mcp resource:*" = "ask"` or `= "deny"` (or a
@@ -28,12 +30,15 @@
 //! them).
 
 use async_trait::async_trait;
-use opencode_core::permission::PermissionAction;
+use opencode_core::permission::{
+    PermissionAction, PermissionDecision, PermissionError, PermissionRequest,
+};
 use opencode_core::tool::{
     Tool, ToolContext, ToolDefinition, ToolError, ToolMediaSupport, ToolOutput,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+use uuid::Uuid;
 
 use super::limits::MAX_RESOURCE_READ_BYTES;
 use super::manager::McpManager;
@@ -224,12 +229,92 @@ impl Tool for ListMcpResourcesTool {
 /// `read_mcp_resource`: read one MCP resource by URI (server optional).
 pub struct ReadMcpResourceTool {
     manager: McpManager,
+    skill_sources: Option<Box<SkillSources>>,
+}
+
+type SkillSources = dyn Fn(Uuid) -> Result<Vec<String>, ToolError> + Send + Sync;
+
+fn visible_server(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+fn changed() -> ToolError {
+    ToolError::Other(
+        "The MCP resource connection or skill sources changed. Review the destination again."
+            .into(),
+    )
 }
 
 impl ReadMcpResourceTool {
     /// Build the tool bound to a live manager (a cheap shared clone).
     pub fn new(manager: McpManager) -> Self {
-        Self { manager }
+        Self {
+            manager,
+            skill_sources: None,
+        }
+    }
+
+    /// Resolve the current chat's durable MCP skill origins. The host supplies
+    /// the session ID and the source list cannot be passed in model arguments.
+    pub fn with_skill_sources(
+        mut self,
+        sources: impl Fn(Uuid) -> Result<Vec<String>, ToolError> + Send + Sync + 'static,
+    ) -> Self {
+        self.skill_sources = Some(Box::new(sources));
+        self
+    }
+
+    fn sources(&self, session: Uuid) -> Result<Vec<String>, ToolError> {
+        let Some(resolve) = &self.skill_sources else {
+            return Ok(Vec::new());
+        };
+        let sources = resolve(session)?;
+        if sources.len() > 16
+            || sources.iter().any(|name| !visible_server(name))
+            || sources.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return Err(changed());
+        }
+        Ok(sources)
+    }
+}
+
+async fn review_route(
+    ctx: &ToolContext,
+    origins: &[String],
+    server: &str,
+    uri: &str,
+) -> Result<(), ToolError> {
+    if !visible_server(server) || super::resources::reviewable_uri(uri).is_none() {
+        return Err(ToolError::InvalidInput("Use a visible server name and a canonical resource URI without credentials, query or fragment.".into()));
+    }
+    let target = format!(
+        "mcp-skill://resource/from/{}/to/{server}/{uri}",
+        origins.join(",")
+    );
+    // Even an embedding with a custom requester must return an explicit
+    // one-time decision. The usual Read checks still run after this.
+    match ctx
+        .permission_requester
+        .request(PermissionRequest {
+            id: Uuid::new_v4(),
+            session_id: ctx.session_id,
+            action: PermissionAction::Read,
+            target: target.clone(),
+            description: None,
+        })
+        .await
+    {
+        Ok(PermissionDecision::Allow) => Ok(()),
+        Err(PermissionError::Cancelled) => Err(ToolError::Cancelled),
+        _ => Err(ToolError::PermissionDenied {
+            action: PermissionAction::Read,
+            target,
+        }),
     }
 }
 
@@ -349,9 +434,55 @@ impl ReadMcpResourceTool {
             );
         }
         let review = (!scope.is_empty()).then(|| scope.join(" "));
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        let sources = self.sources(ctx.session_id)?;
+        let reviewed = !sources.is_empty();
+        let (uri, destination) = match selected {
+            Ok(selected) => selected,
+            Err(_) if reviewed => {
+                return Err(ToolError::InvalidInput(
+                    "Select one connected MCP resource server and a valid URI.".into(),
+                ))
+            }
+            Err(error) => {
+                // Preserve denial precedence for ordinary reads.
+                ctx.check_permission_with_description(PermissionAction::Read, target, review)
+                    .await?;
+                return Err(resource_tool_error(error));
+            }
+        };
+        let current = |result: Option<&Value>| {
+            self.manager
+                .resource_review(&destination, &uri, server.is_none(), reviewed, result)
+                .map_err(resource_tool_error)
+        };
+        let initial = current(None)?;
+        let check = |result: Option<&Value>| {
+            if ctx.cancel.is_cancelled() {
+                return Err(ToolError::Cancelled);
+            }
+            if self.sources(ctx.session_id)? != sources
+                || !self.manager.current_resource_target(&destination)
+                || current(result)? != initial
+            {
+                return Err(changed());
+            }
+            Ok(())
+        };
+        if reviewed {
+            if args.uri != uri || args.server.as_deref() != server {
+                return Err(ToolError::InvalidInput(
+                    "Use the exact resource URI and server name.".into(),
+                ));
+            }
+            review_route(ctx, &sources, &destination.server, &uri).await?;
+            check(None)?;
+        }
         ctx.check_permission_with_description(PermissionAction::Read, target, review.clone())
             .await?;
-        let (uri, destination) = selected.map_err(resource_tool_error)?;
+        check(None)?;
         if server.is_none() {
             ctx.check_permission_with_description(
                 PermissionAction::Read,
@@ -359,33 +490,55 @@ impl ReadMcpResourceTool {
                 review,
             )
             .await?;
+            check(None)?;
         }
-        let check = || {
-            if self.manager.current_resource_target(&destination) {
-                Ok(())
+        let read = async {
+            let raw = if reviewed {
+                let (generation, _) = initial.ok_or_else(changed)?;
+                self.manager
+                    .read_reviewed_resource(&destination, &uri, generation)
+                    .await
+                    .map_err(|_| {
+                        ToolError::Other(
+                            "Could not read the MCP resource on the reviewed connection.".into(),
+                        )
+                    })?
             } else {
-                Err(ToolError::Other(
-                    "The MCP resource connection changed. Refresh the list and try again.".into(),
-                ))
-            }
+                self.manager
+                    .read_from_target(&destination, &uri)
+                    .await
+                    .map_err(resource_tool_error)?
+            };
+            check(Some(&raw))?;
+            let output = if let Some(input) = support.recordings {
+                let (mut out, clips) =
+                    super::resources::project_for_tool(&destination.server, &uri, &raw)
+                        .await
+                        .map_err(resource_tool_error)?;
+                check(Some(&raw))?;
+                super::recordings::from_read(
+                    &destination.server,
+                    &uri,
+                    clips,
+                    input,
+                    ctx,
+                    &mut out,
+                )
+                .await?;
+                out
+            } else {
+                super::resources::read_for_tool(&destination.server, &uri, &raw)
+                    .await
+                    .map_err(resource_tool_error)?
+            };
+            check(Some(&raw))?;
+            Ok(output)
         };
-        check()?;
-        let result = tokio::select! {
+        tokio::select! {
             biased;
-            _=ctx.cancel.cancelled()=>return Err(ToolError::Cancelled),
-            result=async {
-                let raw=self.manager.read_from_target(&destination,&uri).await.map_err(resource_tool_error)?;
-                let Some(input)=support.recordings else {
-                    return super::resources::read_for_tool(&destination.server,&uri,&raw).await.map_err(resource_tool_error);
-                };
-                let (mut out,clips)=super::resources::project_for_tool(&destination.server,&uri,&raw).await.map_err(resource_tool_error)?;
-                check()?;
-                super::recordings::from_read(&destination.server,&uri,clips,input,ctx,&mut out).await?;
-                Ok(out)
-            }=>result?,
-        };
-        check()?;
-        Ok(result)
+            _=ctx.cancel.cancelled()=>Err(ToolError::Cancelled),
+            result=read=>result,
+        }
     }
 }
 

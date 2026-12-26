@@ -2583,6 +2583,28 @@ async fn exit_does_not_probe_a_remote_service_that_was_never_started_or_allow_re
     assert!(runner.calls().is_empty());
 }
 
+#[tokio::test(start_paused = true)]
+async fn forced_http_shutdown_drops_the_listener_before_returning() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        started.send(()).unwrap();
+        std::future::pending::<()>().await;
+        drop(listener);
+    });
+    ready.await.unwrap();
+    let handle = task.abort_handle();
+    finish_http_server(task).await;
+    // No scheduling point between return and checking that the cancelled
+    // future really finished and released the endpoint.
+    assert!(handle.is_finished());
+    let rebound = std::net::TcpListener::bind(address).unwrap();
+    assert_eq!(rebound.local_addr().unwrap(), address);
+}
+
 #[tokio::test]
 async fn exit_closes_listener_and_checks_only_managed_serve_ownership_before_removal() {
     for managed in [false, true] {

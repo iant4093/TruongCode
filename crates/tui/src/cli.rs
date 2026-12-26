@@ -138,6 +138,7 @@ pub mod history;
 pub mod inventory;
 pub mod mcp_add;
 pub mod mcp_auth;
+pub mod mcp_skills;
 mod mcp_timeout;
 mod model;
 pub mod search;
@@ -640,6 +641,8 @@ pub enum McpCommand {
     Add(mcp_add::McpAddArgs),
     /// List trusted global servers and effective timeouts. Connect enabled servers for live counts.
     List(ListArgs),
+    /// Inspect skills from enabled global MCP registrations with explicit Skills access.
+    Skills(mcp_skills::McpSkillsArgs),
     /// Sign in to a remote HTTP MCP server with OAuth 2.1 (authorization code + PKCE).
     Auth(McpAuthArgs),
     /// Sign out of an MCP server: best-effort token revocation, then delete local tokens.
@@ -943,7 +946,12 @@ pub async fn run(cli: Cli) -> i32 {
     let command = cli.command.unwrap_or(Command::Tui(cli.interactive));
     if !matches!(
         &command,
-        Command::Upgrade(_) | Command::Uninstall(_) | Command::Highlights { .. }
+        Command::Upgrade(_)
+            | Command::Uninstall(_)
+            | Command::Highlights { .. }
+            | Command::Mcp(McpArgs {
+                command: McpCommand::Skills(_)
+            })
     ) {
         opencode_integrations::config::provider_roots::capture();
         if !matches!(&command, Command::Run(args) if args.ephemeral)
@@ -2943,6 +2951,7 @@ async fn mcp_command(args: McpArgs) -> Result<i32, CliError> {
     match args.command {
         McpCommand::Add(args) => mcp_add::command(args),
         McpCommand::List(list) => mcp_list_command(list).await,
+        McpCommand::Skills(args) => mcp_skills::command(args).await,
         McpCommand::Auth(auth) => mcp_auth::auth_command(auth).await,
         McpCommand::Logout(logout) => mcp_auth::logout_command(logout).await,
     }

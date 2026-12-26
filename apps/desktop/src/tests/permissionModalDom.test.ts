@@ -353,6 +353,75 @@ describe('PermissionModal — T60 accept all in this chat', () => {
     expect(onDecide).toHaveBeenCalledWith('allow');
   });
 
+  it.each(['resolve', 'load', 'file'])('requires a focused decision for an MCP skill %s', async (operation) => {
+    const description = 'Review docs.\n<iframe src="https://example.invalid"></iframe> [click](https://example.invalid)';
+    const path = 'mcp-skill://' + operation + '/docs/item';
+    const target = operation === 'load' ? path.replaceAll('/', '\\') : path;
+    const { onDecide, onAcceptAllInChat } = render({
+      request: { ...REQUEST, action: 'read', target, description },
+      accessMode: 'acceptAll',
+    });
+    const panel = container.querySelector('[role=alertdialog]');
+    expect(document.activeElement).toBe(panel);
+    expect(panel?.getAttribute('aria-describedby')).toContain('permission-preview');
+    expect(container.querySelector('#permission-title')?.textContent).toContain('MCP skill');
+    expect(container.querySelector('#permission-preview')?.textContent).toBe(description);
+    expect(container.querySelector('.permission-target')?.textContent).toBe(target);
+    expect(container.querySelector('iframe, a, img, script')).toBeNull();
+    expect(decisionButtons().map((button) => button.dataset.decision)).toEqual(['allow', 'deny']);
+    expect(container.querySelector('[data-testid=permission-chat-access]')).toBeNull();
+    expect(container.querySelector('[data-decision=allow] kbd')).toBeNull();
+    for (const shortcut of ['y', 'Y', 'a', 'A', 'c', 'C', 'Enter', ' ']) key(shortcut);
+    expect(onDecide).not.toHaveBeenCalled();
+    expect(onAcceptAllInChat).not.toHaveBeenCalled();
+    key('Tab');
+    expect(document.activeElement).toBe(decisionButtons()[0]);
+    key('Tab');
+    expect(document.activeElement).toBe(decisionButtons()[1]);
+    act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true })); });
+    expect(document.activeElement).toBe(decisionButtons()[0]);
+    await act(async () => {
+      decisionButtons()[0].click();
+      decisionButtons()[0].click();
+      key('Escape');
+    });
+    expect(onDecide).toHaveBeenCalledExactlyOnceWith('allow');
+  });
+
+  it.each([
+    'mcp-skill://', 'mcp-skill://store/docs/item', 'mcp-skill://file/', 'mcp-skill://load//item',
+    'mcp-skill://resolve/  ', 'mcp-skill://file/docs/\u202eitem', 'mcp-skill://load/docs/item\n',
+  ])('offers only Deny for a malformed MCP skill target %s', async (target) => {
+    const { onDecide, onAcceptAllInChat } = render({ request: {
+      ...REQUEST, action: 'read', target, description: 'Read a remote skill',
+    } });
+    expect(decisionButtons()[0].disabled).toBe(true);
+    expect(container.querySelector('#permission-desc')?.textContent).toContain('Could not verify');
+    key('Tab');
+    expect(document.activeElement).toBe(decisionButtons()[1]);
+    await act(async () => {
+      key('y');
+      key('a');
+      key('c');
+      decisionButtons()[0].click();
+      key('Escape');
+    });
+    expect(onDecide).toHaveBeenCalledExactlyOnceWith('deny');
+    expect(onAcceptAllInChat).not.toHaveBeenCalled();
+  });
+
+  it.each(['Escape', 'n'])('keeps %s available to deny an incomplete MCP skill request', async (shortcut) => {
+    const { onDecide } = render({ request: {
+      ...REQUEST, action: 'read', target: 'mcp-skill://load/docs/item', description: '   ',
+    } });
+    expect(decisionButtons()[0].disabled).toBe(true);
+    await act(async () => {
+      key('y');
+      key(shortcut);
+    });
+    expect(onDecide).toHaveBeenCalledExactlyOnceWith('deny');
+  });
+
   it('requires deliberate approval after showing the complete chat handoff', async () => {
     const description = 'Send to chat B\nModel B\n\nReview line one\n  and line two';
     const { onDecide, onAcceptAllInChat } = render({

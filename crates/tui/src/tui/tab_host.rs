@@ -324,12 +324,55 @@ impl Host {
     }
 
     pub(super) fn finish_tab_hover(&mut self, size: ratatui::layout::Size) -> bool {
+        self.finish_tab_hover_at(size, std::time::Instant::now())
+    }
+
+    pub(super) fn finish_tab_hover_at(
+        &mut self,
+        size: ratatui::layout::Size,
+        now: std::time::Instant,
+    ) -> bool {
         if self.state.tab_pointer.moved_screen(size) {
             self.state.tab_pointer.clear();
             return true;
         }
+        if let Some(due) = self.state.tab_pointer.marquee_deadline() {
+            if now < due {
+                return false;
+            }
+            let Some((revision, cycle)) = self.tab_marquee_review() else {
+                return self.state.tab_pointer.leave();
+            };
+            return self.state.tab_pointer.advance_marquee(now, revision, cycle);
+        }
         let allowed = self.tab_title_allowed().is_some();
         self.state.tab_pointer.resolve_hover(allowed)
+    }
+
+    // Recheck the visible source before beginning motion. A step must
+    // still belong to that review, but never reopen the title, settings
+    // and credential store at animation frequency.
+    fn tab_marquee_review(&self) -> Option<((i64, u64), usize)> {
+        let (_, tab) = self.state.hovered_tab()?;
+        if self.state.directory_blurred
+            || self.state.session_id != Some(self.session_id)
+            || self.active_agent != self.state.active_agent
+            || !self.workspace_identity_matches()
+            || self.quitting
+            || self.terminal_action.is_some()
+            || self.active_clipboard.is_some()
+            || self.subtask.is_some()
+        {
+            return None;
+        }
+        let repo = &self.runtime.repository;
+        let revision = repo.saved_search_revision().ok()?;
+        if let Some((checked, cycle)) = self.state.tab_pointer.marquee_review() {
+            return (checked == revision).then_some((checked, cycle));
+        }
+        self.tab_title_allowed()?;
+        let cycle = crate::tui::render::tab_marquee_cycle(&tab.title);
+        (repo.saved_search_revision().ok()? == revision).then_some((revision, cycle))
     }
 
     // Only explicit button presses and releases reach storage. The painted

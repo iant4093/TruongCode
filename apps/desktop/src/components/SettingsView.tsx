@@ -53,6 +53,7 @@ import type {
   WorktreeSettings,
 } from '../contract';
 import type { WorktreeStartupReport } from '../lib/worktrees';
+import type { McpDiscoveryReview } from '../lib/settings';
 import type { WorkbenchState } from '../lib/workbench';
 import { isUpdateInFlight, versionLabel } from '../lib/update';
 import type { UpdateState } from '../lib/update';
@@ -212,6 +213,7 @@ export function SettingsView({
   onUpsertMcpServer,
   onDeleteMcpServer,
   onSetMcpServerEnabled,
+  onSetMcpServerSkills,
   onApplyOpencodeMcpImport,
   onStartMcpOAuth,
   onSignOutMcp,
@@ -372,6 +374,7 @@ export function SettingsView({
   onUpsertMcpServer: (input: McpServerInput) => Promise<string | null>;
   onDeleteMcpServer: (name: string) => Promise<string | null>;
   onSetMcpServerEnabled: (name: string, enabled: boolean) => Promise<string | null>;
+  onSetMcpServerSkills?: (review: McpDiscoveryReview) => Promise<boolean>;
   onApplyOpencodeMcpImport: (reviewId: string, names: string[]) => Promise<string | null>;
   /** T67: MCP OAuth sign-in / sign-out / retry actions; each resolves with the host error or null. */
   onStartMcpOAuth: (server: string) => Promise<string | null>;
@@ -983,6 +986,7 @@ export function SettingsView({
               onUpsertServer={onUpsertMcpServer}
               onDeleteServer={onDeleteMcpServer}
               onSetServerEnabled={onSetMcpServerEnabled}
+              onSetServerSkills={onSetMcpServerSkills}
               onApplyImport={onApplyOpencodeMcpImport}
               onStartMcpOAuth={onStartMcpOAuth}
               onSignOutMcp={onSignOutMcp}

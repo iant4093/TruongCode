@@ -11,7 +11,9 @@
 import { Fragment, useEffect, useRef, useState } from 'react';
 import { ShieldAlert, ShieldCheck } from 'lucide-react';
 import type { PermissionDecision, PermissionRequest } from '../contract';
-import { type AccessMode, accessModeLabel, isChatHandoff, requiresOneTimeConsent, sessionReview } from '../lib/accessMode';
+import {
+  type AccessMode, accessModeLabel, isChatHandoff, mcpSkillReview, requiresOneTimeConsent, sessionReview,
+} from '../lib/accessMode';
 import {
   ACCEPT_ALL_IN_CHAT_HINT,
   PERMISSION_CHOICES,
@@ -61,12 +63,14 @@ export function PermissionModal({
   onAcceptAllInChat?: () => Promise<{ ok: boolean; message?: string }>;
 }) {
   const handoff = isChatHandoff(request);
+  const skill = mcpSkillReview(request);
+  const manualReview = handoff || !!skill;
   const mcp = request.action === 'mcp';
   const classification = classificationRoute(request.action, request.target);
   const proposal = request.action === 'edit' && request.description?.startsWith('Proposed file change · ')
     ? request.description.split('\n') : null;
   const reviewFile = proposal !== null;
-  const review = sessionReview(request);
+  const review = skill ?? sessionReview(request);
   const approvalDisabled = !!approvalBlocked || !!review?.missingPreview;
   const onceOnly = explicitOnceOnly || requiresOneTimeConsent(request);
   const onAcceptAllInChat = onceOnly || classification ? undefined : acceptAll;
@@ -115,12 +119,12 @@ export function PermissionModal({
     setChosen(null);
   }
 
-  // Review handoffs before focusing a choice. Restore focus on dismissal.
+  // Review sensitive requests before focusing a choice. Restore focus on dismissal.
   useEffect(() => {
     destroyed.current = false;
     previousFocus.current =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    (reviewFile ? proposalRef : handoff ? panelRef : allowRef).current?.focus();
+    (reviewFile ? proposalRef : manualReview ? panelRef : allowRef).current?.focus();
     return () => {
       destroyed.current = true;
       const previous = previousFocus.current;
@@ -128,34 +132,27 @@ export function PermissionModal({
         previous.focus();
       }
     };
-  }, [reviewFile, handoff]);
+  }, [reviewFile, manualReview]);
 
   // Keyboard shortcuts + tab trap. Re-armed when the pending state changes so
   // Enter/choices cannot race an in-flight decision.
   useEffect(() => {
     const handleWindowKeydown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
-      if (event.key === 'Tab') {
+      if (event.key === 'Tab' && !event.altKey && !event.ctrlKey && !event.metaKey) {
+        // WebKit can skip buttons entirely on macOS. Move through each
+        // visible choice explicitly, including from the review panel itself.
+        event.preventDefault();
         const buttons = focusableItems();
         if (buttons.length === 0) {
-          event.preventDefault();
           panelRef.current?.focus();
           return;
         }
-        const first = buttons[0];
-        const last = buttons[buttons.length - 1];
-        const active = document.activeElement;
-        const inside =
-          panelRef.current !== null && active instanceof Node && panelRef.current.contains(active);
-        if (event.shiftKey) {
-          if (!inside || active === first || active === panelRef.current) {
-            event.preventDefault();
-            last.focus();
-          }
-        } else if (!inside || active === last) {
-          event.preventDefault();
-          first.focus();
-        }
+        const active = buttons.findIndex((item) => item === document.activeElement);
+        const next = event.shiftKey
+          ? (active <= 0 ? buttons.length - 1 : active - 1)
+          : (active + 1) % buttons.length;
+        buttons[next].focus();
         return;
       }
       const panel = panelRef.current;
@@ -171,7 +168,7 @@ export function PermissionModal({
         event.preventDefault();
         event.stopPropagation();
         if ((onceOnly && choice.decision === 'allow_always') ||
-            (handoff && choice.decision === 'allow')) return;
+            (manualReview && choice.decision === 'allow')) return;
         void decide(choice.decision);
         return;
       }
@@ -186,7 +183,7 @@ export function PermissionModal({
     // `decide` closes over the current
     // submitting/awaiting flags and the host callbacks.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [submitting, awaiting, onDecide, onAcceptAllInChat, onceOnly, handoff, approvalDisabled]);
+  }, [submitting, awaiting, onDecide, onAcceptAllInChat, onceOnly, manualReview, approvalDisabled]);
 
   // Keep focus inside the dialog while every button is disabled awaiting the
   // runtime. Failed handoffs need another explicit decision.
@@ -198,9 +195,9 @@ export function PermissionModal({
 
   useEffect(() => {
     if (error !== null) {
-      (reviewFile ? proposalRef : handoff ? panelRef : allowRef).current?.focus();
+      (reviewFile ? proposalRef : manualReview ? panelRef : allowRef).current?.focus();
     }
-  }, [error, reviewFile, handoff]);
+  }, [error, reviewFile, manualReview]);
 
   return (
     <div className="modal-backdrop">
@@ -211,7 +208,7 @@ export function PermissionModal({
         role="alertdialog"
         aria-modal="true"
         aria-labelledby="permission-title"
-        aria-describedby={(handoff || mcp || reviewFile) && request.description?.trim() ? 'permission-desc permission-preview' : 'permission-desc'}
+        aria-describedby={(manualReview || mcp || reviewFile) && request.description?.trim() ? 'permission-desc permission-preview' : 'permission-desc'}
         tabIndex={-1}
       >
         <div className="permission-head">
@@ -330,12 +327,13 @@ export function PermissionModal({
                     void decide(choice.decision);
                   }}
                 >
-                  {!(handoff && choice.decision === 'allow') &&
+                  {!(manualReview && choice.decision === 'allow') &&
                     <kbd className="keycap choice-key">{choice.hint}</kbd>}
                   <span className="choice-body">
                     <span className="choice-label">{choice.label}</span>
                     <span className="choice-desc">
-                      {classification && choice.decision === 'allow_always'
+                      {skill && choice.decision === 'allow' ? 'Read once. Future requests still ask.' :
+                        classification && choice.decision === 'allow_always'
                         ? 'Save approval for future paid classifications with this model in this project.'
                         : choice.description}
                     </span>
@@ -378,7 +376,7 @@ export function PermissionModal({
         )}
 
         <div className="permission-foot">
-          {!handoff && (
+          {!manualReview && (
             <span>
               <kbd className="keycap">Y</kbd> allow once
             </span>

@@ -53,6 +53,7 @@ fn shell_scripts_cover_nested_commands_and_visible_flags_without_setup() {
             separator,
             "/mcp/add/",
             "--header",
+            "/mcp/skills/",
             "/session/list/",
             "/session/create/",
             "/session/new/",
@@ -66,6 +67,18 @@ fn shell_scripts_cover_nested_commands_and_visible_flags_without_setup() {
             "--log-level=debug",
         ] {
             assert!(script.contains(expected), "{name} lacks {expected}");
+        }
+        for (scope, flags) in [
+            ("/mcp/add/", &["--skills"][..]),
+            ("/mcp/skills/", &["--uri", "--file", "--json"][..]),
+        ] {
+            let section = &script[script.find(scope).unwrap()..];
+            for flag in flags {
+                assert!(
+                    section.lines().take(2).any(|line| line.contains(flag)),
+                    "{name} lacks {flag} under {scope}"
+                );
+            }
         }
         let alias = script.find("/session/create/").unwrap();
         assert!(

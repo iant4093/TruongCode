@@ -64,6 +64,9 @@ import { emitToast } from '../lib/toastBus';
 import {
   PERMISSION_ACTION_META,
   PERMISSION_EFFECT_META,
+  currentMcpDiscovery,
+  mcpDiscoveryReview,
+  type McpDiscoveryReview,
   mcpAuthLabel,
   mcpOAuthSignInAvailable,
   mcpProtocolOption,
@@ -80,6 +83,7 @@ import type { ShellPhase } from './Sidebar';
 import { mcpTimeoutSummary } from '../lib/mcpTimeouts';
 import { McpImportFailureModal, McpImportModal } from './McpImportModal';
 import { McpDeleteModal, McpServerModal } from './McpServerModal';
+import { McpSkillsReview } from './McpSkillsReview';
 import { ToggleSwitch } from './SettingsPages';
 import { ShortcutsFilter } from './ShortcutsFilter';
 import { filterShortcutGroups, type ShortcutFilter } from '../lib/keymapSearch';
@@ -568,6 +572,7 @@ export function McpPanel({
   onUpsertServer,
   onDeleteServer,
   onSetServerEnabled,
+  onSetServerSkills,
   onApplyImport,
   onStartMcpOAuth,
   onSignOutMcp,
@@ -587,6 +592,7 @@ export function McpPanel({
   onUpsertServer: (input: McpServerInput) => Promise<string | null>;
   onDeleteServer: (name: string) => Promise<string | null>;
   onSetServerEnabled: (name: string, enabled: boolean) => Promise<string | null>;
+  onSetServerSkills?: (review: McpDiscoveryReview) => Promise<boolean>;
   /** Apply a reviewed OpenCode import selection; resolves with the host error or null. */
   onApplyImport: (reviewId: string, names: string[]) => Promise<string | null>;
   /** T67: start the browser OAuth sign-in; resolves with the host error or null. */
@@ -601,6 +607,10 @@ export function McpPanel({
     null,
   );
   const [deleting, setDeleting] = useState<McpServerSetting | null>(null);
+  const [discovery, setDiscovery] = useState<McpDiscoveryReview | null>(null);
+  const discoveryTrigger = useRef<HTMLButtonElement | null>(null);
+  const discoveryRequest = useRef<McpDiscoveryReview | null>(null);
+  const [discoveryPending, setDiscoveryPending] = useState(false);
   const [pendingToggle, setPendingToggle] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   // T67 OAuth actions: local pending flag for the IPC call + inline action errors
@@ -631,6 +641,7 @@ export function McpPanel({
   const mutationBlocked = busy || locked;
   const rowControlsDisabled =
     mutationBlocked ||
+    discovery !== null ||
     pendingToggle !== null ||
     editing !== null ||
     deleting !== null ||
@@ -644,11 +655,47 @@ export function McpPanel({
   const anyAuthPending = pendingAuth !== null || servers.some((server) => server.auth === 'pending');
   const authActionBlocked =
     mutationBlocked ||
+    discovery !== null ||
     anyAuthPending ||
     editing !== null ||
     deleting !== null ||
     importPicking ||
     importOpen;
+
+  const discoveryBlocked = mutationBlocked || loading || !!error || anyAuthPending || phase !== 'ready';
+  const discoveryCurrent = !!discovery && !!onSetServerSkills && !discoveryBlocked &&
+    currentMcpDiscovery(servers, discovery);
+  useLayoutEffect(() => () => { discoveryRequest.current = null; }, []);
+  useLayoutEffect(() => {
+    if (discovery && !discoveryCurrent && !discoveryPending) {
+      setDiscovery(null);
+      setActionError('The MCP server changed. Review skill discovery again.');
+    }
+    if (!discovery && discoveryTrigger.current) {
+      const trigger = discoveryTrigger.current;
+      discoveryTrigger.current = null;
+      if (document.activeElement === document.body) {
+        (trigger.isConnected && !trigger.disabled ? trigger : importButtonRef.current)?.focus();
+      }
+    }
+  }, [discovery, discoveryCurrent, discoveryPending]);
+
+  async function confirmDiscovery() {
+    if (!discovery || !discoveryCurrent || !onSetServerSkills || discoveryRequest.current) return;
+    discoveryRequest.current = discovery;
+    setDiscoveryPending(true);
+    let saved = false;
+    try {
+      saved = await onSetServerSkills(discovery);
+    } catch {
+      // Avoid showing raw host errors that might contain local configuration.
+    }
+    if (discoveryRequest.current !== discovery) return;
+    discoveryRequest.current = null;
+    setDiscoveryPending(false);
+    setDiscovery(null);
+    if (!saved) setActionError('Could not verify skill discovery. Refresh Settings and review the server again.');
+  }
 
   // A dialog target that disappeared after a refresh (for example removed in
   // another window) closes instead of editing a stale entry.
@@ -941,6 +988,7 @@ export function McpPanel({
                 {servers.map((server) => {
                   const pending = pendingToggle === server.name;
                   const timeouts = mcpTimeoutSummary(server.timeout);
+                  const skills = onSetServerSkills ? mcpDiscoveryReview(server) : null;
                   return (
                     <div
                       key={server.name}
@@ -962,10 +1010,25 @@ export function McpPanel({
                             {server.enabled ? 'Enabled' : 'Disabled'}
                           </Badge>
                         </div>
-                        <div className="mcp-row-summary mono" title={server.summary}>
-                          {server.summary}
+                        <div className="mcp-row-summary mono" title={skills?.origin ?? server.summary}>
+                          {skills?.origin ?? server.summary}
                         </div>
                         {timeouts && <div className="mcp-hint">{timeouts}</div>}
+                        {skills && (
+                          <button type="button" className="button button-quiet mcp-discovery-button"
+                            aria-haspopup="dialog"
+                            aria-label={`Review skill discovery for ${server.name}, currently ${server.skills ? 'on' : 'off'}`}
+                            disabled={rowControlsDisabled || discoveryBlocked}
+                            onClick={(event) => {
+                              if (event.detail > 1 || rowControlsDisabled || discoveryBlocked) return;
+                              discoveryTrigger.current = event.currentTarget;
+                              setActionError(null);
+                              setDiscovery(skills);
+                            }}>
+                            Skill discovery <Badge tone={server.skills ? 'ok' : 'muted'}>{server.skills ? 'On' : 'Off'}</Badge>
+                            <ChevronDown size={12} aria-hidden="true" />
+                          </button>
+                        )}
                         <div className="mcp-row-keys muted">
                           {server.transport === 'stdio' && server.env_keys.length > 0 && (
                             <span>
@@ -1052,8 +1115,8 @@ export function McpPanel({
                             pending
                               ? 'Applying…'
                               : server.enabled
-                                ? 'Disable for this workspace'
-                                : 'Enable for this workspace'
+                                ? server.skills ? 'Disable globally and turn off skill discovery' : 'Disable globally'
+                                : 'Enable globally'
                           }
                         >
                           {pending && <Spinner size={12} />}
@@ -1073,6 +1136,11 @@ export function McpPanel({
                 })}
               </div>
             </div>
+          )}
+          {discovery && (discoveryCurrent || discoveryPending) && (
+            <McpSkillsReview review={discovery} pending={discoveryPending}
+              onCancel={() => { if (!discoveryRequest.current) setDiscovery(null); }}
+              onConfirm={() => void confirmDiscovery()} />
           )}
           {editing !== null && (editing.mode === 'add' || editingRow !== null) && (
             <McpServerModal

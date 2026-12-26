@@ -94,10 +94,13 @@ describe('quiet auto-accept sender (T74)', () => {
     const requests = [
       permission('ordinary', 'read', 'history://search'),
       permission('calls', 'read', 'history://calls/22222222-2222-4222-8222-222222222222'),
+      permission('resolve', 'read', 'mcp-skill://resolve/docs/item'),
+      permission('load', 'read', 'mcp-skill://load/docs/item'.replaceAll('/', '\\')),
+      permission('asset', 'read', 'mcp-skill://file/docs/item/example.txt'),
       permission('file'),
     ];
     expect(await Promise.all(requests.map((request) => controller.accept(request)))).toEqual([
-      true, false, true,
+      true, false, false, false, false, true,
     ]);
     expect(reply.mock.calls).toEqual([['ordinary', 'allow'], ['file', 'allow']]);
     expect(controller.inFlight()).toBe(0);

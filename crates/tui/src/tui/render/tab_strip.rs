@@ -345,6 +345,20 @@ struct Hover {
     slot: usize,
     due: Option<Instant>,
     visible: bool,
+    motion: Option<Motion>,
+}
+
+const PREVIEW: Duration = Duration::from_millis(220);
+const MARQUEE: Duration = Duration::from_millis(600);
+const STEP: Duration = Duration::from_millis(80);
+
+// A single pass through the title and separator, with no retained text
+// and no polling once the original clipped label is restored.
+#[derive(Debug)]
+struct Motion {
+    due: Instant,
+    offset: usize,
+    reviewed: Option<((i64, u64), usize)>,
 }
 
 // A wheel can advance several tabs before the next frame is painted.
@@ -501,7 +515,11 @@ impl Pointer {
 
     pub(in crate::tui) fn leave(&mut self) -> bool {
         let close = self.close.take().is_some_and(|close| close.painted);
-        self.hover.take().is_some_and(|hover| hover.visible) || close
+        self.leave_title() || close
+    }
+
+    pub(in crate::tui) fn leave_title(&mut self) -> bool {
+        self.hover.take().is_some_and(|hover| hover.visible)
     }
 
     pub(in crate::tui) fn awaiting_control(&self) -> bool {
@@ -541,9 +559,67 @@ impl Pointer {
         let Some(hover) = self.hover.as_mut() else {
             return false;
         };
-        hover.due = None;
+        let due = hover.due.take();
+        if allowed
+            && self
+                .map
+                .as_ref()
+                .is_some_and(|m| m.width_limit > 0 && m.view.animations)
+        {
+            hover.motion = due.map(|start| Motion {
+                due: start + (MARQUEE - PREVIEW),
+                offset: 0,
+                reviewed: None,
+            });
+        }
         hover.visible = allowed;
         allowed
+    }
+
+    pub(in crate::tui) fn marquee_deadline(&self) -> Option<Instant> {
+        Some(self.hover.as_ref()?.motion.as_ref()?.due)
+    }
+
+    pub(in crate::tui) fn marquee_review(&self) -> Option<((i64, u64), usize)> {
+        self.hover.as_ref()?.motion.as_ref()?.reviewed
+    }
+
+    pub(in crate::tui) fn advance_marquee(
+        &mut self,
+        now: Instant,
+        revision: (i64, u64),
+        cycle: usize,
+    ) -> bool {
+        let Some(hover) = self.hover.as_mut() else {
+            return false;
+        };
+        let Some(motion) = hover.motion.as_mut() else {
+            return false;
+        };
+        if now < motion.due {
+            return false;
+        }
+        motion.offset += 1;
+        if motion.offset >= cycle {
+            hover.motion = None;
+        } else {
+            motion.reviewed = Some((revision, cycle));
+            motion.due = now + STEP;
+        }
+        true
+    }
+
+    pub(super) fn scrolling(
+        &self,
+        projection: &Projection,
+        state: &AppState,
+    ) -> Option<(usize, usize)> {
+        let offset = self.hover.as_ref()?.motion.as_ref()?.offset;
+        if offset == 0 {
+            return None;
+        }
+        let (number, _) = self.hovered_title(projection, state)?;
+        Some((number - 1, offset))
     }
 
     pub(super) fn hovered_title<'a>(
@@ -619,8 +695,9 @@ impl AppState {
         let changed = pointer.hover.take().is_some_and(|hover| hover.visible) || changed;
         pointer.hover = slot.map(|slot| Hover {
             slot,
-            due: Some(Instant::now() + Duration::from_millis(220)),
+            due: Some(Instant::now() + PREVIEW),
             visible: false,
+            motion: None,
         });
         Some(changed)
     }

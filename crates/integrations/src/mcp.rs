@@ -167,6 +167,7 @@ mod recordings;
 mod resource_tool;
 mod resources;
 mod roots;
+pub mod skills;
 mod stdio;
 mod timeouts;
 
@@ -190,7 +191,7 @@ pub use limits::{
 pub use manager::{
     render_instructions_section, McpCatalogChange, McpCatalogChangeKind, McpManager,
     McpResourceSubscription, McpServerInfo, McpServerInstructions, McpServerOutcome,
-    DEFAULT_REQUEST_TIMEOUT,
+    McpSkillBinding, McpSkillSource, DEFAULT_REQUEST_TIMEOUT,
 };
 pub use oauth::{
     revoke_stored_tokens, McpAuthState, McpAuthStatus, McpOAuthFlow, OAuthBrowserOpener,
@@ -388,6 +389,9 @@ pub struct McpServerConfig {
     /// This never follows the active workspace or applies to a remote server.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub share_cwd: bool,
+    /// Allow this trusted registration to negotiate the MCP Skills extension.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skills: bool,
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default)]
@@ -432,6 +436,7 @@ impl McpServerConfig {
             env: BTreeMap::new(),
             cwd: None,
             share_cwd: false,
+            skills: false,
             url: None,
             headers: BTreeMap::new(),
             enabled: true,
@@ -453,6 +458,7 @@ impl McpServerConfig {
             env: BTreeMap::new(),
             cwd: None,
             share_cwd: false,
+            skills: false,
             url: Some(url.into()),
             headers: BTreeMap::new(),
             enabled: true,

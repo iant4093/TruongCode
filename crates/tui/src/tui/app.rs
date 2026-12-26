@@ -340,6 +340,7 @@ impl QuestionScreen {
 }
 
 mod background_pointer;
+pub(in crate::tui) mod paste_pointer;
 mod session_pointer;
 pub(in crate::tui) mod skill_pointer;
 pub(in crate::tui) mod slash_pointer;
@@ -535,6 +536,7 @@ pub(crate) struct Host {
     question_screen: QuestionScreen,
     background_pointer: Option<Box<BackgroundPointer>>,
     queue_pointer: Option<Box<QueuePointer>>,
+    paste_pointer: Option<Box<paste_pointer::Pointer>>,
     completion_pointer: slash_pointer::Pointer,
     /// T101: broker lifecycle events consumed by the event loop (asked /
     /// resolved) so the ask-user overlay follows the waiting tool exactly.
@@ -897,6 +899,7 @@ impl Host {
             question_screen: QuestionScreen::default(),
             background_pointer: None,
             queue_pointer: None,
+            paste_pointer: None,
             completion_pointer: Default::default(),
             question_rx,
             secrets,
@@ -1384,6 +1387,8 @@ impl Host {
                     self.background_pointer = None;
                     self.queue_pointer = None;
                     self.state.queue_labels = Default::default();
+                    self.paste_pointer = None;
+                    self.state.paste_labels = None;
                     self.state.completion_labels = None;
                     self.completion_pointer = Default::default();
                     self.state.latest_pointer = None;
@@ -1433,6 +1438,7 @@ impl Host {
                     tool_screen = self.state.painted_tool.map(|_| completed.area.as_size());
                     self.paint_background_hint(completed.area.as_size());
                     self.paint_queue_labels(completed.area.as_size());
+                    self.paint_paste_labels(completed.area.as_size());
                     self.paint_completions(completed.area.as_size());
                     self.question_screen
                         .painted(completed.area.as_size(), &self.state);
@@ -1449,8 +1455,9 @@ impl Host {
                 } else {
                     self.state.view.bell
                 };
-                let signal = self.take_bell(mode != super::display::Bell::Off);
-                if bell.update(mode, signal, results).is_err() {
+                let alerts = interactive && self.state.view.desktop_alerts;
+                let signal = self.take_attention(interactive, bell.blurred());
+                if bell.update(mode, signal, results, alerts).is_err() {
                     self.state.push_notice(
                         NoticeKind::Warning,
                         "Terminal alerts are unavailable for this run.",
@@ -1483,7 +1490,11 @@ impl Host {
             let folder = self.state.status_deadline();
             let approvals = self.state.approval_deadline();
             let release = self.state.update_deadline();
-            let hover = self.state.tab_pointer.hover_deadline();
+            let hover = self
+                .state
+                .tab_pointer
+                .hover_deadline()
+                .or_else(|| self.state.tab_pointer.marquee_deadline());
             let follow = self.job_follow_deadline();
             if !self.state.playable() {
                 if let Overlay::Media(menu) = &mut self.state.overlay {
@@ -1691,11 +1702,13 @@ impl Host {
                                         || self.state.tabs.picker.as_ref().is_some_and(|frame| frame.screen != size)
                                         || self.background_pointer.as_ref().is_some_and(|target| target.screen!=size)
                                         || self.queue_pointer.as_ref().is_some_and(|target| target.screen!=size)
+                                        || self.paste_pointer.as_ref().is_some_and(|target| target.screen!=size)
                                         || self.state.latest_pointer.as_ref().is_some_and(|target|target.screen!=size)
                                         || self.state.tool_pointer.as_ref().is_some_and(|target| target.screen!=size)
                                     {
                                         self.background_pointer=None;
                                         self.queue_pointer=None;
+                                        self.paste_pointer=None;
                                         self.state.latest_pointer=None;
                                 self.completion_pointer.invalidate();
                                         self.state.tool_pointer=None;
@@ -1711,6 +1724,7 @@ impl Host {
                                 self.state.tabs.picker = None;
                                 self.background_pointer=None;
                                 self.queue_pointer=None;
+                                self.paste_pointer=None;
                                 self.state.latest_pointer=None;
                                 self.completion_pointer.invalidate();
                                 self.state.tool_pointer=None;
@@ -1726,6 +1740,7 @@ impl Host {
                                 self.state.close_activity();
                                 self.background_pointer=None;
                                 self.queue_pointer=None;
+                                self.paste_pointer=None;
                                 self.state.latest_pointer=None;
                                 self.completion_pointer.invalidate();
                                 self.state.tool_pointer=None;
@@ -2317,6 +2332,7 @@ impl Host {
         let button_press = self.state.tab_pointer.button_press.take();
         let tab_picker = self.state.tabs.picker.take();
         let queue = self.queue_pointer.take();
+        let paste = self.paste_pointer.take();
         let completion_press = self.completion_pointer.take_press();
         let skill_press = self
             .state
@@ -2921,8 +2937,12 @@ impl Host {
                 let prior_view = self.state.view;
                 let button_target = self.state.tab_button_target(mouse);
                 let dismissed = mouse.kind != MouseEventKind::Moved
-                    && !button_target
-                    && self.state.tab_pointer.leave();
+                    && if button_target {
+                        // The close mark itself must survive its press.
+                        self.state.tab_pointer.leave_title()
+                    } else {
+                        self.state.tab_pointer.leave()
+                    };
                 let wheel = matches!(
                     mouse.kind,
                     MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
@@ -2982,6 +3002,11 @@ impl Host {
                     return true;
                 }
                 if !blocked && !wheel && !selected {
+                    if paste.is_some_and(|target| self.paste_click(target, mouse)) {
+                        self.state.tab_pointer.clear();
+                        self.state.scrollbar_input = None;
+                        return true;
+                    }
                     if self.state.latest_click(mouse, latest_press) {
                         return true;
                     }
@@ -3875,7 +3900,7 @@ impl Host {
                     }
                     _ if decision != PermissionDecision::Deny
                         && self.state.pending_permission.as_ref().is_some_and(|modal| {
-                            super::render::session_action(&modal.request)
+                            super::render::requires_full_review(&modal.request)
                                 && (modal.request.id != request_id
                                     || decision != PermissionDecision::Allow
                                     || modal.answered != Some(decision)
@@ -6746,6 +6771,7 @@ mod tests {
     mod new_worktree;
     mod open_chat;
     mod palette;
+    mod paste_pointer;
     mod permission_view;
     mod pins;
     mod queue;

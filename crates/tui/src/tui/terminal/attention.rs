@@ -36,11 +36,38 @@ pub(super) fn restore() {
     }
 }
 
+/// A closed set of static OSC 9 payloads. Provider, repository and
+/// user strings must never reach this terminal escape sequence.
+/// A burst of events favors an actionable request over an outcome.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub(in crate::tui) enum Alert {
+    Done,
+    Failed,
+    Input,
+}
+
+impl Alert {
+    fn bytes(self) -> &'static [u8] {
+        match self {
+            Self::Done => b"\x1b]9;TruongCode session finished\x1b\\",
+            Self::Failed => b"\x1b]9;TruongCode session failed\x1b\\",
+            Self::Input => b"\x1b]9;TruongCode needs input\x1b\\",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(in crate::tui) struct Pulse {
+    pub ring: bool,
+    pub alert: Option<Alert>,
+}
+
 #[derive(Default)]
 pub(in crate::tui) struct Screen {
     blurred: bool,
     watching: bool,
     results: bool,
+    alerts: bool,
     failed: bool,
 }
 
@@ -67,11 +94,13 @@ impl Screen {
     pub(in crate::tui) fn update(
         &mut self,
         mode: Bell,
-        signal: bool,
+        signal: Pulse,
         results: bool,
+        alerts: bool,
     ) -> io::Result<()> {
         self.results = results;
-        if mode == Bell::Off && !self.watching && !results {
+        self.alerts = alerts;
+        if mode == Bell::Off && !self.watching && !results && !alerts {
             return Ok(());
         }
         let available = interactive(
@@ -92,7 +121,7 @@ impl Screen {
         active: &AtomicBool,
         available: bool,
         mode: Bell,
-        signal: bool,
+        signal: Pulse,
     ) -> io::Result<()> {
         if self.failed {
             return Ok(());
@@ -101,15 +130,22 @@ impl Screen {
             self.handoff();
             return Ok(());
         }
-        let watch = self.results || mode == Bell::Unfocused;
+        let watch = self.results || self.alerts || mode == Bell::Unfocused;
         if self.watching != watch {
             self.blurred = false;
             self.watching = watch;
         }
-        let ring = signal && (mode == Bell::Always || (mode == Bell::Unfocused && self.blurred));
+        let ring =
+            signal.ring && (mode == Bell::Always || (mode == Bell::Unfocused && self.blurred));
+        let alert = signal.alert.filter(|_| self.alerts && self.blurred);
         let result = reporting(out, active, watch).and_then(|()| {
+            if let Some(value) = alert {
+                out.write_all(value.bytes())?;
+            }
             if ring {
                 out.write_all(b"\x07")?;
+            }
+            if ring || alert.is_some() {
                 out.flush()?;
             }
             Ok(())
@@ -132,6 +168,84 @@ mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+    fn pulse(ring: bool) -> Pulse {
+        Pulse { ring, alert: None }
+    }
+
+    #[test]
+    fn only_unfocused_interactive_terminals_get_static_alerts_separate_from_the_bell() {
+        let active = AtomicBool::new(false);
+        let mut screen = Screen::default();
+        let mut out = vec![];
+        let input = Pulse {
+            ring: true,
+            alert: Some(Alert::Input),
+        };
+        screen
+            .write(&mut out, &active, true, Bell::Off, input)
+            .unwrap();
+        assert!(out.is_empty());
+        screen.alerts = true;
+        screen.input(&Event::FocusLost);
+        screen
+            .write(&mut out, &active, true, Bell::Off, input)
+            .unwrap();
+        let enabled = out.clone();
+        assert!(!enabled.windows(4).any(|w| w == b"\x1b]9;"));
+        screen.input(&Event::FocusLost);
+        for alert in [Alert::Done, Alert::Failed, Alert::Input] {
+            let size = out.len();
+            screen
+                .write(
+                    &mut out,
+                    &active,
+                    true,
+                    Bell::Off,
+                    Pulse {
+                        ring: true,
+                        alert: Some(alert),
+                    },
+                )
+                .unwrap();
+            assert_eq!(&out[size..], alert.bytes());
+        }
+        let size = out.len();
+        screen
+            .write(&mut out, &active, true, Bell::Unfocused, input)
+            .unwrap();
+        assert_eq!(&out[size..], b"\x1b]9;TruongCode needs input\x1b\\\x07");
+        let size = out.len();
+        screen.input(&Event::Paste("private".into()));
+        screen
+            .write(&mut out, &active, true, Bell::Off, input)
+            .unwrap();
+        screen.input(&Event::FocusLost);
+        screen.input(&Event::FocusGained);
+        screen
+            .write(&mut out, &active, true, Bell::Off, input)
+            .unwrap();
+        screen.input(&Event::FocusLost);
+        screen
+            .write(&mut out, &active, false, Bell::Always, input)
+            .unwrap();
+        screen
+            .write(&mut out, &active, true, Bell::Off, input)
+            .unwrap();
+        assert_eq!(out.len(), size);
+        screen.input(&Event::FocusLost);
+        screen.alerts = false;
+        screen.results = true;
+        screen
+            .write(&mut out, &active, true, Bell::Off, input)
+            .unwrap();
+        assert_eq!(out.len(), size);
+        screen.results = false;
+        screen
+            .write(&mut out, &active, true, Bell::Off, input)
+            .unwrap();
+        assert!(!active.load(Ordering::Acquire));
+    }
+
     #[test]
     fn focus_reporting_lifecycle_never_rings_from_focus_changes_or_handoffs() {
         let mut screen = Screen::default();
@@ -140,25 +254,35 @@ mod tests {
         let watch = Bell::Unfocused;
         screen.input(&Event::FocusLost);
         screen
-            .write(&mut out, &active, true, Bell::Off, true)
+            .write(&mut out, &active, true, Bell::Off, pulse(true))
             .unwrap();
         assert!(out.is_empty() && !active.load(Ordering::Acquire));
-        screen.write(&mut out, &active, true, watch, true).unwrap();
+        screen
+            .write(&mut out, &active, true, watch, pulse(true))
+            .unwrap();
         let enabled = out.clone();
         assert!(active.load(Ordering::Acquire) && !out.contains(&7));
         screen.input(&Event::FocusLost);
-        screen.write(&mut out, &active, true, watch, false).unwrap();
+        screen
+            .write(&mut out, &active, true, watch, pulse(false))
+            .unwrap();
         assert_eq!(out, enabled);
-        screen.write(&mut out, &active, true, watch, true).unwrap();
+        screen
+            .write(&mut out, &active, true, watch, pulse(true))
+            .unwrap();
         assert_eq!(&out[enabled.len()..], b"\x07");
         screen.input(&Event::FocusGained);
-        screen.write(&mut out, &active, true, watch, true).unwrap();
+        screen
+            .write(&mut out, &active, true, watch, pulse(true))
+            .unwrap();
         screen.input(&Event::FocusLost);
         screen.input(&Event::Key(KeyEvent::new(
             KeyCode::Enter,
             KeyModifiers::NONE,
         )));
-        screen.write(&mut out, &active, true, watch, true).unwrap();
+        screen
+            .write(&mut out, &active, true, watch, pulse(true))
+            .unwrap();
         assert_eq!(&out[enabled.len()..], b"\x07");
         screen.input(&Event::FocusLost);
         screen.handoff();
@@ -167,10 +291,12 @@ mod tests {
         reporting(&mut out, &active, false).unwrap();
         assert_eq!(out, after);
         assert!(!active.load(Ordering::Acquire));
-        screen.write(&mut out, &active, true, watch, true).unwrap();
+        screen
+            .write(&mut out, &active, true, watch, pulse(true))
+            .unwrap();
         assert_eq!(&out[after.len()..], enabled.as_slice());
         screen
-            .write(&mut out, &active, true, Bell::Off, true)
+            .write(&mut out, &active, true, Bell::Off, pulse(true))
             .unwrap();
         assert!(!active.load(Ordering::Acquire));
         assert_eq!(out.iter().filter(|&&b| b == 7).count(), 1);
@@ -198,16 +324,18 @@ mod tests {
                 continue;
             }
             for mode in [Bell::Always, Bell::Unfocused, Bell::Off] {
-                screen.write(&mut out, &active, ok, mode, true).unwrap();
+                screen
+                    .write(&mut out, &active, ok, mode, pulse(true))
+                    .unwrap();
             }
         }
         assert!(out.is_empty());
         screen
-            .write(&mut out, &active, true, Bell::Always, true)
+            .write(&mut out, &active, true, Bell::Always, pulse(true))
             .unwrap();
         for _ in 0..60 {
             screen
-                .write(&mut out, &active, true, Bell::Always, false)
+                .write(&mut out, &active, true, Bell::Always, pulse(false))
                 .unwrap();
         }
         assert_eq!(out, b"\x07");
@@ -220,11 +348,11 @@ mod tests {
         let mut screen = Screen::default();
         let mut bounded: &mut [u8] = &mut [];
         assert!(screen
-            .write(&mut bounded, &active, true, Bell::Always, true)
+            .write(&mut bounded, &active, true, Bell::Always, pulse(true))
             .is_err());
         let mut out = vec![];
         screen
-            .write(&mut out, &active, true, Bell::Always, true)
+            .write(&mut out, &active, true, Bell::Always, pulse(true))
             .unwrap();
         assert!(out.is_empty());
     }
@@ -238,19 +366,19 @@ mod tests {
             ..Screen::default()
         };
         screen
-            .write(&mut out, &active, true, Bell::Off, true)
+            .write(&mut out, &active, true, Bell::Off, pulse(true))
             .unwrap();
         assert!(active.load(Ordering::Acquire));
         screen.input(&Event::FocusLost);
         assert!(screen.blurred());
         screen
-            .write(&mut out, &active, true, Bell::Off, true)
+            .write(&mut out, &active, true, Bell::Off, pulse(true))
             .unwrap();
         assert!(!out.contains(&7));
         screen.input(&Event::FocusGained);
         assert!(!screen.blurred());
         screen
-            .write(&mut out, &active, true, Bell::Always, true)
+            .write(&mut out, &active, true, Bell::Always, pulse(true))
             .unwrap();
         assert_eq!(out.last(), Some(&7));
         screen.input(&Event::FocusLost);
@@ -258,7 +386,7 @@ mod tests {
         assert!(!screen.blurred());
         screen.results = false;
         screen
-            .write(&mut out, &active, true, Bell::Off, false)
+            .write(&mut out, &active, true, Bell::Off, pulse(false))
             .unwrap();
         assert!(!active.load(Ordering::Acquire));
     }

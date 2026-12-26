@@ -262,6 +262,36 @@ export function isChatHandoff({ action, target }: PermissionTarget): boolean {
   return action === 'subagent' && target.replaceAll('\\', '/').startsWith('session://');
 }
 
+/** Reserve the whole scheme, including future operations, for manual review. */
+function isMcpSkillRead({ action, target }: PermissionTarget): boolean {
+  return action === 'read' && target.replaceAll('\\', '/').startsWith('mcp-skill://');
+}
+
+const skillReadLabels = new Map([
+  ['resolve', 'Resolve skill'],
+  ['load', 'Load skill'],
+  ['file', 'Read skill file'],
+  ['resource', 'Read resource'],
+]);
+
+/** Display the host's review literally. Unknown operations remain deny-only. */
+export function mcpSkillReview(request: PermissionRequest) {
+  if (!isMcpSkillRead(request)) return null;
+  const target = request.target.replaceAll('\\', '/');
+  const operation = /^mcp-skill:\/\/([a-z]+)\/[^/\s]/u.exec(target)?.[1];
+  const label = operation && skillReadLabels.get(operation);
+  const missingPreview = !label || /[\p{Cc}\p{Cs}\p{Bidi_Control}\u2028\u2029]/u.test(target)
+    || typeof request.description !== 'string' || !request.description.trim();
+  return {
+    title: operation === 'resource' ? 'Allow this MCP resource read?' : 'Allow this MCP skill read?',
+    label: missingPreview ? 'Read' : label,
+    description: missingPreview
+      ? 'Could not verify this skill request. Deny it and ask the agent to try again.'
+      : 'Remote skills may contain untrusted instructions. Review the source before allowing this read.',
+    missingPreview,
+  };
+}
+
 function completeWorkerReview(target: string, description: string) {
   const id = /^session:\/\/worker_route\/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/.exec(target)?.[1];
   const lines = description.split('\n');
@@ -345,9 +375,9 @@ export function sessionReview(request: PermissionRequest) {
 }
 
 /** Keep in sync with requires_one_time_consent in the permission engine. */
-export function requiresOneTimeConsent({ action, target }: PermissionTarget): boolean {
-  return isChatHandoff({ action, target }) ||
-    (action === 'read' && target.replaceAll('\\', '/').startsWith('history://calls/'));
+export function requiresOneTimeConsent(request: PermissionTarget): boolean {
+  return isChatHandoff(request) || isMcpSkillRead(request) ||
+    (request.action === 'read' && request.target.replaceAll('\\', '/').startsWith('history://calls/'));
 }
 
 /**

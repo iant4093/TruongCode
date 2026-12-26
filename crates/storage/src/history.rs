@@ -576,6 +576,11 @@ impl SqliteRepository {
                 crate::session_effort::copy(transaction, session_id, fork.id)?;
             }
         }
+        if !copied.is_empty() {
+            // A summary or worker reply can carry instructions even if the
+            // original remote receipt is outside the copied range.
+            crate::repository::skill_origins::copy(transaction, session_id, fork.id)?;
+        }
         let id_map: HashMap<Uuid, Uuid> = copied
             .iter()
             .map(|message| (message.id, Uuid::new_v4()))
