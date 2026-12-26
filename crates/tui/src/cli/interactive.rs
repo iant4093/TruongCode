@@ -8,8 +8,9 @@ use clap::Args;
 use uuid::Uuid;
 
 use super::{
-    display, model, normalize_path, resolve_continued_session, runtime, select_session, tui,
-    CliError, CliMode, ConfigError, ConfigLoader, Runtime, SqliteRepository, TuiOptions,
+    display, latest_continuation, model, normalize_path, resolve_continued_session, runtime,
+    select_session, tui, CliError, CliMode, ConfigError, ConfigLoader, Continuation, Runtime,
+    SqliteRepository, TuiOptions,
 };
 
 /// Options accepted by both the root command and the explicit TUI subcommand.
@@ -30,7 +31,7 @@ pub struct InteractiveArgs {
     /// Existing project directory. Defaults to the current working directory.
     #[arg(value_parser = directory)]
     pub directory: Option<PathBuf>,
-    /// Open the latest unarchived top-level session in this workspace.
+    /// Open the latest unarchived top-level session, or an unsent draft if none exists.
     #[arg(short = 'c', long = "continue")]
     pub resume: bool,
     /// Open a specific top-level session in this workspace.
@@ -163,19 +164,30 @@ async fn launch_with_layout(
     };
     let paths = runtime::config_paths(&root)?;
     let repository = SqliteRepository::open(runtime::database_path(&paths))?;
-    let existing = resolve_continued_session(
-        &repository,
-        &normalize_path(&root),
-        args.session,
-        args.resume,
-        args.fork,
-    )?;
+    let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
+    let workspace = normalize_path(&root);
+    let allow_draft = interactive && args.resume && args.session.is_none() && !args.fork;
+    let existing = if allow_draft {
+        match latest_continuation(&repository, &workspace)? {
+            Continuation::Found(row) => Some(row),
+            Continuation::Archived | Continuation::Empty => None,
+        }
+    } else {
+        resolve_continued_session(
+            &repository,
+            &workspace,
+            args.session,
+            args.resume,
+            args.fork,
+        )?
+    };
+    let review_draft = allow_draft && existing.is_none();
     let mode = args
         .mode
         .map(CliMode::as_agent_mode)
         .or_else(|| existing.as_ref().map(|session| session.mode))
         .unwrap_or_default();
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+    if !interactive {
         return Err(CliError::Message(
             "The interactive UI requires a terminal. Use opencode-rs run for scripts.".into(),
         ));
@@ -231,7 +243,7 @@ async fn launch_with_layout(
             && args.prompt.is_none()
             && args.agent.is_none(),
         automatic: auto,
-        prompt: args.prompt.is_some(),
+        prompt: args.prompt.is_some() && !review_draft,
     };
     let Some(ready) = Box::pin(tui::onboarding::prepare(&loaded, id, launch)).await? else {
         return Ok(runtime::EXIT_CANCELLED);
@@ -260,7 +272,7 @@ async fn launch_with_layout(
         args.model.as_deref(),
         variant,
     );
-    let (guard, terminal) = match ready
+    let (guard, mut terminal) = match ready
         .terminal
         .map_or_else(tui::terminal::enter_terminal, Ok)
     {
@@ -270,11 +282,35 @@ async fn launch_with_layout(
             return Err(error.into());
         }
     };
+    // Host::open creates the first persistent row. Keep the empty-history
+    // draft outside the host until the user has explicitly committed it.
+    let draft = if review_draft {
+        match Box::pin(tui::continue_draft::review(
+            &mut terminal,
+            &runtime,
+            &options,
+            agent.as_deref(),
+            args.prompt.as_deref(),
+        ))
+        .await
+        {
+            Ok(Some(draft)) => Some(draft),
+            result => {
+                drop(guard);
+                runtime.shutdown().await;
+                return result.map(|_| 0).map_err(CliError::from);
+            }
+        }
+    } else {
+        None
+    };
     let mut host = tui::app::Host::open(runtime, options, session, agent)?;
     if let Some((effort, config)) = variant_defaults {
         host.remember_launch_variant(effort, config);
     }
-    if let Some(text) = args.prompt {
+    if let Some(draft) = draft {
+        Box::pin(host.submit_reviewed(draft)).await;
+    } else if let Some(text) = args.prompt {
         Box::pin(host.submit_initial(&text)).await;
     }
     let result = Box::pin(host.run(terminal)).await;

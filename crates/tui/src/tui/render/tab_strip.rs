@@ -3,18 +3,43 @@
 use crate::tui::{
     display::{TranscriptDisplay, TAB_WIDTH_MIN},
     state::{AppState, Effect, TabAction},
-    tabs::Identity,
+    tabs::{Identity, Tab},
     workspace::DirectoryId,
 };
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+// Bind a preview to exactly the label which overflowed. Retain neither
+// the text nor a diagnostic representation of its change detector.
+#[derive(PartialEq, Eq)]
+struct Clipped(u64);
+
+impl std::fmt::Debug for Clipped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Clipped")
+    }
+}
+
+impl Clipped {
+    fn capture(tab: &Tab) -> Option<Self> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        if tab.parent.is_some() || tab.title.len() > 4096 || tab.title == "Private chat" {
+            return None;
+        }
+        let mut stamp = DefaultHasher::new();
+        tab.title.hash(&mut stamp);
+        Some(Self(stamp.finish()))
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 struct Hit {
     cells: Rect,
     index: usize,
     owner: Identity,
+    clipped: Option<Clipped>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -60,10 +85,11 @@ impl Projection {
     pub(super) fn add(
         &mut self,
         index: usize,
-        owner: Identity,
+        tab: &Tab,
         column: usize,
         row: usize,
         width: usize,
+        clipped: bool,
     ) {
         if row >= usize::from(self.area.height)
             || width == 0
@@ -80,7 +106,8 @@ impl Projection {
         self.hits.push(Hit {
             cells,
             index,
-            owner,
+            owner: tab.identity(),
+            clipped: if clipped { Clipped::capture(tab) } else { None },
         });
     }
 
@@ -132,6 +159,15 @@ struct Resize {
     target: Option<Position>,
 }
 
+// Moving within a single label does not restart its timer. A rejected
+// preview remains inert until the pointer leaves or the map changes.
+#[derive(Debug)]
+struct Hover {
+    slot: usize,
+    due: Option<Instant>,
+    visible: bool,
+}
+
 // A wheel can advance several rows before the next frame is painted.
 // Keep its desired top separate from the still-visible pointer targets.
 #[derive(Debug, Clone, Copy)]
@@ -169,6 +205,7 @@ pub(in crate::tui) struct Pointer {
     map: Option<Projection>,
     press: Option<Press>,
     resize: Option<Resize>,
+    hover: Option<Hover>,
 }
 
 impl Pointer {
@@ -181,6 +218,7 @@ impl Pointer {
         self.map = None;
         self.press = None;
         self.resize = None;
+        self.hover = None;
     }
     pub(in crate::tui) fn has_column(&self) -> bool {
         self.map.as_ref().is_some_and(|map| map.width_limit > 0)
@@ -211,6 +249,7 @@ impl Pointer {
         if self.map != map {
             self.press = None;
             self.resize = None;
+            self.hover = None;
         }
         self.map = map;
     }
@@ -231,9 +270,81 @@ impl Pointer {
             .as_ref()
             .is_some_and(|press| press.drag.unwrap_or(press.source) == id)
     }
+
+    pub(in crate::tui) fn leave(&mut self) -> bool {
+        self.hover.take().is_some_and(|hover| hover.visible)
+    }
+
+    pub(in crate::tui) fn hover_deadline(&self) -> Option<Instant> {
+        self.hover.as_ref()?.due
+    }
+
+    pub(in crate::tui) fn resolve_hover(&mut self, allowed: bool) -> bool {
+        let Some(hover) = self.hover.as_mut() else {
+            return false;
+        };
+        hover.due = None;
+        hover.visible = allowed;
+        allowed
+    }
+
+    pub(super) fn hovered_title<'a>(
+        &self,
+        projection: &Projection,
+        state: &'a AppState,
+    ) -> Option<(usize, &'a str)> {
+        if !self.hover.as_ref()?.visible || self.map.as_ref() != Some(projection) {
+            return None;
+        }
+        let hit = state.hovered_tab()?;
+        Some((hit.0 + 1, &hit.1.title))
+    }
 }
 
 impl AppState {
+    pub(in crate::tui) fn hovered_tab(&self) -> Option<(usize, &Tab)> {
+        let pointer = &self.tab_pointer;
+        let map = pointer.map.as_ref()?;
+        let hit = map.hits.get(pointer.hover.as_ref()?.slot)?;
+        let tab = self.tabs.open.get(hit.index)?;
+        (self.tab_pointer_ready()
+            && !self.selection.active()
+            && !self.debug.panel
+            && !pointer.awaiting_column()
+            && map.current(self)
+            && hit.clipped.is_some()
+            && hit.clipped == Clipped::capture(tab))
+        .then_some((hit.index, tab))
+    }
+
+    /// Only reveal on a settled hover. The hot path reads cell coordinates,
+    /// without touching the repository or requesting a full redraw.
+    pub(in crate::tui) fn move_over_tabs(&mut self, event: MouseEvent) -> Option<bool> {
+        let pointer = &mut self.tab_pointer;
+        if pointer.press.is_some() || pointer.resize.is_some() || pointer.awaiting_column() {
+            return None;
+        }
+        let map = pointer.map.as_ref()?;
+        let point = Position::new(event.column, event.row);
+        let slot = if event.modifiers.is_empty() && map.area.contains(point) {
+            map.hits
+                .iter()
+                .position(|hit| hit.clipped.is_some() && hit.cells.contains(point))
+        } else {
+            None
+        };
+        if slot == pointer.hover.as_ref().map(|hover| hover.slot) {
+            return slot.map(|_| false);
+        }
+        let changed = pointer.leave();
+        pointer.hover = slot.map(|slot| Hover {
+            slot,
+            due: Some(Instant::now() + Duration::from_millis(220)),
+            visible: false,
+        });
+        Some(changed)
+    }
+
     pub(in crate::tui) fn tab_pointer_ready(&self) -> bool {
         self.view.mouse_capture
             && !self.leader_pending()

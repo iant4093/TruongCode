@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { ToolResultImage } from '../contract';
 import { Inspector } from '../components/Inspector';
 import { ToolTimeline } from '../components/ToolTimeline';
+import { ToolResultImageGrid } from '../components/ToolResultImages';
 import type { ToolStepView } from '../lib/ledger';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -186,6 +187,29 @@ describe('ToolTimeline tool-result images', () => {
 });
 
 describe('Inspector tool-result images', () => {
+  it('retires the gallery when the Inspector switches tools, even with matching names and image prefixes', () => {
+    function inspect(callId: string, data: string) {
+      return createElement(Inspector, {
+        open: true, tool: tool({ callId, images: [{ ...SHOT, data }] }),
+        todos: [], warnings: [], diagnostics: {},
+      });
+    }
+    render(inspect('first', PNG));
+    const open = () => act(() => {
+      container.querySelector<HTMLButtonElement>('[data-testid="inspector-tool-image-thumb"]')!.click();
+    });
+    open();
+    expect(document.querySelector('.image-lightbox img')?.getAttribute('src')).toContain(PNG);
+    const next = PNG.slice(0, 16) + 'BBBB';
+    act(() => root!.render(inspect('second', next)));
+    expect(document.querySelector('.image-lightbox')).toBeNull();
+    expect(document.body.innerHTML).not.toContain(PNG);
+    open();
+    expect(document.querySelector('.image-lightbox img')?.getAttribute('src')).toContain(next);
+    act(() => root!.render(inspect('third', next)));
+    expect(document.querySelector('.image-lightbox')).toBeNull();
+  });
+
   it('shows the image thumbnails in the output tab and opens the lightbox', () => {
     render(
       createElement(Inspector, {
@@ -260,5 +284,154 @@ describe('Inspector tool-result images', () => {
     );
     expect(container.querySelector('[data-testid="inspector-tool-images"]')).toBeNull();
     expect(container.textContent).toContain('No output recorded for this step.');
+  });
+});
+
+describe('Scoped image gallery', () => {
+  const dialog = () => document.querySelector('.image-lightbox');
+  const inside = (selector: string) => dialog()!.querySelector<HTMLElement>(selector)!;
+  const image = () => inside('img') as HTMLImageElement;
+  const count = () => inside('.image-lightbox-count').textContent;
+  const buttons = () => container.querySelectorAll<HTMLButtonElement>('.tool-result-images button');
+  const open = (index: number) => act(() => buttons()[index].click());
+  const key = (key: string, options: KeyboardEventInit = {}) => {
+    const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...options });
+    act(() => { document.activeElement!.dispatchEvent(event); });
+    return event.defaultPrevented;
+  };
+  const grid = () => createElement(ToolResultImageGrid, { images: [
+    SHOT, { ...SHOT, name: 'copy.png' }, { ...SHOT, name: 'last.webp', data: 'AAAA', media_type: 'image/webp' },
+  ] });
+
+  it('bounds navigation, traps focus, ignores modified and composing arrows, and restores the opening thumbnail', () => {
+    render(grid());
+    open(1);
+    const close = '.image-lightbox-close';
+    expect(document.activeElement).toBe(inside(close));
+    expect(count()).toBe('2 of 3');
+    expect(key('Tab', { shiftKey: true })).toBe(true);
+    expect(document.activeElement).toBe(inside('[data-gallery-next]'));
+    for (let i = 0; i < 12; i++) {
+      expect(key('Tab')).toBe(true);
+      expect(dialog()?.contains(document.activeElement)).toBe(true);
+    }
+    for (const flags of [{ shiftKey: true }, { metaKey: true }, { altKey: true }, { ctrlKey: true }, { isComposing: true }]) {
+      expect(key('ArrowLeft', flags)).toBe(false);
+      expect(count()).toBe('2 of 3');
+    }
+    expect(key('ArrowRight')).toBe(true);
+    expect(count()).toBe('3 of 3');
+    expect(image().src).toBe('data:image/webp;base64,AAAA');
+    expect(inside('[data-gallery-next]').hasAttribute('disabled')).toBe(true);
+    expect(key('ArrowRight')).toBe(true);
+    expect(count()).toBe('3 of 3');
+    for (let i = 0; i < 3; i++) expect(key('ArrowLeft')).toBe(true);
+    expect(count()).toBe('1 of 3');
+    expect(inside('[data-gallery-previous]').hasAttribute('disabled')).toBe(true);
+    expect(key('Escape')).toBe(true);
+    expect(dialog()).toBeNull();
+    expect(document.activeElement).toBe(buttons()[1]);
+    expect(key('ArrowRight')).toBe(false);
+  });
+
+  it('uses only visible, enabled and mounted thumbnails and closes on invalidation', () => {
+    render(grid());
+    buttons()[1].hidden = true;
+    buttons()[2].setAttribute('aria-hidden', 'true');
+    open(2);
+    expect(dialog()).toBeNull();
+    open(0);
+    expect(dialog()?.querySelector('[data-gallery-next]')).toBeNull();
+    act(() => { document.querySelector<HTMLElement>('.image-lightbox-backdrop')!.click(); });
+    expect(document.activeElement).toBe(buttons()[0]);
+    buttons()[1].hidden = false;
+    buttons()[2].removeAttribute('aria-hidden');
+    open(0);
+    expect(count()).toBe('1 of 3');
+    buttons()[1].disabled = true;
+    key('ArrowRight');
+    expect(dialog()).toBeNull();
+    open(0);
+    expect(count()).toBe('1 of 2');
+    act(() => { buttons()[2].querySelector('img')!.dispatchEvent(new Event('error')); });
+    expect(dialog()).toBeNull();
+  });
+
+  it('yields to incoming permission dialogs and an inert owner without moving focus behind either', async () => {
+    render(grid());
+    open(0);
+    const prompt = document.createElement('div');
+    prompt.setAttribute('aria-modal', 'true');
+    const confirm = document.createElement('button');
+    prompt.append(confirm);
+    document.body.append(prompt);
+    act(() => confirm.focus());
+    expect(dialog()).toBeNull();
+    expect(document.activeElement).toBe(confirm);
+    prompt.remove();
+    open(1);
+    expect(dialog()).not.toBeNull();
+    await act(async () => { container.setAttribute('inert', ''); });
+    expect(dialog()).toBeNull();
+    expect(document.activeElement).not.toBe(buttons()[1]);
+    open(0);
+    expect(dialog()).toBeNull();
+    await act(async () => { container.removeAttribute('inert'); });
+    expect(dialog()).toBeNull();
+  });
+
+  it('offers copy only for decoded local raster previews and revalidates on navigation', () => {
+    render(grid());
+    open(0);
+    const copy = inside('[data-image-copy]') as HTMLButtonElement;
+    expect(copy.disabled).toBe(true);
+    Object.defineProperties(image(), { naturalWidth: { value: 10 }, naturalHeight: { value: 10 } });
+    act(() => { image().dispatchEvent(new Event('load')); });
+    expect(copy.disabled).toBe(false);
+    act(() => copy.click());
+    expect(dialog()?.querySelector('[data-image-copy-status]')).toBeNull();
+    act(() => inside('[data-gallery-next]').click());
+    expect(copy.isConnected).toBe(false);
+    expect((inside('[data-image-copy]') as HTMLButtonElement).disabled).toBe(true);
+    act(() => inside('[data-gallery-next]').click());
+    expect(dialog()?.querySelector('[data-image-copy]')).toBeNull();
+  });
+
+  it('pans a zoomed image instead of switching and resets fit on every transition, even for repeated pixels', () => {
+    render(grid());
+    open(0);
+    const first = image();
+    expect(first.style.visibility).toBe('hidden');
+    const stage = inside('[data-image-stage]');
+    Object.defineProperties(stage, { clientWidth: { value: 400 }, clientHeight: { value: 300 } });
+    Object.defineProperties(first, { naturalWidth: { value: 1200 }, naturalHeight: { value: 600 } });
+    act(() => {
+      window.dispatchEvent(new Event('resize'));
+      first.dispatchEvent(new Event('load'));
+    });
+    expect(first.style.visibility).not.toBe('hidden');
+    expect(stage.dataset.imagePannable).toBe('false');
+    const actual = inside('[data-image-actual]');
+    const down = new MouseEvent('mousedown', { button: 0, bubbles: true, cancelable: true });
+    act(() => { actual.dispatchEvent(down); });
+    expect(down.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(stage);
+    expect(key('1')).toBe(true);
+    expect(stage.dataset.imagePannable).toBe('true');
+    expect(key('ArrowRight')).toBe(true);
+    expect(stage.dataset.imagePan).not.toBe('0,0');
+    expect(count()).toBe('1 of 3');
+    act(() => inside('[data-gallery-next]').click());
+    expect(count()).toBe('2 of 3');
+    expect(image().src).toBe(first.src);
+    expect(image()).not.toBe(first);
+    expect(inside('[data-image-stage]').dataset.imagePan).toBe('0,0');
+    expect(inside('[data-image-viewer]').dataset.imageZoomMode).toBe('fit');
+    act(() => { first.dispatchEvent(new Event('error')); });
+    expect(image().alt).toContain('copy.png');
+    act(() => { image().dispatchEvent(new Event('error')); });
+    expect(dialog()?.textContent).toContain('Image preview unavailable');
+    expect(key('ArrowRight')).toBe(true);
+    expect(image().alt).toContain('last.webp');
   });
 });

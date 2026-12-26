@@ -1737,7 +1737,7 @@ function ComposerImpl({
   }
 
   function openReference(anchor: HTMLElement | null): boolean {
-    if (!contextEnabled || !isTauri() || dragActive || dictation.recording || preview) return false;
+    if (permissionOpen || !contextEnabled || !isTauri() || dragActive || dictation.recording || preview) return false;
     const read = startRead(true);
     if (!read) return false;
     setReference({ read, anchor });
@@ -1876,10 +1876,11 @@ function ComposerImpl({
   }
 
   // The same attachment token covers the metadata list and the explicit
-  // native choice. Any change of owner invalidates both phases.
+  // native choice. Retire both phases when an approval takes over, without
+  // changing the text or attachments that were already in the draft.
   useLayoutEffect(() => {
     if (referenceRead) {
-      if (!stillReading(referenceRead) || locked || !isTauri()) {
+      if (permissionOpen || !stillReading(referenceRead) || locked || !isTauri()) {
         setReference(null);
         finishRead(referenceRead);
       }
@@ -1887,7 +1888,7 @@ function ComposerImpl({
     }
     const restore = referenceFocus.current;
     referenceFocus.current = null;
-    if (!restore || document.hidden || document.activeElement !== document.body ||
+    if (!restore || permissionOpen || document.hidden || document.activeElement !== document.body ||
         document.querySelector('[aria-modal="true"], [data-question-dock]')) return;
     if (restore.isConnected && !restore.closest('[inert]')) restore.focus({ preventScroll: true });
   });
@@ -2805,7 +2806,9 @@ function ComposerImpl({
 
   return (
     <div className="composer-wrap" ref={wrapRef}>
-      {referenceRead && (
+      {/* A native modal must leave the top layer before the first attempt
+          to focus the incoming permission prompt. */}
+      {referenceRead && !permissionOpen && (
         <ReferencePicker
           workspacePath={workspacePath}
           sessionId={sessionId ?? null}

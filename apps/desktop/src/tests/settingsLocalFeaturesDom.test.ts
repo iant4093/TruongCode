@@ -524,7 +524,7 @@ const defaults: CompactionSettings = {
 function summaries(saved = defaults, effective = saved, available = true): SettingsOverview {
   return { ...overview, compaction: {
     saved, effective, model_available: available, window: 131072, trigger_tokens: 96000,
-    native_available: [], native_active: false, native_ready: false, native_hidden: false,
+    native_routes: [], native_available: [], native_active: false, native_ready: false, native_hidden: false,
   } };
 }
 const card = () => container.querySelector<HTMLElement>('[data-compaction-card]')!;
@@ -693,6 +693,9 @@ it('shows exact release routes in all four assignments and the matching visibili
   const saved = { ...defaults, model: second.id };
   settings = summaries(saved);
   settings.compaction!.native_available = [first.id, second.id];
+  settings.compaction!.native_routes = [first, second].map(({ id: model }) => ({
+    model, provider: 'openai', ready: false, active: false,
+  }));
   await mount({ models: [first, second] });
   await modelsPage();
   const query = container.querySelector<HTMLInputElement>('input[aria-label="Search models"]')!;
@@ -958,7 +961,8 @@ it('keeps native compaction per model, explains billing and uses one reviewed sa
   const id = 'gpt-6.3-astra';
   const ids = [id, 'gpt-6-luna'];
   settings = summaries();
-  Object.assign(settings.compaction!, { native_available: ids, native_ready: true, native_hidden: true });
+  const native = ids.map((model) => ({ model, provider: 'openai', ready: true, active: false }));
+  Object.assign(settings.compaction!, { native_routes: native, native_available: ids, native_ready: true, native_hidden: true });
   await mount();
   await modelsPage();
   expect(searchSettings('native compaction').flat()[0]?.label).toBe('Conversation summaries');
@@ -975,7 +979,8 @@ it('keeps native compaction per model, explains billing and uses one reviewed sa
   expect(save).not.toHaveBeenCalled();
   const next = { ...defaults, native_models: [id] };
   settings = summaries(next);
-  Object.assign(settings.compaction!, { native_available: ids, native_ready: true, native_active: true });
+  Object.assign(settings.compaction!, { native_available: ids, native_ready: true, native_active: true,
+    native_routes: [{ ...native[0], active: true }, native[1]] });
   save.mockResolvedValueOnce(settings);
   await act(async () => { apply().click(); apply().click(); });
   expect(save).toHaveBeenCalledExactlyOnceWith({ workspacePath: '/work/demo', expected: defaults, settings: next });
@@ -985,7 +990,9 @@ it('keeps native compaction per model, explains billing and uses one reviewed sa
 
 it('keeps existing native choices removable when a credential is missing', async () => {
   settings = summaries({ ...defaults, native_models: ['gpt-6-luna'] }, defaults);
-  Object.assign(settings.compaction!, { native_available: ['gpt-6-luna', 'gpt-6.3-astra'] });
+  const ids = ['gpt-6-luna', 'gpt-6.3-astra'];
+  Object.assign(settings.compaction!, { native_available: ids,
+    native_routes: ids.map((model) => ({ model, provider: 'openai', ready: false, active: false })) });
   await mount();
   await modelsPage();
   const list = card().querySelector('.compaction-native')!;
@@ -994,6 +1001,33 @@ it('keeps existing native choices removable when a credential is missing', async
   expect(controls[0].disabled).toBe(false);
   expect(controls[1].disabled).toBe(true);
   await act(async () => controls[0].click());
+  expect(apply().disabled).toBe(false);
+  expect(save).not.toHaveBeenCalled();
+});
+
+it('enables only credentialed summary routes and identifies the active provider', async () => {
+  const grok = 'grok-4.7';
+  const ids = ['gpt-6.3-astra', grok];
+  const saved = { ...defaults, native_models: [grok] };
+  settings = summaries(saved);
+  Object.assign(settings.compaction!, {
+    native_available: ids, native_ready: true, native_active: true,
+    native_routes: [
+      { model: ids[0], provider: 'openai', ready: false, active: false },
+      { model: grok, provider: 'xai', ready: true, active: true },
+    ],
+  });
+  await mount();
+  await modelsPage();
+  const list = card().querySelector('.compaction-native')!;
+  expect(list.textContent).toContain('Connect OpenAI');
+  expect(list.textContent).not.toContain('Connect xAI');
+  expect(card().querySelector('[data-compaction-preview]')?.textContent).toContain('Native xAI compaction');
+  const controls = list.querySelectorAll<HTMLButtonElement>('[role=switch]');
+  expect(controls[0].disabled).toBe(true);
+  expect(controls[1].disabled).toBe(false);
+  await act(async () => controls[1].click());
+  expect(controls[1].getAttribute('aria-checked')).toBe('false');
   expect(apply().disabled).toBe(false);
   expect(save).not.toHaveBeenCalled();
 });

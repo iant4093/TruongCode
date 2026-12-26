@@ -263,6 +263,12 @@ impl Summary {
             }
         }
         state.set_summary_folded(self.entry, self.fold);
+        // Keep the painted header under the pointer by retaining the
+        // viewport's first entry and its wrapped line. If only the expand
+        // hint was visible, jump back to the start of the summary.
+        if state.viewport_entry.is_some_and(|top| top < self.entry) {
+            state.pending_jump = None;
+        }
         state.output_target = None;
         state.activity_target = None;
         Ok(())

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { PureComponent, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import type { WorkspaceFileContent } from '../contract';
 import { splitFileLines } from '../lib/files';
 import type { FileFindPosition, FileHit } from '../lib/fileSearch';
@@ -34,6 +34,82 @@ export interface FileSelectionCommand {
 }
 
 type SourceRange = { anchor: number; focus: number };
+
+interface SourceRowsProps {
+  root: RefObject<HTMLDivElement | null>;
+  file: WorkspaceFileContent;
+  lines: readonly string[];
+  tokens: ReturnType<typeof tokenizeLines>;
+  blocked: boolean;
+  jump?: OutlineJump;
+  children: ReactNode;
+}
+type Endpoint = { code: Element; text: string; offset: number };
+type SourceSelection = { focus: Element | null; anchor: Endpoint; extent: Endpoint };
+
+function endpoint(root: Element, lines: readonly string[], node: Node | null, offset: number): Endpoint | null {
+  if (!node) return null;
+  const code = (node instanceof Element ? node : node.parentElement)?.closest('.file-viewer-text');
+  if (!code || !root.contains(code)) return null;
+  const text = lines[Number(code.parentElement?.dataset.line) - 1];
+  if (text === undefined || code.textContent !== text) return null;
+  const prefix = document.createRange();
+  prefix.selectNodeContents(code);
+  prefix.setEnd(node, offset);
+  return { code, text, offset: prefix.toString().length };
+}
+
+function resolveEndpoint(root: Element, { code, text, offset }: Endpoint): [Node, number] | null {
+  if (!root.contains(code) || code.textContent !== text) return null;
+  const walker = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const length = node.nodeValue?.length ?? 0;
+    if (offset <= length) return [node, offset];
+    offset -= length;
+  }
+  return offset === 0 ? [code, 0] : null;
+}
+
+/** Capture just before React replaces plain text with syntax spans. Keep
+ * anchor and focus separately so backwards selections stay backwards. The
+ * snapshot lasts only for this commit, never across a refresh or focus move. */
+class SourceRows extends PureComponent<SourceRowsProps, object, SourceSelection | null> {
+  private activeRoot() {
+    const root = this.props.root.current;
+    return root?.isConnected && !document.hidden && document.hasFocus() &&
+      !root.closest('[inert], [hidden], [aria-hidden="true"]') && !getContextMenuRequest() &&
+      (document.activeElement === document.body || root.contains(document.activeElement)) ? root : null;
+  }
+
+  getSnapshotBeforeUpdate(previous: SourceRowsProps): SourceSelection | null {
+    const { blocked, file, lines, tokens, jump } = this.props;
+    if (blocked || previous.blocked || previous.file !== file || previous.jump !== jump ||
+        previous.tokens === tokens) return null;
+    const root = this.activeRoot();
+    const selection = document.getSelection();
+    if (!root || !selection || selection.rangeCount !== 1 || selection.isCollapsed) return null;
+    const anchor = endpoint(root, lines, selection.anchorNode, selection.anchorOffset);
+    const extent = endpoint(root, lines, selection.focusNode, selection.focusOffset);
+    return anchor && extent ? { focus: document.activeElement, anchor, extent } : null;
+  }
+
+  componentDidUpdate(_previous: SourceRowsProps, _state: object, saved: SourceSelection | null) {
+    if (!saved || document.activeElement !== saved.focus) return;
+    const root = this.activeRoot();
+    const selection = document.getSelection();
+    if (!root || !selection || selection.rangeCount !== 1 ||
+        !root.contains(selection.anchorNode) || !root.contains(selection.focusNode)) return;
+    const anchor = resolveEndpoint(root, saved.anchor);
+    const extent = resolveEndpoint(root, saved.extent);
+    if (!anchor || !extent || (selection.anchorNode === anchor[0] && selection.anchorOffset === anchor[1] &&
+        selection.focusNode === extent[0] && selection.focusOffset === extent[1])) return;
+    selection.setBaseAndExtent(...anchor, ...extent);
+  }
+
+  render() {
+    return this.props.children;
+  }
+}
 
 // The ordinary direct read limit. A reference may name a much larger range,
 // but must never expand the amount of data loaded or allocate by line number.
@@ -515,7 +591,8 @@ export function FileSource({
           tabIndex={0} onMouseDown={(event) => {
             if ((event.target as Element).closest('.file-viewer-text')) setSelection(null);
           }}>
-          {rows}
+          <SourceRows root={root} file={file} lines={lines} tokens={tokens}
+            blocked={!!suspended || editingComment} jump={symbolJump}>{rows}</SourceRows>
           {highlight && <FileHighlights find={highlight} tokens={tokens} suspended={suspended} wrapLines={wrapLines} />}
         </div>
       </div>

@@ -625,6 +625,20 @@ describe('project + generic menus', () => {
     }
   });
 
+  it('offers icon changes only alongside editable project names and keeps the same guards', () => {
+    for (const canEditName of [undefined, false, true]) {
+      for (const canOpen of [false, true]) {
+        for (const path of ['/work/app', '']) {
+          const menu = projectMenuSections({ path, isCurrent: false, canOpen, canEditName });
+          const option = item(menu, 'project-icon');
+          expect(!!option).toBe(canEditName !== undefined);
+          expect(option?.enabled).toBe(item(menu, 'project-name')?.enabled);
+          if (option) expect(option.enabled).toBe(!!canEditName && canOpen && !!path);
+        }
+      }
+    }
+  });
+
   it('offers Open project, Copy path and T32 Reveal for project rows', () => {
     const sections = projectMenuSections({ path: '/work/app', isCurrent: false, canOpen: true });
     expect(ids(sections)).toEqual(['project-open', 'project-copy-path', 'project-reveal']);

@@ -27,6 +27,7 @@
 // in-progress ephemeral new-thread draft shows a single "New thread" draft row
 // (text/staged content/non-default choices) that reopens the draft; an untouched
 // New session leaves no row. Staged images/quotes stay in memory (T34/T46).
+import { ProjectIcon } from './ProjectIcon';
 import { ApplicationMenuButton } from './ApplicationMenu';
 import type { ProjectNames } from '../lib/projectNames';
 import {
@@ -45,7 +46,6 @@ import {
   ChevronRight,
   ChevronsUpDown,
   FileText,
-  Folder,
   Folders,
   Home,
   Loader2,
@@ -973,7 +973,7 @@ function SidebarImpl({
             {isAllScope ? (
               <Folders size={15} strokeWidth={1.7} aria-hidden="true" />
             ) : (
-              <Folder size={15} strokeWidth={1.7} aria-hidden="true" />
+              <ProjectIcon path={workspacePath} size={15} />
             )}
             <span className="project-switcher-name" data-testid="project-scope-label">
               {scopeLabel}
@@ -1090,7 +1090,7 @@ function SidebarImpl({
                             ) : (
                               <ChevronDown size={12} aria-hidden="true" />
                             )}
-                            <Folder size={13} strokeWidth={1.7} aria-hidden="true" />
+                            <ProjectIcon path={group.path} size={13} />
                             {duplicate ? <span className="session-group-label">
                               <span className="session-group-name">{name}</span>
                               <bdi dir="ltr">{group.path}</bdi>

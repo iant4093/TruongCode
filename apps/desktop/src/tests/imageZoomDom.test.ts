@@ -76,6 +76,7 @@ function imageMedia(
 }
 
 interface HarnessProps {
+  suspended?: boolean;
   initialFile: WorkspaceFileContent;
   refresh?: () => Promise<WorkspaceFileContent | null>;
   onClose?: () => void;
@@ -83,7 +84,7 @@ interface HarnessProps {
 }
 
 /** Minimal parent mirroring App: `onRefresh` reads the disk and swaps the file. */
-function Harness({ initialFile, refresh, onClose, retryFile }: HarnessProps) {
+function Harness({ initialFile, refresh, onClose, retryFile, suspended }: HarnessProps) {
   const [file, setFile] = useState<WorkspaceFileContent | null>(initialFile);
   const [error, setError] = useState<string | null>(null);
   const refreshRef = useRef(refresh);
@@ -97,6 +98,7 @@ function Harness({ initialFile, refresh, onClose, retryFile }: HarnessProps) {
     setError(null);
   }, [initialFile]);
   return createElement(FileViewer, {
+    suspended,
     path: file?.path ?? initialFile.path,
     file,
     loading: false,
@@ -136,6 +138,7 @@ async function settle(): Promise<void> {
 }
 
 interface RenderOptions {
+  suspended?: boolean;
   refresh?: () => Promise<WorkspaceFileContent | null>;
   onClose?: () => void;
   instanceKey?: string;
@@ -148,6 +151,7 @@ function renderInto(initialFile: WorkspaceFileContent, options: RenderOptions = 
       createElement(Harness, {
         key: options.instanceKey ?? initialFile.path,
         initialFile,
+        suspended: options.suspended,
         refresh: options.refresh,
         onClose: options.onClose,
         retryFile: options.retryFile,
@@ -341,6 +345,22 @@ afterEach(() => {
 });
 
 describe('T113 image zoom toolbar', () => {
+  it('offers PNG copy inline and fullscreen without reacting to synthetic or repeated actions', async () => {
+    await setupImage();
+    const copy = q<HTMLButtonElement>('[data-image-copy]');
+    expect(copy.getAttribute('aria-label')).toBe('Copy image as PNG');
+    expect(copy.disabled).toBe(false);
+    expect((await press(copy, 'Enter', { repeat: true })).defaultPrevented).toBe(true);
+    expect((await press(copy, ' ', { isComposing: true })).defaultPrevented).toBe(true);
+    expect((await press(copy, 'Enter', { metaKey: true })).defaultPrevented).toBe(true);
+    await click(copy);
+    expect(maybe('[data-image-copy-status]')).toBeNull();
+    await click(q('[data-image-fullscreen-toggle]'));
+    expect(copy.isConnected).toBe(false);
+    expect(q('[data-image-copy]', fullscreen()!).getAttribute('aria-label')).toBe('Copy image as PNG');
+    expect(readWorkspaceMedia).toHaveBeenCalledOnce();
+  });
+
   it('renders accessible zoom controls, Fit by default and a fitted transform', async () => {
     await setupImage();
     // 1200×800 in a 1000×600 stage (24px inset) → 0.72 → 72%.
@@ -691,6 +711,50 @@ describe('T113 image keyboard shortcuts + double click', () => {
 });
 
 describe('T113 image fullscreen', () => {
+  it('yields to a blocking prompt on the same render and never reopens or rereads on resume', async () => {
+    const file = imageFile();
+    vi.mocked(readWorkspaceMedia).mockResolvedValue(imageMedia());
+    await render(file);
+    await loadImage();
+    await click(q('[data-image-actual]'));
+    await click(q('[data-image-fullscreen-toggle]'));
+    expect(fullscreen()).not.toBeNull();
+    const prompt = document.createElement('button');
+    document.body.append(prompt);
+    try {
+      prompt.focus();
+      renderInto(file, { suspended: true });
+      expect(fullscreen()).toBeNull();
+      expect(document.activeElement).toBe(prompt);
+      expect(q('.file-viewer-layer').hasAttribute('inert')).toBe(true);
+      await click(q('[data-image-fullscreen-toggle]'));
+      expect(fullscreen()).toBeNull();
+      await render(file);
+      expect(fullscreen()).toBeNull();
+      expect(document.activeElement).toBe(prompt);
+      expect(percent()).toBe('100%');
+      expect(readWorkspaceMedia).toHaveBeenCalledOnce();
+    } finally {
+      prompt.remove();
+    }
+  });
+
+  it('does not restore focus to the viewer while the window is inactive or the owner is inert', async () => {
+    const file = imageFile();
+    vi.mocked(readWorkspaceMedia).mockResolvedValue(imageMedia());
+    await render(file);
+    await click(q('[data-image-fullscreen-toggle]'));
+    await render(file, { suspended: true });
+    expect(fullscreen()).toBeNull();
+    expect(document.activeElement).toBe(document.body);
+    await render(file);
+    await click(q('[data-image-fullscreen-toggle]'));
+    vi.mocked(document.hasFocus).mockReturnValue(false);
+    await click(q('[data-image-fullscreen-close]', document.body));
+    expect(fullscreen()).toBeNull();
+    expect(document.activeElement).toBe(document.body);
+  });
+
   it('opens a fullscreen dialog with shared zoom, closes via Esc/backdrop/X and restores focus', async () => {
     const onClose = vi.fn();
     await setupImage({ onClose });

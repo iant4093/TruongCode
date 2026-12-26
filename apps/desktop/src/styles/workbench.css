@@ -18430,6 +18430,31 @@ html[data-resolved-scheme='light'] .mermaid-diagram {
   flex: none;
 }
 
+@container file-viewer (max-width: 370px) {
+  .image-viewer-bar { gap: 4px; padding-inline: 4px; }
+  .image-viewer-hint { display: none; }
+  .image-viewer-expand { margin-left: auto; }
+  .image-viewer-option { padding-inline: 6px; }
+  .image-viewer-divider { margin-inline: 2px; }
+}
+
+.image-viewer-copy-status {
+  position: absolute;
+  bottom: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: calc(100% - 20px);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  padding: 6px 10px;
+  background: var(--surface-card);
+  color: var(--text-primary);
+  font-size: 12px;
+  text-align: center;
+  pointer-events: none;
+}
+
 .image-viewer-stage {
   position: relative;
   flex: 1 1 auto;
@@ -23823,7 +23848,8 @@ button.composer-attachment-name:focus-visible {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 32px;
+  padding: clamp(8px, 4vmin, 32px);
+  overscroll-behavior: none;
   background: rgba(0, 0, 0, 0.72);
   backdrop-filter: blur(4px);
   -webkit-backdrop-filter: blur(4px);
@@ -23833,33 +23859,57 @@ button.composer-attachment-name:focus-visible {
   position: relative;
   display: flex;
   flex-direction: column;
-  align-items: center;
-  gap: 10px;
-  max-width: min(92vw, 1100px);
-  max-height: 92vh;
-  padding: 14px;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
   border: 1px solid var(--border-strong);
   border-radius: 14px;
   background: var(--surface-omnibar);
   box-shadow: 0 28px 80px rgba(0, 0, 0, 0.6);
 }
 
-.image-lightbox-image {
-  display: block;
-  max-width: min(86vw, 1040px);
-  max-height: calc(92vh - 96px);
-  width: auto;
-  height: auto;
-  object-fit: contain;
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.04);
+.image-lightbox .image-viewer {
+  border: none;
+}
+
+.image-lightbox-head,
+.image-lightbox .image-viewer-bar {
+  zoom: var(--ui-zoom, 1);
+}
+
+.image-lightbox .image-viewer-bar {
+  justify-content: center;
+  border-top: 1px solid var(--border-subtle);
+  border-bottom: 0;
+}
+
+.image-lightbox-head {
+  display: flex;
+  align-items: center;
+  padding: 7px 8px 7px 14px;
+  gap: 6px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.image-lightbox-failed {
+  margin: auto;
+  color: var(--text-secondary);
+}
+
+.image-lightbox-count {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.image-lightbox-head .icon-button:disabled {
+  cursor: default;
+  opacity: .4;
 }
 
 .image-lightbox-close {
-  position: absolute;
-  top: 10px;
-  right: 10px;
-  z-index: 1;
+  flex: none;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -23883,7 +23933,8 @@ button.composer-attachment-name:focus-visible {
 }
 
 .image-lightbox-caption {
-  max-width: 100%;
+  flex: 1;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -34849,6 +34900,40 @@ button.turn-document:focus-visible { outline: 2px solid var(--text-secondary); }
 #project-name-path { overflow-wrap: anywhere; }
 #project-name-info { color: var(--text-muted); }
 #project-name-error { color: var(--danger-text); }
+
+.project-icon-options {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 6px;
+  margin: 16px 0 10px;
+}
+.project-icon-options button {
+  display: grid;
+  place-items: center;
+  min-height: 44px;
+  min-width: 0;
+  padding: 4px;
+  color: var(--text-secondary);
+  background: var(--surface-input);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.project-icon-options button:hover {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+.project-icon-options button[aria-checked="true"] {
+  background: var(--text-primary);
+  color: var(--surface-main);
+  border-color: var(--text-primary);
+}
+.project-icon-options button:focus-visible {
+  outline: 1px solid var(--text-primary);
+  outline-offset: 2px;
+}
+@media (forced-colors: active) {
+  .project-icon-options button[aria-checked="true"] { border: 3px solid Highlight; }
+}
 
 .tab-section-dialog {
   max-height: calc(100% - 32px);

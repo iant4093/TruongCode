@@ -81,6 +81,7 @@ pub(crate) struct HttpTransport {
     auth_order: AtomicU64,
     session_id: StdMutex<Option<String>>,
     generation: AtomicU64,
+    renewed_app_resources: AtomicU64,
     protocol_version: StdMutex<Option<String>>,
     /// T87: handler for server notifications received on SSE/JSON payloads.
     notification_handler: NotificationHandler,
@@ -165,6 +166,7 @@ impl HttpTransport {
             auth_order: AtomicU64::new(0),
             session_id: StdMutex::new(None),
             generation: AtomicU64::new(0),
+            renewed_app_resources: AtomicU64::new(0),
             protocol_version: StdMutex::new(None),
             notification_handler,
             event_stream: StdMutex::new(None),
@@ -259,6 +261,7 @@ impl HttpTransport {
             return Err(self.status_error("initialize", status, &body));
         }
         self.remember_session(response.headers());
+        let generation = self.session_generation();
         let result = self.read_response(response, id, "initialize").await?;
         self.remember_protocol_version(&result);
         if advertised_notification_stream(&result) {
@@ -266,7 +269,16 @@ impl HttpTransport {
         }
         // The initialized notification must carry the new session id, so `notify` runs after the
         // session/protocol headers have been recorded above.
-        self.notify("notifications/initialized", None).await
+        self.notify("notifications/initialized", None).await?;
+        // clear_session already advanced the generation, even if the
+        // server reused its previous ID. A failed handshake grants nothing.
+        if result["capabilities"]["resources"].is_object()
+            && self.session_generation() == generation
+        {
+            self.renewed_app_resources
+                .store(generation, Ordering::SeqCst);
+        }
+        Ok(())
     }
 
     /// Read a successful response (JSON, JSON batch, SSE, or JSON body containing SSE events) into
@@ -795,6 +807,11 @@ impl HttpTransport {
 impl RpcTransport for HttpTransport {
     fn session_generation(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
+    }
+
+    fn renewed_app_resources(&self) -> Option<u64> {
+        let generation = self.renewed_app_resources.load(Ordering::SeqCst);
+        (generation != 0).then_some(generation)
     }
 
     async fn request(

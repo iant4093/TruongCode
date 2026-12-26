@@ -71,7 +71,7 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
     ['Models', 'visibility hide show all model picker'],
     ['Choose OpenCode config', 'import open code settings global model preferences JSON JSONC compaction summaries'],
     ['Title generation model', 'automatic rename sessions'],
-    ['Conversation summaries', 'compaction summary model automatic background reserve buffer keep tokens context window threshold native OpenAI Responses'],
+    ['Conversation summaries', 'compaction summary model automatic background reserve buffer keep tokens context window threshold native OpenAI xAI Grok Responses'],
     ['Explore subagent model', 'read only research'],
     ['General subagent model', 'build edit delegation'],
     ['Custom agents', 'definitions roles'],

@@ -6,7 +6,7 @@ import { TurnCard } from '../components/TurnCard';
 import { buildTurnsFromMessages, type TurnStatus } from '../lib/ledger';
 import { imageBudget } from '../lib/markdownImage';
 import type { FileNavigation } from '../lib/fileNavigation';
-import { assistantMessage, MESSAGE_ID, MESSAGE_ID_2, reasoningPart, SESSION_ID, textPart, userMessage } from './fixtures';
+import { assistantMessage, MESSAGE_ID, MESSAGE_ID_2, reasoningPart, SESSION_ID, textPart, toolMessage, userMessage } from './fixtures';
 
 const invoke = vi.hoisted(() => vi.fn());
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
@@ -44,13 +44,63 @@ afterEach(() => {
   expect(navigation.pictures!.current).not.toHaveBeenCalled();
 });
 const noop = () => {};
-function render(status: TurnStatus, options?: FileNavigation) {
+function render(status: TurnStatus, options?: FileNavigation, view = turn) {
   act(() => root.render(createElement(TurnCard, {
-    turn: { ...turn, status }, selectedCallId: null, onSelectTool: noop, onForkHere: noop,
+    turn: { ...view, status }, selectedCallId: null, onSelectTool: noop, onForkHere: noop,
     onRewindHere: noop, onQuote: noop, sessionLinks: new Map(), onOpenSessionLink: noop,
     navigation: options,
   })));
 }
+
+it('keeps attachments separate from the visible tool galleries in one reply and retires both on switches', () => {
+  const shot = { media_type: 'image/png', data: 'AAAB', name: 'First.png' };
+  const call = (id: string) => ({ type: 'tool_call', name: 'browser_screenshot', call_id: id, arguments: {} }) as const;
+  const result = (id: string) => ({
+    type: 'tool_result' as const, name: 'browser_screenshot', call_id: id, is_error: false,
+    output: 'Done', truncated: false, images: [{ ...shot, name: id + '.png' }],
+  });
+  const [view] = buildTurnsFromMessages([
+    { ...userMessage(MESSAGE_ID, ''), parts: [
+      textPart('Compare'), { type: 'image', ...shot },
+      { type: 'document', name: 'Doc.pdf', media_type: 'application/pdf', data: 'SECRET' },
+      { type: 'image', media_type: 'image/svg+xml', data: 'unsafe', name: 'unsafe.svg' },
+      { type: 'image', ...shot, name: 'Second.png' },
+    ] },
+    assistantMessage(MESSAGE_ID_2, [call('left')]),
+    toolMessage('result1', [result('left')]),
+    assistantMessage('step', [textPart('Check the other layout.'), call('right')]),
+    toolMessage('result2', [result('right')]),
+    assistantMessage('answer', [textPart('Done')]),
+  ]);
+  const dialog = () => document.querySelector('.image-lightbox');
+  const next = () => act(() => { dialog()?.querySelector<HTMLButtonElement>('[data-gallery-next]')!.click(); });
+  const count = () => dialog()?.querySelector('[role=status]')?.textContent;
+  const alt = () => dialog()?.querySelector('img')?.alt;
+  render('completed', navigation, view);
+  const attachments = host.querySelectorAll<HTMLButtonElement>('button.turn-attachment');
+  expect(attachments).toHaveLength(2);
+  act(() => attachments[0].click());
+  expect(count()).toBe('1 of 2');
+  expect(alt()).toBe('First.png');
+  next();
+  expect(alt()).toBe('Second.png');
+  expect(dialog()?.outerHTML).not.toMatch(/SECRET|unsafe|Doc.pdf|left.png|right.png/);
+  render('completed', { ...navigation, sessionId: 'new' }, view);
+  expect(dialog()).toBeNull();
+  const tools = host.querySelectorAll<HTMLButtonElement>('[data-testid="tool-card-image-thumb"]');
+  expect(tools).toHaveLength(2);
+  act(() => tools[0].click());
+  expect(count()).toBe('1 of 2');
+  expect(alt()).toBe('Tool result image: left.png');
+  next();
+  expect(alt()).toBe('Tool result image: right.png');
+  expect(count()).toBe('2 of 2');
+  render('completed', { ...navigation, sessionId: 'new', workspace: '/another' }, view);
+  expect(dialog()).toBeNull();
+  render('completed', navigation, view);
+  expect(dialog()).toBeNull();
+  expect(document.body.innerHTML).not.toContain('SECRET');
+});
 
 it('offers one explicit named local file only for the completed answer and keeps Copy response byte-for-byte', async () => {
   render('completed', navigation);

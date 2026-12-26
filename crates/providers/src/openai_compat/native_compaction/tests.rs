@@ -1,3 +1,4 @@
+mod grok;
 mod roundtrip;
 
 use super::*;
@@ -200,7 +201,7 @@ fn malformed_or_incomplete_windows_are_discarded_but_reported_usage_is_retained(
             &store,
             &events,
         );
-        let error=finish(&scope,boundary,&[&request.messages[0]],json!({
+        let error=finish(ROUTE,&scope,boundary,&[&request.messages[0]],json!({
             "object":"response.compaction","output":malformed,
             "usage":{"input_tokens":123,"output_tokens":50,"input_tokens_details":{"cached_tokens":12,"cache_write_tokens":7}}
         }),&mut meter).unwrap_err();

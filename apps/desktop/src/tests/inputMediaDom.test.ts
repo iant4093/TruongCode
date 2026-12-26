@@ -1311,6 +1311,68 @@ function referenceKey(key: string, options: KeyboardEventInit = {}) {
   });
 }
 
+it.each(['listing', 'choice'])('retires a pending reference %s before permission focus and preserves the draft', async phase => {
+  const original = bridge.invoke;
+  const request = {
+    id: 'fixture-read', action: 'read' as const, session_id: SESSION_ID,
+    target: displayed.workspace_path + '/README.md', description: 'Read project documentation.',
+  };
+  const decisions: unknown[] = [];
+  let finish!: () => void;
+  const pending = new Promise(resolve => {
+    finish = () => resolve(phase === 'listing' ? referenceList : textFile('Abandoned selection'));
+  });
+  bridge.invoke = async (name, args) => {
+    if (name === 'list_local_references') return phase === 'listing' ? pending : referenceList;
+    if (name === 'pick_local_reference') return pending;
+    if (name === 'reply_permission') {
+      decisions.push(args);
+      bridge.event?.({ payload: { type: 'permission_resolved', request_id: request.id, decision: 'deny' } });
+      return true;
+    }
+    return original(name, args);
+  };
+  await mount();
+  await type('Keep these notes');
+  await attach('picker');
+  await openReference();
+  if (phase === 'choice') {
+    await act(async () => referenceAction().click());
+    expect(referenceAction().disabled).toBe(true);
+  }
+  // A native showModal() still owns the top layer until it unmounts. jsdom
+  // allows the first focus attempt through, so inspect both layers then.
+  const openDuringFocus: boolean[] = [];
+  const record = (event: FocusEvent) => {
+    if (event.target instanceof Element && event.target.matches('[data-decision]')) {
+      openDuringFocus.push(!!referenceDialog()?.open);
+    }
+  };
+  document.addEventListener('focusin', record);
+  try {
+    await act(async () => bridge.event?.({ payload: { type: 'permission_requested', request } }));
+  } finally {
+    document.removeEventListener('focusin', record);
+  }
+  expect(openDuringFocus.length).toBeGreaterThan(0);
+  expect(openDuringFocus).not.toContain(true);
+  expect(referenceDialog()).toBeNull();
+  expect(document.activeElement?.matches('[data-decision]')).toBe(true);
+  expect(decisions).toEqual([]);
+  await click('[data-decision="deny"]');
+  await act(async () => finish());
+  expect(decisions).toEqual([{ requestId: request.id, decision: 'deny' }]);
+  expect(referenceDialog()).toBeNull();
+  expect(input().value).toBe('Keep these notes');
+  expect(loadDrafts()[draftStorageKey(SESSION_ID)]).toBe('Keep these notes');
+  expect(count()).toBe(1);
+  expect(container.textContent).toContain('fixture.pdf');
+  expect(document.body.textContent).not.toContain('Abandoned selection');
+  expect(JSON.stringify(localStorage)).not.toContain('Abandoned selection');
+  expect(sent).toHaveLength(0);
+  expect(container.querySelector<HTMLButtonElement>('.composer-plus')?.disabled).toBe(false);
+});
+
 it('opens named references only in the main desktop composer and stages a reviewed selection', async () => {
   const original = bridge.invoke;
   const listed: unknown[] = [];

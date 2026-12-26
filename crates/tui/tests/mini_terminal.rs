@@ -4611,6 +4611,63 @@ fn terminal_vertical_wheel_moves_the_real_tab_column_and_never_creates_one_in_mi
 }
 
 #[test]
+fn terminal_tab_hover_previews_the_clipped_name_without_replacing_the_draft() {
+    for vertical in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let cmd = Pty::fixture_command(
+            root.path(),
+            "http://127.0.0.1:1",
+            &["tui"],
+            None,
+            None,
+            None,
+            None,
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let source = db.list_sessions().unwrap().pop().unwrap();
+        db.update_session_title(
+            source.id,
+            "Review changes in the existing application and verify XXXXXX",
+        )
+        .unwrap();
+        fs::write(
+            paths.data_dir.join("tui-view.json"),
+            serde_json::json!({
+                "tab_strip":"always","vertical_tabs":vertical,"animations":false
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut term = Pty::attach(cmd, false);
+        term.wait(ENTER);
+        term.wait_for_draft_frame("RECENT_REPLY");
+        term.send(b"\x0e\x1b[200~MY_DRAFT\x1b[201~");
+        term.wait_for_draft_frame("MY_DRAFT");
+        // SGR motion reports are one based. No click or timer tick is
+        // needed to make the deferred preview appear in an idle chat.
+        let y = if vertical { 3 } else { 2 };
+        term.send(format!("\x1b[<35;8;{y}M").as_bytes());
+        term.wait_for_draft_frame("XXXXXX");
+        term.send(b"\x1b[<35;8;1M");
+        term.wait_for_draft_frame("opencode-rs");
+        term.resize(29, 110);
+        term.wait_for_draft_frame("MY_DRAFT");
+        term.shutdown();
+        assert_eq!(db.list_sessions().unwrap().len(), 2);
+        assert_eq!(db.load_messages(source.id).unwrap().len(), 4);
+        let public = Pty::primary(&term.bytes);
+        for text in ["XXXXXX", "MY_DRAFT", "RECENT_REPLY"] {
+            assert!(!public.contains(text));
+        }
+    }
+}
+
+#[test]
 fn terminal_vertical_tabs_keep_session_titles_private_across_resize_and_keyboard_switching() {
     for mini in [false, true] {
         let root = tempfile::tempdir().unwrap();
@@ -8399,6 +8456,81 @@ fn terminal_follow_session_links_requires_a_fresh_choice_in_private_and_regular_
 }
 
 #[test]
+fn terminal_picker_renames_and_copies_only_the_reviewed_background_tab() {
+    for mini in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let flags: &[&str] = if mini {
+            &["mini", "--scrollback", "--replay-limit", "1"]
+        } else {
+            &["tui"]
+        };
+        let mut cmd =
+            Pty::fixture_command(root, "http://127.0.0.1:1", flags, None, None, None, None);
+        // Only a synthetic remote PTY can receive the OSC 52 payload.
+        cmd.env("SSH_CONNECTION", "fixture")
+            .env("SSH_TTY", "/dev/fake");
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let target = db.list_sessions().unwrap().pop().unwrap();
+        let before = db.load_messages(target.id).unwrap();
+        let mut term = Pty::attach(cmd, false);
+        term.wait("RECENT_REPLY");
+        term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+        term.send(b"\x0e\x1b[200~PICKER_DRAFT\x1b[201~");
+        term.wait_for_draft_frame("PICKER_DRAFT");
+        term.send(b"\x18t");
+        term.wait("Open tabs · 2");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[200~private_title\x1b[201~\x19");
+        term.wait("Tab inserts @session:ID");
+        term.wait("\x1b[?25l");
+        assert!(!String::from_utf8_lossy(&term.bytes).contains("\x1b]52;"));
+        term.send(b"\x19");
+        let payload = opencode_core::encode_base64(target.id.to_string().as_bytes());
+        term.wait(&format!("\x1b]52;c;{payload}\x07"));
+        term.wait("\x1b[?25h");
+
+        term.send(b"\x18t");
+        term.wait("Open tabs · 2");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[200~private_title\x1b[201~");
+        term.wait("Tab inserts @session:ID");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1bOQ");
+        term.wait("Rename");
+        term.wait("\x1b[?25l");
+        term.send(b"\x15UPDATEDTITLE\r");
+        term.wait("UPDATEDTITLE");
+        term.wait("\x1b[?25l");
+        assert_eq!(db.get_session(target.id).unwrap().unwrap(), target);
+        term.send(b"\r");
+        term.wait("Tab renamed");
+        term.wait("\x1b[?25h");
+        term.resize(31, 109);
+        term.wait_for_draft_frame("PICKER_DRAFT");
+        term.shutdown();
+        assert_eq!(
+            db.get_session(target.id).unwrap().unwrap().title,
+            "UPDATEDTITLE"
+        );
+        assert_eq!(db.load_messages(target.id).unwrap(), before);
+        assert_eq!(db.list_sessions().unwrap().len(), 2);
+        assert_eq!(
+            String::from_utf8_lossy(&term.bytes)
+                .matches("\x1b]52;c;")
+                .count(),
+            1
+        );
+        let public = Pty::primary(&term.bytes);
+        for text in ["PICKER_DRAFT", "UPDATEDTITLE", "private_title", &payload] {
+            assert!(!public.contains(text));
+        }
+    }
+}
+
+#[test]
 fn terminal_tab_mentions_edit_a_private_draft_and_ignore_typeahead_in_both_layouts() {
     for mini in [false, true] {
         let temp = tempfile::tempdir().unwrap();
@@ -10042,4 +10174,232 @@ fn terminal_update_is_local_explicit_and_private_in_both_surfaces() {
             assert!(!history.contains(value), "mini={mini} exposed {value}");
         }
     }
+}
+
+// Share the real provider fixture, without its explicit -s argument. A
+// separate data root exercises an empty history without deleting anything.
+async fn continue_fixture(
+    root: &Path,
+    empty: bool,
+) -> (
+    Command,
+    SqliteRepository,
+    MockCassetteServer,
+    MockCassetteServer,
+) {
+    let cassette = root.join("reply.jsonl");
+    let answer = include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+        .lines()
+        .nth(3)
+        .unwrap();
+    fs::write(&cassette, format!("{answer}\n")).unwrap();
+    let server = MockCassetteServer::start(&cassette).await;
+    // A fresh chat normally issues a separate title request. Assert that
+    // neither provider is contacted until the user approves the draft.
+    let titles = MockCassetteServer::start(&cassette).await;
+    let template = Pty::fixture_command(root, server.base_url(), &[], None, None, None, None);
+    let workspace = template.get_current_dir().unwrap();
+    let data = root.join(if empty { "empty-data" } else { "data" });
+    let paths = ConfigPaths::from_roots(root.join("config"), data.clone(), workspace);
+    let mut catalog = fs::OpenOptions::new()
+        .append(true)
+        .open(root.join("models.toml"))
+        .unwrap();
+    writeln!(
+        catalog,
+        r#"
+[[providers]]
+id="titles"
+kind="anthropic"
+base_url="{}"
+api_key_env="PTY_TEST_KEY"
+[[models]]
+id="title-fixture"
+provider="titles"
+context_window=200000
+max_output=16384
+input_cost_per_mtok=1.0
+output_cost_per_mtok=2.0
+"#,
+        titles.base_url()
+    )
+    .unwrap();
+    fs::create_dir_all(&paths.global_config_dir).unwrap();
+    fs::write(&paths.global_config, "title_model='title-fixture'\n").unwrap();
+    let db = SqliteRepository::open(database_path(&paths)).unwrap();
+    let mut cmd = Command::new(template.get_program());
+    cmd.current_dir(workspace)
+        .env_clear()
+        .envs(
+            template
+                .get_envs()
+                .filter_map(|(key, value)| value.map(|v| (key, v))),
+        )
+        .env("XDG_DATA_HOME", data);
+    (cmd, db, server, titles)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_continue_cancel_preserves_archived_worker_and_foreign_history_without_sending() {
+    for mini in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut cmd, db, server, titles) = continue_fixture(temp.path(), false).await;
+        let archived = db.list_sessions().unwrap().pop().unwrap();
+        db.set_session_archived(archived.id, true).unwrap();
+        let history = db.load_messages(archived.id).unwrap();
+        db.create_session(
+            &NewSession::new(&archived.workspace_path, "fixture").with_parent_id(archived.id),
+        )
+        .unwrap();
+        db.create_session(&NewSession::new("foreign-workspace", "fixture"))
+            .unwrap();
+        let before = db.list_sessions().unwrap();
+        if mini {
+            cmd.args(["mini", "--scrollback"]);
+        } else {
+            cmd.arg("tui");
+        }
+        cmd.args(["--continue", "--prompt", "PRIVATE_DRAFT"]);
+        let mut term = Pty::attach(cmd, false);
+        term.wait_for_draft_frame("PRIVATE_DRAFT");
+        assert_eq!(db.list_sessions().unwrap(), before);
+        term.send(b"\x18");
+        term.wait_for_draft_frame("Fold paste");
+        term.send(b"\r");
+        term.wait_for_draft_frame("Start chat");
+        term.send(b"\x1b[200~_PASTED\x1b[201~\r");
+        term.wait_for_draft_frame("_PASTED");
+        term.shutdown();
+        assert_eq!(server.request_count(), 0);
+        assert_eq!(titles.request_count(), 0);
+        assert_eq!(db.list_sessions().unwrap(), before);
+        assert_eq!(db.load_messages(archived.id).unwrap(), history);
+        assert_eq!(
+            db.session_archives().unwrap().get(&archived.id),
+            Some(&true)
+        );
+        let output = String::from_utf8_lossy(&term.bytes);
+        assert!(!output.contains("RECENT_REPLY"));
+        let public = Pty::primary(&term.bytes);
+        for text in ["PRIVATE_DRAFT", "_PASTED"] {
+            assert!(!public.contains(text));
+        }
+        server.shutdown().await;
+        titles.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_continue_waits_for_one_fresh_enter_and_sends_only_the_reviewed_text() {
+    for mini in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut cmd, db, server, titles) = continue_fixture(temp.path(), true).await;
+        if mini {
+            cmd.args(["mini", "--scrollback", "--quiet"]);
+        } else {
+            cmd.args(["--prompt", "REVIEW_BAD"]);
+        }
+        cmd.args(["-c", "--mode", "plan", "--model", "fixture"]);
+        let mut term = Pty::attach(cmd, false);
+        term.wait_for_draft_frame(if mini { "No active chat" } else { "REVIEW_BAD" });
+        assert!(db.list_sessions().unwrap().is_empty());
+        assert_eq!(server.request_count(), 0);
+        assert_eq!(titles.request_count(), 0);
+        if mini {
+            term.send(b"\x1b[200~REVIEW_GOOD\x1b[201~");
+        } else {
+            term.send(b"\x7f\x7f\x7fGOOD");
+        }
+        term.wait_for_draft_frame("GOOD");
+        term.send(b"\n\x1b[200~PRIVATE_SECOND\x1b[201~\r");
+        term.wait_for_draft_frame("PRIVATE_SECOND");
+        assert!(db.list_sessions().unwrap().is_empty());
+        assert_eq!(server.request_count(), 0);
+        assert_eq!(titles.request_count(), 0);
+        term.send(b"\r");
+        if mini {
+            term.wait("All done");
+            term.wait("Scrollback on");
+        } else {
+            term.wait_for_draft_frame("Turn complete");
+        }
+        // The title runs independently and immediate exit can cancel it.
+        // Wait for its actual request before testing orderly shutdown.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while titles.request_count() == 0 {
+            term.pump();
+            assert!(Instant::now() < deadline && term.child.try_wait().unwrap().is_none());
+        }
+        term.shutdown();
+        let rows = db.list_sessions().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].mode, opencode_core::AgentMode::Plan);
+        assert_eq!(rows[0].model_id, "fixture");
+        let messages = db.load_messages(rows[0].id).unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].role, Role::User);
+        assert_eq!(
+            messages[0].parts,
+            [opencode_core::MessagePart::text(
+                "REVIEW_GOOD\nPRIVATE_SECOND"
+            )]
+        );
+        assert_eq!(server.request_count(), 1);
+        assert_eq!(titles.request_count(), 1);
+        assert_eq!(
+            titles.recorded_requests()[0].json()["model"],
+            "title-fixture"
+        );
+        let public = Pty::primary(&term.bytes);
+        for text in ["REVIEW_BAD", "REVIEW_GOOD", "PRIVATE_SECOND"] {
+            assert!(!public.contains(text));
+        }
+        server.shutdown().await;
+        titles.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_continue_new_alias_opens_exactly_one_blank_chat() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut cmd, db, server, titles) = continue_fixture(temp.path(), true).await;
+    cmd.args(["--continue", "--prompt", "/new"]);
+    let mut term = Pty::attach(cmd, false);
+    term.wait_for_draft_frame("/new");
+    assert!(db.list_sessions().unwrap().is_empty());
+    term.send(b"\r");
+    term.wait_for_draft_frame("new session");
+    assert_eq!(db.list_sessions().unwrap().len(), 1);
+    term.send(b"\x1b[200~UNSENT_AFTER_NEW\x1b[201~");
+    term.wait_for_draft_frame("UNSENT_AFTER_NEW");
+    term.shutdown();
+    let rows = db.list_sessions().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(db.load_messages(rows[0].id).unwrap().is_empty());
+    assert_eq!(server.request_count(), 0);
+    assert_eq!(titles.request_count(), 0);
+    server.shutdown().await;
+    titles.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn existing_continue_still_sends_startup_text_once_with_real_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut cmd, db, server, titles) = continue_fixture(temp.path(), false).await;
+    let old = db.list_sessions().unwrap().pop().unwrap();
+    cmd.args(["--continue", "--prompt", "CONTINUE_NOW"]);
+    let mut term = Pty::attach(cmd, false);
+    term.wait_for_draft_frame("Turn complete");
+    term.shutdown();
+    assert!(!String::from_utf8_lossy(&term.bytes).contains("No active chat"));
+    let rows = db.list_sessions().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, old.id);
+    assert_eq!(server.request_count(), 1);
+    assert_eq!(titles.request_count(), 0);
+    let body = server.recorded_requests()[0].json().to_string();
+    assert_eq!(body.matches("CONTINUE_NOW").count(), 1);
+    assert!(body.contains("private_question"));
+    server.shutdown().await;
+    titles.shutdown().await;
 }

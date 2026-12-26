@@ -157,6 +157,10 @@ pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     let prior_pointer = std::mem::take(&mut state.question_pointer);
     let prior_tools = state.tool_pointer.take();
     state.tab_mention = None;
+    state.tabs.action_frame = None;
+    if !matches!(state.overlay, Overlay::Tabs { closed: false, .. }) {
+        state.tabs.rename = None;
+    }
     state.tabs.memory_frame = None;
     if let Some(link) = &mut state.tab_link {
         link.screen = None;
@@ -416,7 +420,10 @@ fn draw_chat(
                 state.tab_lookup_ticket = None;
             }
         }
-        state.tab_mention = super::tabs::Mention::capture(state, area.as_size());
+        state.tabs.action_frame = super::tabs::ActionFrame::capture(state, area.as_size());
+        if state.tabs.rename.is_none() {
+            state.tab_mention = super::tabs::Mention::capture(state, area.as_size());
+        }
         if let Some(link) = &mut state.tab_link {
             link.screen = visible.then(|| area.as_size());
         }
@@ -928,7 +935,10 @@ fn draw_frame(
     } else {
         let away =
             interactive && offset.as_ref().is_some_and(|v| v.offset > 0) && state.offers_latest();
-        render_status(frame, status_area, state, &theme, away)
+        let hovered = tabs
+            .as_ref()
+            .and_then(|map| state.tab_pointer.hovered_title(map, state));
+        render_status(frame, status_area, state, &theme, away, hovered)
     };
     let mut queue_labels = Default::default();
     if let Some(find) = preview.as_ref() {
@@ -975,6 +985,7 @@ fn render_status(
     state: &AppState,
     theme: &Theme,
     away: bool,
+    hovered: Option<(usize, &str)>,
 ) -> Option<Rect> {
     if area.height == 0 || area.width == 0 {
         return None;
@@ -1200,6 +1211,19 @@ fn render_status(
                 meter_at,
                 Span::styled(label, Style::new().fg(color).bg(theme.surface)),
             );
+        }
+    }
+    // Borrow only the left status cells. The prompt, transcript, approval
+    // state, activity and jump target never reflow or move under the mouse.
+    if let Some((number, title)) = hovered {
+        let tag = Span::styled(format!(" Tab {number} "), theme.keycap());
+        let room = usize::from(left_width).saturating_sub(tag.width() + 2);
+        if room >= 8 {
+            left = vec![
+                tag,
+                Span::raw(" "),
+                Span::styled(preview_label(title, room), surface),
+            ];
         }
     }
     if left_width > 0 {
@@ -2227,6 +2251,23 @@ fn render_tool_card(
                 .add_modifier(Modifier::BOLD),
         )));
         out.extend(render_diff_with(diff, width, theme, state.view.diff_wrap));
+    }
+    let errors = state.current_file_errors(entry, card);
+    if !errors.is_empty() {
+        out.push(Line::styled(
+            truncate_display("    Current file errors · Ctrl+X L", width),
+            theme.muted_style(),
+        ));
+        for issue in errors {
+            let row = format!(
+                "    Error [{}:{}] {}",
+                issue.line, issue.column, issue.message
+            );
+            out.push(Line::styled(
+                truncate_display(&row, width),
+                Style::new().fg(theme.error),
+            ));
+        }
     }
     if card.status == ToolStatus::Running {
         if card.progress.is_empty() {
@@ -3298,11 +3339,19 @@ fn footer_with_hint(
             }
         }
         Overlay::Tabs { closed, .. } => {
-            if *closed {
+            if state.tabs.rename.is_some() {
+                add_key_hint(&mut spans, "Enter", "save name", theme);
+                add_key_hint(&mut spans, "Ctrl+U", "clear", theme);
+                add_key_hint(&mut spans, "Esc", "cancel", theme);
+            } else if *closed {
                 add_key_hint(&mut spans, "Enter", "reopen", theme);
                 add_key_hint(&mut spans, "Ctrl+L", "open tabs", theme);
             } else {
                 add_key_hint(&mut spans, "Enter", "switch", theme);
+                if state.tabs.action_frame.is_some() {
+                    add_key_hint(&mut spans, "F2", "rename", theme);
+                    add_key_hint(&mut spans, "Ctrl+Y", "copy ID", theme);
+                }
                 if state.tab_mention.is_some() {
                     add_key_hint(&mut spans, "Tab", "mention", theme);
                 }
@@ -3310,8 +3359,10 @@ fn footer_with_hint(
                 add_key_hint(&mut spans, "Del", "close tab", theme);
                 add_key_hint(&mut spans, "Ctrl+L", "closed tabs", theme);
             }
-            add_key_hint(&mut spans, "F5", "refresh", theme);
-            add_key_hint(&mut spans, "Esc", "back", theme);
+            if state.tabs.rename.is_none() {
+                add_key_hint(&mut spans, "F5", "refresh", theme);
+                add_key_hint(&mut spans, "Esc", "back", theme);
+            }
         }
         Overlay::Fast(_) => {
             add_key_hint(&mut spans, "Esc", "keep draft", theme);
@@ -5279,7 +5330,7 @@ fn tab_label(
     slot: usize,
     interactive: bool,
     compact: bool,
-) -> Span<'static> {
+) -> (Span<'static>, bool) {
     let selected = Some(tab.id) == state.session_id;
     let color = if selected {
         theme.accent
@@ -5300,6 +5351,7 @@ fn tab_label(
     };
     let draft = if state.tab_has_draft(tab.id) { "*" } else { "" };
     let worker = if tab.parent.is_some() { "↳ " } else { "" };
+    let mut overflow = false;
     let clipped = if compact {
         // Preserve tab identity and the most urgent indicator in four
         // cells, even without color, mouse capture or enhanced key events.
@@ -5315,14 +5367,43 @@ fn tab_label(
         format!("{marker}{}{activity}", index + 1)
     } else {
         let title = format!(" {}{draft}{unread} {worker}{}", index + 1, tab.title);
-        truncate_display(&title, slot.saturating_sub(1))
+        let label = truncate_display(&title, slot.saturating_sub(1));
+        overflow = label != title;
+        label
     };
     let pad = slot.saturating_sub(Span::raw(&clipped).width());
     let label = format!("{clipped}{}", " ".repeat(pad));
     if interactive && state.tab_pointer.highlighted(tab.id) {
         style = style.fg(theme.accent).add_modifier(Modifier::UNDERLINED);
     }
-    Span::styled(label, style)
+    (Span::styled(label, style), overflow)
+}
+
+// A title can exceed the entire terminal. Retain its distinguishing
+// suffix and whole graphemes without starting an animation or a new row.
+fn preview_label(title: &str, room: usize) -> String {
+    let span = Span::raw(title);
+    let width: usize = span
+        .styled_graphemes(Style::new())
+        .map(|part| Span::raw(part.symbol).width())
+        .sum();
+    if width <= room {
+        return title.to_owned();
+    }
+    let mut label = String::new();
+    let mut at = 0;
+    let mut skipped = false;
+    for part in span.styled_graphemes(Style::new()) {
+        let end = at + Span::raw(part.symbol).width();
+        if end <= room / 2 || width - at < room - room / 2 {
+            label.push_str(part.symbol);
+        } else if !skipped {
+            label.push('…');
+            skipped = true;
+        }
+        at = end;
+    }
+    label
 }
 
 fn render_tab_column(
@@ -5377,9 +5458,9 @@ fn render_tab_column(
         Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
     )];
     for (index, tab) in tabs.iter().enumerate().skip(start).take(count) {
-        let span = tab_label(state, theme, index, tab, width, map.is_some(), compact);
+        let (span, clipped) = tab_label(state, theme, index, tab, width, map.is_some(), compact);
         if let Some(map) = &mut map {
-            map.add(index, tab.identity(), 0, lines.len(), span.width());
+            map.add(index, tab, 0, lines.len(), span.width(), clipped);
         }
         lines.push(Line::from(span));
     }
@@ -5448,9 +5529,9 @@ fn render_tab_strip(
     let mut column = line.iter().map(Span::width).sum::<usize>();
     for (offset, tab) in tabs.iter().skip(start).take(count).enumerate() {
         let index = start + offset;
-        let span = tab_label(state, theme, index, tab, slot, map.is_some(), false);
+        let (span, clipped) = tab_label(state, theme, index, tab, slot, map.is_some(), false);
         if let Some(map) = &mut map {
-            map.add(index, tab.identity(), column, 0, span.width());
+            map.add(index, tab, column, 0, span.width(), clipped);
         }
         column += span.width();
         line.push(span);
@@ -5800,6 +5881,13 @@ fn render_tab_picker(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         frame.render_widget(Paragraph::new("Resize to reopen a tab"), inner);
         return;
     }
+    if state.tabs.rename.is_some() && state.tabs.action_frame.is_none() {
+        frame.render_widget(
+            Paragraph::new("Tab changed or too little room · Esc back"),
+            inner,
+        );
+        return;
+    }
     let width = usize::from(inner.width);
     let query = if query.is_empty() {
         if width >= 44 {
@@ -5812,10 +5900,16 @@ fn render_tab_picker(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
     } else {
         tail_display(query, width.saturating_sub(3))
     };
-    let mut lines = vec![Line::styled(
-        format!("› {query}▌"),
-        Style::new().fg(theme.accent),
-    )];
+    let mut lines = if let Some(rename) = &state.tabs.rename {
+        let mut spans = vec![Span::styled("Rename › ", Style::new().fg(theme.accent))];
+        spans.extend(editor_spans(&rename.editor, width.saturating_sub(9), theme));
+        vec![Line::from(spans)]
+    } else {
+        vec![Line::styled(
+            format!("› {query}▌"),
+            Style::new().fg(theme.accent),
+        )]
+    };
     let rows = usize::from(inner.height.saturating_sub(2)).max(1);
     let start = visible_window(*selected, matches.len(), rows);
     if matches.is_empty() {
@@ -5873,7 +5967,11 @@ fn render_tab_picker(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         };
         lines.push(Line::styled(truncate_display(&row, width), style));
     }
-    let hint = if closed {
+    let hint = if let Some(rename) = &state.tabs.rename {
+        rename
+            .error
+            .unwrap_or("Enter saves · Ctrl+U clears · Esc cancels")
+    } else if closed {
         "Enter reopens · Ctrl+L open tabs"
     } else if state
         .tab_link

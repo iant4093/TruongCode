@@ -34,7 +34,7 @@ function settings(buffer: string | null = null): SettingsOverview {
     auto_resume: true, websearch_provider: 'auto', tavily_key_set: false, exa_key_set: false,
     custom_agents: [], custom_agent_notices: [], custom_agent_rows: [], custom_commands: [],
     custom_command_notices: [], custom_skill_rows: [], custom_skill_notices: [], permissions: [], mcp_servers: [],
-    compaction: { saved, effective: saved, native_available: [], native_active: false, native_ready: false,
+    compaction: { saved, effective: saved, native_routes: [], native_available: [], native_active: false, native_ready: false,
       native_hidden: false, window: 120000, trigger_tokens: 96000, model_available: true },
   };
 }

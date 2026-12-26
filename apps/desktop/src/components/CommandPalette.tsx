@@ -8,6 +8,7 @@
 // (command, opens the file viewer, or opens a session), Home/End jump,
 // Escape/click-away dismiss. The App shell owns the previous-focus anchor and
 // restores it on dismiss.
+import { ProjectIcon } from './ProjectIcon';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
@@ -22,7 +23,6 @@ import {
   Clock3,
   Command,
   Copy,
-  Folder,
   FolderSearch,
   Library,
   LockKeyhole,
@@ -728,7 +728,7 @@ export function CommandPalette({
       return (
         <div key={key} {...common} title={entry.disabledReason ?? project.path} data-path={project.path}
           aria-description={canBrowse && !disabled ? 'Enter for a new thread. Alt Enter to browse chats.' : undefined}>
-          <span className="palette-row-icon" aria-hidden="true"><Folder size={15} strokeWidth={1.7} /></span>
+          <span className="palette-row-icon" aria-hidden="true"><ProjectIcon path={project.path} size={15} /></span>
           <span className="palette-row-label">{project.name}</span>
           <span className="palette-row-description">{project.path}</span>
           {disabled ? (

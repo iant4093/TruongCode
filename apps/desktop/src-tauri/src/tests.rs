@@ -13018,7 +13018,7 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
         json!({
             "saved":defaults, "effective":defaults, "window":200_000,
             "trigger_tokens":140_000, "model_available":true,
-            "native_available":[], "native_active":false, "native_ready":false, "native_hidden":false,
+            "native_routes":[], "native_available":[], "native_active":false, "native_ready":false, "native_hidden":false,
         })
     );
     assert_eq!(overview["anthropic_thinking_titles"], false);

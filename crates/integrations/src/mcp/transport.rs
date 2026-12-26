@@ -27,6 +27,12 @@ pub(crate) trait RpcTransport: Send + Sync {
         0
     }
 
+    /// Only stateful HTTP can replace a session on the same transport.
+    /// Require its replacement to advertise resources in its own handshake.
+    fn renewed_app_resources(&self) -> Option<u64> {
+        None
+    }
+
     /// Send a request and await the matching response result.
     async fn request(
         &self,

@@ -36,6 +36,332 @@ async fn complete(host: &mut Host) {
     host.handle_background(done).await;
 }
 
+async fn physical_key(host: &mut Host, code: KeyCode, modifiers: KeyModifiers) {
+    host.handle_terminal_event(Event::Key(KeyEvent::new(code, modifiers)))
+        .await;
+}
+
+async fn recover_shortcut(host: &mut Host) {
+    physical_key(host, KeyCode::Char('x'), KeyModifiers::CONTROL).await;
+    physical_key(host, KeyCode::Char('s'), KeyModifiers::NONE).await;
+}
+
+#[tokio::test]
+async fn interrupted_prompt_after_save_needs_a_fresh_review_and_forks_before_the_original() {
+    for mini in [None, Some(20)] {
+        let (arrived, started) = tokio::sync::oneshot::channel();
+        let (unblock, hold) = tokio::sync::oneshot::channel();
+        let provider = MockAnthropic::start_with_gate(Vec::new(), Some((arrived, hold))).await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut options = fixture.options();
+        options.mini_replay = mini;
+        let runtime = Runtime::build(options.runtime_options()).await.unwrap();
+        let mut host = Host::new(runtime, options).unwrap();
+        let source = host.session_id;
+        host.rename_session(source, "Recovery".into());
+        let prompt = "interrupt this Ω request";
+        host_type(&mut host, prompt).await;
+        physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+        tokio::time::timeout(Duration::from_secs(12), started)
+            .await
+            .unwrap()
+            .unwrap();
+        let stored = host.runtime.repository.load_messages(source).unwrap();
+        assert_eq!(stored.len(), 1);
+        host.handle_agent_event(AgentEvent::ReasoningDelta {
+            session_id: source,
+            message_id: Uuid::new_v4(),
+            delta: "still thinking".into(),
+        });
+        if mini.is_none() {
+            physical_key(&mut host, KeyCode::Esc, KeyModifiers::NONE).await;
+        } else {
+            physical_key(&mut host, KeyCode::Char('c'), KeyModifiers::CONTROL).await;
+        }
+        assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Cancelled);
+        let _ = unblock.send(());
+        let stopped = display(&mut host, 100, 30);
+        assert!(stopped.contains("Ctrl+X S"), "{stopped}");
+        assert!(host.state.composer.is_empty() && host.state.prompt_rows.is_empty());
+        assert_eq!(
+            host.runtime.repository.load_messages(source).unwrap(),
+            stored
+        );
+        recover_shortcut(&mut host).await;
+        let Overlay::Fork(menu) = &host.state.overlay else {
+            panic!("missing interrupted fork")
+        };
+        assert_eq!(menu.rows.len(), 1);
+        assert_eq!(menu.preview.as_ref().unwrap().before, Some(stored[0].id));
+        physical_key(&mut host, KeyCode::Char('y'), KeyModifiers::CONTROL).await;
+        assert_eq!(host.session_id, source);
+        assert!(display(&mut host, 110, 26).contains("Ctrl+Y fork"));
+        physical_key(&mut host, KeyCode::Char('y'), KeyModifiers::CONTROL).await;
+        assert_ne!(host.session_id, source);
+        assert_eq!(host.state.composer.text(), prompt);
+        assert_eq!(
+            host.runtime.repository.load_messages(source).unwrap(),
+            stored
+        );
+        assert!(host
+            .runtime
+            .repository
+            .load_messages(host.session_id)
+            .unwrap()
+            .is_empty());
+        physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+        assert!(host.active_job.is_none());
+        assert!(display(&mut host, 110, 26).contains("Restored prompt"));
+        repeat(&mut host, KeyCode::Enter);
+        assert_eq!(provider.turn_requests().len(), 1);
+        host_type(&mut host, " revised").await;
+        physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+        assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+        let saved = host
+            .runtime
+            .repository
+            .load_messages(host.session_id)
+            .unwrap();
+        assert_eq!(saved.iter().filter(|row| row.role == Role::User).count(), 1);
+        assert_eq!(
+            host.runtime.repository.load_messages(source).unwrap(),
+            stored
+        );
+        assert_eq!(provider.turn_requests().len(), 2);
+        provider.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn interrupted_prompt_before_save_restores_without_allocating_a_session_or_auto_sending() {
+    // On the single-threaded test runtime neither key yields to the
+    // runner task. Its first poll therefore observes cancellation.
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&fixture).await;
+    let source = host.session_id;
+    let text = "before persistence";
+    host_type(&mut host, text).await;
+    physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+    physical_key(&mut host, KeyCode::Esc, KeyModifiers::NONE).await;
+    assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Cancelled);
+    assert!(host
+        .runtime
+        .repository
+        .load_messages(source)
+        .unwrap()
+        .is_empty());
+    assert!(host.state.composer.is_empty());
+    assert!(display(&mut host, 100, 25).contains("recover the unsent prompt"));
+    host.execute_effect(Effect::ReviewInterruption(source))
+        .await;
+    assert!(host.state.composer.is_empty());
+    recover_shortcut(&mut host).await;
+    assert_eq!(host.state.composer.text(), text);
+    assert_eq!(host.session_id, source);
+    physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+    assert!(display(&mut host, 90, 25).contains("Restored prompt"));
+    repeat(&mut host, KeyCode::Enter);
+    assert!(host.active_job.is_none() && provider.turn_requests().is_empty());
+    assert_eq!(host.session_rows().unwrap().0.len(), 1);
+    assert!(host
+        .runtime
+        .repository
+        .load_messages(source)
+        .unwrap()
+        .is_empty());
+    physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+    assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+    assert_eq!(provider.turn_requests().len(), 1);
+    let saved = host.runtime.repository.load_messages(source).unwrap();
+    assert_eq!(saved.iter().filter(|row| row.role == Role::User).count(), 1);
+    assert_eq!(
+        host.state
+            .transcript
+            .iter()
+            .filter(
+                |row| matches!(row, TranscriptEntry::User { text: submitted } if submitted == text)
+            )
+            .count(),
+        1
+    );
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn interrupted_prompt_never_reopens_private_busy_steered_or_obsolete_work() {
+    for case in [
+        "text",
+        "tool",
+        "arguments",
+        "next draft",
+        "deleted draft",
+        "queue",
+        "steer",
+        "initial",
+        "folded",
+        "lag",
+        "external stop",
+        "stale epoch",
+        "changed history",
+        "changed credentials",
+        "lost owner",
+        "editing after stop",
+        "replaced prompt",
+        "marked paste",
+        "editing during review",
+        "new credentials during review",
+        "new message during review",
+        "dismiss review",
+    ] {
+        let (arrived, started) = tokio::sync::oneshot::channel();
+        let (unblock, hold) = tokio::sync::oneshot::channel();
+        let provider = MockAnthropic::start_with_gate(Vec::new(), Some((arrived, hold))).await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        let session = host.session_id;
+        host.rename_session(session, "Review".into());
+        let text = "sensitive prompt";
+        // No receipt on first launch, and this chord must never type "s".
+        recover_shortcut(&mut host).await;
+        assert!(host.state.composer.is_empty() && host.active_job.is_none());
+        match case {
+            "initial" => host.submit_initial(text).await,
+            _ => {
+                match case {
+                    "folded" => {
+                        host.state.view.fold_prompts = true;
+                        host.state.composer.set_text(&"x".repeat(1030));
+                    }
+                    "marked paste" => {
+                        host.handle_terminal_event(Event::Paste("inserted material ".repeat(128)))
+                            .await;
+                    }
+                    _ => host_type(&mut host, text).await,
+                }
+                physical_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(10), started)
+            .await
+            .unwrap()
+            .unwrap();
+        let message_id = Uuid::new_v4();
+        match case {
+            "text" => host.handle_agent_event(AgentEvent::TextDelta {
+                session_id: session,
+                message_id,
+                delta: "reply".into(),
+            }),
+            "tool" => host.handle_agent_event(AgentEvent::ToolCallStarted {
+                session_id: session,
+                message_id,
+                call_id: "read".into(),
+                name: "read".into(),
+                arguments: serde_json::json!({"path":"main.rs"}),
+            }),
+            "arguments" => host.handle_agent_event(AgentEvent::ToolInputProgress {
+                session_id: session,
+                message_id,
+                pending_calls: 1,
+                argument_bytes: 4,
+            }),
+            "next draft" => host_type(&mut host, "keep me").await,
+            "deleted draft" => {
+                host_type(&mut host, "x").await;
+                host_key_plain(&mut host, KeyCode::Backspace).await;
+            }
+            "queue" => queue_text(&mut host, "keep waiting").await,
+            "steer" => {
+                host_type(&mut host, "steer me").await;
+                recover_shortcut(&mut host).await;
+                assert_eq!(host.state.composer.text(), "steer me");
+                assert!(waiting(&host).is_empty());
+                physical_key(&mut host, KeyCode::Char('s'), KeyModifiers::CONTROL).await;
+            }
+            "lag" => host.missed_events(1),
+            _ => {}
+        }
+        if case == "external stop" {
+            host.runner.cancel();
+        } else {
+            physical_key(&mut host, KeyCode::Esc, KeyModifiers::NONE).await;
+        }
+        assert_eq!(
+            next_turn(&mut host).await.reason,
+            TurnStopReason::Cancelled,
+            "{case}"
+        );
+        let _ = unblock.send(());
+        let reviewing = case.ends_with("review");
+        if reviewing {
+            recover_shortcut(&mut host).await;
+            assert!(display(&mut host, 110, 26).contains("Ctrl+Y fork"));
+        }
+        match case {
+            "stale epoch" => host.state.transcript_epoch += 1,
+            "changed history" | "new message during review" => {
+                host.runtime
+                    .repository
+                    .append_message(&Message::text(
+                        session,
+                        Role::User,
+                        "another window",
+                        opencode_core::now_millis(),
+                    ))
+                    .unwrap();
+            }
+            "changed credentials" | "new credentials during review" => {
+                fixture
+                    .paths
+                    .auth_store()
+                    .save_api_key("anthropic", text)
+                    .unwrap();
+            }
+            "lost owner" => host.state.worker_parent = Some(Uuid::new_v4()),
+            "editing after stop" => host_type(&mut host, "keep me").await,
+            "editing during review" => host.state.composer.set_text("keep this new draft"),
+            "dismiss review" => physical_key(&mut host, KeyCode::Esc, KeyModifiers::NONE).await,
+            "replaced prompt" => {
+                let row = host
+                    .state
+                    .transcript
+                    .iter_mut()
+                    .find(|entry| matches!(entry, TranscriptEntry::User { .. }))
+                    .unwrap();
+                *row = TranscriptEntry::User {
+                    text: "different text".into(),
+                };
+            }
+            _ => {}
+        }
+        let before = host.runtime.repository.load_messages(session).unwrap();
+        let draft = host.state.composer.text();
+        if reviewing && case != "dismiss review" {
+            physical_key(&mut host, KeyCode::Char('y'), KeyModifiers::CONTROL).await;
+            assert!(
+                matches!(&host.state.overlay, Overlay::Fork(menu) if menu.warning.is_some()),
+                "{case}"
+            );
+        } else {
+            recover_shortcut(&mut host).await;
+            assert!(!matches!(host.state.overlay, Overlay::Fork(_)), "{case}");
+        }
+        assert_eq!(host.state.composer.text(), draft, "{case}");
+        assert_eq!(host.session_id, session);
+        assert_eq!(host.session_rows().unwrap().0.len(), 1);
+        assert_eq!(
+            host.runtime.repository.load_messages(session).unwrap(),
+            before
+        );
+        assert_eq!(provider.turn_requests().len(), 1);
+        if case == "queue" {
+            assert_eq!(waiting(&host), ["keep waiting"]);
+        }
+        provider.shutdown();
+    }
+}
+
 #[tokio::test]
 async fn queued_file_skill_collisions_follow_the_row_through_reorder_dispatch_and_recall() {
     let endpoint = MockAnthropic::start().await;

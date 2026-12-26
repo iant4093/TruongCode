@@ -1097,6 +1097,30 @@ async fn run_command(mut args: RunArgs) -> Result<i32, CliError> {
     result
 }
 
+/// Emptiness is distinct from a failed lookup. Only the interactive
+/// non-forking launch may turn either empty state into an unsent draft.
+enum Continuation {
+    Found(SessionRecord),
+    Archived,
+    Empty,
+}
+
+fn latest_continuation(
+    repository: &SqliteRepository,
+    workspace_key: &str,
+) -> Result<Continuation, CliError> {
+    let sessions = repository.list_sessions_for_workspace(workspace_key, None)?;
+    let archives = repository.session_archives()?;
+    let mut missing = Continuation::Empty;
+    for session in sessions.into_iter().filter(|row| row.parent_id.is_none()) {
+        if archives.get(&session.id) != Some(&true) {
+            return Ok(Continuation::Found(session));
+        }
+        missing = Continuation::Archived;
+    }
+    Ok(missing)
+}
+
 /// Resolve `--session` / `--continue` against the workspace's persisted
 /// top-level sessions. `None` means a new session.
 fn resolve_continued_session(
@@ -1129,19 +1153,14 @@ fn resolve_continued_session(
     if resume {
         // Archive status only affects automatic selection. An explicit UUID
         // above can resume an archived conversation without unarchiving it.
-        let sessions = repository.list_sessions_for_workspace(workspace_key, None)?;
-        let archives = repository.session_archives()?;
-        return match sessions
-            .iter()
-            .find(|session| session.parent_id.is_none() && archives.get(&session.id) != Some(&true))
-        {
-            Some(session) => Ok(Some(session.clone())),
-            None if sessions.iter().any(|session| session.parent_id.is_none()) => Err(
+        return match latest_continuation(repository, workspace_key)? {
+            Continuation::Found(session) => Ok(Some(session)),
+            Continuation::Archived => Err(
                 CliError::Message(
                     "no sessions to continue in this workspace. All conversations are archived. Use `opencode-rs sessions --archived --full` to find one and resume it with --session.".into()
                 ),
             ),
-            None => Err(CliError::Message(format!(
+            Continuation::Empty => Err(CliError::Message(format!(
                 "no sessions to continue in this workspace (`{workspace_key}`); run `opencode-rs run \"<prompt>\"` to start a new session"
             ))),
         };

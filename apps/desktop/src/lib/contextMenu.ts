@@ -649,6 +649,11 @@ export function projectMenuSections(options: ProjectMenuOptions): MenuSectionSpe
         label: 'Edit project name…',
         description: 'Choose a display name for this profile',
         enabled: options.canEditName && options.canOpen && path.length > 0,
+      }, {
+        id: 'project-icon',
+        label: 'Choose project icon…',
+        description: 'Use a different icon for this project in this profile',
+        enabled: options.canEditName && options.canOpen && path.length > 0,
       }]),
       ...(options.offerSearch && Number.isSafeInteger(count) && count > 0 ? [{
         id: 'project-read',

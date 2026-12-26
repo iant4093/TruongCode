@@ -3,6 +3,376 @@ use crate::tui::state::TabAction;
 #[path = "tabs_mention.rs"]
 mod mentions;
 
+fn pick_inactive(host: &mut Host, mini: bool) -> Uuid {
+    let id = host.session_id;
+    host.rename_session(id, "Selected tab".into());
+    host.new_session();
+    host.restore_open_tabs();
+    if mini {
+        host.state.mini_replay = Some(10);
+    }
+    host.state.composer.set_text("UNSENT");
+    host.state.composer.move_left();
+    host.state.browse_tabs("Selected".into(), Some(id), false);
+    id
+}
+
+fn tab_screen(host: &mut Host) -> String {
+    fork_picker::draw(host, 106, 28)
+}
+
+async fn picker_key(host: &mut Host, code: KeyCode, modifiers: KeyModifiers) {
+    host.handle_terminal_event(Event::Key(KeyEvent::new(code, modifiers)))
+        .await;
+}
+
+async fn copy_picked(host: &mut Host, key: KeyEvent) -> Option<String> {
+    let mut text = None;
+    host.tab_picker_key(key, false, async |value| {
+        assert!(text.replace(value.to_owned()).is_none());
+        Ok("Copied.")
+    })
+    .await;
+    text
+}
+
+#[tokio::test]
+async fn cancelling_an_older_image_read_cannot_also_authorize_a_picker_action() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    let target = pick_inactive(&mut host, false);
+    host.state.close_overlay();
+    host.start_clipboard(host.session_id, false, |_| std::future::pending());
+    assert!(host.active_clipboard.is_some());
+    host.state
+        .browse_tabs("Selected".into(), Some(target), false);
+    assert!(tab_screen(&mut host).contains("copy ID"));
+    picker_key(&mut host, KeyCode::F(2), KeyModifiers::NONE).await;
+    assert!(host.active_clipboard.is_none());
+    assert!(host.state.tabs.rename.is_none());
+    assert!(host.awaiting_confirmation_frame());
+    assert_eq!(host.state.composer.text(), "UNSENT");
+    tab_screen(&mut host);
+    picker_key(&mut host, KeyCode::F(2), KeyModifiers::NONE).await;
+    assert!(host.state.tabs.rename.is_some());
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn picker_copies_only_the_painted_tab_id_without_switching_or_consuming_input() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&f).await;
+        let target = pick_inactive(&mut host, mini);
+        let here = host.session_id;
+        let before = host.runtime.repository.list_sessions().unwrap();
+        let cursor = host.state.composer.cursor();
+        let copy = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
+        assert!(host.awaiting_confirmation_frame());
+        assert_eq!(copy_picked(&mut host, copy).await, None);
+        let screen = tab_screen(&mut host);
+        assert!(
+            screen.contains("Selected tab") && screen.contains("copy ID"),
+            "{screen}"
+        );
+        assert!(!screen.contains(&target.to_string()));
+        assert_eq!(copy_picked(&mut host, copy).await, Some(target.to_string()));
+        assert_eq!(copy_picked(&mut host, copy).await, None);
+        assert_eq!(host.session_id, here);
+        assert_eq!(host.state.composer.text(), "UNSENT");
+        assert_eq!(host.state.composer.cursor(), cursor);
+        assert!(host.state.overlay.is_none() && host.state.clipboard_barrier);
+        assert_eq!(host.runtime.repository.list_sessions().unwrap(), before);
+        assert!(!tab_screen(&mut host).contains(&target.to_string()));
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn rename_edits_the_inactive_row_only_after_a_fresh_visible_enter() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&f).await;
+        let target = pick_inactive(&mut host, mini);
+        let here = host.session_id;
+        let repo = host.runtime.repository.clone();
+        let active = repo.get_session(here).unwrap().unwrap();
+        let before = repo.get_session(target).unwrap().unwrap();
+        let cursor = host.state.composer.cursor();
+        picker_key(&mut host, KeyCode::F(2), KeyModifiers::NONE).await;
+        assert!(host.state.tabs.rename.is_none());
+        let screen = tab_screen(&mut host);
+        assert!(
+            screen.contains("F2") && screen.contains("rename"),
+            "{screen}"
+        );
+        picker_key(&mut host, KeyCode::F(2), KeyModifiers::NONE).await;
+        assert!(host.state.tabs.rename.is_some() && host.awaiting_confirmation_frame());
+        assert!(tab_screen(&mut host).contains("Rename › Selected tab"));
+        picker_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+        tab_screen(&mut host);
+        picker_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+        assert!(tab_screen(&mut host).contains("Session title cannot be empty"));
+        for ch in " Revised name  ".chars() {
+            picker_key(&mut host, KeyCode::Char(ch), KeyModifiers::NONE).await;
+        }
+        picker_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+        assert_eq!(repo.get_session(target).unwrap().unwrap(), before);
+        assert!(tab_screen(&mut host).contains("Revised name"));
+        picker_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+        assert_eq!(
+            repo.get_session(target).unwrap().unwrap().title,
+            "Revised name"
+        );
+        assert_eq!(host.state.tabs.find(target).unwrap().title, "Revised name");
+        assert_eq!(repo.get_session(here).unwrap().unwrap(), active);
+        assert_eq!(host.session_id, here);
+        assert_eq!(host.state.composer.text(), "UNSENT");
+        assert_eq!(host.state.composer.cursor(), cursor);
+        assert!(host.state.overlay.is_none() && host.state.clipboard_barrier);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn current_tab_actions_keep_the_live_title_and_support_ordinary_technical_names() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let mut host = test_host(&f).await;
+    host.restore_open_tabs();
+    let id = host.session_id;
+    host.rename_session(id, "Review token handling".into());
+    host.state.composer.set_text("active chat draft");
+    host.state.browse_tabs(String::new(), Some(id), false);
+    assert!(tab_screen(&mut host).contains("Review token handling"));
+    picker_key(&mut host, KeyCode::F(2), KeyModifiers::NONE).await;
+    assert!(host.state.tabs.rename.is_some());
+    picker_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await;
+    host_type(&mut host, "更新 cookie handling").await;
+    tab_screen(&mut host);
+    picker_key(&mut host, KeyCode::Enter, KeyModifiers::NONE).await;
+    assert_eq!(host.state.session_title, "更新 cookie handling");
+    assert_eq!(
+        host.runtime
+            .repository
+            .get_session(id)
+            .unwrap()
+            .unwrap()
+            .title,
+        host.state.session_title
+    );
+    tab_screen(&mut host);
+    host.state.browse_tabs(String::new(), Some(id), false);
+    tab_screen(&mut host);
+    let key = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
+    assert_eq!(copy_picked(&mut host, key).await, Some(id.to_string()));
+    assert_eq!(host.session_id, id);
+    assert_eq!(host.state.composer.text(), "active chat draft");
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn stale_clipped_or_unreviewed_picker_rows_never_copy_or_rename() {
+    use crossterm::event::KeyEventKind;
+    let provider = MockAnthropic::start().await;
+    for rename in [false, true] {
+        for reason in [
+            "focus",
+            "resize",
+            "tiny",
+            "ownership",
+            "permissions",
+            "profile",
+            "worker",
+            "closed",
+            "model",
+            "agent",
+            "order",
+            "filter",
+            "selection",
+            "epoch",
+            "archive",
+            "archive-active",
+            "move",
+            "title",
+            "busy",
+            "repeat",
+            "modified",
+            "secret",
+            "paste",
+            "modal",
+            "another-workspace",
+        ] {
+            let f = TuiFixture::new(&provider.base_url);
+            let mut host = test_host(&f).await;
+            let id = pick_inactive(&mut host, false);
+            let current = host.session_id;
+            let repo = host.runtime.repository.clone();
+            tab_screen(&mut host);
+            if rename {
+                picker_key(&mut host, KeyCode::F(2), KeyModifiers::NONE).await;
+                picker_key(&mut host, KeyCode::Char('x'), KeyModifiers::NONE).await;
+                assert!(tab_screen(&mut host).contains("Selected tabx"));
+            }
+            let mut key = if rename {
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+            } else {
+                KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL)
+            };
+            match reason {
+                "focus" => {
+                    host.handle_terminal_event(Event::FocusLost).await;
+                }
+                "resize" => {
+                    host.handle_terminal_event(Event::Resize(94, 22)).await;
+                }
+                "tiny" => {
+                    fork_picker::draw(&mut host, 34, 7);
+                }
+                "ownership" => host.state.session_id = Some(Uuid::new_v4()),
+                "permissions" => {
+                    f.write_global_config("[permissions.read]\n'history://search'='deny'\n")
+                }
+                "profile" => host.runtime.loaded.paths.data_dir = f.workspace.clone(),
+                "worker" => host.state.tabs.open[0].parent = Some(current),
+                "model" => host.state.model_id = "other".into(),
+                "agent" => host.state.active_agent = Some("other".into()),
+                "order" => host.state.tabs.open.swap(0, 1),
+                "filter" => {
+                    if let Overlay::Tabs { query, .. } = &mut host.state.overlay {
+                        query.clear();
+                    }
+                }
+                "closed" => {
+                    if let Overlay::Tabs { closed, .. } = &mut host.state.overlay {
+                        *closed = true;
+                    }
+                }
+                "selection" => {
+                    if let Overlay::Tabs { matches, .. } = &mut host.state.overlay {
+                        matches[0] = current;
+                    }
+                }
+                "epoch" => host.state.transcript_epoch += 1,
+                "archive" => repo.set_session_archived(id, true).unwrap(),
+                "archive-active" => repo.set_session_archived(current, true).unwrap(),
+                "move" => {
+                    repo.move_session_to_workspace(id, "elsewhere").unwrap();
+                }
+                "title" => {
+                    repo.update_session_title(id, "Another window").unwrap();
+                }
+                "busy" => host.state.busy = true,
+                "repeat" => key.kind = KeyEventKind::Repeat,
+                "modified" => key.modifiers |= KeyModifiers::ALT,
+                "secret" => host.state.tabs.redact_titles(|_| false),
+                "paste" => {
+                    host.handle_terminal_event(Event::Paste("do not apply".into()))
+                        .await;
+                }
+                "modal" => host.state.open_help(),
+                "another-workspace" => host.state.workspace_root.push("elsewhere"),
+                _ => unreachable!(),
+            }
+            let before = repo.list_sessions().unwrap();
+            assert!(copy_picked(&mut host, key).await.is_none(), "{reason}");
+            assert_eq!(repo.list_sessions().unwrap(), before, "{reason} {rename}");
+            assert_eq!(host.session_id, current, "{reason}");
+            assert_eq!(host.state.composer.text(), "UNSENT", "{reason}");
+        }
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn tab_rename_cancel_unchanged_and_protected_values_never_commit() {
+    let provider = MockAnthropic::start().await;
+    for reason in [
+        "escape",
+        "same",
+        "empty",
+        "sensitive",
+        "too-long",
+        "paste",
+        "invalid-key",
+        "clipboard-error",
+    ] {
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&f).await;
+        let id = pick_inactive(&mut host, false);
+        let repo = host.runtime.repository.clone();
+        let before = repo.list_sessions().unwrap();
+        tab_screen(&mut host);
+        if reason == "clipboard-error" {
+            let mut count = 0;
+            host.tab_picker_key(
+                KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+                false,
+                async |text| {
+                    assert_eq!(text, id.to_string());
+                    count += 1;
+                    Err(std::io::Error::other("private failure"))
+                },
+            )
+            .await;
+            assert_eq!(count, 1);
+            let screen = tab_screen(&mut host);
+            assert!(
+                screen.contains("Clipboard unavailable") && !screen.contains("private failure")
+            );
+        } else {
+            picker_key(&mut host, KeyCode::F(2), KeyModifiers::NONE).await;
+            host.state
+                .handle_mouse(crossterm::event::MouseEventKind::ScrollUp);
+            match reason {
+                "escape" => picker_key(&mut host, KeyCode::Char('!'), KeyModifiers::NONE).await,
+                "empty" => picker_key(&mut host, KeyCode::Char('u'), KeyModifiers::CONTROL).await,
+                "sensitive" => host_type(&mut host, " tui-test-key").await,
+                "too-long" => host_type(&mut host, &"x".repeat(121)).await,
+                "invalid-key" => {
+                    picker_key(&mut host, KeyCode::Char('\u{202e}'), KeyModifiers::NONE).await
+                }
+                "paste" => {
+                    host.handle_terminal_event(Event::Paste("NEW TITLE".into()))
+                        .await;
+                }
+                _ => {}
+            }
+            let screen = tab_screen(&mut host);
+            assert!(
+                !screen.contains('\u{202e}')
+                    && !screen.contains("NEW TITLE")
+                    && !screen.contains("tui-test-key")
+            );
+            let key = if reason == "escape" {
+                KeyCode::Esc
+            } else {
+                KeyCode::Enter
+            };
+            picker_key(&mut host, key, KeyModifiers::NONE).await;
+            if matches!(reason, "same" | "escape" | "invalid-key") {
+                assert!(host.state.tabs.rename.is_none());
+                assert!(
+                    matches!(&host.state.overlay,Overlay::Tabs{selected,matches,query,..}
+                    if matches.get(*selected)==Some(&id) && query=="Selected")
+                );
+            }
+        }
+        assert_eq!(repo.list_sessions().unwrap(), before, "{reason}");
+        assert_eq!(host.state.composer.text(), "UNSENT", "{reason}");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
 #[tokio::test]
 async fn tabs_restore_unsent_text_cursor_file_snapshots_and_per_chat_history() {
     let provider = MockAnthropic::start().await;

@@ -8,6 +8,7 @@ import { hideContextMenu } from '../components/ContextMenu';
 import { SearchView } from '../components/SearchView';
 import { loadPreferences, PREFS_STORAGE_KEY } from '../lib/preferences';
 import { saveDrafts, loadDrafts } from '../lib/drafts';
+import { loadProjectIcons, PROJECT_ICONS_KEY, saveProjectIcon } from '../lib/projectIcons';
 import { loadProjectNames, PROJECT_NAMES_KEY, saveProjectName } from '../lib/projectNames';
 import { SESSION_STATE_STORAGE_KEY } from '../lib/sessionState';
 import { saveQueueStore, loadQueueStore } from '../lib/followups';
@@ -17,7 +18,13 @@ import { MESSAGE_ID, NOW, session, snapshot, userMessage } from './fixtures';
 const invoke = vi.hoisted(() => vi.fn());
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
 vi.mock('@tauri-apps/api/app', () => ({ getVersion: async () => '1.0.0' }));
-vi.mock('@tauri-apps/api/event', () => ({ listen: async () => () => {} }));
+const events = vi.hoisted(() => ({ agent: undefined as ((event: { payload: unknown }) => void) | undefined }));
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: async (name: string, receive: typeof events.agent) => {
+    if (name === 'agent-event') events.agent = receive;
+    return () => { if (name === 'agent-event' && events.agent === receive) events.agent = undefined; };
+  },
+}));
 vi.mock('../components/TerminalPanel', () => ({ TerminalPanel: () => null }));
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -728,6 +735,142 @@ describe('local project names on verified project rows', () => {
     expect(document.activeElement).toBe(editor());
     expect(document.querySelector('#project-name-path')?.textContent).toBe(path);
   };
+
+  const changeIcon = '[data-menu-item="project-icon"]';
+  const selectedIcon = () => document.querySelector<HTMLButtonElement>('.project-icon-options [aria-checked="true"]')!;
+  const editIcon = async (path: string) => {
+    const button = row(path);
+    button.focus();
+    await key(button, 'F10', { shiftKey: true });
+    await click(changeIcon);
+    expect(document.activeElement).toBe(selectedIcon());
+    expect(document.querySelector('#project-name-path')?.textContent).toBe(path);
+  };
+
+  it('previews and changes only the selected icon, traps keyboard focus and resets in Settings', async () => {
+    saveProjectName(other, undefined, 'Keep this label');
+    saveProjectIcon(here, undefined, 'book');
+    await home();
+    await editIcon(other);
+    expect(selectedIcon().getAttribute('aria-label')).toBe('Folder (default)');
+    expect(document.querySelector<HTMLButtonElement>(save)?.disabled).toBe(true);
+    expect(document.querySelectorAll('.project-icon-options [role=radio]')).toHaveLength(15);
+    const calls = invoke.mock.calls.length;
+    await key(selectedIcon(), 'ArrowLeft', {});
+    expect(selectedIcon().title).toBe('Experiment');
+    await key(selectedIcon(), 'Home', {});
+    await key(selectedIcon(), 'ArrowDown', {});
+    expect(selectedIcon().title).toBe('Package');
+    await key(selectedIcon(), 'ArrowUp', {});
+    await key(selectedIcon(), 'ArrowRight', {});
+    expect(selectedIcon().title).toBe('Project pattern');
+    expect(document.activeElement).toBe(selectedIcon());
+    expect(document.querySelectorAll('.project-icon-options [tabindex="0"]')).toHaveLength(1);
+    await key(selectedIcon(), 'Tab', { shiftKey: true });
+    expect(document.activeElement).toBe(document.querySelector(save));
+    await key(document.activeElement!, 'Tab', {});
+    expect(document.activeElement).toBe(selectedIcon());
+    expect(loadProjectIcons().has(other)).toBe(false);
+    await click(save);
+    expect(invoke.mock.calls).toHaveLength(calls);
+    expect([...loadProjectIcons()]).toEqual([[here, 'book'], [other, 'mosaic']]);
+    expect(row(here).querySelector('[data-project-icon=book]')).not.toBeNull();
+    expect(row(other).querySelector('[data-project-icon=mosaic] path')).not.toBeNull();
+    expect(row(other).textContent).toContain('Keep this label');
+
+    await key(window, ',', { ctrlKey: true, code: 'Comma' });
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await click('#settings-tab-projects');
+    const settingsRow = '.settings-project-row[data-project-path="' + other + '"]';
+    expect(document.querySelector(settingsRow + ' [data-project-icon=mosaic]')).not.toBeNull();
+    await click('.settings-project-actions[data-project-path="' + other + '"]');
+    await click(changeIcon);
+    expect(selectedIcon().title).toBe('Project pattern');
+    await click('.project-icon-options [aria-label="Folder (default)"]');
+    await click(save);
+    expect(document.querySelector(settingsRow + ' [data-project-icon]')).toBeNull();
+    expect([...loadProjectIcons()]).toEqual([[here, 'book']]);
+    expect(loadProjectNames().get(other)).toBe('Keep this label');
+  });
+
+  const interrupt = async (id: string) => {
+    const request = { id, action: 'read', target: 'src/file.rs', session_id: a!.id };
+    await act(async () => events.agent?.({ payload: { type: 'permission_requested', request } }));
+    expect(document.querySelector('.project-name-dialog')).toBeNull();
+    expect(document.querySelector('.home-project-row')).toBeNull();
+    await act(async () => events.agent?.({
+      payload: { type: 'permission_resolved', request_id: id, decision: 'deny' },
+    }));
+    expect(document.querySelector('.project-name-dialog')).toBeNull();
+    await key(window, 'b', { ctrlKey: true });
+  };
+
+  it('restores an interrupted selection or name only on explicit reopen and drops it on cancel', async () => {
+    saveProjectIcon(other, undefined, 'terminal');
+    await home();
+    await editIcon(other);
+    await key(selectedIcon(), 'Home', {});
+    await interrupt('icon');
+    expect(loadProjectIcons().get(other)).toBe('terminal');
+    await editIcon(other);
+    expect(selectedIcon().title).toBe('Folder (default)');
+    expect(document.querySelector('#project-name-info')?.textContent).toContain('Unsaved choice restored');
+    await key(selectedIcon(), 'Escape', {});
+    await editIcon(other);
+    expect(selectedIcon().title).toBe('Terminal');
+    await key(selectedIcon(), 'Escape', {});
+
+    await edit(other);
+    await type(editor(), 'Not yet saved');
+    await interrupt('name');
+    expect(loadProjectNames().size).toBe(0);
+    await edit(other);
+    expect(editor().value).toBe('Not yet saved');
+    await click(save);
+    expect(loadProjectNames().get(other)).toBe('Not yet saved');
+    expect(loadProjectIcons().get(other)).toBe('terminal');
+  });
+
+  it('does not restore an interrupted draft on a different project or after an external change', async () => {
+    await home();
+    await edit(other);
+    await type(editor(), 'Only the other project');
+    await interrupt('name-other');
+    await edit(here);
+    expect(editor().value).toBe('app');
+    await key(editor(), 'Escape', {});
+    await editIcon(other);
+    await click('.project-icon-options [aria-label=Music]');
+    await interrupt('icon-other');
+    saveProjectIcon(other, undefined, 'game');
+    await act(async () => { window.dispatchEvent(new StorageEvent('storage', { key: PROJECT_ICONS_KEY })); });
+    await editIcon(other);
+    expect(selectedIcon().title).toBe('Game');
+    expect(document.querySelector('#project-name-info')?.textContent).not.toContain('restored');
+  });
+
+  it('retains another window’s icon change, refuses a retargeted anchor and cancels cleanly', async () => {
+    await home();
+    await editIcon(other);
+    await click('.project-icon-options [aria-label=Terminal]');
+    saveProjectIcon(other, undefined, 'phone');
+    await act(async () => { window.dispatchEvent(new StorageEvent('storage', { key: PROJECT_ICONS_KEY })); });
+    await click(save);
+    expect(document.querySelector('#project-name-error')?.textContent).toContain('project changed');
+    expect(selectedIcon().title).toBe('Terminal');
+    await key(selectedIcon(), 'Escape', {});
+    expect(selectedIcon()).toBeNull();
+    expect(row(other).querySelector('[data-project-icon=phone]')).not.toBeNull();
+    await editIcon(other);
+    const original = row(other);
+    original.dataset.projectPath = here;
+    await click('.project-icon-options [aria-label=Database]');
+    await click(save);
+    expect(document.querySelector('#project-name-error')?.textContent).toContain('project changed');
+    expect([...loadProjectIcons()]).toEqual([[other, 'phone']]);
+    await key(selectedIcon(), 'Escape', {});
+    expect(selectedIcon()).toBeNull();
+  });
 
   it('edits the exact foreign folder from Home, retaining query, draft, active tab and search routing', async () => {
     const drafts = { ['session:' + a!.id]: 'Stay here' };

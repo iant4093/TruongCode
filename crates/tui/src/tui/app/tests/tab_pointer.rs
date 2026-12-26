@@ -2,7 +2,7 @@ use super::live_turns::new_tab;
 use super::*;
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use MouseButton::{Left, Middle, Right};
-use MouseEventKind::{Down, Drag, Up};
+use MouseEventKind::{Down, Drag, Moved, Up};
 
 const W: u16 = 104;
 const H: u16 = 20;
@@ -411,6 +411,240 @@ async fn vertical(f: &TuiFixture) -> (Host, [Uuid; 3]) {
     host.state.view.vertical_tabs = true;
     host.state.view.save(&f.paths.data_dir, None).unwrap();
     (host, ids)
+}
+
+const LONG: &str = "Review Unicode additions and integration tests for the final draft";
+
+// A background rename updates the model without a foreground rename
+// success notice (which would independently display the entire title).
+fn changed_title(host: &mut Host, id: Uuid, title: &str) {
+    let row = host
+        .runtime
+        .repository
+        .update_session_title(id, title)
+        .unwrap();
+    host.state.tabs.rename(&row);
+}
+
+async fn clipped(f: &TuiFixture) -> (Host, [Uuid; 3]) {
+    let (mut host, ids) = three(f).await;
+    host.restore_open_tabs();
+    changed_title(&mut host, ids[0], LONG);
+    (host, ids)
+}
+
+#[tokio::test]
+async fn clipped_titles_use_only_left_status_cells_and_settle_once_per_hover() {
+    let provider = MockAnthropic::start().await;
+    for vertical in [false, true] {
+        let f = TuiFixture::new(&provider.base_url);
+        let (mut host, ids) = clipped(&f).await;
+        host.state.view.vertical_tabs = vertical;
+        host.state.auto_approve = true;
+        let y = if vertical { 2 } else { 1 };
+        let cursor = host.state.composer.cursor();
+        let before = lines(&mut host, W, H);
+        assert!(before[y].contains("Review") && before[y].contains('…'));
+        assert!(!before.join("\n").contains("final draft"));
+        assert!(!send(&mut host, Moved, 7, y as u16, KeyModifiers::NONE).await);
+        let deadline = host.state.tab_pointer.hover_deadline().unwrap();
+        for i in 0..64 {
+            assert!(!send(&mut host, Moved, 7 + i % 3, y as u16, KeyModifiers::NONE).await);
+            assert_eq!(host.state.tab_pointer.hover_deadline(), Some(deadline));
+        }
+        assert_eq!(lines(&mut host, W, H), before);
+        assert!(host.finish_tab_hover((W, H).into()));
+        let preview = lines(&mut host, W, H);
+        assert!(
+            preview[0].contains("Tab 1") && preview[0].contains(LONG),
+            "{}",
+            preview[0]
+        );
+        assert!(preview[0].contains("AUTO"));
+        assert_eq!(preview[1..], before[1..]);
+        assert!(!format!("{:?}", host.state.tab_pointer).contains("Review"));
+        assert!(!send(&mut host, Moved, 10, y as u16, KeyModifiers::NONE).await);
+        assert!(host.state.tab_pointer.hover_deadline().is_none());
+        assert!(send(&mut host, Moved, 5, 0, KeyModifiers::NONE).await);
+        assert_eq!(lines(&mut host, W, H), before);
+        let (x, y) = if vertical { (6, 3) } else { (37, 1) };
+        assert!(!send(&mut host, Moved, x, y, KeyModifiers::NONE).await);
+        assert!(host.state.tab_pointer.hover_deadline().is_none());
+        assert_eq!(host.session_id, ids[2]);
+        assert_eq!(order(&host), ids);
+        assert_eq!(host.state.composer.cursor(), cursor);
+        assert_eq!(host.state.composer.text(), "private gamma");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn title_preview_requires_the_same_visible_authorized_current_row() {
+    let provider = MockAnthropic::start().await;
+    for case in [
+        "focus",
+        "resize",
+        "geometry",
+        "order",
+        "owner",
+        "workspace",
+        "profile",
+        "hidden",
+        "worker",
+        "redacted",
+        "credential",
+        "archived",
+        "archived-active",
+        "moved",
+        "renamed",
+        "policy",
+        "policy-changed",
+        "modal",
+        "mini",
+        "mouse-off",
+        "modified",
+    ] {
+        let f = TuiFixture::new(&provider.base_url);
+        if case == "policy" {
+            f.write_global_config("[permissions.read]\n'history://search'='deny'\n");
+        }
+        let (mut host, [id, _, active]) = clipped(&f).await;
+        if case == "credential" {
+            changed_title(&mut host, id, &format!("{LONG} tui-test-key"));
+        }
+        let frame = row(&mut host, W, H);
+        let col = x(&frame, "Review");
+        let modifiers = if case == "modified" {
+            KeyModifiers::SHIFT
+        } else {
+            KeyModifiers::NONE
+        };
+        assert!(!send(&mut host, Moved, col, 1, modifiers).await);
+        let repo = host.runtime.repository.clone();
+        match case {
+            "focus" => {
+                host.handle_terminal_event(Event::FocusLost).await;
+            }
+            "resize" => {
+                host.handle_terminal_event(Event::Resize(90, 15)).await;
+            }
+            "geometry" => {
+                assert!(host.finish_tab_hover((W - 1, H).into()));
+            }
+            "order" => host.state.tabs.open.swap(0, 1),
+            "owner" => host.state.session_id = Some(Uuid::new_v4()),
+            "workspace" => host.state.workspace_root.push("elsewhere"),
+            "profile" => host.runtime.loaded.paths.data_dir = f.workspace.clone(),
+            "hidden" => host
+                .state
+                .change_view(crate::tui::display::Setting::Tabs, true),
+            "worker" => host.state.tabs.open[0].parent = Some(active),
+            "redacted" => host.state.tabs.redact_titles(|_| false),
+            "archived" => repo.set_session_archived(id, true).unwrap(),
+            "archived-active" => repo.set_session_archived(active, true).unwrap(),
+            "moved" => {
+                repo.move_session_to_workspace(id, "elsewhere").unwrap();
+            }
+            "renamed" => {
+                repo.update_session_title(id, "replacement").unwrap();
+            }
+            "policy-changed" => {
+                f.write_global_config("[permissions.read]\n'history://search'='deny'\n")
+            }
+            "modal" => host.state.open_help(),
+            "mini" => host.state.mini_replay = Some(0),
+            "mouse-off" => host.state.view.mouse_capture = false,
+            _ => {}
+        }
+        assert!(!host.finish_tab_hover((W, H).into()), "{case}");
+        let view = lines(&mut host, W, H).join("\n");
+        assert!(
+            !view.contains("final draft") && !view.contains("tui-test-key"),
+            "{case}"
+        );
+        assert!(host.state.tab_pointer.hover_deadline().is_none());
+        assert_eq!(host.session_id, active);
+        assert_eq!(host.state.composer.text(), "private gamma");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn preview_never_reveals_mini_or_compact_titles_and_does_not_capture_drags() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let (mut host, [a, b, c]) = clipped(&f).await;
+    host.state.view.vertical_tabs = true;
+    host.state.view.tab_width = 5;
+    for mini in [Some(0), None] {
+        host.state.mini_replay = mini;
+        let screen = lines(&mut host, W, H).join("\n");
+        assert!(!screen.contains("Review Unicode"));
+        send(&mut host, Moved, 2, 2, KeyModifiers::NONE).await;
+        assert!(host.state.tab_pointer.hover_deadline().is_none());
+    }
+    host.state.view.vertical_tabs = false;
+    let frame = row(&mut host, W, H);
+    let source = x(&frame, "Review");
+    let destination = x(&frame, "Gamma");
+    assert!(!at(&mut host, Moved, source).await);
+    assert!(host.finish_tab_hover((W, H).into()));
+    assert!(lines(&mut host, W, H)[0].contains(LONG));
+    assert!(at(&mut host, Down(Left), source).await);
+    assert!(at(&mut host, Drag(Left), destination).await);
+    assert!(!lines(&mut host, W, H)[0].contains(LONG));
+    assert!(host.state.tab_pointer.hover_deadline().is_none());
+    assert!(at(&mut host, Up(Left), destination).await);
+    assert_eq!(order(&host), [b, c, a]);
+    assert_eq!(host.state.composer.text(), "private gamma");
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn visible_preview_sanitizes_unicode_then_clears_on_reflow_overlay_or_input() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let (mut host, [id, _, _]) = clipped(&f).await;
+    changed_title(
+        &mut host,
+        id,
+        &format!("Review \u{202e}\x1b[2J{} FINISH", "旅".repeat(80)),
+    );
+    for reason in ["resize", "focus", "modal", "key"] {
+        let frame = row(&mut host, W, H);
+        let start = x(&frame, "Review");
+        assert!(!at(&mut host, Moved, start).await);
+        assert!(host.finish_tab_hover((W, H).into()));
+        let status = &lines(&mut host, W, H)[0];
+        assert!(
+            status.contains("Review") && status.contains("…") && status.contains("FINISH"),
+            "{status}"
+        );
+        assert!(!status.contains(['\u{202e}', '\x1b']));
+        let mut width = W;
+        match reason {
+            "resize" => width -= 3,
+            "focus" => {
+                host.handle_terminal_event(Event::FocusLost).await;
+            }
+            "modal" => host.state.open_help(),
+            _ => host_key_plain(&mut host, KeyCode::Char('!')).await,
+        }
+        assert!(
+            !lines(&mut host, width, H)[0].contains("FINISH"),
+            "{reason}"
+        );
+        if reason == "modal" {
+            host_key_plain(&mut host, KeyCode::Esc).await;
+        }
+        assert!(!lines(&mut host, W, H)[0].contains("FINISH"), "{reason}");
+    }
+    assert_eq!(host.state.composer.text(), "private gamma!");
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
 }
 
 #[tokio::test]

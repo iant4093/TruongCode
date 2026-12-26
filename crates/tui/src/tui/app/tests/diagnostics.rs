@@ -39,6 +39,282 @@ fn resize(host: &mut Host, width: u16, height: u16) {
         .unwrap();
 }
 
+fn start_change(host: &mut Host, owner: Uuid, call: &str, name: &str, file: &str) {
+    host.state.busy = true;
+    host.state.turn_finished_seen = false;
+    host.handle_agent_event(AgentEvent::ToolCallStarted {
+        session_id: host.session_id,
+        message_id: owner,
+        call_id: call.into(),
+        name: name.into(),
+        arguments: serde_json::json!({"path":file}),
+    });
+}
+
+fn finish_change(host: &mut Host, owner: Uuid, call: &str, name: &str, file: &str) {
+    host.handle_agent_event(AgentEvent::ToolCallCompleted {
+        session_id: host.session_id,
+        message_id: owner,
+        call_id: call.into(),
+        name: name.into(),
+        output: "done".into(),
+        is_error: false,
+        truncated: false,
+        diff: Some(format!("--- a/{file}\n+++ b/{file}\n@@ -1 +1 @@\n-x\n+y\n")),
+        images: Vec::new(),
+    });
+}
+
+#[tokio::test]
+async fn live_file_errors_show_three_clean_locations_and_keep_the_full_report_in_both_layouts() {
+    let endpoint = MockAnthropic::start().await;
+    for (name, mini) in [("write", None), ("edit", Some(2))] {
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        let mut host = test_host(&fixture).await;
+        host.state.mini_replay = mini;
+        if mini.is_some() {
+            host.state.view.colors = crate::tui::theme::ColorMode::Never;
+            assert!(host.state.monochrome());
+        }
+        let file = "src/main.rs";
+        let owner = Uuid::new_v4();
+        start_change(&mut host, owner, "call", name, file);
+        notify(
+            &mut host,
+            file,
+            vec![
+                issue(file, 8, Severity::Warning, "warning only"),
+                issue(file, 3, Severity::Error, "third issue"),
+                issue(
+                    file,
+                    1,
+                    Severity::Error,
+                    "First 界\u{1b}[2J in /private/do-not-show",
+                ),
+                issue(file, 2, Severity::Error, "second issue"),
+                issue(file, 4, Severity::Error, "fourth issue"),
+                issue("src/other.rs", 1, Severity::Error, "another file"),
+            ],
+        );
+        assert!(!rendered_screen(&host.state).contains("second issue"));
+        finish_change(&mut host, owner, "call", name, file);
+        let text = fork_picker::draw(&mut host, 110, 30);
+        assert!(text.contains("Error [1:3] First 界"), "{text}");
+        assert!(
+            text.contains("Error [2:3] second issue") && text.contains("Error [3:3] third issue"),
+            "{text}"
+        );
+        for absent in [
+            "do-not-show",
+            "warning only",
+            "fourth issue",
+            "another file",
+            "\u{1b}",
+        ] {
+            assert!(!text.contains(absent), "{text}");
+        }
+        let narrow = fork_picker::draw(&mut host, 32, 24);
+        assert!(narrow.contains("[1:3]"), "{narrow}");
+        assert!(host.state.toggle_latest_tool());
+        assert!(!rendered_screen(&host.state).contains("second issue"));
+        assert!(host.state.toggle_latest_tool());
+        host.state.view.hide_tool_details = true;
+        assert!(!rendered_screen(&host.state).contains("second issue"));
+        host.state.view.hide_tool_details = false;
+        if mini.is_some() {
+            host.state.mini_quiet = true;
+            assert!(!rendered_screen(&host.state).contains("second issue"));
+            host.state.mini_quiet = false;
+        }
+        host.state.open_diagnostics("", false);
+        assert_eq!(viewer(&host).matches.len(), 5);
+        assert!(rendered_screen(&host.state).contains("fourth issue"));
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        notify(&mut host, file, Vec::new());
+        assert!(!rendered_screen(&host.state).contains("second issue"));
+    }
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn live_file_errors_require_fresh_unique_calls_session_and_exact_destination() {
+    let endpoint = MockAnthropic::start().await;
+    let file = "src/main.rs";
+    let other = "elsewhere/main.rs";
+    for case in [
+        "stale",
+        "duplicate",
+        "same file read",
+        "multi file patch",
+        "wrong path",
+        "changed destination",
+        "owner",
+        "other session",
+        "late",
+        "cancelled",
+        "cancel after diagnostics",
+        "turn ended",
+        "secret",
+        "normalized secret",
+        "hidden",
+        "reused id",
+        "worker",
+        "wrong workspace",
+    ] {
+        let fixture = TuiFixture::new(&endpoint.base_url);
+        let mut host = test_host(&fixture).await;
+        let owner = Uuid::new_v4();
+        let message = "do not project";
+        let raw = if case == "normalized secret" {
+            "do   not project"
+        } else {
+            message
+        };
+        let row = issue(file, 3, Severity::Error, raw);
+        match case {
+            "secret" | "normalized secret" => {
+                fixture
+                    .paths
+                    .auth_store()
+                    .save_api_key("anthropic", message)
+                    .unwrap();
+            }
+            "hidden" => host.state.view.hide_tool_details = true,
+            "worker" => host.state.worker_parent = Some(Uuid::new_v4()),
+            "stale" => notify(&mut host, file, vec![row.clone()]),
+            _ => {}
+        }
+        start_change(&mut host, owner, "one", "write", file);
+        host.state.view.hide_tool_details = false;
+        match case {
+            "duplicate" => start_change(&mut host, owner, "two", "edit", "./src/main.rs"),
+            "same file read" => start_change(&mut host, owner, "two", "read", file),
+            "multi file patch" => start_change(&mut host, owner, "two", "apply_patch", other),
+            "reused id" => start_change(&mut host, owner, "one", "edit", other),
+            "cancelled" => host.state.cancelling = true,
+            _ => {}
+        }
+        match case {
+            "stale" | "late" => {}
+            "other session" => host.handle_agent_event(AgentEvent::DiagnosticsUpdated {
+                session_id: Uuid::new_v4(),
+                path: file.into(),
+                diagnostics: vec![row.clone()],
+            }),
+            "wrong path" => notify(
+                &mut host,
+                other,
+                vec![issue(other, 3, Severity::Error, message)],
+            ),
+            _ => notify(&mut host, file, vec![row.clone()]),
+        }
+        if case == "cancel after diagnostics" {
+            host.state.cancelling = true;
+        }
+        if case == "turn ended" {
+            host.handle_agent_event(AgentEvent::TurnFinished {
+                session_id: host.session_id,
+                reason: TurnStopReason::Cancelled,
+                steps: 1,
+            });
+            host.state.busy = true;
+        }
+        let finished = if case == "owner" {
+            Uuid::new_v4()
+        } else {
+            owner
+        };
+        let target = if case == "changed destination" {
+            other
+        } else {
+            file
+        };
+        finish_change(&mut host, finished, "one", "write", target);
+        if case == "late" {
+            notify(&mut host, file, vec![row]);
+        }
+        if case == "wrong workspace" {
+            host.state.workspace_root.push("moved");
+        }
+        let shown = fork_picker::draw(&mut host, 128, 32);
+        assert!(!shown.contains(message), "{case} leaked on {shown}");
+        assert!(!format!("{:?}", host.state.problems).contains(message));
+    }
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn a_label_showing_only_the_size_never_approves_the_file_of_the_same_name() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    let owner = Uuid::new_v4();
+    let file = "1024 B";
+    fixture
+        .paths
+        .auth_store()
+        .save_api_key("anthropic", file)
+        .unwrap();
+    host.state.busy = true;
+    host.state.turn_finished_seen = false;
+    host.handle_agent_event(AgentEvent::ToolCallStarted {
+        session_id: host.session_id,
+        message_id: owner,
+        call_id: "same".into(),
+        name: "write".into(),
+        arguments: serde_json::json!({"path":file,"content":"x".repeat(1024)}),
+    });
+    assert_eq!(host.state.tool_card(0).unwrap().arguments_summary(), file);
+    notify(
+        &mut host,
+        file,
+        vec![issue(file, 4, Severity::Error, "private issue")],
+    );
+    finish_change(&mut host, owner, "same", "write", file);
+    assert!(!rendered_screen(&host.state).contains("private issue"));
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn current_file_errors_keep_parallel_files_distinct_and_drop_old_placements_on_new_writes() {
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let mut host = test_host(&fixture).await;
+    let owner = Uuid::new_v4();
+    let first = "src/lib.rs";
+    let second = "tests/lib.rs";
+    start_change(&mut host, owner, "one", "write", first);
+    start_change(&mut host, owner, "two", "edit", second);
+    notify(
+        &mut host,
+        second,
+        vec![issue(second, 8, Severity::Error, "later test")],
+    );
+    notify(
+        &mut host,
+        first,
+        vec![issue(first, 6, Severity::Error, "earlier library")],
+    );
+    finish_change(&mut host, owner, "one", "write", first);
+    finish_change(&mut host, owner, "two", "edit", second);
+    let visible = fork_picker::draw(&mut host, 120, 42);
+    let (first_card, second_card) = visible.split_once("tests/lib.rs").unwrap();
+    assert!(first_card.contains("earlier library") && !first_card.contains("later test"));
+    assert!(second_card.contains("later test") && !second_card.contains("earlier library"));
+    let next = Uuid::new_v4();
+    start_change(&mut host, next, "one", "write", first);
+    finish_change(&mut host, next, "one", "write", first);
+    let refreshed = fork_picker::draw(&mut host, 120, 48);
+    assert!(
+        !refreshed.contains("earlier library") && refreshed.contains("later test"),
+        "{refreshed}"
+    );
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
 #[tokio::test]
 async fn snapshot_restores_invalidate_reports_only_after_success() {
     let endpoint = MockAnthropic::start().await;

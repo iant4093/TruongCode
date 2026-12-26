@@ -178,7 +178,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+X I or /media", "Gallery · click a preview or use ← / →"),
     ("Ctrl+X Y or /paste-image", "Image only · /detach · Ctrl+V text or image"),
     ("Ctrl+X X or /export", "Save visible prompts and replies · Ctrl+Y confirms"),
-    ("Ctrl+X B or /fork", "Branch before a prompt · /fork N copies through N"),
+    ("Ctrl+X B or /fork", "/fork N copies through N · Ctrl+X S recover prompt"),
     ("/timeline", "Enter jumps · Tab previews · Ctrl+Y copies · F forks · R reviews a rewind"),
     ("/undo turn", "Tab previews · U reviews turn undo · R permanently rewinds"),
     ("/redo turn", "Review inverse changes · Ctrl+P keeps your draft · /redo alone is file-only"),
@@ -316,6 +316,59 @@ fn pin_shortcut(key: KeyEvent) -> Option<usize> {
 }
 
 impl AppState {
+    /// Rename edits never reach the composer or dispatch a tab command.
+    /// Only the host can accept a fresh Enter against a verified row.
+    pub(super) fn edit_tab_name(&mut self, key: KeyEvent, windows: bool) {
+        if key.kind == KeyEventKind::Release {
+            return;
+        }
+        self.tabs.action_frame = None;
+        let control = key.modifiers == KeyModifiers::CONTROL;
+        if key.code == KeyCode::Esc || (control && matches!(key.code, KeyCode::Char('c' | 'C'))) {
+            self.tabs.rename = None;
+            self.suppress_repeat = true;
+            return;
+        }
+        let Some(rename) = &mut self.tabs.rename else {
+            return;
+        };
+        let editor = &mut rename.editor;
+        if control && matches!(key.code, KeyCode::Char('u' | 'U')) {
+            *editor = super::sessions::SessionTitleEditor::prefilled("");
+        } else if let Some(ch) = altgr_candidate(key, windows) {
+            if super::fork_picker::unsafe_character(ch) || !editor.insert(ch) {
+                return;
+            }
+        } else if (key.modifiers - KeyModifiers::SHIFT).is_empty() {
+            match key.code {
+                KeyCode::Left => editor.move_left(),
+                KeyCode::Right => editor.move_right(),
+                KeyCode::Home => editor.home(),
+                KeyCode::End => editor.end(),
+                KeyCode::Backspace => {
+                    editor.backspace();
+                }
+                KeyCode::Delete => {
+                    editor.delete();
+                }
+                KeyCode::Char(ch) if !super::fork_picker::unsafe_character(ch) => {
+                    editor.insert(ch);
+                }
+                _ => return,
+            }
+        } else {
+            return;
+        }
+        // Keep the editor safe to paint without reading the credential
+        // store on every keystroke. The host rechecks a fresh guard on save.
+        if !rename.guard.safe(&editor.text()) {
+            *editor = super::sessions::SessionTitleEditor::prefilled("");
+            rename.error = Some("Protected text was discarded.");
+        } else {
+            rename.error = None;
+        }
+    }
+
     /// Translate one terminal key event into state changes and host effects.
     ///
     /// Release events (sent by some terminals under the Kitty keyboard
@@ -346,9 +399,17 @@ impl AppState {
         if key.kind == KeyEventKind::Release {
             return Vec::new();
         }
+        if matches!(self.overlay, Overlay::Tabs { .. }) {
+            self.tabs.action_frame = None;
+            if self.tabs.rename.is_some() && self.prompt_available() {
+                self.edit_tab_name(key, windows);
+                return Vec::new();
+            }
+        }
         // A keyboard edit between a press and release also cancels a
         // disclosure when keys are routed directly through this reducer.
         self.tool_pointer = None;
+        self.tab_pointer.leave();
         self.status_typed = false;
         // Redo, history and editor commands may reconstruct the identical
         // text. Never recover a previous file selection along with it.
@@ -1321,6 +1382,20 @@ impl AppState {
             }
             KeyCode::Char('x' | 'X') => return self.request_export(false),
             KeyCode::Char('b' | 'B') => return self.fork_picker(false),
+            KeyCode::Char('s' | 'S')
+                if key.kind == KeyEventKind::Press
+                    && key.modifiers.is_empty()
+                    && self.overlay.is_none()
+                    && self.tab_idle()
+                    && self.last_stop == Some(opencode_core::TurnStopReason::Cancelled) =>
+            {
+                self.suppress_repeat = true;
+                return self
+                    .session_id
+                    .map(Effect::ReviewInterruption)
+                    .into_iter()
+                    .collect();
+            }
             KeyCode::Char('l' | 'L') => {
                 self.open_diagnostics("", false);
                 return Vec::new();
@@ -1424,6 +1499,9 @@ impl AppState {
     /// host routes coordinate-bearing scrollbar gestures separately.
     pub fn handle_mouse(&mut self, kind: MouseEventKind) {
         self.scrollbar_input = None;
+        if matches!(self.overlay, Overlay::Tabs { .. }) && self.tabs.rename.is_some() {
+            return;
+        }
         if self.pending_question.is_some() || self.pending_secret.is_some() {
             return;
         }

@@ -58,9 +58,11 @@ export function CompactionCard({ models, controls }: {
   const provider = selected ? providerLabel(selected.provider) : 'the selected provider';
   const unknownModel = fields.model !== null && fields.model !== saved.model && !selected;
   const overrides = compactionOverrides(overview);
+  const nativeProvider = overview.native_routes.find((route) => route.active)?.provider;
+  const disconnected = Array.from(new Set(overview.native_routes.filter((route) => !route.ready).map((route) => route.provider)));
   const stale = draft && (!sameCompaction(draft.base, saved) ||
     fields.native_models.some((id) => !overview.native_available.includes(id) ||
-      (!overview.native_ready && !saved.native_models.includes(id))));
+      (!overview.native_routes.some((route) => route.model === id && route.ready) && !saved.native_models.includes(id))));
   const disabled = busy || locked || pending || !!stale;
   const saveDisabled = disabled || unknownModel || !settings || sameCompaction(settings, saved);
   const hint = pending ? 'Saving summary settings…'
@@ -99,8 +101,8 @@ export function CompactionCard({ models, controls }: {
       <div className="compaction-preview" data-compaction-preview>
         <strong>Current workspace</strong>
         <p>{compactionPreview(overview)}</p>
-        {overview.native_active
-          ? <p>Native OpenAI compaction · background summaries off for this model</p>
+        {nativeProvider
+          ? <p>Native {providerLabel(nativeProvider)} compaction · background summaries off for this model</p>
           : <p>Summary model · {effective.model ? modelDisplayLabel(models, effective.model, 'route') : unavailable ? 'Chat model' : 'Automatic'}</p>}
         {overrides.length > 0 && <p>Project settings override {overrides.join(', ')}.</p>}
       </div>
@@ -141,24 +143,24 @@ export function CompactionCard({ models, controls }: {
         <details className="compaction-native">
           <summary>Native compaction · {fields.native_models.length} selected</summary>
           <p id="compaction-native-info" className="muted">
-            Selected models send older messages and tool results to OpenAI Responses for a billed compaction request.
+            Selected models send older messages and tool results to their own provider for a billed compaction request.
             TruongCode saves the returned context locally, including retained input and encrypted state.
             These models skip the summary model and background summaries. Switching models or turning this off restores the saved conversation.
           </p>
-          {!overview.native_ready && overview.native_available.length > 0 && (
-            <p className="compaction-warning">Connect OpenAI to enable native compaction.</p>
-          )}
+          {disconnected.map((id) => (
+            <p className="compaction-warning" key={id}>Connect {providerLabel(id)} to enable native compaction for its models.</p>
+          ))}
           {overview.native_hidden && <p className="muted">Settings for unavailable models are preserved.</p>}
-          {overview.native_available.map((id) => {
+          {overview.native_routes.map(({ model: id, provider: vendor, ready }) => {
             const enabled = fields.native_models.includes(id);
             const model = routes.get(id);
             const label = model ? modelName(model, 'route') : modelDisplayName(id);
             return (
               <div className="compaction-line" key={id}>
-                <span>{label}</span>
+                <span>{providerLabel(vendor)} / {label}</span>
                 <ToggleSwitch label={'Native compaction for ' + label}
                   descriptionId="compaction-native-info" checked={enabled}
-                  disabled={disabled || (!enabled && !overview.native_ready)}
+                  disabled={disabled || (!enabled && !ready)}
                   onChange={(on) => change({ native_models: on
                     ? [...fields.native_models, id] : fields.native_models.filter((model) => model !== id) })} />
               </div>

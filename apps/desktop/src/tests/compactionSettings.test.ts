@@ -9,7 +9,7 @@ const saved: CompactionSettings = {
 };
 const overview: CompactionOverview = {
   saved, effective: saved, model_available: true, window: 120000, trigger_tokens: 100000,
-  native_available: [], native_active: false, native_hidden: false, native_ready: false,
+  native_routes: [], native_available: [], native_active: false, native_hidden: false, native_ready: false,
 };
 
 describe('summary defaults', () => {
@@ -77,4 +77,26 @@ describe('summary defaults', () => {
     expect(compactionOverrides(manual)).toEqual(['automatic summaries']);
     expect(compactionPreview({ ...overview, window: null, trigger_tokens: null })).toBe('Automatic summaries');
   });
+});
+
+it('rejects inconsistent provider readiness, order and activation in native summary settings', () => {
+  const ids = ['gpt-6-luna', 'grok-4.7'];
+  const choices = { ...saved, native_models: ids };
+  const active = { model: ids[0], provider: 'openai', ready: true, active: true } as const;
+  const offline = { model: ids[1], provider: 'xai', ready: false, active: false } as const;
+  const current = {
+    ...overview, saved: choices, effective: { ...choices, native_models: [ids[0]] },
+    native_available: ids, native_ready: true, native_active: true, native_routes: [active, offline],
+  };
+  expect(validCompaction(current)).toBe(true);
+  for (const invalid of [
+    { native_routes: null }, { native_routes: [] }, { native_routes: [offline, active] },
+    { native_routes: [active, { ...offline, active: true }] },
+    { native_routes: [{ ...active, provider: 'gateway' }, offline] },
+    { native_routes: [active, { ...offline, ready: 'false' }] },
+    { native_active: false }, { native_ready: false }, { effective: choices },
+    { effective: saved },
+  ]) {
+    expect(validCompaction({ ...current, ...invalid } as CompactionOverview)).toBe(false);
+  }
 });

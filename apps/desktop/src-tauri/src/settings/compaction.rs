@@ -1,7 +1,7 @@
 //! Global compaction preferences. Never serialize the raw document or
 //! provider diagnostics to a view. A project can only reduce paid behavior.
 
-use crate::dto::{CompactionOverview, CompactionSettings, SummaryBuffer};
+use crate::dto::{CompactionOverview, CompactionSettings, NativeCompactionRoute, SummaryBuffer};
 use opencode_core::agent::{AutoCompaction, CompactionBudget, CompactionBuffer};
 use opencode_tui::runtime::Runtime;
 use toml_edit::{DocumentMut, Item, Table, TableLike, Value};
@@ -105,21 +105,38 @@ fn saved(raw: &toml::Table) -> Result<CompactionSettings, &'static str> {
     })
 }
 
-fn available(runtime: &Runtime) -> Vec<String> {
+/// Resolve each provider's credential at most once per snapshot. Only
+/// per-model availability goes to the renderer, never the credential.
+fn routes(runtime: &Runtime) -> Vec<NativeCompactionRoute> {
+    let mut connected = std::collections::BTreeMap::new();
     runtime
         .loaded
         .catalog
         .selectable_models()
         .filter(|model| runtime.supports_native_compaction(model))
-        .map(|model| model.id.clone())
+        .map(|model| {
+            let ready = *connected.entry(&model.provider).or_insert_with(|| {
+                runtime
+                    .loaded
+                    .resolve_api_key_for_provider(&model.provider)
+                    .is_ok_and(|key| !matches!(key.trim(), "" | "public"))
+            });
+            let active = ready
+                && model.id == runtime.model.id
+                && runtime
+                    .loaded
+                    .config
+                    .native_compaction_models
+                    .contains(&model.id)
+                && runtime.provider.native_compactor(&model.id).is_some();
+            NativeCompactionRoute {
+                model: model.id.clone(),
+                provider: model.provider.clone(),
+                ready,
+                active,
+            }
+        })
         .collect()
-}
-
-fn ready(runtime: &Runtime) -> bool {
-    runtime
-        .loaded
-        .resolve_api_key_for_provider("openai")
-        .is_ok_and(|key| !matches!(key.trim(), "" | "public"))
 }
 
 /// Reconstitute the full, reviewed snapshot without exposing unknown IDs to
@@ -130,7 +147,8 @@ pub(crate) fn bind_native(
     expected: &mut CompactionSettings,
     next: &mut CompactionSettings,
 ) -> Result<(), &'static str> {
-    let available = available(runtime);
+    let routes = routes(runtime);
+    let available: Vec<_> = routes.iter().map(|route| route.model.clone()).collect();
     let configured = &runtime.loaded.config.native_compaction_models;
     let visible = configured
         .iter()
@@ -149,8 +167,12 @@ pub(crate) fn bind_native(
     {
         return Err(INVALID);
     }
-    if next.native_models.iter().any(|id| !visible.contains(id)) && !ready(runtime) {
-        return Err("Connect OpenAI before enabling native compaction.");
+    if next
+        .native_models
+        .iter()
+        .any(|id| !visible.contains(id) && !routes.iter().any(|r| &r.model == id && r.ready))
+    {
+        return Err("Connect the selected provider before enabling native compaction.");
     }
     if next.native_models != visible {
         next.native_models.extend(
@@ -182,24 +204,22 @@ pub(crate) fn overview(runtime: &Runtime, raw: &toml::Table) -> Option<Compactio
     {
         return None;
     }
-    let native_available = available(runtime);
-    let native_ready = !native_available.is_empty() && ready(runtime);
+    let native_routes = routes(runtime);
+    let native_available: Vec<_> = native_routes.iter().map(|r| r.model.clone()).collect();
+    let native_ready = native_routes.iter().any(|r| r.ready);
     saved
         .native_models
         .retain(|id| native_available.contains(id));
     let native_hidden = saved.native_models.len() != config.native_compaction_models.len();
-    let native_active = saved.native_models.contains(&runtime.model.id)
-        && runtime
-            .provider
-            .native_compactor(&runtime.model.id)
-            .is_some();
+    let native_active = native_routes.iter().any(|r| r.active);
     let model_available = runtime.compaction_model_available();
     let effective = CompactionSettings {
-        native_models: if native_ready {
-            saved.native_models.clone()
-        } else {
-            Vec::new()
-        },
+        native_models: saved
+            .native_models
+            .iter()
+            .filter(|id| native_routes.iter().any(|r| &r.model == *id && r.ready))
+            .cloned()
+            .collect(),
         automatic: config.auto_compaction != AutoCompaction::Manual,
         background: config.background_compaction,
         model: config.compaction_model.clone().filter(|_| model_available),
@@ -210,6 +230,7 @@ pub(crate) fn overview(runtime: &Runtime, raw: &toml::Table) -> Option<Compactio
         .map(|b| b.window)
         .unwrap_or(runtime.model.context_window);
     Some(CompactionOverview {
+        native_routes,
         native_available,
         native_ready,
         native_active,

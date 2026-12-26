@@ -2,23 +2,38 @@ import { useLayoutEffect, useRef, useState } from 'react';
 import { useDialogKeyboard } from '../lib/dialogKeyboard';
 import { NAME_LIMIT, projectNameError } from '../lib/projectNames';
 import { getContextMenuRequest } from './ContextMenu';
+import type { ProjectIconId } from '../lib/projectIcons';
 
-export interface ProjectNameTarget {
+export type ProjectEditTarget = {
   path: string;
   folder: string;
-  before?: string;
   owner: number;
   workspace: string;
   anchor: HTMLElement;
   view: 'home' | 'settings';
+} & (
+  | { kind: 'name'; before?: string; restored?: string }
+  | { kind: 'icon'; before?: ProjectIconId; restored?: { value?: ProjectIconId } }
+);
+
+export type ProjectEdit = { kind: 'name'; name: string } | { kind: 'icon'; icon?: ProjectIconId };
+export type ProjectEditDraft = Pick<ProjectEditTarget, 'owner' | 'workspace' | 'path' | 'folder' | 'before'> & ProjectEdit;
+
+export function resumeProjectEdit(target: ProjectEditTarget, draft: ProjectEditDraft | null): ProjectEditTarget {
+  if (!draft || target.owner !== draft.owner || target.path !== draft.path ||
+      target.workspace !== draft.workspace || target.folder !== draft.folder || target.before !== draft.before) return target;
+  if (target.kind === 'name' && draft.kind === 'name') return { ...target, restored: draft.name };
+  if (target.kind === 'icon' && draft.kind === 'icon') return { ...target, restored: { value: draft.icon } };
+  return target;
 }
 
-export function ProjectNameDialog({ target, onApply, onCancel }: {
-  target: ProjectNameTarget;
+export function ProjectNameDialog({ target, onApply, onCancel, onDraft }: {
+  target: Extract<ProjectEditTarget, { kind: 'name' }>;
+  onDraft: (name: string) => void;
   onApply: (name?: string) => string | undefined;
   onCancel: () => void;
 }) {
-  const [name, setName] = useState(target.before ?? target.folder);
+  const [name, setName] = useState(target.restored ?? target.before ?? target.folder);
   const [failure, setFailure] = useState<string>();
   const issue = projectNameError(name);
   const error = issue ?? failure;
@@ -52,8 +67,16 @@ export function ProjectNameDialog({ target, onApply, onCancel }: {
           aria-invalid={!!issue} aria-describedby={error ? 'project-name-info project-name-error' : 'project-name-info'}
           onCompositionStart={() => { composing.current = true; }}
           onCompositionEnd={() => { composing.current = false; }}
-          onChange={(event) => { setName(event.currentTarget.value); setFailure(undefined); }} />
-        <p id="project-name-info">Up to {NAME_LIMIT} characters. Only this profile uses the name. The folder stays unchanged.</p>
+          onChange={(event) => {
+            const value = event.currentTarget.value;
+            setName(value);
+            onDraft(value);
+            setFailure(undefined);
+          }} />
+        <p id="project-name-info">
+          {target.restored !== undefined && <strong>Unsaved name restored. </strong>}
+          Up to {NAME_LIMIT} characters. Only this profile uses the name. The folder stays unchanged.
+        </p>
         {error && <p id="project-name-error" role="alert">{error}</p>}
         <div className="dialog-actions">
           {target.before !== undefined && <button type="button" className="button button-quiet"

@@ -637,8 +637,17 @@ pub struct CompactionSettings {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeCompactionRoute {
+    pub model: String,
+    pub provider: String,
+    pub ready: bool,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactionOverview {
     /// Verified direct routes from the local catalog. No credential data.
+    pub native_routes: Vec<NativeCompactionRoute>,
     pub native_available: Vec<String>,
     pub native_ready: bool,
     pub native_active: bool,

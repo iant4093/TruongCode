@@ -494,6 +494,7 @@ pub(crate) struct Host {
     job_seq: u64,
     /// Only this turn and this visible transcript may repair lost deltas.
     live_prompt: Option<rewind_host::LivePrompt>,
+    interrupted_prompt: Option<Box<rewind_host::InterruptedPrompt>>,
     // Native-only, bounded and destroyed on the next send or scope change.
     turn_redo: Option<rewind_host::turns::Receipt>,
     lagged_turn: Option<(Uuid, u64, u64)>,
@@ -593,7 +594,7 @@ fn auto_resume_enabled(global_config: &Path) -> bool {
 /// loaded runtime. Build is always first; loaded custom definitions (primary,
 /// subagent and all modes) follow in deterministic name order so command
 /// validation can distinguish "subagent-only" from "unknown".
-fn agent_choices(runtime: &Runtime) -> Vec<AgentChoice> {
+pub(super) fn agent_choices(runtime: &Runtime) -> Vec<AgentChoice> {
     let mut choices = vec![AgentChoice {
         id: "build".to_owned(),
         description: "Default coding agent".to_owned(),
@@ -855,6 +856,7 @@ impl Host {
             bells: Default::default(),
             job_seq: 0,
             live_prompt: None,
+            interrupted_prompt: None,
             turn_redo: None,
             lagged_turn: None,
             active_job: None,
@@ -885,6 +887,22 @@ impl Host {
     /// Submit once through the composer, without synthesizing typed command
     /// prefixes. Interactive permission prompts still use the normal event loop.
     pub(crate) async fn submit_initial(&mut self, prompt: &str) {
+        self.submit_launch(prompt, false).await;
+    }
+
+    /// A physical Enter confirmed this draft. Keep the editor's paste ranges
+    /// and origin markers, but apply the same command checks as a CLI prompt.
+    pub(crate) async fn submit_reviewed(&mut self, draft: super::state::Composer) {
+        let prompt = draft.text();
+        if prompt.trim().eq_ignore_ascii_case("/new") && self.state.new_is_alias() {
+            // Opening this host has already created the requested empty chat.
+            return;
+        }
+        self.state.composer = draft;
+        self.submit_launch(&prompt, true).await;
+    }
+
+    async fn submit_launch(&mut self, prompt: &str, reviewed: bool) {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         if super::attachments::recording_command(prompt).is_some()
             || self.state.pending_files.has_recordings()
@@ -962,7 +980,9 @@ impl Host {
             );
             return;
         }
-        self.state.composer.set_external_prompt(prompt);
+        if !reviewed {
+            self.state.composer.set_external_prompt(prompt);
+        }
         if self.state.fast_prompt(prompt).is_some() {
             self.state.push_notice(
                 NoticeKind::Warning,
@@ -1101,6 +1121,8 @@ impl Host {
             || self.state.awaiting_question_frame()
             || self.state.awaiting_tool_frame()
             || self.state.tab_pointer.awaiting_column()
+            || (matches!(self.state.overlay, Overlay::Tabs { closed: false, .. })
+                && self.state.tabs.action_frame.is_none())
             || (self.state.remembering_setting() && self.state.tabs.memory_frame.is_none())
             || self.state.restored_review().is_some_and(|r| !r.painted)
             || self.state.visible_timeline_review().is_some_and(|review| {
@@ -1151,6 +1173,7 @@ impl Host {
                 !review.visible
             }
             Overlay::Fast(review) => !review.visible,
+            Overlay::Fork(menu) if menu.preview.is_some() => !menu.visible,
             Overlay::PendingSteers(menu) => menu.screen.is_none(),
             Overlay::Media(menu) if menu.removing() => !menu.confirmation_visible,
             Overlay::TurnRedo(menu) => menu.screen.is_none(),
@@ -1347,6 +1370,7 @@ impl Host {
             let folder = self.state.status_deadline();
             let approvals = self.state.approval_deadline();
             let release = self.state.update_deadline();
+            let hover = self.state.tab_pointer.hover_deadline();
             let wake = leader
                 .into_iter()
                 .chain(forget)
@@ -1414,6 +1438,11 @@ impl Host {
                             if let Some(frame)=self.state.tabs.memory_frame{
                                 if frame.screen!=terminal.size()? {
                                     self.state.tabs.memory_frame=None;
+                                }
+                            }
+                            if let Some(frame)=self.state.tabs.action_frame.as_ref(){
+                                if frame.screen!=terminal.size()? {
+                                    self.state.tabs.action_frame=None;
                                 }
                             }
                             if self.state.lookup_screen.is_some(){
@@ -1590,6 +1619,14 @@ impl Host {
                 }
                 incoming = Client::next(&mut client) => {
                     dirty = self.receive_editor_selection(incoming);
+                }
+                // Prefer queued input and changes of ownership over a hover.
+                _ = async {
+                    if let Some(deadline) = hover {
+                        tokio::time::sleep_until(deadline.into()).await;
+                    }
+                }, if hover.is_some() => {
+                    dirty |= self.finish_tab_hover(terminal.size()?);
                 }
                 _ = resize.tick(), if cfg!(windows) && mini.is_some() && !self.state.busy && !mouse_capture => {
                     if let Some(surface) = &mini {
@@ -1949,6 +1986,7 @@ impl Host {
             Event::Resize(_, _) | Event::FocusLost | Event::FocusGained | Event::Paste(_)
         ) {
             self.state.tab_mention = None;
+            self.state.tabs.action_frame = None;
             if let Some(link) = &mut self.state.tab_link {
                 link.screen = None;
             }
@@ -2129,6 +2167,17 @@ impl Host {
                 if self.linked_tab_key(key) {
                     return true;
                 }
+                if clipboard || selected {
+                    // Cancelling a read or dismissing a selection cannot
+                    // authorize a second action with the same key.
+                    self.state.tabs.action_frame = None;
+                }
+                if self
+                    .tab_picker_key(key, windows, super::clipboard::send_reviewed)
+                    .await
+                {
+                    return true;
+                }
                 if key.code == crossterm::event::KeyCode::Tab
                     && key.modifiers.is_empty()
                     && self.state.prompt_available()
@@ -2239,6 +2288,19 @@ impl Host {
                     return true;
                 }
                 let show_folder = local && !clipboard && self.state.wants_status_folder(key);
+                let direct_key = local
+                    && !clipboard
+                    && !selected
+                    && key.kind == crossterm::event::KeyEventKind::Press
+                    && self.state.overlay.is_none()
+                    && self.state.prompt_available();
+                let plain_send = direct_key
+                    && key.code == crossterm::event::KeyCode::Enter
+                    && key.modifiers.is_empty()
+                    && self.active_job.is_none()
+                    && !self.state.busy
+                    && self.state.composer.plain_queue_input()
+                    && !self.state.has_files();
                 let effects = self
                     .state
                     .handle_platform_key(key, Instant::now(), windows, || {
@@ -2262,6 +2324,18 @@ impl Host {
                 self.persist_view(prior_view, reset, confirm_tabs && local && !clipboard);
                 for effect in effects {
                     match effect {
+                        Effect::SendPrompt(_) if plain_send => {
+                            let before = self.runtime.repository.saved_search_revision().ok();
+                            self.execute_effect(effect).await;
+                            self.track_interruption(before);
+                        }
+                        Effect::CancelTurn if direct_key && self.state.cancelling => {
+                            self.request_interruption();
+                            self.cancel_turn();
+                        }
+                        Effect::ReviewInterruption(session) if direct_key => {
+                            self.review_interruption(session);
+                        }
                         Effect::ShowStatus if show_folder => Box::pin(self.status_from_key()).await,
                         Effect::PasteClipboard(session)
                             if local && !clipboard && !selected && clipboard::paste_key(key) =>
@@ -2325,6 +2399,8 @@ impl Host {
             Event::Paste(text) => self.state.handle_paste(&zeroize::Zeroizing::new(text)),
             Event::Mouse(mouse) => {
                 let prior_view = self.state.view;
+                let dismissed =
+                    mouse.kind != MouseEventKind::Moved && self.state.tab_pointer.leave();
                 let wheel = matches!(
                     mouse.kind,
                     MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
@@ -2371,10 +2447,19 @@ impl Host {
                         return true;
                     }
                 }
+                if mouse.kind == MouseEventKind::Moved {
+                    if blocked || selected || !self.state.tab_pointer_ready() {
+                        if self.state.tab_pointer.leave() {
+                            return true;
+                        }
+                    } else if let Some(changed) = self.state.move_over_tabs(mouse) {
+                        return changed;
+                    }
+                }
                 if !blocked && wheel {
                     if let Some(changed) = self.state.scroll_tab_column(mouse) {
                         self.state.scrollbar_input = None;
-                        return changed;
+                        return changed || dismissed;
                     }
                 }
                 if blocked || !self.state.tab_pointer_ready() {
@@ -2447,7 +2532,8 @@ impl Host {
                         return clipboard && self.active_clipboard.is_none();
                     }
                     return self.state.scrollbar_pointer(mouse)
-                        || (selected && !self.state.selection.active());
+                        || (selected && !self.state.selection.active())
+                        || dismissed;
                 }
                 self.state.handle_mouse(mouse.kind);
                 self.start_preview();
@@ -2912,6 +2998,7 @@ impl Host {
             Effect::AsideAnswer(_)
             | Effect::CopyDirectory(_)
             | Effect::PendingSteer(_)
+            | Effect::ReviewInterruption(_)
             | Effect::ReviewTurnRedo(_) => {}
             Effect::Copy(_) => self
                 .state
@@ -3939,6 +4026,7 @@ impl Host {
         // anchors. Jobs, handoffs, attachments and automatic queue drains
         // must not infer ownership from an identical string.
         self.live_prompt = None;
+        self.interrupted_prompt = None;
         let observe = if matches!(source, TurnSource::Prompt) && files.is_empty() {
             self.record_live_prompt(job_id, &prompt)
         } else {
@@ -4725,6 +4813,7 @@ impl Host {
     }
 
     fn cancel_active_work(&mut self) {
+        self.interrupted_prompt = None;
         self.checkout_owner = Arc::new(());
         self.handoff_wait = None;
         self.proposed_move = None;
@@ -5228,6 +5317,13 @@ impl Host {
     }
 
     fn handle_agent_event(&mut self, event: AgentEvent) {
+        // A provisional tool stream can disappear before the final
+        // cancellation event. It has already gone beyond reasoning alone.
+        if matches!(&event, AgentEvent::ToolInputProgress { session_id, pending_calls, .. }
+            if *session_id == self.session_id && *pending_calls > 0)
+        {
+            self.interrupted_prompt = None;
+        }
         // Keep typing, cancellation and child events live. Deferring only
         // this terminal event prevents an early Ready frame and a new Enter
         // overwriting the job whose result is still in the mailbox.
@@ -5686,6 +5782,7 @@ impl Host {
                 self.state.debug.finish();
                 let denied =
                     self.runtime.permission_tracker.is_denied() && !self.denied_at_turn_start;
+                self.settle_interruption(job_id, result.as_ref().ok().filter(|_| !denied));
                 self.settle_live_prompt(
                     job_id,
                     result.as_ref().ok().filter(|_| can_continue && !denied),

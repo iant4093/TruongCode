@@ -268,6 +268,8 @@ pub enum Effect {
     Steer { session: Uuid },
     /// A receipt or single-use withdrawal ticket from a physical key.
     PendingSteer(Uuid),
+    /// Review a locally interrupted direct prompt. No prompt text is carried.
+    ReviewInterruption(Uuid),
     /// The original physical keystroke can open a preview, never perform a redo.
     ReviewTurnRedo(Uuid),
     /// Bring one unconfirmed direct steer back to its own idle chat.
@@ -617,9 +619,12 @@ fn argument_label<'a>(
     arguments: &Value,
     standalone: bool,
     protect: impl FnOnce() -> Option<&'a LabelProtection>,
-) -> Box<str> {
+) -> (
+    Box<str>,
+    Option<&'a opencode_core::secret_redaction::Redactor>,
+) {
     let Some(fields) = arguments.as_object().filter(|map| map.len() <= 32) else {
-        return Box::default();
+        return (Box::default(), None);
     };
     let text = |key: &str| fields.get(key).and_then(Value::as_str);
     let bytes = |key: &str, alias: &str| match (fields.get(key), fields.get(alias)) {
@@ -651,6 +656,7 @@ fn argument_label<'a>(
     };
     // Reject the complete field before potentially reading the profile.
     // A prefix check could expose part of a credential crossing the bound.
+    let mut approved = None;
     let target = target
         .filter(|s| {
             !s.is_empty()
@@ -672,14 +678,18 @@ fn argument_label<'a>(
             } else {
                 relative
             };
-            protect().is_some_and(|guard| guard.allows(s, inspected))
+            approved = protect().filter(|guard| guard.allows(s, inspected));
+            approved.is_some()
         });
-    match (target, size) {
+    let label = match (target, size) {
         (Some(path), Some(size)) => format!("{path} · {size}").into(),
         (Some(path), None) => path.into(),
         (None, Some(size)) => size.into(),
         (None, None) => Box::default(),
-    }
+    };
+    // Only an approved target can carry the existing display guard forward.
+    // A byte count can look exactly like a file name.
+    (label, approved.and_then(|guard| guard.redactor.get()))
 }
 
 impl ToolCard {
@@ -688,7 +698,7 @@ impl ToolCard {
     pub fn new(call_id: impl Into<String>, name: impl Into<String>, arguments: Value) -> Self {
         let name = name.into();
         let protected = LabelProtection::default();
-        let label = argument_label(&name, &arguments, true, || Some(&protected));
+        let (label, _) = argument_label(&name, &arguments, true, || Some(&protected));
         Self::with_label(call_id, name, arguments, label)
     }
 
@@ -726,14 +736,14 @@ impl ToolCard {
         name: &str,
         arguments: &Value,
         protect: impl FnOnce() -> Option<&'a LabelProtection>,
-    ) -> Self {
-        let label = argument_label(name, arguments, false, protect);
+    ) -> (Self, Option<&'a opencode_core::secret_redaction::Redactor>) {
+        let (label, guard) = argument_label(name, arguments, false, protect);
         let arguments = if name == "todowrite" {
             Value::Null
         } else {
             arguments.clone()
         };
-        Self::with_label(call_id, name, arguments, label)
+        (Self::with_label(call_id, name, arguments, label), guard)
     }
 
     fn finish(
@@ -3231,13 +3241,14 @@ impl AppState {
                             pending.clear();
                             first_call = false;
                         }
-                        let mut card = ToolCard::for_transcript(call_id, name, arguments, || {
-                            if owned && visible {
-                                protected.as_ref()
-                            } else {
-                                None
-                            }
-                        });
+                        let (mut card, _) =
+                            ToolCard::for_transcript(call_id, name, arguments, || {
+                                if owned && visible {
+                                    protected.as_ref()
+                                } else {
+                                    None
+                                }
+                            });
                         card.message_id = Some(message.id);
                         pending
                             .entry((message.session_id, call_id, name))
@@ -3537,7 +3548,7 @@ impl AppState {
                 self.stream_assistant = None;
                 self.stream_reasoning = None;
                 let protected = std::cell::LazyCell::new(|| protect().map(LabelProtection::new));
-                let mut card = ToolCard::for_transcript(call_id, name, arguments, || {
+                let (mut card, guard) = ToolCard::for_transcript(call_id, name, arguments, || {
                     if self.session_id == Some(*session_id)
                         && !self.view.hide_tool_details
                         && !self.quiet_mini()
@@ -3550,6 +3561,7 @@ impl AppState {
                 card.message_id = Some(*message_id);
                 card.started_at = Some(Instant::now());
                 card.diff_origin = diff::Origin::start(self, *session_id, name);
+                self.begin_file_report(&card, guard);
                 self.transcript.push(TranscriptEntry::Tool(Box::new(card)));
             }
             AgentEvent::ToolCallProgress { call_id, delta, .. } => {
@@ -3574,6 +3586,11 @@ impl AppState {
                 images,
                 ..
             } => {
+                if self.busy && !self.cancelling {
+                    self.problems.close_batch();
+                } else {
+                    self.finish_file_reports();
+                }
                 let index = self.completion_card(*message_id, call_id, name);
                 if let Some(TranscriptEntry::Tool(card)) = self.transcript.get_mut(index) {
                     if card.message_id != Some(*message_id)
@@ -3674,6 +3691,7 @@ impl AppState {
                     // from its authoritative task result after a lag.
                     return;
                 }
+                self.finish_file_reports();
                 if let Some(turn) = &mut self.mini_turn {
                     turn.finished(*steps, *reason);
                 }
@@ -3825,6 +3843,7 @@ impl AppState {
     /// Finish the active turn after a fatal `AgentError` that came back from
     /// the runner without a `TurnFinished` event.
     pub fn finish_turn_with_error(&mut self, message: &str) {
+        self.finish_file_reports();
         self.usage.clear_estimate();
         self.usage.clear_rate();
         self.tool_input = None;
@@ -5372,6 +5391,8 @@ impl AppState {
     /// Close any popup/overlay and reset the idle double-tap state.
     pub fn close_overlay(&mut self) {
         self.tab_link = None;
+        self.tabs.action_frame = None;
+        self.tabs.rename = None;
         self.tab_lookup_ticket = None;
         self.lookup_screen = None;
         self.painted_delete = None;
@@ -5487,6 +5508,7 @@ impl AppState {
                 painted,
                 ..
             } => {
+                self.tabs.action_frame = None;
                 *painted = None;
                 *selected = wrap_index(*selected, matches.len(), delta);
             }

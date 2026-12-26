@@ -2408,6 +2408,7 @@ export interface CompactionSettings {
 }
 
 export interface CompactionOverview {
+  native_routes: Array<{ model: string; provider: 'openai' | 'xai'; ready: boolean; active: boolean }>;
   native_available: string[];
   native_ready: boolean;
   native_active: boolean;

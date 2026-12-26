@@ -26,6 +26,7 @@ enum CopySurface {
     Composer,
     Timeline,
     ToolPage,
+    TabPicker,
 }
 
 impl Host {
@@ -277,11 +278,25 @@ impl Host {
         self.copy_guard_for(CopySurface::Composer)
     }
 
+    pub(super) fn tab_action_guard(&self) -> Option<Guard> {
+        self.copy_guard_for(CopySurface::TabPicker).ok()
+    }
+
     fn copy_guard_for(&self, surface: CopySurface) -> Result<Guard, &'static str> {
         let state = &self.state;
         let foreground = match surface {
             CopySurface::Timeline => state.timeline_menu().is_some(),
             CopySurface::Composer => state.overlay.is_none(),
+            CopySurface::TabPicker => {
+                !state.selection.active()
+                    && !state.clipboard_barrier
+                    && !state.history_barrier
+                    && state.active_agent == self.active_agent
+                    && state.mode == self.runner.mode()
+                    && state.model_id == self.runner.config().model.id
+                    && matches!(state.overlay, Overlay::Tabs { closed: false, .. })
+                    && self.owns_tool_output()
+            }
             CopySurface::ToolPage => {
                 !state.selection.active()
                     && !state.clipboard_barrier

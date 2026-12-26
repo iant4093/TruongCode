@@ -50,7 +50,11 @@ impl McpTool {
         Self {
             retired: CancellationToken::new(),
             binding: uuid::Uuid::new_v4(),
-            app_uri: descriptor.app_uri.clone(),
+            app_uri: descriptor
+                .app_uri
+                .as_ref()
+                .filter(|_| client.supports_app_view(client.session_generation()))
+                .cloned(),
             client,
             server: server.to_owned(),
             original_name: descriptor.name.clone(),
@@ -492,6 +496,7 @@ impl McpTool {
         };
         if let Some(views) = &self.client.app_views {
             if self.app_uri.is_some()
+                && self.client.supports_app_view(generation)
                 && generation == self.client.session_generation()
                 && !ctx.cancel.is_cancelled()
                 && self.ensure_active().is_ok()

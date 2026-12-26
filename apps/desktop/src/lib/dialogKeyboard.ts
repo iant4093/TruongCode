@@ -4,7 +4,7 @@ function focusable(panel: HTMLElement | null): HTMLElement[] {
   if (!panel) return [];
   return Array.from(
     panel.querySelectorAll<HTMLElement>(
-      'input:not([disabled]), textarea:not([disabled]), button:not([disabled]), select:not([disabled]), [href]',
+      'input:not([disabled]), textarea:not([disabled]), button:not([disabled]):not([role="radio"][tabindex="-1"]), select:not([disabled]), [href]',
     ),
   );
 }

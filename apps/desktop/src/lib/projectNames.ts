@@ -43,48 +43,65 @@ function local() {
   }
 }
 
-function parse(text: string | null): Map<string, string> | null {
-  const result = new Map<string, string>();
-  if (text === null) return result;
-  if (text.length > MAX_SIZE) return null;
-  const rows: unknown = JSON.parse(text);
-  if (!Array.isArray(rows) || rows.length > MAX_PROJECTS) return null;
-  for (const row of rows) {
-    if (!Array.isArray(row) || row.length !== 2) return null;
-    const [path, name] = row;
-    if (!validProjectNamePath(path) || result.has(path) || typeof name !== 'string' ||
-        projectNameError(name) || name !== name.trim()) return null;
-    result.set(path, name);
+// Names and icons have separate storage keys. Neither map grants access or
+// creates projects. Reject the entire value on corruption, including on write.
+export function projectPreference<T extends string>(
+  key: string, normalize: (input: string) => T | undefined,
+) {
+  function parse(text: string | null): Map<string, T> | null {
+    const result = new Map<string, T>();
+    if (text === null) return result;
+    if (text.length > MAX_SIZE) return null;
+    const rows: unknown = JSON.parse(text);
+    if (!Array.isArray(rows) || rows.length > MAX_PROJECTS) return null;
+    for (const row of rows) {
+      if (!Array.isArray(row) || row.length !== 2) return null;
+      const [path, value] = row;
+      if (!validProjectNamePath(path) || result.has(path) || typeof value !== 'string') return null;
+      const clean = normalize(value);
+      if (clean === undefined || clean !== value) return null;
+      result.set(path, clean);
+    }
+    return result;
   }
-  return result;
+
+  function load(storage: Store | null = local()): ReadonlyMap<string, T> {
+    try {
+      if (storage) return parse(storage.getItem(key)) ?? new Map();
+    } catch {
+      // Storage can be disabled. Continue showing the original presentation.
+    }
+    return new Map();
+  }
+
+  function save(
+    path: string, expected: T | undefined, value: T | undefined, storage: Store | null = local(),
+  ): ReadonlyMap<string, T> | 'changed' | 'failed' | 'full' {
+    if (!storage || !validProjectNamePath(path)) return 'failed';
+    try {
+      const raw = storage.getItem(key);
+      const all = parse(raw);
+      if (!all) return 'failed';
+      if (all.get(path) !== expected) return 'changed';
+      if (value === undefined) all.delete(path);
+      else {
+        const clean = normalize(value);
+        if (clean === undefined) return 'failed';
+        all.set(path, clean);
+      }
+      const next = JSON.stringify([...all]);
+      if (all.size > MAX_PROJECTS || next.length > MAX_SIZE) return 'full';
+      if (storage.getItem(key) !== raw) return 'changed';
+      storage.setItem(key, next);
+      return storage.getItem(key) === next ? all : 'changed';
+    } catch {
+      return 'failed';
+    }
+  }
+
+  return { load, save };
 }
 
-export function loadProjectNames(storage: Store | null = local()): ProjectNames {
-  try {
-    if (storage) return parse(storage.getItem(PROJECT_NAMES_KEY)) ?? new Map();
-  } catch {
-    // Storage can be disabled. Continue showing the real folder names.
-  }
-  return new Map();
-}
-
-export function saveProjectName(
-  path: string, expected: string | undefined, name: string | undefined, storage: Store | null = local(),
-): ProjectNames | 'changed' | 'failed' | 'full' {
-  if (!storage || !validProjectNamePath(path) || (name !== undefined && projectNameError(name))) return 'failed';
-  try {
-    const raw = storage.getItem(PROJECT_NAMES_KEY);
-    const all = parse(raw);
-    if (!all) return 'failed';
-    if (all.get(path) !== expected) return 'changed';
-    if (name === undefined) all.delete(path);
-    else all.set(path, name.trim());
-    const value = JSON.stringify([...all]);
-    if (all.size > MAX_PROJECTS || value.length > MAX_SIZE) return 'full';
-    if (storage.getItem(PROJECT_NAMES_KEY) !== raw) return 'changed';
-    storage.setItem(PROJECT_NAMES_KEY, value);
-    return all;
-  } catch {
-    return 'failed';
-  }
-}
+export const { load: loadProjectNames, save: saveProjectName } = projectPreference(
+  PROJECT_NAMES_KEY, (value) => projectNameError(value) ? undefined : value.trim(),
+);

@@ -199,7 +199,17 @@ fn run_mock_stdio_server(mode: &str) {
             let _ = out.flush();
             break;
         }
-        let response = if matches!(mode, "app" | "no_app" | "app_modern") {
+        let response = if matches!(
+            mode,
+            "app"
+                | "no_app"
+                | "app_modern"
+                | "app_resources"
+                | "app_legacy"
+                | "app_modern_gateway"
+                | "app_legacy_gateway"
+                | "app_bad_resources"
+        ) {
             app_reply(mode, &id, method, &params)
         } else if mode == "event_pages" && method == "events/list" {
             let page = params["cursor"]
@@ -499,7 +509,7 @@ fn mock_tools_call_response(id: &Value, params: &Value, label: &str) -> Value {
 
 fn app_reply(mode: &str, id: &Value, method: &str, params: &Value) -> Value {
     let offered = mode != "no_app";
-    let modern = mode == "app_modern";
+    let modern = matches!(mode, "app_modern" | "app_modern_gateway");
     if method == "initialize" || modern {
         let caps = if modern {
             &params["_meta"]["io.modelcontextprotocol/clientCapabilities"]
@@ -516,10 +526,26 @@ fn app_reply(mode: &str, id: &Value, method: &str, params: &Value) -> Value {
     }
     let uri = "ui://weather/widget";
     let mut body = match method {
+        "server/discover" if mode == "app_modern_gateway" => {
+            json!({"supportedVersions":["2026-07-28"],"capabilities":{"tools":{}}})
+        }
         "server/discover" if modern => {
             json!({"supportedVersions":["2026-07-28"],"capabilities":{"tools":{},"resources":{}}})
         }
+        "initialize" if matches!(mode, "app_resources" | "app_legacy" | "app_bad_resources") => {
+            let mut hello = mock_initialize_response("app");
+            hello["capabilities"]["resources"] = if mode == "app_bad_resources" {
+                json!(true)
+            } else {
+                json!({})
+            };
+            hello
+        }
+        // Preserve tools-only initialization for the gateway case.
         "initialize" if !modern => mock_initialize_response("app"),
+        "tools/list" if mode == "app_legacy_gateway" && params.get("cursor").is_none() => {
+            json!({"tools":[{"name":"appOnly","_meta":{"ui":{"visibility":["app"]}}}],"nextCursor":"more"})
+        }
         "tools/list" => json!({"tools":[
             {"name":"report","inputSchema":{"type":"object","properties":{}},"_meta":{"ui":{"resourceUri":uri}}},
             {"name":"web","inputSchema":{"type":"object","properties":{}},"_meta":{"ui":{"resourceUri":"https://example.invalid/never"}}},
@@ -535,6 +561,12 @@ fn app_reply(mode: &str, id: &Value, method: &str, params: &Value) -> Value {
         "resources/templates/list" => json!({"resourceTemplates":[]}),
         _ => return rpc_error(id, -32601, "not available"),
     };
+    if method == "tools/list"
+        && matches!(mode, "app_legacy" | "app_legacy_gateway")
+        && body["tools"][0]["name"] == "report"
+    {
+        body["tools"][0]["_meta"] = json!({"ui/resourceUri":uri});
+    }
     if modern {
         body["resultType"] = json!("complete");
     }
@@ -1044,6 +1076,8 @@ enum HttpMode {
     /// T57: the first `resources/read` answers 404 (expired session); after re-initialization
     /// the retry succeeds.
     SessionExpiredRead,
+    /// The replacement reuses the ID but stops advertising resources.
+    SessionDropsResources,
     /// T87: `tools/call` answers with an SSE response that carries tools/prompts/resources
     /// `list_changed` notifications before the tool result; later list requests serve a grown
     /// catalog. The server advertises `listChanged` capabilities.
@@ -1061,6 +1095,7 @@ fn http_extras_mode(mode: HttpMode) -> bool {
             | HttpMode::AlternateResources
             | HttpMode::SessionExpiredPrompt
             | HttpMode::SessionExpiredRead
+            | HttpMode::SessionDropsResources
             | HttpMode::LiveSse
             | HttpMode::LiveGet
     )
@@ -1285,7 +1320,10 @@ async fn handle_http_connection(
         && ((mode == HttpMode::SessionExpiredList && rpc_method == "tools/list")
             || (mode == HttpMode::SessionExpiredCall && rpc_method == "tools/call")
             || (mode == HttpMode::SessionExpiredPrompt && rpc_method == "prompts/get")
-            || (mode == HttpMode::SessionExpiredRead && rpc_method == "resources/read"))
+            || (matches!(
+                mode,
+                HttpMode::SessionExpiredRead | HttpMode::SessionDropsResources
+            ) && rpc_method == "resources/read"))
     {
         return write_text(&mut stream, 404, "Not Found", "session expired").await;
     }
@@ -1327,6 +1365,9 @@ async fn handle_http_connection(
                         },
                         "serverInfo": { "name": "mock-http-live", "version": "0.1.0" },
                     })
+                } else if mode == HttpMode::SessionDropsResources && initialize_count > 1 {
+                    json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}},
+                        "serverInfo":{"name":"gateway","version":"1"}})
                 } else if http_extras_mode(mode) {
                     json!({
                         "protocolVersion": "2025-06-18",
@@ -1366,7 +1407,10 @@ async fn handle_http_connection(
                 }
             } else {
                 let mut tools = http_tools();
-                if mode == HttpMode::SessionExpiredRead {
+                if matches!(
+                    mode,
+                    HttpMode::SessionExpiredRead | HttpMode::SessionDropsResources
+                ) {
                     for tool in &mut tools {
                         if tool["name"] == "echo" {
                             tool["_meta"] = json!({"ui":{"resourceUri":"ui://echo/view"}});
@@ -4520,8 +4564,42 @@ async fn hiding_a_tool_cannot_transfer_its_permission_name_to_a_colliding_tool()
 }
 
 #[tokio::test]
+async fn app_gateway_metadata_without_resources_keeps_plain_results_and_tool_visibility() {
+    for mode in [
+        "app",
+        "app_legacy_gateway",
+        "app_modern_gateway",
+        "app_bad_resources",
+    ] {
+        let manager = McpManager::with_timeout(SMALL_TIMEOUT).with_app_views(true);
+        let mut config = stdio_config("wx", mode, None);
+        if mode == "app_modern_gateway" {
+            config.protocol = Some(opencode_integrations::mcp::McpProtocol::Modern);
+        }
+        let info = connected_info(manager.connect_all(std::slice::from_ref(&config)).await);
+        assert_eq!(info.tool_count, 2);
+        assert_eq!(
+            tool_names(&manager.tools()),
+            BTreeSet::from(["wx_report".to_owned(), "wx_web".to_owned()])
+        );
+        let temp = TempDir::new().unwrap();
+        let (ctx, _) = allowing_context(&temp);
+        let report = find_tool(&manager.tools(), "wx_report");
+        assert!(report.execute(json!({"fail":true}), &ctx).await.is_err());
+        let out = report
+            .execute(json!({"city":"Vancouver"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(out.content, "model fallback");
+        assert!(!out.metadata.to_string().contains("view-only"));
+        assert!(manager.app_views(ctx.session_id).is_empty(), "{mode}");
+        manager.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn app_views_are_explicit_live_and_bound_to_the_original_call_and_connection() {
-    for mode in ["no_app", "app", "app_modern"] {
+    for mode in ["no_app", "app_resources", "app_legacy", "app_modern"] {
         let enabled = mode != "no_app";
         let manager = McpManager::with_timeout(SMALL_TIMEOUT).with_app_views(enabled);
         let mut config = stdio_config("wx", mode, None);
@@ -4593,7 +4671,7 @@ async fn app_view_storage_evicts_old_calls_and_replaces_only_an_exact_repeated_c
     let manager = McpManager::with_timeout(SMALL_TIMEOUT).with_app_views(true);
     let _ = connected_info(
         manager
-            .connect_all(&[stdio_config("wx", "app", None)])
+            .connect_all(&[stdio_config("wx", "app_resources", None)])
             .await,
     );
     let temp = TempDir::new().unwrap();
@@ -6075,6 +6153,44 @@ async fn bound_prompt_duplicate_display_names_are_resolved_by_client_id() {
     manager.shutdown().await;
     first.stop().await;
     second.stop().await;
+}
+
+#[tokio::test]
+async fn replacement_sessions_must_readvertise_resources_for_new_app_calls() {
+    for mode in [
+        HttpMode::SessionExpiredRead,
+        HttpMode::SessionDropsResources,
+    ] {
+        let mock = HttpMock::start(mode).await;
+        let manager = McpManager::with_timeout(SMALL_TIMEOUT).with_app_views(true);
+        connected_info(manager.connect_all(&[mock.config("remote")]).await);
+        let temp = TempDir::new().unwrap();
+        let (mut ctx, _) = allowing_context(&temp);
+        let echo = find_tool(&manager.tools(), "remote_echo");
+        echo.execute(json!({"text":"before"}), &ctx).await.unwrap();
+        let first = manager.app_views(ctx.session_id).remove(0);
+        assert!(manager.read_app_view(&first).await.is_err());
+        assert!(manager.app_view_target(&first).is_none());
+        ctx.message_id = Uuid::new_v4();
+        let output = echo.execute(json!({"text":"after"}), &ctx).await.unwrap();
+        assert!(output.content.contains("after"));
+        let links = manager.app_views(ctx.session_id);
+        if mode == HttpMode::SessionExpiredRead {
+            assert_eq!(links.len(), 1);
+            assert_eq!(links[0].message_id, ctx.message_id);
+        } else {
+            assert!(links.is_empty());
+        }
+        assert_eq!(
+            mock.recorded()
+                .iter()
+                .filter(|r| r.rpc_method() == Some("resources/read"))
+                .count(),
+            1
+        );
+        manager.shutdown().await;
+        mock.stop().await;
+    }
 }
 
 #[tokio::test]

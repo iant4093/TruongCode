@@ -49,11 +49,21 @@ pub(crate) struct McpClient {
     // A remembered event grant must not transfer to a replacement connection
     // with a reused name, nor provide an offline oracle for private arguments.
     event_review_key: std::sync::OnceLock<ring::hmac::Key>,
+    // A gateway may forward tool metadata without forwarding resources.
+    // The negotiated capability, not a nonempty resources/list, grants
+    // access to private views, which need not appear in the public list.
+    app_resources: std::sync::OnceLock<u64>,
 }
 
 impl McpClient {
     pub(super) fn session_generation(&self) -> u64 {
         self.transport.session_generation()
+    }
+
+    pub(super) fn supports_app_view(&self, generation: u64) -> bool {
+        self.app_resources.get().is_some_and(|initial| {
+            *initial == generation || self.transport.renewed_app_resources() == Some(generation)
+        })
     }
 
     pub(super) fn new(
@@ -75,6 +85,7 @@ impl McpClient {
             timeouts: config.timeout,
             modern,
             event_review_key: std::sync::OnceLock::new(),
+            app_resources: std::sync::OnceLock::new(),
         }
     }
 
@@ -186,6 +197,9 @@ impl McpClient {
             self.transport
                 .notify("notifications/initialized", None)
                 .await?;
+        }
+        if capabilities.resources {
+            let _ = self.app_resources.set(self.session_generation());
         }
         Ok(InitializeOutcome {
             protocol_version: negotiated,

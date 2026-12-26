@@ -1,9 +1,9 @@
-import { memo, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ImageOff } from 'lucide-react';
 import type { ImageAttachmentInput, ToolResultImage } from '../contract';
 import { imageAltText, imageDataUrl, TOOL_RESULT_IMAGE_TYPES, toolResultImageAlt } from '../lib/attachments';
 import { canScale, paintThumbnail, thumbnailTarget, type ImageSource } from '../lib/imageThumbnail';
-import type { PreviewImage } from './ImageLightbox';
+import { ImageGalleryContext, type PreviewImage } from './ImageLightbox';
 
 type Phase = 'waiting' | 'drawing' | 'drawn' | 'original' | 'loaded' | 'error';
 interface Tile { source: ImageSource; phase: Phase }
@@ -15,7 +15,7 @@ export const ImageThumbnail = memo(function ImageThumbnail({
   image, onOpen, testIdPrefix,
 }: {
   image: ImageAttachmentInput | ToolResultImage;
-  onOpen: (preview: PreviewImage, trigger: HTMLElement) => void;
+  onOpen?: (preview: PreviewImage, trigger: HTMLElement) => void;
   /** Tool grids use their own selectors and alt text in both surfaces. */
   testIdPrefix?: string;
 }) {
@@ -36,6 +36,13 @@ export const ImageThumbnail = memo(function ImageThumbnail({
   const observe = typeof IntersectionObserver === 'function';
   const phase = tile?.source === source ? tile.phase : observe ? 'waiting' : 'original';
   const failed = !source || phase === 'error';
+  const gallery = useContext(ImageGalleryContext);
+  const register = gallery?.register;
+  useLayoutEffect(() => {
+    const button = trigger.current;
+    if (!register || !button || failed || !source || onOpen) return;
+    return register({ button, preview: () => ({ src: imageDataUrl(source.mime, source.data), alt }) });
+  }, [register, onOpen, source, failed, alt]);
 
   useLayoutEffect(() => {
     const button = trigger.current;
@@ -149,7 +156,10 @@ export const ImageThumbnail = memo(function ImageThumbnail({
       className={base + (loading ? ' is-loading' : phase === 'waiting' ? '' : ' is-loaded')}
       aria-label={'Preview image: ' + alt} title={alt + ' — click to preview'}
       data-testid={tool ? testIdPrefix + '-thumb' : 'turn-attachment'}
-      onClick={(event) => onOpen({ src: imageDataUrl(source.mime, source.data), alt }, event.currentTarget)}
+      onClick={event => {
+        if (onOpen) onOpen({ src: imageDataUrl(source.mime, source.data), alt }, event.currentTarget);
+        else gallery?.open(event.currentTarget);
+      }}
     >
       {original ? (
         <img ref={originalImage} className={pixels} src={imageDataUrl(source.mime, source.data)} alt={alt}

@@ -2,6 +2,7 @@
 //! private input for this route. Retained items must not be pruned, translated
 //! into tools or forwarded to an alternate summary model.
 //! <https://developers.openai.com/api/docs/guides/compaction>
+//! <https://docs.grok.com/developers/advanced-api-usage/context-compaction>
 
 use super::{
     responses_stream, CompletionRequest, Message, MessagePart, OpenAiCompatProvider, Protocol,
@@ -15,13 +16,25 @@ use opencode_core::{ProviderKind, ProviderReplay, ProviderSpec};
 use serde_json::{json, Value};
 
 const ROUTE: &str = "https://api.openai.com/v1/responses";
-const URL: &str = "https://api.openai.com/v1/responses/compact";
+const XAI: &str = "https://api.x.ai/v1/responses";
+const GROK: &str = "https://api.grok.com/v1/responses";
+const GROK_MODEL: &str = "grok-4.7";
 const RECORD: &str = "openai_responses_compaction";
 const MAX_ITEMS: usize = 8192;
 
-fn eligible(provider: &str, base: &str, model: &str) -> bool {
-    provider == "openai"
-        && base.strip_suffix('/').unwrap_or(base) == ROUTE
+/// Match the exact credential host. Never send a request to the other
+/// origin, even if both are operated by the same model provider.
+fn route(provider: &str, base: &str, model: &str) -> Option<&'static str> {
+    let base = base.strip_suffix('/').unwrap_or(base);
+    if provider == "xai" && model == GROK_MODEL {
+        return match base {
+            "https://api.x.ai/v1" | XAI => Some(XAI),
+            "https://api.grok.com/v1" | GROK => Some(GROK),
+            _ => None,
+        };
+    }
+    (provider == "openai"
+        && base == ROUTE
         && matches!(
             model,
             "gpt-6.3-astra"
@@ -41,7 +54,8 @@ fn eligible(provider: &str, base: &str, model: &str) -> bool {
                 | "gpt-5.4-mini"
                 | "gpt-5.2"
                 | "gpt-5.2-pro"
-        )
+        ))
+    .then_some(ROUTE)
 }
 
 /// Catalog eligibility only. The provider verifies the active credential
@@ -49,7 +63,7 @@ fn eligible(provider: &str, base: &str, model: &str) -> bool {
 pub fn supports_native_compaction(provider: &ProviderSpec, model: &str) -> bool {
     provider.kind == ProviderKind::OpenAiCompat
         && !provider.model_aliases.contains_key(model)
-        && eligible(&provider.id, &provider.base_url, model)
+        && route(&provider.id, &provider.base_url, model).is_some()
 }
 
 fn invalid() -> ProviderError {
@@ -202,10 +216,36 @@ fn native_input_limit(status: u16, body: &str) -> Option<ProviderError> {
 }
 
 impl OpenAiCompatProvider {
+    fn compaction_route(&self, model: &str) -> Option<&'static str> {
+        if self.model_aliases.contains_key(model)
+            || matches!(self.config.api_key.trim(), "" | "public")
+        {
+            return None;
+        }
+        route(&self.provider_id, &self.config.base_url, model)
+    }
+
     pub(super) fn compaction_available(&self, model: &str) -> bool {
-        !self.model_aliases.contains_key(model)
-            && eligible(&self.provider_id, &self.config.base_url, model)
-            && !matches!(self.config.api_key.trim(), "" | "public")
+        self.compaction_route(model).is_some()
+    }
+
+    /// Ordinary Grok requests keep the user's selected protocol. A runner
+    /// explicitly using a native window needs Responses for this request.
+    /// Restore_input verifies its position, route and signature before POST.
+    pub(super) fn checkpoint_endpoint(
+        &self,
+        request: &CompletionRequest,
+    ) -> Result<Option<&'static str>, ProviderError> {
+        let has_window = request.messages.iter().flat_map(|m| &m.parts).any(
+            |part| matches!(part,MessagePart::ProviderReplay(state) if state.provider==RECORD),
+        );
+        if has_window {
+            return self
+                .compaction_route(&request.model_id)
+                .map(Some)
+                .ok_or_else(invalid);
+        }
+        Ok(None)
     }
 
     fn compact_request(
@@ -213,12 +253,13 @@ impl OpenAiCompatProvider {
         request: &CompletionRequest,
         boundary: NativeBoundary,
     ) -> Result<(Scope, Value), ProviderError> {
-        if !self.compaction_available(&request.model_id) {
+        let Some(endpoint) = self.compaction_route(&request.model_id) else {
             return Err(ProviderError::Unsupported {
-                message: "Native compaction requires a supported direct OpenAI Responses model."
-                    .into(),
+                message:
+                    "Native compaction requires a supported direct OpenAI or xAI Responses model."
+                        .into(),
             });
-        }
+        };
         if request.messages.is_empty()
             || request.messages.iter().any(|row| {
                 row.session_id != boundary.session_id
@@ -238,11 +279,12 @@ impl OpenAiCompatProvider {
         {
             return Err(invalid());
         }
-        let (url, Protocol::Responses { scope, .. }, mut body) = self.prepare(request, false)?
+        let (url, Protocol::Responses { scope, .. }, mut body) =
+            self.prepare_at(request, false, endpoint.to_owned())?
         else {
             return Err(invalid());
         };
-        if url != ROUTE
+        if url != endpoint
             || !body["input"].as_array().is_some_and(|items| {
                 !items.is_empty()
                     && !items
@@ -252,11 +294,12 @@ impl OpenAiCompatProvider {
         {
             return Err(invalid());
         }
-        // Keep the same instructions and tool schemas. Generation, storage
-        // and priority controls do not belong to the standalone endpoint.
-        body.as_object_mut()
-            .ok_or_else(invalid)?
-            .retain(|key, _| matches!(key.as_str(), "model" | "instructions" | "tools" | "input"));
+        // The xAI standalone endpoint accepts only model and input.
+        // Generation, storage and priority controls belong to neither.
+        body.as_object_mut().ok_or_else(invalid)?.retain(|key, _| {
+            matches!(key.as_str(), "model" | "input")
+                || (endpoint == ROUTE && matches!(key.as_str(), "instructions" | "tools"))
+        });
         Ok((scope, body))
     }
 
@@ -324,6 +367,7 @@ impl OpenAiCompatProvider {
 }
 
 fn finish(
+    endpoint: &str,
     scope: &Scope,
     boundary: NativeBoundary,
     canonical: &[&Message],
@@ -335,6 +379,16 @@ fn finish(
     }
     if response["object"] != "response.compaction" || !response["error"].is_null() {
         return Err(invalid());
+    }
+    if endpoint != ROUTE {
+        // xAI returns one opaque item and no other retained rows. Keep it
+        // verbatim. Do not accept hosted tools or a different model's input.
+        if response["model"] != GROK_MODEL
+            || !matches!(response["output"].as_array().map(Vec::as_slice),
+            Some([item]) if item["type"]=="compaction" && item["id"].as_str().is_some_and(|id|!id.trim().is_empty()))
+        {
+            return Err(invalid());
+        }
     }
     seal(scope, boundary, canonical, response["output"].take()).ok_or_else(invalid)
 }
@@ -349,8 +403,13 @@ impl NativeCompactor for OpenAiCompatProvider {
         meter: &mut AuxiliaryMeter<'_>,
     ) -> Result<ProviderReplay, ProviderError> {
         let (scope, body) = self.compact_request(&request, boundary)?;
-        let response = self.send_compact(URL, &body).await?;
-        finish(&scope, boundary, canonical, response, meter)
+        let endpoint = self
+            .compaction_route(&request.model_id)
+            .ok_or_else(invalid)?;
+        let response = self
+            .send_compact(&format!("{endpoint}/compact"), &body)
+            .await?;
+        finish(endpoint, &scope, boundary, canonical, response, meter)
     }
 
     fn accepts_checkpoint(
@@ -359,10 +418,10 @@ impl NativeCompactor for OpenAiCompatProvider {
         checkpoint: &NativeCheckpoint,
         canonical: &[&Message],
     ) -> bool {
-        if !self.compaction_available(model) {
+        let Some(endpoint) = self.compaction_route(model) else {
             return false;
-        }
-        let scope = Scope::new(&self.provider_id, ROUTE, model, &self.config.api_key);
+        };
+        let scope = Scope::new(&self.provider_id, endpoint, model, &self.config.api_key);
         let state = &checkpoint.state;
         if verified(&scope, state, checkpoint.boundary).is_none() {
             return false;

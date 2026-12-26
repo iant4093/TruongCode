@@ -18,16 +18,18 @@
 // button close it (FileViewer's capture handler owns Esc/Tab while it is up),
 // focus moves to the close button on open and returns to the expand button on
 // close.
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type {
   KeyboardEvent as ReactKeyboardEvent,
   MouseEvent as ReactMouseEvent,
   PointerEvent as ReactPointerEvent,
+  ReactNode,
   RefObject,
   SyntheticEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { Maximize2, X, ZoomIn, ZoomOut } from 'lucide-react';
+import { Check, Copy, Maximize2, X, ZoomIn, ZoomOut } from 'lucide-react';
+import { copyableRaster, copyImagePng, type ImageCopyResult } from '../lib/imageClipboard';
 import {
   actualImageZoom,
   accumulateImageWheelZoom,
@@ -52,6 +54,16 @@ import {
   type ImageZoomState,
 } from '../lib/imageViewer';
 
+const copyLabels = {
+  pending: 'Copying PNG…',
+  copied: 'Image copied as PNG',
+  unavailable: 'PNG copy is unavailable here. Copy the image from another app.',
+  blocked: 'Clipboard access blocked. Allow access and try again.',
+  large: 'Too large to copy. Use an image up to 16 megapixels and 8192 px per side.',
+  failed: 'Couldn’t copy the image. Try again or copy from another app.',
+  stale: 'Image copy interrupted. Try again.',
+};
+
 export function ImageZoomViewer({
   src,
   alt,
@@ -63,19 +75,20 @@ export function ImageZoomViewer({
   onNaturalSize,
   fullscreen,
   onFullscreenChange,
+  galleryHeader,
 }: {
   src: string;
   alt: string;
   name: string;
-  /** Meta caption shown under the image in the fullscreen overlay. */
-  meta: string;
   natural: ImageSize | null;
   zoom: ImageZoomState;
   onZoomChange: (next: ImageZoomState) => void;
   onNaturalSize: (size: ImageSize) => void;
-  fullscreen: boolean;
-  onFullscreenChange: (open: boolean) => void;
-}) {
+} & (
+  | { meta: string; fullscreen: boolean; onFullscreenChange: (open: boolean) => void; galleryHeader?: never }
+  // A chat gallery already owns the modal, focus and previous/next controls.
+  | { galleryHeader: ReactNode; meta?: never; fullscreen?: never; onFullscreenChange?: never }
+)) {
   const inlineStageRef = useRef<HTMLDivElement>(null);
   const fullscreenStageRef = useRef<HTMLDivElement>(null);
   const imageRef = useRef<HTMLImageElement>(null);
@@ -92,6 +105,19 @@ export function ImageZoomViewer({
   const [inlineSize, setInlineSize] = useState<ImageSize>({ width: 0, height: 0 });
   const [fullscreenSize, setFullscreenSize] = useState<ImageSize>({ width: 0, height: 0 });
   const [dragging, setDragging] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const canCopy = useMemo(() => copyableRaster(src), [src]);
+  const [copy, setCopy] = useState<ImageCopyResult | 'pending' | null>(null);
+  const copying = useRef<symbol | null>(null);
+  useLayoutEffect(() => {
+    setCopy(null);
+    return () => { copying.current = null; };
+  }, [src, name, fullscreen, natural?.width, natural?.height]);
+  useEffect(() => {
+    if (!copy || copy === 'pending') return;
+    const timer = window.setTimeout(() => setCopy(null), copy === 'copied' ? 2200 : 6000);
+    return () => window.clearTimeout(timer);
+  }, [copy]);
 
   const stageSize = fullscreen ? fullscreenSize : inlineSize;
   const scale = imageZoomScale(zoom, natural, stageSize);
@@ -191,12 +217,14 @@ export function ImageZoomViewer({
 
   // --- Focus: move into the fullscreen dialog on open, back to expand on close
   useEffect(() => {
-    if (fullscreen) {
-      fullscreenCloseRef.current?.focus();
-    } else if (wasFullscreenRef.current) {
-      expandRef.current?.focus();
-    }
-    wasFullscreenRef.current = fullscreen;
+    const restore = wasFullscreenRef.current;
+    wasFullscreenRef.current = !!fullscreen;
+    if (document.hidden || !document.hasFocus()) return;
+    if (fullscreen) return fullscreenCloseRef.current?.focus({ preventScroll: true });
+    const button = expandRef.current;
+    if (!restore || !button?.isConnected || document.activeElement !== document.body ||
+        button.closest('[inert], [hidden], [aria-hidden="true"]')) return;
+    button.focus({ preventScroll: true });
   }, [fullscreen]);
 
   // A cached data URL can finish decoding before React's `onLoad` listener is
@@ -204,7 +232,7 @@ export function ImageZoomViewer({
   // without remounting the <img> (so no new load event fires). In both cases
   // Fit would stay stuck at 100%: re-check `complete` and report the real size
   // whenever the image or the parent's natural size changes.
-  useEffect(() => {
+  useLayoutEffect(() => {
     const image = imageRef.current;
     if (image === null || !image.complete || image.naturalWidth <= 0 || image.naturalHeight <= 0) {
       return;
@@ -274,6 +302,8 @@ export function ImageZoomViewer({
 
   // --- Keyboard (scope-local; Ctrl/⌘/Alt chords pass through) ---------------
   function handleKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
+    if (event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229 ||
+        (event.shiftKey && event.key.startsWith('Arrow'))) return;
     const action = imageViewerKeyAction({
       key: event.key,
       ctrlKey: event.ctrlKey,
@@ -398,6 +428,28 @@ export function ImageZoomViewer({
     }
   }
 
+  async function copyImage(event: ReactMouseEvent<HTMLButtonElement>) {
+    const image = imageRef.current;
+    const button = event.currentTarget;
+    if (!canCopy || !image || !natural || copying.current || event.defaultPrevented || !event.isTrusted ||
+        event.button || event.detail > 1 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+    const token = Symbol();
+    copying.current = token;
+    setCopy('pending');
+    const result = await copyImagePng(image, src, () => {
+      const stage = (fullscreen ? fullscreenStageRef : inlineStageRef).current;
+      if (copying.current !== token || !button.isConnected || !stage || imageRef.current !== image ||
+          natural.width !== image.naturalWidth || natural.height !== image.naturalHeight) return false;
+      // A dialog may have covered a still-mounted preview during encoding.
+      const { left, top, width, height } = stage.getBoundingClientRect();
+      return width > 0 && height > 0 &&
+        stage.contains(document.elementFromPoint(left + width / 2, top + height / 2));
+    });
+    if (copying.current !== token) return;
+    copying.current = null;
+    setCopy(result);
+  }
+
   // --- Shared UI ------------------------------------------------------------
   function renderToolbar() {
     const percentLabel = formatImageZoomPercent(displayPercent);
@@ -409,6 +461,13 @@ export function ImageZoomViewer({
         role="toolbar"
         aria-label="Image zoom controls"
         data-image-toolbar
+        onMouseDown={event => {
+          if (event.button || !(event.target as Element).closest('button:enabled')) return;
+          // WebKit drops keyboard focus on a mouse-activated button, and a
+          // zoom limit can disable that button. Keep shortcuts in the stage.
+          event.preventDefault();
+          (fullscreen ? fullscreenStageRef : inlineStageRef).current?.focus({ preventScroll: true });
+        }}
       >
         <button
           type="button"
@@ -461,6 +520,25 @@ export function ImageZoomViewer({
         >
           1:1
         </button>
+        {canCopy && <button
+          type="button"
+          className="icon-button image-viewer-tool"
+          data-image-copy
+          disabled={!natural}
+          aria-disabled={copy === 'pending' || undefined}
+          aria-busy={copy === 'pending' || undefined}
+          aria-label="Copy image as PNG"
+          title="Copy image as PNG (one frame for animations)"
+          onKeyDown={event => {
+            if ((event.key === 'Enter' || event.key === ' ') && (event.repeat || event.nativeEvent.isComposing ||
+                event.keyCode === 229 || event.altKey || event.shiftKey || event.metaKey || event.ctrlKey)) {
+              event.preventDefault();
+            }
+          }}
+          onClick={copyImage}
+        >
+          {copy === 'copied' ? <Check size={15} aria-hidden="true" /> : <Copy size={15} aria-hidden="true" />}
+        </button>}
       </div>
     );
   }
@@ -497,10 +575,17 @@ export function ImageZoomViewer({
           draggable={false}
           data-image-preview
           style={{
+            // Never paint the unscaled original while a new gallery item
+            // is still decoding or its first fitted size is being measured.
+            visibility: galleryHeader && (!natural || !stageSize.width || !stageSize.height) ? 'hidden' : undefined,
             transform: `translate(-50%, -50%) translate(${effectivePan.x}px, ${effectivePan.y}px) scale(${scale})`,
           }}
           onLoad={handleImageLoad}
+          onError={galleryHeader ? () => setFailed(true) : undefined}
         />
+        {copy && <span data-image-copy-status className="image-viewer-copy-status" role="status">
+          {copyLabels[copy]}
+        </span>}
       </div>
     );
   }
@@ -557,22 +642,28 @@ export function ImageZoomViewer({
       data-image-zoom-mode={zoom.mode}
       onKeyDown={handleKeyDown}
     >
-      <div className="image-viewer-bar">
+      {galleryHeader}
+      {galleryHeader && (failed
+        ? <span className="image-lightbox-failed" role="status">Image preview unavailable.</span>
+        : renderStage(inlineStageRef))}
+      {!failed && <div className="image-viewer-bar">
         {renderToolbar()}
-        <span className="image-viewer-hint">Drag to pan · Ctrl/⌘ + scroll to zoom</span>
-        <button
-          ref={expandRef}
-          type="button"
-          className="icon-button image-viewer-tool image-viewer-expand"
-          onClick={() => onFullscreenChange(true)}
-          aria-label="Open image fullscreen"
-          title="Fullscreen"
-          data-image-fullscreen-toggle
-        >
-          <Maximize2 size={15} aria-hidden="true" />
-        </button>
-      </div>
-      {renderStage(inlineStageRef)}
+        {onFullscreenChange && <>
+          <span className="image-viewer-hint">Drag to pan · Ctrl/⌘ + scroll to zoom</span>
+          <button
+            ref={expandRef}
+            type="button"
+            className="icon-button image-viewer-tool image-viewer-expand"
+            onClick={() => onFullscreenChange(true)}
+            aria-label="Open image fullscreen"
+            title="Fullscreen"
+            data-image-fullscreen-toggle
+          >
+            <Maximize2 size={15} aria-hidden="true" />
+          </button>
+        </>}
+      </div>}
+      {!galleryHeader && renderStage(inlineStageRef)}
     </div>
   );
 }

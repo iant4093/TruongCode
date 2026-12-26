@@ -1,6 +1,6 @@
+import { ProjectIcon } from './ProjectIcon';
 import { Fragment, useId, useLayoutEffect, useRef, useState, type HTMLAttributes, type KeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { Folder } from 'lucide-react';
 import type { HomeSession, SessionDto } from '../contract';
 import { tabTitleAttribute, type TabView } from '../lib/tabs';
 import { workspaceBasename } from '../lib/view';
@@ -199,7 +199,7 @@ function SessionTabPreview({ id, tab, anchor }: {
     <div ref={ref} id={id} className="session-tab-preview" role="tooltip">
       {tab.workspacePath && (
         <span className="session-tab-preview-project">
-          <Folder size={13} aria-hidden="true" />
+          <ProjectIcon path={tab.workspacePath} size={13} />
           <bdi>{workspaceBasename(tab.workspacePath)}</bdi>
         </span>
       )}

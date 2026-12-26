@@ -21,7 +21,13 @@ pub(super) fn advertise(capabilities: &mut Value) {
 }
 
 pub(super) fn resource_uri(tool: &Value) -> Option<&str> {
-    let uri = tool.get("_meta")?.get("ui")?.get("resourceUri")?.as_str()?;
+    let meta = tool.get("_meta")?;
+    // The nested field is authoritative. A malformed new declaration
+    // must not quietly recover a different view from a legacy alias.
+    let uri = match meta.get("ui").and_then(|ui| ui.get("resourceUri")) {
+        Some(value) => value.as_str()?,
+        None => meta.get("ui/resourceUri")?.as_str()?,
+    };
     let path = uri.strip_prefix("ui://")?;
     (!path.is_empty()
         && uri.len() <= MAX_RESOURCE_URI_CHARS
@@ -306,6 +312,18 @@ mod tests {
         let parse =
             |uri: &str| resource_uri(&json!({"_meta":{"ui":{"resourceUri":uri}}})).is_some();
         assert!(parse("ui://weather/chart"));
+        let legacy = |value: &str| json!({"_meta":{"ui/resourceUri":value}});
+        assert_eq!(
+            resource_uri(&legacy("ui://legacy/view")),
+            Some("ui://legacy/view")
+        );
+        let mut both = legacy("ui://legacy/view");
+        both["_meta"]["ui"] = json!({"resourceUri":"ui://new/view"});
+        assert_eq!(resource_uri(&both), Some("ui://new/view"));
+        for bad in [Value::Null, json!(false), json!("https://example.invalid")] {
+            both["_meta"]["ui"]["resourceUri"] = bad;
+            assert_eq!(resource_uri(&both), None);
+        }
         for uri in [
             "ui://",
             "file:///config",
@@ -315,6 +333,7 @@ mod tests {
             " ui://chart",
         ] {
             assert!(!parse(uri));
+            assert!(resource_uri(&legacy(uri)).is_none());
         }
         assert!(!parse(&format!(
             "ui://{}",

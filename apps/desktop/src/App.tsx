@@ -25,6 +25,7 @@ import {
   Copy,
   FileDiff,
   Folder,
+  Shapes,
   FolderOpen,
   FolderPlus,
   Pencil,
@@ -412,7 +413,11 @@ import { MoveSessionModal } from './components/MoveSessionModal';
 import { NoticeBanner } from './components/Notice';
 import { PermissionModal } from './components/PermissionModal';
 import { PROJECT_MENU_ID, ProjectMenu } from './components/ProjectMenu';
-import { ProjectNameDialog, type ProjectNameTarget } from './components/ProjectNameDialog';
+import { ProjectIcon, ProjectIconContext, ProjectIconDialog } from './components/ProjectIcon';
+import { loadProjectIcons, PROJECT_ICONS_KEY, saveProjectIcon, type ProjectIconId, type ProjectIcons } from './lib/projectIcons';
+import {
+  ProjectNameDialog, resumeProjectEdit, type ProjectEdit, type ProjectEditDraft, type ProjectEditTarget,
+} from './components/ProjectNameDialog';
 import {
   loadProjectNames, namedProjects, PROJECT_NAMES_KEY, saveProjectName, validProjectNamePath, type ProjectNames,
 } from './lib/projectNames';
@@ -1308,7 +1313,8 @@ interface AppState {
   /** Recent projects from session history for the shared project switcher. */
   projects: ProjectDto[];
   projectNames: ProjectNames;
-  projectNameTarget: ProjectNameTarget | null;
+  projectIcons: ProjectIcons;
+  projectEditTarget: ProjectEditTarget | null;
   /** Trigger element of the open recent-project menu (null when closed). */
   projectMenuAnchor: HTMLElement | null;
   /** T37: worktrees of the active Git repository (null before load / non-git). */
@@ -1550,6 +1556,7 @@ const TAB_MENU_ICONS: Record<string, ContextMenuIcon> = {
 const PROJECT_MENU_ICONS: Record<string, ContextMenuIcon> = {
   'project-open': FolderOpen,
   'project-name': Pencil,
+  'project-icon': Shapes,
   'project-search': Search,
   'project-read': CheckCircle2,
   'project-switch': ChevronsUpDown,
@@ -1764,11 +1771,11 @@ function discardSessionImport(ticket?: string) {
   if (ticket) void cancelOpenCodeImport(ticket).catch(() => { /* The native review also expires. */ });
 }
 
-function ownsProjectName(s: AppState, target: ProjectNameTarget) {
+function ownsProjectEdit(s: AppState, target: ProjectEditTarget) {
   if (s.view !== target.view || s.composerOwner !== target.owner || s.board.workspacePath !== target.workspace ||
       s.overview?.workspace_path !== target.workspace || s.tabSectionDialog || s.settingsProjectAdding ||
       (target.view === 'settings' && s.settingsTab !== 'projects') ||
-      sectionActionBlocked(s.projectNameTarget ? { ...s, projectNameTarget: null } : s)) return false;
+      sectionActionBlocked(s.projectEditTarget ? { ...s, projectEditTarget: null } : s)) return false;
   const projects = s.overview.projects.filter((row) => row.path === target.path);
   return projects.length === 1 && projects[0]?.name === target.folder;
 }
@@ -1803,7 +1810,7 @@ function chatSwitchBlocked(cur: AppState): boolean {
 }
 
 function displayTransitionLocked(cur: AppState, restoring = false): boolean {
-  return cur.phase !== 'ready' || cur.setupReconfigure || !!cur.retainedSubmission || !!cur.rewindTarget || !!cur.pinFolderDialog || !!cur.projectNameTarget ||
+  return cur.phase !== 'ready' || cur.setupReconfigure || !!cur.retainedSubmission || !!cur.rewindTarget || !!cur.pinFolderDialog || !!cur.projectEditTarget ||
     !!cur.workspaceAccessDialog || !!cur.tabSectionDialog || !!cur.snoozeDialog || !!cur.sessionJobs || !!cur.workerActivity || !!cur.workspaceStats || !!cur.sideQuestion || !!cur.goalSession ||
     (cur.navigating && !restoring) ||
     cur.pendingSessionId !== null || cur.resyncing || cur.workspaceBusy || cur.enablingEditing ||
@@ -2215,7 +2222,8 @@ function initialAppState(): AppState {
     mcpBinding: null,
     projects: [],
     projectNames: loadProjectNames(),
-    projectNameTarget: null,
+    projectIcons: loadProjectIcons(),
+    projectEditTarget: null,
     projectMenuAnchor: null,
     worktrees: null,
     worktreesLoading: false,
@@ -2461,6 +2469,9 @@ export function App() {
   const fileMentionEpoch = useRef(0);
   const directoryIntent = useRef<DirectoryIntent | null>(null);
   const draftRead = useRef<AttachmentRead | null>(null);
+  // A blocking prompt can unmount a profile editor. Keep just one in-memory
+  // edit without retaining the old DOM node or automatically reopening it.
+  const projectDraft = useRef<ProjectEditDraft | null>(null);
   const update = useCallback((updater: (current: AppState) => AppState, adoptedDraftOwner?: number) => {
     let next = updater(ref.current);
     if (next === ref.current) return;
@@ -3076,8 +3087,15 @@ export function App() {
     if (prior.sessionUi.pinned !== next.sessionUi.pinned ||
         prior.sessionUi.pinFolders !== next.sessionUi.pinFolders ||
         prior.sessionUi.pinOrder !== next.sessionUi.pinOrder) pinRevision.current++;
-    if (next.projectNameTarget && !ownsProjectName(next, next.projectNameTarget)) {
-      next = { ...next, projectNameTarget: null };
+    const unsaved = projectDraft.current;
+    if (unsaved && (changedOwner || previous.preferences.activeTabId !== next.preferences.activeTabId ||
+        next.composerOwner !== unsaved.owner || next.board.workspacePath !== unsaved.workspace ||
+        (unsaved.kind === 'icon' ? next.projectIcons : next.projectNames).get(unsaved.path) !== unsaved.before ||
+        (next.overview && !next.overview.projects.some((p) => p.path === unsaved.path && p.name === unsaved.folder)))) {
+      projectDraft.current = null;
+    }
+    if (next.projectEditTarget && !ownsProjectEdit(next, next.projectEditTarget)) {
+      next = { ...next, projectEditTarget: null };
     }
     if (next.pinFolderDialog && (changedOwner || prior.view !== next.view ||
         sectionActionBlocked({ ...next, pinFolderDialog: null }) || !pinDialogCurrent(next, next.pinFolderDialog))) {
@@ -5712,6 +5730,9 @@ export function App() {
     const changed = (event: StorageEvent) => {
       if (event.key === null || event.key === PROJECT_NAMES_KEY) {
         update((s) => ({ ...s, projectNames: loadProjectNames() }));
+      }
+      if (event.key === null || event.key === PROJECT_ICONS_KEY) {
+        update((s) => ({ ...s, projectIcons: loadProjectIcons() }));
       }
     };
     window.addEventListener('storage', changed);
@@ -14050,27 +14071,51 @@ export function App() {
     });
   }
 
-  function projectNameEditable(s: AppState, target: ProjectNameTarget) {
+  function projectEditable(s: AppState, target: ProjectEditTarget) {
     return windowVisible() && !s.overviewLoading && !s.overviewError &&
       target.anchor.isConnected && target.anchor.matches('button:enabled') &&
       target.anchor.dataset.projectPath === target.path && validProjectNamePath(target.path) &&
-      s.projectNames.get(target.path) === target.before && ownsProjectName(s, target);
+      (target.kind === 'icon' ? s.projectIcons : s.projectNames).get(target.path) === target.before &&
+      ownsProjectEdit(s, target);
   }
 
-  function finishProjectName(target: ProjectNameTarget | null, apply: boolean, name?: string) {
+  function rememberProjectEdit(target: ProjectEditTarget | null, edit: ProjectEdit) {
+    if (!target || target !== ref.current.projectEditTarget || edit.kind !== target.kind) return;
+    const { owner, workspace, path, folder, before } = target;
+    const changed = edit.kind === 'name'
+      ? edit.name !== (before ?? folder) && edit.name.length <= 256
+      : edit.icon !== before;
+    projectDraft.current = changed ? { owner, workspace, path, folder, before, ...edit } : null;
+  }
+
+  function finishProjectEdit(
+    target: ProjectEditTarget | null,
+    change?: { kind: 'name'; name?: string } | { kind: 'icon'; icon?: ProjectIconId },
+  ) {
     const cur = ref.current;
-    if (!target || cur.projectNameTarget !== target) return;
+    if (!target || cur.projectEditTarget !== target) return;
     let projectNames = cur.projectNames;
-    if (apply) {
+    let projectIcons = cur.projectIcons;
+    if (change) {
       if (cur.overviewLoading) return 'Wait for projects to finish loading, then try again.';
-      const result = projectNameEditable(cur, target)
-        ? saveProjectName(target.path, target.before, name) : 'changed';
-      if (result === 'changed') return 'The project changed. Reopen it to edit the current name.';
-      if (result === 'full') return 'Remove another display name before adding a new one.';
-      if (result === 'failed') return 'Could not save the display name in this profile.';
-      projectNames = result;
+      const stale = 'The project changed. Reopen it to edit the current ' + target.kind + '.';
+      if (!projectEditable(cur, target)) return stale;
+      if (target.kind === 'name' && change.kind === 'name') {
+        const result = saveProjectName(target.path, target.before, change.name);
+        if (result === 'changed') return stale;
+        if (result === 'full') return 'Remove another display name before adding a new one.';
+        if (result === 'failed') return 'Could not save the display name in this profile.';
+        projectNames = result;
+      } else if (target.kind === 'icon' && change.kind === 'icon') {
+        const result = saveProjectIcon(target.path, target.before, change.icon);
+        if (result === 'changed') return stale;
+        if (result === 'full') return 'Reset another project icon before adding a new one.';
+        if (result === 'failed') return 'Could not save the project icon in this profile.';
+        projectIcons = result;
+      } else return stale;
     }
-    update((s) => ({ ...s, projectNames, projectNameTarget: null }));
+    projectDraft.current = null;
+    update((s) => ({ ...s, projectNames, projectIcons, projectEditTarget: null }));
     requestAnimationFrame(() => {
       const latest = ref.current;
       if (latest.view !== target.view || latest.composerOwner !== target.owner || sectionActionBlocked(latest) ||
@@ -14119,11 +14164,18 @@ export function App() {
         hidden === previousHidden.current;
     };
     const readableCount = targets?.length && current() ? targets.length : 0;
-    const nameTarget: ProjectNameTarget = {
+    const identity = {
       owner: cur.composerOwner, workspace: cur.board.workspacePath, view: query === undefined ? 'settings' : 'home',
-      path: project.path, folder: project.name, before: cur.projectNames.get(project.path), anchor,
+      path: project.path, folder: project.name, anchor,
+    } as const;
+    const nameTarget: ProjectEditTarget = { ...identity, kind: 'name', before: cur.projectNames.get(project.path) };
+    const iconTarget: ProjectEditTarget = { ...identity, kind: 'icon', before: cur.projectIcons.get(project.path) };
+    const openEditor = (target: ProjectEditTarget) => {
+      const s = ref.current;
+      if (!canEditName || s.projectEditTarget || !projectEditable(s, target)) return;
+      update((state) => ({ ...state, projectEditTarget: resumeProjectEdit(target, projectDraft.current) }));
     };
-    const canEditName = projectNameEditable(cur, nameTarget);
+    const canEditName = projectEditable(cur, nameTarget);
     const specs = projectMenuSections({
       canEditName,
       path: project.path,
@@ -14139,13 +14191,8 @@ export function App() {
           handleSelectProject(project.path);
         },
       },
-      'project-name': {
-        onSelect: () => {
-          const s = ref.current;
-          if (!canEditName || s.projectNameTarget || !projectNameEditable(s, nameTarget)) return;
-          update((state) => ({ ...state, projectNameTarget: nameTarget }));
-        },
-      },
+      'project-name': { onSelect: () => openEditor(nameTarget) },
+      'project-icon': { onSelect: () => openEditor(iconTarget) },
       'project-search': {
         onSelect: () => {
           if (canSearchProject(ref.current)) handleOpenSearch(query, project.path);
@@ -18258,7 +18305,7 @@ export function App() {
       } else if (mod && !['a', 'c'].includes(key)) event.preventDefault();
       return;
     }
-    if (cur.projectNameTarget) {
+    if (cur.projectEditTarget) {
       if (mod && !['a', 'c', 'v', 'x', 'y', 'z'].includes(key)) event.preventDefault();
       return;
     }
@@ -20584,7 +20631,7 @@ export function App() {
     state.openCodeImport !== null ||
     state.snoozeDialog !== null ||
     state.pinFolderDialog !== null ||
-    state.projectNameTarget !== null ||
+    state.projectEditTarget !== null ||
     state.tabSectionDialog !== null ||
     state.workspaceAccessDialog !== null ||
     state.secretEditor !== null ||
@@ -22034,7 +22081,7 @@ export function App() {
               disabled={projectSwitchLocked}
               onClick={(event) => openProjectMenu(event.currentTarget)}
             >
-              <Folder size={14} strokeWidth={1.7} aria-hidden="true" />
+              <ProjectIcon path={board.workspacePath} size={14} />
               <span className="workspace-crumb-project-name">{breadcrumb.project}</span>
               <ChevronsUpDown size={12} aria-hidden="true" />
             </button>
@@ -23345,6 +23392,7 @@ export function App() {
               : <AttachmentFindKeymap value={currentKeymap}>{workbenchView}</AttachmentFindKeymap>;
 
   return (
+    <ProjectIconContext value={state.projectIcons}>
     <ApplicationMenu value={applicationMenu}>
       <div className={frameClass} inert={modalOpen}
         {...(showRail && sidebarPeek.enabled ? sidebarPeek.edgeEvents : {})}
@@ -23916,10 +23964,18 @@ export function App() {
           onChoose={(choice) => chooseSnooze(state.snoozeDialog, choice)}
         />
       )}
-      {state.projectNameTarget && (
-        <ProjectNameDialog target={state.projectNameTarget}
-          onApply={(name) => finishProjectName(state.projectNameTarget, true, name)}
-          onCancel={() => finishProjectName(state.projectNameTarget, false)} />
+      {state.projectEditTarget?.kind === 'name' && (
+        <ProjectNameDialog target={state.projectEditTarget}
+          onDraft={(name) => rememberProjectEdit(state.projectEditTarget, { kind: 'name', name })}
+          onApply={(name) => finishProjectEdit(state.projectEditTarget, { kind: 'name', name })}
+          onCancel={() => finishProjectEdit(state.projectEditTarget)} />
+      )}
+      {state.projectEditTarget?.kind === 'icon' && (
+        <ProjectIconDialog path={state.projectEditTarget.path} before={state.projectEditTarget.before}
+          restored={state.projectEditTarget.restored}
+          onDraft={(icon) => rememberProjectEdit(state.projectEditTarget, { kind: 'icon', icon })}
+          onApply={(icon) => finishProjectEdit(state.projectEditTarget, { kind: 'icon', icon })}
+          onCancel={() => finishProjectEdit(state.projectEditTarget)} />
       )}
       {state.pinFolderDialog && (
         <PinFolderDialog target={state.pinFolderDialog} owners={pinControls?.owners}
@@ -24250,6 +24306,7 @@ export function App() {
         })}
       </div>
     </ApplicationMenu>
+    </ProjectIconContext>
   );
 }
 

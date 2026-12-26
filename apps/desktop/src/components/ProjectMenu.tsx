@@ -11,10 +11,11 @@
 // closes. Clicking outside or moving focus out also
 // dismisses it. The portal lives on `document.body`, so the 208px sidebar can
 // never clip it at the 940×640 minimum window.
+import { ProjectIcon } from './ProjectIcon';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { Check, Folder, FolderOpen, Folders, GitBranch } from 'lucide-react';
+import { Check, FolderOpen, Folders, GitBranch } from 'lucide-react';
 import type { ProjectDto } from '../contract';
 import type { ProjectNames } from '../lib/projectNames';
 import { placePopover } from '../lib/popover';
@@ -272,7 +273,7 @@ export function ProjectMenu({
               onClick={() => choose(entry)}
             >
               <span className="project-menu-item-icon" aria-hidden="true">
-                <Folder size={15} strokeWidth={1.7} />
+                <ProjectIcon path={entry.path} size={15} />
               </span>
               <span className="project-menu-item-copy">
                 <span className="project-menu-name-row">

@@ -639,8 +639,9 @@ impl OpenAiCompatProvider {
         request: &CompletionRequest,
         fast: bool,
     ) -> Result<(String, Protocol, Value), ProviderError> {
-        crate::tool_documents::check(self, request)?;
-        let url = if routes::opencode_responses(
+        let url = if let Some(endpoint) = self.checkpoint_endpoint(request)? {
+            endpoint.to_owned()
+        } else if routes::opencode_responses(
             &self.provider_id,
             &self.config.base_url,
             &request.model_id,
@@ -649,6 +650,16 @@ impl OpenAiCompatProvider {
         } else {
             self.endpoint()
         };
+        self.prepare_at(request, fast, url)
+    }
+
+    fn prepare_at(
+        &self,
+        request: &CompletionRequest,
+        fast: bool,
+        url: String,
+    ) -> Result<(String, Protocol, Value), ProviderError> {
+        crate::tool_documents::check(self, request)?;
         let recordings = Media::has_recording(request);
         if recordings {
             recording::check(self, request)?;

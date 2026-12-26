@@ -5,6 +5,7 @@
 // the composer picker, Projects reads the live Home overview, Providers reads
 // get_setup_info and opens the existing guided setup, About hosts the existing
 // Updates card and external links.
+import { ProjectIcon } from './ProjectIcon';
 import { memo, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { providerBlurb, type ProviderAction } from '../lib/onboarding';
 import type { ProjectNames } from '../lib/projectNames';
@@ -2345,7 +2346,7 @@ export function ProjectsPanel({
                     data-project-path={project.path}
                   >
                     <span className="settings-project-icon" aria-hidden="true">
-                      <Folder size={15} strokeWidth={1.7} />
+                      <ProjectIcon path={project.path} size={15} />
                     </span>
                     <span className="settings-project-copy">
                       <span className="settings-project-name-line">

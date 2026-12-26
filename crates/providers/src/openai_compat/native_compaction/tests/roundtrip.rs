@@ -67,7 +67,7 @@ impl NativeCompactor for Local {
             .adapter
             .send_compact(&format!("{}/v1/responses/compact", self.base), &body)
             .await?;
-        finish(&scope, boundary, canonical, response, meter)
+        finish(ROUTE, &scope, boundary, canonical, response, meter)
     }
 
     fn accepts_checkpoint(
@@ -81,16 +81,20 @@ impl NativeCompactor for Local {
 }
 
 async fn serve(listener: TcpListener, reject: bool) -> Vec<Value> {
-    let mut requests = Vec::new();
-    let mut responses = vec![(
-        "200 OK",
-        "application/json",
+    serve_window(
+        listener,
+        reject,
         json!({
-            "object":"response.compaction","output":output(),
-            "usage":{"input_tokens":123,"output_tokens":12},
-        })
-        .to_string(),
-    )];
+                "object":"response.compaction","output":output(),
+                "usage":{"input_tokens":123,"output_tokens":12},
+        }),
+    )
+    .await
+}
+
+pub(super) async fn serve_window(listener: TcpListener, reject: bool, window: Value) -> Vec<Value> {
+    let mut requests = Vec::new();
+    let mut responses = vec![("200 OK", "application/json", window.to_string())];
     if reject {
         responses.push(("400 Bad Request","application/json",json!({"error":{
             "code":"invalid_encrypted_content","message":format!("invalid encrypted content {PRIVATE}"),

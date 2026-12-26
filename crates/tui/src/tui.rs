@@ -78,6 +78,7 @@ mod aside;
 mod attachments;
 mod checkout;
 mod clipboard;
+pub(crate) mod continue_draft;
 mod credentials;
 mod debug;
 mod diagnostics;

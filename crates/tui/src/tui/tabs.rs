@@ -12,6 +12,7 @@ use opencode_core::AgentEvent;
 use opencode_storage::repository::SessionRecord;
 use uuid::Uuid;
 
+use super::sessions::SessionTitleEditor;
 use super::state::{AppState, Composer, Effect, NoticeKind, Overlay, TabAction, UserShell};
 use crate::cli::attachments::PendingFiles;
 
@@ -290,10 +291,9 @@ impl Tab {
 }
 
 pub(super) fn title_text(title: &str) -> String {
-    let title = super::markdown::sanitize(title)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let mut title = super::markdown::sanitize(title);
+    title.retain(|c| !super::fork_picker::unsafe_character(c));
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
     if title.is_empty() {
         "New chat".to_owned()
     } else {
@@ -308,11 +308,109 @@ struct TabInput {
     scroll_back: usize,
 }
 
+// A tab picker action belongs to one displayed primary row. Keep no
+// title, filter, clipboard payload or composer text in the receipt.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Row {
+    pub id: Uuid,
+    stamp: u64,
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct ActionFrame {
+    pub screen: ratatui::layout::Size,
+    pub row: Row,
+    edit: Option<u64>,
+}
+
+pub(super) struct Rename {
+    pub row: Row,
+    pub original: SessionRecord,
+    pub editor: SessionTitleEditor,
+    pub guard: super::app::Guard,
+    pub error: Option<&'static str>,
+}
+
+impl ActionFrame {
+    pub(super) fn capture(state: &AppState, screen: ratatui::layout::Size) -> Option<Box<Self>> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let Overlay::Tabs {
+            closed: false,
+            painted: Some(id),
+            selected,
+            matches,
+            query,
+        } = &state.overlay
+        else {
+            return None;
+        };
+        let active = state.tabs.find(state.session_id?)?;
+        let tab = state.tabs.find(*id)?;
+        if screen.width < 56
+            || screen.height < 10
+            || !state.tab_idle()
+            || state.selection.active()
+            || state.tab_link.is_some()
+            || state.worker_parent.is_some()
+            || state.picker_barrier
+            || state.clipboard_barrier
+            || state.history_barrier
+            || !state.tabs.running.is_empty()
+            || matches.get(*selected) != Some(id)
+            || id.is_nil()
+            || tab.parent.is_some()
+            || active.parent.is_some()
+            || tab.title == "Private chat"
+            || tab.title.len() > 4096
+        {
+            return None;
+        }
+        let mut stamp = DefaultHasher::new();
+        state.workspace_root.hash(&mut stamp);
+        state.transcript_epoch.hash(&mut stamp);
+        state.mode.as_str().hash(&mut stamp);
+        state.active_agent.hash(&mut stamp);
+        state.displayed_model().hash(&mut stamp);
+        state.mini_replay.hash(&mut stamp);
+        active.id.hash(&mut stamp);
+        active.created.hash(&mut stamp);
+        tab.created.hash(&mut stamp);
+        tab.updated.hash(&mut stamp);
+        tab.title.hash(&mut stamp);
+        query.hash(&mut stamp);
+        selected.hash(&mut stamp);
+        matches.hash(&mut stamp);
+        state
+            .tabs
+            .open
+            .iter()
+            .position(|other| other.id == *id)?
+            .hash(&mut stamp);
+        let row = Row {
+            id: *id,
+            stamp: stamp.finish(),
+        };
+        let edit = if let Some(rename) = &state.tabs.rename {
+            if rename.row != row {
+                return None;
+            }
+            rename.editor.chars().hash(&mut stamp);
+            rename.editor.cursor().hash(&mut stamp);
+            Some(stamp.finish())
+        } else {
+            None
+        };
+        Some(Box::new(Self { screen, row, edit }))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Tabs {
     pub(super) memory: Option<persistence::Store>,
     pub(super) memory_ready: bool,
     pub(super) memory_frame: Option<SettingFrame>,
+    pub(super) action_frame: Option<Box<ActionFrame>>,
+    pub(super) rename: Option<Box<Rename>>,
     pub(super) open: Vec<Tab>,
     // Most recently focused first. Never include a foreign session.
     recent: Vec<Uuid>,
@@ -905,6 +1003,8 @@ impl AppState {
     pub(super) fn browse_tabs(&mut self, query: String, focus: Option<Uuid>, closed: bool) {
         self.tab_link = None;
         self.tab_lookup_ticket = None;
+        self.tabs.rename = None;
+        self.tabs.action_frame = None;
         if !super::sessions::plain_filter(&query, FILTER_CHARS) {
             self.push_notice(NoticeKind::Warning, INVALID_QUERY);
             return;
@@ -924,6 +1024,11 @@ impl AppState {
 
     pub(super) fn edit_tab_query(&mut self, text: Option<&str>) {
         self.tab_lookup_ticket = None;
+        self.tabs.action_frame = None;
+        if let Some(rename) = &mut self.tabs.rename {
+            rename.error = Some("Type the new name directly. Esc cancels.");
+            return;
+        }
         let Overlay::Tabs {
             closed,
             painted,

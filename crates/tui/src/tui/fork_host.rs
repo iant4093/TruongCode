@@ -112,7 +112,7 @@ fn stage(
 }
 
 impl Host {
-    fn fork_source(&self, session: Uuid) -> Result<SessionRecord, &'static str> {
+    pub(super) fn fork_source(&self, session: Uuid) -> Result<SessionRecord, &'static str> {
         if self.active_job.is_some() || !self.state.tab_idle() || self.state.queued().is_some() {
             return Err(BUSY);
         }
@@ -142,7 +142,7 @@ impl Host {
             .map_err(history_error)
     }
 
-    fn fork_protected(&self) -> Result<ProtectedValues, &'static str> {
+    pub(super) fn fork_protected(&self) -> Result<ProtectedValues, &'static str> {
         let stored = self
             .secret_store
             .redaction_values(&self.runtime.workspace_root)
@@ -298,6 +298,7 @@ impl Host {
             self.state.composer.text() != *current
                 || self.state.composer.cursor() != self.state.composer.chars().len()
                 || self.state.composer.has_recall_draft()
+                || current.is_empty() && !self.interruption_idle()
                 || self.state.has_files()
         }) {
             return Err(STALE);
@@ -326,7 +327,11 @@ impl Host {
         self.runtime.announce_session(&fork.session);
         self.activate_session(fork.session, &copied).await;
         if preview.before.is_some() {
-            self.state.composer.set_text(&preview.text);
+            if menu.command.as_deref() == Some("") {
+                self.unsent_rewind_prompt(&preview.text);
+            } else {
+                self.state.composer.set_text(&preview.text);
+            }
             self.state.pending_files = files;
             self.state.note_staged_files();
             self.state.push_notice(

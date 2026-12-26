@@ -3,10 +3,11 @@
 use super::{load_replay, Host, NoticeKind, Overlay, SessionRecord, SqliteRepository, Uuid};
 use crate::tui::{
     lineage::{Picker, Row},
+    sessions::{validate_session_title, SessionTitleEditor},
     state::TabAction,
     tabs::{
         persistence::{Entry, Store, LIMIT},
-        Destination, Mention,
+        ActionFrame, Destination, Mention, Rename, Tab,
     },
 };
 use std::collections::{HashMap, HashSet};
@@ -62,6 +63,181 @@ pub(super) fn load_checked_tab<T>(
 }
 
 impl Host {
+    fn checked_picker_row(&self, frame: &ActionFrame) -> Option<(SessionRecord, super::Guard)> {
+        if ActionFrame::capture(&self.state, frame.screen).as_deref() != Some(frame)
+            || self.active_preview.is_some()
+            || self.active_excerpt.is_some()
+            || self.job_review.is_some()
+            || self.worker_review.is_some()
+        {
+            return None;
+        }
+        let tab = self.state.tabs.find(frame.row.id)?;
+        let guard = self.tab_action_guard()?;
+        let row = self.current_tab_row(tab, &guard)?;
+        guard.safe(&row.title).then_some((row, guard))
+    }
+
+    // A clipped-title preview and a deliberate picker action both need
+    // the same visible, unarchived row and current private data directory.
+    fn current_tab_row(&self, tab: &Tab, guard: &super::Guard) -> Option<SessionRecord> {
+        let entry = tab.remembered()?;
+        let store = self.state.tabs.memory.as_ref()?;
+        let repo = &self.runtime.repository;
+        let revision = repo.saved_search_revision().ok()?;
+        if !store.is_current(&self.runtime) || self.remembered_owners(&[entry])? != [entry] {
+            return None;
+        }
+        let row = repo.get_session(entry.id).ok()??;
+        (row.workspace_path == self.runtime.workspace_key
+            && row.title.len() <= 4096
+            && tab.current_mention(&row)
+            && guard.safe(&tab.title)
+            && store.is_current(&self.runtime)
+            && repo.saved_search_revision().ok() == Some(revision))
+        .then_some(row)
+    }
+
+    // The host owns the only path from a physical picker key to either
+    // operation. Neither a parsed prompt nor an Effect can mint a receipt.
+    pub(super) async fn tab_picker_key(
+        &mut self,
+        key: crossterm::event::KeyEvent,
+        windows: bool,
+        send: impl AsyncFnOnce(&str) -> std::io::Result<&'static str>,
+    ) -> bool {
+        use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
+        if !matches!(self.state.overlay, Overlay::Tabs { closed: false, .. })
+            || !self.state.prompt_available()
+        {
+            return false;
+        }
+        let editing = self.state.tabs.rename.is_some();
+        if key.kind == KeyEventKind::Release {
+            return editing;
+        }
+        let frame = self.state.tabs.action_frame.take();
+        let plain = key.modifiers.is_empty();
+        let press = key.kind == KeyEventKind::Press;
+        let copy =
+            key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('y' | 'Y'));
+        if editing {
+            if key.code != KeyCode::Enter || !plain {
+                self.state.edit_tab_name(key, windows);
+                return true;
+            }
+        } else if !(copy || plain && key.code == KeyCode::F(2)) {
+            return false;
+        }
+        let Some(frame) = frame.filter(|_| press) else {
+            return true;
+        };
+        let Some((record, guard)) = self.checked_picker_row(&frame) else {
+            self.end_picker_action(
+                NoticeKind::Warning,
+                "Tab unavailable or changed. Nothing updated or copied.",
+            );
+            return true;
+        };
+        if editing {
+            self.save_tab_name(record, &guard);
+        } else if copy {
+            let text = zeroize::Zeroizing::new(record.id.to_string());
+            if !guard.safe(&text) {
+                self.end_picker_action(NoticeKind::Warning, crate::tui::clipboard::PRIVATE);
+            } else {
+                match send(&text).await {
+                    Ok(message) => self.end_picker_action(NoticeKind::Info, message),
+                    Err(_) => self.end_picker_action(NoticeKind::Error, "Clipboard unavailable."),
+                }
+            }
+        } else {
+            self.state.tab_mention = None;
+            self.state.tabs.rename = Some(Box::new(Rename {
+                row: frame.row,
+                editor: SessionTitleEditor::prefilled(&record.title),
+                original: record,
+                guard,
+                error: None,
+            }));
+        }
+        true
+    }
+
+    fn end_picker_action(&mut self, kind: NoticeKind, message: &'static str) {
+        self.state.close_overlay();
+        self.state.clipboard_barrier = true;
+        self.state.suppress_repeat = true;
+        self.state.push_notice(kind, message);
+    }
+
+    fn save_tab_name(&mut self, record: SessionRecord, guard: &super::Guard) {
+        let Some(rename) = &mut self.state.tabs.rename else {
+            return;
+        };
+        if rename.original != record {
+            self.end_picker_action(NoticeKind::Warning, STALE);
+            return;
+        }
+        if rename.error.is_some() {
+            return;
+        }
+        let title = match validate_session_title(&rename.editor.text()) {
+            Ok(title) => title,
+            Err(error) => {
+                rename.error = Some(error.message());
+                return;
+            }
+        };
+        if !guard.safe(&title) {
+            self.end_picker_action(
+                NoticeKind::Warning,
+                "Cannot save a name containing protected text.",
+            );
+            return;
+        }
+        if title == record.title {
+            self.state.tabs.rename = None;
+            return;
+        }
+        match self
+            .runtime
+            .repository
+            .rename_reviewed_session(&record, &title)
+        {
+            Ok(Some(updated)) => {
+                self.state.tabs.rename(&updated);
+                if updated.id == self.session_id {
+                    self.state.session_title = updated.title;
+                }
+                self.end_picker_action(NoticeKind::Success, "Tab renamed.");
+            }
+            Ok(None) => self.end_picker_action(NoticeKind::Warning, STALE),
+            Err(_) => {
+                self.end_picker_action(NoticeKind::Error, "Could not rename the selected tab.")
+            }
+        }
+    }
+
+    // This is a metadata-only review of the exact open label. Never look
+    // up another title to substitute for a removed, redacted or renamed tab.
+    fn tab_title_allowed(&self) -> Option<()> {
+        let (_, tab) = self.state.hovered_tab()?;
+        self.check_tab_origin(self.session_id).ok()?;
+        let guard = super::Guard::new(&self.runtime, &self.secret_store).ok()?;
+        self.current_tab_row(tab, &guard)?;
+        guard.automatic(&tab.title).then_some(())
+    }
+
+    pub(super) fn finish_tab_hover(&mut self, size: ratatui::layout::Size) -> bool {
+        if self.state.tab_pointer.moved_screen(size) {
+            self.state.tab_pointer.clear();
+            return true;
+        }
+        let allowed = self.tab_title_allowed().is_some();
+        self.state.tab_pointer.resolve_hover(allowed)
+    }
+
     fn remembered_owners(&self, candidates: &[Entry]) -> Option<Vec<Entry>> {
         use crate::tui::saved_search::scan::Access;
         if self.state.session_id != Some(self.session_id)

@@ -1575,6 +1575,102 @@ mod pointer {
     }
 
     #[tokio::test]
+    async fn summary_click_keeps_the_painted_header_in_place_across_wraps_and_hidden_thoughts() {
+        let endpoint = MockAnthropic::start().await;
+        for mini in [None, Some(50)] {
+            let fixture = TuiFixture::new(&endpoint.base_url);
+            let mut host = test_host(&fixture).await;
+            host.state.mini_replay = mini;
+            host.state.view.hide_thinking = true;
+            host.state.composer.set_text("draft kept");
+            host.state.transcript.extend([
+                TranscriptEntry::User {
+                    text: "wrapped lead-in Ω ".repeat(320),
+                },
+                TranscriptEntry::Reasoning {
+                    message_id: Uuid::new_v4(),
+                    text: "hidden thought\n".repeat(60),
+                },
+            ]);
+            let first = host.state.transcript.len();
+            host.state.transcript.extend([
+                TranscriptEntry::Compaction {
+                    summary: format!("step one\n{}last step", "work in progress\n".repeat(60)),
+                },
+                TranscriptEntry::Assistant {
+                    message_id: Uuid::new_v4(),
+                    text: format!("{}last reply", "after the summary\n".repeat(7)),
+                },
+            ]);
+            host.state.folded_summaries.insert(first, true);
+            let title = "context compacted";
+            for size in [(83, 33), (109, 37)] {
+                host.state.follow_latest();
+                let header = paint(&mut host, size, title)[0];
+                assert!(host.state.viewport_line > 0);
+                assert_eq!(host.state.scroll_back, 0);
+                assert!(paint(&mut host, size, "hidden thought").is_empty());
+                assert_eq!(paint(&mut host, size, "last reply").len(), 1);
+                mouse(&mut host, DOWN, header).await;
+                host.state.view.hide_thinking = false;
+                assert!(!paint(&mut host, size, "hidden thought").is_empty());
+                mouse(&mut host, UP, header).await;
+                assert!(host.state.summary_folded(first));
+                host.state.view.hide_thinking = true;
+                assert_eq!(paint(&mut host, size, title), [header]);
+                mouse(&mut host, DOWN, header).await;
+                let smaller = (size.0 - 6, size.1 - 3);
+                host.handle_terminal_event(Event::Resize(smaller.0, smaller.1))
+                    .await;
+                paint(&mut host, smaller, title);
+                mouse(&mut host, UP, header).await;
+                assert!(host.state.summary_folded(first));
+                assert_eq!(paint(&mut host, size, title), [header]);
+                click(&mut host, header).await;
+                assert!(!host.state.summary_folded(first));
+                assert_eq!(paint(&mut host, size, title), [header]);
+                assert!(host.state.scroll_back > 0);
+                assert_eq!(paint(&mut host, size, "step one").len(), 1);
+                assert!(paint(&mut host, size, "hidden thought").is_empty());
+                click(&mut host, header).await;
+                assert!(host.state.summary_folded(first));
+                assert_eq!(paint(&mut host, size, title), [header]);
+                assert_eq!(host.state.scroll_back, 0);
+                assert_eq!(paint(&mut host, size, "last reply").len(), 1);
+                assert_eq!(host.state.composer.text(), "draft kept");
+
+                // A keyboard jump still puts the selected summary at the
+                // top, so the first step is immediately readable.
+                host_key(&mut host, KeyCode::Char('x'), KeyModifiers::CONTROL).await;
+                host_key_plain(&mut host, KeyCode::Char('c')).await;
+                let top = paint(&mut host, size, title)[0];
+                assert!(top.1 < header.1);
+                assert_eq!(host.state.viewport_entry, Some(first));
+                assert_eq!(host.state.viewport_line, 0);
+                assert_eq!(paint(&mut host, size, "step one").len(), 1);
+                click(&mut host, top).await;
+                assert!(host.state.summary_folded(first));
+            }
+
+            // In a shorter viewport the last line of the preview is the
+            // only disclosure control on screen. Reveal the first step.
+            host.state.folded_summaries.remove(&first);
+            host.state.follow_latest();
+            let size = (95, 24);
+            let hint = paint(&mut host, size, "Ctrl+X C to expand")[0];
+            assert!(paint(&mut host, size, title).is_empty());
+            assert_eq!(host.state.viewport_entry, Some(first));
+            assert!(host.state.viewport_line > 0);
+            click(&mut host, hint).await;
+            assert_eq!(paint(&mut host, size, title).len(), 1);
+            assert_eq!(host.state.viewport_line, 0);
+            assert_eq!(paint(&mut host, size, "step one").len(), 1);
+        }
+        assert!(endpoint.turn_requests().is_empty());
+        endpoint.shutdown();
+    }
+
+    #[tokio::test]
     async fn clicking_the_compaction_header_or_hint_targets_only_that_summary() {
         let endpoint = MockAnthropic::start().await;
         for mini in [false, true] {

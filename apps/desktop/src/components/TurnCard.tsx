@@ -41,7 +41,7 @@ import type { McpAppLink } from '../contract';
 import { ImageThumbnail } from './ImageThumbnail';
 import { formatImageSize } from '../lib/attachments';
 import { recordingKind, recordingLabel } from '../lib/recordings';
-import { ImageLightbox, type PreviewImage } from './ImageLightbox';
+import { ImageGallery } from './ImageLightbox';
 import { StoredPrompt } from './AttachmentContext';
 import { historyContext } from '../lib/localContextHistory';
 import { liveRun } from '../lib/liveText';
@@ -504,24 +504,7 @@ function TurnCardImpl({
   const canCopy = turn.blocks.some((block) => block.kind === 'text' && block.text.length > 0);
   const [copyState, setCopyState] = useState<CopyState>('idle');
   const copyTimer = useRef<number | null>(null);
-  // T34: lightbox state lives per card; only one card's preview can be open and
-  // focus returns to the thumbnail that opened it.
-  const [preview, setPreview] = useState<PreviewImage | null>(null);
-  const previewTriggerRef = useRef<HTMLElement | null>(null);
-  const openPreview = useCallback((next: PreviewImage, trigger: HTMLElement) => {
-    previewTriggerRef.current = trigger;
-    setPreview(next);
-  }, []);
-  const closePreview = useCallback(() => {
-    setPreview(null);
-    const trigger = previewTriggerRef.current;
-    previewTriggerRef.current = null;
-    if (trigger && trigger.isConnected) {
-      trigger.focus();
-    } else {
-      composerFallback()?.focus();
-    }
-  }, []);
+  const galleryOwner = JSON.stringify([navigation?.workspace, navigation?.sessionId, turn.id, turn.request?.id]);
 
   useEffect(
     () => () => {
@@ -763,32 +746,33 @@ function TurnCardImpl({
               </span>
             )}
             {attachments.length > 0 && (
-              <div
-                className="turn-attachments"
-                role="group"
-                aria-label={`Attached ${hasFiles ? 'files' : 'images'} (${attachments.length})`}
-              >
-                {attachments.map((image, index) => 'kind' in image && image.kind === 'recording' ? (
-                  <span key={index} className="turn-document turn-recording" data-testid="turn-recording" title={image.name}>
-                    {recordingKind(image.media_type) === 'audio' ?
-                      <FileAudio size={16} aria-hidden="true" /> : <FileVideo size={16} aria-hidden="true" />}
-                    <span>{image.name}</span>
-                    <strong>{recordingLabel(image.media_type)}{image.size ? ' · ' + formatImageSize(image.size) : ''}</strong>
-                  </span>
-                ) : 'kind' in image ? (
-                  <span key={index} className="turn-document" data-testid="turn-document" title={image.name}>
-                    <FileText size={16} aria-hidden="true" />
-                    <span>{image.name}</span>
-                    <strong>{image.kind === 'pdf' ? 'PDF' : image.kind === 'text' ? 'Text' : 'Folder'}</strong>
-                  </span>
-                ) : (
-                  <ImageThumbnail
-                    key={`${index}:${image.name ?? ''}:${image.data.slice(0, 16)}`}
-                    image={image}
-                    onOpen={openPreview}
-                  />
-                ))}
-              </div>
+              <ImageGallery owner={galleryOwner} fallback={composerFallback}>
+                <div
+                  className="turn-attachments"
+                  role="group"
+                  aria-label={`Attached ${hasFiles ? 'files' : 'images'} (${attachments.length})`}
+                >
+                  {attachments.map((image, index) => 'kind' in image && image.kind === 'recording' ? (
+                    <span key={index} className="turn-document turn-recording" data-testid="turn-recording" title={image.name}>
+                      {recordingKind(image.media_type) === 'audio' ?
+                        <FileAudio size={16} aria-hidden="true" /> : <FileVideo size={16} aria-hidden="true" />}
+                      <span>{image.name}</span>
+                      <strong>{recordingLabel(image.media_type)}{image.size ? ' · ' + formatImageSize(image.size) : ''}</strong>
+                    </span>
+                  ) : 'kind' in image ? (
+                    <span key={index} className="turn-document" data-testid="turn-document" title={image.name}>
+                      <FileText size={16} aria-hidden="true" />
+                      <span>{image.name}</span>
+                      <strong>{image.kind === 'pdf' ? 'PDF' : image.kind === 'text' ? 'Text' : 'Folder'}</strong>
+                    </span>
+                  ) : (
+                    <ImageThumbnail
+                      key={`${index}:${image.name ?? ''}:${image.data.slice(0, 16)}`}
+                      image={image}
+                    />
+                  ))}
+                </div>
+              </ImageGallery>
             )}
             {history ? (
               <StoredPrompt request={turn.request} history={history} finding={revealPrompts}
@@ -797,8 +781,6 @@ function TurnCardImpl({
           </div>
         </div>
       )}
-      {preview !== null && <ImageLightbox preview={preview} onClose={closePreview} />}
-
       <div className="turn-response">
         {steeringPending ? (
           <div className="steer-pending-row" role="status" data-testid="steer-pending">
@@ -824,7 +806,7 @@ function TurnCardImpl({
             <span className="muted">Waiting for the first token…</span>
           </div>
         ) : (
-          <>
+          <ImageGallery owner={galleryOwner} fallback={composerFallback}>
             {turn.blocks.length === 0 && turn.tools.length === 0 && (
               <p className="muted turn-empty">No response content was recorded for this turn.</p>
             )}
@@ -920,7 +902,7 @@ function TurnCardImpl({
                 ),
               )}
             </div>
-          </>
+          </ImageGallery>
         )}
 
         {turn.notices.length > 0 && activity.notices !== 'hidden' && (

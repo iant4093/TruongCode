@@ -5,8 +5,8 @@
 pub(super) mod turns;
 use super::{git_diff_host::Access, Background, Host, NoticeKind, SessionRecord};
 use crate::tui::{
-    find::timeline::{Rewind, Source},
-    state::RestoredSteer,
+    find::timeline::{reusable_prompt_text, Rewind, Source},
+    state::{Overlay, RestoredSteer},
 };
 use crate::tui::{fork_picker, state::TranscriptEntry};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -293,7 +293,7 @@ impl Host {
         self.refresh_agent_choices();
     }
 
-    fn unsent_rewind_prompt(&mut self, text: &str) {
+    pub(super) fn unsent_rewind_prompt(&mut self, text: &str) {
         self.state.composer.set_external_prompt(text);
         // Use the existing post-restore send barrier, including buffered
         // Enter, key-repeat filtering, and the minimum visible footer.
@@ -321,6 +321,266 @@ struct SavedRows {
     first: Option<(Uuid, i64, RewindWindow)>,
     steps: u32,
     last: Option<Uuid>,
+}
+
+// A cancellation never grants a timeline or deletion boundary. Keep just
+// the original position and fingerprint until the user requests a review.
+pub(super) struct InterruptedPrompt {
+    session: Uuid,
+    job: u64,
+    epoch: u64,
+    index: usize,
+    stamp: RewindWindow,
+    revision: (i64, u64),
+    phase: Interruption,
+}
+
+#[derive(Clone, Copy)]
+enum Interruption {
+    Sent,
+    Requested,
+    Ready(Option<Uuid>),
+}
+
+fn prompt_stamp(session: Uuid, text: &str, id: Uuid, created_at: i64) -> RewindWindow {
+    let mut stamp = RewindWindow::default();
+    stamp.include(&[Message {
+        id,
+        session_id: session,
+        role: Role::User,
+        parts: vec![MessagePart::text(text)],
+        created_at,
+    }]);
+    stamp
+}
+
+impl Host {
+    pub(super) fn track_interruption(&mut self, before: Option<(i64, u64)>) {
+        let (Some(live), Some(revision)) = (&self.live_prompt, before) else {
+            return;
+        };
+        let Some(TranscriptEntry::User { text }) = self.state.transcript.get(live.index) else {
+            return;
+        };
+        if self.active_job != Some(live.job)
+            || self.state.prompt_folded(live.index)
+            || !reusable_prompt_text(text)
+        {
+            return;
+        }
+        self.interrupted_prompt = Some(Box::new(InterruptedPrompt {
+            session: live.session,
+            job: live.job,
+            epoch: live.epoch,
+            index: live.index,
+            stamp: prompt_stamp(live.session, text, Uuid::nil(), 0),
+            revision,
+            phase: Interruption::Sent,
+        }));
+    }
+
+    pub(super) fn interruption_idle(&self) -> bool {
+        self.state.last_stop == Some(TurnStopReason::Cancelled)
+            && self.state.turn_finished_seen
+            && self.can_repair_replay()
+            && self.check_rewind_idle().is_ok()
+            && self.interruption_clear()
+    }
+
+    fn interruption_clear(&self) -> bool {
+        !self.state.tab_has_draft(self.session_id)
+            && !self.state.composer.has_draft_edits()
+            && !self.state.composer.has_recall_draft()
+            && self.state.composer.plain_queue_input()
+            && self.active_clipboard.is_none()
+            && !self.quitting
+    }
+
+    pub(super) fn request_interruption(&mut self) {
+        if !self.interruption_clear()
+            || !self.state.overlay.is_none()
+            || self
+                .turn_runner
+                .as_ref()
+                .is_none_or(|runner| runner.is_cancelled())
+        {
+            self.interrupted_prompt = None;
+            return;
+        }
+        if let Some(pending) = &mut self.interrupted_prompt {
+            if matches!(pending.phase, Interruption::Sent) && self.active_job == Some(pending.job) {
+                pending.phase = Interruption::Requested;
+            }
+        }
+    }
+
+    fn interrupted_text(&self, pending: &InterruptedPrompt) -> Option<&str> {
+        if self.job_seq != pending.job
+            || self.session_id != pending.session
+            || self.state.transcript_epoch != pending.epoch
+            || !self.state.overlay.is_none()
+            || !self.interruption_idle()
+            || self.state.prompt_folded(pending.index)
+            || self.state.partial_prompts.contains(&pending.index)
+            || self.state.prompt_rows.contains_key(&pending.index)
+        {
+            return None;
+        }
+        let (TranscriptEntry::User { text }, rest) =
+            self.state.transcript.get(pending.index..)?.split_first()?
+        else {
+            return None;
+        };
+        if !rest.iter().all(|entry| {
+            matches!(
+                entry,
+                TranscriptEntry::Reasoning { .. }
+                    | TranscriptEntry::Notice { .. }
+                    | TranscriptEntry::TurnSummary(_)
+            )
+        }) || !fork_picker::editable_text(text)
+            || prompt_stamp(pending.session, text, Uuid::nil(), 0) != pending.stamp
+        {
+            return None;
+        }
+        Some(text)
+    }
+
+    pub(super) fn settle_interruption(&mut self, job: u64, outcome: Option<&TurnOutcome>) {
+        let Some(mut pending) = self.interrupted_prompt.take() else {
+            return;
+        };
+        if !matches!(pending.phase, Interruption::Requested)
+            || !outcome.is_some_and(|result| {
+                result.session_id == pending.session
+                    && result.reason == TurnStopReason::Cancelled
+                    && result.final_message_id.is_none()
+                    && result.final_text.as_deref().is_none_or(str::is_empty)
+            })
+            || self.lagged_turn == Some((pending.session, job, pending.epoch))
+        {
+            return;
+        }
+        let Some(live) = self.live_prompt.take() else {
+            return;
+        };
+        if job != pending.job
+            || live.job != job
+            || live.session != pending.session
+            || live.epoch != pending.epoch
+            || live.index != pending.index
+            || live.prefix != self.state.rewind_window
+        {
+            return;
+        }
+        let Some(saved) = Arc::try_unwrap(live.progress)
+            .ok()
+            .and_then(|rows| rows.into_inner().ok())
+        else {
+            return;
+        };
+        let Some(text) = self.interrupted_text(&pending) else {
+            return;
+        };
+        let Ok(revision) = self.runtime.repository.saved_search_revision() else {
+            return;
+        };
+        let message = match saved.first {
+            None if saved.window == live.prefix && revision == pending.revision => None,
+            Some((id, time, first))
+                if !id.is_nil()
+                    && saved.window.message_count() == live.prefix.message_count() + 1
+                    && first == prompt_stamp(pending.session, text, id, time) =>
+            {
+                Some(id)
+            }
+            _ => return,
+        };
+        pending.phase = Interruption::Ready(message);
+        pending.revision = revision;
+        self.interrupted_prompt = Some(pending);
+        self.state.push_notice(
+            NoticeKind::Info,
+            if message.is_some() {
+                "Ctrl+X S to review this prompt in a new branch. This chat stays unchanged."
+            } else {
+                "Ctrl+X S to recover the unsent prompt."
+            },
+        );
+    }
+
+    pub(super) fn review_interruption(&mut self, session: Uuid) {
+        if session != self.session_id || self.active_job.is_some() {
+            return;
+        }
+        let Some(pending) = self.interrupted_prompt.take() else {
+            return;
+        };
+        let Interruption::Ready(message) = pending.phase else {
+            return;
+        };
+        if self.restore_interruption(&pending, message).is_none() {
+            self.state.push_notice(
+                NoticeKind::Warning,
+                "The interrupted prompt is no longer available. Nothing changed.",
+            );
+        }
+    }
+
+    fn restore_interruption(
+        &mut self,
+        pending: &InterruptedPrompt,
+        message: Option<Uuid>,
+    ) -> Option<()> {
+        let text = self.interrupted_text(pending)?;
+        let source = Source {
+            index: pending.index,
+            message,
+            text: zeroize::Zeroizing::new(text.to_owned()),
+        };
+        let current =
+            || self.runtime.repository.saved_search_revision().ok() == Some(pending.revision);
+        if !current() || !source.reusable_prompt() {
+            return None;
+        }
+        if let Some(id) = message {
+            let latest = self
+                .runtime
+                .repository
+                .load_replay_messages(pending.session, 1)
+                .ok()?;
+            if latest.last()?.id != id {
+                return None;
+            }
+            let mut menu = self.timeline_fork_picker(&source).ok()?;
+            if !current() {
+                return None;
+            }
+            // Require the same empty editor again on Ctrl+Y. The picker
+            // reviews exactly one original ID and atomically rechecks it.
+            menu.command = Some(String::new());
+            self.state.overlay = Overlay::Fork(menu);
+        } else {
+            self.fork_source(pending.session).ok()?;
+            let protected = self.fork_protected().ok()?;
+            if protected.contains_diff_value(text)
+                || protected.output_redactor().redact(text) != text
+                || !current()
+            {
+                return None;
+            }
+            // Only this never-saved optimistic row can move back into
+            // the draft. Keep every other transcript index stable.
+            *self.state.transcript.get_mut(pending.index)? = TranscriptEntry::Notice {
+                kind: NoticeKind::Info,
+                text: "Unsent prompt returned to the draft.".into(),
+            };
+            self.state.selection.clear();
+            self.state.follow_latest();
+            self.unsent_rewind_prompt(&source.text);
+        }
+        Some(())
+    }
 }
 
 impl SavedRows {
@@ -421,14 +681,7 @@ impl Host {
         {
             return;
         }
-        let mut shown = RewindWindow::default();
-        shown.include(&[Message {
-            id,
-            session_id: receipt.session,
-            role: Role::User,
-            parts: vec![MessagePart::text(text)],
-            created_at: time,
-        }]);
+        let shown = prompt_stamp(receipt.session, text, id, time);
         if first != shown {
             return;
         }

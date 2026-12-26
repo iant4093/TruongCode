@@ -4,8 +4,9 @@
 // sessions search field + New session at the top,
 // followed by Today / Older recents (title + muted project inline; the
 // relative time stays in the tooltip). Search submits to the Search view.
+import { ProjectIcon } from './ProjectIcon';
 import { useMemo, useState } from 'react';
-import { FileUp, Folder, FolderOpen, Plus } from 'lucide-react';
+import { FileUp, FolderOpen, Plus } from 'lucide-react';
 import type { HomeBoard } from '../lib/homeQuick';
 import { HomeSearch } from './HomeSearch';
 import type { HomeOverview, HomeSession, ProjectDto } from '../contract';
@@ -241,7 +242,7 @@ export function HomeView({
                                 data-status={activity.waiting ? 'waiting' : activity.failed ? 'failed' : 'unread'}>
                                 {activity.unread || '!'}
                               </span>
-                            ) : <Folder size={14} strokeWidth={1.7} />}
+                            ) : <ProjectIcon path={project.path} size={14} />}
                           </span>
                           {alias || (projectLabels.get(project.path) === project.path && project.name !== project.path) ? (
                             <span className="home-project-copy">

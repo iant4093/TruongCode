@@ -51,6 +51,7 @@ fn startup_options_do_not_consume_subcommands_or_enable_approval() {
         vec!["tui", "-c", "-s", "11111111-2222-3333-4444-555555555555"],
         vec!["-p", "   "],
         vec!["-p", "\x1b[2J"],
+        vec!["-c", "-p", "private\u{202e}text"],
         vec!["tui", "--auto"],
         vec!["--agent", "coach", "run", "hello"],
     ] {
@@ -61,6 +62,47 @@ fn startup_options_do_not_consume_subcommands_or_enable_approval() {
     }
     let parsed = Cli::try_parse_from(["opencode-rs", "run", "hello", "--auto"]).unwrap();
     assert!(matches!(parsed.command,Some(Command::Run(options)) if options.yes));
+}
+
+#[test]
+fn redirected_empty_continue_remains_a_preflight_error_without_creating_a_draft() {
+    let lab = tempdir().unwrap();
+    let root = lab.path();
+    let dir = root.join("project");
+    std::fs::create_dir(&dir).unwrap();
+    let paths = ConfigPaths::from_roots(
+        root.join("cfg"),
+        root.join("data"),
+        canonicalize_workspace(&dir).unwrap(),
+    );
+    std::fs::write(&paths.project_config, "invalid = [").unwrap();
+    let db = SqliteRepository::open(database_path(&paths)).unwrap();
+    for args in [
+        vec!["-c"],
+        vec!["tui", "--continue"],
+        vec!["mini", "--continue"],
+        vec!["--continue", "--fork"],
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_opencode-rs"))
+            .current_dir(&dir)
+            .args(args)
+            .args(["-p", "PRIVATE_DRAFT"])
+            .env("HOME", root)
+            .env("USERPROFILE", root)
+            .env("XDG_CONFIG_HOME", root.join("cfg"))
+            .env("APPDATA", root.join("cfg"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("LOCALAPPDATA", root.join("data"))
+            .env("XDG_STATE_HOME", root.join("state"))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("no sessions to continue"), "{error}");
+        assert!(!error.contains("PRIVATE_DRAFT"));
+    }
+    assert!(db.list_sessions().unwrap().is_empty());
 }
 
 #[test]

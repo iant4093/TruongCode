@@ -23,12 +23,25 @@ function valid(settings?: CompactionSettings): settings is CompactionSettings {
       (typeof settings.buffer === 'string' && percent(settings.buffer) !== undefined));
 }
 
+function validNativeRoutes(value: CompactionOverview): boolean {
+  const routes = value.native_routes;
+  if (!Array.isArray(routes) || routes.length !== value.native_available.length ||
+    !routes.every((route, index) => route && route.model === value.native_available[index] &&
+      (route.provider === 'xai' || route.provider === 'openai') &&
+      typeof route.ready === 'boolean' && typeof route.active === 'boolean')) return false;
+  const active = routes.filter((route) => route.active);
+  return active.length <= 1 && value.native_active === (active.length === 1) &&
+    value.native_ready === routes.some((route) => route.ready) &&
+    active.every((route) => value.effective.native_models.includes(route.model)) &&
+    value.effective.native_models.every((id) => routes.some((route) => route.model === id && route.ready));
+}
+
 /** Missing settings must never become a writable all-defaults form. */
 export function validCompaction(value?: CompactionOverview): value is CompactionOverview {
   return !!value && valid(value.saved) && valid(value.effective) && typeof value.model_available === 'boolean' &&
     models(value.native_available) && typeof value.native_ready === 'boolean' &&
     typeof value.native_active === 'boolean' && typeof value.native_hidden === 'boolean' &&
-    value.saved.native_models.every((id) => value.native_available.includes(id)) &&
+    validNativeRoutes(value) && value.saved.native_models.every((id) => value.native_available.includes(id)) &&
     value.effective.native_models.every((id) => value.saved.native_models.includes(id)) &&
     (value.window === null || tokenCount(value.window)) &&
     (value.trigger_tokens === null || tokenCount(value.trigger_tokens));

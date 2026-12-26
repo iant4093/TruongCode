@@ -493,3 +493,104 @@ max_output = 8192
     runtime.shutdown().await;
     provider.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_compaction_validates_each_model_against_its_own_account() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let catalog = fixture.paths.model_catalog.as_deref().unwrap();
+    let mut raw = std::fs::read_to_string(catalog).unwrap();
+    for (name, base, id) in [
+        (
+            "openai",
+            "https://api.openai.com/v1/responses",
+            "gpt-6.3-astra",
+        ),
+        ("xai", "https://api.x.ai/v1", "grok-4.7"),
+    ] {
+        raw.push_str(&format!(
+            r#"
+[[providers]]
+id = "{name}"
+kind = "openai_compat"
+base_url = "{base}"
+api_key_env = "TRUONGCODE_TEST_NATIVE_{name}_KEY"
+[[models]]
+id = "{id}"
+provider = "{name}"
+context_window = 128000
+max_output = 8192
+"#
+        ));
+    }
+    std::fs::write(catalog, raw).unwrap();
+    let auth = fixture.paths.auth_store();
+    auth.save_api_key("openai", "private-openai-test").unwrap();
+    let here = workspace_key(&fixture.workspace);
+    let (runtime, _) = start_runtime(&fixture).await;
+    let current = runtime
+        .settings_overview()
+        .await
+        .unwrap()
+        .compaction
+        .unwrap();
+    let view = serde_json::to_value(&current).unwrap();
+    assert!(current.native_ready);
+    assert_eq!(current.native_routes.len(), 2);
+    assert!(current
+        .native_routes
+        .iter()
+        .any(|r| r.provider == "openai" && r.model == "gpt-6.3-astra" && r.ready));
+    assert!(current
+        .native_routes
+        .iter()
+        .any(|r| r.provider == "xai" && r.model == "grok-4.7" && !r.ready));
+    assert!(!view.to_string().contains("private-openai-test"));
+    let both = CompactionSettings {
+        native_models: vec!["gpt-6.3-astra".into(), "grok-4.7".into()],
+        ..initial()
+    };
+    assert!(runtime
+        .set_compaction(&here, initial(), both.clone())
+        .await
+        .is_err());
+    let after = runtime
+        .settings_overview()
+        .await
+        .unwrap()
+        .compaction
+        .unwrap();
+    assert_eq!(after.saved, initial());
+    auth.save_api_key("xai", "private-grok-test").unwrap();
+    let enabled = runtime
+        .set_compaction(&here, initial(), both.clone())
+        .await
+        .unwrap()
+        .compaction
+        .unwrap();
+    assert_eq!(enabled.effective.native_models, both.native_models);
+    assert!(enabled.native_routes.iter().all(|r| r.ready && !r.active));
+    assert!(!serde_json::to_string(&enabled)
+        .unwrap()
+        .contains("private-grok-test"));
+    assert!(auth.remove_api_key("openai").unwrap());
+    let partial = runtime
+        .settings_overview()
+        .await
+        .unwrap()
+        .compaction
+        .unwrap();
+    assert_eq!(partial.saved, both);
+    assert_eq!(partial.effective.native_models, ["grok-4.7"]);
+    assert!(partial.native_ready);
+    assert!(partial
+        .native_routes
+        .iter()
+        .any(|r| r.provider == "openai" && !r.ready));
+    runtime
+        .set_compaction(&here, both, initial())
+        .await
+        .unwrap();
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}

@@ -1,13 +1,17 @@
 //! The LSP event is scoped to a session and file, not a particular tool
 //! call. Keep a bounded live view, never infer a call from timing or read
 //! source files to reconstruct diagnostics from persisted messages.
-use std::{collections::VecDeque, fmt, path::Path};
+use std::{
+    collections::{HashMap, VecDeque},
+    fmt,
+    path::{Path, PathBuf},
+};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use opencode_core::{DiagnosticSeverity as Severity, LspDiagnostic};
+use opencode_core::{secret_redaction::Redactor, DiagnosticSeverity as Severity, LspDiagnostic};
 use uuid::Uuid;
 
-use super::state::{AppState, NoticeKind, Overlay};
+use super::state::{AppState, NoticeKind, Overlay, ToolCard, ToolStatus, TranscriptEntry};
 
 const FILE_LIMIT: usize = 32;
 const ROW_LIMIT: usize = 16;
@@ -186,12 +190,38 @@ struct Report {
     path: String,
     rows: Vec<Issue>,
     limited: bool,
+    placement: Option<Placement>,
+}
+
+// The runner announces the entire batch before dispatch and publishes
+// completed calls after it joins them. Share the label guard only through
+// that interval. The reports themselves never retain it or any file text.
+struct Batch {
+    session: Uuid,
+    message: Uuid,
+    first: usize,
+    workspace: PathBuf,
+    guard: Option<Redactor>,
+    // A missing target map disables all placements. A missing index
+    // disables one ambiguous, read-only or concealed path.
+    targets: Option<HashMap<String, Option<usize>>>,
+}
+
+// Where to show a *file's* current status, not which call caused an error.
+// A later report replaces this placement even if the path is unchanged.
+struct Placement {
+    session: Uuid,
+    message: Uuid,
+    entry: usize,
+    workspace: PathBuf,
+    call: String,
 }
 
 #[derive(Default)]
 pub(super) struct Problems {
     files: VecDeque<Report>,
     evicted: bool,
+    batch: Option<Batch>,
 }
 
 impl fmt::Debug for Problems {
@@ -203,6 +233,10 @@ impl fmt::Debug for Problems {
 }
 
 impl Problems {
+    pub(super) fn close_batch(&mut self) {
+        self.batch = None;
+    }
+
     pub(super) fn limited(&self) -> bool {
         self.evicted || self.files.iter().any(|file| file.limited)
     }
@@ -298,6 +332,179 @@ impl DiagnosticsMenu {
 }
 
 impl AppState {
+    pub(super) fn begin_file_report(&mut self, card: &ToolCard, guard: Option<&Redactor>) {
+        let publisher = matches!(
+            card.name.as_str(),
+            "write" | "edit" | "read" | "apply_patch"
+        );
+        let raw = card.arguments.get("path").and_then(|v| v.as_str());
+        let target = raw
+            .filter(|_| publisher && card.name != "apply_patch")
+            .and_then(|raw| relative_name(&self.workspace_root, raw));
+        if matches!(card.name.as_str(), "write" | "edit" | "apply_patch") {
+            for report in &mut self.problems.files {
+                if target.as_ref().is_none_or(|path| *path == report.path) {
+                    report.placement = None;
+                }
+            }
+        }
+        let (Some(session), Some(message)) = (self.session_id, card.message_id) else {
+            return;
+        };
+        if !self.busy || self.cancelling || self.worker_parent.is_some() || message.is_nil() {
+            self.problems.close_batch();
+            return;
+        }
+        if self
+            .problems
+            .batch
+            .as_ref()
+            .is_some_and(|batch| batch.message != message)
+        {
+            self.problems.close_batch();
+        }
+        let batch = self.problems.batch.get_or_insert_with(|| Batch {
+            session,
+            message,
+            first: self.transcript.len(),
+            workspace: self.workspace_root.clone(),
+            guard: None,
+            targets: Some(HashMap::new()),
+        });
+        if !publisher {
+            return;
+        }
+        let index = self.transcript.len();
+        let Some(path) = target else {
+            // A multi-file patch or unverified alias could name any file.
+            batch.targets = None;
+            return;
+        };
+        if index.saturating_sub(batch.first) >= opencode_core::agent::MAX_TOOL_CALLS_PER_STEP {
+            batch.targets = None;
+            return;
+        }
+        let Some(targets) = &mut batch.targets else {
+            return;
+        };
+        let eligible = card.name != "read" && guard.is_some();
+        if eligible && batch.guard.is_none() {
+            batch.guard = guard.cloned();
+        }
+        targets
+            .entry(path)
+            .and_modify(|slot| *slot = None)
+            .or_insert(eligible.then_some(index));
+    }
+
+    pub(super) fn finish_file_reports(&mut self) {
+        self.problems.close_batch();
+        for report in &mut self.problems.files {
+            if report
+                .placement
+                .as_ref()
+                .is_some_and(|part| self.paired_outputs.get(&part.entry) != Some(&part.message))
+            {
+                report.placement = None;
+            }
+        }
+    }
+
+    fn file_placement(&self, path: &str, diagnostics: &[LspDiagnostic]) -> Option<Placement> {
+        let batch = self.problems.batch.as_ref()?;
+        let guard = batch.guard.as_ref()?;
+        let entry = batch.targets.as_ref()?.get(path).copied().flatten()?;
+        let TranscriptEntry::Tool(card) = self.transcript.get(entry)? else {
+            return None;
+        };
+        let entries = self.transcript.get(batch.first..)?;
+        if self.session_id != Some(batch.session)
+            || self.workspace_root != batch.workspace
+            || !self.busy
+            || self.cancelling
+            || self.worker_parent.is_some()
+            || self.view.hide_tool_details
+            || self.quiet_mini()
+            || entries.len() > opencode_core::agent::MAX_TOOL_CALLS_PER_STEP
+            || card.message_id != Some(batch.message)
+            || card.status != ToolStatus::Running
+            || card.started_at.is_none()
+            || card.call_id.is_empty()
+            || card.call_id.len() > opencode_core::agent::MAX_TOOL_IDENTITY_BYTES
+        {
+            return None;
+        }
+        let mut same_id = entries.iter().filter(
+            |item| matches!(item, TranscriptEntry::Tool(other) if other.call_id == card.call_id),
+        );
+        if same_id.nth(1).is_some() {
+            return None;
+        }
+        // Check complete messages before sanitization and truncation so a
+        // credential crossing a display boundary cannot leak a prefix.
+        if guard.is_active()
+            && diagnostics
+                .iter()
+                .take(SCAN_LIMIT)
+                .filter(|item| item.severity == Severity::Error)
+                .any(|item| {
+                    if item.message.len() > PATH_LIMIT
+                        || guard.redact(&item.message) != item.message
+                    {
+                        return true;
+                    }
+                    let projected = clean(&item.message, MESSAGE_LIMIT);
+                    guard.redact(&projected) != projected
+                })
+        {
+            return None;
+        }
+        Some(Placement {
+            session: batch.session,
+            message: batch.message,
+            entry,
+            workspace: batch.workspace.clone(),
+            call: card.call_id.clone(),
+        })
+    }
+
+    pub(super) fn current_file_errors(&self, entry: usize, card: &ToolCard) -> &[Issue] {
+        if card.status != ToolStatus::Completed
+            || card.is_error
+            || card.truncated
+            || !matches!(card.name.as_str(), "write" | "edit")
+            || self.worker_parent.is_some()
+            || self.quiet_mini()
+        {
+            return &[];
+        }
+        let Some(report) = self.problems.files.iter().find(|report| {
+            report.placement.as_ref().is_some_and(|part| {
+                part.entry == entry
+                    && Some(part.session) == self.session_id
+                    && part.workspace == self.workspace_root
+                    && Some(part.message) == card.message_id
+                    && part.call == card.call_id
+                    && self.paired_outputs.get(&entry) == Some(&part.message)
+            })
+        }) else {
+            return &[];
+        };
+        // The tools emit workspace-relative diff headers. Require the
+        // completed destination too, including when the runner changed cwd.
+        let header = card.diff.as_deref().and_then(|diff| diff.lines().nth(1));
+        if header.and_then(|line| line.strip_prefix("+++ b/")) != Some(report.path.as_str()) {
+            return &[];
+        }
+        let count = report
+            .rows
+            .iter()
+            .take(3)
+            .take_while(|issue| issue.severity == Severity::Error)
+            .count();
+        &report.rows[..count]
+    }
+
     pub(super) fn reset_diagnostics(&mut self) {
         self.diagnostics.clear();
         self.problems = Problems::default();
@@ -324,6 +531,7 @@ impl AppState {
                 .map(|(path, issue)| (path.to_owned(), issue.clone())),
             _ => None,
         };
+        let placement = self.file_placement(&path, diagnostics);
         let files = &mut self.problems.files;
         files.retain(|report| report.path != path);
         self.diagnostics.remove(&path);
@@ -347,6 +555,7 @@ impl AppState {
                 path,
                 rows,
                 limited,
+                placement,
             });
         }
         if let Overlay::Diagnostics(menu) = &mut self.overlay {

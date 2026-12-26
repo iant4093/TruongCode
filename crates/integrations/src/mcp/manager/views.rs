@@ -38,7 +38,9 @@ impl McpManager {
                 .iter()
                 .find(|tool| tool.binding == receipt.binding)
             {
-                if receipt.generation != entry.client.session_generation() {
+                if receipt.generation != entry.client.session_generation()
+                    || !entry.client.supports_app_view(receipt.generation)
+                {
                     return None;
                 }
                 return Some(Source {

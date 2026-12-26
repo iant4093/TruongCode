@@ -365,7 +365,7 @@ export function FileViewer({
   // T113 image viewer state. Kept in FileViewer (not ImageZoomViewer) so the
   // Preview↔Source toggle keeps the zoom/pan; reset on file/refresh/retry.
   const [imageZoom, setImageZoom] = useState<ImageZoomState>(() => initialImageZoom());
-  const [imageFullscreen, setImageFullscreen] = useState(false);
+  const [fullscreenRequested, setImageFullscreen] = useState(false);
   // T83 live refresh state.
   const [freshness, setFreshness] = useState<FileFreshness | 'unavailable'>('current');
   // Matching stat metadata alone cannot restore the right to save a note
@@ -936,6 +936,13 @@ export function FileViewer({
   // The viewer is modal. Offer its own single-command palette, keeping the
   // global palette, session picker and workspace search out of this scope.
   const [command, setCommand] = useState<FileSelectionCommand | null>(null);
+  const viewerInert = suspended || !!command;
+  // Fullscreen is a document-level portal. Drop it in the same render
+  // that yields the viewer to another dialog, then retire the request.
+  const imageFullscreen = fullscreenRequested && !viewerInert;
+  useLayoutEffect(() => {
+    if (viewerInert) setImageFullscreen(false);
+  }, [viewerInert]);
   const pending = useRef<FileSelectionCommand | null>(null);
   const restore = useRef<FileSelectionCommand | null>(null);
   function available(request: FileSelectionCommand) {
@@ -1011,7 +1018,7 @@ export function FileViewer({
   });
 
   useFileViewerKeys({
-    tabs, suspended: suspended || !!command, onClose, panel: panelRef,
+    tabs, suspended: viewerInert, onClose, panel: panelRef,
     handleFind: event => {
       if (definition.handleKey(event) || outline.escape(event)) return true;
       if (event.key !== 'Escape' || !request) return find.handleKey(event);
@@ -1552,7 +1559,7 @@ export function FileViewer({
             onZoomChange={setImageZoom}
             onNaturalSize={setDimensions}
             fullscreen={imageFullscreen}
-            onFullscreenChange={setImageFullscreen}
+            onFullscreenChange={open => setImageFullscreen(open && !viewerInert)}
           />
           <figcaption className="file-preview-image-meta mono" data-image-meta>
             {imagePreviewMeta(readyMedia, dimensions)}
@@ -1804,7 +1811,7 @@ export function FileViewer({
   }
 
   const viewer = (
-    <div className="file-viewer-layer" role="presentation" inert={suspended || !!command}>
+    <div className="file-viewer-layer" role="presentation" inert={viewerInert}>
       <div
         ref={panelRef}
         className={tabs ? 'file-viewer-panel has-tabs' : 'file-viewer-panel'}
@@ -1814,7 +1821,7 @@ export function FileViewer({
         aria-labelledby="file-viewer-title"
         aria-describedby="file-viewer-path"
       >
-        {tabs && <FileTabsBar {...tabs} suspended={suspended || !!command} />}
+        {tabs && <FileTabsBar {...tabs} suspended={viewerInert} />}
         <header className="file-viewer-head">
           <span className="file-viewer-icon" aria-hidden="true">
             <HeaderIcon size={17} strokeWidth={1.7} />
