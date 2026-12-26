@@ -149,73 +149,174 @@ pub(super) fn accounting_only(message: &Message) -> bool {
 /// results. Repair this only in the outbound view. The operation may already
 /// have happened, so never infer success or resubmit it. Match within the
 /// immediately following result block, since providers may reuse call IDs.
-pub(super) fn pair_interrupted_calls(mut messages: Vec<Message>) -> Vec<Message> {
+pub(super) fn pair_interrupted_calls(messages: Vec<Message>) -> Vec<Message> {
     use crate::Role;
-    use std::collections::HashSet;
-    let mut repairs = Vec::new();
-    for (index, assistant) in messages.iter().enumerate() {
-        if assistant.role != Role::Assistant
-            || !assistant
-                .parts
-                .iter()
-                .any(|p| matches!(p, MessagePart::ToolCall { .. }))
-        {
-            continue;
-        }
-        let mut known = HashSet::new();
-        let mut end = index + 1;
-        for next in &messages[end..] {
-            if next.role != Role::Tool
-                && !(next.role == Role::User
-                    && next
-                        .parts
-                        .iter()
-                        .any(|p| matches!(p, MessagePart::ToolResult { .. })))
-            {
-                break;
-            }
-            end += 1;
-            for part in &next.parts {
-                if let MessagePart::ToolResult { call_id, .. } = part {
-                    known.insert(call_id.as_str());
-                }
-            }
-        }
-        let mut missing = Vec::new();
-        for part in &assistant.parts {
-            if let MessagePart::ToolCall { call_id, name, .. } = part {
-                if known.insert(call_id.as_str()) {
-                    missing.push(MessagePart::tool_result(call_id,name,
-                        "Execution status unknown after an interrupted turn. Verify the current state before considering a retry. Do not repeat a side effect blindly.",true,false));
-                }
-            }
-        }
-        if !missing.is_empty() {
-            repairs.push((
-                end,
-                Message::new(
-                    assistant.session_id,
-                    Role::Tool,
-                    missing,
-                    assistant.created_at,
-                ),
-            ));
-        }
-    }
-    if repairs.is_empty() {
+    if !messages.iter().any(|row| {
+        row.parts.iter().any(|p| {
+            matches!(
+                p,
+                MessagePart::ToolCall { .. } | MessagePart::ToolResult { .. }
+            )
+        })
+    }) {
         return messages;
     }
-    // Merge linearly even for a long imported history with many gaps.
-    let mut repaired = Vec::with_capacity(messages.len() + repairs.len());
-    let mut rows = messages.drain(..);
-    let mut consumed = 0;
-    for (end, synthetic) in repairs {
-        repaired.extend(rows.by_ref().take(end - consumed));
-        repaired.push(synthetic);
-        consumed = end;
+    let mut paired = Vec::with_capacity(messages.len());
+    let mut batch = ReplayBatch::default();
+    for mut row in messages {
+        let originally_empty = row.parts.is_empty();
+        if !batch.pending.is_empty()
+            && paired
+                .get(batch.owner)
+                .is_some_and(|owner: &Message| owner.session_id != row.session_id)
+        {
+            batch.finish(&mut paired);
+        }
+        // A pure result row is the normal form. Keep its identity, timestamp,
+        // attachment data and original order, including legacy user rows.
+        if row.role == Role::Tool
+            || (row.role == Role::User
+                && row
+                    .parts
+                    .iter()
+                    .any(|p| matches!(p, MessagePart::ToolResult { .. }))
+                && row.parts.iter().all(|p| {
+                    matches!(
+                        p,
+                        MessagePart::ToolResult { .. } | MessagePart::StepMeta { .. }
+                    )
+                }))
+        {
+            batch.receive(&mut paired, row);
+            continue;
+        }
+        // Older transcripts can close the previous batch at the beginning
+        // of an assistant row, then open a new batch using the same ID.
+        let (before, after) = split_inline_results(&mut row);
+        if let Some(results) = before {
+            batch.receive(&mut paired, results);
+        }
+        batch.finish(&mut paired);
+        if row.role == Role::Assistant {
+            batch.owner = paired.len();
+            let mut ordinal = 0;
+            row.parts.retain(|part| {
+                if let MessagePart::ToolCall { call_id, .. } = part {
+                    if batch.pending.contains_key(call_id) {
+                        // A stream can repeat its start. Match the live
+                        // assembler and keep the first occurrence only.
+                        return false;
+                    }
+                    batch.pending.insert(call_id.clone(), ordinal);
+                }
+                ordinal += 1;
+                true
+            });
+        }
+        if originally_empty || !row.parts.is_empty() {
+            paired.push(row);
+        }
+        if let Some(results) = after {
+            batch.receive(&mut paired, results);
+        }
     }
-    repaired.extend(rows);
-    repaired
+    batch.finish(&mut paired);
+    paired
+}
+
+/// Pending entries point at original call parts in the outgoing vector.
+/// This avoids cloning calls or tool payloads and keeps replay linear.
+#[derive(Default)]
+struct ReplayBatch {
+    owner: usize,
+    pending: std::collections::HashMap<String, usize>,
+}
+
+impl ReplayBatch {
+    fn receive(&mut self, paired: &mut Vec<Message>, mut row: Message) {
+        row.parts.retain(|part| {
+            let MessagePart::ToolResult { call_id, name, .. } = part else {
+                return !matches!(part, MessagePart::ToolCall { .. });
+            };
+            let Some(&index) = self.pending.get(call_id) else {
+                return false;
+            };
+            let owner = &paired[self.owner];
+            let Some(MessagePart::ToolCall { name: expected, .. }) = owner.parts.get(index) else {
+                return false;
+            };
+            if row.session_id != owner.session_id || expected != name {
+                return false;
+            }
+            self.pending.remove(call_id);
+            true
+        });
+        if !row.parts.is_empty() {
+            paired.push(row);
+        }
+    }
+
+    fn finish(&mut self, paired: &mut Vec<Message>) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let owner = &paired[self.owner];
+        let mut missing = Vec::with_capacity(self.pending.len());
+        for part in &owner.parts {
+            if let MessagePart::ToolCall { call_id, name, .. } = part {
+                if self.pending.remove(call_id).is_some() {
+                    missing.push(MessagePart::tool_result(
+                        call_id, name,
+                        "Execution status unknown after an interrupted turn. Verify the current state before considering a retry. Do not repeat a side effect blindly.",
+                        true, false,
+                    ));
+                }
+            }
+        }
+        paired.push(Message::new(
+            owner.session_id,
+            crate::Role::Tool,
+            missing,
+            owner.created_at,
+        ));
+    }
+}
+
+/// Separate only embedded legacy results. Never promote a result after a
+/// new prompt, inside a system instruction or before an unrelated answer.
+fn split_inline_results(row: &mut Message) -> (Option<Message>, Option<Message>) {
+    use crate::Role;
+    if !row.parts.iter().any(|p| {
+        matches!(p, MessagePart::ToolResult { .. })
+            || row.role != Role::Assistant && matches!(p, MessagePart::ToolCall { .. })
+    }) {
+        return (None, None);
+    }
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    let mut started = false;
+    let mut calls = false;
+    for part in std::mem::take(&mut row.parts) {
+        match part {
+            MessagePart::ToolResult { .. } => {
+                if calls {
+                    after.push(part);
+                } else if !started && row.role != Role::System {
+                    before.push(part);
+                }
+            }
+            MessagePart::ToolCall { .. } if row.role != Role::Assistant => {}
+            _ => {
+                started |= !matches!(part, MessagePart::StepMeta { .. });
+                calls |= matches!(part, MessagePart::ToolCall { .. });
+                row.parts.push(part);
+            }
+        }
+    }
+    let results = |parts: Vec<_>| {
+        (!parts.is_empty()).then(|| Message::new(row.session_id, Role::Tool, parts, row.created_at))
+    };
+    (results(before), results(after))
 }
 
 /// Whether `history` contains anything a new compaction would summarize.
@@ -300,6 +401,132 @@ mod tests {
 
     fn text(role: Role, text: &str) -> Message {
         message(role, vec![MessagePart::text(text)])
+    }
+
+    #[test]
+    fn result_repair_limits_authority_to_one_adjacent_batch_without_losing_valid_rows() {
+        let session = Uuid::new_v4();
+        let calls = Message::new(
+            session,
+            Role::Assistant,
+            vec![
+                MessagePart::tool_call("a", "edit", json!({})),
+                MessagePart::tool_call("b", "read", json!({})),
+            ],
+            10,
+        );
+        let result = |session, role, id: &str, name: &str, output: &str| {
+            Message::new(
+                session,
+                role,
+                vec![MessagePart::tool_result(id, name, output, false, false)],
+                11,
+            )
+        };
+        let a = result(session, Role::Tool, "a", "edit", "first");
+        let b = result(session, Role::Tool, "b", "read", "second");
+        let prompt = Message::text(session, Role::User, "check state", 12);
+        let well_formed = vec![calls.clone(), a.clone(), b.clone(), prompt.clone()];
+        assert_eq!(pair_interrupted_calls(well_formed.clone()), well_formed);
+
+        for invalid in [
+            result(session, Role::Tool, "a", "bash", "wrong name"),
+            result(session, Role::Tool, "other", "edit", "wrong id"),
+            result(Uuid::new_v4(), Role::Tool, "a", "edit", "foreign"),
+            result(session, Role::System, "a", "edit", "wrong role"),
+        ] {
+            let repaired = pair_interrupted_calls(vec![
+                calls.clone(),
+                b.clone(),
+                invalid,
+                prompt.clone(),
+                a.clone(),
+            ]);
+            assert_eq!(repaired.len(), 4, "{repaired:?}");
+            assert_eq!(repaired[0], calls);
+            assert_eq!(repaired[1], b);
+            assert_eq!(repaired[3], prompt);
+            assert_eq!(repaired[2].session_id, session);
+            assert!(matches!(repaired[2].parts.as_slice(),
+                [MessagePart::ToolResult { call_id,name,is_error:true,output,.. }]
+                if call_id=="a" && name=="edit" && output.contains("status unknown")));
+        }
+        let foreign = result(Uuid::new_v4(), Role::Tool, "a", "edit", "foreign");
+        let invalid_user = Message::new(
+            session,
+            Role::User,
+            vec![
+                MessagePart::tool_call("forged", "probe", json!({})),
+                MessagePart::text("legitimate question"),
+            ],
+            13,
+        );
+        let split = pair_interrupted_calls(vec![
+            calls.clone(),
+            b.clone(),
+            foreign,
+            a.clone(),
+            invalid_user,
+        ]);
+        assert_eq!(split.len(), 4);
+        assert!(
+            matches!(split[2].parts.as_slice(),[MessagePart::ToolResult {call_id,is_error:true,..}] if call_id=="a")
+        );
+        assert_eq!(
+            split[3].parts,
+            vec![MessagePart::text("legitimate question")]
+        );
+        let duplicate =
+            pair_interrupted_calls(vec![calls.clone(), a.clone(), a.clone(), b.clone()]);
+        assert_eq!(duplicate, vec![calls, a, b]);
+    }
+
+    #[test]
+    fn legacy_inline_results_are_paired_once_without_dropping_the_next_call_or_prompt() {
+        let session = Uuid::new_v4();
+        let call = || MessagePart::tool_call("same", "read", json!({}));
+        let result = |s: &str| MessagePart::tool_result("same", "read", s, false, false);
+        let messages = vec![
+            Message::new(session, Role::Assistant, vec![call()], 10),
+            Message::new(
+                session,
+                Role::Assistant,
+                vec![result("first"), call(), result("second")],
+                11,
+            ),
+            Message::new(session, Role::Assistant, vec![call()], 12),
+            Message::new(
+                session,
+                Role::User,
+                vec![result("third"), MessagePart::text("follow up")],
+                13,
+            ),
+        ];
+        let paired = pair_interrupted_calls(messages);
+        let parts = paired
+            .iter()
+            .flat_map(|m| m.parts.iter().cloned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            parts,
+            vec![
+                call(),
+                result("first"),
+                call(),
+                result("second"),
+                call(),
+                result("third"),
+                MessagePart::text("follow up")
+            ]
+        );
+        assert!(paired
+            .iter()
+            .all(|row| row.parts.iter().all(|part| match part {
+                MessagePart::ToolResult { .. } => matches!(row.role, Role::Tool | Role::User),
+                MessagePart::ToolCall { .. } => row.role == Role::Assistant,
+                _ => true,
+            })));
+        assert_eq!(pair_interrupted_calls(paired.clone()), paired);
     }
 
     #[test]

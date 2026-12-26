@@ -180,6 +180,7 @@ import {
   type ImageZoomState,
 } from '../lib/imageViewer';
 import { ImageZoomViewer } from './ImageZoomViewer';
+import { VideoPlayer } from './VideoPlayer';
 import { MarkdownFilePreview } from './MarkdownFilePreview';
 import { HtmlReader } from './HtmlReader';
 import { readHtml } from '../lib/htmlReader';
@@ -202,7 +203,7 @@ import { useFileDefinition } from './FileDefinition';
 import { FileFindBar, FileFindButton, useFileFind } from './FileFindBar';
 import { useTableCellMenu } from './TableCellMenu';
 import { TableBody, TableHighlights, tableText } from './TableFind';
-import { useFileViewerKeys } from '../lib/fileViewerKeys';
+import { useFileViewerKeys, type ExpandedVideo } from '../lib/fileViewerKeys';
 import { FileTabsBar, type FileTabControls } from './FileTabsBar';
 import type { FilePosition } from '../lib/fileTabs';
 
@@ -361,6 +362,7 @@ export function FileViewer({
   const [dimensions, setDimensions] = useState<ImageDimensions | null>(null);
   const [duration, setDuration] = useState<number | null>(null);
   const [playbackError, setPlaybackError] = useState<string | null>(null);
+  const expandedVideo = useRef<ExpandedVideo | null>(null);
   const [pdfLoaded, setPdfLoaded] = useState(false);
   // T113 image viewer state. Kept in FileViewer (not ImageZoomViewer) so the
   // Preview↔Source toggle keeps the zoom/pan; reset on file/refresh/retry.
@@ -1018,7 +1020,7 @@ export function FileViewer({
   });
 
   useFileViewerKeys({
-    tabs, suspended: viewerInert, onClose, panel: panelRef,
+    tabs, suspended: viewerInert, onClose, panel: panelRef, expandedVideo,
     handleFind: event => {
       if (definition.handleKey(event) || outline.escape(event)) return true;
       if (event.key !== 'Escape' || !request) return find.handleKey(event);
@@ -1686,28 +1688,10 @@ export function FileViewer({
     return (
       <div className="file-preview file-preview-video-wrap" data-preview-kind="video">
         <div className="file-preview-scroll file-preview-video-scroll">
-          <figure className="file-preview-video-figure">
-            <div className="file-preview-video-stage" data-video-stage>
-              <video
-                className="file-preview-video"
-                controls
-                playsInline
-                preload="metadata"
-                src={dataUrl}
-                onLoadedMetadata={handleLoadedMetadata}
-                onError={handleMediaError}
-                data-video-preview
-              />
-            </div>
-            <figcaption className="file-preview-media-caption">
-              <span className="file-preview-media-name" title={loaded.name}>
-                {loaded.name}
-              </span>
-              <span className="file-preview-media-meta mono" data-video-meta>
-                {mediaPreviewMeta(readyMedia, duration)}
-              </span>
-            </figcaption>
-          </figure>
+          <VideoPlayer key={path} src={dataUrl} name={loaded.name} meta={mediaPreviewMeta(readyMedia, duration)}
+            expansion={expandedVideo} suspended={viewerInert || refreshing || readyMedia.path !== path ||
+              (!!tabs && tabs.tabs.active !== path)}
+            onLoadedMetadata={handleLoadedMetadata} onError={handleMediaError} />
         </div>
       </div>
     );

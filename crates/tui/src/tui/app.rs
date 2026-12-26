@@ -1071,8 +1071,24 @@ impl Host {
     /// Run the event loop until the user quits, then shut down MCP/LSP children
     /// and return the exit code derived from the last turn.
     pub(crate) async fn run(mut self, mut terminal: TuiTerminal) -> Result<i32, TuiError> {
-        self.restore_open_tabs();
-        let result = self.event_loop(&mut terminal).await;
+        // Keep the listener alive through child shutdown. A hangup can
+        // arrive alongside EOF or an I/O error on the private terminal.
+        let signals = super::terminal::ExitSignals::listen();
+        let result = match signals {
+            Ok(ref signals) => {
+                self.restore_open_tabs();
+                let result = self.event_loop(&mut terminal, signals).await;
+                if let Some(signal) = signals.received() {
+                    self.quitting = true;
+                    self.cancel_active_work();
+                    self.cancel_live_tabs();
+                    Ok(128 + signal)
+                } else {
+                    result
+                }
+            }
+            Err(error) => Err(TuiError::Io(error)),
+        };
         if result.is_ok() {
             self.checkpoint_open_tabs();
         }
@@ -1117,6 +1133,7 @@ impl Host {
                 .is_some_and(|m| m.pointer.waiting())
             || self.state.history_barrier
             || self.state.picker_barrier
+            || self.state.tabs.add_barrier
             || self.state.clipboard_barrier
             || self.state.current_saved_search().is_some_and(|menu| {
                 !menu.painted && !menu.detail && menu.pending.is_none() && !menu.query.is_empty()
@@ -1204,7 +1221,11 @@ impl Host {
         }
     }
 
-    async fn event_loop(&mut self, terminal: &mut TuiTerminal) -> Result<i32, TuiError> {
+    async fn event_loop(
+        &mut self,
+        terminal: &mut TuiTerminal,
+        signals: &super::terminal::ExitSignals,
+    ) -> Result<i32, TuiError> {
         use super::editor_context::connection::{launch_port, Client};
         let port = launch_port();
         let start_root = self.runtime.workspace_root.clone();
@@ -1231,7 +1252,9 @@ impl Host {
             &self.state,
             self.options.mini_scrollback && super::terminal::inline::supported(),
         );
-        loop {
+        let shutdown = signals.wait();
+        tokio::pin!(shutdown);
+        while signals.received().is_none() {
             self.expire_turn_redo();
             self.retire_update();
             self.sync_workers();
@@ -1383,6 +1406,7 @@ impl Host {
                 .min();
             tokio::select! {
                 biased;
+                _ = &mut shutdown => break,
                 _ = async {
                     if let Some(deadline) = wake {
                         tokio::time::sleep_until(deadline.into()).await;
@@ -1406,6 +1430,11 @@ impl Host {
                     dirty=true;
                 }
                 maybe_input = input.next() => {
+                    // A buffered approval can wake the loop before the idle
+                    // shutdown timer. Respect an already received signal.
+                    if signals.received().is_some() {
+                        break;
+                    }
                     match maybe_input {
                         Some(Ok(event)) => {
                             bell.input(&event);
@@ -1961,6 +1990,7 @@ impl Host {
         // Any other input or earlier consumer (including a transcript
         // selection) breaks a background gesture, even between frames.
         let background = self.background_pointer.take();
+        let add_press = self.state.tab_pointer.add_press.take();
         let queue = self.queue_pointer.take();
         let completion_press = self.completion_pointer.take_press();
         let skill_press = self
@@ -2157,7 +2187,7 @@ impl Host {
         }
         match event {
             Event::Key(mut key) => {
-                if self.completion_key(&mut key) {
+                if self.state.tab_add_blocks(key, windows) || self.completion_key(&mut key) {
                     return true;
                 }
                 // The user can navigate before the first draw, but only a
@@ -2460,6 +2490,17 @@ impl Host {
                         self.state.scrollbar_input = None;
                         return true;
                     }
+                }
+                if add_press.is_some() || self.state.tab_add_target(mouse) {
+                    self.state.scrollbar_input = None;
+                    if blocked || selected || !self.state.tab_pointer_ready() {
+                        return true;
+                    }
+                    if let Some(effect) = self.tab_add_effect(mouse, add_press) {
+                        self.execute_effect(effect).await;
+                        self.state.tabs.add_barrier = true;
+                    }
+                    return true;
                 }
                 if mouse.kind == MouseEventKind::Moved {
                     if blocked || selected || !self.state.tab_pointer_ready() {

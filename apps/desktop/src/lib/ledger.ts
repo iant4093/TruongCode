@@ -491,8 +491,8 @@ function addStepMetaDraft(
   turn.steps += 1;
 }
 
-/** Local to the turn being hydrated. Calls update by owner, results without
- * an owner update the latest appended row with that call id. */
+/** Results for an actual call are paired before rendering. Keep a separate
+ * per-turn index to coalesce standalone results without reopening a call. */
 interface DraftTools {
   byOwner: Map<string, ToolStepView>;
   latest: Map<string, ToolStepView>;
@@ -517,12 +517,13 @@ function upsertToolCallDraft(
   if (isTimelineHiddenTool(part.name)) part = { ...part, arguments: null };
   const existing = index.byOwner.get(toolKey(messageId, part.call_id));
   if (existing) {
-    existing.name = part.name;
+    if (existing.name !== part.name) return existing;
     existing.arguments = part.arguments ?? null;
     existing.argumentsText = prettyJson(part.arguments ?? null);
     return existing;
   }
-  const result = results.get(toolKey(messageId, part.call_id));
+  const saved = results.get(toolKey(messageId, part.call_id));
+  const result = saved?.name === part.name ? saved : undefined;
   const candidate = lookupPrevious(messageId, part.call_id);
   // A live event may be rekeyed once as it becomes durable. An already
   // stored result cannot lend its data to a different assistant or result.
@@ -533,6 +534,7 @@ function upsertToolCallDraft(
   return appendToolDraft(turn, index, {
     callId: part.call_id,
     messageId,
+    ...(result && { resultId: result.id }),
     name: part.name,
     arguments: part.arguments ?? null,
     argumentsText: prettyJson(part.arguments ?? null),
@@ -562,8 +564,10 @@ function upsertToolResultDraft(
   if (isTimelineHiddenTool(part.name)) part = { ...part, output: '', images: [] };
   const existing = index.latest.get(part.call_id);
   if (existing) {
+    // A real call already has its matching result, if any. A mismatched
+    // result must not rename that row or add unverified output or images.
+    if (existing.messageId !== null || existing.name !== part.name) return;
     existing.resultId = resultId;
-    existing.name = part.name || existing.name;
     existing.status = part.is_error ? 'error' : 'completed';
     existing.output = part.output;
     existing.isError = part.is_error;
@@ -573,13 +577,13 @@ function upsertToolResultDraft(
     return;
   }
   const candidate = lookupPrevious(null, part.call_id);
-  const previous = candidate?.name === part.name && (!candidate.resultId ||
-    (candidate.resultId === resultId && candidate.messageId === null)) ? candidate : undefined;
+  const previous = candidate?.messageId === null && candidate.name === part.name &&
+    (!candidate.resultId || candidate.resultId === resultId) ? candidate : undefined;
   const seq = turn.sequence;
   turn.sequence += 1;
   appendToolDraft(turn, index, {
     callId: part.call_id,
-    messageId: previous?.messageId ?? null,
+    messageId: null,
     resultId,
     name: part.name,
     arguments: previous?.arguments ?? null,
@@ -614,25 +618,39 @@ export function buildTurnsFromMessages(
   foregroundShells?: readonly [string, string][],
 ): TurnView[] {
   const results = new Map<string, ToolResultInfo>();
-  const owners = new Map<string, string>();
+  const owners = new Map<string, { id: string; session: string; name: string }>();
   const seenCalls = new Set<string>();
   const reused = new Set<string>();
+  let session: string | undefined;
   for (const message of messages) {
-    // Orphan results in a later request cannot overwrite the result ID
-    // from the previous request. Reuse remains ambiguous across requests.
-    if (message.role === 'user' && message.parts.some((part) =>
-      (part.type === 'text' && part.text.length > 0) || part.type === 'document' ||
-      part.type === 'image' || part.type === 'recording')) owners.clear();
+    // Only the immediately following result block can close a batch.
+    // Some older exports use a user result row, or close the last batch
+    // at the start of an assistant message before opening another one.
+    let newBatch = message.role === 'assistant';
+    if (message.session_id !== session || message.role === 'system' ||
+        (message.role === 'user' && !message.parts.some(p => p.type === 'tool_result'))) {
+      owners.clear();
+    }
+    session = message.session_id;
     for (const part of message.parts) {
-      if (part.type === 'tool_call') {
-        const owner = owners.get(part.call_id);
-        if (seenCalls.has(part.call_id) && owner !== message.id) reused.add(part.call_id);
-        seenCalls.add(part.call_id);
-        owners.set(part.call_id, message.id);
+      if ((newBatch || message.role === 'user') && part.type !== 'tool_result' && part.type !== 'step_meta') {
+        owners.clear();
       }
-      if (part.type === 'tool_result') {
+      if (message.role === 'assistant' && part.type === 'tool_call') {
+        newBatch = false;
+        const call = part.call_id;
+        const owner = owners.get(call);
+        if (seenCalls.has(call) && owner?.id !== message.id) reused.add(call);
+        seenCalls.add(call);
+        if (!owner) owners.set(call, { id: message.id, session: message.session_id, name: part.name });
+      }
+      if (message.role !== 'system' && part.type === 'tool_result') {
+        const owner = owners.get(part.call_id);
+        if (!owner || owner.name !== part.name || owner.session !== message.session_id) continue;
+        // The first exact result closes the call, just as on provider replay.
+        owners.delete(part.call_id);
         const hidden = isTimelineHiddenTool(part.name);
-        results.set(toolKey(owners.get(part.call_id) ?? null, part.call_id), {
+        results.set(toolKey(owner.id, part.call_id), {
           id: message.id,
           name: part.name,
           output: hidden ? '' : part.output,
@@ -642,6 +660,7 @@ export function buildTurnsFromMessages(
         });
       }
     }
+    if (newBatch) owners.clear();
   }
 
   const lookupPrevious = (messageId: string | null, callId: string): ToolStepView | undefined => {

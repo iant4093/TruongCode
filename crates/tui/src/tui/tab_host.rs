@@ -238,6 +238,42 @@ impl Host {
         self.state.tab_pointer.resolve_hover(allowed)
     }
 
+    // Only explicit button presses and releases reach storage. The painted
+    // label, profile, active session and history policy must all be current.
+    pub(super) fn tab_add_effect(
+        &mut self,
+        event: crossterm::event::MouseEvent,
+        press: Option<crate::tui::render::tab_strip::AddPress>,
+    ) -> Option<super::Effect> {
+        use crate::tui::saved_search::scan::Access;
+        let gesture = self.state.tab_add_gesture(event, press)?;
+        if !self.live_tabs.is_empty() {
+            return None;
+        }
+        let repo = &self.runtime.repository;
+        let revision = repo.saved_search_revision().ok()?;
+        self.check_tab_origin(self.session_id).ok()?;
+        let tab = self.state.tabs.find(self.session_id)?;
+        let guard = super::Guard::new(&self.runtime, &self.secret_store).ok()?;
+        let row = self.current_tab_row(tab, &guard)?;
+        if !guard.safe(&row.title) || !self.foreground_owner_matches(&row) {
+            return None;
+        }
+        if gesture.closed() {
+            let access = Access {
+                base: self.runtime.permission_requester.clone(),
+                agent: self.runner.config().permission_requester.clone(),
+            };
+            if !self.state.tabs.closed().all(|tab| access.permits(tab.id)) {
+                return None;
+            }
+        }
+        if repo.saved_search_revision().ok()? != revision {
+            return None;
+        }
+        gesture.reviewed(&mut self.state, revision)
+    }
+
     fn remembered_owners(&self, candidates: &[Entry]) -> Option<Vec<Entry>> {
         use crate::tui::saved_search::scan::Access;
         if self.state.session_id != Some(self.session_id)

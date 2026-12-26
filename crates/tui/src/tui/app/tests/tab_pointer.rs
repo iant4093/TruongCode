@@ -55,6 +55,255 @@ fn order(host: &Host) -> Vec<Uuid> {
     host.state.tabs.open.iter().map(|tab| tab.id).collect()
 }
 
+fn add_cell(host: &mut Host, vertical: bool) -> (u16, u16) {
+    let y = if vertical {
+        host.state.tabs.open.len() as u16 + 2
+    } else {
+        1
+    };
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(W, H)).unwrap();
+    terminal
+        .draw(|frame| render::draw_interactive(frame, &mut host.state))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let x = (0..W).find(|x| {
+        buffer
+            .cell((*x, y))
+            .is_some_and(|cell| cell.symbol() == "+")
+    });
+    (x.expect("missing painted tab add button"), y)
+}
+
+#[tokio::test]
+async fn tab_add_opens_a_fresh_chat_or_the_closed_picker_without_spending_the_draft() {
+    use crate::tui::state::TabAction;
+    let provider = MockAnthropic::start().await;
+    for vertical in [false, true] {
+        let f = TuiFixture::new(&provider.base_url);
+        let (mut host, [a, b, c]) = three(&f).await;
+        host.restore_open_tabs();
+        host.state.view.vertical_tabs = vertical;
+        host.state.composer.move_left();
+        let cursor = host.state.composer.cursor();
+        host.tab_action(c, TabAction::Close(b)).await;
+        let count = host.runtime.repository.list_sessions().unwrap().len();
+        let point = add_cell(&mut host, vertical);
+        for (button, fresh) in [(Right, false), (Left, true)] {
+            let (x, y) = point;
+            assert!(send(&mut host, Down(button), x, y, KeyModifiers::NONE).await);
+            assert_eq!(host.session_id, c);
+            assert!(host.state.overlay.is_none());
+            assert_eq!(host.state.composer.text(), "private gamma");
+            assert_eq!(add_cell(&mut host, vertical), point);
+            assert!(send(&mut host, Up(button), x, y, KeyModifiers::NONE).await);
+            assert!(host.awaiting_confirmation_frame());
+            assert_eq!(
+                host.runtime.repository.list_sessions().unwrap().len(),
+                count + usize::from(fresh)
+            );
+            // Release and key typeahead cannot create a second session,
+            // switch chats or send a draft before a new frame.
+            send(&mut host, Up(button), x, y, KeyModifiers::NONE).await;
+            host.handle_terminal_event(Event::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            )))
+            .await;
+            host.handle_terminal_event(Event::Key(KeyEvent::new(
+                KeyCode::Char('n'),
+                KeyModifiers::CONTROL,
+            )))
+            .await;
+            assert_eq!(
+                host.runtime.repository.list_sessions().unwrap().len(),
+                count + usize::from(fresh)
+            );
+            if fresh {
+                let next = host.session_id;
+                assert!(![a, b, c].contains(&next));
+                assert_eq!(order(&host), [a, c, next]);
+                assert!(host.state.composer.is_empty());
+                for ch in "/new".chars() {
+                    host.handle_terminal_event(Event::Key(KeyEvent::new(
+                        KeyCode::Char(ch),
+                        KeyModifiers::NONE,
+                    )))
+                    .await;
+                }
+                assert!(matches!(host.state.overlay, Overlay::Slash { .. }));
+                host_key_plain(&mut host, KeyCode::Enter).await;
+                assert_eq!(host.session_id, next);
+                assert_eq!(host.state.composer.text(), "/new");
+                host.handle_terminal_event(Event::Key(KeyEvent::new(
+                    KeyCode::Enter,
+                    KeyModifiers::NONE,
+                )))
+                .await;
+                assert_eq!(host.session_id, next);
+                assert_eq!(host.state.composer.text(), "/new");
+                assert_eq!(
+                    host.runtime.repository.list_sessions().unwrap().len(),
+                    count + 1
+                );
+                lines(&mut host, W, H);
+                host.handle_terminal_event(Event::Key(KeyEvent::new(
+                    KeyCode::Esc,
+                    KeyModifiers::NONE,
+                )))
+                .await;
+                host.tab_action(next, TabAction::Select(c)).await;
+            } else {
+                assert_eq!(host.session_id, c);
+                assert!(
+                    matches!(&host.state.overlay, Overlay::Tabs{closed:true,matches,..} if matches == &[b])
+                );
+                assert!(lines(&mut host, W, H).concat().contains("Beta"));
+                host.handle_terminal_event(Event::Key(KeyEvent::new(
+                    KeyCode::Esc,
+                    KeyModifiers::NONE,
+                )))
+                .await;
+                assert_eq!(add_cell(&mut host, vertical), point);
+            }
+            assert_eq!(host.session_id, c);
+            assert_eq!(host.state.composer.text(), "private gamma");
+            assert_eq!(host.state.composer.cursor(), cursor);
+        }
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn tab_add_rejects_stale_or_interrupted_clicks_before_creating_or_listing() {
+    let provider = MockAnthropic::start().await;
+    for button in [Left, Right] {
+        for reason in [
+            "release only",
+            "second press",
+            "other cell",
+            "other button",
+            "modifier",
+            "drag",
+            "wheel",
+            "motion",
+            "resize",
+            "repaint",
+            "focus",
+            "modal",
+            "capture",
+            "worker",
+            "busy",
+            "mini",
+            "model",
+            "epoch",
+            "profile",
+            "policy",
+            "owner",
+            "archive",
+            "revision",
+            "redacted",
+            "order",
+            "layout",
+        ] {
+            let f = TuiFixture::new(&provider.base_url);
+            let (mut host, [a, _, c]) = three(&f).await;
+            host.restore_open_tabs();
+            let repo = host.runtime.repository.clone();
+            let vertical = button == Right;
+            host.state.view.vertical_tabs = vertical;
+            let (mut x, y) = add_cell(&mut host, vertical);
+            if reason != "release only" {
+                assert!(send(&mut host, Down(button), x, y, KeyModifiers::NONE).await);
+                assert!(host.state.tab_pointer.add_press.is_some(), "{reason}");
+            }
+            let mut up = button;
+            let mut modifiers = KeyModifiers::NONE;
+            match reason {
+                "release only" => {}
+                "second press" | "drag" | "wheel" | "motion" => {
+                    let kind = match reason {
+                        "second press" => Down(button),
+                        "drag" => Drag(button),
+                        "wheel" => MouseEventKind::ScrollDown,
+                        _ => Moved,
+                    };
+                    send(&mut host, kind, x, y, KeyModifiers::NONE).await;
+                }
+                "other cell" => x += 1,
+                "other button" => up = if button == Left { Right } else { Left },
+                "modifier" => modifiers = KeyModifiers::SHIFT,
+                "resize" => {
+                    host.handle_terminal_event(Event::Resize(W + 1, H)).await;
+                }
+                "repaint" => {
+                    lines(&mut host, W + 1, H);
+                }
+                "focus" => {
+                    host.handle_terminal_event(Event::FocusLost).await;
+                }
+                "modal" => host.state.open_help(),
+                "capture" => host.state.view.mouse_capture = false,
+                "worker" => host.state.worker_parent = Some(a),
+                "busy" => host.state.busy = true,
+                "mini" => host.state.mini_replay = Some(3),
+                "model" => host.state.model_id = "another".into(),
+                "epoch" => host.state.transcript_epoch += 1,
+                "profile" => host.runtime.loaded.paths.data_dir = f.workspace.clone(),
+                "policy" => {
+                    f.write_global_config("[permissions.read]\n'history://search'='deny'\n")
+                }
+                "owner" => {
+                    repo.move_session_to_workspace(c, "other").unwrap();
+                }
+                "archive" => repo.set_session_archived(c, true).unwrap(),
+                "revision" => {
+                    repo.update_session_title(a, "changed").unwrap();
+                }
+                "redacted" => host.state.tabs.redact_titles(|_| false),
+                "order" => host.state.tabs.open.swap(0, 1),
+                "layout" => host.state.view.vertical_tabs = !vertical,
+                _ => unreachable!(),
+            }
+            let before = repo.list_sessions().unwrap();
+            send(&mut host, Up(up), x, y, modifiers).await;
+            assert_eq!(repo.list_sessions().unwrap(), before, "{button:?} {reason}");
+            assert!(
+                !matches!(host.state.overlay, Overlay::Tabs { .. }),
+                "{reason}"
+            );
+            assert_eq!(host.session_id, c, "{reason}");
+            assert_eq!(host.state.composer.text(), "private gamma", "{reason}");
+            assert!(host.state.tab_pointer.add_press.is_none());
+        }
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn tab_add_uses_only_free_visible_cells_and_keeps_compact_names_hidden() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    let (mut host, _) = three(&f).await;
+    host.restore_open_tabs();
+    assert!(row(&mut host, W, H).concat().ends_with(" +      "));
+    assert!(!row(&mut host, 96, H).concat().contains('+'));
+    host.state.view.mouse_capture = false;
+    assert!(!row(&mut host, W, H).concat().contains('+'));
+    host.state.view.mouse_capture = true;
+    host.state.view.vertical_tabs = true;
+    assert!(lines(&mut host, W, H)[5].starts_with(" + New chat "));
+    host.state.view.tab_width = 5;
+    let frame = lines(&mut host, W, H);
+    assert!(frame[5].starts_with(" + "));
+    assert!(!frame.concat().contains("Beta"));
+    host.state.busy = true;
+    assert!(!lines(&mut host, W, H)[5].starts_with(" + "));
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
 async fn three(f: &TuiFixture) -> (Host, [Uuid; 3]) {
     let mut host = test_host(f).await;
     let a = host.session_id;

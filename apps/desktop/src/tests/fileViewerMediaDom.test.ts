@@ -82,18 +82,20 @@ function textFile(name: string, content: string, overrides: Partial<WorkspaceFil
 
 interface HarnessProps {
   initialFile: WorkspaceFileContent;
+  suspended?: boolean;
   refresh?: () => Promise<WorkspaceFileContent | null>;
   onRefreshCalled?: () => void;
 }
 
 /** Minimal parent mirroring App: `onRefresh` reads the disk and swaps the file. */
-function Harness({ initialFile, refresh, onRefreshCalled }: HarnessProps) {
+function Harness({ initialFile, refresh, onRefreshCalled, suspended }: HarnessProps) {
   const [file, setFile] = useState<WorkspaceFileContent | null>(initialFile);
   const [error, setError] = useState<string | null>(null);
   const refreshRef = useRef(refresh);
   refreshRef.current = refresh;
   return createElement(FileViewer, {
     path: initialFile.path,
+    suspended,
     file,
     loading: false,
     error,
@@ -320,6 +322,159 @@ describe('T83 video preview', () => {
         value: originalRevoke,
       });
     }
+  });
+});
+
+describe('Video controls and interruption', () => {
+  const file = fileOf('movie.mp4');
+  async function preview() {
+    vi.mocked(readWorkspaceMedia).mockResolvedValue(
+      mediaOf('video/mp4', 'AAAA', { path: file.path, name: file.name }),
+    );
+    await render(file);
+    const video = q<HTMLVideoElement>('video');
+    const play = vi.spyOn(video, 'play').mockResolvedValue(undefined);
+    let playing = false;
+    const pause = vi.spyOn(video, 'pause').mockImplementation(() => { playing = false; });
+    Object.defineProperties(video, {
+      duration: { value: 36 },
+      paused: { get: () => !playing },
+    });
+    const start = () => act(() => {
+      playing = true;
+      video.dispatchEvent(new Event('play'));
+    });
+    return { video, play, pause, start };
+  }
+  function key(target: HTMLElement, key: string, extra: KeyboardEventInit = {}, type = 'keydown') {
+    const event = new KeyboardEvent(type, { key, bubbles: true, cancelable: true, ...extra });
+    act(() => { target.dispatchEvent(event); });
+    return event.defaultPrevented;
+  }
+
+  it('captures native arrow and Space actions once, only on the focused player', async () => {
+    const { video, play, pause, start } = await preview();
+    expect(video.autoplay).toBe(false);
+    expect(video.getAttribute('aria-keyshortcuts')).toContain('ArrowRight');
+    expect(video.getAttribute('controlslist')).toContain('nofullscreen');
+    const speed = q<HTMLSelectElement>('[data-video-speed]');
+    speed.focus();
+    expect(key(video, 'ArrowRight')).toBe(false);
+    expect(key(speed, 'f')).toBe(false);
+    expect(maybe('[data-video-fullscreen]')).toBeNull();
+    video.focus();
+    expect(key(video, 'ArrowRight', { ctrlKey: true })).toBe(false);
+    expect(key(video, 'ArrowRight', { isComposing: true })).toBe(false);
+    expect(video.currentTime).toBe(0);
+    // A native timeline listener would otherwise run before React's bubble.
+    const native = vi.fn();
+    video.addEventListener('keydown', native);
+    expect(key(video, 'ArrowRight')).toBe(true);
+    expect(key(video, 'ArrowRight', {}, 'keyup')).toBe(true);
+    expect(native).not.toHaveBeenCalled();
+    expect(video.currentTime).toBe(5);
+    expect(key(video, 'ArrowRight', { repeat: true })).toBe(true);
+    expect(video.currentTime).toBe(10);
+    key(video, 'ArrowLeft');
+    expect(video.currentTime).toBe(5);
+    key(video, 'm');
+    key(video, 'm', { repeat: true });
+    expect(video.muted).toBe(true);
+    start();
+    expect(key(video, ' ')).toBe(true);
+    expect(key(video, ' ', {}, 'keyup')).toBe(true);
+    key(video, ' ', { repeat: true });
+    key(video, ' '); // untrusted key cannot initiate playback
+    expect(pause).toHaveBeenCalledTimes(1);
+    expect(play).not.toHaveBeenCalled();
+  });
+
+  it('preserves playback, rate, position and focus through expansion without a second read', async () => {
+    const { video, pause, start } = await preview();
+    const speed = q<HTMLSelectElement>('[data-video-speed]');
+    const expand = q('[data-video-expand]');
+    act(() => {
+      speed.value = '1.5';
+      speed.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(video.playbackRate).toBe(1.5);
+    video.currentTime = 12;
+    start();
+    await click(expand);
+    expect(q('[data-video-fullscreen]').getAttribute('aria-modal')).toBe('true');
+    expect(document.activeElement).toBe(video);
+    key(video, 'Escape');
+    expect(maybe('[data-video-fullscreen]')).toBeNull();
+    expect(document.activeElement).toBe(expand);
+    video.focus();
+    key(video, 'f');
+    key(video, 'f', { repeat: true });
+    expect(q('[data-video-fullscreen] video')).toBe(video);
+    act(() => {
+      video.playbackRate = 1.125;
+      video.dispatchEvent(new Event('ratechange'));
+    });
+    expect(speed.value).toBe('1.125');
+    await click(expand);
+    expect(document.activeElement).toBe(video);
+    expect(q('video')).toBe(video);
+    expect(video.currentTime).toBe(12);
+    expect(video.playbackRate).toBe(1.125);
+    expect(readWorkspaceMedia).toHaveBeenCalledTimes(1);
+    expect(pause).not.toHaveBeenCalled();
+  });
+
+  it('pauses for a prompt, preserves its focus, rejects late play and stays stopped on return', async () => {
+    const { video, play, pause, start } = await preview();
+    start();
+    await click(q('[data-video-expand]'));
+    const prompt = document.createElement('button');
+    prompt.setAttribute('aria-modal', 'true');
+    document.body.append(prompt);
+    try {
+      act(() => prompt.focus());
+      expect(document.activeElement).toBe(prompt);
+      expect(video.paused).toBe(true);
+      expect(maybe('[data-video-fullscreen]')).toBeNull();
+      start();
+      expect(video.paused).toBe(true);
+      await render(file, { suspended: true });
+      expect(q<HTMLButtonElement>('[data-video-expand]').disabled).toBe(true);
+      expect(q<HTMLSelectElement>('[data-video-speed]').disabled).toBe(true);
+      start();
+      expect(pause).toHaveBeenCalledTimes(3);
+      expect(document.activeElement).toBe(prompt);
+      expect(video.paused).toBe(true);
+      await render(file);
+      expect(maybe('[data-video-fullscreen]')).toBeNull();
+      expect(q('video')).toBe(video);
+      expect(play).not.toHaveBeenCalled();
+      expect(readWorkspaceMedia).toHaveBeenCalledTimes(1);
+    } finally {
+      prompt.remove();
+    }
+  });
+
+  it('releases playback on hidden window, blur and retirement without restarting automatically', async () => {
+    const { video, play, pause, start } = await preview();
+    start();
+    await click(q('[data-video-expand]'));
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+    expect(video.paused).toBe(true);
+    expect(maybe('[data-video-fullscreen]')).toBeNull();
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+    start();
+    act(() => { window.dispatchEvent(new Event('blur')); });
+    expect(video.paused).toBe(true);
+    start();
+    await click(q('[data-file-view-mode="source"]'));
+    expect(video.isConnected).toBe(false);
+    expect(pause).toHaveBeenCalledTimes(3);
+    expect(play).not.toHaveBeenCalled();
+    act(() => { window.dispatchEvent(new Event('pagehide')); });
+    expect(readWorkspaceMedia).toHaveBeenCalledTimes(1);
   });
 });
 

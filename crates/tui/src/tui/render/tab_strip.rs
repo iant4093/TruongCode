@@ -11,18 +11,18 @@ use ratatui::layout::{Position, Rect};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-// Bind a preview to exactly the label which overflowed. Retain neither
+// Bind a preview or new-chat button to its painted label. Retain neither
 // the text nor a diagnostic representation of its change detector.
 #[derive(PartialEq, Eq)]
-struct Clipped(u64);
+struct LabelStamp(u64);
 
-impl std::fmt::Debug for Clipped {
+impl std::fmt::Debug for LabelStamp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Clipped")
+        f.write_str("LabelStamp")
     }
 }
 
-impl Clipped {
+impl LabelStamp {
     fn capture(tab: &Tab) -> Option<Self> {
         use std::hash::{DefaultHasher, Hash, Hasher};
         if tab.parent.is_some() || tab.title.len() > 4096 || tab.title == "Private chat" {
@@ -39,7 +39,56 @@ struct Hit {
     cells: Rect,
     index: usize,
     owner: Identity,
-    clipped: Option<Clipped>,
+    clipped: Option<LabelStamp>,
+}
+
+// The button lives in unused strip cells only. Never treat a tab, scroll
+// indicator or border which moved under a press as its release target.
+#[derive(Debug, PartialEq, Eq)]
+struct AddButton {
+    cells: Rect,
+    label: LabelStamp,
+}
+
+#[derive(Debug)]
+pub(in crate::tui) struct AddPress {
+    point: Position,
+    button: MouseButton,
+    revision: Option<(i64, u64)>,
+}
+
+impl AddPress {
+    pub(in crate::tui) fn closed(&self) -> bool {
+        self.button == MouseButton::Right
+    }
+
+    pub(in crate::tui) fn reviewed(
+        mut self,
+        state: &mut AppState,
+        revision: (i64, u64),
+    ) -> Option<Effect> {
+        let Some(start) = self.revision else {
+            self.revision = Some(revision);
+            state.tab_pointer.add_press = Some(self);
+            return None;
+        };
+        if start != revision {
+            return None;
+        }
+        state.tab_pointer.clear();
+        state.suppress_repeat = true;
+        if self.closed() {
+            Some(Effect::Tab {
+                session: state.session_id?,
+                action: TabAction::Closed {
+                    query: String::new(),
+                    focus: None,
+                },
+            })
+        } else {
+            Some(Effect::NewSession)
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -52,6 +101,7 @@ pub(super) struct Projection {
     count: usize,
     view: TranscriptDisplay,
     hits: Vec<Hit>,
+    add: Option<AddButton>,
 }
 
 impl Projection {
@@ -79,6 +129,7 @@ impl Projection {
             count: state.tabs.open.len(),
             view: state.view,
             hits: Vec::new(),
+            add: None,
         })
     }
 
@@ -107,8 +158,39 @@ impl Projection {
             cells,
             index,
             owner: tab.identity(),
-            clipped: if clipped { Clipped::capture(tab) } else { None },
+            clipped: if clipped {
+                LabelStamp::capture(tab)
+            } else {
+                None
+            },
         });
+    }
+
+    pub(super) fn add_button(
+        &mut self,
+        state: &AppState,
+        x: usize,
+        y: usize,
+    ) -> Option<&'static str> {
+        let room = usize::from(self.area.width).checked_sub(x)?;
+        if room < 3 || y >= usize::from(self.area.height) || self.hits.len() != self.count {
+            return None;
+        }
+        let text = if self.width_limit > 0 && room >= 12 {
+            " + New chat "
+        } else {
+            " + "
+        };
+        self.add = Some(AddButton {
+            cells: Rect::new(
+                self.area.x + x as u16,
+                self.area.y + y as u16,
+                text.len() as u16,
+                1,
+            ),
+            label: state.tab_add_owner()?,
+        });
+        Some(text)
     }
 
     fn current(&self, state: &AppState) -> bool {
@@ -204,6 +286,7 @@ pub(in crate::tui) struct Pointer {
     column: Option<Column>,
     map: Option<Projection>,
     press: Option<Press>,
+    pub(in crate::tui) add_press: Option<AddPress>,
     resize: Option<Resize>,
     hover: Option<Hover>,
 }
@@ -217,6 +300,7 @@ impl Pointer {
     pub(in crate::tui) fn invalidate_hits(&mut self) {
         self.map = None;
         self.press = None;
+        self.add_press = None;
         self.resize = None;
         self.hover = None;
     }
@@ -248,6 +332,7 @@ impl Pointer {
             .filter(|column| map.as_ref().is_some_and(|map| column.painted(map)));
         if self.map != map {
             self.press = None;
+            self.add_press = None;
             self.resize = None;
             self.hover = None;
         }
@@ -313,7 +398,7 @@ impl AppState {
             && !pointer.awaiting_column()
             && map.current(self)
             && hit.clipped.is_some()
-            && hit.clipped == Clipped::capture(tab))
+            && hit.clipped == LabelStamp::capture(tab))
         .then_some((hit.index, tab))
     }
 
@@ -351,6 +436,68 @@ impl AppState {
             && self.mini_replay.is_none()
             && self.overlay.is_none()
             && self.tab_switch_ready()
+    }
+
+    fn tab_add_owner(&self) -> Option<LabelStamp> {
+        let id = self.session_id?;
+        if !self.workspace_idle(id)
+            || !self.tab_pointer_ready()
+            || !self.tabs.memory_ready
+            || self.selection.active()
+            || self.tab_link.is_some()
+            || !self.tabs.running.is_empty()
+            || self.tabs.add_barrier
+            || self.clipboard_barrier
+            || self.history_barrier
+            || self.picker_barrier
+        {
+            return None;
+        }
+        LabelStamp::capture(self.tabs.find(id)?)
+    }
+
+    pub(in crate::tui) fn tab_add_target(&self, event: MouseEvent) -> bool {
+        let pointer = &self.tab_pointer;
+        if pointer.resize.is_some() || pointer.press.is_some() || pointer.awaiting_column() {
+            return false;
+        }
+        matches!(event.kind, MouseEventKind::Down(_) | MouseEventKind::Up(_))
+            && pointer
+                .map
+                .as_ref()
+                .and_then(|map| map.add.as_ref())
+                .is_some_and(|add| add.cells.contains(Position::new(event.column, event.row)))
+    }
+
+    pub(in crate::tui) fn tab_add_gesture(
+        &self,
+        event: MouseEvent,
+        prior: Option<AddPress>,
+    ) -> Option<AddPress> {
+        let map = self.tab_pointer.map.as_ref()?;
+        if !event.modifiers.is_empty()
+            || !self.tab_add_target(event)
+            || !map.current(self)
+            || map.add.as_ref()?.label != self.tab_add_owner()?
+        {
+            return None;
+        }
+        let point = Position::new(event.column, event.row);
+        match (event.kind, prior) {
+            (MouseEventKind::Down(button @ (MouseButton::Left | MouseButton::Right)), None) => {
+                Some(AddPress {
+                    point,
+                    button,
+                    revision: None,
+                })
+            }
+            (MouseEventKind::Up(button), Some(press))
+                if button == press.button && point == press.point =>
+            {
+                Some(press)
+            }
+            _ => None,
+        }
     }
 
     /// Own wheel events throughout the painted vertical column, even at a

@@ -3,12 +3,18 @@ import { getContextMenuRequest } from '../components/ContextMenu';
 import { handleFileTabKey, type FileTabControls } from '../components/FileTabsBar';
 import { ownsDiagramKey } from './mermaidView';
 
+export interface ExpandedVideo {
+  surface: HTMLElement;
+  close: () => void;
+}
+
 interface ViewerKeys {
   panel: RefObject<HTMLDivElement | null>;
   onClose: () => void;
   tabs?: FileTabControls;
   suspended?: boolean;
   fullscreen?: boolean;
+  expandedVideo?: RefObject<ExpandedVideo | null>;
   exitFullscreen?: () => void;
   handleFind?: (event: KeyboardEvent) => boolean;
 }
@@ -26,12 +32,17 @@ export function useFileViewerKeys(options: ViewerKeys) {
       // The T32 Open-in overflow uses the shared T27 context menu: while that
       // menu is open it owns Escape/Tab/arrows and restores focus itself.
       if (getContextMenuRequest() !== null) return;
-      if (current.tabs && !current.fullscreen && handleFileTabKey(event, current.tabs)) return;
-      if (!current.fullscreen && current.handleFind?.(event)) return;
+      const entry = current.expandedVideo?.current;
+      const video = entry?.surface.isConnected && current.panel.current?.contains(entry.surface) ? entry : null;
+      if (!current.fullscreen && !video) {
+        if (current.tabs && handleFileTabKey(event, current.tabs)) return;
+        if (current.handleFind?.(event)) return;
+      }
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
         if (event.repeat) return;
+        if (video) return video.close();
         // T113: the fullscreen image overlay is the topmost layer; Esc closes
         // only that overlay and restores focus to the expand button. A second
         // Esc closes the FileViewer as before.
@@ -47,9 +58,9 @@ export function useFileViewerKeys(options: ViewerKeys) {
       if (event.key !== 'Tab') return;
       // T113: while the image is fullscreen (a portal outside the panel), Tab
       // is trapped inside the fullscreen dialog instead of the panel behind it.
-      const scope = current.fullscreen
+      const scope = video?.surface ?? (current.fullscreen
         ? document.querySelector<HTMLElement>('[data-image-fullscreen]')
-        : current.panel.current;
+        : current.panel.current);
       if (!scope) return;
       const focusables = Array.from(
         scope.querySelectorAll<HTMLElement>(

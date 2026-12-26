@@ -389,6 +389,23 @@ impl AppState {
         self.handle_platform_key(key, now, cfg!(windows), protect)
     }
 
+    // A queued shortcut cannot confirm the closed picker or create another
+    // chat before the click result is visible. Keep normal typing and cancel.
+    pub(super) fn tab_add_blocks(&self, key: KeyEvent, windows: bool) -> bool {
+        if !self.tabs.add_barrier
+            || !self.prompt_available()
+            || (self.overlay.is_modal() && !matches!(self.overlay, Overlay::Tabs { .. }))
+        {
+            return false;
+        }
+        let cancel = key.code == KeyCode::Esc
+            || key.modifiers == KeyModifiers::CONTROL
+                && matches!(key.code, KeyCode::Char('c' | 'C'));
+        let typing = matches!(key.code, KeyCode::Char(_))
+            && (key.modifiers - KeyModifiers::SHIFT).is_empty();
+        !(cancel || typing || altgr_candidate(key, windows).is_some())
+    }
+
     pub(super) fn handle_platform_key(
         &mut self,
         key: KeyEvent,
@@ -396,7 +413,8 @@ impl AppState {
         windows: bool,
         protect: impl FnOnce() -> Result<super::editor::ProtectedValues, &'static str>,
     ) -> Vec<Effect> {
-        if key.kind == KeyEventKind::Release {
+        self.tab_pointer.add_press = None;
+        if key.kind == KeyEventKind::Release || self.tab_add_blocks(key, windows) {
             return Vec::new();
         }
         if matches!(self.overlay, Overlay::Tabs { .. }) {

@@ -18804,27 +18804,38 @@ html[data-resolved-scheme='light'] .file-preview-audio-stage {
   border-radius: 8px;
 }
 
-/* Video preview: checkerboard stage, video contained within the viewer (never
-   wider than the panel, viewport-bounded height) and a filename/meta caption. */
+/* Size the player against its actual available space, including at high
+   interface zoom. Expansion keeps the same player in the document. */
 .file-preview-video-figure {
-  flex: 1 1 auto;
-  min-height: 0;
+  flex: 1 1 0;
+  min-height: 132px;
+  min-width: 0;
   margin: 0;
   display: flex;
   flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 12px;
-  padding: 18px 22px 22px;
+  gap: 10px;
+  padding: 14px 18px;
+}
+
+.file-preview-video-figure[data-video-fullscreen] {
+  position: fixed;
+  z-index: 1700;
+  inset: 0;
+  width: auto;
+  height: auto;
+  border: none;
+  background: var(--surface-main);
+  color: var(--text-primary);
 }
 
 .file-preview-video-stage {
+  flex: 1 1 0;
   display: flex;
   align-items: center;
   justify-content: center;
   width: 100%;
-  min-height: 160px;
-  padding: 12px;
+  min-height: 0;
+  padding: 8px;
   border: 1px solid var(--border-subtle);
   border-radius: 12px;
   background-color: #171717;
@@ -18837,10 +18848,9 @@ html[data-resolved-scheme='light'] .file-preview-audio-stage {
 
 .file-preview-video {
   display: block;
-  max-width: 100%;
-  max-height: calc(100vh - 350px);
-  width: auto;
-  height: auto;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
   border-radius: 6px;
   background: #000;
   box-shadow: 0 12px 36px rgba(0, 0, 0, 0.4);
@@ -18858,6 +18868,42 @@ html[data-resolved-scheme='light'] .file-preview-audio-stage {
 .file-preview-media-caption .file-preview-media-name {
   max-width: 100%;
   color: var(--text-primary);
+}
+
+.file-preview-video::-webkit-media-controls-fullscreen-button {
+  display: none;
+}
+
+.file-preview-video-figure .file-preview-media-caption {
+  flex: none;
+  flex-direction: row;
+  gap: 8px;
+}
+
+.file-preview-video-figure .file-preview-media-heading { flex: 1 1 auto; }
+.file-preview-video-figure .icon-button { flex: none; }
+.file-preview-video-figure .file-preview-media-meta {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.file-video-speed {
+  flex: none;
+  min-width: 80px;
+  font-variant-numeric: tabular-nums;
+}
+.file-video-keys {
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  text-align: center;
+}
+.file-preview-video-figure :focus-visible {
+  outline: 2px solid var(--border-strong);
+  outline-offset: 2px;
+}
+@media (max-height: 620px), (max-width: 760px) {
+  .file-preview-video-figure { padding: 6px 8px; gap: 6px; }
+  .file-preview-video-stage { padding: 4px; }
 }
 
 /* PDF preview: the built-in viewer iframe fills the body; a notice explains

@@ -9996,3 +9996,59 @@ async fn session_compaction_route_avoids_explore_when_a_custom_model_is_missing(
     assert_eq!(h.requests().len(), 2);
     assert!(explore.requests().is_empty());
 }
+
+#[tokio::test]
+async fn resuming_a_mismatched_tool_result_never_forwards_it_as_proof_or_repeats_the_call() {
+    let probe = ProbeTool::new("probe");
+    let mut h = harness(
+        Options::new(vec![Script::ok(vec![text("understood"), done()])])
+            .with_tools(vec![probe.tool()]),
+    );
+    let seed = vec![
+        Message::text(h.session_id, Role::User, "look", 1),
+        Message::new(
+            h.session_id,
+            Role::Assistant,
+            vec![MessagePart::tool_call("same", "probe", json!({}))],
+            2,
+        ),
+        Message::new(
+            h.session_id,
+            Role::Tool,
+            vec![MessagePart::tool_result(
+                "same",
+                "other",
+                "irrelevant output",
+                false,
+                false,
+            )],
+            3,
+        ),
+        Message::text(h.session_id, Role::Assistant, "next", 4),
+        Message::new(
+            h.session_id,
+            Role::Tool,
+            vec![MessagePart::tool_result(
+                "same",
+                "probe",
+                "late output",
+                false,
+                false,
+            )],
+            5,
+        ),
+    ];
+    for m in &seed {
+        h.store.save_message(m).unwrap();
+    }
+    h.run("verify it").await.unwrap();
+    let requests = h.requests();
+    assert_eq!(requests.len(), 1);
+    let results = collect_tool_results(&requests[0].messages);
+    assert_eq!(results.len(), 1);
+    assert!(results[0].is_error && results[0].output.contains("status unknown"));
+    assert_eq!(results[0].name, "probe");
+    assert_eq!(results[0].call_id, "same");
+    assert!(probe.calls().is_empty());
+    assert_eq!(&h.messages(h.session_id)[..seed.len()], &seed);
+}

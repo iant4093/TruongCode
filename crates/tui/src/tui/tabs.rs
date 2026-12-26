@@ -409,6 +409,7 @@ pub(super) struct Tabs {
     pub(super) memory: Option<persistence::Store>,
     pub(super) memory_ready: bool,
     pub(super) memory_frame: Option<SettingFrame>,
+    pub(super) add_barrier: bool,
     pub(super) action_frame: Option<Box<ActionFrame>>,
     pub(super) rename: Option<Box<Rename>>,
     pub(super) open: Vec<Tab>,

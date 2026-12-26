@@ -42,6 +42,131 @@ use ratatui::Terminal;
 /// Concrete terminal type used by the interactive app.
 pub type TuiTerminal = Terminal<CrosstermBackend<Stdout>>;
 
+/// Observe terminal closure only for the duration of a running chat.
+/// The event loop owns cancellation and normal terminal restoration.
+pub(super) struct ExitSignals {
+    #[cfg(unix)]
+    original: [Option<libc::sigaction>; 2],
+}
+
+#[cfg(not(unix))]
+impl ExitSignals {
+    pub(super) fn listen() -> io::Result<Self> {
+        Ok(Self {})
+    }
+
+    pub(super) fn received(&self) -> Option<i32> {
+        None
+    }
+
+    pub(super) async fn wait(&self) {
+        std::future::pending().await
+    }
+}
+
+#[cfg(unix)]
+mod exit_signals {
+    use super::{io, ExitSignals};
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    const SIGNALS: [libc::c_int; 2] = [libc::SIGHUP, libc::SIGTERM];
+    const INACTIVE: i32 = -1;
+    static REQUEST: AtomicI32 = AtomicI32::new(INACTIVE);
+
+    // A signal can interrupt a thread holding any application or terminal
+    // lock. Only record the first request, using a lock-free atomic.
+    extern "C" fn request(signal: libc::c_int) {
+        let _ = REQUEST.compare_exchange(0, signal, Ordering::Relaxed, Ordering::Relaxed);
+    }
+
+    fn disposition(
+        signal: libc::c_int,
+        new: Option<&libc::sigaction>,
+    ) -> io::Result<libc::sigaction> {
+        let mut previous = std::mem::MaybeUninit::uninit();
+        let action = new.map_or(std::ptr::null(), std::ptr::from_ref);
+        // SAFETY: the handler has static lifetime, a null action queries
+        // without changing it, and previous is initialized on success.
+        if unsafe { libc::sigaction(signal, action, previous.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: sigaction returned success above.
+        Ok(unsafe { previous.assume_init() })
+    }
+
+    fn restore(signal: libc::c_int, previous: &libc::sigaction) {
+        // A library that replaced our handler now owns the signal.
+        if disposition(signal, None)
+            .is_ok_and(|current| current.sa_sigaction == request as *const () as libc::sighandler_t)
+        {
+            let _ = disposition(signal, Some(previous));
+        }
+    }
+
+    impl ExitSignals {
+        pub(in crate::tui) fn listen() -> io::Result<Self> {
+            // Dispositions are process-wide. A second listener must never
+            // reset an active terminal's request or uninstall its handlers.
+            REQUEST
+                .compare_exchange(INACTIVE, 0, Ordering::AcqRel, Ordering::Acquire)
+                .map_err(|_| io::Error::other("Terminal signal listener already active"))?;
+            let mut guard = Self {
+                original: [None, None],
+            };
+            // SAFETY: zero initializes the platform-specific padding and
+            // optional fields. Set the handler, flags and signal set before use.
+            let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+            action.sa_sigaction = request as *const () as libc::sighandler_t;
+            action.sa_flags = libc::SA_RESTART;
+            // SAFETY: this is a valid writable sigset_t. No thread mask
+            // changes. Exec restores caught handlers to their defaults.
+            if unsafe { libc::sigemptyset(&mut action.sa_mask) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            for (slot, signal) in guard.original.iter_mut().zip(SIGNALS) {
+                if disposition(signal, None)?.sa_sigaction != libc::SIG_DFL {
+                    continue;
+                }
+                let prior = disposition(signal, Some(&action))?;
+                if prior.sa_sigaction == libc::SIG_DFL {
+                    *slot = Some(prior);
+                } else {
+                    // Another owner registered between the check and swap.
+                    restore(signal, &prior);
+                }
+            }
+            Ok(guard)
+        }
+
+        pub(in crate::tui) fn received(&self) -> Option<i32> {
+            let signal = REQUEST.load(Ordering::Relaxed);
+            (signal > 0).then_some(signal)
+        }
+
+        pub(in crate::tui) async fn wait(&self) {
+            if self.original.iter().all(Option::is_none) {
+                return std::future::pending().await;
+            }
+            // Wake an idle terminal without a signal thread, a descriptor
+            // owned by the handler, or a redraw on each tick.
+            while self.received().is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(125)).await;
+            }
+        }
+    }
+
+    impl Drop for ExitSignals {
+        fn drop(&mut self) {
+            for (slot, signal) in self.original.iter().zip(SIGNALS) {
+                if let Some(prior) = slot {
+                    restore(signal, prior);
+                }
+            }
+            REQUEST.store(INACTIVE, Ordering::Release);
+        }
+    }
+}
+
 /// RAII terminal guard. Runs the provided restore action exactly once: either
 /// from an explicit [`TerminalGuard::restore`] call or from `Drop`.
 pub struct TerminalGuard {

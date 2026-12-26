@@ -415,6 +415,107 @@ fn terminal_cursor_default_never_writes_a_style_or_a_reset() {
 }
 
 #[test]
+fn terminal_exit_signals_restore_the_private_screen_and_cancel_unanswered_commands() {
+    for mode in ["tui", "mini"] {
+        for signal in [libc::SIGHUP, libc::SIGTERM] {
+            let root = tempfile::tempdir().unwrap();
+            let mut term = signal_terminal(root.path(), mode, false);
+            if (mode == "tui") == (signal == libc::SIGHUP) {
+                term.send(b"\x1b[200~PRIVATE_DRAFT\x1b[201~");
+                term.wait_for_draft_frame("PRIVATE_DRAFT");
+            } else {
+                term.send(b"!echo blocked > never.txt\r");
+                term.wait("permission required");
+                term.wait("\x1b[?25l");
+            }
+            finish_signal_terminal(&mut term, signal);
+            assert!(!root.path().join("project/never.txt").exists());
+        }
+    }
+}
+
+#[test]
+fn terminal_exit_signal_honors_an_inherited_ignored_hangup() {
+    let root = tempfile::tempdir().unwrap();
+    let mut term = signal_terminal(root.path(), "tui", true);
+    signal_owned_terminal(&mut term, libc::SIGHUP);
+    term.send(b"\x1b[200~STILL_EDITING\x1b[201~");
+    term.wait_for_draft_frame("STILL_EDITING");
+    finish_signal_terminal(&mut term, libc::SIGTERM);
+}
+
+fn signal_terminal(root: &Path, mode: &str, ignore_hangup: bool) -> Pty {
+    let mut command =
+        Pty::fixture_command(root, "http://127.0.0.1:1", &[mode], None, None, None, None);
+    let paths =
+        ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+    fs::create_dir_all(paths.global_config.parent().unwrap()).unwrap();
+    fs::write(paths.global_config, "[permissions]\nbash=\"ask\"\n").unwrap();
+    fs::write(
+        paths.data_dir.join("tui-view.json"),
+        r#"{"terminal_title":true,"cursor_shape":"bar","cursor_blink":true}"#,
+    )
+    .unwrap();
+    // SAFETY: only the forked test child changes its own dispositions.
+    // signal is async-signal-safe. The parent test process is untouched.
+    unsafe {
+        command.pre_exec(move || {
+            let hangup = if ignore_hangup {
+                libc::SIG_IGN
+            } else {
+                libc::SIG_DFL
+            };
+            if libc::signal(libc::SIGHUP, hangup) == libc::SIG_ERR
+                || libc::signal(libc::SIGTERM, libc::SIG_DFL) == libc::SIG_ERR
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut term = Pty::attach(command, false);
+    term.wait(ENTER);
+    term.wait("\x1b]2;TruongCode\x07");
+    term.wait("RECENT_REPLY");
+    assert_ne!(flags(&term.slave), term.initial);
+    term
+}
+
+fn signal_owned_terminal(term: &mut Pty, signal: libc::c_int) {
+    let pid = libc::pid_t::try_from(term.child.id()).unwrap();
+    assert!(pid > 1 && term.child.try_wait().unwrap().is_none());
+    // SAFETY: this is our private positive child PID. Only this mutable
+    // owner can reap it, so even a concurrent exit cannot recycle the PID.
+    assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+}
+
+fn finish_signal_terminal(term: &mut Pty, signal: libc::c_int) {
+    signal_owned_terminal(term, signal);
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let status = loop {
+        term.pump();
+        if let Some(exit) = term.child.try_wait().unwrap() {
+            break exit;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "terminal did not exit on {signal}"
+        );
+    };
+    while term.pump() {}
+    assert_eq!(flags(&term.slave), term.initial, "{status:?}");
+    assert_eq!(status.code(), Some(128 + signal));
+    let text = String::from_utf8_lossy(&term.bytes);
+    assert_eq!(text.matches("\x1b[22;2t").count(), 1);
+    assert_eq!(text.matches("\x1b]2;\x07\x1b[23;2t").count(), 1);
+    assert_eq!(text.matches("\x1b[0 q").count(), 1);
+    assert_eq!(text.matches(LEAVE).count(), 1);
+    assert!(text.rfind("\x1b[23;2t") < text.rfind(LEAVE));
+    assert!(!text.contains(KEY));
+    assert!(!Pty::primary(&term.bytes).contains("PRIVATE_DRAFT"));
+}
+
+#[test]
 fn terminal_cursor_resets_for_editor_job_control_and_exit() {
     let root = tempfile::tempdir().unwrap();
     cursor_preference(root.path(), "bar", true);
@@ -4606,6 +4707,71 @@ fn terminal_vertical_wheel_moves_the_real_tab_column_and_never_creates_one_in_mi
             "Open tabs ·",
         ] {
             assert!(!public.contains(forbidden), "{forbidden}");
+        }
+    }
+}
+
+#[test]
+fn terminal_tab_add_control_keeps_drafts_and_waits_for_a_visible_restore_choice() {
+    for vertical in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let cmd = Pty::fixture_command(
+            root.path(),
+            "http://127.0.0.1:1",
+            &["tui"],
+            None,
+            None,
+            None,
+            None,
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let source = db.list_sessions().unwrap().pop().unwrap();
+        let messages = db.load_messages(source.id).unwrap();
+        fs::write(
+            paths.data_dir.join("tui-view.json"),
+            serde_json::json!({
+                "tab_strip":"always","vertical_tabs":vertical,"animations":false
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut term = Pty::attach(cmd, false);
+        term.wait(ENTER);
+        term.wait_for_draft_frame("RECENT_REPLY");
+        term.send(b"\x1b[200~AAAAAAXXX\x1b[201~");
+        term.wait_for_draft_frame("AAAAAAXXX");
+        // SGR cells are one-based. The plus occupies a spare row or
+        // the unused cells after the existing 32-column tab.
+        let (x, y) = if vertical { (2, 4) } else { (34, 2) };
+        let first = if vertical { 3 } else { 2 };
+        term.send(
+            format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m\x0e\x1b[200~BBBBBBYYY\x1b[201~\r").as_bytes(),
+        );
+        term.wait_for_draft_frame("BBBBBBYYY");
+        assert_eq!(db.list_sessions().unwrap().len(), 2);
+        term.send(
+            format!("\x1b[<1;4;{first}M\x1b[<1;4;{first}m\x1b[200~CCCCCCZZZ\x1b[201~").as_bytes(),
+        );
+        term.wait_for_draft_frame("CCCCCCZZZ");
+        term.send(format!("\x1b[<2;{x};{y}M\x1b[<2;{x};{y}m\r").as_bytes());
+        term.wait("Recently closed tabs");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        term.wait_for_draft_frame("AAAAAAXXX");
+        term.shutdown();
+        let sessions = db.list_sessions().unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(db.load_messages(source.id).unwrap(), messages);
+        let new = sessions.iter().find(|s| s.id != source.id).unwrap();
+        assert!(db.load_messages(new.id).unwrap().is_empty());
+        let public = Pty::primary(&term.bytes);
+        for text in ["AAAAAAXXX", "BBBBBBYYY", "CCCCCCZZZ", "RECENT_REPLY"] {
+            assert!(!public.contains(text));
         }
     }
 }

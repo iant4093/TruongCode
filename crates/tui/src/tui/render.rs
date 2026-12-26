@@ -132,6 +132,9 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
 /// PageUp/PageDown can use ordinary scroll offsets regardless of wrapping.
 pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
     let start = Instant::now();
+    if frame.area().width >= 24 && frame.area().height >= 8 {
+        state.tabs.add_barrier = false;
+    }
     if state.picker_barrier
         && !state.overlay.is_modal()
         && (state.prompt_available()
@@ -5492,6 +5495,12 @@ fn render_tab_column(
         };
         lines.push(Line::styled(footer, theme.muted_style()));
     }
+    if let Some(text) = map
+        .as_mut()
+        .and_then(|map| map.add_button(state, 0, lines.len()))
+    {
+        lines.push(Line::styled(text, theme.keycap()));
+    }
     if let Some(proposed) = map.as_ref().and_then(|map| state.tab_pointer.preview(map)) {
         let style = Style::new().fg(theme.accent).add_modifier(Modifier::BOLD);
         let text = if compact {
@@ -5549,6 +5558,11 @@ fn render_tab_strip(
     let remaining = tabs.len().saturating_sub(start + count);
     if remaining > 0 {
         line.push(Span::styled(format!(" {remaining}›"), theme.muted_style()));
+    } else if let Some(text) = map
+        .as_mut()
+        .and_then(|map| map.add_button(state, column, 0))
+    {
+        line.push(Span::styled(text, theme.keycap()));
     }
     frame.render_widget(Paragraph::new(Line::from(line)), area);
     map
