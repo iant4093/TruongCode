@@ -29,7 +29,10 @@ impl Scope {
                         if step["type"] == "function_call" {
                             let id = step["id"].as_str().ok_or_else(invalid)?;
                             let name = step["name"].as_str().ok_or_else(invalid)?;
-                            if pending.insert(id.to_owned(), name.to_owned()).is_some() {
+                            if pending
+                                .insert(id.to_owned(), (message.session_id, name.to_owned()))
+                                .is_some()
+                            {
                                 return Err(invalid());
                             }
                         }
@@ -54,7 +57,10 @@ impl Scope {
                         else {
                             return Err(invalid());
                         };
-                        if pending.remove(call_id).as_ref() != Some(name) {
+                        // Tool IDs are local to the calling session. A match
+                        // by ID and name alone cannot authorize foreign data.
+                        let (owner, expected) = pending.remove(call_id).ok_or_else(invalid)?;
+                        if owner != message.session_id || &expected != name {
                             return Err(invalid());
                         }
                         let mut step = json!({

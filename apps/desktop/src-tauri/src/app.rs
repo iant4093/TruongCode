@@ -1606,6 +1606,8 @@ fn overview_with_custom_agents(runtime: &Runtime, raw: &toml::Table) -> Settings
     }
     overview.thinking_titles_blocked =
         overview.anthropic_thinking_titles && !runtime.loaded.config.anthropic_thinking_titles;
+    overview.openai_responses_websocket_blocked =
+        overview.openai_responses_websocket && !runtime.loaded.config.openai_responses_websocket;
     overview.mcp_app_views_blocked = overview.mcp_app_views && !runtime.loaded.config.mcp_app_views;
     overview.session_control_blocked =
         overview.session_control && !runtime.loaded.config.session_control;

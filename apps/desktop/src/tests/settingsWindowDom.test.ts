@@ -76,6 +76,38 @@ afterEach(() => {
   }
 });
 
+it('steps from the last queued zoom while persisting only confirmed display preferences', async () => {
+  vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+  await mount();
+  const wheel = (selector = '.content-viewport') => act(async () => {
+    const event = new WheelEvent('wheel', {
+      bubbles: true, cancelable: true, ctrlKey: true, deltaY: -1, deltaMode: 1,
+    });
+    one(selector).dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+  });
+  const zoom = () => document.documentElement.style.getPropertyValue('--ui-zoom');
+  await wheel('.display-titlebar');
+  expect(host.action).not.toHaveBeenCalled();
+  await wheel();
+  await wheel();
+  await wheel();
+  expect(host.action).toHaveBeenCalledExactlyOnceWith({ type: 'change', patch: { zoom: 110 } });
+  expect(zoom()).toBe('1');
+  await update(updates(null, { zoom: 110 }));
+  expect(host.action).toHaveBeenCalledTimes(2);
+  expect(host.action).toHaveBeenLastCalledWith({ type: 'change', patch: { zoom: 120 } });
+  expect(zoom()).toBe('1.1');
+  await update(updates(null, { zoom: 120 }));
+  await key('0', { metaKey: true, code: 'Digit0' });
+  expect(host.action).toHaveBeenLastCalledWith({ type: 'change', patch: { zoom: 100 } });
+  await update(updates(null, { zoom: 120 }));
+  expect(one('[role=alert]').textContent).toContain('did not save');
+  await wheel();
+  expect(host.action).toHaveBeenCalledTimes(3);
+  expect(zoom()).toBe('1.2');
+});
+
 it('keeps theme previews inside Display settings and sends only the confirmed preset once', async () => {
   await mount();
   await update(updates('appearance', { colorScheme: 'dark' }));

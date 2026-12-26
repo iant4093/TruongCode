@@ -17,6 +17,9 @@ export const TOOL_OPT_INS = {
   anthropic_thinking_titles: {
     veto: 'thinking_titles_blocked', error: 'localFeatureError', label: 'Anthropic thinking titles',
   },
+  openai_responses_websocket: {
+    veto: 'openai_responses_websocket_blocked', error: 'localFeatureError', label: 'OpenAI Responses WebSocket',
+  },
   mcp_app_views: { veto: 'mcp_app_views_blocked', error: 'localFeatureError', label: 'MCP App previews' },
 } as const;
 

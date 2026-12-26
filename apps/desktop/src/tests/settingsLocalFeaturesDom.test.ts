@@ -20,6 +20,7 @@ vi.mock('../components/TerminalPanel', () => ({ TerminalPanel: () => null }));
 const overview: SettingsOverview = {
   config_path: 'config.toml', title_model: null, subagent_model: null, general_model: null,
   anthropic_thinking_titles: false, thinking_titles_blocked: false, mcp_app_views: false, mcp_app_views_blocked: false,
+  openai_responses_websocket: false, openai_responses_websocket_blocked: false,
   auto_resume: true, local_artifacts: false, openai_decisions: false, decisions_blocked: false,
   format_on_edit: false, session_control: false, session_control_blocked: false,
   custom_agents: [], custom_agent_notices: [], custom_agent_rows: [], custom_commands: [],
@@ -35,6 +36,7 @@ const save = vi.fn();
 const checkRelease = vi.fn();
 const installRelease = vi.fn();
 const titles = 'Anthropic thinking titles';
+const socket = 'OpenAI Responses WebSocket';
 const apps = 'MCP App previews';
 const toggle = (label: string) =>
   container.querySelector<HTMLButtonElement>('button[aria-label="' + label + '"]')!;
@@ -362,10 +364,11 @@ it.each(['old', 'partial', 'busy', 'other chat', 'other workspace'])('does not s
   expect(save).not.toHaveBeenCalled();
 });
 
-it('names both global choices and their limits with searchable, descriptive switches', async () => {
+it('names the global choices and their limits with searchable, descriptive switches', async () => {
   await mount();
   for (const [label, term, keywords] of [
     [titles, 'anthropic_thinking_titles', 'progress adaptive effort'],
+    [socket, 'openai_responses_websocket', 'direct connection reuse'],
     [apps, 'mcp_app_views', 'trusted server previews'],
   ]) {
     expect(checked(label)).toBe('false');
@@ -378,6 +381,9 @@ it('names both global choices and their limits with searchable, descriptive swit
   for (const word of ['direct Anthropic', 'adaptive thinking', 'effort', 'beta', 'summaries']) {
     expect(note(titles)).toContain(word);
   }
+  for (const word of ['WebSocket', 'OpenAI Responses API', 'gateways use HTTP', 'reloads', 'idle']) {
+    expect(note(socket)).toContain(word);
+  }
   for (const word of ['desktop', 'trusted MCP', 'same server', 'network', 'tools']) expect(note(apps)).toContain(word);
   expect(searchSettings('MCP Apps').flat()[0]?.label).toBe(apps);
   expect(save).not.toHaveBeenCalled();
@@ -386,6 +392,7 @@ it('names both global choices and their limits with searchable, descriptive swit
 it.each([
   { label: titles, key: 'anthropic_thinking_titles', veto: 'thinking_titles_blocked', sibling: apps },
   { label: apps, key: 'mcp_app_views', veto: 'mcp_app_views_blocked', sibling: titles },
+  { label: socket, key: 'openai_responses_websocket', veto: 'openai_responses_websocket_blocked', sibling: apps },
 ])('saves only $key under its reviewed workspace and honors vetoes', async ({ label, key, veto, sibling }) => {
   await mount();
   let finish!: (saved: SettingsOverview) => void;
@@ -395,17 +402,19 @@ it.each([
     workspacePath: snapshot().workspace_path, feature: key, enabled: true,
   });
   expect(checked(label)).toBe('false');
-  for (const option of [titles, apps, 'Chat handoffs', 'OpenAI classifications', 'Local artifacts', 'Format on edit']) {
+  for (const option of [titles, apps, socket, 'Chat handoffs', 'OpenAI classifications', 'Local artifacts', 'Format on edit']) {
     expect(toggle(option).disabled).toBe(true);
     await click(option);
   }
   expect(save).toHaveBeenCalledTimes(1);
   await act(async () => finish({
-    ...settings, local_artifacts: true, mcp_app_views: true, anthropic_thinking_titles: true, [veto]: true,
+    ...settings, local_artifacts: true, mcp_app_views: true, anthropic_thinking_titles: true,
+    openai_responses_websocket: true, [veto]: true,
   }));
   expect(checked(label)).toBe('true');
   expect(note(label)).toContain('disabled in this project');
   expect(checked(sibling)).toBe('false');
+  if (label !== socket) expect(checked(socket)).toBe('false');
   expect(checked('Local artifacts')).toBe('false');
   save.mockResolvedValueOnce(settings);
   await click(label);
@@ -414,6 +423,22 @@ it.each([
   });
   expect(checked(label)).toBe('false');
   expect(note(label)).not.toContain('disabled in this project');
+});
+
+it('leaves WebSocket off when a save omits the project veto or confirms a different value', async () => {
+  await mount();
+  save.mockResolvedValueOnce({ ...settings, openai_responses_websocket: true, openai_responses_websocket_blocked: undefined })
+    .mockResolvedValueOnce(settings)
+    .mockResolvedValueOnce({ ...settings, openai_responses_websocket: true });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await click(socket);
+    expect(checked(socket)).toBe('false');
+    expect(container.textContent).toContain('Could not save OpenAI Responses WebSocket');
+  }
+  await click(socket);
+  expect(checked(socket)).toBe('true');
+  expect(container.textContent).not.toContain('Could not save');
+  expect(checked('OpenAI classifications')).toBe('false');
 });
 
 it('retains a saved choice on errors or incomplete replies and never exposes native details', async () => {
@@ -451,20 +476,23 @@ it.each(['missing', 'partial', 'malformed', 'running', 'background'])('keeps una
   if (state === 'missing') {
     delete settings.anthropic_thinking_titles;
     delete settings.mcp_app_views;
+    delete settings.openai_responses_websocket;
   }
   if (state === 'partial') {
     delete settings.mcp_app_views_blocked;
+    delete settings.openai_responses_websocket_blocked;
     delete settings.thinking_titles_blocked;
   }
   if (state === 'malformed') {
     settings.thinking_titles_blocked = true;
     settings.mcp_app_views_blocked = true;
+    settings.openai_responses_websocket_blocked = true;
   }
   await mount(state === 'background' ? {
     sessions: [session(), session({ id: SESSION_ID_2 })],
     running_session_ids: [SESSION_ID_2], running_session_id: SESSION_ID_2,
   } : { busy: state === 'running' });
-  for (const label of [titles, apps]) {
+  for (const label of [titles, apps, socket]) {
     expect(toggle(label).disabled).toBe(true);
     await click(label);
   }

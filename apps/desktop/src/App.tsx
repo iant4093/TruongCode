@@ -729,8 +729,8 @@ import {
   type NotificationContext,
 } from './lib/notifications';
 import { playSoundForPreferences, soundEnabled } from './lib/sounds';
+import { nextInterfaceZoom, useWheelZoom } from './lib/wheelZoom';
 import {
-  ZOOM_OPTIONS,
   applyPreferencesToDocument,
   currentPreferences,
   loadPreferences,
@@ -2332,6 +2332,7 @@ export function App() {
     return () => window.removeEventListener('storage', sync);
   }, []);
   const ref = useRef<AppState>(state);
+  useWheelZoom(stepZoom, { enabled: state.phase === 'ready' && !state.setupReconfigure });
   const setupRefresh = useRef(0);
   const [mcpDrafts] = useState(() => new McpDrafts());
   const [reviewFiles] = useState<ReviewFileMemory>(() => new Map());
@@ -3842,6 +3843,7 @@ export function App() {
   const toastStackRef = useRef<HTMLDivElement>(null);
   const toastSeqRef = useRef(0);
   const toastTimersRef = useRef<Map<number, number>>(new Map());
+  const zoomToast = useRef<number | null>(null);
   // A receipt has authority only in this process and in its own notification.
   // Retain a short replay guard even after the action is consumed.
   const windowToasts = useRef(new Map<string, number | null>());
@@ -6391,22 +6393,17 @@ export function App() {
     applyAccessMode(rootId, next);
   }
 
-  /** mod+= / mod+- / mod+0: step or reset the persisted Appearance zoom. */
+  /** Wheel, palette and fixed keys use the same persisted Appearance zoom. */
   function stepZoom(direction: 1 | -1 | 0) {
     const current = ref.current.preferences.zoom;
-    let next: UiPreferences['zoom'];
-    if (direction === 0) {
-      next = 100;
-    } else {
-      const index = ZOOM_OPTIONS.findIndex(([value]) => value === current);
-      const target = Math.min(ZOOM_OPTIONS.length - 1, Math.max(0, index + direction));
-      const option = ZOOM_OPTIONS[target];
-      if (option === undefined) return;
-      next = option[0];
-    }
+    const next = nextInterfaceZoom(current, direction);
     if (next === current) return;
-    updatePreferences({ zoom: next });
-    pushToast('info', `Interface zoom: ${next}%.`);
+    // Keep one readout per gesture and leave action/undo receipts alone.
+    if (zoomToast.current !== null && toastTimersRef.current.has(zoomToast.current)) {
+      dismissToast(zoomToast.current);
+    }
+    if (!updatePreferences({ zoom: next })) return;
+    zoomToast.current = pushToast('info', `Interface zoom: ${next}%.`, { duration: 1800 });
   }
 
   // --- Notifications + sound gating (T10) ----------------------------------

@@ -118,6 +118,110 @@ describe('project-scoped session search', () => {
   const historyBoard = { workspacePath: here, sessions: [a!], activeSession: a! };
   const references = { historyOverview, historyBoard, initialQuery: '@session:' + b!.id };
 
+  const filters = '.search-criteria-trigger';
+  const field = (name: string) =>
+    document.querySelector<HTMLInputElement | HTMLSelectElement>('.search-criteria [name="' + name + '"]')!;
+  const edit = (name: string, value: string) => act(async () => {
+    const node = field(name);
+    node.focus();
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), 'value')!.set!.call(node, value);
+    node.dispatchEvent(new Event(node.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }));
+  });
+  const visible = (...rows: typeof sessions) => ({
+    hits: rows.map(row => ({ ...row, archived: row === archived })), hidden_count: 1, archived_count: 1,
+  });
+
+  it('composes date and order with project, hidden, archived and pinned IDs and resets the exact original request', async () => {
+    await show({ initialQuery: 'match', initialWorkspace: other, pinnedIds: [b!.id] });
+    await settle();
+    const original = searches()[0].visibility;
+    expect(original).not.toHaveProperty('criteria');
+    await click(filters);
+    await edit('since', '2024-02-29');
+    await edit('until', '2024-02-29');
+    await edit('sort', 'updated');
+    expect(titles()).toEqual([]);
+    find.mockResolvedValueOnce(visible(b!));
+    await settle();
+    expect(searches()[1]).toMatchObject({ query: 'match', workspace: other });
+    const criteria = { since: '2024-02-29', until: '2024-02-29', sort: 'updated' };
+    expect(searches()[1].visibility).toEqual({ ...original, criteria });
+    expect(titles()).toEqual(['Away']);
+    await click('.search-hidden-toggle');
+    await click('.search-archived-toggle:not(.search-hidden-toggle)');
+    find.mockResolvedValueOnce(visible(hidden!, b!, archived!));
+    await settle();
+    expect(searches()[2].visibility).toEqual({ ...original, criteria, showArchived: true, showHidden: true });
+    expect(titles()).toEqual(['Away', 'Hidden chat', 'Archived chat']);
+    await click('.search-criteria-reset');
+    expect(document.activeElement).toBe(query());
+    await settle();
+    expect(searches()[3].visibility).toEqual({ ...original, showArchived: true, showHidden: true });
+    expect(query().value).toBe('match');
+    expect(scope().value).toBe(other);
+  });
+
+  it('cancels stale date searches and never broadens incomplete, inverted, impossible or legacy filters', async () => {
+    await show({ initialQuery: 'match' });
+    await click(filters);
+    await edit('since', '2025-01-01');
+    let resolve!: (rows: unknown) => void;
+    find.mockReturnValueOnce(new Promise(done => { resolve = done; }));
+    await settle();
+    expect(searches()[0].visibility.criteria).toEqual({ since: '2025-01-01', until: null, sort: 'relevance' });
+    for (const day of ['2025-', '2025-02-29', '2024-12-31', '2025-01-01T00:00Z']) {
+      await edit('until', day);
+      await settle();
+      expect(field('until').getAttribute('aria-invalid')).toBe('true');
+      expect(host.querySelector('[role=alert]')).toBeTruthy();
+      expect(host.querySelector('.search-loading')).toBeNull();
+      expect(searches()).toHaveLength(1);
+    }
+    expect(cancellations()).toEqual([{ request: searches()[0].request }]);
+    await act(async () => resolve(visible(a!)));
+    expect(titles()).toEqual([]);
+    await edit('until', '2025-01-02');
+    await settle();
+    expect(titles()).toEqual([]);
+    expect(host.querySelector('.search-error')?.textContent).toContain('filters');
+    find.mockResolvedValueOnce(visible(b!));
+    await click('.search-error button');
+    await settle();
+    expect(searches()[2].visibility).toEqual(searches()[1].visibility);
+    expect(titles()).toEqual(['Away']);
+  });
+
+  it('keeps dates out of recent rows, prevents direct ID bypass and rejects stale native edits before row actions', async () => {
+    const onOpenSession = vi.fn();
+    await show({ ...references, onPickReference: vi.fn(), onOpenSession });
+    expect(titles()).toEqual(['Away']);
+    await click(filters);
+    await edit('until', '2024-01-01');
+    expect(titles()).toEqual([]);
+    find.mockResolvedValueOnce(visible(a!));
+    await settle();
+    expect(titles()).toEqual(['Here']);
+    field('until').value = '2020-01-01';
+    await click('.session-result-row');
+    expect(onOpenSession).not.toHaveBeenCalled();
+    await click('.search-field-clear');
+    expect(document.activeElement).toBe(query());
+    expect(field('until').value).toBe('');
+    expect(titles()).toEqual(['Here', 'Away']);
+    await click(filters);
+    await edit('sort', 'updated');
+    await key(field('since'), 'Escape', {});
+    expect(document.activeElement).toBe(host.querySelector(filters));
+    expect(host.querySelector(filters)?.getAttribute('aria-expanded')).toBe('false');
+    expect(host.textContent).toContain('Recent sessions are unchanged');
+    await settle();
+    expect(searches()).toHaveLength(1);
+    await show({ initialQuery: 'another', focusSignal: 2 });
+    await settle();
+    expect(searches()[1].visibility).not.toHaveProperty('criteria');
+    expect(document.activeElement).toBe(query());
+  });
+
   it('keeps one exact reference ahead of pinned text hits with snippets and verified opening', async () => {
     const onPickReference = vi.fn();
     const onOpenSession = vi.fn();

@@ -11,6 +11,8 @@ import { CaptionButtons, isWindowsPlatform } from './WindowControls';
 import { FindPositionInput } from './FindPositionInput';
 import { useChatMessageNav } from './ChatMessageNav';
 import { useChatWindowClose, type CloseRequests } from './ChatWindowClose';
+import { nextInterfaceZoom, useWheelZoom } from '../lib/wheelZoom';
+import type { ZoomPercent } from '../lib/preferences';
 
 type Control = Parameters<typeof chatWindowControl>[0];
 
@@ -98,8 +100,9 @@ function MessageText({ message, marks, selected }: {
   );
 }
 
-function Transcript({ data, showWorkbench, livePrompt }: {
+function Transcript({ data, showWorkbench, livePrompt, zoom }: {
   data: ChatWindowSnapshot; showWorkbench: () => void; livePrompt: () => HTMLTextAreaElement | null;
+  zoom: number;
 }) {
   const log = useRef<HTMLDivElement>(null);
   const field = useRef<HTMLInputElement>(null);
@@ -278,7 +281,7 @@ function Transcript({ data, showWorkbench, livePrompt }: {
 
   return (
     <>
-      <div className="chat-window-tools">
+      <div className="chat-window-tools" style={{ zoom }}>
         <span className="chat-window-status" role="status" data-working={data.busy}>
           {data.busy ? 'Working' : data.send_token ? 'Ready' : 'Read only'}
         </span>
@@ -310,7 +313,7 @@ function Transcript({ data, showWorkbench, livePrompt }: {
         </button>
       </div>
       {find && (
-        <div role="search" className="chat-window-find" aria-keyshortcuts={transcriptShortcuts()}>
+        <div role="search" className="chat-window-find" style={{ zoom }} aria-keyshortcuts={transcriptShortcuts()}>
           <Search className="find-bar-icon" size={15} aria-hidden />
           <input ref={field} className="find-input" aria-label="Find in chat" placeholder="Find in chat"
             onCompositionStart={() => { composing.current = true; }}
@@ -334,7 +337,7 @@ function Transcript({ data, showWorkbench, livePrompt }: {
           </button>
         </div>
       )}
-      <div className="chat-window-log" role="region" aria-label="Chat transcript" ref={log}
+      <div className="chat-window-log" style={{ zoom }} role="region" aria-label="Chat transcript" ref={log}
         tabIndex={0} aria-keyshortcuts={[transcriptShortcuts(), navigation.shortcuts].filter(Boolean).join(' ')}
         onScroll={scrolled}
         onPointerDown={manualScroll} onWheel={event => { if (!event.ctrlKey && event.deltaY) manualScroll(); }}
@@ -373,8 +376,9 @@ function Transcript({ data, showWorkbench, livePrompt }: {
 
 /** Keep a single textarea mounted through streaming, failed reads and
  * reconnection. No workbench draft, history, attachment or command services. */
-function ChatPrompt({ data, refreshing, send, closeRequests, onError, field }: {
+function ChatPrompt({ data, refreshing, send, closeRequests, onError, field, zoom }: {
   data: ChatWindowSnapshot | null | undefined;
+  zoom: number;
   refreshing: boolean;
   send: (token: string, text: string) => Promise<boolean>;
   closeRequests: CloseRequests;
@@ -401,7 +405,7 @@ function ChatPrompt({ data, refreshing, send, closeRequests, onError, field }: {
     grow();
     window.addEventListener('resize', grow);
     return () => window.removeEventListener('resize', grow);
-  }, [draft, !!token]);
+  }, [draft, !!token, zoom]);
 
   if (!token && !draft && !sending) return close.dialog;
   const disabled = !token || refreshing || sending || !!issue || !draft.trim() || close.closing;
@@ -431,7 +435,7 @@ function ChatPrompt({ data, refreshing, send, closeRequests, onError, field }: {
   else if (draft && draftToken !== token) note = 'Chat changed. Review your draft before sending.';
 
   return (
-    <section className="chat-window-prompt" aria-label="Chat message">
+    <section className="chat-window-prompt" style={{ zoom }} aria-label="Chat message">
       <div className="composer-card">
         <textarea className="composer-input" ref={field} value={draft} rows={2}
           aria-label="Message this chat" aria-describedby="chat-prompt-note chat-prompt-help"
@@ -484,6 +488,11 @@ export function ChatWindow() {
   const closeRequests = useRef<((request: string) => void) | null>(null);
   const [attempt, retry] = useState(0);
   const [data, setData] = useState<ChatWindowSnapshot | null>();
+  // Chat windows have no preferences bridge. Keep their zoom local and
+  // leave the native caption geometry outside the scaled area.
+  const [zoom, setZoom] = useState<ZoomPercent>(100);
+  useWheelZoom(direction => setZoom(current => nextInterfaceZoom(current, direction)),
+    { enabled: !!data, keyboard: true });
   const [controlError, setControlError] = useState(false);
   const onError = useCallback(() => setControlError(true), []);
 
@@ -551,7 +560,7 @@ export function ChatWindow() {
           <button type="button" className="button" onClick={() => setControlError(false)}>Dismiss</button>
         </div>
       )}
-      {data ? <Transcript data={data} showWorkbench={showWorkbench}
+      {data ? <Transcript data={data} showWorkbench={showWorkbench} zoom={zoom / 100}
         livePrompt={() => data.send_token && data.send_token === ready.current ? prompt.current : null} /> : data === undefined ? (
         <div className="chat-window-empty" role="status">Opening chat…</div>
       ) : (
@@ -568,7 +577,7 @@ export function ChatWindow() {
           </div>
         </div>
       )}
-      <ChatPrompt data={data} refreshing={refreshing} send={send} field={prompt}
+      <ChatPrompt data={data} refreshing={refreshing} send={send} field={prompt} zoom={zoom / 100}
         closeRequests={closeRequests} onError={failedClose} />
     </main>
   );

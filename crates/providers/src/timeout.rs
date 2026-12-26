@@ -75,12 +75,32 @@ impl ProviderTimeouts {
 pub(crate) fn http_client(
     roots: Vec<reqwest::Certificate>,
 ) -> Result<reqwest::Client, ProviderError> {
+    build_http_client(roots, false)
+}
+
+/// WebSocket upgrade uses the same platform and custom roots and proxy
+/// settings. ALPN must not select HTTP/2 for an HTTP/1 upgrade request.
+pub(crate) fn upgrade_client(
+    roots: Vec<reqwest::Certificate>,
+) -> Result<reqwest::Client, ProviderError> {
+    build_http_client(roots, true)
+}
+
+fn build_http_client(
+    roots: Vec<reqwest::Certificate>,
+    upgrade: bool,
+) -> Result<reqwest::Client, ProviderError> {
     // A 307/308 would otherwise forward the serialized conversation and
     // potentially custom auth headers to a server-selected endpoint.
     let client = || {
-        reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(30));
+        if upgrade {
+            builder.http1_only()
+        } else {
+            builder
+        }
     };
     // A bad launch-time certificate can only fall back to normal
     // platform validation. No request has been sent at this point.

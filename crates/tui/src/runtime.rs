@@ -1643,7 +1643,7 @@ impl Runtime {
                 resolved.provider,
                 &key,
                 &self.workspace_root,
-                self.loaded.config.anthropic_thinking_titles,
+                ProviderPreferences::from_loaded(&self.loaded),
             )
         };
         Ok((provider, resolved.model.clone()))
@@ -2816,7 +2816,7 @@ fn resolve_agent_model_wiring(
             resolved.provider,
             &key,
             workspace_root,
-            loaded.config.anthropic_thinking_titles,
+            ProviderPreferences::from_loaded(loaded),
         )
     };
     Ok(ExploreModelWiring {
@@ -2920,7 +2920,7 @@ fn resolve_auxiliary_model(
             resolved.provider,
             &key,
             workspace_root,
-            loaded.config.anthropic_thinking_titles,
+            ProviderPreferences::from_loaded(loaded),
         )
     };
     Ok((provider, resolved.model.clone()))
@@ -2962,12 +2962,29 @@ fn primary_allows_subagent(policy: &CustomAgentToolPolicy) -> bool {
     }
 }
 
+/// The same resolved choices apply to the chat model and any adapters
+/// constructed later for a different model, agent or child task.
+#[derive(Clone, Copy)]
+struct ProviderPreferences {
+    anthropic_thinking_titles: bool,
+    openai_responses_websocket: bool,
+}
+
+impl ProviderPreferences {
+    fn from_loaded(loaded: &LoadedConfig) -> Self {
+        Self {
+            anthropic_thinking_titles: loaded.config.anthropic_thinking_titles,
+            openai_responses_websocket: loaded.config.openai_responses_websocket,
+        }
+    }
+}
+
 /// Build the provider adapter selected by `provider.kind`.
 fn build_provider(
     provider: &ProviderSpec,
     api_key: &str,
     workspace_root: &Path,
-    anthropic_thinking_titles: bool,
+    preferences: ProviderPreferences,
 ) -> Arc<dyn Provider> {
     let roots = opencode_integrations::config::provider_roots::for_provider(
         &provider.base_url,
@@ -2980,15 +2997,16 @@ fn build_provider(
                 roots,
             )
             .with_provider_id(&provider.id)
-            .with_thinking_titles(anthropic_thinking_titles),
+            .with_thinking_titles(preferences.anthropic_thinking_titles),
         ),
         ProviderKind::OpenAiCompat => Arc::new(
-            OpenAiCompatProvider::with_tls_roots(
+            OpenAiCompatProvider::with_responses_transport(
                 OpenAiCompatConfig {
                     base_url: provider.base_url.clone(),
                     api_key: api_key.to_owned(),
                 },
                 roots,
+                preferences.openai_responses_websocket,
             )
             .with_provider_id(&provider.id)
             .with_model_aliases(&provider.model_aliases)

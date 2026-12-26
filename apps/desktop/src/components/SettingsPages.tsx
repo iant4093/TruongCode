@@ -205,16 +205,22 @@ export function useSwitchFocusRestore(pending: boolean, locked: boolean) {
   };
 }
 
+const LOCAL_FEATURE_ROWS = [
+  ['anthropic_thinking_titles',
+    'Replace thinking summaries with brief progress titles in direct Anthropic chats with adaptive thinking and a selected effort. This beta may be unavailable on your account.'],
+  ['openai_responses_websocket',
+    'Reuse a WebSocket for eligible requests to the OpenAI Responses API. Custom gateways use HTTP. Saving reloads the provider while chats are idle.'],
+  ['mcp_app_views',
+    'Let trusted MCP servers offer app previews on desktop. Open a preview to load it from the same server. Previews have no tools or network access.'],
+] as const;
+
 function LocalFeatureRows({ controls, locked }: { controls: LocalFeatureControls; locked: boolean }) {
   const { overview, pending, error, onSet } = controls;
   const remember = useSwitchFocusRestore(pending, locked);
   return (
     <>
-      {(['anthropic_thinking_titles', 'mcp_app_views'] as const).map((key) => {
+      {LOCAL_FEATURE_ROWS.map(([key, note]) => {
         const { label, veto } = TOOL_OPT_INS[key];
-        const note = key === 'anthropic_thinking_titles'
-          ? 'Replace thinking summaries with brief progress titles in direct Anthropic chats with adaptive thinking and a selected effort. This beta may be unavailable on your account.'
-          : 'Let trusted MCP servers offer app previews on desktop. Open a preview to load it from the same server. Previews have no tools or network access.';
         const blocked = overview?.[key] === true && overview[veto] === true;
         const descriptionId = key + '-note';
         return (

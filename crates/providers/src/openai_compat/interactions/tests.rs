@@ -1201,3 +1201,210 @@ fn recording_tool_guard_checks_catalog_route_pairing_sizes_and_current_files() {
         );
     }
 }
+
+#[tokio::test]
+async fn checkpoint_usage_survives_a_dropped_delta_stream_without_replaying_or_double_counting() {
+    let req = request();
+    let start = json!({"event_type":"step.start","index":0,"step":{"type":"function_call","id":"one","name":"read","arguments":{}}});
+    let delta = json!({
+        "event_type":"step.delta","index":0,"event_id":"private-marker",
+        "delta":{"type":"arguments_delta","arguments":"{\"path\":\"b.txt\"}"},
+        "metadata":{"total_usage":{"total_input_tokens":51,"total_cached_tokens":20,"total_tool_use_tokens":7,"total_output_tokens":5,"total_thought_tokens":4,"total_tokens":67},
+            "continuation_token":"private-marker","step_usage":{"total_output_tokens":999}}
+    });
+    let expected = TokenUsage {
+        input_tokens: 58,
+        cache_read_tokens: 20,
+        cache_write_tokens: 0,
+        output_tokens: 9,
+    };
+    let events = decode(&req, &wire([start.clone(), delta.clone()])).await;
+    assert_failed(&events);
+    assert_eq!(events.first(), Some(&Ok(StreamChunk::Usage(expected))));
+    assert_eq!(events.len(), 2);
+    let events=decode(&req,&wire([start,delta,
+        json!({"event_type":"step.stop","index":0,"usage":{"total_input_tokens":51,"total_cached_tokens":20,"total_tool_use_tokens":7,"total_output_tokens":5,"total_thought_tokens":4},"step_usage":{"total_output_tokens":900}}),
+        json!({"event_type":"interaction.completed","interaction":{"status":"requires_action","usage":{"total_output_tokens":6,"total_thought_tokens":4}}}),
+    ])).await;
+    assert_eq!(events[0], Ok(StreamChunk::Usage(expected)));
+    assert_eq!(
+        events[1],
+        Ok(StreamChunk::Usage(TokenUsage {
+            output_tokens: 10,
+            ..expected
+        }))
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|item| matches!(item, Ok(StreamChunk::Usage(_))))
+            .count(),
+        2
+    );
+    assert!(
+        matches!(events.last(),Some(Ok(StreamChunk::Done{stop_reason})) if stop_reason=="tool_calls")
+    );
+    assert!(!format!("{events:?}").contains("private-marker"));
+}
+
+#[tokio::test]
+async fn terminal_status_updates_wait_for_the_final_bill_and_never_commit_pending_calls() {
+    let req = request();
+    for status in ["incomplete", "requires_continuation", "cancelled", "failed"] {
+        let body = wire([
+            json!({"event_type":"interaction.created","interaction":{"status":"in_progress","id":"wire-only-123"}}),
+            json!({"event_type":"step.start","index":0,"step":{"type":"function_call","id":"private-marker","name":"read","arguments":{}}}),
+            json!({"event_type":"step.delta","index":0,"delta":{"type":"arguments_delta","arguments":"{\"path\":\"b.txt"}}),
+            json!({"event_type":"interaction.status_update","interaction_id":"wire-only-123","status":status,"continuation_token":"private-marker",
+                "usage":{"total_input_tokens":100,"total_cached_tokens":30,"total_output_tokens":2}}),
+            json!({"event_type":"interaction.completed","interaction":{"id":"wire-only-123","status":status,"continuation_token":"private-marker",
+                "usage":{"total_output_tokens":9,"total_thought_tokens":11,"total_tool_use_tokens":3}}}),
+        ]);
+        let events = decode(&req, &body).await;
+        no_execution(&events);
+        assert!(!format!("{events:?}").contains("private-marker"));
+        assert_eq!(events.len(), 3, "{status}: {events:?}");
+        assert_eq!(
+            events[1],
+            Ok(StreamChunk::Usage(TokenUsage {
+                input_tokens: 103,
+                cache_read_tokens: 30,
+                output_tokens: 20,
+                cache_write_tokens: 0
+            }))
+        );
+        if status == "incomplete" {
+            assert_eq!(
+                events[2],
+                Ok(StreamChunk::Done {
+                    stop_reason: "length".into()
+                })
+            );
+        } else {
+            assert_failed(&events);
+            let error = events[2].as_ref().unwrap_err();
+            assert!(!error.is_retryable());
+            if status == "requires_continuation" {
+                assert!(error.to_string().contains("additional interaction"));
+            }
+        }
+        let next = prepare(&req);
+        assert_eq!(next["store"], false);
+        assert!(
+            next.get("continuation_token").is_none()
+                && next.get("previous_interaction_id").is_none()
+        );
+        assert!(!next.to_string().contains("private-marker"));
+    }
+}
+
+#[tokio::test]
+async fn incomplete_or_invalid_status_cannot_be_overwritten_to_release_a_closed_tool() {
+    let req = request();
+    let mut parts = frames();
+    let finish = parts.pop().unwrap();
+    for update in [
+        json!({"event_type":"interaction.status_update"}),
+        json!({"event_type":"interaction.status_update","status":null}),
+        json!({"event_type":"interaction.status_update","status":"incomplete"}),
+        json!({"event_type":"interaction.status_update","status":"requires_continuation","continuation_token":"private-marker"}),
+        json!({"event_type":"interaction.status_update","status":"cancelled"}),
+        json!({"event_type":"interaction.status_update","status":"failed"}),
+    ] {
+        let body = format!("{}{}{finish}", parts.concat(), wire([update]));
+        assert_failed(&decode(&req, &body).await);
+    }
+}
+
+#[test]
+fn a_text_tool_result_cannot_match_another_sessions_call() {
+    let mut req = request();
+    let owner = req.messages[0].session_id;
+    req.messages.push(Message::new(
+        owner,
+        Role::Assistant,
+        vec![MessagePart::tool_call("same", "read", json!({}))],
+        1,
+    ));
+    req.messages.push(Message::new(
+        Uuid::new_v4(),
+        Role::Tool,
+        vec![MessagePart::tool_result(
+            "same",
+            "read",
+            "private-marker",
+            false,
+            false,
+        )],
+        2,
+    ));
+    let rejected = direct()
+        .prepare(&req, false)
+        .err()
+        .expect("foreign tool result must be rejected");
+    assert!(!rejected.to_string().contains("private-marker"));
+    req.messages[2].session_id = owner;
+    let body = prepare(&req);
+    assert_eq!(body["input"][2]["call_id"], "same");
+    assert_eq!(body["input"][2]["result"], "private-marker");
+}
+
+#[tokio::test]
+async fn rejected_step_start_never_publishes_unvalidated_initial_content() {
+    let req = request();
+    let valid = json!({"event_type":"step.start","index":0,"step":{"type":"model_output","content":[{"type":"text","text":"ok"}]}});
+    let overlapping = json!({"event_type":"step.start","index":1,"step":{"type":"thought","summary":[{"type":"text","text":"private-marker"}]}});
+    let bad_part = json!({"event_type":"step.start","index":0,"step":{"type":"model_output","content":[{"type":"text","text":"private-marker"},{"type":"image"}]}});
+    for steps in [vec![valid, overlapping], vec![bad_part]] {
+        let events = decode(&req, &wire(steps)).await;
+        assert_failed(&events);
+    }
+}
+
+#[tokio::test]
+async fn foreign_interaction_usage_never_overwrites_the_current_request() {
+    let req = request();
+    let events=decode(&req,&wire([
+        json!({"event_type":"interaction.created","interaction":{"id":"owner","status":"in_progress","usage":{"total_input_tokens":8}}}),
+        json!({"event_type":"interaction.status_update","interaction_id":"private-marker","status":"in_progress","usage":{"total_input_tokens":90000,"total_cached_tokens":500}}),
+    ])).await;
+    assert_failed(&events);
+    assert_eq!(events.len(), 2);
+    assert_eq!(
+        events[0],
+        Ok(StreamChunk::Usage(TokenUsage {
+            input_tokens: 8,
+            ..TokenUsage::default()
+        }))
+    );
+}
+
+#[tokio::test]
+async fn successful_checkpoint_keeps_tool_signatures_but_drops_all_transport_cursors() {
+    let mut req = request();
+    let mut parts = frames();
+    parts.insert(3,wire([json!({"event_type":"interaction.status_update","status":"in_progress","interaction_id":"wire-only-123",
+        "event_id":"private-event-id","continuation_token":"private-marker"})]));
+    let events = decode(&req, &parts.concat()).await;
+    let record = events
+        .into_iter()
+        .find_map(|event| match event.unwrap() {
+            StreamChunk::ProviderReplay(record) => Some(record),
+            _ => None,
+        })
+        .unwrap();
+    let data = record.data.to_string();
+    results(&mut req, record);
+    let next = prepare(&req).to_string();
+    assert!(next.contains("opaque-call"));
+    for secret in [
+        "private-event-id",
+        "private-marker",
+        "wire-only-123",
+        "continuation_token",
+        "previous_interaction_id",
+    ] {
+        assert!(!data.contains(secret));
+        assert!(!next.contains(secret));
+    }
+}

@@ -15,7 +15,9 @@ use opencode_core::provider::{Provider, ReasoningEffort};
 use opencode_core::{PermissionRule, ToolError};
 use opencode_integrations::config::{AuthStore, ConfigPaths};
 
-use super::{build_provider, compose_system_prompt, optimize_system_prompt, Runtime};
+use super::{
+    build_provider, compose_system_prompt, optimize_system_prompt, ProviderPreferences, Runtime,
+};
 
 pub(super) struct CatalogModels {
     catalog: ModelCatalog,
@@ -24,7 +26,7 @@ pub(super) struct CatalogModels {
     permissions: Vec<PermissionRule>,
     review_check: Box<dyn Fn() -> Option<opencode_core::agent::TaskTextCheck> + Send + Sync>,
     workspace: PathBuf,
-    anthropic_thinking_titles: bool,
+    preferences: ProviderPreferences,
     main: (String, Arc<dyn Provider>),
     effort: Option<ReasoningEffort>,
     mcp_section: Option<String>,
@@ -113,7 +115,7 @@ impl CatalogModels {
             permissions: runtime.loaded.config.permission_rules().to_vec(),
             review_check: Box::new(runtime.task_guard()),
             workspace: runtime.workspace_root.clone(),
-            anthropic_thinking_titles: runtime.loaded.config.anthropic_thinking_titles,
+            preferences: ProviderPreferences::from_loaded(&runtime.loaded),
             main: (parent.model.provider.clone(), parent.provider.clone()),
             effort: runtime
                 .reasoning_effort
@@ -343,7 +345,7 @@ impl ChildModelResolver for CatalogModels {
                     .to_owned(),
                 )
             })?;
-            build_provider(spec, &key, &self.workspace, self.anthropic_thinking_titles)
+            build_provider(spec, &key, &self.workspace, self.preferences)
         };
         Ok(ChildModel {
             provider,

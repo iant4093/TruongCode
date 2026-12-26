@@ -45,6 +45,8 @@ use uuid::Uuid;
 
 #[path = "mcp/cancellation.rs"]
 mod cancellation;
+#[path = "mcp/early.rs"]
+mod early;
 #[path = "mcp/events.rs"]
 mod events;
 #[path = "mcp/poll.rs"]
@@ -102,6 +104,9 @@ fn run_mock_stdio_server(mode: &str) {
         .ok()
         .and_then(|address| std::net::TcpStream::connect(address).ok());
 
+    if mode == "early_catalog" {
+        return early::stdio();
+    }
     if mode.starts_with("roots_") {
         roots::serve(mode, lifeline.unwrap());
         return;

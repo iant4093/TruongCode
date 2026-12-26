@@ -33,6 +33,25 @@ fn local_features_edit_only_the_explicit_top_level_boolean() {
     }
 }
 
+#[test]
+fn responses_websocket_edits_preserve_toml_and_reject_invalid_global_preferences() {
+    let setting = LocalFeature::OpenAiResponsesWebSocket;
+    let source = "# keep\r\n'openai_responses_websocket' = false # opt in\r\n[other]\r\nopenai_responses_websocket = false\r\n";
+    let edited = setting.edit(source, true).unwrap().unwrap();
+    assert_eq!(edited, source.replacen("false", "true", 1));
+    assert!(setting.edit(&edited, true).unwrap().is_none());
+    assert_eq!(
+        setting.edit(&edited, false).unwrap().as_deref(),
+        Some(source)
+    );
+    for bad in ["'private-value'", "[true]", "{ enabled = true }"] {
+        let error = setting
+            .edit(&format!("openai_responses_websocket = {bad}"), true)
+            .unwrap_err();
+        assert!(!error.contains("private-value"));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_features_are_independent_global_only_main_window_choices_with_project_veto() {
     let provider = MockProvider::start(Vec::new()).await;
@@ -41,7 +60,7 @@ async fn local_features_are_independent_global_only_main_window_choices_with_pro
         let here = workspace_key(&fixture.workspace);
         let project = std::fs::read_to_string(&fixture.paths.project_config).unwrap();
         let project = format!(
-            "anthropic_thinking_titles = {}\nmcp_app_views = {block_titles}\n{project}",
+            "anthropic_thinking_titles = {}\nmcp_app_views = {block_titles}\nopenai_responses_websocket = {block_titles}\n{project}",
             !block_titles
         );
         fixture.write_workspace_file("opencode.toml", &project);
@@ -65,9 +84,15 @@ async fn local_features_are_independent_global_only_main_window_choices_with_pro
         let initial = runtime.settings_overview().await.unwrap();
         assert!(!initial.anthropic_thinking_titles && !initial.thinking_titles_blocked);
         assert!(!initial.mcp_app_views && !initial.mcp_app_views_blocked);
+        assert!(!initial.openai_responses_websocket && !initial.openai_responses_websocket_blocked);
         let args = |feature: &str, enabled: bool| json!({"workspacePath":here,"feature":feature,"enabled":enabled});
         let apps = "mcp_app_views";
         let titles = "anthropic_thinking_titles";
+        let socket = "openai_responses_websocket";
+        assert_eq!(
+            invoke_ipc(&settings, "set_local_feature", args(socket, true)).unwrap_err(),
+            "This command is unavailable from this window."
+        );
         assert_eq!(
             invoke_ipc(&settings, "set_local_feature", args(apps, true)).unwrap_err(),
             "This command is unavailable from this window."
@@ -75,6 +100,9 @@ async fn local_features_are_independent_global_only_main_window_choices_with_pro
         for bad in [
             args("permissions", true),
             args("mcp.servers", true),
+            args("open_ai_responses_web_socket", true),
+            json!({"workspacePath":"/different","feature":socket,"enabled":true}),
+            json!({"workspacePath":here,"feature":socket,"enabled":"true"}),
             json!({"workspacePath":"/different","feature":titles,"enabled":true}),
             json!({"workspacePath":here,"feature":apps,"enabled":"true"}),
             json!({"feature":titles,"enabled":true}),
@@ -112,6 +140,30 @@ async fn local_features_are_independent_global_only_main_window_choices_with_pro
                 assert_eq!(snapshot.mode, before.mode);
             }
         }
+        let preserved = std::fs::read_to_string(path).unwrap();
+        for enabled in [true, false] {
+            let saved = invoke_ipc(&view, "set_local_feature", args(socket, enabled)).unwrap();
+            assert_eq!(saved.as_object().unwrap().len(), 46);
+            assert_eq!(saved[socket], enabled);
+            assert_eq!(
+                saved["openai_responses_websocket_blocked"],
+                enabled && !block_titles
+            );
+            assert_eq!(saved["openai_decisions"], false);
+            assert_eq!(saved[titles], false);
+            assert_eq!(saved[apps], false);
+            assert_eq!(
+                std::fs::read_to_string(path).unwrap(),
+                format!("{socket} = {enabled}\r\n{preserved}")
+            );
+            assert_eq!(
+                std::fs::read_to_string(&fixture.paths.project_config).unwrap(),
+                project
+            );
+            let active = runtime.bootstrap().await.unwrap();
+            assert_eq!(active.session.unwrap().id, id);
+            assert_eq!(active.model_id, before.model_id);
+        }
         runtime.shutdown().await;
     }
     assert_eq!(provider.request_count(), 0);
@@ -141,6 +193,11 @@ async fn local_features_refuse_even_hidden_work_and_restore_failed_rebuild_witho
     let toggle = || app.set_local_feature(&here, LocalFeature::McpAppViews, false);
     assert!(toggle().await.unwrap_err().contains("Finish running chats"));
     assert!(app
+        .set_local_feature(&here, LocalFeature::OpenAiResponsesWebSocket, true)
+        .await
+        .unwrap_err()
+        .contains("Finish running chats"));
+    assert!(app
         .set_local_feature(&here, LocalFeature::GoogleDecisions, true)
         .await
         .unwrap_err()
@@ -158,6 +215,11 @@ async fn local_features_refuse_even_hidden_work_and_restore_failed_rebuild_witho
     app.load_session(&visible.to_string()).await.unwrap();
     assert!(!app.bootstrap().await.unwrap().busy);
     assert!(toggle().await.unwrap_err().contains("Finish running chats"));
+    assert!(app
+        .set_local_feature(&here, LocalFeature::OpenAiResponsesWebSocket, true)
+        .await
+        .unwrap_err()
+        .contains("Finish running chats"));
     assert!(app
         .set_local_feature(&here, LocalFeature::GoogleDecisions, true)
         .await

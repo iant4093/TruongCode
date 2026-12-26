@@ -4,8 +4,8 @@
 use super::{
     build_provider, render_instructions_section, resolve_agent_model_wiring,
     resolve_auxiliary_model, resolve_explore_model, resolve_general_model, AgentMode,
-    CompactionRoute, LoadedConfig, ModelSpec, Provider, ReasoningEffort, ResolvedCustomAgent,
-    Runtime, RuntimeError,
+    CompactionRoute, LoadedConfig, ModelSpec, Provider, ProviderPreferences, ReasoningEffort,
+    ResolvedCustomAgent, Runtime, RuntimeError,
 };
 use std::{path::Path, sync::Arc};
 
@@ -53,7 +53,7 @@ impl ChatModels {
             &provider_spec,
             &api_key,
             workspace_root,
-            loaded.config.anthropic_thinking_titles,
+            ProviderPreferences::from_loaded(loaded),
         );
 
         // --- cheap explore model/provider (T41) ------------------------------

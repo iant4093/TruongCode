@@ -2,7 +2,7 @@
 // safe snippet highlight splitting (host-provided UTF-16 offsets), labels, and
 // archived/pinned ordering over ranked hits. No DOM or Tauri access.
 
-import type { HomeOverview, HomeSession, MessageDto, ProjectDto, SearchHighlight, SearchSource, SessionSearchHit, SessionSearchVisibility, VisibleSessionSearch } from '../contract';
+import type { HomeOverview, HomeSession, MessageDto, ProjectDto, SearchHighlight, SearchSource, SessionSearchCriteria, SessionSearchHit, SessionSearchVisibility, VisibleSessionSearch } from '../contract';
 import { closedOwner } from './closedTabHistory';
 import type { HomeBoard } from './homeQuick';
 import { normalizeSessionId } from './sessionMentions';
@@ -251,6 +251,7 @@ export function searchFilterKey(
   options: SearchHitFilterOptions,
   pending: readonly string[],
   empty: readonly string[],
+  criteria?: SessionSearchCriteria,
 ): string | null {
   const visibility: SessionSearchVisibility = {
     hidden: [...new Set(options.hiddenIds)].sort(),
@@ -259,6 +260,7 @@ export function searchFilterKey(
     omitted: [...new Set([...pending, ...empty])].sort(),
     showArchived: options.showArchived,
     showHidden: !!options.showHidden,
+    ...(criteria ? { criteria } : {}),
   };
   const { hidden, archived, pinned, omitted } = visibility;
   if (hidden.length > 500 || pinned.length > 500 || archived.length > 8192 || omitted.length > 8192 ||
@@ -272,7 +274,11 @@ export function checkedSearchPage(
   page: VisibleSessionSearch | SessionSearchHit[],
   filters: SessionSearchVisibility,
 ) {
-  if (Array.isArray(page)) return { hits: page, counts: null };
+  if (Array.isArray(page)) {
+    // A bounded legacy page cannot be re-ranked or date-filtered locally.
+    if (filters.criteria) throw new Error('This app version cannot apply these filters. Reset filters or update the app.');
+    return { hits: page, counts: null };
+  }
   const invalid = () => new Error('The search results changed. Try again.');
   const count = (value: number) => Number.isSafeInteger(value) && value >= 0 && value <= 500;
   if (!page || !Array.isArray(page.hits) || page.hits.length > SEARCH_RESULT_LIMIT ||

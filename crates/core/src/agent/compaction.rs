@@ -695,7 +695,14 @@ async fn summarize(
             reasoning_effort: None,
             prompt_cache_breakpoints: Vec::new(),
         };
-        super::budget::fit_summary(&mut request, model);
+        let excess = super::budget::fit_summary(&mut request, model);
+        if let Some(shorter) = reductions.reserve(excess) {
+            if cancel.is_cancelled() {
+                return SummarizerStop::Cancelled;
+            }
+            messages = shorter;
+            continue;
+        }
 
         match tokio::select! {
             biased;
@@ -759,8 +766,8 @@ async fn summarize(
             "compaction summarizer returned an empty summary".to_owned(),
         );
     }
-    if reductions.reduced() {
-        return SummarizerStop::Done(format!("{}\n\n{summary}", reduce::NOTICE));
+    if let Some(notice) = reductions.notice() {
+        return SummarizerStop::Done(format!("{notice}\n\n{summary}"));
     }
     SummarizerStop::Done(summary)
 }

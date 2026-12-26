@@ -83,7 +83,7 @@ pub(crate) struct HttpTransport {
     generation: AtomicU64,
     protocol_version: StdMutex<Option<String>>,
     /// T87: handler for server notifications received on SSE/JSON payloads.
-    notification_handler: StdMutex<Option<NotificationHandler>>,
+    notification_handler: NotificationHandler,
     /// T87: background standalone `GET` SSE stream task (opened when the server advertises
     /// `listChanged`/`subscribe` capabilities; aborted on close/shutdown).
     event_stream: StdMutex<Option<JoinHandle<()>>>,
@@ -93,14 +93,10 @@ pub(crate) struct HttpTransport {
 
 impl HttpTransport {
     /// Validate `config.url`/`config.headers` and build the HTTP client.
-    ///
-    /// `oauth` is `Some` for an OAuth-enabled remote server (T67); the
-    /// transport then sends `Authorization: Bearer <access token>` and
-    /// refreshes/retries once on `401`.
     pub(crate) fn new(
         server: &str,
         config: &McpServerConfig,
-        oauth: Option<Arc<HttpOAuth>>,
+        notification_handler: NotificationHandler,
     ) -> Result<Self, McpError> {
         let raw_url = config
             .url
@@ -163,14 +159,14 @@ impl HttpTransport {
             url,
             client,
             custom_headers,
-            oauth,
+            oauth: None,
             app_views: false,
             accepted: Arc::default(),
             auth_order: AtomicU64::new(0),
             session_id: StdMutex::new(None),
             generation: AtomicU64::new(0),
             protocol_version: StdMutex::new(None),
-            notification_handler: StdMutex::new(None),
+            notification_handler,
             event_stream: StdMutex::new(None),
             next_id: AtomicU64::new(1),
             closed: Arc::new(AtomicBool::new(false)),
@@ -576,19 +572,8 @@ impl HttpTransport {
     /// T87: hand every server notification in a JSON-RPC payload (single message or batch) to
     /// the installed handler. Malformed notifications are ignored by the parser.
     fn dispatch_notifications(&self, payload: &Value) {
-        let notifications = protocol::notifications_in_payload(payload);
-        if notifications.is_empty() {
-            return;
-        }
-        let handler = self
-            .notification_handler
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        if let Some(handler) = handler {
-            for notification in notifications {
-                handler(notification);
-            }
+        for notification in protocol::notifications_in_payload(payload) {
+            (self.notification_handler)(notification);
         }
     }
 
@@ -611,15 +596,7 @@ impl HttpTransport {
         {
             previous.abort();
         }
-        let Some(handler) = self
-            .notification_handler
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-        else {
-            // Nobody is listening for notifications: no reason to hold a stream open.
-            return;
-        };
+        let handler = Arc::clone(&self.notification_handler);
         let client = self.client.clone();
         let url = self.url.clone();
         let accepted = Arc::clone(&self.accepted);
@@ -717,43 +694,50 @@ impl HttpTransport {
             .unwrap_or_else(PoisonError::into_inner) = Some(handle);
     }
 
-    /// Feed one SSE `data` payload; returns the response result once our request id arrives.
-    fn handle_sse_payload(
+    /// Deliver all complete events already received, including notifications
+    /// after the matching reply. Never wait for another chunk or let a second
+    /// reply override the first result (including an RPC error).
+    fn drain_sse_events(
         &self,
-        payload: &str,
+        decoder: &mut SseDecoder,
         expected_id: u64,
     ) -> Result<Option<Value>, McpError> {
-        let value: Value = match serde_json::from_str(payload) {
-            Ok(value) => value,
-            Err(error) => {
-                tracing::warn!(
-                    target: "opencode_integrations::mcp",
-                    server = %self.server,
-                    "ignoring invalid JSON in MCP SSE event: {error}"
-                );
-                return Ok(None);
+        let mut outcome = None;
+        while let Some(payload) = decoder.next_event() {
+            let value: Value = match serde_json::from_str(&payload) {
+                Ok(value) => value,
+                Err(error) => {
+                    tracing::warn!(
+                        target: "opencode_integrations::mcp",
+                        server = %self.server,
+                        "ignoring invalid JSON in MCP SSE event: {error}"
+                    );
+                    continue;
+                }
+            };
+            self.dispatch_notifications(&value);
+            if outcome.is_some() {
+                continue;
             }
-        };
-        // Notifications may precede (or follow) the response inside the same SSE stream; route
-        // them before looking for our response id.
-        self.dispatch_notifications(&value);
-        let candidates: Vec<&Value> = match &value {
-            Value::Array(items) => items.iter().collect(),
-            other => vec![other],
-        };
-        for candidate in candidates {
-            if let Some(outcome) = protocol::take_response(candidate, expected_id) {
-                return outcome.map(Some);
-            }
-            if protocol::server_request_reply(candidate).is_some() {
-                tracing::debug!(
-                    target: "opencode_integrations::mcp",
-                    server = %self.server,
-                    "ignoring a server-initiated request received on an MCP SSE response stream"
-                );
+            let candidates = match &value {
+                Value::Array(items) => items.as_slice(),
+                other => std::slice::from_ref(other),
+            };
+            for candidate in candidates {
+                if let Some(reply) = protocol::take_response(candidate, expected_id) {
+                    outcome = Some(reply);
+                    break;
+                }
+                if protocol::server_request_reply(candidate).is_some() {
+                    tracing::debug!(
+                        target: "opencode_integrations::mcp",
+                        server = %self.server,
+                        "ignoring a server-initiated request received on an MCP SSE response stream"
+                    );
+                }
             }
         }
-        Ok(None)
+        outcome.transpose()
     }
 
     /// Read a `text/event-stream` response until the matching JSON-RPC response arrives.
@@ -775,10 +759,8 @@ impl HttpTransport {
                         ))
                     })?;
                     decoder.push(&chunk);
-                    while let Some(payload) = decoder.next_event() {
-                        if let Some(result) = self.handle_sse_payload(&payload, expected_id)? {
-                            return Ok(result);
-                        }
+                    if let Some(result) = self.drain_sse_events(&mut decoder, expected_id)? {
+                        return Ok(result);
                     }
                 }
                 Some(Err(error)) => {
@@ -790,10 +772,8 @@ impl HttpTransport {
                 None => {
                     // Tolerate a final event without the trailing blank line.
                     decoder.push(b"\n\n");
-                    while let Some(payload) = decoder.next_event() {
-                        if let Some(result) = self.handle_sse_payload(&payload, expected_id)? {
-                            return Ok(result);
-                        }
+                    if let Some(result) = self.drain_sse_events(&mut decoder, expected_id)? {
+                        return Ok(result);
                     }
                     return Err(McpError::Protocol(format!(
                         "SSE stream for `{method}` ended before a JSON-RPC response arrived"
@@ -807,12 +787,7 @@ impl HttpTransport {
         let mut decoder = SseDecoder::new();
         decoder.push(bytes);
         decoder.push(b"\n\n");
-        while let Some(payload) = decoder.next_event() {
-            if let Some(result) = self.handle_sse_payload(&payload, expected_id)? {
-                return Ok(Some(result));
-            }
-        }
-        Ok(None)
+        self.drain_sse_events(&mut decoder, expected_id)
     }
 }
 
@@ -947,13 +922,6 @@ impl RpcTransport for HttpTransport {
         // One-way notifications have no result to consume. Never wait for
         // the server to close an optional response stream.
         Ok(())
-    }
-
-    fn set_notification_handler(&self, handler: Option<NotificationHandler>) {
-        *self
-            .notification_handler
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = handler;
     }
 
     async fn close(&self) {

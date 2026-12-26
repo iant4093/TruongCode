@@ -196,9 +196,28 @@ pub fn fit_auxiliary_text(
 
 /// Summaries and titles have distinct instructions, tool sets and message
 /// projections. Counts from a normal step cannot be used for either.
-pub(super) fn fit_summary(request: &mut CompletionRequest, model: &ModelSpec) {
+/// Return the estimated input excess above a useful summary reserve, so
+/// a large tool result need not squeeze a summary down to a single token.
+pub(super) fn fit_summary(request: &mut CompletionRequest, model: &ModelSpec) -> u64 {
     let input = Input::whole(request, header_tokens(request));
-    request.max_tokens = input.fit(model.context_window, ceiling(model, request), true);
+    let maximum = ceiling(model, request);
+    let window = model.context_window;
+    request.max_tokens = input.fit(window, maximum, true);
+    if window == 0 {
+        return 0;
+    }
+    // Match the 16k minimum in CompactionBuffer for 32k+ windows.
+    // Smaller models need the transcript more than a fixed output floor.
+    // Keep it intact whenever a summary fits. If there is no room at all,
+    // use the same 15% fallback as the small-window compaction trigger.
+    let reserve = if window >= 32_000 {
+        maximum.min(16_000)
+    } else if request.max_tokens == 1 {
+        maximum.min(window * 15 / 100)
+    } else {
+        return 0;
+    };
+    input.estimated.saturating_sub(u64::from(window - reserve))
 }
 
 pub(super) fn fit_title(request: &mut CompletionRequest, model: &ModelSpec) {

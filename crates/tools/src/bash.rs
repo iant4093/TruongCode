@@ -695,7 +695,7 @@ async fn run_command(
     // Keep the writer alive for the lifetime of the command: closing ConPTY
     // stdin early terminates the child on Windows.
     #[cfg(windows)]
-    let _pty_writer = guard.setup(child.as_mut(), || {
+    let (master, _pty_writer) = guard.setup(child.as_mut(), master, |master| {
         let mut writer = master
             .take_writer()
             .map_err(|error| ToolError::Io(format!("failed to take PTY writer: {error}")))?;
@@ -713,7 +713,7 @@ async fn run_command(
         .filter(|_| guard.tree.is_some() && matches!(child.try_wait(), Ok(None)));
     let output = foreground.capture(pid);
     let stop = Arc::new(AtomicBool::new(false));
-    let done = guard.setup(child.as_mut(), || {
+    let (master, done) = guard.setup(child.as_mut(), master, |master| {
         spawn_reader(master.as_ref(), Arc::clone(&output), Arc::clone(&stop))
     })?;
     let exited = CancellationToken::new();
@@ -1152,13 +1152,24 @@ impl ProcessTree {
 /// Stop and reap a PTY child when startup fails before the normal waiter
 /// takes ownership. The caller must own the only waiter. The callback can
 /// signal the process group or job but must never wait on the child.
-pub fn abort_pty_startup(
+/// Pass all surviving terminal handles so their lifetime follows the OS.
+pub fn abort_pty_startup<H>(
     child: &mut dyn Child,
     grace: Duration,
+    handles: H,
     terminate_tree: impl FnOnce(),
 ) -> Option<portable_pty::ExitStatus> {
     let start = std::time::Instant::now();
-    let mut terminate = Some(terminate_tree);
+    // Closing ConPTY before terminating the child can block on its output.
+    #[cfg(windows)]
+    let _keep_alive = handles;
+    let mut terminate = Some(|| {
+        terminate_tree();
+        // On macOS an unread prompt can hold a killed process in exit
+        // until the last master descriptor closes.
+        #[cfg(unix)]
+        drop(handles);
+    });
     while start.elapsed() < grace {
         match child.try_wait() {
             Ok(Some(status)) => return Some(status),
@@ -1198,19 +1209,24 @@ impl TreeGuard {
 
     /// Before the waiter exists, the caller still owns the child handle.
     /// Finish cleanup synchronously so dropping a future cannot skip reaping.
-    fn setup<T>(
+    fn setup<H, T>(
         &mut self,
         child: &mut dyn Child,
-        start: impl FnOnce() -> Result<T, ToolError>,
-    ) -> Result<T, ToolError> {
-        start().inspect_err(|_| {
-            self.disarm();
-            let _ = abort_pty_startup(child, REAP_GRACE, || {
-                if let Some(tree) = &self.tree {
-                    tree.kill();
-                }
-            });
-        })
+        handles: H,
+        start: impl FnOnce(&H) -> Result<T, ToolError>,
+    ) -> Result<(H, T), ToolError> {
+        match start(&handles) {
+            Ok(value) => Ok((handles, value)),
+            Err(error) => {
+                self.disarm();
+                let _ = abort_pty_startup(child, REAP_GRACE, handles, || {
+                    if let Some(tree) = &self.tree {
+                        tree.kill();
+                    }
+                });
+                Err(error)
+            }
+        }
     }
 
     /// Signal the whole process tree and keep the guard armed until the child
@@ -1321,9 +1337,15 @@ mod allocation_tests {
     fn failed_reader_setup_reaps_with_or_without_tree_and_never_signals_after_exit() {
         for with_tree in [true, false] {
             #[cfg(unix)]
+            let directory = tempfile::tempdir().unwrap();
+            #[cfg(unix)]
             let mut command = {
                 let mut shell = CommandBuilder::new("/bin/sh");
-                shell.args(["-c", "trap '' HUP; read line"]);
+                shell.cwd(directory.path());
+                shell.args([
+                    "-c",
+                    r#"trap '' HUP; printf 'prompt> '; printf '%s' "$$" > ready; read line"#,
+                ]);
                 shell
             };
             #[cfg(windows)]
@@ -1350,16 +1372,28 @@ mod allocation_tests {
                 writer.flush().unwrap();
                 writer
             };
+            #[cfg(unix)]
+            {
+                let marker = directory.path().join("ready");
+                let pid = child.process_id().unwrap().to_string();
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while std::fs::read_to_string(&marker).as_deref().ok() != Some(pid.as_str()) {
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
             assert!(child.try_wait().unwrap().is_none());
-            let result = guard.setup::<()>(child.as_mut(), || {
+            let started = std::time::Instant::now();
+            let result = guard.setup::<_, ()>(child.as_mut(), pair.master, |_| {
                 Err(ToolError::Io("reader unavailable".into()))
             });
+            assert!(started.elapsed() < REAP_GRACE);
             assert!(
                 matches!(result, Err(ToolError::Io(message)) if message == "reader unavailable")
             );
             assert!(!guard.armed);
             assert!(child.try_wait().unwrap().is_some());
-            let status = abort_pty_startup(child.as_mut(), REAP_GRACE, || {
+            let status = abort_pty_startup(child.as_mut(), REAP_GRACE, (), || {
                 panic!("re-signalled a reaped child")
             });
             assert!(status.is_some());

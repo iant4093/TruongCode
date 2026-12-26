@@ -2854,6 +2854,41 @@ fn provider_status_and_app_view_preferences_require_separate_trusted_opt_ins() {
 }
 
 #[test]
+fn responses_websocket_requires_a_trusted_boolean_and_respects_project_vetoes() {
+    assert!(!Config::default().openai_responses_websocket);
+    for (global, project, expected) in [
+        ("", "", false),
+        ("", "true", false),
+        ("false", "true", false),
+        ("'true'", "true", false),
+        ("1", "", false),
+        ("true", "", true),
+        ("true", "true", true),
+        ("true", "false", false),
+        ("true", "'true'", false),
+        ("true", "{ enabled = true }", false),
+    ] {
+        let f = Fixture::new();
+        let line = |value: &str| format!("openai_responses_websocket = {value}\n");
+        if !global.is_empty() {
+            f.write_global(&line(global));
+        }
+        if !project.is_empty() {
+            f.write_project(&line(project));
+        }
+        let config = load_config(&f.paths).unwrap();
+        assert_eq!(
+            config.openai_responses_websocket, expected,
+            "{global} / {project}"
+        );
+        assert!(!config.openai_decisions && !config.anthropic_thinking_titles);
+    }
+    let f = Fixture::new();
+    f.write_global("openai_decisions = true\nanthropic_thinking_titles = true\n");
+    assert!(!load_config(&f.paths).unwrap().openai_responses_websocket);
+}
+
+#[test]
 fn decisions_require_global_opt_in_and_allow_project_veto_only() {
     for (global, project, enabled) in [
         ("", "", false),

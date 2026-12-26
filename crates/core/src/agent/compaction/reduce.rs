@@ -12,11 +12,61 @@ const CLIPPED: &str = "\n[Tool output shortened for this summary.]\n";
 pub(super) const NOTICE: &str =
     "The provider rejected the full summary request. Some older context or tool output was shortened. The original conversation is still saved.";
 
+pub(super) const RESERVED: &str =
+    "Some tool output was shortened to leave room for the summary. The original conversation is still saved.";
+
+/// Match the budget estimator's four UTF-16 units per token. Work through
+/// observations oldest first, keeping the beginning and tail of each. Never
+/// crop the task, a tool argument, a signed part or a complete exchange.
+fn trim_observations(rows: &mut [Message], excess: u64) -> bool {
+    const MIN_SIDE: usize = 512;
+    let mut needed = usize::try_from(excess)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(4);
+    let mut changed = false;
+    for part in rows.iter_mut().flat_map(|row| &mut row.parts) {
+        if needed == 0 {
+            break;
+        }
+        let MessagePart::ToolResult {
+            output, truncated, ..
+        } = part
+        else {
+            continue;
+        };
+        let total = output.encode_utf16().count();
+        if total <= MIN_SIDE * 2 + CLIPPED.len() + 4 {
+            continue;
+        }
+        let side =
+            (total.saturating_sub(needed.saturating_add(CLIPPED.len() + 4)) / 2).max(MIN_SIDE);
+        let edge = |chars: &mut dyn Iterator<Item = char>| {
+            let (mut units, mut bytes) = (0, 0);
+            for c in chars {
+                if units + c.len_utf16() > side {
+                    break;
+                }
+                units += c.len_utf16();
+                bytes += c.len_utf8();
+            }
+            bytes
+        };
+        let start = edge(&mut output.chars());
+        let end = output.len() - edge(&mut output.chars().rev());
+        output.replace_range(start..end, CLIPPED);
+        *truncated = true;
+        needed = needed.saturating_sub(total - 2 * side - CLIPPED.len() - 4);
+        changed = true;
+    }
+    changed
+}
+
 /// Keep the real history as the source for every attempt. The normal path
 /// allocates only the same single sanitized projection as before.
 pub(super) struct Reductions<'a> {
     view: &'a [Message],
     level: usize,
+    reserved: u64,
     original: u64,
     last: u64,
 }
@@ -26,6 +76,7 @@ impl<'a> Reductions<'a> {
         Self {
             view,
             level: 0,
+            reserved: 0,
             original: 0,
             last: 0,
         }
@@ -33,6 +84,30 @@ impl<'a> Reductions<'a> {
 
     pub(super) fn reduced(&self) -> bool {
         self.level > 0
+    }
+
+    /// At most one local adjustment before the very first request. Preserve
+    /// that projection as the starting point for any actual HTTP rejection.
+    pub(super) fn reserve(&mut self, excess: u64) -> Option<Vec<Message>> {
+        if excess == 0 || self.reserved != 0 || self.reduced() {
+            return None;
+        }
+        let mut rows = summary_messages(self.view);
+        if !trim_observations(&mut rows, excess) {
+            return None;
+        }
+        self.reserved = excess;
+        Some(rows)
+    }
+
+    pub(super) fn notice(&self) -> Option<&'static str> {
+        if self.reduced() {
+            Some(NOTICE)
+        } else if self.reserved != 0 {
+            Some(RESERVED)
+        } else {
+            None
+        }
     }
 
     pub(super) fn next(&mut self, error: &ProviderError) -> Option<Vec<Message>> {
@@ -53,6 +128,9 @@ impl<'a> Reductions<'a> {
         }
         // Work on the same text-only view, never on raw media or references.
         let mut rows = summary_messages(self.view);
+        if self.reserved != 0 {
+            trim_observations(&mut rows, self.reserved);
+        }
         if self.level == 0 {
             self.original = budget::messages(&rows);
             self.last = self.original;

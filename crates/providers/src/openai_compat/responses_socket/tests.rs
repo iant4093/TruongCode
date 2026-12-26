@@ -1,0 +1,352 @@
+use super::super::{OpenAiCompatConfig, ProviderTimeouts};
+use super::*;
+use opencode_core::{Message as Row, Role};
+use serde_json::json;
+use std::time::Duration;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    time::timeout,
+};
+use tokio_tungstenite::{
+    accept_hdr_async,
+    tungstenite::handshake::server::{Request, Response},
+    WebSocketStream,
+};
+
+const LIMIT: Duration = Duration::from_secs(6);
+const TOKEN: &str = "local-test-only";
+
+fn client() -> OpenAiCompatProvider {
+    OpenAiCompatProvider::with_responses_transport(
+        OpenAiCompatConfig {
+            base_url: ENDPOINT.into(),
+            api_key: TOKEN.into(),
+        },
+        vec![],
+        true,
+    )
+    .with_provider_id("openai")
+}
+
+fn request(id: Uuid, text: &str) -> CompletionRequest {
+    CompletionRequest {
+        model_id: "gpt-4.1".into(),
+        system_prompt: "trusted fixture".into(),
+        messages: vec![Row::text(id, Role::User, text, 1)],
+        tools: vec![],
+        max_tokens: 400,
+        temperature: None,
+        reasoning_effort: None,
+        prompt_cache_breakpoints: vec![],
+    }
+}
+
+fn url(listener: &TcpListener) -> String {
+    format!("http://{}/v1/responses", listener.local_addr().unwrap())
+}
+
+async fn open(listener: &TcpListener) -> WebSocketStream<TcpStream> {
+    let (tcp, _) = timeout(LIMIT, listener.accept()).await.unwrap().unwrap();
+    accept_hdr_async(tcp, |req: &Request, response: Response| {
+        assert_eq!(req.uri().path(), "/v1/responses");
+        assert_eq!(req.headers()["authorization"], format!("Bearer {TOKEN}"));
+        Ok(response)
+    })
+    .await
+    .unwrap()
+}
+
+async fn incoming(socket: &mut WebSocketStream<TcpStream>) -> Value {
+    let message = timeout(LIMIT, async {
+        loop {
+            let msg = socket.next().await.unwrap().unwrap();
+            if !msg.is_pong() {
+                break msg;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let raw = message.to_text().unwrap();
+    let body: Value = serde_json::from_str(raw).unwrap();
+    assert_eq!(body["type"], "response.create");
+    assert_eq!(body["store"], false);
+    assert!(body.get("stream").is_none() && body.get("background").is_none());
+    assert!(body.get("previous_response_id").is_none());
+    assert!(Uuid::parse_str(body["stream_id"].as_str().unwrap()).is_ok());
+    assert!(!raw.contains(TOKEN));
+    body
+}
+
+async fn send(socket: &mut WebSocketStream<TcpStream>, mut event: Value, stream: &Value) {
+    event["stream_id"] = stream.clone();
+    socket
+        .send(Message::Text(event.to_string().into()))
+        .await
+        .unwrap();
+}
+
+async fn begin(
+    provider: &OpenAiCompatProvider,
+    url: &str,
+    request: CompletionRequest,
+) -> ProviderStream {
+    let (endpoint, protocol, body) = provider.prepare(&request, false).unwrap();
+    let key = eligible("openai", &endpoint, &request, &body).unwrap();
+    let pool = provider.socket.as_ref().unwrap();
+    let connection = timeout(LIMIT, pool.acquire(key, url, TOKEN, provider.timeouts))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    connection.start(provider, protocol, body).await.unwrap()
+}
+
+#[test]
+fn websocket_requires_direct_endpoint_stateless_session_and_explicit_opt_in() {
+    let id = Uuid::new_v4();
+    let mut req = request(id, "one");
+    let provider = client();
+    let (url, _, body) = provider.prepare(&req, false).unwrap();
+    assert!(OpenAiCompatProvider::new(provider.config.clone())
+        .socket
+        .is_none());
+    let custom = OpenAiCompatConfig {
+        base_url: format!("{url}/gateway"),
+        api_key: "".into(),
+    };
+    assert!(
+        OpenAiCompatProvider::with_responses_transport(custom, vec![], true)
+            .socket
+            .is_none()
+    );
+    assert!(eligible("openai", &url, &req, &body).is_some());
+    assert!(eligible("gateway", &url, &req, &body).is_none());
+    assert!(eligible("openai", &format!("{url}?api-version=any"), &req, &body).is_none());
+    for key in [
+        "store",
+        "conversation",
+        "previous_response_id",
+        "background",
+        "model",
+        "input",
+    ] {
+        let mut unsafe_body = body.clone();
+        unsafe_body[key] = json!(true);
+        assert!(eligible("openai", &url, &req, &unsafe_body).is_none());
+    }
+    req.messages
+        .push(Row::text(Uuid::new_v4(), Role::Assistant, "another", 1));
+    assert!(eligible("openai", &url, &req, &body).is_none());
+    assert!(eligible("openai", &url, &request(Uuid::nil(), "test"), &body).is_none());
+}
+
+#[tokio::test]
+async fn reuses_only_the_same_owner_after_success_with_distinct_stream_ids() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = url(&listener);
+    let worker = tokio::spawn(async move {
+        let mut previous = Value::Null;
+        for prompts in [vec!["one", "two"], vec!["foreign"]] {
+            let mut socket = open(&listener).await;
+            for prompt in prompts {
+                let body = incoming(&mut socket).await;
+                let lane = &body["stream_id"];
+                assert_ne!(&previous, lane);
+                previous = lane.clone();
+                assert!(body["input"].to_string().contains(prompt));
+                socket.send(Message::Ping(vec![1, 2].into())).await.unwrap();
+                send(
+                    &mut socket,
+                    json!({"type":"response.created","response":{"id":"resp"}}),
+                    lane,
+                )
+                .await;
+                send(&mut socket,json!({"type":"response.output_text.delta","output_index":0,"item_id":"m","delta":"he"}),lane).await;
+                send(&mut socket,json!({"type":"response.completed","response":{"id":"resp","status":"completed","usage":{"input_tokens":14,"output_tokens":5},"output":[{"type":"message","id":"m","content":[{"type":"output_text","text":"hello"}]}]}}),lane).await;
+            }
+        }
+    });
+    let client = client();
+    let id = Uuid::new_v4();
+    for (owner, prompt) in [(id, "one"), (id, "two"), (Uuid::new_v4(), "foreign")] {
+        let stream = begin(&client, &endpoint, request(owner, prompt)).await;
+        let chunks: Vec<_> = timeout(LIMIT, stream.collect()).await.unwrap();
+        let text: String = chunks
+            .iter()
+            .filter_map(|c| match c.as_ref().unwrap() {
+                StreamChunk::TextDelta(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "hello");
+        assert!(chunks.iter().any(|item|matches!(item,Ok(StreamChunk::Usage(usage)) if usage.input_tokens==14 && usage.output_tokens==5)));
+        assert!(
+            matches!(chunks.last(),Some(Ok(StreamChunk::Done{stop_reason}))if stop_reason=="stop")
+        );
+    }
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_or_interleaved_responses_never_replay_a_tool_or_expose_a_different_lane() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = url(&listener);
+    let worker = tokio::spawn(async move {
+        for case in 0..4 {
+            let mut socket = open(&listener).await;
+            let body = incoming(&mut socket).await;
+            let lane = &body["stream_id"];
+            send(&mut socket,json!({"type":"response.output_item.added","output_index":0,
+                "item":{"type":"function_call","id":"a","name":"read","call_id":"inv","arguments":""}}),lane).await;
+            match case{
+                0=>send(&mut socket,json!({"type":"response.failed","response":{"error":{"message":"private-token"},"usage":{"input_tokens":9,"output_tokens":3}}}),lane).await,
+                1=>send(&mut socket,json!({"type":"response.output_text.delta","delta":"private-token","output_index":1}),&json!("foreign")).await,
+                2=>socket.send(Message::Text("not-json-private-token".into())).await.unwrap(),
+                _=>socket.close(None).await.unwrap()
+            }
+        }
+    });
+    let provider = client();
+    let id = Uuid::new_v4();
+    for case in 0..4 {
+        let stream = begin(&provider, &endpoint, request(id, "one sensitive call")).await;
+        let chunks: Vec<_> = timeout(LIMIT, stream.collect()).await.unwrap();
+        assert!(matches!(
+            chunks.last(),
+            Some(Err(ProviderError::Stream { .. }))
+        ));
+        assert!(!format!("{chunks:?}").contains("private-token"));
+        assert_eq!(chunks.len(), 1 + usize::from(case == 0));
+        if case == 0 {
+            assert!(
+                matches!(&chunks[0],Ok(StreamChunk::Usage(usage))if usage.input_tokens==9 && usage.output_tokens==3)
+            );
+        }
+    }
+    timeout(LIMIT, worker).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn capability_fallback_is_pre_delivery_only_and_rejects_redirects_and_auth_errors() {
+    for status in [307, 401, 403, 429, 426, 404, 101] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = url(&listener);
+        let worker = tokio::spawn(async move {
+            let (mut read, _) = listener.accept().await.unwrap();
+            let mut bytes = vec![0u8; 4096];
+            let mut n = 0;
+            while !bytes[..n].ends_with(b"\r\n\r\n") {
+                let got = read.read(&mut bytes[n..]).await.unwrap();
+                assert!(got > 0);
+                n += got;
+            }
+            let request = std::str::from_utf8(&bytes[..n]).unwrap();
+            assert!(request.starts_with("GET /v1/responses HTTP/1.1"));
+            assert!(!request.contains("secret input"));
+            read.write_all(format!("HTTP/1.1 {status} Refused\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: wrong\r\nLocation: /elsewhere\r\nContent-Length: 0\r\n\r\n").as_bytes()).await.unwrap();
+        });
+        let provider = client();
+        let pool = provider.socket.as_ref().unwrap();
+        let key = || Key {
+            session: Uuid::new_v4(),
+            model: "gpt-4.1".into(),
+        };
+        let answer = pool
+            .acquire(key(), &endpoint, TOKEN, ProviderTimeouts::default())
+            .await;
+        if matches!(status, 307 | 401 | 403 | 429) {
+            assert!(matches!(answer,Err(ProviderError::Http{status:actual,..})if actual==status));
+        } else {
+            assert!(matches!(answer, Ok(None)));
+            assert!(matches!(
+                pool.acquire(key(), &endpoint, TOKEN, ProviderTimeouts::default())
+                    .await,
+                Ok(None)
+            ));
+        }
+        worker.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn idle_and_abandoned_requests_release_capacity_even_with_transport_only_progress() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = url(&listener);
+    let worker = tokio::spawn(async move {
+        for _ in 0..6 {
+            let mut socket = open(&listener).await;
+            let _ = incoming(&mut socket).await;
+            let _ = socket.send(Message::Ping(vec![9].into())).await;
+            timeout(LIMIT, async {
+                while let Some(Ok(msg)) = socket.next().await {
+                    assert!(msg.is_pong() || msg.is_close());
+                }
+            })
+            .await
+            .unwrap();
+        }
+    });
+    let mut provider = client();
+    provider.timeouts.stream_idle = Duration::from_millis(150);
+    for i in 0..6 {
+        let mut stream = begin(&provider, &endpoint, request(Uuid::new_v4(), "hello")).await;
+        if i == 0 {
+            assert!(
+                matches!(stream.next().await,Some(Err(ProviderError::Stream{message})) if message.contains("Timed out"))
+            );
+            assert!(stream.next().await.is_none());
+        }
+        drop(stream);
+    }
+    timeout(LIMIT, worker).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn saturated_pool_never_queues_behind_an_unfinished_turn_or_shares_a_live_socket() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = url(&listener);
+    let worker = tokio::spawn(async move {
+        let mut sessions = Vec::new();
+        for _ in 0..4 {
+            let mut socket = open(&listener).await;
+            let _ = incoming(&mut socket).await;
+            sessions.push(socket);
+        }
+        sessions
+    });
+    let provider = client();
+    let owner = Uuid::new_v4();
+    let mut active = Vec::new();
+    for _ in 0..4 {
+        active.push(begin(&provider, &endpoint, request(owner, "busy")).await);
+    }
+    let sockets = timeout(LIMIT, worker).await.unwrap().unwrap();
+    let pool = provider.socket.as_ref().unwrap();
+    let key = Key {
+        session: owner,
+        model: "gpt-4.1".into(),
+    };
+    assert!(timeout(
+        LIMIT,
+        pool.acquire(key, &endpoint, TOKEN, provider.timeouts)
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .is_none());
+    drop(active);
+    for mut socket in sockets {
+        assert!(!matches!(
+            timeout(LIMIT, socket.next()).await.unwrap(),
+            Some(Ok(Message::Text(_)))
+        ));
+    }
+}
+
+#[test]
+fn serialized_size_includes_escaping_and_envelope_before_connection() {
+    assert!(fits(&json!({"input":"one"})));
+    assert!(!fits(&Value::String("\n".repeat(MAX_EVENT / 2))));
+}

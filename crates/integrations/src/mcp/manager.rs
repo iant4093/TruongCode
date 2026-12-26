@@ -26,7 +26,7 @@ use super::resources::{
 };
 use super::stdio::StdioTransport;
 use super::tool::McpTool;
-use super::transport::RpcTransport;
+use super::transport::{NotificationHandler, RpcTransport};
 use super::{
     sanitize_server_name, McpError, McpServerConfig, McpTransport, DEFAULT_STARTUP_TIMEOUT,
 };
@@ -1399,13 +1399,14 @@ impl McpManager {
             loop {
                 // A legacy stdio process may have exited on the unknown probe.
                 // A new attempt must not reuse a session ID or old notifications.
-                let transport = self.create_transport(config, name)?;
+                // Register before any transport can read from its peer. A stdio
+                // server can announce changes even before it sees initialize.
                 let (tx, rx) = mpsc::channel(1);
                 let pending = Arc::new(StdMutex::new(DirtyCatalog::default()));
                 let changes = Arc::clone(&pending);
                 let progress = Arc::new(super::progress::Registry::default());
                 let reports = progress.clone();
-                transport.set_notification_handler(Some(Arc::new(move |notification| {
+                let handler: NotificationHandler = Arc::new(move |notification| {
                     if let McpNotification::Progress(sample) = notification {
                         reports.observe(sample);
                         return;
@@ -1418,7 +1419,8 @@ impl McpManager {
                     // A queued wake-up already covers all pending flags. Do
                     // not enqueue a second copy of every burst notification.
                     let _ = tx.try_send(());
-                })));
+                });
+                let transport = self.create_transport(config, name, handler)?;
                 let client = Arc::new(McpClient::new(
                     name.to_owned(),
                     transport,
@@ -1654,17 +1656,18 @@ impl McpManager {
         &self,
         config: &McpServerConfig,
         name: &str,
+        handler: NotificationHandler,
     ) -> Result<Arc<dyn RpcTransport>, McpError> {
         match config.transport {
             McpTransport::Stdio => {
                 let transport: Arc<dyn RpcTransport> =
-                    Arc::new(StdioTransport::spawn(name, config)?);
+                    Arc::new(StdioTransport::spawn(name, config, handler)?);
                 Ok(transport)
             }
             McpTransport::StreamableHttp => {
                 // Validate URL/headers first so pre-T67 error messages are
                 // unchanged; then attach the OAuth token provider when enabled.
-                let transport = HttpTransport::new(name, config, None)?
+                let transport = HttpTransport::new(name, config, handler)?
                     .with_app_views(self.inner.app_views.is_some());
                 let Some(oauth) = self.http_oauth(config, name)? else {
                     return Ok(Arc::new(transport));
@@ -2113,6 +2116,9 @@ impl McpManager {
     }
 
     async fn refresh_tools(&self, server: &str, target: &RefreshTarget) {
+        if !target.capabilities.tools {
+            return;
+        }
         let timeout = self.catalog_timeout(&target.client);
         let descriptors = match call_with_timeout(
             timeout,

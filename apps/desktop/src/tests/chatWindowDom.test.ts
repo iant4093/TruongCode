@@ -45,6 +45,33 @@ const mount = async () => {
 };
 const retry = () => act(async () => button('Retry connection').click());
 
+it('zooms only the local chat content with no additional capability or stored preference', async () => {
+  vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+  host.subscribe.mockResolvedValueOnce({ ...data, send_token: SESSION_ID_2 });
+  await mount();
+  const wheel = (selector: string) => act(async () => {
+    const event = new WheelEvent('wheel', {
+      bubbles: true, cancelable: true, ctrlKey: true, deltaY: 1, deltaMode: 1,
+    });
+    one(selector).dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+  });
+  const count = host.invoke.mock.calls.length;
+  await wheel('.chat-window-log');
+  const log = one('.chat-window-log');
+  expect(log.parentElement).toBe(one('main.chat-window'));
+  for (const area of ['.chat-window-log', '.chat-window-prompt', '.chat-window-tools']) {
+    expect(one(area).style.zoom).toBe('0.9');
+  }
+  expect(one('.display-titlebar').style.zoom).toBeFalsy();
+  expect(one('main.chat-window').style.zoom).toBeFalsy();
+  await key('=', { metaKey: true, code: 'Equal' });
+  expect(log.style.zoom).toBe('1');
+  await wheel('.display-titlebar');
+  expect(log.style.zoom).toBe('1');
+  expect(host.invoke.mock.calls).toHaveLength(count);
+});
+
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);

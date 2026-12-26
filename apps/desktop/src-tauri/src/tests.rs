@@ -12972,7 +12972,7 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
     let overview = invoke_ipc(&webview, "get_settings_overview", json!({}))
         .expect("get_settings_overview IPC ok");
     let object = overview.as_object().expect("overview object");
-    assert_eq!(object.len(), 44, "exact overview keys: {object:?}");
+    assert_eq!(object.len(), 46, "exact overview keys: {object:?}");
     assert_eq!(overview["mcp_timeout_defaults"], json!({}));
     assert_eq!(
         overview["lsp_navigation"],
@@ -13023,6 +13023,8 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
     );
     assert_eq!(overview["anthropic_thinking_titles"], false);
     assert_eq!(overview["thinking_titles_blocked"], false);
+    assert_eq!(overview["openai_responses_websocket"], false);
+    assert_eq!(overview["openai_responses_websocket_blocked"], false);
     assert_eq!(overview["mcp_app_views"], false);
     assert_eq!(overview["mcp_app_views_blocked"], false);
     assert_eq!(overview["local_artifacts"], false);

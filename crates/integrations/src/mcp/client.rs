@@ -174,12 +174,8 @@ impl McpClient {
                         .get("extensions")
                         .and_then(|v| v.get(modern::EVENTS))
                         .is_some_and(Value::is_object),
-                prompts: capabilities
-                    .get("prompts")
-                    .is_some_and(|value| !value.is_null()),
-                resources: capabilities
-                    .get("resources")
-                    .is_some_and(|value| !value.is_null()),
+                prompts: capabilities.get("prompts").is_some_and(Value::is_object),
+                resources: capabilities.get("resources").is_some_and(Value::is_object),
             },
             None => ServerCapabilities {
                 tools: true,

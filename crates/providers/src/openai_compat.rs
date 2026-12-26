@@ -22,6 +22,7 @@ mod openrouter;
 mod recording;
 mod responses_patch;
 mod responses_request;
+mod responses_socket;
 mod responses_stream;
 mod routes;
 #[cfg(test)]
@@ -229,6 +230,7 @@ impl Default for RetryPolicy {
 
 /// Streaming client for OpenAI-compatible Chat Completions APIs.
 pub struct OpenAiCompatProvider {
+    socket: Option<responses_socket::Pool>,
     client: Result<reqwest::Client, ProviderError>,
     timeouts: ProviderTimeouts,
     config: OpenAiCompatConfig,
@@ -247,7 +249,26 @@ impl OpenAiCompatProvider {
     /// Use host-provided extra certificate roots alongside platform trust.
     /// Only the embedding application may choose them.
     pub fn with_tls_roots(config: OpenAiCompatConfig, roots: Vec<reqwest::Certificate>) -> Self {
+        Self::with_responses_transport(config, roots, false)
+    }
+
+    /// Enable connection reuse only for the native OpenAI Responses route.
+    /// Custom gateways and other compatible providers always retain HTTP.
+    pub fn with_responses_transport(
+        config: OpenAiCompatConfig,
+        roots: Vec<reqwest::Certificate>,
+        websocket: bool,
+    ) -> Self {
+        let socket =
+            if websocket && config.base_url.trim_end_matches('/') == responses_socket::ENDPOINT {
+                crate::timeout::upgrade_client(roots.clone())
+                    .ok()
+                    .map(responses_socket::Pool::new)
+            } else {
+                None
+            };
         Self {
+            socket,
             client: http_client(roots),
             timeouts: ProviderTimeouts::default(),
             config,
@@ -732,6 +753,19 @@ impl OpenAiCompatProvider {
             body["model"] = Value::String(wire.clone());
         }
         let client = self.client.as_ref().map_err(Clone::clone)?;
+        if let Some(pool) = &self.socket {
+            if let Some(key) = responses_socket::eligible(&self.provider_id, &url, &request, &body)
+            {
+                if let Some(connection) = pool
+                    .acquire(key, &url, &self.config.api_key, self.timeouts)
+                    .await?
+                {
+                    // This consumes the exclusive lease. No fallback or
+                    // automatic retransmission once writing can begin.
+                    return connection.start(self, protocol, body).await;
+                }
+            }
+        }
         let media = Media::in_request(&request);
         let may_parse_pdf = media.may_parse_pdf(&self.provider_id, &url);
         let private = protocol
@@ -1777,29 +1811,33 @@ impl ResponseState {
                 return;
             }
         };
+        self.decoded_event(event_name, &value);
+    }
+
+    fn decoded_event(&mut self, event_name: &str, value: &Value) {
         if let Some(decoder) = &mut self.responses {
             if decoder.patches_enabled()
                 && event_name.starts_with("response.")
                 && value["type"] != event_name
             {
                 self.queue
-                    .extend(decoder.error_usage(&value).into_iter().map(Ok));
+                    .extend(decoder.error_usage(value).into_iter().map(Ok));
                 self.fail_stream("Conflicting Responses stream event types.".into());
                 return;
             }
-            match decoder.event(&value) {
+            match decoder.event(value) {
                 Ok(chunks) => {
                     self.terminal = matches!(chunks.last(), Some(StreamChunk::Done { .. }));
                     self.queue.extend(chunks.into_iter().map(Ok));
                 }
                 Err(message) => {
                     self.queue
-                        .extend(decoder.error_usage(&value).into_iter().map(Ok));
+                        .extend(decoder.error_usage(value).into_iter().map(Ok));
                     self.fail_stream(redact_secret(&bounded_excerpt(&message), &self.api_key))
                 }
             }
         } else {
-            self.handle_json(&value);
+            self.handle_json(value);
         }
     }
 

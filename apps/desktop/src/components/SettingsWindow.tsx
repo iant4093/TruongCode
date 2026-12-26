@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ArrowUpRight, LayoutPanelLeft, MessagesSquare, Palette } from 'lucide-react';
 import { settingsWindowAction, settingsWindowControl, subscribeSettingsWindow } from '../contract';
 import { applyPreferencesToDocument } from '../lib/preferences';
+import { nextInterfaceZoom, useWheelZoom } from '../lib/wheelZoom';
 import { SETTINGS_TABS, type SettingsTabId } from '../lib/settings';
 import {
   matchesDisplay, validDisplayPatch, validDisplayUpdate,
@@ -87,6 +88,14 @@ export function SettingsWindow() {
   const [saving, setSaving] = useState(false);
   const pending = useRef<Change | null>(null);
   const buttons = useRef<(HTMLButtonElement | null)[]>([]);
+
+  useWheelZoom(direction => {
+    if (!prefs || error) return;
+    const request = pending.current;
+    const current = request?.queued?.zoom ?? request?.patch.zoom ?? prefs.zoom;
+    const zoom = nextInterfaceZoom(current, direction);
+    if (zoom !== current) change({ zoom });
+  }, { enabled: !!prefs && !error, keyboard: true });
 
   function openInWorkbench() {
     void settingsWindowAction({ type: 'open', tab: destination }).catch(() => setError(disconnected));

@@ -560,6 +560,81 @@ async fn chat_only_compaction_never_restores_tool_roles_or_private_replay_on_ret
 }
 
 #[tokio::test]
+async fn small_trigger_buffer_never_starves_a_summary_or_mutates_the_saved_tool_transcript() {
+    use opencode_core::agent::{CompactionBuffer, CompactionRoute};
+    for (tools, large, refuse) in [
+        (true, false, false),
+        (true, true, false),
+        (false, true, false),
+        (true, true, true),
+    ] {
+        let id = Uuid::new_v4();
+        let provider = Arc::new(Adapter::default());
+        let store = Arc::new(Store::default());
+        let mut original = oversized_tool(&store, id);
+        if large {
+            let MessagePart::ToolResult { output, .. } = &mut original[2].parts[0] else {
+                panic!("expected tool row")
+            };
+            *output = format!("START{}END", "edge🦀".repeat(65_000));
+            store.save_message(&original[2]).unwrap();
+        }
+        if refuse {
+            *provider.requests_to_reject.lock().unwrap() = vec![oversize()];
+        }
+        let settings = config(id, &provider, &store);
+        let mut model = settings.model.clone();
+        model.id = "summary".into();
+        model.context_window = 100_000;
+        model.max_output = 32_000;
+        model.supports_tools = Some(tools);
+        let agent = AgentRunner::new_with_compaction(
+            settings,
+            CompactionOptions {
+                buffer: Some(CompactionBuffer::Tokens(2_000)),
+                route: CompactionRoute::Custom {
+                    provider: provider.clone(),
+                    model: Arc::new(model),
+                },
+                ..Default::default()
+            },
+        );
+        let result = agent.compact_now().await.unwrap().unwrap();
+        let calls = provider.main.lock().unwrap();
+        assert_eq!(calls.len(), 1 + usize::from(refuse));
+        for request in calls.iter() {
+            assert!(
+                (16_000..=32_000).contains(&request.max_tokens),
+                "only {} tokens for a summary",
+                request.max_tokens
+            );
+            assert_eq!(request.messages[0], original[0]);
+            let wire = serde_json::to_string(&request.messages).unwrap();
+            assert!(wire.contains("START") && wire.contains("END") && wire.contains("demo.rs"));
+            assert_eq!(wire.contains("shortened for this summary"), large);
+            if tools {
+                assert_eq!(request.messages[1], original[1]);
+                assert_eq!(request.messages[2].parts[1], original[2].parts[1]);
+            } else {
+                assert!(!wire.contains("keep signature"));
+                assert!(!request.messages.iter().any(|r| r.role == Role::Tool));
+            }
+        }
+        if refuse {
+            assert!(
+                serde_json::to_vec(&calls[1].messages).unwrap().len()
+                    < serde_json::to_vec(&calls[0].messages).unwrap().len()
+            );
+        }
+        assert_eq!(result.summary.contains("shortened"), large);
+        assert_eq!(result.summary.contains("rejected"), refuse);
+        assert!(result.summary.ends_with("answer"));
+        let saved = store.load_messages(id).unwrap();
+        assert_eq!(saved[..original.len()], original);
+    }
+}
+
+#[tokio::test]
 async fn custom_text_summary_recovers_with_whole_exchanges_and_keeps_a_verbatim_final_request() {
     use opencode_core::agent::CompactionRoute;
     let id = Uuid::new_v4();

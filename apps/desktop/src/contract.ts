@@ -2107,6 +2107,14 @@ export function searchSessionTranscripts(
   });
 }
 
+/** Inclusive UTC days for title creation or the individual matching message.
+ * Ordering applies within each pinned and unpinned group. */
+export interface SessionSearchCriteria {
+  since: string | null;
+  until: string | null;
+  sort: 'relevance' | 'updated';
+}
+
 /** Overlay for a single view. All ID lists are unique and bounded. */
 export interface SessionSearchVisibility {
   hidden: string[];
@@ -2115,6 +2123,7 @@ export interface SessionSearchVisibility {
   omitted: string[];
   showArchived: boolean;
   showHidden: boolean;
+  criteria?: SessionSearchCriteria;
 }
 
 export interface VisibleSessionSearch {
@@ -2461,6 +2470,8 @@ export interface SettingsOverview {
   /** Explicit global preferences and the active project's restrictions. */
   anthropic_thinking_titles?: boolean;
   thinking_titles_blocked?: boolean;
+  openai_responses_websocket?: boolean;
+  openai_responses_websocket_blocked?: boolean;
   mcp_app_views?: boolean;
   mcp_app_views_blocked?: boolean;
   /** Global handoff opt-in and project veto. Both are absent on older hosts. */
@@ -3092,7 +3103,7 @@ export function setOpenaiDecisions(enabled: boolean): Promise<SettingsOverview> 
   return invoke<SettingsOverview>('set_openai_decisions', { enabled });
 }
 
-export type LocalFeature = 'anthropic_thinking_titles' | 'mcp_app_views';
+export type LocalFeature = 'anthropic_thinking_titles' | 'openai_responses_websocket' | 'mcp_app_views';
 
 export function setLspNavigation(workspacePath: string, enabled: boolean): Promise<SettingsOverview> {
   return invoke<SettingsOverview>('set_lsp_navigation', { workspacePath, enabled });

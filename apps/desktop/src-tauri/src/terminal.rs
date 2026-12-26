@@ -54,13 +54,9 @@
 //!   the PTY's supported range. Every fallible step returns a clean error
 //!   string — panicking unwraps/expects appear only in tests.
 
-#[cfg(unix)]
-use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
@@ -75,6 +71,8 @@ use uuid::Uuid;
 
 use crate::app::AppRuntime;
 
+#[cfg(unix)]
+mod descendants;
 mod links;
 pub use links::TerminalFileLink;
 
@@ -329,7 +327,23 @@ struct Session {
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     killer: Box<dyn ChildKiller + Send + Sync>,
     stop: Arc<AtomicBool>,
-    process_group: Option<ProcessGroup>,
+    process: ShellProcess,
+}
+
+#[derive(Clone)]
+struct ShellProcess {
+    group: Option<ProcessGroup>,
+    #[cfg(unix)]
+    state: Arc<Mutex<ExitState>>,
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct ExitState {
+    // A cloned Unix killer addresses a PID. Serialize it with try_wait so
+    // it can never run after the reader has released that PID to the OS.
+    finished: bool,
+    cleanup: Option<descendants::Cleanup>,
 }
 
 impl Shared {
@@ -338,6 +352,16 @@ impl Shared {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         }
+    }
+
+    /// Transfer terminal handles out of the registry before closing them.
+    fn take_session(&self, id: &str) -> Option<Session> {
+        let mut state = self.lock_state();
+        let index = state
+            .sessions
+            .iter()
+            .position(|session| session.info.id == id)?;
+        Some(state.sessions.remove(index))
     }
 
     fn reader_started(&self) {
@@ -541,7 +565,7 @@ impl TerminalManager {
         let writer = match master.take_writer() {
             Ok(writer) => writer,
             Err(error) => {
-                let _ = abort_spawned_child(&mut child, process_group);
+                let _ = abort_spawned_child(&mut child, process_group, master);
                 return Err(format!("failed to open the terminal input stream: {error}"));
             }
         };
@@ -551,7 +575,7 @@ impl TerminalManager {
         let writer = {
             let mut writer = writer;
             if let Err(error) = writer.write_all(b"\x1b[1;1R").and_then(|()| writer.flush()) {
-                let _ = abort_spawned_child(&mut child, process_group);
+                let _ = abort_spawned_child(&mut child, process_group, (writer, master));
                 return Err(format!("failed to initialize the terminal cursor: {error}"));
             }
             writer
@@ -560,7 +584,7 @@ impl TerminalManager {
         let reader = match make_reader(&master) {
             Ok(reader) => reader,
             Err(error) => {
-                let _ = abort_spawned_child(&mut child, process_group);
+                let _ = abort_spawned_child(&mut child, process_group, (writer, master));
                 return Err(format!(
                     "failed to open the terminal output stream: {error}"
                 ));
@@ -581,18 +605,23 @@ impl TerminalManager {
             }
             None => (None, None),
         };
-        state.sessions.push(Session {
+        let process = ShellProcess {
+            group: process_group,
+            #[cfg(unix)]
+            state: Arc::default(),
+        };
+        let session = Session {
             link_scope: None,
             pending,
             #[cfg(windows)]
             _job: job,
             info: info.clone(),
-            master: Arc::clone(&master),
+            master,
             writer: Arc::new(Mutex::new(writer)),
             killer,
             stop: Arc::clone(&stop),
-            process_group,
-        });
+            process: process.clone(),
+        };
         // Publish the reader count before close_all can remove this session.
         // Otherwise app exit can observe zero readers before the thread starts.
         self.shared.reader_started();
@@ -603,7 +632,7 @@ impl TerminalManager {
         let reader_directory = Arc::clone(&directory);
         // Keep registration locked until the worker owns the child. A failed
         // launch must never expose a stale shell ID or an unowned killer.
-        let spawn_result = start_reader(child, process_group, |receive| {
+        let spawn_result = start_reader(child, process_group, session, |receive| {
             thread::Builder::new()
                 .name(format!("tc-terminal-{id}"))
                 .spawn(move || {
@@ -618,8 +647,19 @@ impl TerminalManager {
                         drop(wait);
                         if matches!(result, Err(mpsc::RecvTimeoutError::Timeout)) {
                             reader_stop.store(true, Ordering::SeqCst);
-                            kill_group(process_group);
+                            #[cfg(unix)]
+                            let mut exit = process.state.lock().unwrap_or_else(|e| e.into_inner());
+                            #[cfg(unix)]
+                            if exit.cleanup.is_none() {
+                                exit.cleanup = process.group.and_then(descendants::Cleanup::hangup);
+                            }
+                            kill_group(process.group);
                             let _ = child.kill();
+                            #[cfg(unix)]
+                            {
+                                // portable-pty's kill may itself have reaped it.
+                                exit.finished = true;
+                            }
                         }
                     }
                     // Close removes a tab before the shell actually exits. Keep
@@ -630,26 +670,27 @@ impl TerminalManager {
                         reader,
                         child,
                         reader_stop,
-                        process_group,
+                        process,
                         reader_directory,
                     );
                 })
                 .map(drop)
         });
-        if let Err((error, status)) = spawn_result {
-            stop.store(true, Ordering::SeqCst);
-            let removed = state.sessions.pop();
-            drop(state);
-            drop(removed);
-            self.shared.reader_finished();
-            let warning = if status.is_none() {
-                "; shell exit unconfirmed"
-            } else {
-                ""
-            };
-            return Err(format!(
-                "failed to start the terminal reader: {error}{warning}"
-            ));
+        match spawn_result {
+            Ok(session) => state.sessions.push(session),
+            Err((error, status)) => {
+                stop.store(true, Ordering::SeqCst);
+                drop(state);
+                self.shared.reader_finished();
+                let warning = if status.is_none() {
+                    "; shell exit unconfirmed"
+                } else {
+                    ""
+                };
+                return Err(format!(
+                    "failed to start the terminal reader: {error}{warning}"
+                ));
+            }
         }
         drop(state);
         Ok(info)
@@ -721,16 +762,8 @@ impl TerminalManager {
     /// Close one terminal: hang up the shell, stop its reader and remove it.
     /// Returns `false` when the id is unknown (already exited or closed).
     pub fn close(&self, id: &str) -> bool {
-        let session = {
-            let mut state = self.shared.lock_state();
-            match state
-                .sessions
-                .iter()
-                .position(|session| session.info.id == id)
-            {
-                Some(index) => state.sessions.remove(index),
-                None => return false,
-            }
+        let Some(session) = self.shared.take_session(id) else {
+            return false;
         };
         terminate_session(session);
         true
@@ -1494,23 +1527,24 @@ type PtyChild = Box<dyn Child + Send + Sync>;
 
 /// Keep ownership in the launching thread until the reader has started.
 /// A failed `thread::spawn` drops the closure without running its cleanup.
-fn start_reader(
+fn start_reader<H>(
     child: PtyChild,
     process_group: Option<ProcessGroup>,
+    handles: H,
     spawn: impl FnOnce(mpsc::Receiver<PtyChild>) -> std::io::Result<()>,
-) -> Result<(), (std::io::Error, Option<portable_pty::ExitStatus>)> {
+) -> Result<H, (std::io::Error, Option<portable_pty::ExitStatus>)> {
     let (send, receive) = mpsc::sync_channel(1);
     let (error, mut child) = match spawn(receive) {
         Err(error) => (error, child),
         Ok(()) => match send.send(child) {
-            Ok(()) => return Ok(()),
+            Ok(()) => return Ok(handles),
             Err(error) => (
                 std::io::Error::other("reader stopped during startup"),
                 error.0,
             ),
         },
     };
-    let status = abort_spawned_child(&mut child, process_group);
+    let status = abort_spawned_child(&mut child, process_group, handles);
     Err((error, status))
 }
 
@@ -1518,13 +1552,66 @@ fn start_reader(
 mod reader_startup_tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn a_deferred_prompt_that_never_attaches_still_reports_its_shell_exit() {
+        struct Events(mpsc::Sender<TerminalExitEvent>);
+        impl TerminalEventSink for Events {
+            fn output(&self, _: &TerminalOutputEvent) {
+                panic!("unattached terminal output was published");
+            }
+            fn exit(&self, event: &TerminalExitEvent) {
+                self.0.send(event.clone()).unwrap();
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        let manager = TerminalManager::new(Arc::new(Events(tx)));
+        let directory = tempfile::tempdir().unwrap();
+        let launch = ShellLaunch::new(
+            "/bin/sh",
+            &[
+                "-c",
+                r#"trap '' HUP; printf 'prompt> '; printf '%s' "$$" > ready; read line"#,
+            ],
+            "sh",
+        );
+        let info = manager
+            .open_with_launch(
+                directory.path(),
+                80,
+                24,
+                launch,
+                Some(("test", Duration::from_secs(1))),
+            )
+            .unwrap();
+        let pid = manager.shared.lock_state().sessions[0]
+            .process
+            .group
+            .unwrap();
+        let event = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join("ready")).unwrap(),
+            pid.to_string()
+        );
+        assert_eq!(event.id, info.id);
+        assert!(event.signal.is_some(), "missing reaped status: {event:?}");
+        assert!(manager.wait_until_idle(Duration::from_secs(2)));
+        assert!(manager.list().is_empty());
+    }
+
     #[test]
     fn failed_reader_spawn_and_lost_handoff_reap_the_pty_child() {
         for started in [false, true] {
             #[cfg(unix)]
+            let directory = tempfile::tempdir().unwrap();
+            #[cfg(unix)]
             let mut command = {
                 let mut shell = CommandBuilder::new("/bin/sh");
-                shell.args(["-c", "trap '' HUP; read line"]);
+                shell.cwd(directory.path());
+                shell.args([
+                    "-c",
+                    r#"trap '' HUP; printf 'prompt> '; printf '%s' "$$" > ready; read line"#,
+                ]);
                 shell
             };
             #[cfg(windows)]
@@ -1545,17 +1632,30 @@ mod reader_startup_tests {
                 writer.flush().unwrap();
                 writer
             };
+            #[cfg(unix)]
+            {
+                let marker = directory.path().join("ready");
+                let pid = child.process_id().unwrap().to_string();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while std::fs::read_to_string(&marker).as_deref().ok() != Some(pid.as_str()) {
+                    assert!(Instant::now() < deadline);
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
             assert!(child.try_wait().unwrap().is_none());
             let group = process_group_of(child.process_id());
-            let (error, status) = start_reader(child, group, |receive| {
+            let before = Instant::now();
+            let Err((error, status)) = start_reader(child, group, pair.master, |receive| {
                 drop(receive);
                 if started {
                     Ok(())
                 } else {
                     Err(std::io::Error::other("spawn rejected"))
                 }
-            })
-            .unwrap_err();
+            }) else {
+                panic!("rejected worker was registered");
+            };
+            assert!(before.elapsed() < KILL_REAP_GRACE);
             assert_eq!(
                 error.to_string(),
                 if started {
@@ -1577,17 +1677,28 @@ fn run_reader(
     reader: Reader,
     mut child: Box<dyn Child + Send + Sync>,
     stop: Arc<AtomicBool>,
-    process_group: Option<ProcessGroup>,
+    process: ShellProcess,
     directory: Arc<PathBuf>,
 ) {
     #[cfg(unix)]
     let status = {
         drain_output(&shared, &id, reader, &stop);
-        let status = wait_for_child(&mut child, &stop, process_group);
-        shared
-            .lock_state()
-            .sessions
-            .retain(|session| session.info.id != id);
+        // A deferred launch can time out without an explicit close. Release
+        // its unread master before waiting for the shell to finish exiting.
+        if stop.load(Ordering::SeqCst) {
+            drop(shared.take_session(&id));
+        }
+        let status = wait_for_child(&mut child, &stop, &process);
+        let cleanup = process
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cleanup
+            .take();
+        if let Some(cleanup) = cleanup {
+            cleanup.finish();
+        }
+        drop(shared.take_session(&id));
         status
     };
     // ConPTY can keep the output pipe open after the shell exits. Wait on
@@ -1599,19 +1710,11 @@ fn run_reader(
             .name("tc-conpty-output".into())
             .spawn_scoped(scope, || drain_output(&shared, &id, reader, &stop));
         let status = if output.is_err() {
-            abort_spawned_child(&mut child, process_group)
+            abort_spawned_child(&mut child, process.group, ())
         } else {
             child.wait().ok()
         };
-        let finished = {
-            let mut state = shared.lock_state();
-            state
-                .sessions
-                .iter()
-                .position(|session| session.info.id == id)
-                .map(|index| state.sessions.remove(index))
-        };
-        drop(finished);
+        drop(shared.take_session(&id));
         status
     });
     let exit = match &status {
@@ -1661,160 +1764,80 @@ fn drain_output(shared: &Shared, id: &str, mut reader: Reader, stop: &AtomicBool
 /// hangup or hangs after the PTY closes.
 #[cfg(unix)]
 fn wait_for_child(
-    child: &mut Box<dyn Child + Send + Sync>,
+    child: &mut PtyChild,
     stop: &AtomicBool,
-    process_group: Option<ProcessGroup>,
+    process: &ShellProcess,
 ) -> Option<portable_pty::ExitStatus> {
-    let was_stopped = stop.load(Ordering::Relaxed);
-    let grace = if was_stopped {
+    let grace = if stop.load(Ordering::Relaxed) {
         HANGUP_GRACE
     } else {
         NATURAL_EXIT_GRACE
     };
-    let deadline = Instant::now() + grace;
-    let mut status = None;
+    let mut deadline = Instant::now() + grace;
+    let mut escalated = false;
     loop {
+        let mut exit = process.state.lock().unwrap_or_else(|e| e.into_inner());
         match child.try_wait() {
-            Ok(Some(exited)) => {
-                status = Some(exited);
-                break;
+            Ok(Some(status)) => {
+                exit.finished = true;
+                return Some(status);
             }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => break,
-        }
-    }
-    if status.is_none() {
-        // Final escalation: kill the whole group, then reap with a bounded wait.
-        kill_group(process_group);
-        let deadline = Instant::now() + KILL_REAP_GRACE;
-        while Instant::now() < deadline {
-            match child.try_wait() {
-                Ok(Some(exited)) => {
-                    status = Some(exited);
-                    break;
-                }
-                Ok(None) => thread::sleep(Duration::from_millis(10)),
-                Err(_) => break,
+            Ok(None) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => {
+                exit.finished = true;
+                return None;
             }
         }
+        if Instant::now() >= deadline {
+            if escalated || exit.finished {
+                exit.finished = true;
+                return None;
+            }
+            kill_group(process.group);
+            escalated = true;
+            deadline = Instant::now() + KILL_REAP_GRACE;
+        }
+        drop(exit);
+        thread::sleep(Duration::from_millis(10));
     }
-    status
 }
 
-/// Terminate a session removed from the manager map: hang up the shell, the
-/// terminal's foreground group and every descendant job; the reader thread
-/// escalates the shell and a detached reaper escalates stubborn descendants if
-/// they ignore the hangup.
+/// Remove a session's input stream and request shutdown. On Unix the
+/// same reader that owns the child finishes cleanup of verified jobs.
 fn terminate_session(mut session: Session) {
     session.stop.store(true, Ordering::SeqCst);
     drop(session.pending.take());
     let foreground = foreground_group(&session.master);
     #[cfg(unix)]
     {
-        // A background job (e.g. `sleep 60 &`) started by an interactive shell
-        // lives in its own job-control process group, so `killpg` on the shell
-        // alone would miss it. Snapshot the shell's process tree while the
-        // shell is still alive and hang up every descendant as well.
-        let descendants = match session.process_group {
-            Some(group) => descendant_pids(group),
-            None => Vec::new(),
-        };
-        for &pid in &descendants {
-            // SAFETY: `kill` only sends SIGHUP to a pid observed as a live
-            // descendant of this terminal's shell.
-            let _ = unsafe { libc::kill(pid, libc::SIGHUP) };
-        }
-        hangup_group(session.process_group, foreground);
-        if !descendants.is_empty() {
-            schedule_force_kill(descendants);
+        let mut exit = session
+            .process
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !exit.finished {
+            if let Some(group) = session.process.group {
+                exit.cleanup = descendants::Cleanup::hangup(group);
+                hangup_group(Some(group), foreground);
+                let _ = session.killer.kill();
+            }
         }
     }
     #[cfg(not(unix))]
     {
-        hangup_group(session.process_group, foreground);
+        hangup_group(session.process.group, foreground);
+        let _ = session.killer.kill();
     }
-    let _ = session.killer.kill();
-    // Dropping the session releases the manager's writer/master handles. On
-    // Unix the reader thread still holds the master clone until it exits; on
-    // Windows dropping the master closes the ConPTY so the reader gets EOF.
-}
-
-/// Every live descendant of `root` in the OS process table (Unix).
-///
-/// `ps` is available on macOS and Linux and needs no extra dependency. When
-/// the snapshot fails the caller still hangs up the process groups; this is a
-/// best-effort orphan guard, not the primary lifecycle path.
-#[cfg(unix)]
-fn descendant_pids(root: ProcessGroup) -> Vec<ProcessGroup> {
-    let output = match std::process::Command::new("ps")
-        .args(["-A", "-o", "pid=,ppid="])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    {
-        Ok(output) if output.status.success() => output,
-        _ => return Vec::new(),
-    };
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut children: HashMap<ProcessGroup, Vec<ProcessGroup>> = HashMap::new();
-    for line in text.lines() {
-        let mut fields = line.split_whitespace();
-        let (Some(pid), Some(ppid)) = (fields.next(), fields.next()) else {
-            continue;
-        };
-        let (Ok(pid), Ok(ppid)) = (pid.parse::<ProcessGroup>(), ppid.parse::<ProcessGroup>())
-        else {
-            continue;
-        };
-        children.entry(ppid).or_default().push(pid);
-    }
-    let mut descendants = Vec::new();
-    let mut seen = HashSet::new();
-    seen.insert(root);
-    let mut stack = vec![root];
-    while let Some(parent) = stack.pop() {
-        if let Some(kids) = children.get(&parent) {
-            for &child in kids {
-                if seen.insert(child) {
-                    descendants.push(child);
-                    stack.push(child);
-                }
-            }
-        }
-    }
-    descendants
-}
-
-/// After a short hangup grace period, force-kill any descendant job that is
-/// still alive (e.g. one that traps SIGHUP). Runs on a detached short-lived OS
-/// thread so `terminal_close` itself stays non-blocking.
-#[cfg(unix)]
-fn schedule_force_kill(descendants: Vec<ProcessGroup>) {
-    let _ = thread::Builder::new()
-        .name("tc-terminal-reaper".to_owned())
-        .spawn(move || {
-            thread::sleep(Duration::from_millis(350));
-            for pid in descendants {
-                // SAFETY: signal 0 probes liveness; SIGKILL only targets a pid
-                // that was a descendant of this terminal's shell moments ago.
-                if unsafe { libc::kill(pid, 0) } == 0 {
-                    let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
-                }
-            }
-        });
 }
 
 /// Best-effort cleanup when terminal setup failed before a waiter took over.
-fn abort_spawned_child(
+fn abort_spawned_child<H>(
     child: &mut PtyChild,
     process_group: Option<ProcessGroup>,
+    handles: H,
 ) -> Option<portable_pty::ExitStatus> {
-    opencode_tools::bash::abort_pty_startup(child.as_mut(), KILL_REAP_GRACE, || {
+    opencode_tools::bash::abort_pty_startup(child.as_mut(), KILL_REAP_GRACE, handles, || {
         kill_group(process_group);
     })
 }
@@ -1823,7 +1846,7 @@ fn abort_spawned_child(
 fn process_group_of(process_id: Option<u32>) -> Option<ProcessGroup> {
     let pid = process_id?;
     let group = libc::pid_t::try_from(pid).ok()?;
-    (group > 0).then_some(group)
+    descendants::valid(group).then_some(group)
 }
 
 #[cfg(not(unix))]
@@ -1840,7 +1863,7 @@ fn foreground_group(master: &Arc<Mutex<Box<dyn MasterPty + Send>>>) -> Option<Pr
     let fd = master.as_raw_fd()?;
     // SAFETY: `fd` is the live PTY master descriptor owned by the guard.
     let group = unsafe { libc::tcgetpgrp(fd) };
-    (group > 0).then_some(group)
+    descendants::valid(group).then_some(group)
 }
 
 #[cfg(not(unix))]
@@ -1849,7 +1872,10 @@ fn foreground_group(_master: &Arc<Mutex<Box<dyn MasterPty + Send>>>) -> Option<P
 }
 
 #[cfg(unix)]
-fn signal_group(process_group: ProcessGroup, signal: libc::c_int) -> bool {
+fn signal_group(root: ProcessGroup, process_group: ProcessGroup, signal: libc::c_int) -> bool {
+    if !descendants::owns_group(root, process_group) {
+        return false;
+    }
     // SAFETY: the shell is spawned with `setsid`, so its pid is its process
     // group id; `killpg` only delivers a signal to that group.
     unsafe { libc::killpg(process_group, signal) == 0 }
@@ -1860,11 +1886,9 @@ fn signal_group(process_group: ProcessGroup, signal: libc::c_int) -> bool {
 #[cfg(unix)]
 fn hangup_group(process_group: Option<ProcessGroup>, foreground: Option<ProcessGroup>) {
     if let Some(group) = process_group {
-        let _ = signal_group(group, libc::SIGHUP);
-    }
-    if let Some(foreground) = foreground {
-        if Some(foreground) != process_group {
-            let _ = signal_group(foreground, libc::SIGHUP);
+        let _ = signal_group(group, group, libc::SIGHUP);
+        if let Some(foreground) = foreground.filter(|fg| *fg != group) {
+            let _ = signal_group(group, foreground, libc::SIGHUP);
         }
     }
 }
@@ -1877,7 +1901,7 @@ fn hangup_group(_process_group: Option<ProcessGroup>, _foreground: Option<Proces
 #[cfg(unix)]
 fn kill_group(process_group: Option<ProcessGroup>) {
     if let Some(group) = process_group {
-        let _ = signal_group(group, libc::SIGKILL);
+        let _ = signal_group(group, group, libc::SIGKILL);
     }
 }
 

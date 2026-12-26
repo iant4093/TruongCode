@@ -45,6 +45,7 @@ import {
 } from '../lib/search';
 import type { ContextMenuPoint } from '../lib/contextMenu';
 import { SessionResultRow, type BackgroundOpen } from './SessionResultRow';
+import { useSearchCriteria } from './SearchCriteria';
 import { Spinner } from './ui';
 
 type SearchOutcome = { query: string; workspace: string; filterKey: string | null } & (
@@ -173,6 +174,18 @@ export function SearchView({
   // Monotonic request id: only the response for the latest request may land.
   const searchSeq = useRef(0);
   const [consumer] = useState(searchConsumerId);
+  const trimmed = query.trim();
+  const queryState = searchQueryState(query);
+  const filtering = queryState !== 'empty';
+  const { criteria, error: criteriaError, current: currentCriteria, reset: resetCriteria,
+    trigger: criteriaTrigger, panel: criteriaPanel } = useSearchCriteria(queryState === 'ready', inputRef);
+  const searching = !unavailable && queryState === 'ready' && !criteriaError;
+
+  function clearSearch() {
+    setQuery('');
+    resetCriteria();
+    inputRef.current?.focus();
+  }
 
   // Focus the input and apply the incoming query on entry and on every
   // mod+shift+f / Home-search signal bump (select-all so typing starts fresh).
@@ -181,18 +194,15 @@ export function SearchView({
     appliedSignal.current = focusSignal;
     setQuery(initialQuery);
     setWorkspace(initialWorkspace);
+    resetCriteria();
     queueMicrotask(() => {
       const input = inputRef.current;
       if (!input) return;
       input.focus();
       input.select();
     });
-  }, [focusSignal, initialQuery, initialWorkspace]);
+  }, [focusSignal, initialQuery, initialWorkspace, resetCriteria]);
 
-  const trimmed = query.trim();
-  const queryState = searchQueryState(query);
-  const filtering = queryState !== 'empty';
-  const searching = !unavailable && queryState === 'ready';
   const history = useSearchRecents(historyOverview, unavailable ? '' : workspace, loading, historyRetry, filtering);
   const sessions = useMemo(() => {
     if (history && history.status !== 'ready') return [];
@@ -201,12 +211,12 @@ export function SearchView({
 
   const filters = useMemo(() => searching ? searchFilterKey({
     archivedIds, hiddenIds, pinnedIds, showArchived, showHidden,
-  }, pendingDeletedIds, hiddenEmptyIds) : null, [
-    searching, archivedIds, hiddenIds, pinnedIds, showArchived, showHidden, pendingDeletedIds, hiddenEmptyIds,
+  }, pendingDeletedIds, hiddenEmptyIds, criteria) : null, [
+    searching, archivedIds, hiddenIds, pinnedIds, showArchived, showHidden, pendingDeletedIds, hiddenEmptyIds, criteria,
   ]);
   // A legacy array is independent of visibility. Its local overlays still
   // update immediately. A filtered page is valid for one exact policy only.
-  const filterKey = filters !== null && search.status === 'ready' && search.counts === null &&
+  const filterKey = !criteria && filters !== null && search.status === 'ready' && search.counts === null &&
     search.query === trimmed && search.workspace === workspace ? search.filterKey : filters;
 
   // Debounced full-text search with stale-response suppression. A new query
@@ -329,7 +339,9 @@ export function SearchView({
   // An exact copied ID is available immediately from visible metadata.
   // Keep full-text matches (including snippets for that chat), with no
   // second request and no reliance on the success of the first one.
-  const id = searching ? parseSessionReference(trimmed) : null;
+  // A metadata shortcut cannot prove a match falls inside the requested
+  // days and would preempt the native order.
+  const id = searching && !criteria ? parseSessionReference(trimmed) : null;
   const direct = useMemo(() => {
     if (!id || !historyBoard || !historyOverview || !onPickReference || pendingSet.has(id)) return null;
     const scoped = history?.status === 'ready' && history.sessions.find((row) => row.id === id);
@@ -353,7 +365,7 @@ export function SearchView({
   // between a native edit and React replacing its previous result rows.
   function currentRow(row: HomeSession) {
     return !!inputRef.current?.isConnected && inputRef.current.value === query &&
-      (scopeRef.current?.value ?? '') === workspace && !unavailable &&
+      (scopeRef.current?.value ?? '') === workspace && !unavailable && currentCriteria() &&
       (!workspace || row.workspace_path === workspace) && (canActivate?.(row) ?? true);
   }
   function choose(row: HomeSession | SessionSearchHit, snippet = 0) {
@@ -424,6 +436,7 @@ export function SearchView({
   const minimum = 'Type at least 2 characters.';
   let announcement = summary;
   if (unavailable) announcement = unavailableMessage;
+  else if (criteriaError && queryState === 'ready') announcement = '';
   else if (history?.status === 'error' || (searchError && !reference)) announcement = '';
   else if (queryState === 'too-short') announcement = minimum;
   else if (!filtering && (initialLoading || history?.status === 'pending')) announcement = 'Loading…';
@@ -507,8 +520,7 @@ export function SearchView({
               if (event.key === 'Escape' && query.length > 0) {
                 event.preventDefault();
                 event.stopPropagation();
-                setQuery('');
-                inputRef.current?.focus();
+                clearSearch();
               }
             }}
             autoComplete="off"
@@ -521,10 +533,7 @@ export function SearchView({
               className="search-field-clear"
               aria-label="Clear search"
               title="Clear search"
-              onClick={() => {
-                setQuery('');
-                inputRef.current?.focus();
-              }}
+              onClick={clearSearch}
             >
               <X size={14} aria-hidden="true" />
             </button>
@@ -533,7 +542,9 @@ export function SearchView({
               {searchShortcut}
             </kbd>
           ) : null}
+          {criteriaTrigger}
         </div>
+        {criteriaPanel}
 
         <span id={statusId} className="sr-only" role="status" aria-atomic="true">{announcement}</span>
         {error !== null && queryState !== 'ready' && (
@@ -639,7 +650,7 @@ export function SearchView({
             </div>
             <p className="search-hint">{minimum}</p>
           </>
-        ) : (
+        ) : criteriaError ? null : (
           <>
             {searchError && (
               <div className="search-error error-banner" role="alert">
@@ -689,10 +700,7 @@ export function SearchView({
                   <button
                     type="button"
                     className="button"
-                    onClick={() => {
-                      setQuery('');
-                      inputRef.current?.focus();
-                    }}
+                    onClick={clearSearch}
                   >
                     Clear search
                   </button>

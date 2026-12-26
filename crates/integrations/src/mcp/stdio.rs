@@ -209,7 +209,11 @@ pub(crate) struct StdioTransport {
 
 impl StdioTransport {
     /// Spawn `config.command` and start draining its stdout/stderr.
-    pub(crate) fn spawn(server: &str, config: &McpServerConfig) -> Result<Self, McpError> {
+    pub(crate) fn spawn(
+        server: &str,
+        config: &McpServerConfig,
+        handler: NotificationHandler,
+    ) -> Result<Self, McpError> {
         let command = config
             .command
             .as_deref()
@@ -266,7 +270,7 @@ impl StdioTransport {
             server: server.to_owned(),
             stdin: AsyncMutex::new(Some(stdin)),
             pending: StdMutex::new(HashMap::new()),
-            notification_handler: StdMutex::new(None),
+            notification_handler: StdMutex::new(Some(handler)),
             next_id: AtomicU64::new(1),
             closed: AtomicBool::new(false),
         });
@@ -569,17 +573,6 @@ impl RpcTransport for StdioTransport {
         }
         let message = protocol::notification_message(method, params);
         self.shared.write_value(&message).await
-    }
-
-    fn set_notification_handler(&self, handler: Option<NotificationHandler>) {
-        let mut slot = self
-            .shared
-            .notification_handler
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if !self.shared.closed.load(Ordering::SeqCst) {
-            *slot = handler;
-        }
     }
 
     async fn close(&self) {
